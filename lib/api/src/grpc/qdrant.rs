@@ -7653,7 +7653,7 @@ pub struct InferenceObject {
 pub struct Vector {
     /// Vector data (flatten for multi vectors), deprecated
     #[deprecated]
-    #[prost(float, repeated, packed = "false", tag = "1")]
+    #[prost(float, repeated, tag = "1")]
     pub data: ::prost::alloc::vec::Vec<f32>,
     /// Sparse indices for sparse vectors, deprecated
     #[deprecated]
@@ -7695,7 +7695,7 @@ pub mod vector {
 pub struct VectorOutput {
     /// Vector data (flatten for multi vectors), deprecated
     #[deprecated]
-    #[prost(float, repeated, packed = "false", tag = "1")]
+    #[prost(float, repeated, tag = "1")]
     pub data: ::prost::alloc::vec::Vec<f32>,
     /// Sparse indices for sparse vectors, deprecated
     #[deprecated]
