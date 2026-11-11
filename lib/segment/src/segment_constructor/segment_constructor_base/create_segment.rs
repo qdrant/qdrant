@@ -29,9 +29,12 @@ use crate::index::struct_payload_index::{IndexLoadMode, StorageType, StructPaylo
 use crate::segment::file_observations::FileObservations;
 use crate::segment::{Segment, VectorData};
 use crate::types::{
-    SegmentConfig, SegmentType, SeqNumberType, SparseVectorDataConfig, VectorDataConfig, VectorName,
+    SegmentConfig, SegmentType, SeqNumberType, SparseVectorDataConfig, VectorDataConfig,
+    VectorName, VectorStorageType,
 };
+use crate::vector_storage::dense::empty_dense_vector_storage::new_empty_dense_vector_storage;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
+use crate::vector_storage::sparse::empty_sparse_vector_storage::new_empty_sparse_vector_storage;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 /// Assemble a [`Segment`] from its on-disk components at `segment_path`.
@@ -84,6 +87,7 @@ pub(super) fn create_segment(
     )?;
     log_load_timing(segment_path, "id_tracker", started);
 
+    let num_points = id_tracker.borrow().total_point_count();
     let mut vector_storages = HashMap::new();
 
     for (vector_name, vector_config) in &config.vector_data {
@@ -91,11 +95,38 @@ pub(super) fn create_segment(
         let vector_index_path = get_vector_index_path(segment_path, vector_name);
 
         let started = Instant::now();
-        let vector_storage = sp(open_vector_storage(
-            vector_config,
-            &vector_storage_path,
-            &vector_index_path,
-        )?);
+        let is_placeholder_storage_type = match vector_config.storage_type {
+            VectorStorageType::Memory
+            | VectorStorageType::Mmap
+            | VectorStorageType::ChunkedMmap
+            | VectorStorageType::InRamChunkedMmap
+            | VectorStorageType::InRamMmap => true,
+            VectorStorageType::GraphInline => false,
+        };
+        let is_empty_placeholder = load_mode == IndexLoadMode::LoadExisting
+            && !appendable_flag
+            && !vector_config.index.is_indexed()
+            && vector_config.quantization_config.is_none()
+            && is_placeholder_storage_type
+            && !vector_storage_path.exists()
+            && !vector_index_path.exists();
+
+        let vector_storage = if is_empty_placeholder {
+            sp(new_empty_dense_vector_storage(
+                vector_config.size,
+                vector_config.distance,
+                vector_config.datatype.unwrap_or_default(),
+                vector_config.is_cold(),
+                vector_config.multivector_config,
+                num_points,
+            ))
+        } else {
+            sp(open_vector_storage(
+                vector_config,
+                &vector_storage_path,
+                &vector_index_path,
+            )?)
+        };
         log_load_timing(
             segment_path,
             &format!("vector_storage dense '{vector_name}'"),
@@ -109,10 +140,19 @@ pub(super) fn create_segment(
         let vector_storage_path = get_vector_storage_path(segment_path, vector_name);
 
         let started = Instant::now();
-        let vector_storage = sp(create_sparse_vector_storage(
-            &vector_storage_path,
-            &sparse_config.storage_type,
-        )?);
+        let is_empty_placeholder = load_mode == IndexLoadMode::LoadExisting
+            && !appendable_flag
+            && !sparse_config.index.index_type.is_appendable()
+            && !vector_storage_path.exists();
+
+        let vector_storage = if is_empty_placeholder {
+            sp(new_empty_sparse_vector_storage(num_points))
+        } else {
+            sp(create_sparse_vector_storage(
+                &vector_storage_path,
+                &sparse_config.storage_type,
+            )?)
+        };
         log_load_timing(
             segment_path,
             &format!("vector_storage sparse '{vector_name}'"),

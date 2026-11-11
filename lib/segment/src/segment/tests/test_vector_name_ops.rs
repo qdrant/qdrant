@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use common::ambient;
 use common::flags::FeatureFlags;
+use common::tar_unpack::tar_unpack_file;
+use common::{ambient, tar_ext};
+use rstest::rstest;
 use sparse::common::sparse_vector::SparseVector;
 use tempfile::Builder;
+use uuid::Uuid;
 
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::vector_name_config::{
@@ -15,15 +18,17 @@ use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
     StorageSegmentEntry as _,
 };
-use crate::segment::Segment;
+use crate::entry::snapshot_entry::SnapshotEntry as _;
+use crate::segment::{SEGMENT_STATE_FILE, Segment};
 use crate::segment_constructor::segment_builder::SegmentBuilder;
 use crate::segment_constructor::{
     build_segment, get_vector_index_path, get_vector_storage_path, load_segment,
 };
 use crate::types::{
-    Distance, HnswGlobalConfig, Indexes, SegmentConfig, VectorDataConfig, VectorStorageType,
+    Distance, HnswGlobalConfig, Indexes, MultiVectorComparator, MultiVectorConfig, SegmentConfig,
+    SnapshotFormat, VectorDataConfig, VectorStorageDatatype, VectorStorageType, WithPayload,
 };
-use crate::vector_storage::VectorStorageRead as _;
+use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 
 const DIM: usize = 4;
 const NUM_POINTS: usize = 5;
@@ -585,4 +590,438 @@ fn test_persistence_after_delete_with_data() {
             "point {i} should have default vector after reload"
         );
     }
+}
+
+#[test]
+fn test_immutable_dense_placeholder_survives_reload_without_ram_or_disk() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    let new_dim = 128;
+    assert!(
+        segment
+            .create_vector_name(100, "v2", &dense_vector_name_config(new_dim))
+            .unwrap()
+    );
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    assert!(!get_vector_storage_path(&segment_path, "v2").exists());
+    assert!(!get_vector_index_path(&segment_path, "v2").exists());
+
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let stopped = AtomicBool::new(false);
+    let loaded = load_segment(&segment_path, segment_uuid, None, &stopped, false).unwrap();
+
+    assert!(
+        !get_vector_storage_path(&segment_path, "v2").exists(),
+        "reloading an empty dense placeholder on an immutable segment must not allocate storage files on disk"
+    );
+    assert!(
+        !get_vector_index_path(&segment_path, "v2").exists(),
+        "reloading an empty dense placeholder on an immutable segment must not allocate index files on disk"
+    );
+
+    let report = loaded.memory_report();
+    let v2_storage_mem = &report.vectors["v2"].storage;
+    assert!(
+        v2_storage_mem.files.is_empty(),
+        "expected empty placeholder storage to report zero backing files, got {:?}",
+        v2_storage_mem.files
+    );
+    assert_eq!(v2_storage_mem.extra_ram_bytes, None);
+
+    assert_eq!(loaded.available_point_count(), NUM_POINTS);
+    for i in 1..=NUM_POINTS as u64 {
+        assert!(loaded.vector("v2", i.into()).unwrap().is_none());
+        assert!(
+            loaded
+                .vector(DEFAULT_VECTOR_NAME, i.into())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    let search_res = loaded
+        .search(
+            "v2",
+            &vec![1.0f32; new_dim].into(),
+            &WithPayload::default(),
+            &false.into(),
+            None,
+            10,
+            None,
+        )
+        .unwrap();
+    assert!(search_res.is_empty());
+}
+
+#[test]
+fn test_immutable_sparse_placeholder_survives_reload_without_storage_files() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    assert!(
+        segment
+            .create_vector_name(100, "sp", &sparse_vector_name_config())
+            .unwrap()
+    );
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    assert!(!get_vector_storage_path(&segment_path, "sp").exists());
+
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let stopped = AtomicBool::new(false);
+    let loaded = load_segment(&segment_path, segment_uuid, None, &stopped, false).unwrap();
+
+    assert!(
+        !get_vector_storage_path(&segment_path, "sp").exists(),
+        "reloading an empty sparse placeholder on an immutable segment must not allocate storage files on disk"
+    );
+
+    let report = loaded.memory_report();
+    let sp_storage_mem = &report.sparse_vectors["sp"].storage;
+    assert!(
+        sp_storage_mem.files.is_empty(),
+        "expected empty sparse placeholder storage to report zero backing files, got {:?}",
+        sp_storage_mem.files
+    );
+    assert_eq!(sp_storage_mem.extra_ram_bytes, None);
+
+    assert_eq!(loaded.available_point_count(), NUM_POINTS);
+    for i in 1..=NUM_POINTS as u64 {
+        assert!(loaded.vector("sp", i.into()).unwrap().is_none());
+        assert!(
+            loaded
+                .vector(DEFAULT_VECTOR_NAME, i.into())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    let query = SparseVector::new(vec![0, 2], vec![1.0, 0.5]).unwrap();
+    let search_res = loaded
+        .search(
+            "sp",
+            &query.into(),
+            &WithPayload::default(),
+            &false.into(),
+            None,
+            10,
+            None,
+        )
+        .unwrap();
+    assert!(search_res.is_empty());
+}
+
+#[test]
+fn test_immutable_segment_stays_non_appendable_after_creating_dense_and_deleting_original() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    assert!(
+        segment
+            .create_vector_name(100, "v2", &dense_vector_name_config(16))
+            .unwrap()
+    );
+    assert!(
+        !segment.segment_config.vector_data["v2"].is_appendable(),
+        "expected non-appendable vector config on immutable segment, got {:?}",
+        segment.segment_config.vector_data["v2"].storage_type
+    );
+
+    assert!(
+        segment
+            .delete_vector_name(101, DEFAULT_VECTOR_NAME)
+            .unwrap()
+    );
+    assert!(
+        !segment.segment_config.is_appendable(),
+        "deleting original vector must not flip immutable segment config to appendable"
+    );
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let stopped = AtomicBool::new(false);
+    let loaded = load_segment(&segment_path, segment_uuid, None, &stopped, false).unwrap();
+
+    assert!(!loaded.appendable_flag);
+    assert_eq!(loaded.available_point_count(), NUM_POINTS);
+    for i in 1..=NUM_POINTS as u64 {
+        assert!(
+            loaded.has_point(i.into(), common::types::DeferredBehavior::VisibleOnly),
+            "point {i} must survive reload"
+        );
+        assert!(loaded.vector("v2", i.into()).unwrap().is_none());
+    }
+    assert!(!get_vector_storage_path(&segment_path, "v2").exists());
+
+    let report = loaded.memory_report();
+    let v2_storage_mem = &report.vectors["v2"].storage;
+    assert!(v2_storage_mem.files.is_empty());
+    assert_eq!(v2_storage_mem.extra_ram_bytes, None);
+}
+
+#[test]
+fn test_legacy_in_ram_chunked_mmap_placeholder_on_immutable_segment_reloads_empty() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    assert!(
+        segment
+            .create_vector_name(100, "v2", &dense_vector_name_config(32))
+            .unwrap()
+    );
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let state_path = segment_path.join(SEGMENT_STATE_FILE);
+    let state_str = fs_err::read_to_string(&state_path).unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&state_str).unwrap();
+    state["config"]["vector_data"]["v2"]["storage_type"] = serde_json::json!("InRamChunkedMmap");
+    fs_err::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+    let stopped = AtomicBool::new(false);
+    let loaded = load_segment(&segment_path, segment_uuid, None, &stopped, false).unwrap();
+
+    assert!(!get_vector_storage_path(&segment_path, "v2").exists());
+    assert!(!get_vector_index_path(&segment_path, "v2").exists());
+    assert!(
+        loaded.memory_report().vectors["v2"]
+            .storage
+            .files
+            .is_empty()
+    );
+    assert!(
+        loaded.memory_report().vectors["v2"]
+            .storage
+            .extra_ram_bytes
+            .is_none()
+    );
+    assert_eq!(loaded.available_point_count(), NUM_POINTS);
+}
+
+#[test]
+fn test_immutable_dense_placeholder_preserves_datatype_distance_and_multivector_on_reload() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    let mv_config = MultiVectorConfig {
+        comparator: MultiVectorComparator::MaxSim,
+    };
+    let specs = [
+        (
+            "u8",
+            3,
+            Distance::Euclid,
+            Some(VectorStorageDatatype::Uint8),
+            None,
+        ),
+        (
+            "f16",
+            4,
+            Distance::Cosine,
+            Some(VectorStorageDatatype::Float16),
+            None,
+        ),
+        ("mv", 2, Distance::Cosine, None, Some(mv_config)),
+    ];
+
+    for (idx, (name, size, distance, datatype, multivector_config)) in specs.iter().enumerate() {
+        let cfg = VectorNameConfig::dense(DenseVectorConfig {
+            size: *size,
+            distance: *distance,
+            multivector_config: *multivector_config,
+            datatype: *datatype,
+        });
+        assert!(
+            segment
+                .create_vector_name(100 + idx as u64, name, &cfg)
+                .unwrap()
+        );
+    }
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let stopped = AtomicBool::new(false);
+    let loaded = load_segment(&segment_path, segment_uuid, None, &stopped, false).unwrap();
+    let report = loaded.memory_report();
+
+    for (name, _size, expected_distance, expected_datatype, expected_mv_config) in specs {
+        assert!(!get_vector_storage_path(&segment_path, name).exists());
+        assert!(!get_vector_index_path(&segment_path, name).exists());
+
+        let storage_mem = &report.vectors[name].storage;
+        assert!(
+            storage_mem.files.is_empty(),
+            "expected empty placeholder storage for {name} to report zero backing files, got {:?}",
+            storage_mem.files
+        );
+        assert_eq!(storage_mem.extra_ram_bytes, None);
+
+        let storage = loaded.vector_data[name].vector_storage.borrow();
+        assert!(
+            matches!(&*storage, VectorStorageEnum::EmptyDense(_)),
+            "expected EmptyDense placeholder storage for {name}"
+        );
+        assert_eq!(
+            storage.datatype(),
+            expected_datatype.unwrap_or(VectorStorageDatatype::Float32)
+        );
+        assert_eq!(storage.distance(), expected_distance);
+        assert_eq!(storage.total_vector_count(), NUM_POINTS);
+        assert_eq!(storage.available_vector_count(), 0);
+        if let VectorStorageEnum::EmptyDense(empty_storage) = &*storage {
+            assert_eq!(
+                empty_storage.multi_vector_config().is_some(),
+                expected_mv_config.is_some()
+            );
+            assert_eq!(
+                empty_storage.multi_vector_config(),
+                expected_mv_config.as_ref()
+            );
+        }
+    }
+}
+
+#[rstest]
+#[case::regular(SnapshotFormat::Regular)]
+#[case::streamable(SnapshotFormat::Streamable)]
+fn test_snapshot_restore_preserves_empty_placeholders_on_immutable_segment(
+    #[case] format: SnapshotFormat,
+) {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    assert!(
+        segment
+            .create_vector_name(100, "v2", &dense_vector_name_config(64))
+            .unwrap()
+    );
+    assert!(
+        segment
+            .create_vector_name(101, "sp", &sparse_vector_name_config())
+            .unwrap()
+    );
+
+    segment.flush(true).unwrap();
+
+    let segment_id = segment
+        .segment_path
+        .file_stem()
+        .and_then(|f| f.to_str())
+        .unwrap()
+        .to_string();
+
+    let snap_temp_dir = Builder::new().prefix("snap_temp").tempdir().unwrap();
+    let parent_snapshot_tar = Builder::new()
+        .prefix("parent_snapshot")
+        .suffix(".tar")
+        .tempfile()
+        .unwrap();
+
+    let tar = tar_ext::BuilderExt::new_seekable_owned(
+        fs_err::File::create(parent_snapshot_tar.path()).unwrap(),
+    );
+    segment
+        .take_snapshot(snap_temp_dir.path(), &tar, format, None)
+        .unwrap();
+    tar.blocking_finish().unwrap();
+
+    let unpacked_dir = Builder::new().prefix("unpacked").tempdir().unwrap();
+    tar_unpack_file(parent_snapshot_tar.path(), unpacked_dir.path()).unwrap();
+
+    let snapshot_entry_path = match format {
+        SnapshotFormat::Ancient => unreachable!(),
+        SnapshotFormat::Regular => unpacked_dir.path().join(format!("{segment_id}.tar")),
+        SnapshotFormat::Streamable => unpacked_dir.path().join(&segment_id),
+    };
+    Segment::restore_snapshot_in_place(&snapshot_entry_path).unwrap();
+
+    let restored_path = unpacked_dir.path().join(&segment_id);
+    let stopped = AtomicBool::new(false);
+    let restored = load_segment(&restored_path, Uuid::nil(), None, &stopped, false).unwrap();
+
+    assert!(!get_vector_storage_path(&restored_path, "v2").exists());
+    assert!(!get_vector_storage_path(&restored_path, "sp").exists());
+
+    let report = restored.memory_report();
+    assert!(report.vectors["v2"].storage.files.is_empty());
+    assert_eq!(report.vectors["v2"].storage.extra_ram_bytes, None);
+    assert!(report.sparse_vectors["sp"].storage.files.is_empty());
+    assert_eq!(report.sparse_vectors["sp"].storage.extra_ram_bytes, None);
+
+    assert_eq!(restored.available_point_count(), NUM_POINTS);
+    for i in 1..=NUM_POINTS as u64 {
+        assert!(restored.vector("v2", i.into()).unwrap().is_none());
+        assert!(restored.vector("sp", i.into()).unwrap().is_none());
+        assert!(
+            restored
+                .vector(DEFAULT_VECTOR_NAME, i.into())
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn test_missing_storage_for_hnsw_indexed_vector_does_not_fallback_to_empty_placeholder() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    assert!(
+        segment
+            .create_vector_name(100, "v2", &dense_vector_name_config(32))
+            .unwrap()
+    );
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let state_path = segment_path.join(SEGMENT_STATE_FILE);
+    let state_str = fs_err::read_to_string(&state_path).unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&state_str).unwrap();
+    state["config"]["vector_data"]["v2"]["index"] =
+        serde_json::to_value(Indexes::Hnsw(Default::default())).unwrap();
+    fs_err::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+    assert!(!get_vector_storage_path(&segment_path, "v2").exists());
+    assert!(!get_vector_index_path(&segment_path, "v2").exists());
+
+    let stopped = AtomicBool::new(false);
+    let result = load_segment(&segment_path, segment_uuid, None, &stopped, false);
+    assert!(
+        result.is_err(),
+        "HNSW-indexed vector missing storage files must fail to load rather than falling back to an empty placeholder"
+    );
 }
