@@ -6,6 +6,8 @@
 //! sent as is to a remote indexer, so that it builds what the local build would, whatever its
 //! own version and flags.
 
+use crate::types::IndexingEffort;
+
 /// The algorithm of the main graph, with its parameters.
 ///
 /// A new algorithm, or a version of one with other parameters, is a new variant here and a new
@@ -44,6 +46,29 @@ impl Default for PipnnSettings {
             leaf_k: 4,
             reservoir_factor: 2,
             fanout: DEFAULT_FANOUT.to_vec(),
+        }
+    }
+}
+
+impl IndexingEffort {
+    /// The PiPNN settings of this effort.
+    pub fn pipnn_settings(self) -> PipnnSettings {
+        match self {
+            // The paper's leaf k, and reservoirs of the degree limit, the smallest that the
+            // paper found as good with a final prune
+            IndexingEffort::Low => PipnnSettings {
+                leaf_k: 2,
+                reservoir_factor: 1,
+                fanout: DEFAULT_FANOUT.to_vec(),
+            },
+            IndexingEffort::Medium => PipnnSettings::default(),
+            // Twice the candidates of `Medium` per leaf, and twice the reservoirs to keep them.
+            // The efforts are not calibrated against HNSW's `ef_construct` yet.
+            IndexingEffort::High => PipnnSettings {
+                leaf_k: 8,
+                reservoir_factor: 4,
+                fanout: DEFAULT_FANOUT.to_vec(),
+            },
         }
     }
 }

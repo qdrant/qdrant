@@ -16,6 +16,7 @@ use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::FINISH_MAIN_GRAPH_LOG_MESSAGE;
 use crate::index::hnsw_index::pipnn::vectors::IndexBuildVectors;
 use crate::index::hnsw_index::pipnn::{self, PipnnParams};
+use crate::types::{IndexingAlgorithm, IndexingEffort};
 use crate::vector_storage::matrix_scorer::MatrixScorer;
 
 /// Fewest points for a PiPNN main graph. At 5,000 points PiPNN built slower than HNSW, and
@@ -30,12 +31,15 @@ thread_local! {
 }
 
 /// The main graph algorithm of a build started on this thread, also sent to a remote indexer:
-/// PiPNN with its defaults if it is enabled, HNSW if not.
-pub(super) fn main_graph_algorithm() -> MainGraphAlgorithm {
-    if enabled() {
-        MainGraphAlgorithm::Pipnn(PipnnSettings::default())
-    } else {
-        MainGraphAlgorithm::Hnsw
+/// HNSW if the HNSW config asks for [`IndexingAlgorithm::Hnsw`] or PiPNN is switched off,
+/// otherwise PiPNN with the settings of `effort`.
+pub(super) fn main_graph_algorithm(
+    algorithm: IndexingAlgorithm,
+    effort: IndexingEffort,
+) -> MainGraphAlgorithm {
+    match algorithm {
+        IndexingAlgorithm::Auto if enabled() => MainGraphAlgorithm::Pipnn(effort.pipnn_settings()),
+        IndexingAlgorithm::Auto | IndexingAlgorithm::Hnsw => MainGraphAlgorithm::Hnsw,
     }
 }
 

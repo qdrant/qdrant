@@ -79,7 +79,7 @@
 //! | Backlinks, sorted | 8 per link | Backlinks, after the reservoirs are freed |
 //!
 //! That's a peak of about 0.9 GB at 1M points, during the leaf k-NN of level 0, on top of the
-//! vectors. A reservoir factor of 4 doubles the reservoirs, to about 1.5 GB.
+//! vectors. The reservoir factor of 4 of the `high` effort doubles the reservoirs, to about 1.5 GB.
 
 mod backlinks;
 mod duplicates;

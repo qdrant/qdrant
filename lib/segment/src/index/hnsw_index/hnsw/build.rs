@@ -195,7 +195,10 @@ impl HNSWIndex {
                 gpu_device,
                 has_payload_blocks: progress_payload_blocks.is_some(),
                 remote,
-                main_graph: pipnn_builder::main_graph_algorithm(),
+                main_graph: pipnn_builder::main_graph_algorithm(
+                    hnsw_config.indexing_algorithm(),
+                    hnsw_config.indexing_effort(),
+                ),
             },
         )?;
 
