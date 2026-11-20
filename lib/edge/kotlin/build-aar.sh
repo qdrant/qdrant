@@ -180,7 +180,9 @@ done
 
 echo "==> Generating Kotlin bindings..."
 # Generate straight into the module's Kotlin source tree — uniffi-bindgen
-# creates the `io/qdrant/edge/` package subtree as set in uniffi.toml, next to
+# creates the `io/qdrant/edge/` package subtree as set in uniffi.toml (library
+# mode reads lib/edge/ffi/uniffi.toml from the crate root; uniffi 0.32 rejects
+# the same file passed through --config as an old-style override), next to
 # the hand-written Coroutines.kt (the generated file is git-ignored).
 mkdir -p "$KOTLIN_SRC_DIR"
 
@@ -216,7 +218,6 @@ cargo +nightly run --locked \
     -- generate \
     --library "$WORKSPACE_ROOT/target/$PROFILE/$HOST_LIB_NAME" \
     --language kotlin \
-    --config "$WORKSPACE_ROOT/lib/edge/ffi/uniffi.toml" \
     --out-dir "$KOTLIN_SRC_DIR"
 
 # uniffi-bindgen can exit 0 while emitting ZERO files (documented above for the
