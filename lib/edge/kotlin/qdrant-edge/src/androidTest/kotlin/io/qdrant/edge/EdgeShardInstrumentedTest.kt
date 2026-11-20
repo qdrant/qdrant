@@ -7,9 +7,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import kotlinx.coroutines.runBlocking
 
 /**
  * Instrumented tests for the Qdrant Edge Android SDK.
@@ -1294,15 +1296,16 @@ class EdgeShardInstrumentedTest {
             )
             assertEquals("create() then upsert should count 1", 1uL, shard.count(request = CountRequest(filter = null, exact = true)))
 
-            var caught = false
-            try {
+            // While the shard is held, create() refuses it as locked.
+            assertThrows<EdgeException.ShardLocked> {
                 EdgeShard.create(path = dir.absolutePath, config = defaultConfig())
-            } catch (e: EdgeException.OperationException) {
-                caught = true
             }
-            assertTrue("create() on an occupied dir should throw OperationException", caught)
         } finally {
             try { shard.unload() } catch (_: Exception) {}
+        }
+        // Once released, the directory still holds a shard.
+        assertThrows<EdgeException.OperationException> {
+            EdgeShard.create(path = dir.absolutePath, config = defaultConfig())
         }
     }
 
@@ -2031,6 +2034,410 @@ class EdgeShardInstrumentedTest {
             assertEquals("an empty shard counts zero points", 0uL, shard.count(request = CountRequest(filter = null, exact = true)))
         } finally {
             try { shard.unload() } catch (_: Exception) {}
+        }
+    }
+
+    // ── Edge 0.9 surface ───────────────────────────────────────────────────
+    // What load reports about a path (no shard / opens / Unreadable /
+    // ShardLocked), clear(), the BM25 embedder, optimization under a shared
+    // ResourceBudget, BM25 text queries over a scored text index, queryBatch,
+    // and the coroutine wrappers. Mirrors the Swift tests and the Dart SDK's
+    // sdk_gaps_test and rust_parity_test.
+
+    private inline fun <reified T : Throwable> assertThrows(block: () -> Unit): T {
+        try {
+            block()
+        } catch (e: Throwable) {
+            if (e is T) return e
+            throw AssertionError("expected ${T::class.simpleName}, got $e", e)
+        }
+        fail("expected ${T::class.simpleName}, nothing was thrown")
+        throw IllegalStateException("unreachable")
+    }
+
+    /** Creates a persisted shard in [dir] holding points 1..[n], then unloads it. */
+    private fun writePersistedShard(dir: File, n: Int = 1) {
+        val shard = EdgeShard.load(path = dir.absolutePath, config = defaultConfig())
+        shard.update(
+            operation = UpdateOperation.upsertPoints(
+                points = (1..n).map { Point(PointId.NumId(it.toULong()), Vector.Single(listOf(it.toFloat(), 0.0f, 0.0f, 0.0f)), null) },
+            ),
+        )
+        shard.flush()
+        shard.unload()
+        shard.close()
+    }
+
+    /** load's "nothing is stored here" answer. */
+    private fun assertNoShard(path: String) {
+        val e = assertThrows<EdgeException.OperationException> { EdgeShard.load(path = path, config = null) }
+        assertTrue("unexpected reason: ${e.reason}", e.reason.contains("no segments were loaded"))
+    }
+
+    private fun walLessConfig() = defaultConfig().copy(walEnabled = false)
+
+    @Test
+    fun loadWithoutConfigOnEmptyDirIsNoShard() {
+        assertNoShard(freshDir("load-empty").absolutePath)
+    }
+
+    @Test
+    fun loadWithoutConfigIgnoresUnrelatedFiles() {
+        val dir = freshDir("load-unrelated")
+        File(dir, "hello.txt").writeText("not ours")
+        assertNoShard(dir.absolutePath)
+    }
+
+    @Test
+    fun loadRefusesAbsentPathCreateMakesIt() {
+        val path = File(freshDir("load-absent"), "nested/store").absolutePath
+        assertThrows<EdgeException.OperationException> { EdgeShard.load(path = path, config = null) }
+        EdgeShard.create(path = path, config = defaultConfig()).use { it.unload() }
+    }
+
+    @Test
+    fun loadOpensShardWhoseConfigWasDeleted() {
+        val dir = freshDir("load-config-deleted")
+        writePersistedShard(dir)
+        val config = File(dir, "edge_config.json")
+        assertTrue("load must have written edge_config.json", config.exists())
+        assertTrue(config.delete())
+
+        EdgeShard.load(path = dir.absolutePath, config = null).use { shard ->
+            assertEquals(1uL, shard.info().pointsCount)
+            shard.unload()
+        }
+    }
+
+    @Test
+    fun loadOfCorruptConfigIsUnreadable() {
+        val dir = freshDir("load-corrupt")
+        writePersistedShard(dir)
+        File(dir, "edge_config.json").writeText("{ not valid")
+
+        val e = assertThrows<EdgeException.Unreadable> { EdgeShard.load(path = dir.absolutePath, config = null) }
+        assertTrue("Unreadable must carry a reason", e.reason.isNotEmpty())
+    }
+
+    @Test
+    fun secondLoadOfHeldShardIsShardLocked() {
+        val dir = freshDir("load-locked")
+        EdgeShard.load(path = dir.absolutePath, config = defaultConfig()).use { first ->
+            first.update(
+                operation = UpdateOperation.upsertPoints(
+                    points = listOf(Point(PointId.NumId(1uL), Vector.Single(listOf(1.0f, 0.0f, 0.0f, 0.0f)), null)),
+                ),
+            )
+            assertThrows<EdgeException.ShardLocked> { EdgeShard.load(path = dir.absolutePath, config = null) }
+            first.unload()
+        }
+
+        // Once the holder lets go, the shard opens normally.
+        EdgeShard.load(path = dir.absolutePath, config = null).use { second ->
+            assertEquals(1uL, second.info().pointsCount)
+            second.unload()
+        }
+    }
+
+    @Test
+    fun secondLoadOfHeldWalLessShardIsShardLocked() {
+        val dir = freshDir("load-locked-walless")
+        EdgeShard.create(path = dir.absolutePath, config = walLessConfig()).use { first ->
+            try {
+                assertEquals(false, first.config().walEnabled)
+                assertThrows<EdgeException.ShardLocked> { EdgeShard.load(path = dir.absolutePath, config = null) }
+            } finally {
+                first.unload()
+            }
+        }
+    }
+
+    /** The engine used to number a fresh WAL below the stored versions here and skip the delete. */
+    @Test
+    fun walLessShardWhoseConfigWasDeletedKeepsApplyingUpdates() {
+        val dir = freshDir("walless-config-deleted")
+        EdgeShard.create(path = dir.absolutePath, config = walLessConfig()).use { first ->
+            first.update(
+                operation = UpdateOperation.upsertPoints(
+                    points = listOf(
+                        Point(PointId.NumId(1uL), Vector.Single(listOf(1.0f, 0.0f, 0.0f, 0.0f)), null),
+                        Point(PointId.NumId(2uL), Vector.Single(listOf(0.0f, 1.0f, 0.0f, 0.0f)), null),
+                    ),
+                ),
+            )
+            first.unload()
+        }
+        assertTrue(File(dir, "edge_config.json").delete())
+
+        EdgeShard.load(path = dir.absolutePath, config = null).use { second ->
+            second.update(operation = UpdateOperation.deletePoints(pointIds = listOf(PointId.NumId(2uL))))
+            assertEquals(1uL, second.info().pointsCount)
+            second.unload()
+        }
+    }
+
+    @Test
+    fun clearEmptiesShardKeepsItWritableAndPersists() {
+        val shard = loadWithThreePoints("clear")
+        val path = shard.path()
+        try {
+            assertEquals(3uL, shard.count(request = CountRequest(filter = null, exact = true)))
+            shard.clear()
+            assertEquals(0uL, shard.count(request = CountRequest(filter = null, exact = true)))
+
+            shard.update(
+                operation = UpdateOperation.upsertPoints(
+                    points = listOf(Point(PointId.NumId(4uL), Vector.Single(listOf(1.0f, 1.0f, 0.0f, 0.0f)), null)),
+                ),
+            )
+            assertEquals("the shard stays writable after clear()", 1uL, shard.count(request = CountRequest(filter = null, exact = true)))
+
+            shard.clear()
+            shard.flush()
+        } finally {
+            try { shard.unload() } catch (_: Exception) {}
+            shard.close()
+        }
+
+        EdgeShard.load(path = path, config = null).use { reopened ->
+            assertEquals("the empty state survives a reload", 0uL, reopened.info().pointsCount)
+            reopened.unload()
+        }
+    }
+
+    @Test
+    fun bm25QueryTokenIsOneOfTheDocumentTokens() {
+        Bm25(config = null).use { bm25 ->
+            val doc = bm25.embedDocument(text = "the quick brown fox jumps")
+            val query = bm25.embedQuery(text = "fox fox")
+            assertEquals(doc.indices.size, doc.values.size)
+            assertEquals(1, query.indices.size)
+            assertEquals(listOf(1.0f), query.values)
+            assertTrue(doc.indices.contains(query.indices.single()))
+        }
+    }
+
+    @Test
+    fun bm25ConfigReachesTheModel() {
+        Bm25(config = Bm25Config(language = "english")).use { english ->
+            assertEquals(english.embedQuery(text = "running").indices, english.embedQuery(text = "runs").indices)
+        }
+    }
+
+    @Test
+    fun bm25InvalidConfigIsInvalidArgument() {
+        for (config in listOf(Bm25Config(language = "klingon"), Bm25Config(k = Double.NaN))) {
+            assertThrows<EdgeException.InvalidArgument> { Bm25(config = config) }
+        }
+    }
+
+    /** BM25 embeddings in an IDF sparse field rank the best match first. */
+    @Test
+    fun bm25EmbeddingsSearchAnIdfSparseField() {
+        val dir = freshDir("bm25-search")
+        val config = EdgeConfig(vectorData = emptyMap(), sparseVectorData = mapOf("bm25" to SparseVectorDataConfig(modifier = Modifier.IDF)))
+        EdgeShard.load(path = dir.absolutePath, config = config).use { shard ->
+            Bm25(config = Bm25Config(language = "english")).use { bm25 ->
+                val docs = mapOf(
+                    1uL to "The cat sat on the mat",
+                    2uL to "Cats are chasing cats around the garden",
+                    3uL to "A dog barked at the mailman",
+                )
+                shard.update(
+                    operation = UpdateOperation.upsertPoints(
+                        points = docs.map { (id, text) ->
+                            Point(PointId.NumId(id), Vector.Named(mapOf("bm25" to NamedVector.Sparse(bm25.embedDocument(text = text)))), null)
+                        },
+                    ),
+                )
+                val hits = shard.search(
+                    request = SearchRequest(
+                        query = Query.Nearest(vector = NamedVector.Sparse(bm25.embedQuery(text = "cats")), using = "bm25"),
+                        limit = 10uL, offset = null, filter = null, params = null,
+                        withVector = null, withPayload = null, scoreThreshold = null,
+                    ),
+                )
+                assertEquals(listOf(2uL, 1uL), hits.map { numId(it.id) })
+            }
+            shard.unload()
+        }
+    }
+
+    @Test
+    fun oneBudgetSharedByTwoShardsOptimizesBoth() {
+        ResourceBudget(cpu = 1u, io = 1u).use { budget ->
+            for (name in listOf("budget-a", "budget-b")) {
+                val shard = loadWithThreePoints(name)
+                try {
+                    shard.optimizeWithBudget(budget = budget)
+                    assertEquals(3uL, shard.count(request = CountRequest(filter = null, exact = true)))
+                } finally {
+                    try { shard.unload() } catch (_: Exception) {}
+                    shard.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun zeroResourceBudgetIsInvalidArgument() {
+        for ((cpu, io) in listOf(0u to 1u, 1u to 0u)) {
+            assertThrows<EdgeException.InvalidArgument> { ResourceBudget(cpu = cpu, io = io) }
+        }
+    }
+
+    private fun textQuery(field: String, text: String, scoring: TextQueryScoring? = null) = QueryRequest(
+        limit = 3uL, offset = null,
+        query = ScoringQuery.Text(field = field, query = text, scoring = scoring),
+        prefetches = emptyList(), withVector = null, withPayload = null, filter = null, scoreThreshold = null, params = null,
+    )
+
+    /** A text query ranks points by BM25 over a text index created with `scoring`, and is refused on one without it. */
+    @Test
+    fun textQueryRanksByBm25() {
+        val dir = freshDir("text-query")
+        EdgeShard.load(path = dir.absolutePath, config = defaultConfig()).use { shard ->
+            try {
+                shard.update(
+                    operation = UpdateOperation.upsertPoints(
+                        points = listOf("one", "two", "three").mapIndexed { i, word ->
+                            Point(
+                                PointId.NumId((i + 1).toULong()),
+                                Vector.Single(listOf(1.0f, i.toFloat(), 0.0f, 0.0f)),
+                                """{"title":"point $word","plain":"point $word"}""",
+                            )
+                        },
+                    ),
+                )
+                for ((field, scoring) in listOf("title" to TextScoringParams(type = TextScoringType.BM25), "plain" to null)) {
+                    shard.update(
+                        operation = UpdateOperation.createFieldIndexWithParams(
+                            fieldName = field,
+                            params = PayloadIndexParams.Text(config = TextIndexParams(scoring = scoring)),
+                        ),
+                    )
+                }
+
+                // Only "point two" holds "two"; "point" is in every title.
+                val hits = shard.query(request = textQuery("title", "two point"))
+                assertEquals(3, hits.size)
+                assertEquals(2uL, numId(hits.first().id))
+                assertTrue(hits[0].score > hits[1].score)
+
+                val badB = assertThrows<EdgeException> {
+                    shard.query(request = textQuery("title", "two", TextQueryScoring.Bm25(params = Bm25Params(k = null, b = 2.0f))))
+                }
+                assertTrue("b out of range must be refused, got $badB", badB.toString().contains("BM25 b"))
+                val unscored = assertThrows<EdgeException> { shard.query(request = textQuery("plain", "two")) }
+                assertTrue("an unscored text index must be refused, got $unscored", unscored.toString().contains("does not score"))
+            } finally {
+                shard.unload()
+            }
+        }
+    }
+
+    private fun nearest(values: List<Float>, limit: ULong = 1uL) = QueryRequest(
+        limit = limit, offset = null,
+        query = ScoringQuery.Vector(query = Query.Nearest(vector = NamedVector.Dense(values), using = null)),
+        prefetches = emptyList(), withVector = null, withPayload = null, filter = null, scoreThreshold = null, params = null,
+    )
+
+    @Test
+    fun queryBatchAnswersEachQueryInOrder() {
+        val shard = loadWithThreePoints("query-batch")
+        try {
+            val results = shard.queryBatch(
+                request = QueryBatchRequest(queries = listOf(nearest(listOf(0.0f, 0.0f, 1.0f, 0.0f)), nearest(listOf(1.0f, 0.0f, 0.0f, 0.0f)))),
+            )
+            assertEquals(listOf(listOf(3uL), listOf(1uL)), results.map { hits -> hits.map { numId(it.id) } })
+        } finally {
+            try { shard.unload() } catch (_: Exception) {}
+            shard.close()
+        }
+    }
+
+    // ── Coroutine wrappers (Coroutines.kt) ─────────────────────────────────
+
+    /** Drives every `…Async` wrapper once against the real engine. */
+    @Test
+    fun coroutineWrappersEndToEnd() = runBlocking {
+        val dir = freshDir("coroutines")
+        assertThrows<EdgeException> { runBlocking { unpackSnapshotAsync(File(dir, "nope.snapshot").absolutePath, File(dir, "out").absolutePath) } }
+
+        val shard = EdgeShard.createAsync(path = File(dir, "shard").absolutePath, config = defaultConfig())
+        try {
+            shard.updateAsync(
+                operation = UpdateOperation.upsertPoints(
+                    points = listOf(
+                        Point(PointId.NumId(1uL), Vector.Single(listOf(1.0f, 0.0f, 0.0f, 0.0f)), """{"label":"a"}"""),
+                        Point(PointId.NumId(2uL), Vector.Single(listOf(0.0f, 1.0f, 0.0f, 0.0f)), """{"label":"b"}"""),
+                    ),
+                ),
+            )
+            shard.updateAsync(operation = UpdateOperation.createFieldIndex(fieldName = "label", schema = PayloadSchemaType.KEYWORD))
+            shard.flushAsync()
+
+            assertEquals(2uL, shard.countAsync(request = CountRequest(filter = null, exact = true)))
+            val hits = shard.searchAsync(
+                request = SearchRequest(
+                    query = Query.Nearest(vector = NamedVector.Dense(listOf(1.0f, 0.0f, 0.0f, 0.0f)), using = null),
+                    limit = 10uL, offset = null, filter = null, params = null,
+                    withVector = null, withPayload = null, scoreThreshold = null,
+                ),
+            )
+            assertEquals(1uL, numId(hits.first().id))
+            assertEquals(2, shard.queryAsync(request = nearest(listOf(1.0f, 0.0f, 0.0f, 0.0f), limit = 10uL)).size)
+            assertEquals(
+                listOf(listOf(2uL)),
+                shard.queryBatchAsync(request = QueryBatchRequest(queries = listOf(nearest(listOf(0.0f, 1.0f, 0.0f, 0.0f)))))
+                    .map { batch -> batch.map { numId(it.id) } },
+            )
+            assertEquals(
+                2,
+                shard.queryGroupsAsync(
+                    request = GroupRequest(query = nearest(listOf(1.0f, 0.0f, 0.0f, 0.0f), limit = 10uL), groupBy = "label", groups = 10uL, groupSize = 10uL),
+                ).size,
+            )
+            assertEquals(
+                2,
+                shard.scrollAsync(
+                    request = ScrollRequest(offset = null, limit = 10uL, filter = null, withPayload = null, withVector = null, orderBy = null),
+                ).records.size,
+            )
+            assertEquals(
+                1,
+                shard.retrieveAsync(request = RetrieveRequest(pointIds = listOf(PointId.NumId(1uL)), withPayload = null, withVector = null)).size,
+            )
+            assertEquals(2, shard.facetAsync(request = FacetRequest(key = "label", limit = 10uL, exact = true, filter = null)).hits.size)
+
+            shard.setHnswConfigAsync(
+                hnswConfig = HnswIndexConfig(m = 16uL, efConstruct = 100uL, fullScanThreshold = 10000uL, maxIndexingThreads = 1uL, memory = null, payloadM = null),
+            )
+            shard.setVectorHnswConfigAsync(
+                vectorName = "",
+                hnswConfig = HnswIndexConfig(m = 8uL, efConstruct = 64uL, fullScanThreshold = 10000uL, maxIndexingThreads = 1uL, memory = null, payloadM = null),
+            )
+            shard.setOptimizersConfigAsync(
+                optimizers = OptimizersConfig(
+                    deletedThreshold = 0.5, vacuumMinVectorNumber = 100uL, defaultSegmentNumber = 1uL,
+                    maxSegmentSizeKb = null, indexingThresholdKb = 1000uL, preventUnoptimized = null,
+                ),
+            )
+            shard.optimizeAsync()
+            ResourceBudget(cpu = 1u, io = 1u).use { budget -> shard.optimizeWithBudgetAsync(budget = budget) }
+            assertTrue(shard.snapshotManifestAsync().isNotEmpty())
+            assertThrows<EdgeException> { runBlocking { shard.updateFromSnapshotAsync(snapshotPath = File(dir, "nope.snapshot").absolutePath) } }
+
+            shard.clearAsync()
+            assertEquals(0uL, shard.countAsync(request = CountRequest(filter = null, exact = true)))
+        } finally {
+            shard.unloadAsync()
+            shard.close()
+        }
+
+        EdgeShard.loadAsync(path = File(dir, "shard").absolutePath, config = null).use { reopened ->
+            assertEquals(0uL, reopened.info().pointsCount)
+            reopened.unload()
         }
     }
 }

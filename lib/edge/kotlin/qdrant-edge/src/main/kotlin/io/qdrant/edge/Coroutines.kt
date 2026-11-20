@@ -11,7 +11,6 @@ import kotlinx.coroutines.withContext
 // reused verbatim if a JVM-desktop artifact is added later. The generated
 // bindings share this `io.qdrant.edge` package (uniffi.toml), so the domain
 // types below (EdgeShard, SearchRequest, …) need no import.
-// See the qdrant-edge-kotlin-desktop-decision memory / project ADR.
 
 // ── Coroutine wrapper policy — READ BEFORE ADDING OR CHANGING AN OPERATION ────
 // UniFFI generates BLOCKING bindings (the Rust FFI is synchronous). These
@@ -29,9 +28,10 @@ import kotlinx.coroutines.withContext
 //
 // CURRENT CLASSIFICATION (keep the Swift `Concurrency.swift` twin in sync):
 //   WRAPPED
-//     reads         — search, query, queryGroups, scroll, retrieve, facet, count
-//     writes        — update, updateFromSnapshot
-//     maintenance   — optimize (CPU-bound), flush (fsync)
+//     reads         — search, query, queryBatch, queryGroups, scroll, retrieve,
+//                     facet, count
+//     writes        — update, updateFromSnapshot, clear
+//     maintenance   — optimize, optimizeWithBudget (CPU-bound), flush (fsync)
 //     config setters— setHnswConfig, setVectorHnswConfig, setOptimizersConfig
 //                     (each persists to disk)
 //     lifecycle     — unload (fsync), snapshotManifest (reads persisted-file
@@ -42,6 +42,9 @@ import kotlinx.coroutines.withContext
 //     info()   — aggregates in-memory segment counters
 //     config() — returns the in-memory config
 //     path()   — returns the stored path string
+//     Bm25 (constructor, embedQuery, embedDocument) and ResourceBudget(cpu, io)
+//              — not shard operations: they tokenize one string / allocate two
+//              counters in memory
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ── Reads ─────────────────────────────────────────────────────────────────────
@@ -57,6 +60,12 @@ public suspend fun EdgeShard.queryAsync(
     request: QueryRequest,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ): List<ScoredPoint> = withContext(dispatcher) { query(request) }
+
+/** Suspends and runs [EdgeShard.queryBatch] on [dispatcher] (default [Dispatchers.IO]). */
+public suspend fun EdgeShard.queryBatchAsync(
+    request: QueryBatchRequest,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+): List<List<ScoredPoint>> = withContext(dispatcher) { queryBatch(request) }
 
 /** Suspends and runs [EdgeShard.queryGroups] on [dispatcher] (default [Dispatchers.IO]). */
 public suspend fun EdgeShard.queryGroupsAsync(
@@ -113,6 +122,14 @@ public suspend fun EdgeShard.updateFromSnapshotAsync(
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ): Unit = withContext(dispatcher) { updateFromSnapshot(snapshotPath, tmpDir) }
 
+/**
+ * Suspends and runs [EdgeShard.clear] on [dispatcher] (default [Dispatchers.IO]).
+ * It deletes every point, a write that goes through the WAL and the segments.
+ */
+public suspend fun EdgeShard.clearAsync(
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+): Unit = withContext(dispatcher) { clear() }
+
 // ── Maintenance ───────────────────────────────────────────────────────────────
 
 /**
@@ -124,6 +141,16 @@ public suspend fun EdgeShard.updateFromSnapshotAsync(
 public suspend fun EdgeShard.optimizeAsync(
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ): Boolean = withContext(dispatcher) { optimize() }
+
+/**
+ * Suspends and runs [EdgeShard.optimizeWithBudget] on [dispatcher] (default
+ * [Dispatchers.IO]). The budget caps the optimizer's own CPU/IO threads; the
+ * call still blocks until optimization finishes.
+ */
+public suspend fun EdgeShard.optimizeWithBudgetAsync(
+    budget: ResourceBudget,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+): Boolean = withContext(dispatcher) { optimizeWithBudget(budget) }
 
 /** Suspends and runs [EdgeShard.flush] (an fsync) on [dispatcher] (default [Dispatchers.IO]). */
 public suspend fun EdgeShard.flushAsync(

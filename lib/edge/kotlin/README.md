@@ -157,7 +157,7 @@ heavy operations there are optional `suspend` wrappers in
 coroutine (default `Dispatchers.IO`, overridable):
 
 ```kotlin
-import io.qdrant.edge.searchAsync   // also: queryAsync, scrollAsync, retrieveAsync, updateAsync, optimizeAsync
+import io.qdrant.edge.searchAsync   // also: queryAsync, queryBatchAsync, scrollAsync, retrieveAsync, updateAsync, clearAsync, optimizeAsync, optimizeWithBudgetAsync, …
 
 val hits = shard.searchAsync(request)            // suspends, runs on Dispatchers.IO
 val hits = shard.searchAsync(request, myDispatcher)  // or your own pool
@@ -189,10 +189,21 @@ the error category (the field is `reason`, not `message`):
 
 - `EdgeException.ShardClosed` — the shard was unloaded; reopen it via
   `EdgeShard.load`.
+- `EdgeException.ShardLocked` — another live handle (in this or another
+  process) holds the shard directory. Close that handle, or retry later.
+- `EdgeException.Unreadable` — data is stored at the path but will not open
+  (corrupt config, segments or WAL). Never create a new shard over it.
 - `EdgeException.InvalidArgument` — host-supplied input was invalid (bad UUID,
   out-of-range vector size, unsupported config, …); fix the input and retry.
 - `EdgeException.OperationException` — any other engine failure (I/O, missing
   payload index, dimension mismatch, …).
+
+`EdgeShard.load(path, config = null)` answers "is there a shard here?" through
+these exceptions: it returns the shard, throws `Unreadable` when data is present
+but broken, `ShardLocked` when another handle holds it, and
+`OperationException` whose `reason` contains `no segments were loaded` when
+nothing is stored there. A `config` that contradicts the stored segments is
+`InvalidArgument`.
 
 ```kotlin
 try {
@@ -201,6 +212,10 @@ try {
     } // shard disposed here, even if update throws
 } catch (e: EdgeException.ShardClosed) {
     // reopen the shard
+} catch (e: EdgeException.ShardLocked) {
+    // another handle has it open
+} catch (e: EdgeException.Unreadable) {
+    println("Stored data will not open: ${e.reason}")
 } catch (e: EdgeException.InvalidArgument) {
     println("Bad input: ${e.reason}")
 } catch (e: EdgeException.OperationException) {
