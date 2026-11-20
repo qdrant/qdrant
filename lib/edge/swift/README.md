@@ -100,7 +100,7 @@ exists for that release repo's manifest and for CI verification.
 
 > **Note for the Kotlin/Android SDK:** this is a Swift-specific constraint.
 > Maven/Gradle coordinates are location-independent, so the Android SDK publishes
-> its AAR to Maven Central directly from `lib/edge/android/` in this monorepo —
+> its AAR to Maven Central directly from `lib/edge/kotlin/` in this monorepo —
 > no separate repo, no root requirement.
 
 ## Project layout
@@ -165,8 +165,10 @@ let hits = try await shard.searchAsync(request: request)
 ```
 
 Every blocking operation has an `…Async` counterpart (`searchAsync`, `queryAsync`,
-`updateAsync`, `optimizeAsync`, `loadAsync`, `unloadAsync`, …); only the instant
-in-memory getters — `info()`, `config()`, `path()` — do not.
+`queryBatchAsync`, `updateAsync`, `clearAsync`, `optimizeAsync`,
+`optimizeWithBudgetAsync`, `loadAsync`, `unloadAsync`, …); only the instant
+in-memory getters — `info()`, `config()`, `path()` — and the in-memory `Bm25`
+and `ResourceBudget` helpers do not.
 
 The blocking methods stay available if you manage your own executor — e.g. an
 `actor` wrapping the shard. The generated value types (`Point`, `Filter`,
@@ -179,10 +181,20 @@ Fallible calls throw `EdgeError`, a branchable enum so you can react to the
 error category:
 
 - `.ShardClosed` — the shard was unloaded; reopen it via `EdgeShard.load`.
+- `.ShardLocked` — another live handle (in this or another process) holds the
+  shard directory. Unload that handle, or retry later.
+- `.Unreadable(reason)` — data is stored at the path but will not open (corrupt
+  config, segments or WAL). Never create a new shard over it.
 - `.InvalidArgument(reason)` — host-supplied input was invalid (bad UUID,
   out-of-range vector size, unsupported config, …); fix the input and retry.
 - `.OperationError(reason)` — any other engine failure (I/O, missing payload
   index, dimension mismatch, …).
+
+`EdgeShard.load(path:config: nil)` answers "is there a shard here?" through
+these errors: it returns the shard, throws `.Unreadable` when data is present
+but broken, `.ShardLocked` when another handle holds it, and `.OperationError`
+whose reason contains `no segments were loaded` when nothing is stored there.
+A `config` that contradicts the stored segments is `.InvalidArgument`.
 
 (The cases are PascalCase: UniFFI does not lower-case the variants of an
 `Error`-typed enum the way it does for a plain `Enum`.)
@@ -193,6 +205,10 @@ do {
     try shard.update(operation: upsert)
 } catch EdgeError.ShardClosed {
     // reopen the shard
+} catch EdgeError.ShardLocked {
+    // another handle has it open
+} catch let EdgeError.Unreadable(reason) {
+    print("Stored data will not open: \(reason)")
 } catch let EdgeError.InvalidArgument(reason) {
     print("Bad input: \(reason)")
 } catch let error as EdgeError {

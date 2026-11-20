@@ -19,9 +19,10 @@ import Foundation
 //
 // CURRENT CLASSIFICATION (keep the Kotlin `Coroutines.kt` twin in sync):
 //   WRAPPED
-//     reads          — search, query, queryGroups, scroll, retrieve, facet, count
-//     writes         — update, updateFromSnapshot
-//     maintenance    — optimize (CPU-bound), flush (fsync)
+//     reads          — search, query, queryBatch, queryGroups, scroll, retrieve,
+//                      facet, count
+//     writes         — update, updateFromSnapshot, clear
+//     maintenance    — optimize, optimizeWithBudget (CPU-bound), flush (fsync)
 //     config setters — setHnswConfig, setVectorHnswConfig, setOptimizersConfig
 //                      (each persists to disk)
 //     lifecycle      — unload (fsync), snapshotManifest (reads persisted-file
@@ -32,6 +33,9 @@ import Foundation
 //     info()   — aggregates in-memory segment counters
 //     config() — returns the in-memory config
 //     path()   — returns the stored path string
+//     Bm25 (init, embedQuery, embedDocument) and ResourceBudget(cpu:io:) —
+//              not shard operations: they tokenize one string / allocate two
+//              counters in memory
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Bounded executor for blocking EdgeShard work. Concurrency is capped at the
@@ -87,6 +91,11 @@ public extension EdgeShardProtocol {
         try await runBlocking { try self.query(request: request) }
     }
 
+    /// Runs ``queryBatch(request:)`` on the bounded background queue.
+    func queryBatchAsync(request: QueryBatchRequest) async throws -> [[ScoredPoint]] {
+        try await runBlocking { try self.queryBatch(request: request) }
+    }
+
     /// Runs ``queryGroups(request:)`` on the bounded background queue.
     func queryGroupsAsync(request: GroupRequest) async throws -> [Group] {
         try await runBlocking { try self.queryGroups(request: request) }
@@ -127,6 +136,12 @@ public extension EdgeShardProtocol {
     func updateFromSnapshotAsync(snapshotPath: String, tmpDir: String? = nil) async throws {
         try await runBlocking { try self.updateFromSnapshot(snapshotPath: snapshotPath, tmpDir: tmpDir) }
     }
+
+    /// Runs ``clear()`` on the bounded background queue — it deletes every
+    /// point, a write that goes through the WAL and the segments.
+    func clearAsync() async throws {
+        try await runBlocking { try self.clear() }
+    }
 }
 
 // MARK: - Maintenance
@@ -136,6 +151,13 @@ public extension EdgeShardProtocol {
     /// index is CPU-bound and can run for a long time — the top call to offload.
     func optimizeAsync() async throws -> Bool {
         try await runBlocking { try self.optimize() }
+    }
+
+    /// Runs ``optimizeWithBudget(budget:)`` on the bounded background queue.
+    /// The budget caps the optimizer's own CPU/IO threads; this call still
+    /// blocks until optimization finishes.
+    func optimizeWithBudgetAsync(budget: ResourceBudget) async throws -> Bool {
+        try await runBlocking { try self.optimizeWithBudget(budget: budget) }
     }
 
     /// Runs ``flush()`` (an fsync) on the bounded background queue.

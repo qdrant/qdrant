@@ -1153,19 +1153,26 @@ final class QdrantEdgeTests: XCTestCase {
 
     // MARK: - testCreateSucceedsOnFreshDirAndFailsOnOccupied  (gap 10)
 
-    /// `EdgeShard.create` succeeds on a fresh dir but — unlike `load` — fails
-    /// with a catchable `EdgeError.OperationError` on an already-initialized dir.
+    /// `EdgeShard.create` succeeds on a fresh dir but — unlike `load` — refuses
+    /// an occupied one: `ShardLocked` while another handle holds it, and a
+    /// catchable `EdgeError.OperationError` once that handle is unloaded.
     func testCreateSucceedsOnFreshDirAndFailsOnOccupied() throws {
         let shardURL = testDir.appendingPathComponent("create-fresh")
         try FileManager.default.createDirectory(at: shardURL, withIntermediateDirectories: true)
 
         let shard = try EdgeShard.create(path: shardURL.path, config: makeConfig())
-        defer { try? shard.unload() }
         try shard.update(operation: try UpdateOperation.upsertPoints(points: [
             Point(id: .numId(value: 1), vector: .single(values: [1.0, 0.0, 0.0, 0.0]), payload: nil),
         ]))
         XCTAssertEqual(try shard.count(request: CountRequest(filter: nil, exact: true)), 1, "create() then upsert should count 1")
 
+        XCTAssertThrowsError(try EdgeShard.create(path: shardURL.path, config: makeConfig())) { error in
+            guard case EdgeError.ShardLocked = error else {
+                return XCTFail("create() on a held dir should throw ShardLocked, got \(error)")
+            }
+        }
+
+        try shard.unload()
         XCTAssertThrowsError(try EdgeShard.create(path: shardURL.path, config: makeConfig())) { error in
             guard case EdgeError.OperationError = error else {
                 return XCTFail("create() on an occupied dir should throw OperationError, got \(error)")
@@ -1889,6 +1896,285 @@ final class QdrantEdgeTests: XCTestCase {
         XCTAssertEqual(try shard.count(request: CountRequest(filter: nil, exact: true)), 0, "an empty shard counts zero points")
     }
 
+    // MARK: - Edge 0.9 surface
+    //
+    // What load reports about a path (no shard / opens / Unreadable /
+    // ShardLocked), clear(), the BM25 embedder, optimization under a shared
+    // ResourceBudget, BM25 text queries over a scored text index, and
+    // queryBatch. Mirrors the Dart SDK's sdk_gaps_test and rust_parity_test.
+
+    /// Creates a persisted shard at `url` holding points 1...n, then unloads it
+    /// so the directory lock is free and the segments are on disk.
+    private func writePersistedShard(at url: URL, count n: UInt64 = 1) throws {
+        let shard = try EdgeShard.load(path: url.path, config: makeConfig())
+        try shard.update(operation: try UpdateOperation.upsertPoints(points: (1...n).map {
+            Point(id: .numId(value: $0), vector: .single(values: [Float($0), 0.0, 0.0, 0.0]), payload: nil)
+        }))
+        try shard.flush()
+        try shard.unload()
+    }
+
+    /// Asserts that `body` throws the plain `OperationError` load uses for
+    /// "nothing is stored here".
+    private func assertNoShard(_ body: @autoclosure () throws -> EdgeShard, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try body(), file: file, line: line) { error in
+            guard case let EdgeError.OperationError(reason) = error else {
+                return XCTFail("expected OperationError, got \(error)", file: file, line: line)
+            }
+            XCTAssertTrue(reason.contains("no segments were loaded"), "unexpected reason: \(reason)", file: file, line: line)
+        }
+    }
+
+    func testLoadWithoutConfigOnEmptyDirIsNoShard() throws {
+        assertNoShard(try EdgeShard.load(path: testDir.path, config: nil))
+    }
+
+    func testLoadWithoutConfigIgnoresUnrelatedFiles() throws {
+        try "not ours".write(to: testDir.appendingPathComponent("hello.txt"), atomically: true, encoding: .utf8)
+        assertNoShard(try EdgeShard.load(path: testDir.path, config: nil))
+    }
+
+    /// load refuses a path that does not exist; create makes it.
+    func testLoadRefusesAbsentPathCreateMakesIt() throws {
+        let path = testDir.appendingPathComponent("nested/store").path
+        XCTAssertThrowsError(try EdgeShard.load(path: path, config: nil)) { error in
+            guard case EdgeError.OperationError = error else {
+                return XCTFail("expected OperationError, got \(error)")
+            }
+        }
+        let shard = try EdgeShard.create(path: path, config: makeConfig())
+        try shard.unload()
+    }
+
+    /// A shard whose edge_config.json was deleted still opens from its
+    /// segments, with its data.
+    func testLoadOpensShardWhoseConfigWasDeleted() throws {
+        try writePersistedShard(at: testDir)
+        let configURL = testDir.appendingPathComponent("edge_config.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: configURL.path), "load must have written edge_config.json")
+        try FileManager.default.removeItem(at: configURL)
+
+        let shard = try EdgeShard.load(path: testDir.path, config: nil)
+        defer { try? shard.unload() }
+        XCTAssertEqual(try shard.info().pointsCount, 1)
+    }
+
+    func testLoadOfCorruptConfigIsUnreadable() throws {
+        try writePersistedShard(at: testDir)
+        try "{ not valid".write(to: testDir.appendingPathComponent("edge_config.json"), atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try EdgeShard.load(path: testDir.path, config: nil)) { error in
+            guard case let EdgeError.Unreadable(reason) = error else {
+                return XCTFail("expected Unreadable, got \(error)")
+            }
+            XCTAssertFalse(reason.isEmpty, "Unreadable must carry a reason")
+        }
+    }
+
+    func testSecondLoadOfHeldShardIsShardLocked() throws {
+        let first = try EdgeShard.load(path: testDir.path, config: makeConfig())
+        try first.update(operation: try UpdateOperation.upsertPoints(points: [
+            Point(id: .numId(value: 1), vector: .single(values: [1.0, 0.0, 0.0, 0.0]), payload: nil),
+        ]))
+        XCTAssertThrowsError(try EdgeShard.load(path: testDir.path, config: nil)) { error in
+            guard case EdgeError.ShardLocked = error else {
+                return XCTFail("expected ShardLocked, got \(error)")
+            }
+        }
+        try first.unload()
+
+        // Once the holder lets go, the shard opens normally.
+        let second = try EdgeShard.load(path: testDir.path, config: nil)
+        defer { try? second.unload() }
+        XCTAssertEqual(try second.info().pointsCount, 1)
+    }
+
+    private func makeWalLessConfig() -> EdgeConfig {
+        var config = makeConfig()
+        config.walEnabled = false
+        return config
+    }
+
+    func testSecondLoadOfHeldWalLessShardIsShardLocked() throws {
+        let first = try EdgeShard.create(path: testDir.path, config: makeWalLessConfig())
+        defer { try? first.unload() }
+        XCTAssertEqual(try first.config().walEnabled, false)
+        XCTAssertThrowsError(try EdgeShard.load(path: testDir.path, config: nil)) { error in
+            guard case EdgeError.ShardLocked = error else {
+                return XCTFail("expected ShardLocked, got \(error)")
+            }
+        }
+    }
+
+    /// The engine used to number a fresh WAL below the stored versions here
+    /// and silently skip the delete.
+    func testWalLessShardWhoseConfigWasDeletedKeepsApplyingUpdates() throws {
+        let first = try EdgeShard.create(path: testDir.path, config: makeWalLessConfig())
+        try first.update(operation: try UpdateOperation.upsertPoints(points: [
+            Point(id: .numId(value: 1), vector: .single(values: [1.0, 0.0, 0.0, 0.0]), payload: nil),
+            Point(id: .numId(value: 2), vector: .single(values: [0.0, 1.0, 0.0, 0.0]), payload: nil),
+        ]))
+        try first.unload()
+        try FileManager.default.removeItem(at: testDir.appendingPathComponent("edge_config.json"))
+
+        let second = try EdgeShard.load(path: testDir.path, config: nil)
+        defer { try? second.unload() }
+        try second.update(operation: try UpdateOperation.deletePoints(pointIds: [.numId(value: 2)]))
+        XCTAssertEqual(try second.info().pointsCount, 1)
+    }
+
+    func testClearEmptiesShardKeepsItWritableAndPersists() throws {
+        let shard = try loadWithThreePoints("clear")
+        let shardPath = try shard.path()
+        XCTAssertEqual(try shard.count(request: CountRequest(filter: nil, exact: true)), 3)
+
+        try shard.clear()
+        XCTAssertEqual(try shard.count(request: CountRequest(filter: nil, exact: true)), 0)
+
+        try shard.update(operation: try UpdateOperation.upsertPoints(points: [
+            Point(id: .numId(value: 4), vector: .single(values: [1.0, 1.0, 0.0, 0.0]), payload: nil),
+        ]))
+        XCTAssertEqual(try shard.count(request: CountRequest(filter: nil, exact: true)), 1, "the shard stays writable after clear()")
+
+        try shard.clear()
+        try shard.flush()
+        try shard.unload()
+
+        let reopened = try EdgeShard.load(path: shardPath, config: nil)
+        defer { try? reopened.unload() }
+        XCTAssertEqual(try reopened.info().pointsCount, 0, "the empty state survives a reload")
+    }
+
+    func testBm25QueryTokenIsOneOfTheDocumentTokens() throws {
+        let bm25 = try Bm25(config: nil)
+        let doc = bm25.embedDocument(text: "the quick brown fox jumps")
+        let query = bm25.embedQuery(text: "fox fox")
+        XCTAssertEqual(doc.indices.count, doc.values.count)
+        XCTAssertEqual(query.indices.count, 1)
+        XCTAssertEqual(query.values, [1.0])
+        XCTAssertTrue(doc.indices.contains(query.indices[0]))
+    }
+
+    func testBm25ConfigReachesTheModel() throws {
+        let english = try Bm25(config: Bm25Config(language: "english"))
+        XCTAssertEqual(english.embedQuery(text: "running").indices, english.embedQuery(text: "runs").indices)
+    }
+
+    func testBm25InvalidConfigIsInvalidArgument() {
+        for config in [Bm25Config(language: "klingon"), Bm25Config(k: .nan)] {
+            XCTAssertThrowsError(try Bm25(config: config)) { error in
+                guard case EdgeError.InvalidArgument = error else {
+                    return XCTFail("expected InvalidArgument for \(config), got \(error)")
+                }
+            }
+        }
+    }
+
+    /// BM25 embeddings in an IDF sparse field rank the best match first.
+    func testBm25EmbeddingsSearchAnIdfSparseField() throws {
+        let config = EdgeConfig(vectorData: [:], sparseVectorData: ["bm25": SparseVectorDataConfig(modifier: .idf)])
+        let shard = try EdgeShard.load(path: testDir.path, config: config)
+        defer { try? shard.unload() }
+
+        let bm25 = try Bm25(config: Bm25Config(language: "english"))
+        let docs: [(UInt64, String)] = [
+            (1, "The cat sat on the mat"),
+            (2, "Cats are chasing cats around the garden"),
+            (3, "A dog barked at the mailman"),
+        ]
+        try shard.update(operation: try UpdateOperation.upsertPoints(points: docs.map { id, text in
+            Point(id: .numId(value: id), vector: .named(map: ["bm25": .sparse(vector: bm25.embedDocument(text: text))]), payload: nil)
+        }))
+
+        let hits = try shard.search(request: SearchRequest(
+            query: .nearest(vector: .sparse(vector: bm25.embedQuery(text: "cats")), using: "bm25"),
+            limit: 10, offset: nil, filter: nil, params: nil,
+            withVector: nil, withPayload: nil, scoreThreshold: nil
+        ))
+        XCTAssertEqual(hits.map(\.id), [.numId(value: 2), .numId(value: 1)])
+    }
+
+    func testOneBudgetSharedByTwoShardsOptimizesBoth() throws {
+        let budget = try ResourceBudget(cpu: 1, io: 1)
+        for name in ["budget-a", "budget-b"] {
+            let shard = try loadWithThreePoints(name)
+            defer { try? shard.unload() }
+            _ = try shard.optimizeWithBudget(budget: budget)
+            XCTAssertEqual(try shard.count(request: CountRequest(filter: nil, exact: true)), 3)
+        }
+    }
+
+    func testZeroResourceBudgetIsInvalidArgument() {
+        for (cpu, io) in [(UInt32(0), UInt32(1)), (1, 0)] {
+            XCTAssertThrowsError(try ResourceBudget(cpu: cpu, io: io)) { error in
+                guard case EdgeError.InvalidArgument = error else {
+                    return XCTFail("expected InvalidArgument for cpu=\(cpu) io=\(io), got \(error)")
+                }
+            }
+        }
+    }
+
+    private func textQuery(_ field: String, _ text: String, scoring: TextQueryScoring? = nil) -> QueryRequest {
+        QueryRequest(
+            limit: 3, offset: nil,
+            query: .text(field: field, query: text, scoring: scoring),
+            prefetches: [], withVector: nil, withPayload: nil, filter: nil, scoreThreshold: nil, params: nil
+        )
+    }
+
+    /// A text query ranks points by BM25 over a text index created with
+    /// `scoring`, and is refused on one created without it.
+    func testTextQueryRanksByBm25() throws {
+        let shard = try EdgeShard.load(path: testDir.path, config: makeConfig())
+        defer { try? shard.unload() }
+        try shard.update(operation: try UpdateOperation.upsertPoints(points: [
+            Point(id: .numId(value: 1), vector: .single(values: [1.0, 0.0, 0.0, 0.0]),
+                  payload: "{\"title\": \"point one\", \"plain\": \"point one\"}"),
+            Point(id: .numId(value: 2), vector: .single(values: [0.0, 1.0, 0.0, 0.0]),
+                  payload: "{\"title\": \"point two\", \"plain\": \"point two\"}"),
+            Point(id: .numId(value: 3), vector: .single(values: [0.0, 0.0, 1.0, 0.0]),
+                  payload: "{\"title\": \"point three\", \"plain\": \"point three\"}"),
+        ]))
+        let indexes: [(String, TextScoringParams?)] = [("title", TextScoringParams(type: .bm25)), ("plain", nil)]
+        for (field, scoring) in indexes {
+            try shard.update(operation: try UpdateOperation.createFieldIndexWithParams(
+                fieldName: field, params: .text(config: TextIndexParams(scoring: scoring))
+            ))
+        }
+
+        // Only "point two" holds "two"; "point" is in every title.
+        let hits = try shard.query(request: textQuery("title", "two point"))
+        XCTAssertEqual(hits.count, 3)
+        XCTAssertEqual(hits.first?.id, .numId(value: 2))
+        XCTAssertGreaterThan(hits[0].score, hits[1].score)
+
+        XCTAssertThrowsError(try shard.query(request: textQuery(
+            "title", "two", scoring: .bm25(params: Bm25Params(k: nil, b: 2.0))
+        ))) { error in
+            XCTAssertTrue("\(error)".contains("BM25 b"), "b out of range must be refused, got \(error)")
+        }
+        XCTAssertThrowsError(try shard.query(request: textQuery("plain", "two"))) { error in
+            XCTAssertTrue("\(error)".contains("does not score"), "an unscored text index must be refused, got \(error)")
+        }
+    }
+
+    func testQueryBatchAnswersEachQueryInOrder() throws {
+        let shard = try loadWithThreePoints("query-batch")
+        defer { try? shard.unload() }
+        let nearest = { (values: [Float]) in
+            QueryRequest(
+                limit: 1, offset: nil,
+                query: .vector(query: .nearest(vector: .dense(values: values), using: nil)),
+                prefetches: [], withVector: nil, withPayload: nil, filter: nil, scoreThreshold: nil, params: nil
+            )
+        }
+        let results = try shard.queryBatch(request: QueryBatchRequest(queries: [
+            nearest([0.0, 0.0, 1.0, 0.0]),
+            nearest([1.0, 0.0, 0.0, 0.0]),
+        ]))
+        XCTAssertEqual(results.map { $0.map(\.id) }, [[.numId(value: 3)], [.numId(value: 1)]])
+    }
+
     // MARK: - Async wrappers (Concurrency.swift)
 
     /// Exercises the async layer end-to-end through the shared `runBlocking`
@@ -2035,5 +2321,29 @@ final class QdrantEdgeTests: XCTestCase {
 
         XCTAssertEqual(counts.count, 32, "all 32 concurrent searchAsync calls should complete")
         XCTAssertTrue(counts.allSatisfy { $0 == 3 }, "each concurrent search should see all 3 points")
+    }
+
+    /// The async wrappers added with Edge 0.9: queryBatchAsync, clearAsync and
+    /// optimizeWithBudgetAsync.
+    func testAsyncEdge09Wrappers() async throws {
+        let shard = try loadWithThreePoints("async-09")
+        defer { try? shard.unload() }
+
+        let batch = try await shard.queryBatchAsync(request: QueryBatchRequest(queries: [
+            QueryRequest(
+                limit: 1, offset: nil,
+                query: .vector(query: .nearest(vector: .dense(values: [0.0, 1.0, 0.0, 0.0]), using: nil)),
+                prefetches: [], withVector: nil, withPayload: nil, filter: nil, scoreThreshold: nil, params: nil
+            ),
+        ]))
+        XCTAssertEqual(batch.map { $0.map(\.id) }, [[.numId(value: 2)]])
+
+        _ = try await shard.optimizeWithBudgetAsync(budget: try ResourceBudget(cpu: 1, io: 1))
+        let before = try await shard.countAsync(request: CountRequest(filter: nil, exact: true))
+        XCTAssertEqual(before, 3)
+
+        try await shard.clearAsync()
+        let after = try await shard.countAsync(request: CountRequest(filter: nil, exact: true))
+        XCTAssertEqual(after, 0)
     }
 }
