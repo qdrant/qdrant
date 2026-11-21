@@ -2,7 +2,9 @@ use blobstore::BlobstoreReader;
 use common::universal_io::UniversalRead;
 
 use crate::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
+use crate::vector_storage::sparse::sparse_blobs::SparseBlobs;
 use crate::vector_storage::sparse::stored_sparse_vectors::StoredSparseVector;
+use crate::vector_storage::sparse::stored_sparse_vectors_f16::StoredSparseVectorF16;
 
 mod lifecycle;
 mod live_reload;
@@ -10,7 +12,11 @@ mod read_ops;
 
 #[derive(Debug)]
 pub struct ReadOnlySparseVectorStorage<S: UniversalRead> {
-    storage: BlobstoreReader<StoredSparseVector, S>,
+    /// Stored vectors, in the format of the storage's datatype
+    storage: SparseBlobs<
+        BlobstoreReader<StoredSparseVector, S>,
+        BlobstoreReader<StoredSparseVectorF16, S>,
+    >,
     /// Flags marking deleted vectors, since storage is append-only.
     deleted: InMemoryBitvecFlags,
     next_point_offset: usize,
@@ -30,10 +36,10 @@ mod tests {
     use crate::common::live_reload::LiveReload;
     use crate::data_types::named_vectors::CowVector;
     use crate::data_types::vectors::VectorRef;
-    use crate::vector_storage::sparse::SPARSE_VECTOR_DISTANCE;
     use crate::vector_storage::sparse::mmap_sparse_vector_storage::{
         DELETED_DIRNAME, MmapSparseVectorStorage, STORAGE_DIRNAME,
     };
+    use crate::vector_storage::sparse::{SPARSE_VECTOR_DISTANCE, SparseStorageDatatype};
     use crate::vector_storage::{VectorStorage, VectorStorageRead};
 
     /// Write sparse vectors (deleting some) through the writable mmap storage,
@@ -58,7 +64,9 @@ mod tests {
 
         let mut deleted_ids = Vec::new();
         {
-            let mut storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+            let mut storage =
+                MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+                    .unwrap();
             for (id, vector) in sparse_vectors.iter().enumerate() {
                 storage
                     .insert_vector(id as PointOffsetType, VectorRef::from(vector))
@@ -71,9 +79,13 @@ mod tests {
             storage.flusher()().unwrap();
         }
 
-        let storage =
-            ReadOnlySparseVectorStorage::<MmapFile>::open(&MmapFs, dir.path(), Populate::No)
-                .unwrap();
+        let storage = ReadOnlySparseVectorStorage::<MmapFile>::open(
+            &MmapFs,
+            dir.path(),
+            SparseStorageDatatype::Float32,
+            Populate::No,
+        )
+        .unwrap();
 
         assert_eq!(storage.total_vector_count(), POINT_COUNT as usize);
         assert_eq!(storage.distance(), SPARSE_VECTOR_DISTANCE);
@@ -131,7 +143,9 @@ mod tests {
             .collect();
 
         {
-            let mut storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+            let mut storage =
+                MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+                    .unwrap();
             for (id, vector) in sparse_vectors.iter().enumerate() {
                 storage
                     .insert_vector(id as PointOffsetType, VectorRef::from(vector))
@@ -143,8 +157,13 @@ mod tests {
         // Same order as the segment open path: snapshot, then preopen, then open.
         let mut cached_fs = CachedFs::new(MmapFs, dir.path()).unwrap();
         cached_fs.cache_file_info().unwrap();
-        ReadOnlySparseVectorStorage::<MmapFile>::preopen(&cached_fs, dir.path(), Populate::No)
-            .unwrap();
+        ReadOnlySparseVectorStorage::<MmapFile>::preopen(
+            &cached_fs,
+            dir.path(),
+            SparseStorageDatatype::Float32,
+            Populate::No,
+        )
+        .unwrap();
         futures::executor::block_on(cached_fs.wait_all());
 
         // Everything `open` reads must now come from the prefetch pool.
@@ -152,9 +171,13 @@ mod tests {
             fs_err::remove_dir_all(dir.path().join(dir_name)).unwrap();
         }
 
-        let storage =
-            ReadOnlySparseVectorStorage::<MmapFile>::open(&cached_fs, dir.path(), Populate::No)
-                .unwrap();
+        let storage = ReadOnlySparseVectorStorage::<MmapFile>::open(
+            &cached_fs,
+            dir.path(),
+            SparseStorageDatatype::Float32,
+            Populate::No,
+        )
+        .unwrap();
 
         assert_eq!(storage.total_vector_count(), POINT_COUNT as usize);
         match storage.get_vector::<Random>(7) {
@@ -197,7 +220,9 @@ mod tests {
         let first: Vec<SparseVector> = (0..150).map(make).collect();
         let second: Vec<SparseVector> = (150..250).map(make).collect();
 
-        let mut writer = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+        let mut writer =
+            MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+                .unwrap();
         for (id, vector) in first.iter().enumerate() {
             writer
                 .insert_vector(id as PointOffsetType, VectorRef::from(vector))
@@ -205,9 +230,13 @@ mod tests {
         }
         writer.flusher()().unwrap();
 
-        let mut reader =
-            ReadOnlySparseVectorStorage::<MmapFile>::open(&MmapFs, dir.path(), Populate::No)
-                .unwrap();
+        let mut reader = ReadOnlySparseVectorStorage::<MmapFile>::open(
+            &MmapFs,
+            dir.path(),
+            SparseStorageDatatype::Float32,
+            Populate::No,
+        )
+        .unwrap();
         assert_eq!(reader.total_vector_count(), first.len());
 
         for (offset, vector) in second.iter().enumerate() {
@@ -272,13 +301,19 @@ mod tests {
             }
         }
 
-        let mut writer = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+        let mut writer =
+            MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+                .unwrap();
         writer.insert_vector(0, VectorRef::from(&make(0))).unwrap();
         writer.flusher()().unwrap();
 
-        let mut reader =
-            ReadOnlySparseVectorStorage::<MmapFile>::open(&MmapFs, dir.path(), Populate::No)
-                .unwrap();
+        let mut reader = ReadOnlySparseVectorStorage::<MmapFile>::open(
+            &MmapFs,
+            dir.path(),
+            SparseStorageDatatype::Float32,
+            Populate::No,
+        )
+        .unwrap();
 
         writer.insert_vector(1, VectorRef::from(&make(1))).unwrap();
         writer.delete_vector(1).unwrap();
@@ -295,5 +330,74 @@ mod tests {
             .unwrap();
 
         assert!(reader.is_deleted_vector(1));
+    }
+
+    /// A float16 storage reopened read-only reports its datatype, returns the
+    /// f16-rounded values, and hands out the same raw bytes as the writer.
+    #[test]
+    fn read_only_float16_round_trip() {
+        const POINT_COUNT: PointOffsetType = 100;
+
+        let dir = Builder::new().prefix("ro_sparse_f16").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        let vectors: Vec<SparseVector> = (0..POINT_COUNT)
+            .map(|id| SparseVector {
+                indices: vec![1, 5, 9],
+                values: vec![id as f32 + 0.1, id as f32 + 0.2, id as f32 + 0.3],
+            })
+            .collect();
+
+        let mut writer =
+            MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float16)
+                .unwrap();
+        for (id, vector) in vectors.iter().enumerate() {
+            writer
+                .insert_vector(id as PointOffsetType, VectorRef::from(vector))
+                .unwrap();
+        }
+        writer.flusher()().unwrap();
+
+        let storage = ReadOnlySparseVectorStorage::<MmapFile>::open(
+            &MmapFs,
+            dir.path(),
+            SparseStorageDatatype::Float16,
+            Populate::No,
+        )
+        .unwrap();
+        assert_eq!(
+            storage.datatype(),
+            crate::types::VectorStorageDatatype::Float16
+        );
+        assert_eq!(storage.total_vector_count(), POINT_COUNT as usize);
+
+        for (id, vector) in vectors.iter().enumerate() {
+            let id = id as PointOffsetType;
+            match storage.get_vector::<Random>(id) {
+                CowVector::Sparse(got) => {
+                    let rounded: Vec<f32> = vector
+                        .values
+                        .iter()
+                        .map(|&v| half::f16::from_f32(v).to_f32())
+                        .collect();
+                    assert_eq!(got.indices, vector.indices);
+                    assert_eq!(got.values, rounded);
+                }
+                CowVector::Dense(_) | CowVector::MultiDense(_) => {
+                    panic!("expected sparse vector for point {id}")
+                }
+            }
+        }
+
+        let keys = || (0..POINT_COUNT).map(|id| (id, id));
+        let mut writer_bytes = Vec::new();
+        writer
+            .read_vector_bytes::<Random, _>(keys(), |_, _, bytes| writer_bytes.push(bytes))
+            .unwrap();
+        let mut reader_bytes = Vec::new();
+        storage
+            .read_vector_bytes::<Random, _>(keys(), |_, _, bytes| reader_bytes.push(bytes))
+            .unwrap();
+        assert_eq!(reader_bytes, writer_bytes);
     }
 }

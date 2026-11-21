@@ -13,6 +13,7 @@ use crate::id_tracker::IdTrackerRead;
 use crate::index::hnsw_index::point_scorer::BatchFilteredSearcher;
 use crate::segment_constructor::batched_reader::merge_from_single_source;
 use crate::vector_storage::query::RecoQuery;
+use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use crate::vector_storage::sparse::volatile_sparse_vector_storage::new_volatile_sparse_vector_storage;
 use crate::vector_storage::{DEFAULT_STOPPED, VectorStorage, VectorStorageEnum, VectorStorageRead};
@@ -253,36 +254,46 @@ fn do_test_persistence(open: impl Fn(&Path) -> VectorStorageEnum) {
 #[test]
 fn test_delete_points_in_mmap_sparse_vector_storage() {
     let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
-    let mut storage =
-        VectorStorageEnum::SparseMmap(MmapSparseVectorStorage::open_or_create(dir.path()).unwrap());
+    let mut storage = VectorStorageEnum::SparseMmap(
+        MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+            .unwrap(),
+    );
     do_test_delete_points(&mut storage);
 
     storage.flusher()().unwrap();
 
     drop(storage);
 
-    let _storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+    let _storage =
+        MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+            .unwrap();
 }
 
 #[test]
 fn test_update_from_delete_points_mmap_sparse_vector_storage() {
     let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
 
-    let mut storage =
-        VectorStorageEnum::SparseMmap(MmapSparseVectorStorage::open_or_create(dir.path()).unwrap());
+    let mut storage = VectorStorageEnum::SparseMmap(
+        MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+            .unwrap(),
+    );
 
     do_test_update_from_delete_points(&mut storage);
     storage.flusher()().unwrap();
 
     drop(storage);
 
-    let _storage =
-        VectorStorageEnum::SparseMmap(MmapSparseVectorStorage::open_or_create(dir.path()).unwrap());
+    let _storage = VectorStorageEnum::SparseMmap(
+        MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+            .unwrap(),
+    );
 }
 
 #[test]
 fn test_persistence_in_mmap_sparse_vector_storage() {
     do_test_persistence(|path| {
-        VectorStorageEnum::SparseMmap(MmapSparseVectorStorage::open_or_create(path).unwrap())
+        VectorStorageEnum::SparseMmap(
+            MmapSparseVectorStorage::open_or_create(path, SparseStorageDatatype::Float32).unwrap(),
+        )
     });
 }

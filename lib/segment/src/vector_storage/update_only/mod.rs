@@ -22,6 +22,7 @@ use crate::data_types::vectors::{
 use crate::types::{VectorDataConfig, VectorStorageDatatype, VectorStorageType};
 use crate::vector_storage::dense::update_only::UpdateOnlyDenseVectorStorage;
 use crate::vector_storage::multi_dense::update_only::UpdateOnlyMultiDenseVectorStorage;
+use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::update_only::UpdateOnlySparseVectorStorage;
 use crate::vector_storage::turbo::multi_turbo::update_only::UpdateOnlyMultiTurboVectorStorage;
 use crate::vector_storage::turbo::tq_bits;
@@ -156,7 +157,9 @@ impl<S: UniversalAppend + 'static> UpdateOnlyVectorStorage<S> {
         path: &Path,
     ) -> OperationResult<Self> {
         Ok(Self::Sparse(Box::new(UpdateOnlySparseVectorStorage::open(
-            fs, path,
+            fs,
+            path,
+            SparseStorageDatatype::Float32,
         )?)))
     }
 
