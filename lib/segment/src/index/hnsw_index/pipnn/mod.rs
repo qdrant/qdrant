@@ -65,7 +65,8 @@
 //! Level 0 holds every point and reaches the peak, and the order of the levels hardly matters
 //! for it: each level above has about `1/m` of the points of the one below. From the bottom up,
 //! nothing else is held at the peak; top down, the upper levels' links would be. Per point, at
-//! level 0 with `m = 16` (32 links) and the default parameters:
+//! level 0 with `m = 16` (32 links) and the parameters of the `high` effort (leaf k 4,
+//! reservoir factor 2, fanout `[10, 3]`):
 //!
 //! | Buffer | Bytes per point | When |
 //! |---|---|---|
@@ -79,7 +80,9 @@
 //! | Backlinks, sorted | 8 per link | Backlinks, after the reservoirs are freed |
 //!
 //! That's a peak of about 0.9 GB at 1M points, during the leaf k-NN of level 0, on top of the
-//! vectors. The reservoir factor of 4 of the `high` effort doubles the reservoirs, to about 1.5 GB.
+//! vectors. The reservoir factor of 3 of the `xhigh` effort adds half of the reservoirs, about
+//! 0.3 GB, and its fanout `[15, 3]` puts each point in about 45 leaves. The fanout `[7, 2]` of
+//! the `medium` effort puts it in about 14.
 
 mod backlinks;
 mod duplicates;
