@@ -1,3 +1,4 @@
+pub mod source_rank;
 pub mod tagged_from;
 
 use std::fmt::Debug;
