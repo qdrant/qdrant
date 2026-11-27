@@ -1,4 +1,5 @@
 pub mod ahead_clocks;
+pub mod source_rank;
 pub mod tagged_from;
 
 use std::fmt::Debug;
@@ -558,6 +559,8 @@ mod tests {
     use crate::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
     use crate::shards::local_shard::clock_map::{ClockMap, RecoveryPoint};
     use crate::shards::replica_set::clock_set::ClockSet;
+    use crate::shards::shard::PeerId;
+    use crate::wal_delta::source_rank::{SourceRank, SourceRankFailure};
 
     fn fixture_empty_wal() -> (RecoverableWal, TempDir) {
         let dir = Builder::new().prefix("wal_test").tempdir().unwrap();
@@ -1921,6 +1924,75 @@ mod tests {
         };
 
         assert_eq!(wal.wal_delta_bounds().await, expected);
+    }
+
+    /// The source rank runs the clock checks of `resolve_wal_delta`: a source that fails them fails
+    /// to resolve with the same error. A covering source can still fail while scanning the WAL.
+    #[tokio::test]
+    async fn test_source_rank_agrees_with_resolve_wal_delta() {
+        const RECOVERING_PEER: PeerId = 2;
+
+        let (wal, _wal_dir) = fixture_empty_wal();
+
+        // Ticks 1 and 2, an untagged record, ticks 3 to 5
+        write_operation(&wal, 1, Some(ClockTag::new_with_token(1, 0, 1, 1))).await;
+        write_operation(&wal, 2, Some(ClockTag::new_with_token(1, 0, 2, 2))).await;
+        write_operation(&wal, 3, None).await;
+        write_operation(&wal, 4, Some(ClockTag::new_with_token(1, 0, 3, 3))).await;
+        write_operation(&wal, 5, Some(ClockTag::new_with_token(1, 0, 4, 4))).await;
+        write_operation(&wal, 6, Some(ClockTag::new_with_token(1, 0, 5, 5))).await;
+
+        let assert_agrees = async |cutoff_tick: u64| {
+            let mut cutoff = RecoveryPoint::default();
+            cutoff.insert_with_token(1, 0, cutoff_tick, cutoff_tick);
+            wal.update_cutoff(&cutoff).await;
+
+            let newest_clocks = wal.recovery_point().await;
+            let bounds = wal.wal_delta_bounds().await;
+
+            // Recovery points at every tick, tick 0 is an empty recovery point
+            for tick in 0..=5 {
+                let mut recovery_point = RecoveryPoint::default();
+                if tick > 0 {
+                    recovery_point.insert_with_token(1, 0, tick, tick);
+                }
+
+                let rank = SourceRank::new(
+                    &recovery_point,
+                    RECOVERING_PEER,
+                    &newest_clocks,
+                    Some(&bounds),
+                );
+
+                let resolve_result = wal.resolve_wal_delta(recovery_point).await;
+
+                match &rank {
+                    SourceRank::Covers { .. } => assert!(
+                        matches!(
+                            resolve_result,
+                            Ok(_) | Err(WalDeltaError::UntaggedRecords | WalDeltaError::NotFound),
+                        ),
+                        "tick {tick}: ranked {rank:?}, but a clock check failed: {resolve_result:?}",
+                    ),
+                    SourceRank::Fails(SourceRankFailure::Clocks(err)) => assert_eq!(
+                        resolve_result.as_ref(),
+                        Err(err),
+                        "tick {tick}: ranked {rank:?}",
+                    ),
+                    SourceRank::Fails(SourceRankFailure::AheadOnClocksOfOtherPeers(_))
+                    | SourceRank::NeedsRepair { .. }
+                    | SourceRank::Unknown => {
+                        panic!("tick {tick}: unexpected rank {rank:?}")
+                    }
+                }
+            }
+        };
+
+        // Ticks 2 to 5 resolve, tick 1 crosses the untagged record, tick 0 is empty
+        assert_agrees(0).await;
+
+        // Tick 2 is below the cutoff now
+        assert_agrees(3).await;
     }
 
     /// Recovery point at the same tick as our newest clock, but with another token, is at an
