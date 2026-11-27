@@ -634,6 +634,17 @@ impl Collection {
         replica_set.shard_recovery_point().await
     }
 
+    /// How many records a WAL delta scan can read backwards from the end of a local shard's WAL
+    pub async fn shard_tagged_records(&self, shard_id: ShardId) -> CollectionResult<u64> {
+        let shard_holder_read = self.shards_holder.read().await;
+
+        let shard = shard_holder_read.get_shard(shard_id);
+        let replica_set =
+            shard.ok_or_else(|| CollectionError::not_found(format!("Shard {shard_id}")))?;
+
+        replica_set.tagged_records().await
+    }
+
     /// Find the points changed by orphan operations in the WAL of a local shard
     ///
     /// See [`crate::orphan_points::find_orphan_points`] for `source_clocks`.
