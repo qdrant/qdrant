@@ -166,9 +166,19 @@ impl CollectionsInternal for CollectionsInternalService {
                 ))
             })?;
 
+        let tagged_records = collection_read
+            .shard_tagged_records(shard_id)
+            .await
+            .map_err(|err| {
+                Status::internal(format!(
+                    "Failed to get tagged records for shard {shard_id}: {err}"
+                ))
+            })?;
+
         let response = GetShardRecoveryPointResponse {
             recovery_point: Some(recovery_point.into()),
             time: timing.elapsed().as_secs_f64(),
+            tagged_records: Some(tagged_records),
         };
         Ok(Response::new(response))
     }

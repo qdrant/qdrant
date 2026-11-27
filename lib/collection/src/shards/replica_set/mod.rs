@@ -1417,6 +1417,16 @@ impl ShardReplicaSet {
         local_shard.shard_recovery_point().await
     }
 
+    /// How many records a WAL delta scan can read backwards from the end of the local shard's WAL
+    pub(crate) async fn tagged_records(&self) -> CollectionResult<u64> {
+        let local_shard = self.local.read().await;
+        let Some(local_shard) = local_shard.as_ref() else {
+            return Err(CollectionError::not_found("Peer does not have local shard"));
+        };
+
+        local_shard.tagged_records().await
+    }
+
     /// Update the cutoff point for the local shard.
     pub(crate) async fn update_shard_cutoff_point(
         &self,

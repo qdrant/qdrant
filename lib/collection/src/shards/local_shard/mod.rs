@@ -1445,6 +1445,12 @@ impl LocalShard {
         self.wal.recovery_point().await
     }
 
+    /// How many records a WAL delta scan can read backwards from the end of the current shard's
+    /// WAL, see [`RecoverableWal::tagged_records`]
+    pub async fn tagged_records(&self) -> u64 {
+        self.wal.tagged_records().await
+    }
+
     /// Take snapshot of newest clocks, if not snapshotted already
     ///
     /// Also immediately persists clocks to disk.
