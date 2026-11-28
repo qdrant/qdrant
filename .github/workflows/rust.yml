@@ -118,6 +118,9 @@ jobs:
         sudo mkdir -p /mnt/test-tmp
         sudo mount -t tmpfs -o size=50%,mode=1777 tmpfs /mnt/test-tmp
         echo "TMPDIR=/mnt/test-tmp" >> "$GITHUB_ENV"
+        # Record what fills the tmpfs: a harness that balloons fills it up and fails every later
+        # test with ENOSPC/SIGBUS. The log lives on disk, outside the watched tmpfs.
+        tools/ci/tmpdir_watch.sh start /mnt/test-tmp "$RUNNER_TEMP/tmpdir-watch.log"
       shell: bash
     - name: Run tests
       # Profile "ci" is configured in .config/nextest.toml. A small PR can leave a partition without tests.
@@ -127,6 +130,17 @@ jobs:
       with:
         name: junit-${{ matrix.os }}-${{ matrix.partition }}.xml
         path: target/nextest/ci/junit.xml
+    - name: Report test tmpfs usage
+      if: always() && matrix.os == 'ubuntu-latest'
+      run: tools/ci/tmpdir_watch.sh report /mnt/test-tmp "$RUNNER_TEMP/tmpdir-watch.log"
+      shell: bash
+    - name: Upload test tmpfs usage log
+      if: always() && matrix.os == 'ubuntu-latest'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: tmpdir-watch-${{ matrix.os }}-${{ matrix.partition }}.log
+        path: ${{ runner.temp }}/tmpdir-watch.log
+        if-no-files-found: ignore
 
   # After tests are run, this hacky script will process the JUnit output of nextest
   # and will create a GH Issue if there is a test marked as flaky,
