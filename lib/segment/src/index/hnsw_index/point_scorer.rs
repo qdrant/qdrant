@@ -992,4 +992,77 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn simd_bitmask_64_matches_scalar() {
+        let mut rng = StdRng::seed_from_u64(123);
+        let mut scores = [0.0f32; VECTOR_READ_BATCH_SIZE];
+        for s in &mut scores {
+            *s = rng.random_range(-10.0..10.0);
+        }
+        // Inject boundary values: ties, +/-inf, NaN, signed zero.
+        scores[0] = 0.0;
+        scores[7] = -0.0;
+        scores[8] = 1.5;
+        scores[15] = ScoreType::NEG_INFINITY;
+        scores[31] = ScoreType::INFINITY;
+        scores[63] = ScoreType::NAN;
+
+        for threshold in [
+            ScoreType::NEG_INFINITY,
+            -10.0,
+            0.0,
+            1.5,
+            10.0,
+            ScoreType::INFINITY,
+        ] {
+            assert_eq!(
+                create_simd_bitmask_64(&scores, threshold),
+                create_simd_bitmask_64_scalar(&scores, threshold),
+                "bitmask mismatch at threshold {threshold}",
+            );
+        }
+    }
+
+    #[test]
+    fn filter_and_push_all_matches_scalar_push() {
+        let mut rng = StdRng::seed_from_u64(456);
+        let chunk_lens = [64, 64, 17, 64, 0, 1, 63, 64, 9];
+
+        for k in [1, 5, 16, 31, 32, 48, 64, 100] {
+            let mut top_k = TopK::new(k);
+            let mut reference = TopK::new(k);
+            let mut next_id: PointOffsetType = 0;
+
+            for &chunk_len in &chunk_lens {
+                let mut chunk = [0 as PointOffsetType; VECTOR_READ_BATCH_SIZE];
+                let mut scores_buffer = [0.0f32; VECTOR_READ_BATCH_SIZE];
+                for i in 0..chunk_len {
+                    chunk[i] = next_id;
+                    next_id += 1;
+                    scores_buffer[i] = match i % 29 {
+                        0 => ScoreType::NAN,
+                        1 => ScoreType::NEG_INFINITY,
+                        // Integer scores force frequent ties at the threshold.
+                        _ => rng.random_range(-20..20) as f32,
+                    };
+                }
+
+                filter_and_push_all(chunk_len, &chunk[..chunk_len], &scores_buffer, &mut top_k);
+                for i in 0..chunk_len {
+                    reference.push(ScoredPointOffset {
+                        idx: chunk[i],
+                        score: scores_buffer[i],
+                    });
+                }
+                assert_eq!(
+                    top_k.threshold(),
+                    reference.threshold(),
+                    "threshold mismatch for k={k}, chunk_len={chunk_len}",
+                );
+            }
+
+            assert_eq!(top_k.into_vec(), reference.into_vec(), "k={k}");
+        }
+    }
 }
