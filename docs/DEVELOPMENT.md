@@ -49,6 +49,12 @@ As it was mentioned before, you can build your own Qdrant docker image with
 docker build . --tag=qdrant/qdrant
 ```
 
+The default (CPU) image contains a statically linked `musl` binary on top of
+[`gcr.io/distroless/static-debian13`](https://github.com/GoogleContainerTools/distroless):
+no shell and no package manager, only CA certificates and tzdata. It is cross-compiled with the
+regular (glibc) Rust toolchain against an Alpine sysroot. The GPU images (`GPU=nvidia|amd`) are
+built against glibc and based on `debian:13-slim`, as the Vulkan loader is a shared library.
+
 You may also configure certain Docker arguments to fine tune your image:
 
 + `FEATURES` -- define cargo features;
@@ -59,6 +65,8 @@ You may also configure certain Docker arguments to fine tune your image:
   useful when compiling for some ARM machines; it corresponds to jemalloc's
   `--with-lg-page` configure argument.
 + `GPU` -- add GPU support, either `nvidia` or `amd`.
++ `PACKAGES` -- additional Debian packages to install (GPU images only; the CPU image has no
+  package manager).
 
 For example:
 
