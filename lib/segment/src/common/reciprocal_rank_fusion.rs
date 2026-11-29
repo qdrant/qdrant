@@ -8,7 +8,7 @@ use itertools::Either;
 use ordered_float::OrderedFloat;
 
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::types::{ExtendedPointId, ScoredPoint};
+use crate::types::{ExtendedPointId, ScoredPoint, ShardKey};
 
 /// Mitigates the impact of high rankings by outlier systems
 pub const DEFAULT_RRF_K: usize = 2;
@@ -56,8 +56,8 @@ pub fn rrf_scoring(
     k: usize,
     weights: Option<&[f32]>,
 ) -> OperationResult<Vec<ScoredPoint>> {
-    // track scored points by id
-    let mut points_by_id: AHashMap<ExtendedPointId, ScoredPoint> = AHashMap::new();
+    let mut points_by_identity: AHashMap<(ExtendedPointId, Option<ShardKey>), ScoredPoint> =
+        AHashMap::new();
 
     let weights = if let Some(weights) = weights {
         if weights.len() != responses.len() {
@@ -75,7 +75,7 @@ pub fn rrf_scoring(
     for (response, weight) in responses.into_iter().zip(weights) {
         for (pos, mut point) in response.into_iter().enumerate() {
             let rrf_score = position_score(pos, k, weight);
-            match points_by_id.entry(point.id) {
+            match points_by_identity.entry((point.id, point.shard_key.clone())) {
                 Entry::Occupied(mut entry) => {
                     // accumulate score
                     entry.get_mut().score += rrf_score;
@@ -89,7 +89,7 @@ pub fn rrf_scoring(
         }
     }
 
-    let mut scores: Vec<_> = points_by_id.into_values().collect();
+    let mut scores: Vec<_> = points_by_identity.into_values().collect();
     scores.sort_unstable_by(|a, b| {
         // sort by score descending
         OrderedFloat(b.score).cmp(&OrderedFloat(a.score))

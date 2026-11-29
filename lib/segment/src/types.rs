@@ -6700,7 +6700,19 @@ fn shard_key_number_example() -> u64 {
     12
 }
 
-#[derive(Deserialize, Serialize, JsonSchema, Anonymize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    Deserialize,
+    Serialize,
+    JsonSchema,
+    Anonymize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
 #[serde(untagged)]
 pub enum ShardKey {
     #[schemars(

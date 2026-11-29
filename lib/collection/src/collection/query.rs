@@ -680,7 +680,7 @@ impl Collection {
                             .kmerge_by(|a, b| ScoredPointTies(a) < ScoredPointTies(b)),
                     ),
                 }
-                .dedup()
+                .dedup_by(|a, b| ScoredPointTies(a) == ScoredPointTies(b))
                 .take(query_info.take)
                 .collect();
 
