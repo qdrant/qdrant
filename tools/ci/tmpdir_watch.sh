@@ -16,7 +16,7 @@ set -u
 
 INTERVAL_SEC=${INTERVAL_SEC:-2}
 STEP_MB=${STEP_MB:-256}
-THRESHOLDS=${THRESHOLDS:-"25 50 75 90 97"}
+THRESHOLDS=${THRESHOLDS:-"20 35 50 75 90 97"}
 
 mode=${1:?usage: $0 start|report <dir> <log>}
 dir=${2:?usage: $0 start|report <dir> <log>}
