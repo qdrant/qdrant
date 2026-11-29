@@ -23,7 +23,7 @@ services:
       - "6334"
     networks:
       - qdrant-network
-    command: bash -c "sleep 5 && ./qdrant --bootstrap 'https://node1.qdrant:6335' --uri 'https://node2.qdrant:6335' --config-path /qdrant/config/tls_config.yaml"
+    command: ./qdrant --bootstrap 'https://node1.qdrant:6335' --uri 'https://node2.qdrant:6335' --config-path /qdrant/config/tls_config.yaml
     volumes:
       - ./cert:/qdrant/tls
       - ./tls_config.yaml:/qdrant/config/tls_config.yaml:ro
