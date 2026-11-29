@@ -72,15 +72,20 @@ impl PrefixTokenizer {
                 return;
             };
 
-            for n in min_ngram..=max_ngram {
-                let ngram = word_cow.as_ref().char_indices().map(|(i, _)| i).nth(n);
-                match ngram {
+            // Byte offsets where the ngrams of `min_ngram`, `min_ngram + 1`, ... chars end
+            let mut ngram_ends = word_cow.char_indices().map(|(i, _)| i).skip(min_ngram);
+            let mut whole_word = false;
+            for _ in min_ngram..=max_ngram {
+                match ngram_ends.next() {
                     Some(end) => callback(truncate_cow_ref(&word_cow, end)),
                     None => {
-                        callback(word_cow);
+                        whole_word = true;
                         break;
                     }
                 }
+            }
+            if whole_word {
+                callback(word_cow);
             }
         });
     }
