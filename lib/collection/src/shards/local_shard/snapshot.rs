@@ -173,6 +173,7 @@ impl LocalShard {
                     format,
                     manifest.as_ref(),
                     Some(&applied_seq_handler),
+                    0,
                 )?;
 
                 // Staging delay: widen the window between snapshotting the segments and archiving
@@ -352,6 +353,8 @@ impl LocalShard {
 /// temporary segment, which will source the configuration from it.
 ///
 /// Shortcuts at the first failing segment snapshot.
+///
+/// See [`SegmentHolder::unproxy_all_segments`] for `absorb_max_points`.
 #[expect(clippy::too_many_arguments)]
 pub fn snapshot_all_segments(
     segments: LockedSegmentHolder,
@@ -364,6 +367,7 @@ pub fn snapshot_all_segments(
     format: SnapshotFormat,
     manifest: Option<&SnapshotManifest>,
     applied_seq_handler: Option<&AppliedSeqHandler>,
+    absorb_max_points: usize,
 ) -> OperationResult<()> {
     // Snapshotting may take long-running read locks on segments blocking incoming writes, do
     // this through proxied segments to allow writes to continue.
@@ -380,6 +384,7 @@ pub fn snapshot_all_segments(
         segment_config,
         payload_index_schema,
         deferred_internal_id,
+        absorb_max_points,
         |segment| {
             let read_segment = segment.read();
             let request_segment_manifest = if let Some(manifest) = manifest {
@@ -419,12 +424,14 @@ pub fn snapshot_all_segments(
 ///
 /// As part of this process, a new segment is created. All proxies direct their writes to this
 /// segment. The segment is added to the collection if it has any operations, otherwise it is
-/// deleted when all segments are unproxied again.
+/// deleted when all segments are unproxied again. If it holds at most `absorb_max_points`
+/// points, they are moved into another appendable segment instead, and it is deleted as well.
 ///
 /// It is recommended to provide collection parameters. The segment configuration will be
 /// sourced from it.
 ///
 /// Before snapshotting all segments are forcefully flushed to ensure all data is persisted.
+#[expect(clippy::too_many_arguments)]
 pub fn proxy_all_segments_and_apply<F>(
     segments: LockedSegmentHolder,
     applied_up_to: Option<SeqNumberType>,
@@ -432,6 +439,7 @@ pub fn proxy_all_segments_and_apply<F>(
     segment_config: Option<SegmentConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     deferred_internal_id: Option<PointOffsetType>,
+    absorb_max_points: usize,
     mut operation: F,
 ) -> OperationResult<()>
 where
@@ -518,6 +526,7 @@ where
         segments_lock,
         &remaining_proxy_ids,
         tmp_segment_id,
+        absorb_max_points,
     )?;
 
     result

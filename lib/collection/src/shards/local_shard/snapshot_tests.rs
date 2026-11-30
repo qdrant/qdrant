@@ -59,6 +59,7 @@ fn test_snapshot_all() {
         SnapshotFormat::Regular,
         None,
         None,
+        0,
     )
     .unwrap();
 
@@ -139,6 +140,7 @@ fn test_snapshot_includes_segment_manifest() {
         SnapshotFormat::Regular,
         None,
         None,
+        0,
     )
     .unwrap();
 
