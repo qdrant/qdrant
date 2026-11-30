@@ -38,6 +38,7 @@ use crate::content_manager::consensus::entry_queue::EntryId;
 use crate::content_manager::consensus::operation_sender::OperationSender;
 use crate::content_manager::consensus::persistent::Persistent;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 use crate::types::{
     ClusterInfo, ClusterStatus, ConsensusThreadStatus, MessageSendErrors, PeerAddressById,
     PeerInfo, PeerMetadataById, RaftInfo,
@@ -74,6 +75,9 @@ pub struct SnapshotData {
     /// `None` when the snapshot was taken by a peer that predates global quotas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_config: Option<QuotaConfig>,
+    /// `None` when the snapshot was taken by a peer that predates the shared indexing switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_indexing: Option<SharedIndexingConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -674,6 +678,11 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                 true
             }
 
+            ConsensusOperations::SetSharedIndexing(config) => {
+                self.toc.set_shared_indexing_config(config)?;
+                true
+            }
+
             ConsensusOperations::AddPeer { .. } | ConsensusOperations::RemovePeer(_) => {
                 // `AddPeer` and `RemovePeer` carry peer changes to consensus thread.
                 // Consensus thread converts them into `ConfChangeV2` Raft entries
@@ -712,11 +721,15 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             metadata_by_id,
             cluster_metadata,
             quota_config,
+            shared_indexing,
         } = snapshot.get_data().try_into()?;
 
         self.toc.apply_collections_snapshot(collections_data)?;
         if let Some(quota_config) = quota_config {
             self.toc.set_quota_config(quota_config)?;
+        }
+        if let Some(shared_indexing) = shared_indexing {
+            self.toc.set_shared_indexing_config(shared_indexing)?;
         }
         self.persistent.write().update_from_snapshot(
             meta,
@@ -772,6 +785,9 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                     }
                     ConsensusOperations::SetQuotaConfig(config) => {
                         self.toc.quota_config() == *config
+                    }
+                    ConsensusOperations::SetSharedIndexing(config) => {
+                        self.toc.shared_indexing_config() == *config
                     }
                     // Snapshot state can't be inspected to confirm these are satisfied — leave
                     // their awaiters pending so they fall back to the regular timeout path.
@@ -1029,6 +1045,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             metadata_by_id: persistent.peer_metadata_by_id(),
             cluster_metadata: persistent.cluster_metadata.clone(),
             quota_config: Some(self.toc.quota_config()),
+            shared_indexing: Some(self.toc.shared_indexing_config()),
         }
     }
 
@@ -1711,6 +1728,17 @@ mod tests {
             Ok(())
         }
 
+        fn shared_indexing_config(&self) -> crate::shared_indexing::SharedIndexingConfig {
+            crate::shared_indexing::SharedIndexingConfig::default()
+        }
+
+        fn set_shared_indexing_config(
+            &self,
+            _config: crate::shared_indexing::SharedIndexingConfig,
+        ) -> Result<(), crate::content_manager::errors::StorageError> {
+            Ok(())
+        }
+
         fn node_context(&self) -> crate::content_manager::consensus_state_machine::NodeContext {
             let mut context =
                 crate::content_manager::consensus_state_machine::tests::node_context();
@@ -2330,6 +2358,7 @@ mod tests {
             metadata_by_id: PeerMetadataById::new(),
             cluster_metadata: HashMap::new(),
             quota_config: None,
+            shared_indexing: None,
         };
 
         let mut conf_state = ConfState::default();
@@ -2402,6 +2431,7 @@ mod tests {
             metadata_by_id: PeerMetadataById::new(),
             cluster_metadata: HashMap::new(),
             quota_config: None,
+            shared_indexing: None,
         };
 
         let snapshot = Snapshot {

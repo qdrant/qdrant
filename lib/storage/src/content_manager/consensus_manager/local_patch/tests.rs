@@ -26,6 +26,7 @@ use crate::content_manager::consensus_state_machine::tests::{
 use crate::content_manager::consensus_state_machine::{Action, NodeContext};
 use crate::content_manager::errors::StorageError;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 
 const COLLECTION: &str = "books";
 const OTHER_PEER_ID: PeerId = PEER_ID + 1;
@@ -208,6 +209,7 @@ fn container() -> Container {
         collections: Mutex::new(HashMap::from([(COLLECTION.to_string(), collection)])),
         aliases: Mutex::new(AliasMapping::default()),
         quota_config: Mutex::new(QuotaConfig::default()),
+        shared_indexing: Mutex::new(SharedIndexingConfig::default()),
         quota_config_updates: AtomicUsize::new(0),
         fail_set_quota_config: AtomicBool::new(false),
     }
@@ -218,6 +220,7 @@ struct Container {
     collections: Mutex<HashMap<CollectionId, State>>,
     aliases: Mutex<AliasMapping>,
     quota_config: Mutex<QuotaConfig>,
+    shared_indexing: Mutex<SharedIndexingConfig>,
     quota_config_updates: AtomicUsize,
     fail_set_quota_config: AtomicBool,
 }
@@ -253,6 +256,15 @@ impl CollectionContainer for Container {
 
         self.quota_config_updates.fetch_add(1, Ordering::Relaxed);
         *self.quota_config.lock() = config;
+        Ok(())
+    }
+
+    fn shared_indexing_config(&self) -> SharedIndexingConfig {
+        *self.shared_indexing.lock()
+    }
+
+    fn set_shared_indexing_config(&self, config: SharedIndexingConfig) -> Result<(), StorageError> {
+        *self.shared_indexing.lock() = config;
         Ok(())
     }
 

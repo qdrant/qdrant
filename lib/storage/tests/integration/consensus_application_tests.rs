@@ -323,6 +323,7 @@ fn snapshot_invalidates_application_state() {
             metadata_by_id: Default::default(),
             cluster_metadata: HashMap::from([("snapshot".into(), json!(true))]),
             quota_config: None,
+            shared_indexing: None,
         })
         .unwrap(),
         metadata: Some(SnapshotMetadata {

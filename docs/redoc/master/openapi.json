@@ -799,6 +799,161 @@
         }
       }
     },
+    "/cluster/settings/shared_indexing": {
+      "get": {
+        "tags": [
+          "Distributed"
+        ],
+        "summary": "Get shared indexing switch",
+        "description": "Get whether new index builds may go to the shared indexing service. The switch is the same on every peer;\n`configured` tells whether the peer serving this request has a usable indexing service configured.\n",
+        "operationId": "get_shared_indexing",
+        "responses": {
+          "default": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "usage": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Usage"
+                        },
+                        {
+                          "nullable": true
+                        }
+                      ]
+                    },
+                    "time": {
+                      "type": "number",
+                      "format": "float",
+                      "description": "Time spent to process this request",
+                      "example": 0.002
+                    },
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    },
+                    "result": {
+                      "$ref": "#/components/schemas/SharedIndexingStatus"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Distributed"
+        ],
+        "summary": "Enable or disable shared indexing",
+        "description": "Let new index builds go to the shared indexing service, or keep them local, on every peer of the cluster.\nThe switch is propagated through consensus and persisted, so it survives restarts.\nOnly the switch can be changed: the indexing service and its parameters come from the configuration,\nand the request fails if it is not configured on the peer serving it.\nIndex builds already running on the shared indexing service are not affected.\n",
+        "operationId": "update_shared_indexing",
+        "requestBody": {
+          "description": "Shared indexing switch",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSharedIndexing"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "wait",
+            "in": "query",
+            "description": "If true, wait until the switch is confirmed by consensus on this peer.\nIf false - the request returns as soon as the change is proposed.\n",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "usage": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Usage"
+                        },
+                        {
+                          "nullable": true
+                        }
+                      ]
+                    },
+                    "time": {
+                      "type": "number",
+                      "format": "float",
+                      "description": "Time spent to process this request",
+                      "example": 0.002
+                    },
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    },
+                    "result": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/cluster/recover": {
       "post": {
         "tags": [
@@ -17597,6 +17752,38 @@
             "format": "uint8",
             "minimum": 0,
             "nullable": true
+          }
+        }
+      },
+      "SetSharedIndexing": {
+        "description": "Body of `PUT /cluster/settings/shared_indexing`. Only the switch: the indexing service and its parameters are configured in the settings, and unknown fields are rejected rather than silently ignored.",
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "description": "Let new index builds go to the shared indexing service, or keep them local. Builds already running on the service are not affected.",
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SharedIndexingStatus": {
+        "description": "Response of `GET /cluster/settings/shared_indexing`.",
+        "type": "object",
+        "required": [
+          "configured",
+          "enabled"
+        ],
+        "properties": {
+          "configured": {
+            "description": "Whether a shared indexing service is configured and usable on the peer serving the request. If not, the switch has no effect there.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The cluster-wide switch: whether new index builds may go to the shared indexing service.",
+            "type": "boolean"
           }
         }
       }

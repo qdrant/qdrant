@@ -10,6 +10,7 @@ use self::consensus_manager::CollectionsSnapshot;
 use self::consensus_state_machine::{Action, NodeContext};
 use self::errors::StorageError;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 
 pub mod alias_mapping;
 pub mod collection_meta_ops;
@@ -43,6 +44,7 @@ pub mod consensus_ops {
         UpdateCollectionOperation,
     };
     use crate::quota::QuotaConfig;
+    use crate::shared_indexing::SharedIndexingConfig;
 
     /// Operation that should pass consensus
     #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash, Clone)]
@@ -63,6 +65,8 @@ pub mod consensus_ops {
         },
         /// Replace the cluster-wide resource quota config on every peer.
         SetQuotaConfig(QuotaConfig),
+        /// Enable or disable shared indexing for new index builds on every peer.
+        SetSharedIndexing(SharedIndexingConfig),
         RequestSnapshot,
         ReportSnapshot {
             peer_id: PeerId,
@@ -234,6 +238,10 @@ pub trait CollectionContainer {
     fn quota_config(&self) -> QuotaConfig;
 
     fn set_quota_config(&self, config: QuotaConfig) -> Result<(), StorageError>;
+
+    fn shared_indexing_config(&self) -> SharedIndexingConfig;
+
+    fn set_shared_indexing_config(&self, config: SharedIndexingConfig) -> Result<(), StorageError>;
 
     fn node_context(&self) -> NodeContext;
     fn collection_names(&self) -> BTreeSet<CollectionId>;

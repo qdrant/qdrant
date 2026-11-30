@@ -627,6 +627,26 @@ fn invalid_quota_config_is_rejected() {
 }
 
 #[test]
+fn shared_indexing_change_is_reported() {
+    let mut state = state();
+
+    let disabled = SharedIndexingConfig { enabled: false };
+    let report = apply(
+        &mut state,
+        json!({ "shared_indexing": { "enabled": false } }),
+    )
+    .unwrap();
+
+    assert_eq!(state.shared_indexing, Some(disabled));
+    let paths: Vec<_> = report
+        .changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .collect();
+    assert_eq!(paths, ["shared_indexing"]);
+}
+
+#[test]
 fn quota_config_change_is_reported() {
     let mut state = state();
 
@@ -672,6 +692,7 @@ fn state() -> SnapshotData {
         metadata_by_id: HashMap::from([(PEER_ID, PeerMetadata::current())]),
         cluster_metadata: HashMap::from([("owner".to_string(), json!("qdrant"))]),
         quota_config: Some(QuotaConfig::default()),
+        shared_indexing: Some(SharedIndexingConfig::default()),
     }
 }
 

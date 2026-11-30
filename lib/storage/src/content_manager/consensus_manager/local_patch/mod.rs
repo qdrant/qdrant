@@ -52,6 +52,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             metadata_by_id,
             cluster_metadata,
             quota_config,
+            shared_indexing,
         } = state;
 
         // Patch replaces applied state without updating consensus state machine.
@@ -69,6 +70,12 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         {
             self.toc
                 .set_quota_config(quota_config)
+                .map_err(partially_applied)?;
+        }
+
+        if let Some(shared_indexing) = shared_indexing {
+            self.toc
+                .set_shared_indexing_config(shared_indexing)
                 .map_err(partially_applied)?;
         }
 

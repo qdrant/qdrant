@@ -21,6 +21,7 @@ use crate::content_manager::consensus_state_machine::{Action, NodeContext};
 use crate::content_manager::errors::StorageError;
 use crate::content_manager::{CollectionContainer, consensus_manager};
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 
 impl CollectionContainer for TableOfContent {
     fn apply_action(&self, action: Action) -> Result<(), StorageError> {
@@ -107,6 +108,14 @@ impl CollectionContainer for TableOfContent {
 
     fn set_quota_config(&self, config: QuotaConfig) -> Result<(), StorageError> {
         Ok(self.quota_manager().set_config(config)?)
+    }
+
+    fn shared_indexing_config(&self) -> SharedIndexingConfig {
+        self.shared_indexing().config()
+    }
+
+    fn set_shared_indexing_config(&self, config: SharedIndexingConfig) -> Result<(), StorageError> {
+        self.shared_indexing().set_config(config)
     }
 
     fn sync_local_state(&self) -> Result<(), StorageError> {

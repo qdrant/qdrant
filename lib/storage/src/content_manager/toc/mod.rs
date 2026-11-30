@@ -54,6 +54,9 @@ use crate::content_manager::shard_distribution::ShardDistributionProposal;
 use crate::content_manager::toc::telemetry::TocTelemetryCollector;
 use crate::quota::{self, QuotaConfig, QuotaManager};
 use crate::rbac::{Access, AccessRequirements, CollectionMultipass, CollectionPass};
+use crate::shared_indexing::{
+    SHARED_INDEXING_SWITCH_VERSION, SharedIndexingConfig, SharedIndexingSwitch,
+};
 use crate::types::StorageConfig;
 
 pub const ALIASES_PATH: &str = "aliases";
@@ -110,6 +113,8 @@ pub struct TableOfContent {
     telemetry: TocTelemetryCollector,
     /// Cluster-wide resource quotas, applied to updates on top of strict mode.
     quota_manager: Arc<QuotaManager>,
+    /// Cluster-wide switch of shared indexing for new index builds.
+    shared_indexing: SharedIndexingSwitch,
     /// Collections changed outside consensus since the last state machine resync
     dirty_collections: parking_lot::Mutex<BTreeSet<CollectionId>>,
 }
@@ -171,6 +176,10 @@ impl TableOfContent {
             storage_config.quotas.unwrap_or_default(),
         )?);
         quota::set_global(quota_manager.clone());
+
+        // Also before the collections: their optimizations may start building right away,
+        // and a disabled switch must hold from the first build on.
+        let shared_indexing = SharedIndexingSwitch::load(&storage_config.storage_path)?;
 
         // Collect valid collection paths for loading
         let mut collection_load_tasks = Vec::new();
@@ -300,6 +309,7 @@ impl TableOfContent {
             collection_hw_metrics: DashMap::new(),
             telemetry,
             quota_manager,
+            shared_indexing,
             dirty_collections: Default::default(),
         })
     }
@@ -343,6 +353,59 @@ impl TableOfContent {
                 .map_err(|err| {
                     StorageError::service_error(format!(
                         "Failed to propose and confirm quota update operation through consensus: {err}",
+                    ))
+                })?;
+        } else {
+            self.get_consensus_proposal_sender()?.send(operation)?;
+        }
+
+        Ok(())
+    }
+
+    /// Cluster-wide switch of shared indexing for new index builds.
+    pub fn shared_indexing(&self) -> &SharedIndexingSwitch {
+        &self.shared_indexing
+    }
+
+    /// Enable or disable shared indexing for new index builds in the whole cluster.
+    ///
+    /// Like [`Self::update_quota_config`]: proposed through consensus in distributed mode, so
+    /// every peer persists and applies it; `wait` blocks until this peer applied it.
+    pub async fn update_shared_indexing_config(
+        &self,
+        config: SharedIndexingConfig,
+        wait: bool,
+    ) -> Result<(), StorageError> {
+        if !self.is_distributed() {
+            return self.shared_indexing.set_config(config);
+        }
+
+        // A peer that does not know the operation would fail to apply the entry
+        if !self
+            .channel_service
+            .all_peers_at_version(&SHARED_INDEXING_SWITCH_VERSION)
+        {
+            return Err(StorageError::bad_request(format!(
+                "Shared indexing can be switched once all peers run version {} or newer",
+                *SHARED_INDEXING_SWITCH_VERSION,
+            )));
+        }
+
+        let operation = ConsensusOperations::SetSharedIndexing(config);
+
+        if wait {
+            let dispatcher = self
+                .toc_dispatcher
+                .lock()
+                .clone()
+                .ok_or_else(StorageError::standalone_mode)?;
+            dispatcher
+                .consensus_state()
+                .propose_consensus_op_with_await(operation, None)
+                .await
+                .map_err(|err| {
+                    StorageError::service_error(format!(
+                        "Failed to propose and confirm shared indexing operation through consensus: {err}",
                     ))
                 })?;
         } else {
@@ -964,5 +1027,6 @@ common::impl_send_sync_checked!(TableOfContent {
     collection_hw_metrics,
     telemetry,
     quota_manager,
+    shared_indexing,
     dirty_collections,
 });

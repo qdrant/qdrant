@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::content_manager::alias_mapping::AliasMapping;
 use crate::content_manager::consensus_state_machine::ClusterState;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 use crate::types::{PeerAddressById, PeerMetadataById};
 
 /// Lightweight view of applied consensus state.
@@ -28,6 +29,7 @@ pub struct ShallowState {
     pub peer_metadata_by_id: PeerMetadataById,
     pub cluster_metadata: HashMap<String, serde_json::Value>,
     pub quota_config: QuotaConfig,
+    pub shared_indexing: SharedIndexingConfig,
 }
 
 /// One field that differs between the state machine and applied state
@@ -56,6 +58,7 @@ pub fn cluster(state_machine: &ClusterState, applied: &ShallowState) -> Vec<Diff
         peer_metadata_by_id,
         cluster_metadata,
         quota_config,
+        shared_indexing,
     } = state_machine;
 
     let ShallowState {
@@ -65,6 +68,7 @@ pub fn cluster(state_machine: &ClusterState, applied: &ShallowState) -> Vec<Diff
         peer_metadata_by_id: applied_peer_metadata_by_id,
         cluster_metadata: applied_cluster_metadata,
         quota_config: applied_quota_config,
+        shared_indexing: applied_shared_indexing,
     } = applied;
 
     let mut diff = Vec::new();
@@ -124,6 +128,15 @@ pub fn cluster(state_machine: &ClusterState, applied: &ShallowState) -> Vec<Diff
             "quota_config",
             quota_config,
             applied_quota_config,
+            Arrays::Ordered,
+        ));
+    }
+
+    if shared_indexing != applied_shared_indexing {
+        diff.push(json_difference(
+            "shared_indexing",
+            shared_indexing,
+            applied_shared_indexing,
             Arrays::Ordered,
         ));
     }
@@ -390,6 +403,9 @@ mod tests {
             ("quota_config", |actual| {
                 actual.quota_config.enabled = !actual.quota_config.enabled;
             }),
+            ("shared_indexing", |actual| {
+                actual.shared_indexing.enabled = !actual.shared_indexing.enabled;
+            }),
         ];
 
         for (field, mutate) in mutations {
@@ -414,6 +430,7 @@ mod tests {
         let peer_metadata_by_id = HashMap::from([(PEER_ID, PeerMetadata::current())]);
         let cluster_metadata = HashMap::from([("owner".to_string(), json!("qdrant"))]);
         let quota_config = QuotaConfig::default();
+        let shared_indexing = SharedIndexingConfig::default();
 
         let expected = ClusterState {
             collections: HashMap::from([(COLLECTION.to_string(), collection_state(Vec::new()))]),
@@ -422,6 +439,7 @@ mod tests {
             peer_metadata_by_id: peer_metadata_by_id.clone(),
             cluster_metadata: cluster_metadata.clone(),
             quota_config,
+            shared_indexing,
         };
 
         let actual = ShallowState {
@@ -431,6 +449,7 @@ mod tests {
             peer_metadata_by_id,
             cluster_metadata,
             quota_config,
+            shared_indexing,
         };
 
         (expected, actual)

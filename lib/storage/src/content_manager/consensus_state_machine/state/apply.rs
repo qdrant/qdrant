@@ -335,6 +335,10 @@ impl ClusterState {
                 self.quota_config = *config;
             }
 
+            Action::SetSharedIndexing { config } => {
+                self.shared_indexing = *config;
+            }
+
             // Staging actions only pause or interrupt application, without changing the state.
             #[cfg(feature = "staging")]
             Action::TestSlowDown(_)

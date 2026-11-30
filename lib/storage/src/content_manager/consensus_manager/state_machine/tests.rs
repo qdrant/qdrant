@@ -474,6 +474,7 @@ fn snapshot() -> Snapshot {
         metadata_by_id: PeerMetadataById::new(),
         cluster_metadata: HashMap::new(),
         quota_config: None,
+        shared_indexing: None,
     };
 
     let conf_state = ConfState {
@@ -707,6 +708,17 @@ impl CollectionContainer for Container {
     }
 
     fn set_quota_config(&self, _config: QuotaConfig) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+
+    fn shared_indexing_config(&self) -> SharedIndexingConfig {
+        SharedIndexingConfig::default()
+    }
+
+    fn set_shared_indexing_config(
+        &self,
+        _config: SharedIndexingConfig,
+    ) -> Result<(), StorageError> {
         unimplemented!()
     }
 }

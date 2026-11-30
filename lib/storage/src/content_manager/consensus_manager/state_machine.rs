@@ -414,6 +414,7 @@ pub fn read_cluster_state(toc: &impl CollectionContainer, persistent: &Persisten
         peer_metadata_by_id: persistent.peer_metadata_by_id.read().clone(),
         cluster_metadata: persistent.cluster_metadata.clone(),
         quota_config: toc.quota_config(),
+        shared_indexing: toc.shared_indexing_config(),
     }
 }
 

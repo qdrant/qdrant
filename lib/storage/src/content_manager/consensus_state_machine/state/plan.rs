@@ -23,6 +23,7 @@ use crate::content_manager::consensus_state_machine::{
     apply_collection_config_diffs,
 };
 use crate::content_manager::toc::apply_alias_actions;
+use crate::shared_indexing::SharedIndexingConfig;
 
 type Actions = Vec<Action>;
 
@@ -1769,6 +1770,11 @@ impl ClusterState {
         // `QuotaManager::set_config` additionally clears exceeded-quota flags,
         // so we always emit the action, even if the config is the same
         Ok(vec![Action::SetQuotaConfig { config }])
+    }
+
+    pub fn plan_set_shared_indexing(&self, &config: &SharedIndexingConfig) -> Actions {
+        // Always emitted, so that a peer whose switch file diverged gets it back in line
+        vec![Action::SetSharedIndexing { config }]
     }
 
     pub fn plan_add_peer(&self, peer_id: PeerId, uri: &str) -> StorageResult<Actions> {

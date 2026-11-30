@@ -32,6 +32,7 @@ use crate::content_manager::consensus_ops::ConsensusOperations;
 use crate::content_manager::consensus_state_machine::*;
 use crate::content_manager::shard_distribution::ShardDistributionProposal;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 use crate::types::{PeerAddressById, PeerMetadataById};
 
 const PEER_IDS: &[PeerId] = &[PEER_ID, OTHER_PEER_ID];
@@ -148,6 +149,7 @@ pub fn arb_cluster_state() -> impl Strategy<Value = ClusterState> {
             arb_peer_metadata_by_id(),
             arb_cluster_metadata(),
             arb_quota_config(),
+            any::<bool>().prop_map(|enabled| SharedIndexingConfig { enabled }),
         );
 
         state.prop_map(|state| {
@@ -158,6 +160,7 @@ pub fn arb_cluster_state() -> impl Strategy<Value = ClusterState> {
                 peer_metadata_by_id,
                 cluster_metadata,
                 quota_config,
+                shared_indexing,
             ) = state;
 
             ClusterState {
@@ -167,6 +170,7 @@ pub fn arb_cluster_state() -> impl Strategy<Value = ClusterState> {
                 peer_metadata_by_id,
                 cluster_metadata,
                 quota_config,
+                shared_indexing,
             }
         })
     })
@@ -408,6 +412,10 @@ pub fn arb_consensus_operation(
         1 => arb_update_peer_metadata(),
         1 => arb_update_cluster_metadata(),
         1 => arb_quota_config().prop_map(ConsensusOperations::SetQuotaConfig),
+        1 => any::<bool>()
+            .prop_map(|enabled| ConsensusOperations::SetSharedIndexing(SharedIndexingConfig {
+                enabled
+            })),
     ]
 }
 

@@ -42,6 +42,7 @@ use crate::actix::api::retrieve_api::{get_point, get_points, scroll_points};
 use crate::actix::api::search_api::config_search_api;
 use crate::actix::api::service_api::config_service_api;
 use crate::actix::api::shards_api::config_shards_api;
+use crate::actix::api::shared_indexing_api::config_shared_indexing_api;
 use crate::actix::api::snapshot_api::config_snapshots_api;
 use crate::actix::api::update_api::config_update_api;
 use crate::actix::api::vector_name_api::config_vector_name_api;
@@ -172,6 +173,7 @@ pub fn init(
                 .configure(config_local_shard_api)
                 .configure(config_audit_api)
                 .configure(config_quota_api)
+                .configure(config_shared_indexing_api)
                 // Ordering of services is important for correct path pattern matching
                 // See: <https://github.com/qdrant/qdrant/issues/3543>
                 .service(scroll_points)
