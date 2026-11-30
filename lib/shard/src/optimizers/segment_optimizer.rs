@@ -414,6 +414,8 @@ pub trait SegmentOptimizer: Sync {
             self.get_telemetry_counter(),
             &optimization_strategy,
             on_successful_start,
+            self.segment_optimizer_config()
+                .temp_segment_absorb_max_points,
         )?;
 
         Ok(result.points_count)
