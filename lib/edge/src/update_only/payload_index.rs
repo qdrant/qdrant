@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use common::ambient;
 use common::reason::Reason;
-use common::universal_io::{OkNotFound as _, UniversalAppendFs, UniversalWriteFsAsync};
+use common::universal_io::{OkNotFound as _, Populate, UniversalAppendFs, UniversalWriteFsAsync};
 use segment::common::operation_error::OperationResult;
 use segment::data_types::update_metering::indexed_value_bytes;
 use segment::index::payload_config::{
@@ -13,6 +13,7 @@ use segment::index::payload_config::{
 };
 use segment::index::struct_payload_index::{StorageType, build_detached_field_indexes};
 use segment::json_path::JsonPath;
+use segment::payload_storage::read_only::ReadOnlyPayloadStorage;
 use segment::segment::update_only::UpdateOnlySegmentEnum;
 use segment::segment_constructor::get_payload_index_path;
 use segment::types::PayloadFieldSchema;
@@ -175,18 +176,22 @@ where
         let scratch = tempfile::Builder::new()
             .prefix("payload-index-")
             .tempdir_in(temp_path)?;
+        // The build reads every payload, so fetch the storage whole instead of the block-by-block
+        // reads the lookup's lazily-populated handle would do. The handle is our own, so dropping
+        // it before the upload frees its local copy without touching the lookup's.
+        let payload_storage =
+            ReadOnlyPayloadStorage::open(&self.fs, segment.path.clone(), Populate::Blocking)?;
         let mut bytes = 0u64;
         let types = {
             let segments = self.segments.read();
             let lookup = segments.get(segment.uuid)?.read();
-            let payload_storage = lookup.payload_storage.borrow();
             let id_tracker = lookup.id_tracker.borrow();
             build_detached_field_indexes(
                 scratch.path(),
                 StorageType::from_appendable(segment.appendable),
                 field,
                 schema,
-                &*payload_storage,
+                &payload_storage,
                 &*id_tracker,
                 |payload| {
                     bytes = bytes.saturating_add(indexed_value_bytes(payload, field)?);
@@ -194,6 +199,7 @@ where
                 },
             )?
         };
+        drop(payload_storage);
         let remote = get_payload_index_path(&segment.path);
         futures::executor::block_on(copy_dir(&self.fs, scratch.path(), &remote))?;
         Ok((types, bytes))
