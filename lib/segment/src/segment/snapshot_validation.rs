@@ -104,6 +104,14 @@ fn validate_compressed_index<W: Weight>(
         ));
     }
 
-    Index::<W>::open_ro(&MmapFs, path)?.validate()?;
+    let index = Index::<W>::open_ro(&MmapFs, path)?;
+    index.validate()?;
+
+    // Unpacking and validating pulled the whole index into the page cache, drop it again if the
+    // index is meant to stay on disk
+    if config.memory_placement().is_cold() {
+        index.clear_cache()?;
+    }
+
     Ok(())
 }
