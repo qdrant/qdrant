@@ -6,6 +6,8 @@
 //! sent as is to a remote indexer, so that it builds what the local build would, whatever its
 //! own version and flags.
 
+use crate::types::IndexingEffort;
+
 /// The algorithm of the main graph, with its parameters.
 ///
 /// A new algorithm, or a version of one with other parameters, is a new variant here and a new
@@ -44,6 +46,44 @@ impl Default for PipnnSettings {
             leaf_k: 4,
             reservoir_factor: 2,
             fanout: DEFAULT_FANOUT.to_vec(),
+        }
+    }
+}
+
+// The efforts were placed against HNSW's `ef_construct` on glove-100, cohere-wiki-1M and
+// dbpedia-openai-1M: each gives about the graph quality of HNSW at the
+// `IndexingEffort::default_ef_construct` of the same effort, at the same search `ef`. The fanout
+// sets the build time; a larger leaf k and reservoirs mainly make the graph denser.
+impl IndexingEffort {
+    /// The PiPNN settings of this effort.
+    pub fn pipnn_settings(self) -> PipnnSettings {
+        match self {
+            // Each point in about 10 leaves instead of the 14 of `Medium`, builds in about 0.75x
+            // of its time. About the quality of HNSW at `ef_construct` 64.
+            IndexingEffort::Low => PipnnSettings {
+                leaf_k: 4,
+                reservoir_factor: 2,
+                fanout: vec![5, 2],
+            },
+            // The default. About the quality of HNSW at `ef_construct` 100, and builds in 0.56x
+            // of the time of `High`.
+            IndexingEffort::Medium => PipnnSettings {
+                leaf_k: 4,
+                reservoir_factor: 2,
+                fanout: vec![7, 2],
+            },
+            // The paper's fanout, the defaults of `PipnnSettings`. About the quality of HNSW at
+            // `ef_construct` 200.
+            IndexingEffort::High => PipnnSettings::default(),
+            // Where the quality tops out, larger settings were within noise of it. The larger
+            // fanout adds quality, the larger leaf k and reservoirs add density. About the
+            // quality of HNSW at `ef_construct` 400, and builds in about 1.7x of the time of
+            // `High`.
+            IndexingEffort::XHigh => PipnnSettings {
+                leaf_k: 6,
+                reservoir_factor: 3,
+                fanout: vec![15, 3],
+            },
         }
     }
 }
