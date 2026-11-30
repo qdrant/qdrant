@@ -55,6 +55,17 @@ impl Collection {
             .await?;
         self.apply_reshard_state(resharding).await?;
         self.apply_shard_info(shards, shards_key_mapping).await?;
+
+        // Transfers and resharding may have ended without their actions running here
+        if let Err(err) = self
+            .shards_holder
+            .read()
+            .await
+            .retry_scale_down_cleanup(None)
+            .await
+        {
+            log::error!("Failed scale-down cleanup after applying snapshot: {err}");
+        }
         self.apply_payload_index_schema(payload_index_schema)
             .await?;
         // Reconcile named vectors at the segment level to match the new config.
