@@ -1285,6 +1285,17 @@ impl ShardReplicaSet {
         is_updatable && !self.is_locally_disabled(peer_id)
     }
 
+    /// Check if this shard is a resharding target still receiving points.
+    /// True only while no replica is readable.
+    pub fn shard_is_resharding_target(&self) -> bool {
+        let replica_state = self.replica_state.read();
+        let peers = replica_state.peers();
+        peers
+            .values()
+            .any(|&state| state == ReplicaState::Resharding)
+            && !peers.values().any(|state| state.is_readable())
+    }
+
     /// Check if this shard is active.
     /// By active, we mean, that at least one replica have `is_active` state.
     /// It is possible, that some replicas are not active, if they are created in a `Partial` state.

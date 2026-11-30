@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use collection::collection::{Collection, RequestShardTransfer};
-use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use collection::config::{CollectionConfigInternal, CollectionParams, ShardingMethod, WalConfig};
 use collection::operations::types::CollectionResult;
 use collection::operations::vector_params_builder::VectorParamsBuilder;
 use collection::optimizers_builder::OptimizersConfig;
@@ -20,6 +20,7 @@ use collection::shards::transfer::{
 };
 use common::budget::ResourceBudget;
 use segment::types::Distance;
+use tonic::transport::Uri;
 
 /// Test collections for this upper bound of shards.
 /// Testing with more shards is problematic due to `number of open files problem`
@@ -228,6 +229,69 @@ pub async fn new_local_collection(
             .await?;
     }
     Ok(collection)
+}
+
+/// Custom sharding config with no shards; shards come with shard keys
+#[cfg(test)]
+pub fn custom_sharding_config() -> CollectionConfigInternal {
+    let params = CollectionParams {
+        vectors: VectorParamsBuilder::new(4, Distance::Dot).build().into(),
+        shard_number: NonZeroU32::new(1).unwrap(),
+        sharding_method: Some(ShardingMethod::Custom),
+        ..CollectionParams::empty()
+    };
+
+    CollectionConfigInternal {
+        params,
+        optimizer_config: TEST_OPTIMIZERS_CONFIG.clone(),
+        wal_config: WalConfig {
+            wal_capacity_mb: 1,
+            wal_segments_ahead: 0,
+            wal_retain_closed: 1,
+        },
+        hnsw_config: Default::default(),
+        quantization_config: Default::default(),
+        strict_mode_config: Default::default(),
+        uuid: None,
+        metadata: None,
+        created_at: None,
+    }
+}
+
+/// Channel service that resolves the local peer, so `create_shard_key` accepts placements on it
+#[cfg(test)]
+pub fn local_peer_channel_service() -> ChannelService {
+    let channel_service = ChannelService::new(REST_PORT, false, None, None);
+    channel_service
+        .id_to_address
+        .write()
+        .insert(0, Uri::from_static("http://127.0.0.1:6333"));
+    channel_service
+}
+
+/// Custom sharded collection on the local peer, with no shards yet
+#[cfg(test)]
+pub async fn custom_sharding_collection_fixture(id: &str, path: &Path) -> Collection {
+    Collection::new(
+        id.to_string(),
+        0,
+        path,
+        &path.join("snapshots"),
+        &custom_sharding_config(),
+        Default::default(),
+        CollectionShardDistribution::all_local(Some(0), 0),
+        None,
+        local_peer_channel_service(),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 /// Default to a collection with all the shards local
