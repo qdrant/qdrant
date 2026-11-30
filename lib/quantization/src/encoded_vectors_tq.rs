@@ -23,7 +23,7 @@ use crate::encoded_vectors::{
 use crate::quantile::find_quantile_interval_per_coordinate_with_preprocess;
 use crate::symmetric_vectors::{DuplicateKey, SymmetricVectors};
 use crate::turboquant::math::std_normal_cdf;
-use crate::turboquant::matrix::{CODES_IN_F32, StorageSource, TurboMatrixOperands};
+use crate::turboquant::matrix::{StorageSource, TurboMatrixOperands, codes_in_f32};
 use crate::turboquant::quantization::{ErrorCorrection, TurboQuantizer};
 use crate::turboquant::{EncodedQueryTQ, TQBits, TQMode, TQRotation};
 
@@ -453,7 +453,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsTQ<TStorage> {
     where
         TStorage: Sync,
     {
-        self.matrix_operands_with(CODES_IN_F32)
+        self.matrix_operands_with(codes_in_f32())
     }
 
     /// [`Self::matrix_operands`], with the Normal 2, 4, and 8 bits decoded to f32 if

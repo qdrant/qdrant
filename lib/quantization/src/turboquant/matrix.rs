@@ -7,8 +7,9 @@
 //! folded with their coordinates' `D'` into the i8 values `score_symmetric` multiplies (see
 //! [`query4bit::fold_codes`]) and scored as 8-bit codes. The scores are exact, except for 16
 //! bits, decoded to f32 and summed by the f32 kernels, about 1e-7 of the inputs' magnitude
-//! off, as no integer kernel was faster. On aarch64, which has no code tile, the Normal 2, 4,
-//! and 8 bits and the folded TQ+ values are decoded to f32 as well, see [`CODES_IN_F32`].
+//! off, as no integer kernel was faster. On aarch64 CPUs without the dot product instructions,
+//! which have no code tile, the Normal 2, 4, and 8 bits and the folded TQ+ values are decoded
+//! to f32 as well, see [`codes_in_f32`].
 
 use std::marker::PhantomData;
 
@@ -28,15 +29,22 @@ use crate::turboquant::quantization::{
 use crate::turboquant::simd::{query1bit, query2bit, query4bit};
 
 /// Whether [`TurboMatrixOperands::new`] decodes the Normal 2, 4, and 8 bits and the folded TQ+
-/// 2 and 4 bits to f32 for the f32 kernels instead of keeping them as codes: on aarch64, where
-/// the code types have only the scalar kernel, far slower than NEON scoring per pair.
+/// 2 and 4 bits to f32 for the f32 kernels instead of keeping them as codes: on aarch64 CPUs
+/// without the dot product instructions (`dotprod`, optional before Armv8.4), where the code
+/// types have only the scalar kernel, far slower than NEON scoring per pair. The others score
+/// the codes with `sdot`.
 ///
 /// The products are integers of at most 128², so the f32 sums are exact as long as they stay
 /// within 2²⁴: always for up to 1024 positions. Beyond, they can round, about 1e-7 of the
 /// inputs' magnitude (at most 1536 · 128² ≈ 2.5e7 at dim 1536), though sums of real vectors
 /// stay far lower.
 #[doc(hidden)]
-pub const CODES_IN_F32: bool = cfg!(target_arch = "aarch64");
+pub fn codes_in_f32() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return !std::arch::is_aarch64_feature_detected!("dotprod");
+    #[cfg(not(target_arch = "aarch64"))]
+    return false;
+}
 
 /// Encoded TurboQuant vectors by point, read in batches.
 pub trait TurboSource: Sync {
@@ -259,7 +267,7 @@ enum Decode {
     Codebook { bits: u32, codebook: [f32; 16] },
     /// TQ+ codes of 2 or 4 bits folded by `fold` with the Q15 `factors` of their positions,
     /// the i8 values that `score_symmetric` multiplies: as 8-bit codes, or as f32 if
-    /// [`CODES_IN_F32`].
+    /// [`codes_in_f32`].
     Folded { fold: Fold, factors: Vec<i16> },
 }
 
@@ -270,13 +278,13 @@ type Fold = fn(&[u8], &[i16], &mut [u8], u8);
 pub enum TurboMatrixOperands<'a, S> {
     /// 1 and 1.5 bits: the stored sign bits.
     Bits(TurboOperands<'a, S, Bits>),
-    /// 2 bits, Normal, unless [`CODES_IN_F32`].
+    /// 2 bits, Normal, unless [`codes_in_f32`].
     Codes2(TurboOperands<'a, S, Codes2>),
-    /// 4 bits, Normal, unless [`CODES_IN_F32`].
+    /// 4 bits, Normal, unless [`codes_in_f32`].
     Codes4(TurboOperands<'a, S, Codes4>),
-    /// 8 bits and the folded TQ+ 2 and 4 bits, unless [`CODES_IN_F32`].
+    /// 8 bits and the folded TQ+ 2 and 4 bits, unless [`codes_in_f32`].
     Codes8(TurboOperands<'a, S, Codes8>),
-    /// 16 bits, and with [`CODES_IN_F32`] the Normal 2, 4, and 8 bits and the folded TQ+ 2
+    /// 16 bits, and with [`codes_in_f32`] the Normal 2, 4, and 8 bits and the folded TQ+ 2
     /// and 4 bits: decoded to f32, see the module.
     F32(TurboOperands<'a, S, f32>),
 }
@@ -285,11 +293,12 @@ impl<'a, S: TurboSource> TurboMatrixOperands<'a, S> {
     /// Operands that score as `score_symmetric`, negated if `invert`. `None` for L1, which
     /// has no matrix form.
     pub fn new(quantizer: &'a TurboQuantizer, source: S, invert: bool) -> Option<Self> {
-        Self::new_with(quantizer, source, invert, CODES_IN_F32)
+        Self::new_with(quantizer, source, invert, codes_in_f32())
     }
 
     /// [`Self::new`], with the Normal 2, 4, and 8 bits decoded to f32 if `codes_in_f32`: to
-    /// test and benchmark the aarch64 operands elsewhere.
+    /// test and benchmark the operands of aarch64 CPUs without the dot product instructions
+    /// elsewhere.
     #[doc(hidden)]
     pub fn new_with(
         quantizer: &'a TurboQuantizer,
@@ -600,7 +609,8 @@ fn codebook_values<const BITS: usize>(codes: &[u8], codebook: &[f32; 16], out: &
     } else {
         0
     };
-    // No NEON decode yet: one code at a time, which took 11% of a leaf's time at dim 1536 on x86
+    // No NEON decode, as only aarch64 CPUs without the dot product instructions get here: one
+    // code at a time, which took 11% of a leaf's time at dim 1536 on x86
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
     codebook_values_scalar::<BITS>(done, codes, codebook, out);

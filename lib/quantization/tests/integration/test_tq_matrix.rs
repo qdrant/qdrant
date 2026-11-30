@@ -1,7 +1,8 @@
 //! TurboQuant matrix operands against `score_internal`: the best columns of each row by brute
 //! force, through every kernel the CPU supports. Exact for the integer widths, TQ+ 2 and 4
-//! bits included; within a tolerance for those decoded to f32: 16 bits, and on aarch64 (or
-//! forced with `codes_in_f32`) the Normal 2, 4, and 8 bits and TQ+ 2 and 4 bits.
+//! bits included; within a tolerance for those decoded to f32: 16 bits, and on aarch64 without
+//! the dot product instructions (or forced with `codes_in_f32`) the Normal 2, 4, and 8 bits and
+//! TQ+ 2 and 4 bits.
 
 use std::sync::atomic::AtomicBool;
 
@@ -11,7 +12,7 @@ use pairwise::{Cols, Kernel, TopK};
 use quantization::encoded_storage::{TestEncodedStorage, TestEncodedStorageBuilder};
 use quantization::encoded_vectors::{DistanceType, EncodedVectors, VectorParameters};
 use quantization::encoded_vectors_tq::{self, EncodedVectorsTQ};
-use quantization::turboquant::matrix::CODES_IN_F32;
+use quantization::turboquant::matrix::codes_in_f32;
 use quantization::turboquant::{TQBits, TQMode, TQRotation};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
@@ -174,7 +175,7 @@ const DISTANCES: [DistanceType; 3] = [DistanceType::Dot, DistanceType::Cosine, D
 /// that cross the depth slices of every kernel (256 f32 values, 1024 codes) with a tail of an
 /// odd number of 8-bit pair steps. The sign only at the small one.
 fn check_all(bits: TQBits, modes: &[TQMode], tolerance: Option<f32>) {
-    check_all_with(bits, modes, CODES_IN_F32, tolerance);
+    check_all_with(bits, modes, codes_in_f32(), tolerance);
 }
 
 /// [`check_all`] with the Normal 2, 4, and 8 bits decoded to f32 if `codes_in_f32`.
@@ -207,16 +208,17 @@ fn one_bit() {
 }
 
 /// Integer sums of codebook values, in the same order of operations: exact. Decoded to f32 on
-/// aarch64, see [`codebooks_in_f32`].
+/// aarch64 without the dot product instructions, see [`codebooks_in_f32`].
 #[test]
 fn codebooks() {
-    let tolerance = CODES_IN_F32.then_some(2e-6);
+    let tolerance = codes_in_f32().then_some(2e-6);
     check_all(TQBits::Bits2, &[TQMode::Normal], tolerance);
     check_all(TQBits::Bits4, &[TQMode::Normal], tolerance);
 }
 
-/// The aarch64 operands of [`codebooks`] on every platform: codebook values summed in f32,
-/// restarted every 256. Exact here, as the sums stay within 2²⁴.
+/// The operands of [`codebooks`] on aarch64 without the dot product instructions, on every
+/// platform: codebook values summed in f32, restarted every 256. Exact here, as the sums stay
+/// within 2²⁴.
 #[test]
 fn codebooks_in_f32() {
     check_all_with(TQBits::Bits2, &[TQMode::Normal], true, Some(2e-6));
@@ -224,35 +226,37 @@ fn codebooks_in_f32() {
 }
 
 /// TQ+ codes folded with `D'` into the i8 values `score_internal` multiplies, as 8-bit codes:
-/// exact. Decoded to f32 on aarch64, see [`folded_codebooks_in_f32`].
+/// exact. Decoded to f32 on aarch64 without the dot product instructions, see
+/// [`folded_codebooks_in_f32`].
 #[test]
 fn folded_codebooks() {
-    let tolerance = CODES_IN_F32.then_some(2e-6);
+    let tolerance = codes_in_f32().then_some(2e-6);
     check_all(TQBits::Bits2, &[TQMode::Plus], tolerance);
     check_all(TQBits::Bits4, &[TQMode::Plus], tolerance);
 }
 
-/// The aarch64 operands of [`folded_codebooks`] on every platform: the folded values summed in
-/// f32, restarted every 256.
+/// The operands of [`folded_codebooks`] on aarch64 without the dot product instructions, on
+/// every platform: the folded values summed in f32, restarted every 256.
 #[test]
 fn folded_codebooks_in_f32() {
     check_all_with(TQBits::Bits2, &[TQMode::Plus], true, Some(2e-6));
     check_all_with(TQBits::Bits4, &[TQMode::Plus], true, Some(2e-6));
 }
 
-/// Integer sums of grid values: exact. Decoded to f32 on aarch64, see
-/// [`eight_bits_in_f32`].
+/// Integer sums of grid values: exact. Decoded to f32 on aarch64 without the dot product
+/// instructions, see [`eight_bits_in_f32`].
 #[test]
 fn eight_bits() {
     check_all(
         TQBits::Bits8,
         &[TQMode::Normal],
-        CODES_IN_F32.then_some(2e-6),
+        codes_in_f32().then_some(2e-6),
     );
 }
 
-/// The aarch64 operands of [`eight_bits`] on every platform: grid values summed in f32,
-/// restarted every 256. Exact here, as the sums stay below 2²⁴.
+/// The operands of [`eight_bits`] on aarch64 without the dot product instructions, on every
+/// platform: grid values summed in f32, restarted every 256. Exact here, as the sums stay below
+/// 2²⁴.
 #[test]
 fn eight_bits_in_f32() {
     check_all_with(TQBits::Bits8, &[TQMode::Normal], true, Some(2e-6));
