@@ -102,7 +102,7 @@ pub struct FeatureFlags {
     /// from, and whose vectors support it. Only changes how graphs are built: the resulting
     /// graph has the same format either way.
     ///
-    /// Enabled by default.
+    /// Disabled by default.
     pub pipnn_graph_building: bool,
 
     /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],
@@ -131,7 +131,7 @@ impl Default for FeatureFlags {
             transfer_raw_payloads: true,
             combined_vector_storage: true,
             versioned_deletes: false,
-            pipnn_graph_building: true,
+            pipnn_graph_building: false,
             serverless_compatible: false,
         }
     }
