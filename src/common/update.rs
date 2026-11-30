@@ -943,9 +943,7 @@ pub async fn do_create_index(
     // The index operation is still sent to all replicas, without consensus: it is a no-op
     // on segments that already have the index, but it builds the index where it is
     // missing and makes `wait` cover the build, like the consensus path below does.
-    if common::flags::feature_flags().skip_consensus_for_existing_payload_index
-        && let Some(field_schema) = &operation.field_schema
-    {
+    if let Some(field_schema) = &operation.field_schema {
         let field_schema = field_schema.clone().normalized();
         if payload_index_exists(
             &dispatcher,
