@@ -298,11 +298,6 @@ impl Collection {
             )
             .await;
 
-        // A dummy may have loaded as a local shard now
-        if let Err(err) = shard_holder.retry_scale_down_cleanup(None).await {
-            log::error!("Failed scale-down cleanup of collection {collection_id} on load: {err}");
-        }
-
         let shared_shard_holder = SharedShardHolder::new(shard_holder);
 
         let collection_stats_cache = CollectionSizeStatsCache::new_with_values(

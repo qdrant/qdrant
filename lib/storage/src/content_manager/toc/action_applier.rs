@@ -406,14 +406,6 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
-                if state.is_none() {
-                    shard_holder
-                        .read()
-                        .await
-                        .retry_scale_down_cleanup(None)
-                        .await?;
-                }
-
                 Ok(())
             }
 
