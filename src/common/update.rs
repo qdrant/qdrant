@@ -957,6 +957,9 @@ pub async fn do_create_index(
             let toc = dispatcher
                 .toc(&auth, &new_unchecked_verification_pass())
                 .clone();
+            // The index operation below reaches every peer, so refuse `nested` while a peer
+            // too old to build it per element is present, as the consensus path does
+            check_nested(&toc, &operation.field_name, &field_schema)?;
             return do_create_index_internal(
                 toc,
                 collection_name,
