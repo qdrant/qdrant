@@ -1,5 +1,7 @@
 mod optimize;
 #[cfg(feature = "serverless")]
+mod payload_schema;
+#[cfg(feature = "serverless")]
 mod serverless;
 mod shard_read;
 mod snapshots;

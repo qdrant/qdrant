@@ -886,3 +886,4 @@ fn live_reload_follows_an_index_recreated_with_the_same_schema() {
 }
 
 mod fully_indexed;
+mod optimize_payload_schema;
