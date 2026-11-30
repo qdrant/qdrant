@@ -485,7 +485,8 @@ impl ShardHolder {
             }
 
             // Remove any points that might have been transferred from target shard
-            self.delete_points_outside_ring(id, shard, WaitUntil::Wal)
+            let cleaned = self
+                .delete_points_outside_ring(id, shard, WaitUntil::Wal)
                 .await?;
 
             // An incoming transfer may bring copies back
@@ -493,7 +494,7 @@ impl ShardHolder {
             let incoming = self.get_transfers(|transfer| {
                 transfer.to == this_peer_id && is_plain_transfer_into(transfer, id)
             });
-            if !incoming.is_empty() {
+            if !cleaned || !incoming.is_empty() {
                 self.pending_scale_down_cleanup
                     .write(|ids| ids.insert(id))?;
             }
@@ -503,6 +504,7 @@ impl ShardHolder {
     }
 
     /// Clean marked replicas that no transfer or resharding of their key can bring copies into.
+    /// Keeps the mark while the local shard is a dummy.
     ///
     /// `ending` is a transfer that is ending but still registered. Call before promoting its target.
     pub async fn retry_scale_down_cleanup(
@@ -540,10 +542,13 @@ impl ShardHolder {
                 continue;
             }
 
-            self.delete_points_outside_ring(id, shard, WaitUntil::Segment)
-                .await?;
-            self.pending_scale_down_cleanup
-                .write(|ids| ids.remove(&id))?;
+            if self
+                .delete_points_outside_ring(id, shard, WaitUntil::Segment)
+                .await?
+            {
+                self.pending_scale_down_cleanup
+                    .write(|ids| ids.remove(&id))?;
+            }
         }
 
         Ok(())
@@ -554,17 +559,22 @@ impl ShardHolder {
         id: ShardId,
         shard: &ShardReplicaSet,
         wait: WaitUntil,
-    ) -> CollectionResult<()> {
+    ) -> CollectionResult<bool> {
+        // A dummy may stand in for shard files that load again later
+        if shard.is_dummy().await {
+            log::warn!("Postponing scale-down cleanup of shard {id}, its local shard is a dummy");
+            return Ok(false);
+        }
         let Some(filter) = self.hash_ring_filter(id) else {
             log::warn!("Skipping scale-down cleanup of shard {id}, it has no hash ring");
-            return Ok(());
+            return Ok(true);
         };
         let filter = Filter::new_must_not(Condition::new_custom(Arc::new(filter)));
         shard
             .delete_local_points(filter, DeferredBehavior::WithDeferred, wait)
             .unmeasured(reason("Internal operation"))
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Revert resharding hash-ring into regular mode.
