@@ -21,7 +21,10 @@ pub use self::vector_name_ops::{
 use crate::PeerId;
 use crate::operations::point_ops::PointOperations;
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, EnumDiscriminants, Hash)]
+/// `Debug` is implemented by hand and prints only [`CollectionUpdateOperations::log_summary`],
+/// so formatting an operation with `{:?}` never writes point payloads, vectors or filter values
+/// to logs. Serialize the operation (e.g. with `serde_json`) to see its full contents.
+#[derive(Clone, PartialEq, Deserialize, Serialize, EnumDiscriminants, Hash)]
 #[strum_discriminants(derive(EnumIter))]
 #[serde(untagged, rename_all = "snake_case")]
 pub enum CollectionUpdateOperations {

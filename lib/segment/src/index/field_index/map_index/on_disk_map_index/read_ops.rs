@@ -103,9 +103,9 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
             Err(err) => {
                 debug_assert!(
                     false,
-                    "Error while getting count for value {value:?}: {err:?}",
+                    "Error while getting count for a map index value: {err:?}",
                 );
-                log::error!("Error while getting count for value {value:?}: {err:?}");
+                log::error!("Error while getting count for a map index value: {err:?}");
                 None
             }
         }
@@ -133,9 +133,9 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
             Err(err) => {
                 debug_assert!(
                     false,
-                    "Error while getting iterator for value {value:?}: {err:?}",
+                    "Error while getting iterator for a map index value: {err:?}",
                 );
-                log::error!("Error while getting iterator for value {value:?}: {err:?}");
+                log::error!("Error while getting iterator for a map index value: {err:?}");
                 Box::new(iter::empty())
             }
         }
