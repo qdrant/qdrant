@@ -487,3 +487,42 @@ pub fn config_update_api(cfg: &mut web::ServiceConfig) {
     #[cfg(feature = "staging")]
     cfg.service(staging_operation);
 }
+
+#[cfg(test)]
+mod tests {
+    use actix_web::http::StatusCode;
+    use actix_web::{App, Responder, test, web};
+    use actix_web_validator::{Query, QueryConfig};
+
+    use super::UpdateParams;
+    use crate::actix::validation_error_handler;
+
+    #[actix_web::test]
+    async fn update_timeout_query_status() {
+        async fn extract(params: Query<UpdateParams>) -> impl Responder {
+            params
+                .timeout
+                .map_or_else(String::new, |timeout| timeout.to_string())
+        }
+
+        let query_config = QueryConfig::default()
+            .error_handler(|err, req| validation_error_handler("query parameters", err, req));
+        let app = test::init_service(
+            App::new()
+                .app_data(query_config)
+                .route("/", web::get().to(extract)),
+        )
+        .await;
+
+        for (uri, expected) in [
+            ("/", StatusCode::OK),
+            ("/?timeout=1", StatusCode::OK),
+            ("/?timeout=0", StatusCode::UNPROCESSABLE_ENTITY),
+            ("/?timeout=invalid", StatusCode::BAD_REQUEST),
+        ] {
+            let request = test::TestRequest::get().uri(uri).to_request();
+            let response = test::call_service(&app, request).await;
+            assert_eq!(response.status(), expected, "{uri}");
+        }
+    }
+}

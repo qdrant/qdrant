@@ -1,4 +1,3 @@
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +39,8 @@ pub struct UpdateParams {
     #[serde(default)]
     pub ordering: WriteOrdering,
     #[serde(default)]
-    pub timeout: Option<NonZeroU64>,
+    #[validate(range(min = 1))]
+    pub timeout: Option<u64>,
 }
 
 impl UpdateParams {
@@ -49,15 +49,11 @@ impl UpdateParams {
         ordering: Option<api::grpc::qdrant::WriteOrdering>,
         timeout: Option<u64>,
     ) -> tonic::Result<Self> {
-        let timeout = match timeout {
-            Some(0) => {
-                return Err(tonic::Status::invalid_argument(
-                    "timeout must be 1 or larger".to_string(),
-                ));
-            }
-            Some(t) => NonZeroU64::new(t),
-            None => None,
-        };
+        if timeout == Some(0) {
+            return Err(tonic::Status::invalid_argument(
+                "timeout must be 1 or larger",
+            ));
+        }
 
         let params = Self {
             wait: wait.unwrap_or(false),
@@ -69,11 +65,11 @@ impl UpdateParams {
     }
 
     pub(crate) fn timeout(&self) -> Option<Duration> {
-        self.timeout.map(|num| Duration::from_secs(num.get()))
+        self.timeout.map(Duration::from_secs)
     }
 
     pub(crate) fn timeout_as_secs(&self) -> Option<usize> {
-        self.timeout.map(|i| i.get() as usize)
+        self.timeout.map(|timeout| timeout as usize)
     }
 }
 
@@ -1254,15 +1250,13 @@ pub async fn update(
         wait_override,
     } = internal_params;
 
-    let UpdateParams {
-        wait,
-        ordering,
-        timeout,
-    } = params;
+    let UpdateParams { wait, ordering, .. } = params;
 
     // Default missing timeout to the inter-node update timeout so REST/gRPC
     // user requests can't wait indefinitely on a vanished client.
-    let timeout = timeout.or_else(|| Some(toc.get_channel_service().request_timeout()));
+    let timeout = params
+        .timeout()
+        .or_else(|| Some(toc.get_channel_service().request_timeout()));
 
     // Use wait_override if present, otherwise fall back to the wait boolean
     let wait =
