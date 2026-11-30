@@ -266,8 +266,11 @@ pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(
     }
 
     if let Some(geo_polygon) = &condition.geo_polygon {
-        let (exterior_hashes, interior_hashes) =
-            polygon_hashes_estimation(geo_polygon, GEO_QUERY_MAX_REGION);
+        let Some((exterior_hashes, interior_hashes)) =
+            polygon_hashes_estimation(geo_polygon, GEO_QUERY_MAX_REGION).ok()
+        else {
+            return Ok(None);
+        };
         let mut exterior_estimation = geo.match_cardinality(&exterior_hashes)?;
 
         for interior in &interior_hashes {

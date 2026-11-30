@@ -99,7 +99,8 @@ impl ShardReplicaSet {
                     );
                 } else {
                     log::debug!(
-                        "Operation {operation:?} rejected on this peer, force flag required in recovery state",
+                        "Operation {} rejected on this peer, force flag required in recovery state",
+                        operation.operation.log_summary(),
                     );
                 }
             }
@@ -305,17 +306,19 @@ impl ShardReplicaSet {
                     );
                 } else {
                     log::warn!(
-                        "Operation {operation:?} was rejected by some node(s), retrying... \
-                         (attempt {attempt}/{UPDATE_MAX_CLOCK_REJECTED_RETRIES})"
+                        "Operation {} was rejected by some node(s), retrying... \
+                         (attempt {attempt}/{UPDATE_MAX_CLOCK_REJECTED_RETRIES})",
+                        operation.log_summary(),
                     );
                 }
             }
         }
 
         Err(CollectionError::service_error(format!(
-            "Failed to apply operation {operation:?} \
+            "Failed to apply operation {} \
              after {UPDATE_MAX_CLOCK_REJECTED_RETRIES} attempts, \
              all attempts were rejected",
+            operation.log_summary(),
         )))
     }
 

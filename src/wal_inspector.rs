@@ -70,9 +70,14 @@ fn print_collection_wal(wal_path: &Path) {
                 match entry {
                     Ok((idx, op)) => {
                         println!("==========================");
+                        // `Debug` of an operation is redacted, serialize it to see the contents
+                        let operation =
+                            serde_json::to_string_pretty(&op.operation).unwrap_or_else(|err| {
+                                format!("{:?} (failed to serialize: {err})", op.operation)
+                            });
                         println!(
-                            "Entry: {idx} Operation: {:?} Clock: {:?}",
-                            op.operation, op.clock_tag
+                            "Entry: {idx} Operation: {operation} Clock: {:?}",
+                            op.clock_tag
                         );
                         count += 1;
                     }

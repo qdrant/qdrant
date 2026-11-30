@@ -340,8 +340,10 @@ impl GeohashBoundingBox {
     }
 }
 
-impl From<GeoBoundingBox> for GeohashBoundingBox {
-    fn from(bounding_box: GeoBoundingBox) -> Self {
+impl TryFrom<GeoBoundingBox> for GeohashBoundingBox {
+    type Error = OperationError;
+
+    fn try_from(bounding_box: GeoBoundingBox) -> OperationResult<Self> {
         let GeoPoint {
             lat: OrderedFloat(max_lat),
             lon: OrderedFloat(min_lon),
@@ -351,18 +353,22 @@ impl From<GeoBoundingBox> for GeohashBoundingBox {
             lon: OrderedFloat(max_lon),
         } = bounding_box.bottom_right;
 
-        // Unwrap is acceptable, as data should be validated before
-        let north_west = encode_max_precision(min_lon, max_lat).unwrap();
-        let south_west = encode_max_precision(min_lon, min_lat).unwrap();
-        let south_east = encode_max_precision(max_lon, min_lat).unwrap();
-        let north_east = encode_max_precision(max_lon, max_lat).unwrap();
+        // Coordinates are user input (query filters), so don't include them in the error:
+        // the error is returned to the client and may end up in logs.
+        let encode = |lon, lat| {
+            encode_max_precision(lon, lat).map_err(|_| {
+                OperationError::validation_error(
+                    "Geo coordinates of the condition are out of range",
+                )
+            })
+        };
 
-        Self {
-            north_west,
-            south_west,
-            south_east,
-            north_east,
-        }
+        Ok(Self {
+            north_west: encode(min_lon, max_lat)?,
+            south_west: encode(min_lon, min_lat)?,
+            south_east: encode(max_lon, min_lat)?,
+            north_east: encode(max_lon, max_lat)?,
+        })
     }
 }
 
@@ -425,7 +431,7 @@ pub fn circle_hashes(circle: &GeoRadius, max_regions: usize) -> OperationResult<
     {
         return Err(OperationError::service_error("Invalid circle"));
     }
-    let full_geohash_bounding_box: GeohashBoundingBox = geo_bounding_box.into();
+    let full_geohash_bounding_box = GeohashBoundingBox::try_from(geo_bounding_box)?;
 
     let mapping_fn = |precision| {
         full_geohash_bounding_box
@@ -453,7 +459,7 @@ pub fn rectangle_hashes(
             "max_regions cannot be equal to zero",
         ));
     }
-    let full_geohash_bounding_box: GeohashBoundingBox = (*rectangle).into();
+    let full_geohash_bounding_box = GeohashBoundingBox::try_from(*rectangle)?;
 
     let mapping_fn = |precision| full_geohash_bounding_box.geohash_regions(precision, max_regions);
     create_hashes(mapping_fn)
@@ -463,7 +469,7 @@ pub fn rectangle_hashes(
 /// number of geo-hash guaranteed to contain a boundary defined by closed LineString.
 fn boundary_hashes(boundary: &LineString, max_regions: usize) -> OperationResult<Vec<GeoHash>> {
     let geo_bounding_box = minimum_bounding_rectangle_for_boundary(boundary);
-    let full_geohash_bounding_box: GeohashBoundingBox = geo_bounding_box.into();
+    let full_geohash_bounding_box = GeohashBoundingBox::try_from(geo_bounding_box)?;
     let polygon = Polygon::new(boundary.clone(), vec![]);
 
     let mapping_fn = |precision| {
@@ -490,17 +496,17 @@ fn boundary_hashes(boundary: &LineString, max_regions: usize) -> OperationResult
 pub fn polygon_hashes_estimation(
     polygon: &GeoPolygon,
     max_regions: usize,
-) -> (Vec<GeoHash>, Vec<Vec<GeoHash>>) {
+) -> OperationResult<(Vec<GeoHash>, Vec<Vec<GeoHash>>)> {
     assert_ne!(max_regions, 0, "max_regions cannot be equal to zero");
     let polygon_wrapper = polygon.convert().polygon;
-    let exterior_hashes = boundary_hashes(&polygon_wrapper.exterior().clone(), max_regions);
+    let exterior_hashes = boundary_hashes(polygon_wrapper.exterior(), max_regions)?;
     let interiors_hashes = polygon_wrapper
         .interiors()
         .iter()
-        .map(|interior| boundary_hashes(interior, max_regions).unwrap())
-        .collect_vec();
+        .map(|interior| boundary_hashes(interior, max_regions))
+        .try_collect()?;
 
-    (exterior_hashes.unwrap(), interiors_hashes)
+    Ok((exterior_hashes, interiors_hashes))
 }
 
 /// Return as-high-as-possible with maximum of `max_regions`
@@ -513,7 +519,7 @@ pub fn polygon_hashes(polygon: &GeoPolygon, max_regions: usize) -> OperationResu
     }
     let polygon_wrapper = polygon.convert().polygon;
     let geo_bounding_box = minimum_bounding_rectangle_for_boundary(polygon_wrapper.exterior());
-    let full_geohash_bounding_box: GeohashBoundingBox = geo_bounding_box.into();
+    let full_geohash_bounding_box = GeohashBoundingBox::try_from(geo_bounding_box)?;
 
     let mapping_fn = |precision| {
         full_geohash_bounding_box
@@ -759,7 +765,7 @@ mod tests {
         };
 
         let bounding_box = minimum_bounding_rectangle_for_circle(&near_nyc_circle);
-        let rectangle: GeohashBoundingBox = bounding_box.into();
+        let rectangle = GeohashBoundingBox::try_from(bounding_box).unwrap();
         assert_eq!(rectangle.north_west, GeoHash::new(b"dr5ruj4477kd").unwrap());
         assert_eq!(rectangle.south_west, GeoHash::new(b"dr5ru46ne2ux").unwrap());
         assert_eq!(rectangle.south_east, GeoHash::new(b"dr5ru6ryw0cp").unwrap());
@@ -1463,5 +1469,54 @@ mod tests {
         };
         let hashes2 = circle_hashes(&circle2, GeoHash::MAX_LEN);
         assert!(hashes2.is_err());
+    }
+
+    /// Out-of-range coordinates in a query condition must give an error, not a panic, and
+    /// the error must not quote the coordinates: it is returned to the client and logged.
+    #[test]
+    fn out_of_range_condition_is_error_without_coordinates() {
+        const SECRET: f64 = 1234.5678;
+        const MAX_REGIONS: usize = 12;
+        let assert_redacted = |result: OperationResult<Vec<GeoHash>>| {
+            let err = result.expect_err("out-of-range condition must be an error");
+            assert!(
+                matches!(err, OperationError::ValidationError { .. }),
+                "{err:?}"
+            );
+            let message = err.to_string();
+            assert!(!message.contains("1234"), "{message}");
+            assert!(!message.contains("-179"), "{message}");
+        };
+
+        let rectangle = GeoBoundingBox {
+            top_left: GeoPoint {
+                lon: OrderedFloat(-74.0),
+                lat: OrderedFloat(SECRET),
+            },
+            bottom_right: GeoPoint {
+                lon: OrderedFloat(-73.9),
+                lat: OrderedFloat(40.7),
+            },
+        };
+        assert_redacted(rectangle_hashes(&rectangle, MAX_REGIONS));
+
+        // A large negative radius turns the bounding box inside out, past the poles
+        let circle = GeoRadius {
+            center: GeoPoint {
+                lon: OrderedFloat(0.0),
+                lat: OrderedFloat(0.0),
+            },
+            radius: OrderedFloat(-20_000_000.0),
+        };
+        assert_redacted(circle_hashes(&circle, MAX_REGIONS));
+
+        let polygon = build_polygon(vec![
+            (-74.0, SECRET),
+            (-73.9, 40.7),
+            (-73.8, 40.8),
+            (-74.0, SECRET),
+        ]);
+        assert_redacted(polygon_hashes(&polygon, MAX_REGIONS));
+        assert!(polygon_hashes_estimation(&polygon, MAX_REGIONS).is_err());
     }
 }
