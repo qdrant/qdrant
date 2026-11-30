@@ -1323,6 +1323,13 @@ impl ClusterState {
             key,
         }];
 
+        if context.peer_id == transfer.to && !transfer.is_resharding() {
+            actions.push(Action::ScaleDownCleanupAfterTransfer {
+                collection: collection.clone(),
+                transfer: transfer.clone(),
+            });
+        }
+
         let is_resharding = transfer.is_resharding();
         let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
 
@@ -1513,6 +1520,13 @@ impl ClusterState {
             collection: collection.clone(),
             key,
         }];
+
+        if context.peer_id == transfer.to && !transfer.is_resharding() {
+            actions.push(Action::ScaleDownCleanupAfterTransfer {
+                collection: collection.clone(),
+                transfer: transfer.clone(),
+            });
+        }
 
         let destination_shard = key.to_shard_id.unwrap_or(key.shard_id);
 

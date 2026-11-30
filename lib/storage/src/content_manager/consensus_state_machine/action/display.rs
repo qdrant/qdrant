@@ -176,6 +176,15 @@ impl fmt::Display for Action {
                 ReshardKeyDisplay(key),
             ),
 
+            Action::ScaleDownCleanupAfterTransfer {
+                collection,
+                transfer,
+            } => write!(
+                f,
+                "ScaleDownCleanupAfterTransfer(collection={collection}, {})",
+                TransferDisplay(transfer),
+            ),
+
             Action::RevertHashRing { collection, key } => write!(
                 f,
                 "RevertHashRing(collection={collection}, {})",

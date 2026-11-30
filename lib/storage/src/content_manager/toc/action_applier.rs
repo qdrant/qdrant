@@ -406,6 +406,14 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
+                if state.is_none() {
+                    shard_holder
+                        .read()
+                        .await
+                        .retry_scale_down_cleanup(None)
+                        .await?;
+                }
+
                 Ok(())
             }
 
@@ -424,6 +432,21 @@ impl TableOfContent {
                     .read()
                     .await
                     .scale_down_cleanup_points(key)
+                    .await?;
+
+                Ok(())
+            }
+
+            Action::ScaleDownCleanupAfterTransfer {
+                collection,
+                transfer,
+            } => {
+                let collection = self.get_collection_unchecked(collection).await?;
+                let shard_holder = collection.shards_holder();
+                shard_holder
+                    .read()
+                    .await
+                    .retry_scale_down_cleanup(Some(transfer))
                     .await?;
 
                 Ok(())
