@@ -42,6 +42,9 @@ pub struct SharedStorageConfig {
     pub hnsw_global_config: HnswGlobalConfig,
     pub load_concurrency_config: LoadConcurrencyConfig,
     pub search_thread_count: usize,
+    /// Moves a temporary segment's points into an existing appendable segment, if it holds at
+    /// most this many. `0` always keeps the temporary segment.
+    pub temp_segment_absorb_max_points: usize,
 }
 
 impl Default for SharedStorageConfig {
@@ -62,6 +65,7 @@ impl Default for SharedStorageConfig {
             hnsw_global_config: HnswGlobalConfig::default(),
             load_concurrency_config: LoadConcurrencyConfig::default(),
             search_thread_count: common::defaults::search_thread_count(common::cpu::get_num_cpus()),
+            temp_segment_absorb_max_points: 0,
         }
     }
 }
@@ -84,6 +88,7 @@ impl SharedStorageConfig {
         hnsw_global_config: HnswGlobalConfig,
         load_concurrency_config: LoadConcurrencyConfig,
         search_thread_count: usize,
+        temp_segment_absorb_max_points: usize,
     ) -> Self {
         let update_queue_size = update_queue_size.unwrap_or(match node_type {
             NodeType::Normal => DEFAULT_UPDATE_QUEUE_SIZE,
@@ -105,6 +110,7 @@ impl SharedStorageConfig {
             hnsw_global_config,
             load_concurrency_config,
             search_thread_count,
+            temp_segment_absorb_max_points,
         }
     }
 }

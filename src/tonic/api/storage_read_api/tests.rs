@@ -67,6 +67,7 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
             async_scorer: None,
             io_uring: None,
             load_concurrency: LoadConcurrencyConfig::default(),
+            temp_segment_absorb_max_points: 0,
         },
         hnsw_index: HnswConfig::default(),
         hnsw_global_config: HnswGlobalConfig::default(),
