@@ -356,12 +356,15 @@ impl SegmentBuilder {
             }
         }
 
-        // Copy points in the source segments' storage order: each source is read sequentially,
-        // all sources advancing together, instead of in (random) external-id order, which costs
-        // a page fault per point on disk-backed storages. With defragment keys, points are
-        // grouped by `ordering` first. Must stay after dedup, which relies on the external-id
-        // merge order above.
-        points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.internal_id, i.segment_index));
+        // Copy points in the source segments' storage order, with or without defrag ordering.
+        //
+        // Reading in storage order makes sequential reads more efficient, and
+        // also helps keep points that were inserted together closer.
+        if self.defragment_keys.is_empty() {
+            points_to_insert.sort_unstable_by_key(|i| (i.internal_id, i.segment_index));
+        } else {
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.internal_id, i.segment_index));
+        }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
         self.version = cmp::max(self.version, src_segment_max_version);
