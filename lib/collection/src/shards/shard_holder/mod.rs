@@ -49,6 +49,8 @@ pub struct ShardHolder {
     pub(crate) shard_transfers: Arc<SaveOnDisk<HashSet<ShardTransfer>>>,
     pub(crate) shard_transfer_changes: broadcast::Sender<ShardTransferChange>,
     pub(crate) resharding_state: SaveOnDisk<Option<ReshardState>>,
+    /// Replicas to clean again when their incoming transfer ends
+    pending_scale_down_cleanup: parking_lot::Mutex<HashSet<ShardId>>,
     /// Hash rings per shard key
     ///
     /// In case of auto sharding, this only hash a `None` hash ring. In case of custom sharding,
@@ -101,6 +103,7 @@ impl ShardHolder {
             shard_transfers,
             shard_transfer_changes,
             resharding_state,
+            pending_scale_down_cleanup: Default::default(),
             rings,
             key_mapping,
             shard_id_to_key_mapping,
@@ -366,6 +369,7 @@ common::impl_send_sync_checked!(ShardHolder {
     shard_transfers,
     shard_transfer_changes,
     resharding_state,
+    pending_scale_down_cleanup,
     rings,
     key_mapping,
     shard_id_to_key_mapping,
