@@ -3,27 +3,21 @@
 //! cover the states a consensus re-apply can land in — nothing committed, everything committed —
 //! plus the duplicate-key case that must never be mistaken for a replay.
 
-use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 
 use collection::collection::Collection;
-use collection::config::{CollectionConfigInternal, CollectionParams, ShardingMethod, WalConfig};
 use collection::operations::types::CollectionError;
-use collection::operations::vector_params_builder::VectorParamsBuilder;
-use collection::shards::channel_service::ChannelService;
-use collection::shards::collection_shard_distribution::CollectionShardDistribution;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId, ShardsPlacement};
 use collection::shards::shard_holder::SHARD_KEY_MAPPING_FILE;
 use common::budget::ResourceBudget;
-use segment::types::{Distance, ShardKey};
+use segment::types::ShardKey;
 use tempfile::Builder;
-use tonic::transport::Uri;
 
 use crate::common::{
-    REST_PORT, TEST_OPTIMIZERS_CONFIG, dummy_abort_shard_transfer, dummy_on_replica_failure,
-    dummy_request_shard_transfer,
+    custom_sharding_collection_fixture, dummy_abort_shard_transfer, dummy_on_replica_failure,
+    dummy_request_shard_transfer, local_peer_channel_service,
 };
 
 const COLLECTION_ID: &str = "test_create_shard_key";
@@ -38,66 +32,6 @@ fn placement(shards: usize) -> ShardsPlacement {
     vec![vec![PEER_ID]; shards]
 }
 
-fn custom_sharding_config() -> CollectionConfigInternal {
-    let params = CollectionParams {
-        vectors: VectorParamsBuilder::new(4, Distance::Dot).build().into(),
-        shard_number: NonZeroU32::new(1).unwrap(),
-        sharding_method: Some(ShardingMethod::Custom),
-        ..CollectionParams::empty()
-    };
-
-    CollectionConfigInternal {
-        params,
-        optimizer_config: TEST_OPTIMIZERS_CONFIG.clone(),
-        wal_config: WalConfig {
-            wal_capacity_mb: 1,
-            wal_segments_ahead: 0,
-            wal_retain_closed: 1,
-        },
-        hnsw_config: Default::default(),
-        quantization_config: Default::default(),
-        strict_mode_config: Default::default(),
-        uuid: None,
-        metadata: None,
-        created_at: None,
-    }
-}
-
-/// `create_shard_key` rejects placements referencing peers it does not know about, so the local
-/// peer has to be resolvable through the channel service.
-fn channel_service() -> ChannelService {
-    let channel_service = ChannelService::new(REST_PORT, false, None, None);
-    channel_service
-        .id_to_address
-        .write()
-        .insert(PEER_ID, Uri::from_static("http://127.0.0.1:6333"));
-    channel_service
-}
-
-/// Custom sharding starts out with no shards at all, so the distribution is empty
-async fn new_collection(path: &Path) -> Collection {
-    Collection::new(
-        COLLECTION_ID.to_string(),
-        PEER_ID,
-        path,
-        &path.join("snapshots"),
-        &custom_sharding_config(),
-        Arc::default(),
-        CollectionShardDistribution::all_local(Some(0), PEER_ID),
-        None,
-        channel_service(),
-        dummy_on_replica_failure(),
-        dummy_request_shard_transfer(),
-        dummy_abort_shard_transfer(),
-        None,
-        None,
-        ResourceBudget::default(),
-        None,
-    )
-    .await
-    .unwrap()
-}
-
 async fn load_collection(path: &Path) -> Collection {
     Collection::load(
         COLLECTION_ID.to_string(),
@@ -105,7 +39,7 @@ async fn load_collection(path: &Path) -> Collection {
         path,
         &path.join("snapshots"),
         Arc::default(),
-        channel_service(),
+        local_peer_channel_service(),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),
@@ -141,7 +75,7 @@ fn assert_bad_request(err: CollectionError) {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_shard_key_allocates_contiguous_ids() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
-    let collection = new_collection(dir.path()).await;
+    let collection = custom_sharding_collection_fixture(COLLECTION_ID, dir.path()).await;
 
     collection
         .create_shard_key(key("k"), placement(3), ReplicaState::Active)
@@ -163,7 +97,7 @@ async fn test_create_shard_key_replays_after_crash_before_commit() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
 
     {
-        let collection = new_collection(dir.path()).await;
+        let collection = custom_sharding_collection_fixture(COLLECTION_ID, dir.path()).await;
         collection
             .create_shard_key(key("k"), placement(3), ReplicaState::Active)
             .await
@@ -200,7 +134,7 @@ async fn test_create_shard_key_replays_after_crash_before_commit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_shard_key_replay_after_commit_is_dismissed() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
-    let collection = new_collection(dir.path()).await;
+    let collection = custom_sharding_collection_fixture(COLLECTION_ID, dir.path()).await;
 
     collection
         .create_shard_key(key("k"), placement(2), ReplicaState::Active)
@@ -225,7 +159,7 @@ async fn test_create_shard_key_replay_after_commit_is_dismissed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_shard_key_duplicate_with_different_placement_is_rejected() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
-    let collection = new_collection(dir.path()).await;
+    let collection = custom_sharding_collection_fixture(COLLECTION_ID, dir.path()).await;
 
     collection
         .create_shard_key(key("k"), placement(2), ReplicaState::Active)
@@ -257,7 +191,7 @@ async fn test_create_shard_key_duplicate_with_different_placement_is_rejected() 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_shard_key_rejects_empty_placement() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
-    let collection = new_collection(dir.path()).await;
+    let collection = custom_sharding_collection_fixture(COLLECTION_ID, dir.path()).await;
 
     let err = collection
         .create_shard_key(key("k"), placement(0), ReplicaState::Active)
