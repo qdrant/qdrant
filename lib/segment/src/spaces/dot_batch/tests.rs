@@ -34,8 +34,8 @@ fn assert_similarities(
 }
 
 /// The pass kernels this CPU runs, with their names.
-fn supported_kernels() -> Vec<(&'static str, PassKernel)> {
-    let mut kernels: Vec<(&'static str, PassKernel)> = Vec::new();
+fn supported_kernels() -> Vec<(&'static str, PassKernel<VectorElementType>)> {
+    let mut kernels: Vec<(&'static str, PassKernel<VectorElementType>)> = Vec::new();
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {

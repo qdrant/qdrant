@@ -2,7 +2,7 @@ use common::types::ScoreType;
 
 use super::simple_dot::dot_similarity_half;
 use crate::data_types::vectors::{DenseVector, VectorElementTypeHalf};
-use crate::spaces::metric::{Metric, default_similarity_batch};
+use crate::spaces::metric::Metric;
 #[cfg(target_arch = "x86_64")]
 use crate::spaces::metric_f16::avx::dot::avx_dot_similarity_half;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(windows)))]
@@ -11,7 +11,7 @@ use crate::spaces::metric_f16::neon::dot::neon_dot_similarity_half;
 use crate::spaces::metric_f16::sse::dot::sse_dot_similarity_half;
 #[cfg(target_arch = "x86_64")]
 use crate::spaces::simple::MIN_DIM_SIZE_AVX;
-use crate::spaces::simple::{CosineMetric, MIN_DIM_SIZE_SIMD, cosine_preprocess};
+use crate::spaces::simple::{CosineMetric, DotProductMetric, MIN_DIM_SIZE_SIMD, cosine_preprocess};
 #[cfg(target_arch = "x86_64")]
 use crate::spaces::simple_avx::*;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(windows)))]
@@ -62,7 +62,7 @@ impl Metric<VectorElementTypeHalf> for CosineMetric {
         vectors: &[impl AsRef<[VectorElementTypeHalf]>],
         scores: &mut [ScoreType],
     ) {
-        default_similarity_batch::<_, Self>(query, vectors, scores);
+        DotProductMetric::similarity_batch(query, vectors, scores);
     }
 
     fn preprocess(vector: DenseVector) -> DenseVector {

@@ -1,20 +1,24 @@
-//! Dot products of one query with a batch of stored vectors, blocked over the batch.
+//! Dot products of one query with a batch of stored vectors, blocked over the batch: `float32`
+//! here, `float16` in [`half`], and `uint8` (dot and cosine) in [`bytes`].
 //!
-//! The query is cut into blocks of [`BLOCK`] floats. A block is loaded into registers once
+//! The query is cut into blocks of [`BLOCK_BYTES`] bytes. A block is loaded into registers once
 //! and multiplied with the same block of every vector of a pass before the next block, so
 //! the query loads are shared by the whole pass. While a vector's block is scored, the cache
 //! lines of its next block are prefetched, so they are on their way during the visits to the
 //! other vectors of the pass.
 //!
-//! Every kernel keeps the partial sums of the one-vector kernel that
-//! `DotProductMetric::similarity` uses on the same CPU, and adds the same products to them in
-//! the same order. So the scores are bit for bit the same: a point scores the same alone, in a
-//! batch, in a full scan or on another replica of the same CPU kind.
+//! Every kernel reproduces the one-vector kernel that the metric's `similarity` uses on the
+//! same CPU: it keeps the same partial sums and adds the same products to them in the same
+//! order (or, for `uint8`, sums them exactly in integers). So the scores are bit for bit the
+//! same: a point scores the same alone, in a batch, in a full scan or on another replica of the
+//! same CPU kind.
 
 #[cfg(target_arch = "x86_64")]
 mod avx;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+pub(crate) mod bytes;
+pub(crate) mod half;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 #[cfg(test)]
@@ -26,8 +30,11 @@ use super::metric::default_similarity_batch;
 use super::simple::DotProductMetric;
 use crate::data_types::vectors::VectorElementType;
 
-/// Floats of the query held in registers at a time: 256 bytes, 4 cache lines.
-const BLOCK: usize = 64;
+/// Bytes of each vector scored per visit, the same for every element type: 4 cache lines.
+const BLOCK_BYTES: usize = 256;
+
+/// Floats of the query held in registers at a time: one block of [`BLOCK_BYTES`].
+const BLOCK: usize = BLOCK_BYTES / size_of::<VectorElementType>();
 
 /// Most vectors in one pass over the query blocks. More vectors share each query load, but
 /// each one is another memory stream in flight. 16 is about the number of new neighbors of
@@ -38,10 +45,10 @@ const MAX_PASS: usize = 16;
 /// A kernel that scores one pass.
 ///
 /// # Safety
-/// The CPU must support the kernel's instruction set. `query` has at least [`BLOCK`] floats,
-/// every vector as many as `query`, `scores` one slot per vector, and there are at most
-/// [`MAX_PASS`] vectors.
-type PassKernel = unsafe fn(&[VectorElementType], &[&[VectorElementType]], &mut [ScoreType]);
+/// The CPU must support the kernel's instruction set. `query` has at least one block
+/// ([`BLOCK_BYTES`]) of elements, every vector as many as `query`, `scores` one slot per
+/// vector, and there are at most [`MAX_PASS`] vectors.
+type PassKernel<T> = unsafe fn(&[T], &[&[T]], &mut [ScoreType]);
 
 /// `DotProductMetric::similarity` of `query` with each of `vectors`, written to `scores`.
 pub(crate) fn dot_similarity_batch(
@@ -65,7 +72,7 @@ pub(crate) fn dot_similarity_batch(
 
 /// The blocked kernel for this CPU's widest supported instruction set, if any. It reproduces
 /// the kernel of `DotProductMetric::similarity`, so it needs the same CPU features.
-fn pass_kernel() -> Option<PassKernel> {
+fn pass_kernel() -> Option<PassKernel<VectorElementType>> {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
@@ -88,23 +95,23 @@ fn pass_kernel() -> Option<PassKernel> {
 
 /// Scores `vectors` with `kernel` in passes of equal size, at most [`MAX_PASS`] each.
 ///
-/// `kernel` must be supported by this CPU and `query` have at least [`BLOCK`] floats.
-fn score_in_passes(
-    kernel: PassKernel,
-    query: &[VectorElementType],
-    vectors: &[impl AsRef<[VectorElementType]>],
+/// `kernel` must be supported by this CPU and `query` have at least one block of elements.
+fn score_in_passes<T>(
+    kernel: PassKernel<T>,
+    query: &[T],
+    vectors: &[impl AsRef<[T]>],
     scores: &mut [ScoreType],
 ) {
-    debug_assert!(query.len() >= BLOCK);
+    debug_assert!(query.len() >= block_len::<T>());
     let passes = vectors.len().div_ceil(MAX_PASS);
     let pass_size = vectors.len().div_ceil(passes);
 
-    let mut pass: [&[VectorElementType]; MAX_PASS] = [&[]; MAX_PASS];
+    let mut pass: [&[T]; MAX_PASS] = [&[]; MAX_PASS];
     for (vectors, scores) in vectors.chunks(pass_size).zip(scores.chunks_mut(pass_size)) {
         let pass = &mut pass[..vectors.len()];
         for (slot, vector) in pass.iter_mut().zip(vectors) {
             *slot = vector.as_ref();
-            // The kernels read `query.len()` floats of every vector
+            // The kernels read `query.len()` elements of every vector
             assert_eq!(slot.len(), query.len());
         }
         // SAFETY: the caller picked a kernel this CPU supports and a query of at least one
@@ -114,6 +121,11 @@ fn score_in_passes(
     }
 }
 
+/// Elements of type `T` in one block of [`BLOCK_BYTES`].
+const fn block_len<T>() -> usize {
+    BLOCK_BYTES / size_of::<T>()
+}
+
 /// Prefetches the cache lines that start inside the block at `block`: 4 lines of 64 bytes.
 /// A line that starts before `block` belongs to the block before.
 #[cfg(any(
@@ -121,13 +133,13 @@ fn score_in_passes(
     all(target_arch = "aarch64", target_feature = "neon")
 ))]
 #[inline(always)]
-fn prefetch_block(block: *const VectorElementType) {
+fn prefetch_block<T>(block: *const T) {
     /// Cache line size assumed, in bytes.
     const CACHE_LINE: usize = 64;
 
     let block = block.cast::<u8>();
     let first = block.wrapping_add(block.addr().wrapping_neg() % CACHE_LINE);
-    for line in 0..BLOCK * size_of::<VectorElementType>() / CACHE_LINE {
+    for line in 0..BLOCK_BYTES / CACHE_LINE {
         common::prefetch::prefetch_read(first.wrapping_add(line * CACHE_LINE));
     }
 }
