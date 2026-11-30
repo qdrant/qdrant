@@ -172,13 +172,9 @@ impl ShardHolder {
         if filter_resharding {
             let resharding_state = self.resharding_state.read();
             res.retain(|(shard, _)| {
-                // Start resharding registers the new shard before it sets the resharding state
-                if shard.shard_is_resharding_target() {
-                    return false;
-                }
-
                 let Some(state) = resharding_state.as_ref() else {
-                    return true;
+                    // Start resharding registers the new shard before it sets the resharding state
+                    return !shard.shard_is_resharding_target();
                 };
 
                 if state.shard_id != shard.shard_id {
