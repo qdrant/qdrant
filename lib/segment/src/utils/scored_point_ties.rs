@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::types::ScoredPoint;
 
-// Newtype to provide alternative comparator for ScoredPoint which breaks ties by id
+// Newtype to compare ScoredPoints with ties broken by ID and shard key.
 pub struct ScoredPointTies<'a>(pub &'a ScoredPoint);
 
 impl<'a> From<&'a ScoredPoint> for ScoredPointTies<'a> {
@@ -17,6 +17,7 @@ impl Ord for ScoredPointTies<'_> {
             .cmp(other.0)
             // for identical scores, we fallback to sorting by ids to have a stable output
             .then_with(|| self.0.id.cmp(&other.0.id))
+            .then_with(|| self.0.shard_key.cmp(&other.0.shard_key))
     }
 }
 
@@ -30,6 +31,6 @@ impl Eq for ScoredPointTies<'_> {}
 
 impl PartialEq for ScoredPointTies<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.0 == other.0 && self.0.shard_key == other.0.shard_key
     }
 }
