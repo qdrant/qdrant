@@ -34,6 +34,7 @@ mod utils;
 pub use facet_index::FacetIndex;
 pub use field_index_base::*;
 pub use primary_clause::PrimaryClause;
+pub(crate) use utils::value_to_integer;
 
 use crate::utils::maybe_arc::MaybeArc;
 
