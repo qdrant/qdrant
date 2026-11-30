@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -21,20 +21,9 @@ use shard::optimizers::segment_optimizer::{
     Optimizer, max_num_indexing_threads, plan_optimizations,
 };
 use shard::optimizers::vacuum_optimizer::VacuumOptimizer;
-use shard::segment_holder::SegmentId;
 use uuid::Uuid;
 
 use crate::EdgeShard;
-
-#[derive(Clone, Copy)]
-enum Conform<'a> {
-    Every,
-    /// A rebuild's CoW segment, writes or not, and a load's fresh appendable start with their
-    /// sources' indexes; `existing` are the segments from before the rebuild.
-    AppendablesNewOrEmpty {
-        existing: &'a HashSet<SegmentId>,
-    },
-}
 
 impl EdgeShard {
     /// Run shard optimizers in-process and blocking until no more optimization plans are produced.
@@ -58,24 +47,15 @@ impl EdgeShard {
         self.optimize_with(budget, None)
     }
 
-    /// Like [`optimize_with_budget`](Self::optimize_with_budget), but every segment it builds gets
-    /// exactly `payload_schema`'s indexes, not the union of its sources' indexes.
-    pub fn optimize_with_payload_schema(
-        &self,
-        budget: ResourceBudget,
-        payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
-    ) -> OperationResult<bool> {
-        self.optimize_with(budget, Some(payload_schema))
-    }
-
-    fn optimize_with(
+    /// The optimize loop; `payload_schema`, when set, gives every segment it builds exactly those
+    /// payload indexes, see `SegmentOptimizerConfig::payload_schema`.
+    pub(super) fn optimize_with(
         &self,
         budget: ResourceBudget,
         payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
     ) -> OperationResult<bool> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let optimizers = self.build_blocking_optimizers(payload_schema.clone());
-        let existing: HashSet<SegmentId> = self.segments.read().iter().map(|(id, _)| id).collect();
         let stopped = AtomicBool::new(false);
         let mut optimized_any = false;
 
@@ -86,7 +66,7 @@ impl EdgeShard {
             };
 
             if planned.is_empty() {
-                break;
+                return Ok(optimized_any);
             }
 
             let mut optimized_in_iteration = false;
@@ -123,60 +103,9 @@ impl EdgeShard {
 
             // Avoid repeating the same plan forever if no optimizer made effective progress.
             if !optimized_in_iteration {
-                break;
+                return Ok(optimized_any);
             }
         }
-
-        if let Some(payload_schema) = &payload_schema {
-            self.conform_segments(
-                payload_schema,
-                Conform::AppendablesNewOrEmpty {
-                    existing: &existing,
-                },
-            )?;
-        }
-        Ok(optimized_any)
-    }
-
-    /// Gives every segment exactly `payload_schema`'s indexes at the segment's own version, so
-    /// segments built elsewhere, above this shard's operation numbers, take the change too.
-    pub fn conform_payload_schema(
-        &self,
-        payload_schema: &HashMap<PayloadKeyType, PayloadFieldSchema>,
-    ) -> OperationResult<()> {
-        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
-        self.conform_segments(payload_schema, Conform::Every)
-    }
-
-    fn conform_segments(
-        &self,
-        payload_schema: &HashMap<PayloadKeyType, PayloadFieldSchema>,
-        which: Conform,
-    ) -> OperationResult<()> {
-        let segments = self.segments.read();
-        for (id, segment) in segments.iter() {
-            let segment = segment.get();
-            let mut segment = segment.write();
-            match which {
-                Conform::Every => {}
-                Conform::AppendablesNewOrEmpty { existing } => {
-                    let populated = segment.available_point_count() > 0;
-                    if !segment.is_appendable() || (existing.contains(&id) && populated) {
-                        continue;
-                    }
-                }
-            }
-            let op_num = segment.version();
-            for field in segment.get_indexed_fields().into_keys() {
-                if !payload_schema.contains_key(&field) {
-                    segment.delete_field_index(op_num, &field)?;
-                }
-            }
-            for (field, schema) in payload_schema {
-                segment.create_field_index(op_num, field, Some(schema))?;
-            }
-        }
-        Ok(())
     }
 
     fn build_blocking_optimizers(
@@ -260,7 +189,7 @@ impl EdgeShard {
 mod tests {
     #![expect(clippy::wildcard_enum_match_arm, reason = "test code")]
 
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::path::Path;
 
     use fs_err as fs;
@@ -279,10 +208,8 @@ mod tests {
     use shard::operations::vector_name_ops::DeleteVectorName;
     use shard::operations::{CreateIndex, FieldIndexOperations, VectorNameOperations};
     use shard::optimizers::config::default_segment_number;
-    use shard::segment_holder::SegmentId;
     use uuid::Uuid;
 
-    use super::Conform;
     use crate::config::vectors::EdgeVectorParams;
     use crate::{
         CountRequest, EdgeConfig, EdgeOptimizersConfig, EdgeShard, RetrieveRequestBuilder,
@@ -1051,59 +978,6 @@ mod tests {
                 "vector value mismatch for point {expected_id}"
             );
         }
-    }
-
-    /// A rebuild's CoW segment that took writes still has its sources' indexes.
-    #[test]
-    fn conforming_after_a_rebuild_reaches_a_new_appendable_with_points() {
-        let dir = tempfile::Builder::new()
-            .prefix("edge-conform-new")
-            .tempdir()
-            .unwrap();
-        let field: JsonPath = "k".parse().unwrap();
-        let shard = EdgeShard::new(dir.path(), test_config()).unwrap();
-        shard
-            .update(FieldIndexOperation(FieldIndexOperations::CreateIndex(
-                CreateIndex {
-                    field_name: field.clone(),
-                    field_schema: Some(PayloadFieldSchema::FieldType(PayloadSchemaType::Integer)),
-                },
-            )))
-            .unwrap();
-        let points = (1..=10).map(point).collect::<Vec<_>>();
-        shard
-            .update(PointOperation(UpsertPoints(PointsList(points))))
-            .unwrap();
-        let indexed = |shard: &EdgeShard| {
-            shard
-                .segments
-                .read()
-                .iter()
-                .map(|(_, segment)| {
-                    segment
-                        .get()
-                        .read()
-                        .get_indexed_fields()
-                        .contains_key(&field)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let existing: HashSet<SegmentId> = shard.segments.read().iter().map(|(id, _)| id).collect();
-        let conform = |existing: &HashSet<SegmentId>| {
-            shard
-                .conform_segments(&HashMap::new(), Conform::AppendablesNewOrEmpty { existing })
-                .unwrap();
-        };
-        conform(&existing);
-        assert!(indexed(&shard).iter().all(|&indexed| indexed));
-
-        conform(&HashSet::new());
-        let indexed = indexed(&shard);
-        assert!(
-            !indexed.is_empty() && !indexed.contains(&true),
-            "{indexed:?}"
-        );
     }
 
     fn test_config() -> EdgeConfig {
