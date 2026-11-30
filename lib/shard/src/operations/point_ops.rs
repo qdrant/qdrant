@@ -539,10 +539,15 @@ impl Debug for PointStructRawPersisted {
             .payload_raw
             .as_ref()
             .map(|payload| format!("{} bytes", payload.payload_bytes.len()));
+        // Only the number of keys: payload values must not end up in logs
+        let payload = self
+            .payload
+            .as_ref()
+            .map(|payload| format!("{} key(s)", payload.len()));
         write!(
             f,
-            "PointStructRawPersisted {{ id: {}, vectors: [{vectors}], payload: {:?}, payload_raw: {payload_raw:?} }}",
-            self.id, self.payload,
+            "PointStructRawPersisted {{ id: {}, vectors: [{vectors}], payload: {payload:?}, payload_raw: {payload_raw:?} }}",
+            self.id,
         )
     }
 }
