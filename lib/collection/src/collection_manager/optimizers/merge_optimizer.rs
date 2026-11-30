@@ -79,6 +79,7 @@ mod tests {
             live_vector_names: None,
             payload_schema: None,
             cache_after_build: CacheAfterBuild::Drop,
+            temp_segment_absorb_max_points: 0,
         }
     }
 
