@@ -169,6 +169,63 @@ def test_shard_consistency(tmp_path: pathlib.Path):
         assert point["shard_key"] in ["dogs", "birds"]
 
 
+def test_fusion_payload_matches_shard_key_with_duplicate_ids(tmp_path: pathlib.Path):
+    assert_project_root()
+    peer_api_uris, peer_dirs, bootstrap_uri = start_cluster(tmp_path, N_PEERS)
+    collection = "fusion_shard_key"
+    create_collection_with_custom_sharding(peer_api_uris[0], collection=collection)
+    wait_collection_exists_and_active_on_all_peers(
+        collection_name=collection, peer_api_uris=peer_api_uris,
+    )
+
+    for shard_key, vector in (
+        ("cats", [1.0, 0.0, 0.0, 0.0]),
+        ("dogs", [0.0, 1.0, 0.0, 0.0]),
+    ):
+        create_shard(peer_api_uris[0], collection, shard_key=shard_key)
+        response = upsert_points(
+            peer_api_uris[0],
+            [{"id": 1, "vector": vector, "payload": {"name": shard_key}}],
+            collection_name=collection,
+            shard_key=shard_key,
+        )
+        assert_http_ok(response)
+
+    query = {
+        "prefetch": [
+            {"query": [1.0, 0.0, 0.0, 0.0], "limit": 2},
+            {"query": [0.0, 1.0, 0.0, 0.0], "limit": 2},
+        ],
+        "query": {"fusion": "rrf"},
+        "limit": 2,
+        "with_payload": True,
+    }
+    for shard_key in (["cats", "dogs"], None):
+        request = {**query}
+        if shard_key is not None:
+            request["shard_key"] = shard_key
+        response = requests.post(
+            f"{peer_api_uris[0]}/collections/{collection}/points/query",
+            json=request,
+        )
+        assert_http_ok(response)
+        points = response.json()["result"]["points"]
+        # Fusion deduplicates the same point ID across custom shard keys.
+        assert len(points) == 1
+        assert points[0]["payload"]["name"] == points[0]["shard_key"]
+
+    for target, expected_key in (("not_created", "dogs"), ("cats", "cats")):
+        response = requests.post(
+            f"{peer_api_uris[0]}/collections/{collection}/points/query",
+            json={**query, "shard_key": {"target": target, "fallback": "dogs"}},
+        )
+        assert_http_ok(response)
+        points = response.json()["result"]["points"]
+        assert len(points) == 1
+        assert points[0]["shard_key"] == expected_key
+        assert points[0]["payload"]["name"] == expected_key
+
+
 def test_shard_key_storage(tmp_path: pathlib.Path):
     """
     Creates cluster with custom sharding. Asserts custom sharding keys are

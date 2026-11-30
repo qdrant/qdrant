@@ -3,11 +3,13 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ahash::AHashMap;
+use common::ambient::hw::HwMetric;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use rand::{RngExt, rng};
+use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::vectors::NamedQuery;
-use segment::types::{Distance, ExtendedPointId, WithPayloadInterface, WithVector};
+use segment::types::{Distance, ExtendedPointId, Payload, WithPayloadInterface, WithVector};
 use shard::query::query_enum::QueryEnum;
 use tempfile::Builder;
 
@@ -22,7 +24,7 @@ use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::VectorsConfig;
 use crate::operations::universal_query::shard_query::{
-    ScoringQuery, ShardPrefetch, ShardQueryRequest,
+    FusionInternal, ScoringQuery, ShardPrefetch, ShardQueryRequest,
 };
 use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::optimizers_builder::OptimizersConfig;
@@ -39,7 +41,7 @@ const SHARD_COUNT: u32 = 1;
 const POINT_COUNT: usize = 1_000;
 
 /// Create a collection used for limit+offset tests
-async fn fixture() -> Collection {
+async fn fixture(with_payload: bool) -> Collection {
     let wal_config = WalConfig {
         wal_capacity_mb: 1,
         wal_segments_ahead: 0,
@@ -107,13 +109,15 @@ async fn fixture() -> Collection {
     }
 
     // Upsert points
+    let payload: Option<Payload> = with_payload
+        .then(|| serde_json::from_value(serde_json::json!({ "text": "x".repeat(1024) })).unwrap());
     let points = (0..POINT_COUNT)
         .map(|i| PointStructPersisted {
             id: ExtendedPointId::from(i as u64),
             vector: VectorStructPersisted::Single(
                 (0..DIM).map(|_| rng().random_range(0.0..1.0)).collect(),
             ),
-            payload: None,
+            payload: payload.clone(),
         })
         .collect();
     let operation = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
@@ -140,7 +144,7 @@ async fn fixture() -> Collection {
 /// Bug: <https://github.com/qdrant/qdrant/pull/6412>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_limit_offset_with_prefetch() {
-    let collection = fixture().await;
+    let collection = fixture(false).await;
 
     let do_query = async |offset, limit| {
         collection
@@ -247,6 +251,54 @@ async fn test_limit_offset_with_prefetch() {
     // This was zero before <https://github.com/qdrant/qdrant/pull/6412>
     let points = do_query(45, 10).await;
     assert_eq!(points.len(), 5, "expected 5 points, got {}", points.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fusion_fetches_payload_only_for_final_page() {
+    let collection = fixture(true).await;
+    let prefetches = [vec![0.1, 0.2, 0.3, 0.4], vec![0.4, 0.3, 0.2, 0.1]]
+        .into_iter()
+        .map(|vector| ShardPrefetch {
+            prefetches: vec![],
+            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(
+                NamedQuery::default_dense(vector),
+            ))),
+            limit: 100,
+            params: None,
+            filter: None,
+            score_threshold: None,
+        })
+        .collect();
+
+    let request = ShardQueryRequest {
+        prefetches,
+        query: Some(ScoringQuery::Fusion(FusionInternal::Rrf {
+            k: DEFAULT_RRF_K,
+            weights: None,
+        })),
+        filter: None,
+        score_threshold: None,
+        limit: 10,
+        offset: 3,
+        params: None,
+        with_vector: WithVector::Bool(false),
+        with_payload: WithPayloadInterface::Bool(true),
+    };
+
+    let context = AmbientContext::new();
+    let points = collection
+        .query(request, None, None, ShardSelectorInternal::All, None)
+        .measured(context.clone())
+        .await
+        .expect("fusion query failed");
+
+    assert_eq!(points.len(), 10);
+    assert!(points.iter().all(|point| point.payload.is_some()));
+    let payload_io_read = context.hw_data()[HwMetric::PayloadIoRead];
+    assert!(
+        (1..20 * 1024).contains(&payload_io_read),
+        "read {payload_io_read} payload bytes for 10 returned points",
+    );
 }
 
 fn dummy_on_replica_failure() -> ChangePeerFromState {

@@ -240,16 +240,35 @@ impl Collection {
         let is_required_transfer_large_enough =
             require_transfers > used_transfers.saturating_mul(PAYLOAD_TRANSFERS_FACTOR_THRESHOLD);
 
-        if metadata_required && is_required_transfer_large_enough {
-            // If there is a significant offset, we need to retrieve the whole result
-            // set without payload first and then retrieve the payload.
-            // It is required to do this because the payload might be too large to send over the
-            // network.
+        let defer_metadata: Vec<bool> = requests_batch
+            .iter()
+            .map(|request| {
+                let is_root_fusion = match request.query.as_ref() {
+                    Some(ScoringQuery::Fusion(_)) => true,
+                    None
+                    | Some(ScoringQuery::Vector(_))
+                    | Some(ScoringQuery::OrderBy(_))
+                    | Some(ScoringQuery::Formula(_))
+                    | Some(ScoringQuery::Sample(_))
+                    | Some(ScoringQuery::Mmr(_))
+                    | Some(ScoringQuery::Text(_)) => false,
+                };
+                (request.with_payload.is_required() || request.with_vector.is_enabled())
+                    && (is_root_fusion || (metadata_required && is_required_transfer_large_enough))
+            })
+            .collect();
+
+        if defer_metadata.iter().any(|defer| *defer) {
+            // Fusion is finalized after collecting shard results. Fetching payload and response
+            // vectors on the shards would read every prefetch candidate, not just the final page.
+            // The existing transfer threshold also defers metadata for large offsets or fan-out.
             let mut without_payload_requests = Vec::with_capacity(requests_batch.len());
-            for query in &requests_batch {
+            for (query, defer) in requests_batch.iter().zip(&defer_metadata) {
                 let mut without_payload_request = query.clone();
-                without_payload_request.with_payload = WithPayloadInterface::Bool(false);
-                without_payload_request.with_vector = WithVector::Bool(false);
+                if *defer {
+                    without_payload_request.with_payload = WithPayloadInterface::Bool(false);
+                    without_payload_request.with_vector = WithVector::Bool(false);
+                }
                 without_payload_requests.push(without_payload_request);
             }
             let without_payload_batch = without_payload_requests;
@@ -264,19 +283,27 @@ impl Collection {
                 .await?;
             // update timeout
             let timeout = timeout.map(|t| t.saturating_sub(start.elapsed()));
-            let filled_results = without_payload_results.into_iter().zip(requests_batch).map(
-                |(without_payload_result, req)| {
-                    self.fill_search_result_with_payload(
-                        without_payload_result,
-                        Some(req.with_payload),
-                        req.with_vector,
-                        read_consistency,
-                        routing_token,
-                        &shard_selection,
-                        timeout,
-                    )
-                },
-            );
+            let shard_selection = &shard_selection;
+            let filled_results = without_payload_results
+                .into_iter()
+                .zip(requests_batch)
+                .zip(defer_metadata)
+                .map(|((result, req), defer)| async move {
+                    if defer {
+                        self.fill_search_result_with_payload(
+                            result,
+                            Some(req.with_payload),
+                            req.with_vector,
+                            read_consistency,
+                            routing_token,
+                            shard_selection,
+                            timeout,
+                        )
+                        .await
+                    } else {
+                        Ok(result)
+                    }
+                });
             future::try_join_all(filled_results).await
         } else {
             self.do_query_batch_impl(
