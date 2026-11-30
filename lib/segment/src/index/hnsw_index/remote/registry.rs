@@ -686,6 +686,7 @@ mod tests {
                     entry_points_num: 1,
                     payload_m: 4,
                     payload_m0: 8,
+                    payload_indexes: 0,
                     main_graph: MainGraphAlgorithm::Hnsw,
                 }),
                 point_count,

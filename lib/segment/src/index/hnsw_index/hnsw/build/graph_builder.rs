@@ -62,9 +62,9 @@ pub(super) struct GraphBuildOptions<'a> {
     /// The graph of an older segment that `OldIndexCandidate::evaluate` found worth healing.
     pub old_index: Option<&'a OldIndex<'a>>,
     pub gpu_device: Option<&'a LockedGpuDevice<'a>>,
-    /// Whether any payload block graphs will be built. Without a main graph and blocks,
-    /// nothing is uploaded anywhere.
-    pub has_payload_blocks: bool,
+    /// Payload indexes whose blocks will be linked: the indexed fields with HNSW enabled, none
+    /// when `payload_m == 0`. Without a main graph and blocks, nothing is built anywhere.
+    pub payload_indexes: usize,
     /// Set if a remote indexer is configured and the vector data is large enough (§4.2).
     /// Never set without the `remote-indexing` feature.
     pub remote: Option<RemoteBuildArgs>,
@@ -100,10 +100,11 @@ impl<'a> GraphBuilder<'a> {
         let GraphBuildOptions {
             old_index,
             gpu_device,
-            has_payload_blocks,
+            payload_indexes,
             remote,
             main_graph,
         } = options;
+        let has_payload_blocks = payload_indexes > 0;
 
         let local = LocalBuilder::new(ctx, pool, rng, old_index)?;
 
@@ -124,7 +125,7 @@ impl<'a> GraphBuilder<'a> {
                 return Ok(remote_steps::remote_builder(
                     Self::without_gpu(local, None, main_graph.clone()),
                     remote,
-                    has_payload_blocks,
+                    payload_indexes,
                     main_graph,
                 ));
             }
