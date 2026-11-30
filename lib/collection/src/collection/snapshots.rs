@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::ambient::AmbientFutureExt;
-use common::fs::read_json;
+use common::fs::{bulk_sync_dir, read_json, sync_parent_dir};
 use common::storage_version::StorageVersion as _;
 use common::tar_ext::BuilderExt;
 use common::tar_unpack::tar_unpack_file;
@@ -29,7 +29,7 @@ use crate::shards::shard_config::{self, ShardConfig};
 use crate::shards::shard_holder::recovery_guard::{RecoveryProgressHandle, ShardRecoveryGuard};
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
 use crate::shards::shard_holder::{SHARD_KEY_MAPPING_FILE, ShardHolder, shard_not_found_error};
-use crate::shards::shard_path;
+use crate::shards::{shard_initializing_flag_path, shard_path};
 
 impl Collection {
     pub fn get_snapshots_storage_manager(&self) -> CollectionResult<SnapshotStorageManager> {
@@ -240,6 +240,18 @@ impl Collection {
             "Shard mapping must contain all shards",
         );
 
+        // Restoring validates untrusted snapshot data. Mark shards as initializing until they are
+        // restored, validated and synced to disk, so they load as dirty if we are interrupted. The
+        // target may be in the collections directory, e.g. when recovering a snapshot on startup.
+        let shard_flags = shard_ids_list
+            .iter()
+            .map(|&shard_id| shard_initializing_flag_path(target_dir, shard_id))
+            .collect::<Vec<_>>();
+        for shard_flag in &shard_flags {
+            File::create(shard_flag)?.sync_all()?;
+            sync_parent_dir(shard_flag)?;
+        }
+
         for shard_id in shard_ids_list {
             let shard_path = shard_path(target_dir, shard_id);
             let shard_config_opt = ShardConfig::load(&shard_path)?;
@@ -262,6 +274,12 @@ impl Collection {
                     shard_path.display()
                 )));
             }
+        }
+
+        bulk_sync_dir(target_dir)?;
+        for shard_flag in &shard_flags {
+            fs_err::remove_file(shard_flag)?;
+            sync_parent_dir(shard_flag)?;
         }
 
         Ok(())
