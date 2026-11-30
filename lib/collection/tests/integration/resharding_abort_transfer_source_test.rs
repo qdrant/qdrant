@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use collection::operations::point_ops::{
     BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal, PointOperations,
     WriteOrdering,
 };
+use collection::operations::shared_storage_config::SharedStorageConfig;
 use collection::operations::types::CountRequestInternal;
 use collection::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use collection::shards::channel_service::ChannelService;
@@ -19,13 +21,17 @@ use collection::shards::shard_trait::WaitUntil;
 use collection::shards::transfer::transfer_tasks_pool::TransferTaskProgress;
 use collection::shards::transfer::{ShardTransfer, ShardTransferMethod};
 use common::ambient::{AmbientContext, AmbientFutureExt};
+use common::budget::ResourceBudget;
 use common::types::DeferredBehavior;
 use parking_lot::Mutex;
 use rstest::rstest;
 use tempfile::{Builder, TempDir};
 use uuid::Uuid;
 
-use crate::common::{NoopReshardingConsensus, simple_collection_fixture};
+use crate::common::{
+    NoopReshardingConsensus, REST_PORT, dummy_abort_shard_transfer, dummy_on_replica_failure,
+    dummy_request_shard_transfer, simple_collection_fixture,
+};
 
 const POINTS: usize = 100;
 const RECEIVER: ShardId = 0;
@@ -147,6 +153,49 @@ async fn test_abort_resharding_down_cleans_transfer_target_when_transfer_ends(
         shard_holder.retry_scale_down_cleanup(None).await.unwrap();
     }
     wait_for_total(&collection, POINTS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleans_dummy_shard_once_loaded() {
+    let (dir, collection, key) = resharding_down_with_copies().await;
+    collection.stop_gracefully().await;
+    drop(collection);
+
+    // Recovery mode loads every local shard as a dummy, keeping its files
+    let recovery_mode = SharedStorageConfig {
+        recovery_mode: Some("test".to_string()),
+        ..Default::default()
+    };
+    let collection = load_collection(dir.path(), recovery_mode).await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.stop_gracefully().await;
+    drop(collection);
+
+    let collection = load_collection(dir.path(), SharedStorageConfig::default()).await;
+    wait_for_total(&collection, POINTS).await;
+}
+
+async fn load_collection(path: &Path, storage_config: SharedStorageConfig) -> Collection {
+    Collection::load(
+        "test".to_string(),
+        0,
+        path,
+        &path.join("snapshots"),
+        Arc::new(storage_config),
+        ChannelService::new(REST_PORT, false, None, None),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .measured(AmbientContext::new())
+    .await
 }
 
 async fn resharding_down_with_copies() -> (TempDir, Collection, ReshardKey) {
