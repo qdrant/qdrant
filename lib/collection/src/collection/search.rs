@@ -6,7 +6,7 @@ use ahash::{AHashMap, AHashSet};
 use futures::future;
 use itertools::{Either, Itertools};
 use segment::types::{
-    ExtendedPointId, Filter, Order, ScoredPoint, WithPayloadInterface, WithVector,
+    ExtendedPointId, Filter, Order, ScoredPoint, ShardKey, WithPayloadInterface, WithVector,
 };
 use shard::retrieve::record_internal::RecordInternal;
 use shard::search::CoreSearchRequestBatch;
@@ -19,6 +19,21 @@ use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::routing::RoutingToken;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::*;
+
+fn metadata_shard_selection(
+    shard_selection: &ShardSelectorInternal,
+    result_shard_key: Option<ShardKey>,
+) -> ShardSelectorInternal {
+    match shard_selection {
+        ShardSelectorInternal::All
+        | ShardSelectorInternal::ShardKeys(_)
+        | ShardSelectorInternal::ShardKeyWithFallback(_) => result_shard_key
+            .map_or_else(|| shard_selection.clone(), ShardSelectorInternal::ShardKey),
+        ShardSelectorInternal::Empty
+        | ShardSelectorInternal::ShardKey(_)
+        | ShardSelectorInternal::ShardId(_) => shard_selection.clone(),
+    }
+}
 
 impl Collection {
     #[cfg(feature = "testing")]
@@ -227,36 +242,57 @@ impl Collection {
                 .collect());
         };
 
-        let retrieve_request = PointRequestInternal {
-            ids: search_result.iter().map(|x| x.id).collect(),
-            with_payload,
-            with_vector,
-        };
-        let retrieved_records = self
-            .retrieve(
-                retrieve_request,
-                read_consistency,
-                routing_token,
-                shard_selection,
-                timeout,
-            )
+        // Point IDs can be reused across custom shard keys. Retrieve each key separately so
+        // deferred metadata is attached to the same point that produced the search result.
+        let mut ids_by_shard_key: AHashMap<Option<ShardKey>, Vec<ExtendedPointId>> =
+            AHashMap::new();
+        for point in &search_result {
+            ids_by_shard_key
+                .entry(point.shard_key.clone())
+                .or_default()
+                .push(point.id);
+        }
+
+        let retrieved_records =
+            future::try_join_all(ids_by_shard_key.into_iter().map(|(shard_key, ids)| {
+                let shard_selection = metadata_shard_selection(shard_selection, shard_key);
+                let request = PointRequestInternal {
+                    ids,
+                    with_payload: with_payload.clone(),
+                    with_vector: with_vector.clone(),
+                };
+                async move {
+                    self.retrieve(
+                        request,
+                        read_consistency,
+                        routing_token,
+                        &shard_selection,
+                        timeout,
+                    )
+                    .await
+                }
+            }))
             .await?;
 
-        let mut records_map: AHashMap<ExtendedPointId, RecordInternal> = retrieved_records
-            .into_iter()
-            .map(|rec| (rec.id, rec))
-            .collect();
+        let mut records_map: AHashMap<(ExtendedPointId, Option<ShardKey>), RecordInternal> =
+            retrieved_records
+                .into_iter()
+                .flatten()
+                .map(|record| ((record.id, record.shard_key.clone()), record))
+                .collect();
         let enriched_result = search_result
             .into_iter()
             .filter_map(|mut scored_point| {
                 // Points might get deleted between search and retrieve.
                 // But it's not a problem, because we don't want to return deleted points.
                 // So we just filter out them.
-                records_map.remove(&scored_point.id).map(|record| {
-                    scored_point.payload = record.payload;
-                    scored_point.vector = record.vector;
-                    scored_point
-                })
+                records_map
+                    .remove(&(scored_point.id, scored_point.shard_key.clone()))
+                    .map(|record| {
+                        scored_point.payload = record.payload;
+                        scored_point.vector = record.vector;
+                        scored_point
+                    })
             })
             .collect();
         Ok(enriched_result)
@@ -332,5 +368,29 @@ impl Collection {
                 schema,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::rest::ShardKeyWithFallback;
+
+    use super::*;
+
+    #[test]
+    fn fallback_metadata_fetch_uses_the_shard_key_that_produced_the_result() {
+        let selector = ShardSelectorInternal::ShardKeyWithFallback(ShardKeyWithFallback {
+            target: "target".into(),
+            fallback: "fallback".into(),
+        });
+
+        assert_eq!(
+            metadata_shard_selection(&selector, Some("fallback".into())),
+            ShardSelectorInternal::ShardKey("fallback".into()),
+        );
+        assert_eq!(
+            metadata_shard_selection(&selector, Some("target".into())),
+            ShardSelectorInternal::ShardKey("target".into()),
+        );
     }
 }
