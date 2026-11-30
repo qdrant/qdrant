@@ -13,7 +13,7 @@ use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use segment::data_types::vectors::{
     BatchVectorStructInternal, DEFAULT_VECTOR_NAME, DenseVector, MultiDenseVector,
-    MultiDenseVectorInternal, VectorInternal, VectorRef, VectorStructInternal,
+    MultiDenseVectorInternal, VectorElementType, VectorInternal, VectorRef, VectorStructInternal,
 };
 use segment::types::{Filter, Payload, PointIdType, RawPayload, VectorNameBuf};
 use serde::{Deserialize, Serialize};
@@ -591,12 +591,54 @@ impl TryFrom<BatchPersisted> for Vec<api::grpc::qdrant::PointStruct> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged, rename_all = "snake_case")]
 pub enum BatchVectorStructPersisted {
     Single(Vec<DenseVector>),
     MultiDense(Vec<MultiDenseVector>),
     Named(HashMap<VectorNameBuf, Vec<VectorPersisted>>),
+}
+
+/// Like [`VectorStructPersisted`], only prints a prefix of the data, so the batch's vectors
+/// don't end up in logs in full.
+impl Debug for BatchVectorStructPersisted {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        /// How many vectors of the batch, and how many elements of each vector, to print.
+        const PREFIX: usize = 4;
+
+        fn dense(vector: &[VectorElementType]) -> String {
+            let first_elements = vector.iter().take(PREFIX).join(", ");
+            format!("[{first_elements}, ... x {}]", vector.len())
+        }
+
+        fn multi_dense(vector: &MultiDenseVector) -> String {
+            let first_vectors = vector.iter().take(PREFIX).map(|v| dense(v)).join(", ");
+            format!("[{first_vectors}, ... x {}]", vector.len())
+        }
+
+        match self {
+            BatchVectorStructPersisted::Single(vectors) => {
+                let first = vectors.iter().take(PREFIX).map(|v| dense(v)).join(", ");
+                write!(f, "Single([{first}, ... x {}])", vectors.len())
+            }
+            BatchVectorStructPersisted::MultiDense(vectors) => {
+                let first = vectors.iter().take(PREFIX).map(multi_dense).join(", ");
+                write!(f, "MultiDense([{first}, ... x {}])", vectors.len())
+            }
+            BatchVectorStructPersisted::Named(vectors) => {
+                write!(f, "Named(( ")?;
+                for (name, batch) in vectors {
+                    let first = batch
+                        .iter()
+                        .take(PREFIX)
+                        .map(|v| format!("{v:?}"))
+                        .join(", ");
+                    write!(f, "{name}: [{first}, ... x {}], ", batch.len())?;
+                }
+                write!(f, "))")
+            }
+        }
+    }
 }
 
 impl BatchVectorStructPersisted {
