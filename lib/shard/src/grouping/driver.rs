@@ -111,17 +111,8 @@ impl GroupByDriver {
 
                     // Construct filter to exclude already found groups
                     let full_groups = self.aggregator.keys_of_filled_groups();
-                    if !full_groups.is_empty() {
-                        let except_any = except_on(&self.group_by, &full_groups);
-                        if !except_any.is_empty() {
-                            merge_filter(
-                                &mut request.filter,
-                                Filter {
-                                    must: Some(except_any),
-                                    ..Default::default()
-                                },
-                            );
-                        }
+                    if let Some(not_full) = except_on(&self.group_by, &full_groups) {
+                        merge_filter(&mut request.filter, Filter::new_must(not_full));
                     }
 
                     self.exclude_aggregated_points(&mut request);
