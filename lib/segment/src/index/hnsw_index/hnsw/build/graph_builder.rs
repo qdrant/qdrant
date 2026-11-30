@@ -84,6 +84,8 @@ impl<'a> GraphBuilder<'a> {
     ///    the GPU method keeps for the whole build: the old graph is healed if the GPU fails.
     /// 3. An old graph worth healing: healing.
     /// 4. PiPNN, if `options.main_graph` is PiPNN and it applies, see [`PipnnBuilder::new`].
+    ///    The caller resolves `main_graph` from the `indexing_algorithm` and `indexing_effort`
+    ///    of the HNSW config and the `pipnn_graph_building` feature flag.
     /// 5. Otherwise, HNSW.
     ///
     /// With remote indexing, rule 3 comes before rule 2, followed by: a remote indexer, if

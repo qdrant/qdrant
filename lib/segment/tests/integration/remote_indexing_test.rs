@@ -181,12 +181,14 @@ fn build_healing(
             hnsw_config: HnswConfig {
                 memory: None,
                 m,
-                ef_construct: 64,
+                ef_construct: Some(64),
                 full_scan_threshold: 16, // KB: payload blocks of ~250 points
                 max_indexing_threads: 2,
                 on_disk: Some(false),
                 payload_m,
                 inline_storage: None,
+                indexing_algorithm: None,
+                indexing_effort: None,
             },
         },
         VectorIndexBuildArgs {
