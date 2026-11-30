@@ -18,9 +18,11 @@ use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::common::operation_error::{OperationError, OperationResult};
-use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_vector};
+use segment::data_types::vectors::{
+    DEFAULT_VECTOR_NAME, QueryVector, only_default_multi_vector, only_default_vector,
+};
 use segment::entry::entry_point::{NonAppendableSegmentEntry as _, SegmentEntry};
-use segment::fixtures::payload_fixtures::{random_int_payload, random_vector};
+use segment::fixtures::payload_fixtures::{random_int_payload, random_multi_vector, random_vector};
 use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs, with_pipnn_min_points};
 use segment::index::hnsw_index::remote::executor::RunOutcome;
 use segment::index::hnsw_index::remote::loopback::{LoopbackBehavior, LoopbackIndexer};
@@ -34,11 +36,11 @@ use segment::segment::Segment;
 use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, CompressionRatio, Condition, Distance,
-    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, PayloadSchemaType,
-    ProductQuantization, ProductQuantizationConfig, QuantizationConfig, Range, ScalarQuantization,
-    ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig, SeqNumberType,
-    TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization, VectorDataConfig,
-    VectorStorageDatatype, VectorStorageType,
+    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, MultiVectorConfig,
+    PayloadSchemaType, ProductQuantization, ProductQuantizationConfig, QuantizationConfig, Range,
+    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig,
+    SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization,
+    VectorDataConfig, VectorStorageDatatype, VectorStorageType,
 };
 use segment::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
@@ -707,4 +709,50 @@ fn turbo_storage_is_built_remotely() {
         None,
         LIVE_POINTS * (DIM + 4),
     );
+}
+
+/// Multivector graphs are always built locally: nothing is submitted, however large.
+#[test]
+fn multivector_storage_is_built_locally() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(45);
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment_config = SegmentConfig {
+        vector_data: HashMap::from([(
+            DEFAULT_VECTOR_NAME.to_owned(),
+            VectorDataConfig {
+                size: DIM,
+                distance: Distance::Cosine,
+                storage_type: VectorStorageType::InRamChunkedMmap,
+                index: Indexes::Plain {},
+                quantization_config: None,
+                multivector_config: Some(MultiVectorConfig::default()),
+                datatype: None,
+            },
+        )]),
+        sparse_vector_data: Default::default(),
+        payload_storage_type: Default::default(),
+        id_tracker_memory: None,
+    };
+    let (mut segment, _token) = build_segment(dir.path(), &segment_config, None, true).unwrap();
+    for n in 0..NUM_VECTORS {
+        let vector = random_multi_vector(&mut rng, DIM, 3);
+        segment
+            .upsert_point(
+                n as SeqNumberType,
+                n.into(),
+                only_default_multi_vector(&vector),
+            )
+            .unwrap();
+    }
+
+    let indexer = Arc::new(LoopbackIndexer::new(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::Build],
+    ));
+    let (_hnsw_dir, index) =
+        build_with(&indexer, &segment, &AtomicBool::new(false), &mut rng).unwrap();
+
+    assert_eq!(indexer.submissions.load(Ordering::SeqCst), 0);
+    assert_eq!(index.indexed_vector_count(), NUM_VECTORS as usize);
 }
