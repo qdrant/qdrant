@@ -34,8 +34,8 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 pub(super) type FallbackBlocks = BlockPlan;
 
 /// What a remote build needs, if a remote indexer is configured, the storage can be built
-/// remotely, and the vector data is large enough (D3, D11). Whether the build actually goes
-/// remote is decided by `GraphBuilder::select`.
+/// remotely, and the vector data is large enough (D3, D11). Multivector storages are always
+/// built locally. Whether the build actually goes remote is decided by `GraphBuilder::select`.
 pub(super) fn build_args(
     path: &Path,
     vector_storage: &Arc<AtomicRefCell<VectorStorageEnum>>,
@@ -49,6 +49,15 @@ pub(super) fn build_args(
     // `total_vector_count × dim × element size`, like `indexing_threshold_kb`
     let vector_bytes = vector_storage_ref.size_of_available_vectors_in_bytes() as u64;
     if !worth_remote(indexer.config(), vector_bytes) {
+        return None;
+    }
+    // Multivector graphs are too expensive to build on shared indexers: every comparison
+    // scores all vectors of one point against all vectors of another
+    if layout.multivector_config.is_some() {
+        REMOTE_INDEXING_METRICS
+            .local_for_multivector
+            .fetch_add(1, Ordering::Relaxed);
+        debug!("multivector storage, building locally");
         return None;
     }
 
