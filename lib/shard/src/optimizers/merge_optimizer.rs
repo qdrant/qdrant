@@ -10,15 +10,16 @@ use segment::types::HnswGlobalConfig;
 use super::config::SegmentOptimizerConfig;
 use super::segment_optimizer::{OptimizationPlanner, SegmentOptimizer};
 use crate::operations::optimization::OptimizerThresholds;
+use crate::segment_holder::SegmentId;
 
 const BYTES_IN_KB: usize = 1024;
 
-/// A candidate joins a merge batch only if it is at most this many times the
-/// size of the batch so far (below the floor of one indexing threshold the
-/// check does not apply). Without it, segments are taken smallest first and a
-/// batch of two fresh segments gets padded with a near-full one, which then is
-/// rewritten in full to absorb a few thousand points.
-const MAX_MERGE_SIZE_RATIO: usize = 2;
+/// No input of a merge may be more than this percentage of the merged segment
+/// (batches up to one indexing threshold are exempt). Without it, segments are
+/// taken smallest first and a batch of two fresh segments gets padded with a
+/// near-full one, which then is rewritten in full to absorb a few thousand
+/// points.
+const MAX_MERGE_INPUT_SHARE_PERCENT: usize = 70;
 
 /// Optimizer that tries to reduce number of segments until it fits configured
 /// value.
@@ -48,11 +49,13 @@ const MAX_MERGE_SIZE_RATIO: usize = 2;
 /// - good:  [A B C]      →  ∅ X    (one segment less)
 /// - good:  [A B] [C D]  →  ∅ X Y  (one segment less)
 ///
-/// A batch never takes a segment larger than `MAX_MERGE_SIZE_RATIO` times the
-/// batch so far (once the batch is past one indexing threshold):
+/// No input may be more than `MAX_MERGE_INPUT_SHARE_PERCENT` of the batch
+/// (unless the batch is at most one indexing threshold). The batch is the
+/// longest prefix, under the size cap, that passes:
 ///
-/// - bad:   [2 7 971]    →  971 is rewritten to absorb 9
+/// - bad:   [2 7 971]      →  971 is rewritten to absorb 9
 /// - good:  [2 7] held until more small segments arrive, or [300 400 450]
+/// - good:  [100 250 300]  →  [100 250] alone fails (71%), all three pass (46%)
 /// ```
 pub struct MergeOptimizer {
     default_segments_number: usize,
@@ -139,9 +142,9 @@ impl SegmentOptimizer for MergeOptimizer {
             .max_segment_size_kb
             .saturating_mul(BYTES_IN_KB);
 
-        // Below this size a batch may absorb any candidate, so fresh (about
-        // indexing-threshold sized) and empty segments still merge freely.
-        let ratio_floor = self
+        // A batch up to this size is exempt from the share check, so fresh (about
+        // indexing-threshold sized) segments still merge freely.
+        let share_floor = self
             .thresholds_config
             .indexing_threshold_kb
             .min(self.thresholds_config.max_segment_size_kb)
@@ -153,22 +156,11 @@ impl SegmentOptimizer for MergeOptimizer {
         let mut last_candidate =
             (planner.expected_segments_number() + 2).saturating_sub(self.default_segments_number);
         while taken_candidates < last_candidate.min(candidates.len()) {
-            let batch = candidates[taken_candidates..last_candidate.min(candidates.len())]
+            let window = &candidates[taken_candidates..last_candidate.min(candidates.len())];
+            let batch_len = longest_balanced_prefix(window, threshold, share_floor);
+            let batch = window[..batch_len]
                 .iter()
-                .scan(None, |size_sum: &mut Option<usize>, &(segment_id, size)| {
-                    // Size-tiered merging: don't rewrite a large segment just to
-                    // absorb a few small ones. Each merge then grows its largest
-                    // input by a meaningful fraction, which bounds how often a
-                    // point is rewritten while a segment grows to the size cap.
-                    if let Some(sum) = *size_sum
-                        && size > MAX_MERGE_SIZE_RATIO.saturating_mul(sum.max(ratio_floor))
-                    {
-                        return None;
-                    }
-                    let sum = size_sum.unwrap_or(0) + size;
-                    *size_sum = Some(sum);
-                    (sum < threshold).then_some(segment_id)
-                })
+                .map(|&(segment_id, _size)| segment_id)
                 .collect_vec();
 
             if batch.len() < 2 {
@@ -200,4 +192,43 @@ impl SegmentOptimizer for MergeOptimizer {
     fn get_telemetry_counter(&self) -> &Mutex<OperationDurationsAggregator> {
         &self.telemetry_durations_aggregator
     }
+}
+
+/// Length of the longest prefix of `candidates` (sorted by size, smallest
+/// first) that stays under the size cap and makes a balanced merge, or 0.
+///
+/// Size-tiered merging: don't rewrite a large segment just to absorb a few
+/// small ones. Each merge then grows its largest input by a meaningful
+/// fraction, which bounds how often a point is rewritten while a segment grows
+/// to the size cap. The check is on the whole prefix, not per candidate: in
+/// `[100 250 300]` the prefix `[100 250]` fails, but all three pass.
+fn longest_balanced_prefix(
+    candidates: &[(SegmentId, usize)],
+    size_cap: usize,
+    share_floor: usize,
+) -> usize {
+    let mut total = 0usize;
+    let mut longest = 0;
+    for (index, &(_segment_id, size)) in candidates.iter().enumerate() {
+        total = total.saturating_add(size);
+        if total >= size_cap {
+            break;
+        }
+        // Candidates are sorted, so the last one is the largest input.
+        if index >= 1 && is_balanced_merge(size, total, share_floor) {
+            longest = index + 1;
+        }
+    }
+    longest
+}
+
+fn is_balanced_merge(largest: usize, total: usize, share_floor: usize) -> bool {
+    // At least two non-empty inputs. Otherwise the merge only rewrites one
+    // segment: merging an empty appendable segment creates a new empty one, so
+    // the same merge would be planned again and again.
+    let absorbs_something = largest < total;
+    let small_batch = total <= share_floor;
+    let largest_within_share =
+        largest.saturating_mul(100) <= MAX_MERGE_INPUT_SHARE_PERCENT.saturating_mul(total);
+    absorbs_something && (small_batch || largest_within_share)
 }
