@@ -388,8 +388,8 @@ impl ShardReplicaSet {
     }
 
     /// Block all access to the local shard until the returned guard is dropped. Test-only.
-    #[cfg(test)]
-    pub(crate) async fn lock_local_for_test(
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn lock_local_for_test(
         &self,
     ) -> tokio::sync::RwLockWriteGuard<'_, Option<crate::shards::shard::Shard>> {
         self.local.write().await
@@ -1283,6 +1283,17 @@ impl ShardReplicaSet {
         };
 
         is_updatable && !self.is_locally_disabled(peer_id)
+    }
+
+    /// Check if this shard is a resharding target still receiving points.
+    /// True only while no replica is readable.
+    pub fn shard_is_resharding_target(&self) -> bool {
+        let replica_state = self.replica_state.read();
+        let peers = replica_state.peers();
+        peers
+            .values()
+            .any(|&state| state == ReplicaState::Resharding)
+            && !peers.values().any(|state| state.is_readable())
     }
 
     /// Check if this shard is active.
