@@ -99,8 +99,10 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         EncodedBinVector { encoded_vector }
     }
 
-    /// Sets bit `index` of `encoded_vector` to `bit`, without branching on it: the bits of a
+    /// ORs `bit` into bit `index` of `encoded_vector`, without branching on it: the bits of a
     /// vector are close to random, so a branch would be mispredicted on about every other one.
+    /// A `false` bit never clears a set one, so the buffer must start zeroed. The 1.5-bit
+    /// encoding relies on the OR to merge two values into one shared bit.
     #[inline(always)]
     fn set_bit(encoded_vector: &mut [TBitsStoreType], index: usize, bit: bool) {
         let bits_count = u8::BITS as usize * std::mem::size_of::<TBitsStoreType>();
