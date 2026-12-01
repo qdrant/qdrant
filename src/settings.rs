@@ -409,6 +409,10 @@ pub struct Settings {
     /// Audit logging configuration.
     #[serde(default)]
     pub audit: Option<AuditConfig>,
+    /// Seconds to wait after the logger is set up and before anything else starts.
+    /// For debugging: gives time to inspect the storage of a node that fails on startup.
+    #[serde(default)]
+    pub startup_delay_sec: Option<u64>,
 }
 
 impl Settings {
