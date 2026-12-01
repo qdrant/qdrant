@@ -692,7 +692,7 @@ fn state() -> SnapshotData {
         metadata_by_id: HashMap::from([(PEER_ID, PeerMetadata::current())]),
         cluster_metadata: HashMap::from([("owner".to_string(), json!("qdrant"))]),
         quota_config: Some(QuotaConfig::default()),
-        shared_indexing: Some(SharedIndexingConfig::default()),
+        shared_indexing: Some(SharedIndexingConfig { enabled: true }),
     }
 }
 

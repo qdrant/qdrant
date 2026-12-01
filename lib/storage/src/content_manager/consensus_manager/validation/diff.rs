@@ -29,7 +29,7 @@ pub struct ShallowState {
     pub peer_metadata_by_id: PeerMetadataById,
     pub cluster_metadata: HashMap<String, serde_json::Value>,
     pub quota_config: QuotaConfig,
-    pub shared_indexing: SharedIndexingConfig,
+    pub shared_indexing: Option<SharedIndexingConfig>,
 }
 
 /// One field that differs between the state machine and applied state
@@ -404,7 +404,7 @@ mod tests {
                 actual.quota_config.enabled = !actual.quota_config.enabled;
             }),
             ("shared_indexing", |actual| {
-                actual.shared_indexing.enabled = !actual.shared_indexing.enabled;
+                actual.shared_indexing = Some(SharedIndexingConfig { enabled: false });
             }),
         ];
 
@@ -430,7 +430,7 @@ mod tests {
         let peer_metadata_by_id = HashMap::from([(PEER_ID, PeerMetadata::current())]);
         let cluster_metadata = HashMap::from([("owner".to_string(), json!("qdrant"))]);
         let quota_config = QuotaConfig::default();
-        let shared_indexing = SharedIndexingConfig::default();
+        let shared_indexing = None;
 
         let expected = ClusterState {
             collections: HashMap::from([(COLLECTION.to_string(), collection_state(Vec::new()))]),

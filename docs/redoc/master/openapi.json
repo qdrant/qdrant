@@ -17782,7 +17782,7 @@
             "type": "boolean"
           },
           "enabled": {
-            "description": "The cluster-wide switch: whether new index builds may go to the shared indexing service.",
+            "description": "Whether new index builds on the peer serving the request go to the shared indexing service: the switch set through the API, or `indexing_service.enabled_by_default` until it is set. Always `false` if the service is not configured on this peer.",
             "type": "boolean"
           }
         }

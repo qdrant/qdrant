@@ -25,7 +25,8 @@ pub struct ClusterState {
     pub peer_metadata_by_id: PeerMetadataById,
     pub cluster_metadata: HashMap<String, serde_json::Value>,
     pub quota_config: QuotaConfig,
-    pub shared_indexing: SharedIndexingConfig,
+    /// `None` until set through the API
+    pub shared_indexing: Option<SharedIndexingConfig>,
 }
 
 impl ClusterState {

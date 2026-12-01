@@ -336,7 +336,7 @@ impl ClusterState {
             }
 
             Action::SetSharedIndexing { config } => {
-                self.shared_indexing = *config;
+                self.shared_indexing = Some(*config);
             }
 
             // Staging actions only pause or interrupt application, without changing the state.

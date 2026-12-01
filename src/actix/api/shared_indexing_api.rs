@@ -35,8 +35,10 @@ async fn get_shared_indexing(
     helpers::time(async move {
         auth.check_global_access(AccessRequirements::new(), "get_shared_indexing")?;
 
-        let SharedIndexingConfig { enabled } =
-            dispatcher.toc(&auth, &pass).shared_indexing().config();
+        let SharedIndexingConfig { enabled } = dispatcher
+            .toc(&auth, &pass)
+            .shared_indexing()
+            .effective_config();
         let configured = remote_indexer().is_some();
 
         Ok(SharedIndexingStatus {

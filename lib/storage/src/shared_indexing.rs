@@ -5,6 +5,10 @@
 //! local, without a restart. It is replicated through consensus, like the quota config, and
 //! persisted in the storage directory, so it survives a restart.
 //!
+//! Until the switch is set through the API for the first time, every peer follows its own
+//! `indexing_service.enabled_by_default`: nothing is persisted or replicated for it, not even
+//! in Raft snapshots.
+//!
 //! Builds that already went remote are not affected by a switch: they finish, or retry, with
 //! the indexer they started with.
 
@@ -33,13 +37,6 @@ pub struct SharedIndexingConfig {
     pub enabled: bool,
 }
 
-impl Default for SharedIndexingConfig {
-    /// Enabled: a configured indexing service is used, as before the switch existed.
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
 /// Body of `PUT /cluster/settings/shared_indexing`. Only the switch: the indexing service and
 /// its parameters are configured in the settings, and unknown fields are rejected rather than
 /// silently ignored.
@@ -64,14 +61,18 @@ pub struct SharedIndexingStatus {
     /// Whether a shared indexing service is configured and usable on the peer serving the
     /// request. If not, the switch has no effect there.
     pub configured: bool,
-    /// The cluster-wide switch: whether new index builds may go to the shared indexing
-    /// service.
+    /// Whether new index builds on the peer serving the request go to the shared indexing
+    /// service: the switch set through the API, or `indexing_service.enabled_by_default` until
+    /// it is set. Always `false` if the service is not configured on this peer.
     pub enabled: bool,
 }
 
 /// The persisted switch, applied to the process-wide remote indexer.
 pub struct SharedIndexingSwitch {
-    config: SaveOnDisk<SharedIndexingConfig>,
+    /// `None` until the switch is set through the API: until then, `default` holds.
+    config: SaveOnDisk<Option<SharedIndexingConfig>>,
+    /// From `indexing_service.enabled_by_default` in the settings.
+    default: SharedIndexingConfig,
 }
 
 impl SharedIndexingSwitch {
@@ -80,22 +81,30 @@ impl SharedIndexingSwitch {
     /// `indexing_service.enabled_by_default`. Must run before any optimization starts, so
     /// that a disabled switch holds from the first build on.
     pub fn load(storage_path: &Path) -> StorageResult<Self> {
+        let default = SharedIndexingConfig {
+            enabled: remote_indexing_enabled(),
+        };
         let config =
-            SaveOnDisk::load_or_init(storage_path.join(SHARED_INDEXING_CONFIG_FILE), || {
-                SharedIndexingConfig {
-                    enabled: remote_indexing_enabled(),
-                }
-            })
-            .map_err(|err| {
-                StorageError::service_error(format!("Failed to read shared indexing config: {err}"))
-            })?;
-        let switch = Self { config };
+            SaveOnDisk::load_or_init(storage_path.join(SHARED_INDEXING_CONFIG_FILE), || None)
+                .map_err(|err| {
+                    StorageError::service_error(format!(
+                        "Failed to read shared indexing config: {err}"
+                    ))
+                })?;
+        let switch = Self { config, default };
         switch.apply();
         Ok(switch)
     }
 
-    pub fn config(&self) -> SharedIndexingConfig {
+    /// The switch set through the API, `None` if it was never set. Only a set switch is
+    /// replicated: until then, every peer follows its own `enabled_by_default`.
+    pub fn config(&self) -> Option<SharedIndexingConfig> {
         *self.config.read()
+    }
+
+    /// The switch in effect on this peer: the one set through the API, or the default.
+    pub fn effective_config(&self) -> SharedIndexingConfig {
+        self.config().unwrap_or(self.default)
     }
 
     /// Persisted before it applies, so a crash can only lose the switch, never apply an
@@ -103,13 +112,13 @@ impl SharedIndexingSwitch {
     pub fn set_config(&self, new: SharedIndexingConfig) -> StorageResult<()> {
         let old = self
             .config
-            .write(|current| std::mem::replace(current, new))
+            .write(|current| current.replace(new))
             .map_err(|err| {
                 StorageError::service_error(format!(
                     "Failed to persist shared indexing config: {err}"
                 ))
             })?;
-        if old != new {
+        if old != Some(new) {
             log::info!(
                 "Shared indexing {} for new index builds",
                 if new.enabled { "enabled" } else { "disabled" },
@@ -120,7 +129,7 @@ impl SharedIndexingSwitch {
     }
 
     fn apply(&self) {
-        let SharedIndexingConfig { enabled } = self.config();
+        let SharedIndexingConfig { enabled } = self.effective_config();
         set_remote_indexing_enabled(enabled);
     }
 }
@@ -133,20 +142,26 @@ mod tests {
     fn switch_is_persisted_and_applied() {
         let dir = tempfile::Builder::new().tempdir().unwrap();
 
-        // No file: enabled, and nothing is written until the switch is set
+        // Never set: the default from the settings holds, and nothing is written
+        set_remote_indexing_enabled(true);
         let switch = SharedIndexingSwitch::load(dir.path()).unwrap();
-        assert_eq!(switch.config(), SharedIndexingConfig { enabled: true });
+        assert_eq!(switch.config(), None);
+        assert_eq!(
+            switch.effective_config(),
+            SharedIndexingConfig { enabled: true }
+        );
         assert!(remote_indexing_enabled());
         assert!(!dir.path().join(SHARED_INDEXING_CONFIG_FILE).exists());
 
         let disabled = SharedIndexingConfig { enabled: false };
         switch.set_config(disabled).unwrap();
+        assert_eq!(switch.config(), Some(disabled));
         assert!(!remote_indexing_enabled());
 
-        // A restart keeps it disabled
+        // A restart keeps it disabled, whatever the default
         set_remote_indexing_enabled(true);
         let reloaded = SharedIndexingSwitch::load(dir.path()).unwrap();
-        assert_eq!(reloaded.config(), disabled);
+        assert_eq!(reloaded.config(), Some(disabled));
         assert!(!remote_indexing_enabled());
 
         reloaded
@@ -160,7 +175,11 @@ mod tests {
         // Never set: disabled by default in the settings, and nothing is written
         set_remote_indexing_enabled(false);
         let switch = SharedIndexingSwitch::load(dir.path()).unwrap();
-        assert_eq!(switch.config(), SharedIndexingConfig { enabled: false });
+        assert_eq!(switch.config(), None);
+        assert_eq!(
+            switch.effective_config(),
+            SharedIndexingConfig { enabled: false }
+        );
         assert!(!remote_indexing_enabled());
         assert!(!dir.path().join(SHARED_INDEXING_CONFIG_FILE).exists());
 
@@ -169,7 +188,7 @@ mod tests {
         switch.set_config(enabled).unwrap();
         set_remote_indexing_enabled(false);
         let reloaded = SharedIndexingSwitch::load(dir.path()).unwrap();
-        assert_eq!(reloaded.config(), enabled);
+        assert_eq!(reloaded.config(), Some(enabled));
         assert!(remote_indexing_enabled());
     }
 }

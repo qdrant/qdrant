@@ -239,7 +239,8 @@ pub trait CollectionContainer {
 
     fn set_quota_config(&self, config: QuotaConfig) -> Result<(), StorageError>;
 
-    fn shared_indexing_config(&self) -> SharedIndexingConfig;
+    /// The shared indexing switch set through the API, `None` if it was never set.
+    fn shared_indexing_config(&self) -> Option<SharedIndexingConfig>;
 
     fn set_shared_indexing_config(&self, config: SharedIndexingConfig) -> Result<(), StorageError>;
 

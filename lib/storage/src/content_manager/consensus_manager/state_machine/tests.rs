@@ -711,8 +711,8 @@ impl CollectionContainer for Container {
         unimplemented!()
     }
 
-    fn shared_indexing_config(&self) -> SharedIndexingConfig {
-        SharedIndexingConfig::default()
+    fn shared_indexing_config(&self) -> Option<SharedIndexingConfig> {
+        None
     }
 
     fn set_shared_indexing_config(

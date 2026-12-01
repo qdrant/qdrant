@@ -149,7 +149,9 @@ pub fn arb_cluster_state() -> impl Strategy<Value = ClusterState> {
             arb_peer_metadata_by_id(),
             arb_cluster_metadata(),
             arb_quota_config(),
-            any::<bool>().prop_map(|enabled| SharedIndexingConfig { enabled }),
+            proptest::option::of(
+                any::<bool>().prop_map(|enabled| SharedIndexingConfig { enabled }),
+            ),
         );
 
         state.prop_map(|state| {

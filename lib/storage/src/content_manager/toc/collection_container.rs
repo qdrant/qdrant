@@ -110,7 +110,7 @@ impl CollectionContainer for TableOfContent {
         Ok(self.quota_manager().set_config(config)?)
     }
 
-    fn shared_indexing_config(&self) -> SharedIndexingConfig {
+    fn shared_indexing_config(&self) -> Option<SharedIndexingConfig> {
         self.shared_indexing().config()
     }
 

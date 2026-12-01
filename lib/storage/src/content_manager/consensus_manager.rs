@@ -787,7 +787,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                         self.toc.quota_config() == *config
                     }
                     ConsensusOperations::SetSharedIndexing(config) => {
-                        self.toc.shared_indexing_config() == *config
+                        self.toc.shared_indexing_config() == Some(*config)
                     }
                     // Snapshot state can't be inspected to confirm these are satisfied — leave
                     // their awaiters pending so they fall back to the regular timeout path.
@@ -1045,7 +1045,8 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             metadata_by_id: persistent.peer_metadata_by_id(),
             cluster_metadata: persistent.cluster_metadata.clone(),
             quota_config: Some(self.toc.quota_config()),
-            shared_indexing: Some(self.toc.shared_indexing_config()),
+            // `None` until set through the API: then each peer keeps its own default
+            shared_indexing: self.toc.shared_indexing_config(),
         }
     }
 
@@ -1728,8 +1729,8 @@ mod tests {
             Ok(())
         }
 
-        fn shared_indexing_config(&self) -> crate::shared_indexing::SharedIndexingConfig {
-            crate::shared_indexing::SharedIndexingConfig::default()
+        fn shared_indexing_config(&self) -> Option<crate::shared_indexing::SharedIndexingConfig> {
+            None
         }
 
         fn set_shared_indexing_config(

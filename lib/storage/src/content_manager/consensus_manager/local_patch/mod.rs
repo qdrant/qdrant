@@ -73,7 +73,11 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                 .map_err(partially_applied)?;
         }
 
-        if let Some(shared_indexing) = shared_indexing {
+        // Setting the switch persists it, which ends `enabled_by_default`, so skip it if the
+        // switch didn't change
+        if let Some(shared_indexing) = shared_indexing
+            && Some(shared_indexing) != self.toc.shared_indexing_config()
+        {
             self.toc
                 .set_shared_indexing_config(shared_indexing)
                 .map_err(partially_applied)?;

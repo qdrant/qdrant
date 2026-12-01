@@ -107,9 +107,10 @@ pub trait RemoteIndexer: Send + Sync {
 
 static REMOTE_INDEXER: RwLock<Option<Arc<dyn RemoteIndexer>>> = RwLock::new(None);
 
-/// Whether new builds may go to the indexer. Starts as `indexing_service.enabled_by_default`
-/// from the settings, then switched at runtime, cluster-wide, through the shared indexing
-/// API; the indexer and its config stay as configured.
+/// Whether new builds may go to the indexer. Set from `indexing_service.enabled_by_default` at
+/// startup, then from the persisted switch, and switched at runtime, cluster-wide, through the
+/// shared indexing API; the indexer and its config stay as configured. Starts `true` so that
+/// tests with their own indexer build remotely.
 static REMOTE_INDEXING_ENABLED: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
