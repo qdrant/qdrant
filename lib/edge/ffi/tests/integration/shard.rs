@@ -863,7 +863,7 @@ fn oversized_search_and_query_limits_rejected() {
 /// `optimize()` works end-to-end.
 #[test]
 fn hnsw_config_optimize_and_search() {
-    use qdrant_edge_ffi::config::{HnswIndexConfig, Memory};
+    use qdrant_edge_ffi::config::{HnswBuildDatatype, HnswIndexConfig, Memory};
 
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
@@ -887,6 +887,7 @@ fn hnsw_config_optimize_and_search() {
                     payload_m: None,
                     indexing_algorithm: None,
                     indexing_effort: None,
+                    build_datatype: Some(HnswBuildDatatype::Turbo8),
                 }),
             },
         )]),
@@ -945,6 +946,11 @@ fn hnsw_config_optimize_and_search() {
         Some(100),
         "round-tripped HNSW ef_construct should match what was set"
     );
+    assert_eq!(
+        hnsw.build_datatype,
+        Some(HnswBuildDatatype::Turbo8),
+        "round-tripped HNSW build_datatype should match what was set"
+    );
 }
 
 // ── Test 17: oversized_hnsw_params_rejected_not_allocated ──────────────────────
@@ -989,6 +995,7 @@ fn oversized_hnsw_params_rejected_not_allocated() {
         payload_m: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
 
     // Each oversized field must be rejected as InvalidArgument, not allocated.
@@ -3286,6 +3293,7 @@ fn lifecycle_additions_work() {
             payload_m: None,
             indexing_algorithm: None,
             indexing_effort: None,
+            build_datatype: None,
         })
         .expect("set_hnsw_config failed");
 
@@ -3300,6 +3308,7 @@ fn lifecycle_additions_work() {
             payload_m: None,
             indexing_algorithm: None,
             indexing_effort: None,
+            build_datatype: None,
         })
         .expect_err("oversized m must be rejected");
     assert!(matches!(err, EdgeError::InvalidArgument { .. }));
@@ -3316,6 +3325,7 @@ fn lifecycle_additions_work() {
                 payload_m: None,
                 indexing_algorithm: None,
                 indexing_effort: None,
+                build_datatype: None,
             },
         )
         .expect("set_vector_hnsw_config failed");

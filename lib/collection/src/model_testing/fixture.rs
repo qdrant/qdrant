@@ -158,6 +158,7 @@ pub(super) async fn fixture(
                 if candidate.inline_storage {
                     builder = builder.with_hnsw_config(HnswConfigDiff {
                         inline_storage: Some(true),
+                        build_datatype: None,
                         ..Default::default()
                     });
                 }

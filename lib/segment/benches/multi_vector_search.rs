@@ -116,6 +116,7 @@ fn make_segment_index<R: Rng + ?Sized>(rng: &mut R, distance: Distance) -> HNSWI
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
     let permit_cpu_count = get_num_indexing_threads(hnsw_config.max_indexing_threads);
     let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);

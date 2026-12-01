@@ -30,6 +30,7 @@ mod block;
 mod block_budget;
 mod block_filter;
 mod build_pool;
+mod build_vectors;
 mod context;
 #[cfg(feature = "gpu")]
 mod gpu_builder;
@@ -52,6 +53,7 @@ mod remote_steps;
 
 use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
+use self::build_vectors::BuildVectors;
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{
@@ -179,6 +181,24 @@ impl HNSWIndex {
             &quantized_vectors,
             quantized_vectors_ref.as_ref(),
             &progress,
+        );
+        // Remote and GPU builds use the segment's own vectors
+        let build_vectors = if remote.is_none() && gpu_device.is_none() {
+            BuildVectors::prepare(
+                hnsw_config.build_datatype,
+                path,
+                &vector_storage_ref,
+                quantized_vectors_ref.as_ref(),
+                permit.num_cpus as usize,
+                stopped,
+            )?
+        } else {
+            None
+        };
+        (ctx.vector_storage, ctx.quantized_vectors) = BuildVectors::select(
+            build_vectors.as_ref(),
+            &vector_storage_ref,
+            quantized_vectors_ref.as_ref(),
         );
         let progress_payload_blocks = (!payload_block_fields.is_empty()).then(|| {
             let progress_additional_links = progress.subtask("additional_links");
@@ -322,6 +342,8 @@ impl HNSWIndex {
         // Consumes the builder: what it holds is released before the graph is saved
         let (graph_layers_builder, indexed_vectors) = builder.finalize()?;
         drop(old_index);
+        // Deletes the temporary vectors the graph was built from
+        drop(build_vectors);
 
         config.indexed_vector_count.replace(indexed_vectors);
 

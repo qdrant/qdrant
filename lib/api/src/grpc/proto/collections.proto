@@ -47,6 +47,18 @@ enum IndexingEffort {
   IndexingEffortXHigh = 4;
 }
 
+// Datatype an HNSW graph is built from.
+enum HnswBuildDatatype {
+  HnswBuildDatatypeUnknown = 0;
+  // The original vectors. Default.
+  HnswBuildDatatypeFloat32 = 1;
+  // A temporary Turbo8 copy of the vectors: about as accurate as `Float32`.
+  HnswBuildDatatypeTurbo8 = 2;
+  // Temporary int8 scalar quantization of the vectors: faster than `Turbo8`, slightly lower
+  // recall.
+  HnswBuildDatatypeInt8 = 3;
+}
+
 // ---------------------------------------------
 // ------------- Collection Config -------------
 // ---------------------------------------------
@@ -287,6 +299,16 @@ message HnswConfigDiff {
   // How much work the graph build may spend on quality. Sets the parameters of graphs built
   // by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `Medium`.
   optional IndexingEffort indexing_effort = 10;
+  // Datatype the graph is built from: `Float32` (default), `Turbo8` or `Int8`.
+  // `Turbo8` builds from a temporary Turbo8 copy of the vectors on disk (about a quarter of
+  // their size), `Int8` from a temporary int8 scalar quantization in RAM (about one byte per
+  // dimension and vector). Both are deleted after the build; searches always use the
+  // original vectors. Applies only to dense `Float32` vectors without quantization, and not
+  // to GPU indexing or to `Turbo8` with `Manhattan` distance; ignored otherwise.
+  // Builds faster for vectors with about 200 dimensions or more, but may be slower for fewer
+  // dimensions or on CPUs without AVX-512 VNNI. `Int8` builds the graph faster than `Turbo8`,
+  // with slightly lower recall.
+  optional HnswBuildDatatype build_datatype = 11;
 }
 
 message SparseIndexConfig {

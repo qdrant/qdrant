@@ -262,6 +262,7 @@ fn test_multivector_quantization_hnsw(
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
 
     let permit_cpu_count = 1; // single-threaded for deterministic build

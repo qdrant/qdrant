@@ -119,6 +119,7 @@ fn test_single_multi_and_dense_hnsw_equivalency() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
 
     // single threaded mode to guarantee equivalency between single and multi hnsw

@@ -36,9 +36,9 @@ use crate::types::{
     IndexingEffort, Match, PayloadSchemaType, SearchParams, SeqNumberType, ValueVariants,
 };
 
-const DIM: usize = 16;
+pub(super) const DIM: usize = 16;
 /// Enough for several PiPNN leaves of 256–1024 points.
-const POINTS: usize = 3_000;
+pub(super) const POINTS: usize = 3_000;
 const M: usize = 16;
 
 /// PiPNN counts each point of level 0 once per phase, of which there are 3, HNSW once.
@@ -51,11 +51,11 @@ enum Method {
 }
 
 /// PiPNN's minimum size for a build that selects PiPNN for any main graph.
-const ANY_SIZE: usize = 0;
+pub(super) const ANY_SIZE: usize = 0;
 /// PiPNN's minimum size for a build that keeps HNSW.
-const NEVER: usize = usize::MAX;
+pub(super) const NEVER: usize = usize::MAX;
 
-fn make_segment(path: &Path, distance: Distance, seed: u64) -> Segment {
+pub(super) fn make_segment(path: &Path, distance: Distance, seed: u64) -> Segment {
     make_segment_of(path, distance, seed, POINTS)
 }
 
@@ -133,6 +133,7 @@ fn build_index_with(
         inline_storage: None,
         indexing_algorithm,
         indexing_effort,
+        build_datatype: None,
     };
     let (progress_view, progress) = new_progress_tracker();
     let mut rng = StdRng::seed_from_u64(seed);
@@ -191,7 +192,7 @@ fn method_of(main_graph: &ProgressTree, points: usize) -> Method {
 }
 
 /// Share of the exact top 10 that a search at ef 64 finds.
-fn recall(index: &HNSWIndex, seed: u64) -> f64 {
+pub(super) fn recall(index: &HNSWIndex, seed: u64) -> f64 {
     filtered_recall(index, None, seed)
 }
 
@@ -356,7 +357,7 @@ fn deterministic_across_threads() {
 }
 
 /// Links of every point on every level, and the main entry point.
-fn graph_links(
+pub(super) fn graph_links(
     index: &HNSWIndex,
 ) -> (
     Vec<Vec<Vec<PointOffsetType>>>,

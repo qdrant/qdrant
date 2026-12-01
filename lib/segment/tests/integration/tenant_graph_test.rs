@@ -94,6 +94,7 @@ fn test_tenant_graph_with_second_condition(#[case] acorn: bool) {
                 inline_storage: None,
                 indexing_algorithm: None,
                 indexing_effort: None,
+                build_datatype: None,
             },
         },
         VectorIndexBuildArgs {
