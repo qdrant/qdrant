@@ -249,6 +249,9 @@ impl fmt::Display for Action {
             }
 
             Action::SetQuotaConfig { config: _ } => write!(f, "SetQuotaConfig"),
+            Action::SetSharedIndexing { config } => {
+                write!(f, "SetSharedIndexing enabled={}", config.enabled)
+            }
 
             #[cfg(feature = "staging")]
             Action::TestSlowDown(operation) => write!(f, "TestSlowDown({operation:?})"),

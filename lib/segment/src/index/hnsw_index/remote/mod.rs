@@ -21,6 +21,7 @@ pub mod wire;
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::RwLock;
@@ -106,6 +107,12 @@ pub trait RemoteIndexer: Send + Sync {
 
 static REMOTE_INDEXER: RwLock<Option<Arc<dyn RemoteIndexer>>> = RwLock::new(None);
 
+/// Whether new builds may go to the indexer. Set from `indexing_service.enabled_by_default` at
+/// startup, then from the persisted switch, and switched at runtime, cluster-wide, through the
+/// shared indexing API; the indexer and its config stay as configured. Starts `true` so that
+/// tests with their own indexer build remotely.
+static REMOTE_INDEXING_ENABLED: AtomicBool = AtomicBool::new(true);
+
 thread_local! {
     static THREAD_REMOTE_INDEXER: RefCell<Option<Arc<dyn RemoteIndexer>>> = const { RefCell::new(None) };
 }
@@ -121,6 +128,17 @@ pub fn remote_indexer() -> Option<Arc<dyn RemoteIndexer>> {
     THREAD_REMOTE_INDEXER
         .with_borrow(|indexer| indexer.clone())
         .or_else(|| REMOTE_INDEXER.read().clone())
+}
+
+/// Let new builds go to the indexer, or keep them local. Builds that already went remote are
+/// not affected: they hold the indexer, and finish (or retry) with it.
+pub fn set_remote_indexing_enabled(enabled: bool) {
+    REMOTE_INDEXING_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether new builds may go to the indexer, see [`set_remote_indexing_enabled`].
+pub fn remote_indexing_enabled() -> bool {
+    REMOTE_INDEXING_ENABLED.load(Ordering::Acquire)
 }
 
 /// Run `f` with `indexer` used by builds on this thread only. For tests, which share the
