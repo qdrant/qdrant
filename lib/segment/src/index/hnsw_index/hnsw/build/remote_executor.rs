@@ -73,7 +73,10 @@ pub(crate) fn build_requested_graph(
         GraphBuildOptions {
             old_index: None,
             gpu_device,
-            has_payload_blocks: params.has_payload_blocks,
+            // Only whether there are any matters here; older cores send no count
+            payload_indexes: hnsw
+                .payload_indexes
+                .max(usize::from(params.has_payload_blocks)),
             // Never forward the task again
             remote: None,
             // As core resolved it, whatever this process's feature flags

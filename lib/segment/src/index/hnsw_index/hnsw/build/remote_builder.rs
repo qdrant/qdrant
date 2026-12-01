@@ -102,7 +102,8 @@ pub(in crate::index::hnsw_index::hnsw) struct RemoteBuilder<'a> {
     /// The local method: builds everything if the remote build fails. Never `Remote`.
     pub cpu: GraphBuilder<'a>,
     args: RemoteBuildArgs,
-    has_payload_blocks: bool,
+    /// Payload indexes whose blocks the graph links, sent with the task.
+    payload_indexes: usize,
     /// What the local build would build the main graph with: sent to the indexer.
     main_graph: MainGraphAlgorithm,
     /// Shared by all attempts, and by the local fallback.
@@ -115,13 +116,13 @@ impl<'a> RemoteBuilder<'a> {
     pub fn new(
         cpu: GraphBuilder<'a>,
         args: RemoteBuildArgs,
-        has_payload_blocks: bool,
+        payload_indexes: usize,
         main_graph: MainGraphAlgorithm,
     ) -> Self {
         Self {
             cpu,
             args,
-            has_payload_blocks,
+            payload_indexes,
             main_graph,
             blocks: Arc::new(BlockStream::default()),
             prepared: None,
@@ -160,7 +161,7 @@ impl<'a> RemoteBuilder<'a> {
         let params = Self::params(
             &self.args,
             local,
-            self.has_payload_blocks,
+            self.payload_indexes,
             self.main_graph.clone(),
         );
         let mut deleted = BitVec::repeat(true, params.point_count);
@@ -186,7 +187,7 @@ impl<'a> RemoteBuilder<'a> {
     fn params(
         args: &RemoteBuildArgs,
         local: &LocalBuilder<'_>,
-        has_payload_blocks: bool,
+        payload_indexes: usize,
         main_graph: MainGraphAlgorithm,
     ) -> RemoteGraphParams {
         let RemoteVectorLayout {
@@ -208,13 +209,14 @@ impl<'a> RemoteBuilder<'a> {
                 entry_points_num: local.ctx.main_params.entry_points_num,
                 payload_m: local.ctx.block_params.hnsw_m.m,
                 payload_m0: local.ctx.block_params.hnsw_m.m0,
+                payload_indexes,
                 main_graph,
             }),
             point_count: local.ctx.vector_storage.total_vector_count(),
             vector_representation: VECTOR_REPRESENTATION_STORAGE_NATIVE.to_string(),
             vector_source: args.source,
             quantization: args.quantization.clone(),
-            has_payload_blocks,
+            has_payload_blocks: payload_indexes > 0,
             max_block_wait: args.indexer.config().max_block_wait,
         }
     }

@@ -56,7 +56,7 @@ pub(super) fn kept_local_for_healing() {}
 pub(super) fn remote_builder<'a>(
     _cpu: GraphBuilder<'a>,
     args: RemoteBuildArgs,
-    _has_payload_blocks: bool,
+    _payload_indexes: usize,
     _main_graph: MainGraphAlgorithm,
 ) -> GraphBuilder<'a> {
     match args.never {}

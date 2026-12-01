@@ -26,6 +26,7 @@ use segment::fixtures::payload_fixtures::{random_int_payload, random_multi_vecto
 use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs, with_pipnn_min_points};
 use segment::index::hnsw_index::remote::executor::RunOutcome;
 use segment::index::hnsw_index::remote::loopback::{LoopbackBehavior, LoopbackIndexer};
+use segment::index::hnsw_index::remote::wire::RemoteIndexParams;
 use segment::index::hnsw_index::remote::{
     OnFailure, RemoteIndexer, RemoteIndexingConfig, with_thread_remote_indexer,
 };
@@ -387,6 +388,42 @@ fn payload_blocks_only_graph_is_built_remotely() {
     );
     let (_hits, filtered_hits) = accuracy(&segment, &index, &mut rng);
     assert!(filtered_hits >= 450, "{filtered_hits}");
+}
+
+/// The payload indexes whose blocks a graph links, as sent with the task: the indexed integer
+/// field with `payload_m` set, none with `payload_m == 0`.
+#[test]
+fn submission_counts_payload_indexes() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(10);
+    let (_dir, segment) = segment(&mut rng);
+    let stopped = AtomicBool::new(false);
+    for (payload_m, expected) in [(Some(16), 1), (Some(0), 0)] {
+        let indexer = Arc::new(LoopbackIndexer::new(
+            config(OnFailure::Local, Duration::from_secs(10)),
+            vec![LoopbackBehavior::Build],
+        ));
+        let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
+        with_thread_remote_indexer(dyn_indexer, || {
+            build_m(
+                &segment,
+                Arc::new(ResourcePermit::dummy(2)),
+                &stopped,
+                &mut rng,
+                16,
+                payload_m,
+            )
+        })
+        .unwrap();
+        let submitted = indexer.submitted_indexes.lock().clone();
+        let counts: Vec<usize> = submitted
+            .iter()
+            .map(|index| match index {
+                RemoteIndexParams::Hnsw(hnsw) => hnsw.payload_indexes,
+            })
+            .collect();
+        assert_eq!(counts, vec![expected], "payload_m {payload_m:?}");
+    }
 }
 
 /// Runs a build where the indexer misbehaves per `behaviors`. Returns the indexer and whether

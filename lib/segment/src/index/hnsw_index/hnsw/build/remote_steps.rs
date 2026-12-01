@@ -125,13 +125,13 @@ pub(super) fn kept_local_for_healing() {
 pub(super) fn remote_builder<'a>(
     cpu: GraphBuilder<'a>,
     args: RemoteBuildArgs,
-    has_payload_blocks: bool,
+    payload_indexes: usize,
     main_graph: MainGraphAlgorithm,
 ) -> GraphBuilder<'a> {
     GraphBuilder::Remote(Box::new(RemoteBuilder::new(
         cpu,
         args,
-        has_payload_blocks,
+        payload_indexes,
         main_graph,
     )))
 }
