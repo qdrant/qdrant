@@ -268,32 +268,15 @@ pub(super) fn score_top_k_with<C: TermCursors, const BLOCK: usize>(
         // The check, in one batch over the block. What it drops leaves
         // gaps, closed in document order: the non-essential cursors only move
         // forward, so the candidates must reach them ascending.
-        let kept = if BLOCK > 1 {
-            for (index, slot) in slots[..count].iter_mut().enumerate() {
-                *slot = Slot {
-                    doc: candidates[index],
-                    index,
-                };
-            }
-            accept.check_batched(&mut slots[..count], Select::Matches, Rest::Discard)?
-        } else {
-            count
-        };
-        if kept < count {
-            let kept_slots = &mut slots[..kept];
-            kept_slots.sort_unstable_by_key(|slot| slot.index);
-            let ends = hits_end;
-            let mut write = 0;
-            for (position, slot) in kept_slots.iter().enumerate() {
-                let start = slot.index.checked_sub(1).map_or(0, |prev| ends[prev]);
-                let end = ends[slot.index];
-                hits.copy_within(start..end, write);
-                write += end - start;
-                candidates[position] = slot.doc;
-                hits_end[position] = write;
-            }
-            hits.truncate(write);
-            count = kept;
+        if BLOCK > 1 {
+            count = keep_accepted(
+                accept,
+                &mut slots,
+                &mut candidates,
+                &mut hits_end,
+                &mut hits,
+                count,
+            )?;
             if count == 0 {
                 continue;
             }
@@ -354,6 +337,12 @@ pub(super) fn score_top_k_with<C: TermCursors, const BLOCK: usize>(
 }
 
 /// Score only `points` (sorted, unique) by seeking each term's cursor to them.
+///
+/// `accept` is checked on what is left of a block once its seeks are done: the points that
+/// contain a query term, and whose terms could still lift them over the threshold. They are
+/// checked in one batch, before their lengths are read, as the walk checks its candidates. So
+/// a filter that reads the payload reads it only for points that could still rank, not for
+/// every listed point.
 pub(super) fn score_points<C: TermCursors, const BLOCK: usize>(
     query: &Bm25Query,
     cursors: &mut C,
@@ -365,11 +354,14 @@ pub(super) fn score_points<C: TermCursors, const BLOCK: usize>(
 ) -> OperationResult<Vec<ScoredPointOffset>> {
     debug_assert!(points.is_sorted_by(|a, b| a < b));
     let terms = query.terms();
+    let bounds: Vec<ScoreType> = terms.iter().map(|term| query.upper_bound(term)).collect();
+    let normalizes = query.normalizes_length();
     let mut heap: BinaryHeap<Reverse<ScoredPointOffset>> =
         BinaryHeap::with_capacity(limit.min(1024) + 1);
     let mut threshold = ScoreType::NEG_INFINITY;
-    let mut docs: [PointOffsetType; BLOCK] = [0; BLOCK];
+    let mut candidates: [PointOffsetType; BLOCK] = [0; BLOCK];
     let mut hits_end: [usize; BLOCK] = [0; BLOCK];
+    let mut slots: [Slot; BLOCK] = [Slot::default(); BLOCK];
     let mut lengths: [Option<u32>; BLOCK] = [None; BLOCK];
     let mut hits: Vec<(usize, u32)> = Vec::with_capacity(terms.len() * BLOCK);
 
@@ -378,29 +370,49 @@ pub(super) fn score_points<C: TermCursors, const BLOCK: usize>(
         let mut count = 0;
         hits.clear();
         for &doc in chunk {
-            if !accept.check(doc)? {
-                continue;
-            }
             let start = hits.len();
-            for term in 0..terms.len() {
+            let mut bound = 0.0;
+            for (term, term_bound) in bounds.iter().enumerate() {
                 if cursors.seek(term, doc) == Some(doc) {
                     hits.push((term, cursors.tf(term, doc)));
+                    bound += term_bound;
                 }
             }
-            if hits.len() > start {
-                docs[count] = doc;
-                hits_end[count] = hits.len();
-                count += 1;
+            // No query term, or none strong enough to enter the top `limit`
+            if hits.len() == start || bound <= threshold {
+                hits.truncate(start);
+                continue;
             }
+            candidates[count] = doc;
+            hits_end[count] = hits.len();
+            count += 1;
         }
-        if query.normalizes_length() {
-            doc_lens(&docs[..count], &mut lengths[..count])?;
+        if count == 0 {
+            continue;
+        }
+        count = keep_accepted(
+            accept,
+            &mut slots,
+            &mut candidates,
+            &mut hits_end,
+            &mut hits,
+            count,
+        )?;
+        if count == 0 {
+            continue;
+        }
+
+        let lengths = &mut lengths[..count];
+        if normalizes {
+            doc_lens(&candidates[..count], lengths)?;
+        } else {
+            lengths.fill(None);
         }
 
         let mut start = 0;
-        for ((&doc, &len), &end) in docs[..count]
+        for ((&doc, &len), &end) in candidates[..count]
             .iter()
-            .zip(&lengths[..count])
+            .zip(lengths.iter())
             .zip(&hits_end[..count])
         {
             let norm = query.doc_norm(len);
@@ -422,6 +434,43 @@ pub(super) fn score_points<C: TermCursors, const BLOCK: usize>(
     }
 
     Ok(into_ranking(heap))
+}
+
+/// Check the first `count` candidates of a block against `accept` in one batch, so that a
+/// filter reading storage issues its reads together, and close the gaps the rejected ones
+/// leave in `candidates`, `hits_end` and `hits`, in document order. Returns how many are left.
+fn keep_accepted(
+    accept: &impl ConditionChecker<Error = OperationError>,
+    slots: &mut [Slot],
+    candidates: &mut [PointOffsetType],
+    hits_end: &mut [usize],
+    hits: &mut Vec<(usize, u32)>,
+    count: usize,
+) -> OperationResult<usize> {
+    for (index, slot) in slots[..count].iter_mut().enumerate() {
+        *slot = Slot {
+            doc: candidates[index],
+            index,
+        };
+    }
+    let kept = accept.check_batched(&mut slots[..count], Select::Matches, Rest::Discard)?;
+    if kept < count {
+        let kept_slots = &mut slots[..kept];
+        kept_slots.sort_unstable_by_key(|slot| slot.index);
+        let mut write = 0;
+        for (position, slot) in kept_slots.iter().enumerate() {
+            // `hits_end[prev]` was rewritten only if no slot before it was dropped, and then
+            // with the value it had
+            let start = slot.index.checked_sub(1).map_or(0, |prev| hits_end[prev]);
+            let end = hits_end[slot.index];
+            hits.copy_within(start..end, write);
+            write += end - start;
+            candidates[position] = slot.doc;
+            hits_end[position] = write;
+        }
+        hits.truncate(write);
+    }
+    Ok(kept)
 }
 
 /// Score every document term at a time into a dense array, one `window` of
