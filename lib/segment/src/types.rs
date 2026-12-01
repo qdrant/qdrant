@@ -23,8 +23,8 @@ use common::types::{PointOffsetType, ScoreType};
 use ecow::EcoString;
 use fnv::FnvBuildHasher;
 use geo::{
-    BoundingRect, Contains, Coord, Distance as GeoDistance, Haversine, LineString, Point, Polygon,
-    Rect,
+    BoundingRect, Coord, Distance as GeoDistance, Haversine, Intersects, LineString, Point,
+    Polygon, Rect,
 };
 use indexmap::IndexSet;
 use itertools::Itertools;
@@ -3855,7 +3855,7 @@ impl CheckGeoPoint for PolygonWrapper {
         }
 
         let point_new = Point::new(point.lon.0, point.lat.0);
-        self.polygon.contains(&point_new)
+        self.polygon.intersects(&point_new)
     }
 }
 
@@ -5812,7 +5812,7 @@ mod tests {
             let lon = [-2.0, 10.0, rng.random_range(-3.0..11.0)][rng.random_range(0..3)];
             let lat = [0.0, 10.0, rng.random_range(-1.0..11.0)][rng.random_range(0..3)];
             let point = GeoPoint::new_unchecked(lon, lat);
-            let exact = polygon.polygon.contains(&Point::new(lon, lat));
+            let exact = polygon.polygon.intersects(&Point::new(lon, lat));
             assert_eq!(polygon.check_point(&point), exact, "{point:?}");
         }
     }
@@ -5867,7 +5867,7 @@ mod tests {
                 // Interiors
                 vec![vec![]],
                 // Expected results
-                vec![((0.5, 0.5), true), ((1.5, 1.5), false), ((1.0, 0.0), false)],
+                vec![((0.5, 0.5), true), ((1.5, 1.5), false), ((1.0, 0.0), true)],
             ),
             // Create a GeoPolygon as a `twisted square`
             (
@@ -5882,7 +5882,7 @@ mod tests {
                 // Interiors
                 vec![vec![]],
                 // Expected results
-                vec![((0.5, 0.0), true), ((0.0, 0.5), false), ((0.0, 0.0), false)],
+                vec![((0.5, 0.0), true), ((0.0, 0.5), false), ((0.0, 0.0), true)],
             ),
             // Create a GeoPolygon with an interior (a 'hole' inside the polygon)
             (
@@ -5903,7 +5903,7 @@ mod tests {
                     (-0.5, -0.5),
                 ]],
                 // Expected results
-                vec![((0.6, 0.6), true), ((0.0, 0.0), false), ((0.5, 0.5), false)],
+                vec![((0.6, 0.6), true), ((0.0, 0.0), false), ((0.5, 0.5), true)],
             ),
         ];
 
@@ -5916,6 +5916,63 @@ mod tests {
                     .check_point(&GeoPoint::new_unchecked(lon, lat));
                 assert_eq!(inside_result, expected_result);
             }
+        }
+    }
+
+    #[test]
+    fn test_geo_polygon_boundary_points() {
+        let polygon = build_polygon_with_interiors(
+            vec![
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+                (0.0, 0.0),
+            ],
+            vec![vec![
+                (2.0, 2.0),
+                (2.0, 8.0),
+                (8.0, 8.0),
+                (8.0, 2.0),
+                (2.0, 2.0),
+            ]],
+        );
+        let wrapper = polygon.convert();
+        let wrapper_unbounded = polygon.convert_unbounded();
+
+        let cases = [
+            // Strictly inside exterior, outside hole
+            ((1.0, 1.0), true),
+            // Exterior edges
+            ((5.0, 0.0), true),
+            ((5.0, 10.0), true),
+            ((0.0, 5.0), true),
+            ((10.0, 5.0), true),
+            // Exterior vertices
+            ((0.0, 0.0), true),
+            ((10.0, 10.0), true),
+            // Interior hole boundary (on polygon boundary, not inside hole)
+            ((2.0, 2.0), true),
+            ((5.0, 2.0), true),
+            // Strictly inside interior hole
+            ((5.0, 5.0), false),
+            // Outside exterior
+            ((-0.1, 5.0), false),
+            ((10.1, 5.0), false),
+        ];
+
+        for ((lon, lat), expected) in cases {
+            let point = GeoPoint::new_unchecked(lon, lat);
+            assert_eq!(
+                wrapper.check_point(&point),
+                expected,
+                "bounded ({lon}, {lat})"
+            );
+            assert_eq!(
+                wrapper_unbounded.check_point(&point),
+                expected,
+                "unbounded ({lon}, {lat})"
+            );
         }
     }
 
