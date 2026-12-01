@@ -496,7 +496,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "api"
-version = "1.20.3-dev"
+version = "1.20.4-dev"
 dependencies = [
  "ahash",
  "chrono",
@@ -6207,7 +6207,7 @@ dependencies = [
 
 [[package]]
 name = "qdrant"
-version = "1.20.3-dev"
+version = "1.20.4-dev"
 dependencies = [
  "actix-cors",
  "actix-files",
