@@ -9614,6 +9614,9 @@ pub struct QueryPoints {
     #[prost(uint64, optional, tag = "15")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
+    /// Return the score of each point in every prefetch of the request. Default is false.
+    #[prost(bool, optional, tag = "16")]
+    pub with_prefetch: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -10115,6 +10118,25 @@ pub struct ScoredPoint {
     /// Order by value
     #[prost(message, optional, tag = "8")]
     pub order_value: ::core::option::Option<OrderValue>,
+    /// Results of the point in each prefetch of the request, set if `with_prefetch` is true.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    #[prost(message, repeated, tag = "9")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
+}
+/// Result of a point in a single prefetch of a query.
+/// An empty `PrefetchResult` means that the point did not come out of this prefetch,
+/// or that this prefetch does not produce a score (order by, sample, no query).
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PrefetchResult {
+    /// Score the point had in this prefetch, before it was rescored by the parent query.
+    /// Unset if the point did not come out of this prefetch, or if the prefetch has no score.
+    #[prost(float, optional, tag = "1")]
+    pub score: ::core::option::Option<f32>,
+    /// Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+    #[prost(message, repeated, tag = "2")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -14222,6 +14244,8 @@ pub struct QueryShardPoints {
     pub with_payload: ::core::option::Option<WithPayloadSelector>,
     #[prost(message, optional, tag = "10")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
+    #[prost(bool, optional, tag = "11")]
+    pub with_prefetch: ::core::option::Option<bool>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {

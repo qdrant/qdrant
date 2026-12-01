@@ -479,6 +479,45 @@ pub struct ScoredPoint {
     /// Order-by value
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<segment::data_types::order_by::OrderValue>,
+    /// Results of the point in each prefetch of the request, returned if `with_prefetch` is true.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    /// `null` if the point did not come out of that prefetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+/// Result of a point in a single prefetch of a query
+#[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct PrefetchResult {
+    /// Score the point had in this prefetch, before it was rescored by the parent query.
+    /// `null` if this prefetch does not produce a score (order by, sample, no query).
+    pub score: Option<ScoreType>,
+    /// Results of the inner prefetches of this prefetch, in request order.
+    /// Absent if this prefetch has no inner prefetches.
+    /// `null` if the point did not come out of that inner prefetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+impl From<segment::types::PrefetchResult> for PrefetchResult {
+    fn from(result: segment::types::PrefetchResult) -> Self {
+        let segment::types::PrefetchResult { score, prefetch } = result;
+        Self {
+            score,
+            prefetch: prefetch_results_from_internal(prefetch),
+        }
+    }
+}
+
+pub fn prefetch_results_from_internal(
+    results: Option<segment::types::PrefetchResults>,
+) -> Option<Vec<Option<PrefetchResult>>> {
+    results.map(|results| {
+        results
+            .into_iter()
+            .map(|result| result.map(PrefetchResult::from))
+            .collect()
+    })
 }
 
 /// Point data
@@ -623,6 +662,10 @@ pub struct QueryRequestInternal {
     /// Note: the other collection vectors should have the same vector size as the 'using' vector in the current collection
     #[serde(default)]
     pub lookup_from: Option<LookupLocation>,
+
+    /// Return the score of each point in every prefetch of the request. Default is false.
+    /// The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.
+    pub with_prefetch: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]

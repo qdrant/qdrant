@@ -66,7 +66,7 @@ use crate::grpc::qdrant::{
     IsNullCondition, ListCollectionsResponse, ListShardKeysResponse, Match, MinShould,
     NamedVectors, NestedCondition, PayloadExcludeSelector, PayloadIncludeSelector,
     PayloadIndexParams, PayloadSchemaInfo, PayloadSchemaType, PointId, PointStruct,
-    PointsOperationResponse, PointsOperationResponseInternal, ProductQuantization,
+    PointsOperationResponse, PointsOperationResponseInternal, PrefetchResult, ProductQuantization,
     QuantizationConfig, QuantizationSearchParams, QuantizationType, RepeatedIntegers,
     RepeatedStrings, ScalarQuantization, ScoredPoint, SearchParams, ShardKey, ShardKeyDescription,
     StopwordsSet, StrictModeConfig, TextIndexParams, TextScoringParams, TextScoringType,
@@ -1291,6 +1291,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             shard_key,
             order_value,
             location: _,
+            prefetch,
         } = point;
         Self {
             id: Some(PointId::from(id)),
@@ -1300,8 +1301,79 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::from),
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
+            prefetch: prefetch_results_to_grpc(prefetch),
         }
     }
+}
+
+/// Converts the results of a point in each prefetch to gRPC.
+///
+/// A list element can't be null in gRPC, so a missing result becomes an empty [`PrefetchResult`].
+pub fn prefetch_results_to_grpc(
+    results: Option<segment::types::PrefetchResults>,
+) -> Vec<PrefetchResult> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|result| result.map(PrefetchResult::from).unwrap_or_default())
+        .collect()
+}
+
+/// Converts the results of a point in each prefetch from gRPC.
+///
+/// An empty list means that there are no results. An empty [`PrefetchResult`] means that
+/// the point did not come out of that prefetch.
+pub fn prefetch_results_from_grpc(
+    results: Vec<PrefetchResult>,
+) -> Option<segment::types::PrefetchResults> {
+    if results.is_empty() {
+        return None;
+    }
+    let results = results
+        .into_iter()
+        .map(|result| {
+            let PrefetchResult { score, prefetch } = result;
+            if score.is_none() && prefetch.is_empty() {
+                None
+            } else {
+                Some(segment::types::PrefetchResult {
+                    score,
+                    prefetch: prefetch_results_from_grpc(prefetch),
+                })
+            }
+        })
+        .collect();
+    Some(results)
+}
+
+impl From<segment::types::PrefetchResult> for PrefetchResult {
+    fn from(result: segment::types::PrefetchResult) -> Self {
+        let segment::types::PrefetchResult { score, prefetch } = result;
+        Self {
+            score,
+            prefetch: prefetch_results_to_grpc(prefetch),
+        }
+    }
+}
+
+impl From<rest::PrefetchResult> for PrefetchResult {
+    fn from(result: rest::PrefetchResult) -> Self {
+        let rest::PrefetchResult { score, prefetch } = result;
+        Self {
+            score,
+            prefetch: rest_prefetch_results_to_grpc(prefetch),
+        }
+    }
+}
+
+fn rest_prefetch_results_to_grpc(
+    results: Option<Vec<Option<rest::PrefetchResult>>>,
+) -> Vec<PrefetchResult> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|result| result.map(PrefetchResult::from).unwrap_or_default())
+        .collect()
 }
 
 impl TryFrom<rest::ScoredPoint> for ScoredPoint {
@@ -1315,6 +1387,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vector,
             shard_key,
             order_value,
+            prefetch,
         } = point;
         Ok(Self {
             id: Some(PointId::from(id)),
@@ -1324,6 +1397,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::try_from).transpose()?,
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
+            prefetch: rest_prefetch_results_to_grpc(prefetch),
         })
     }
 }
@@ -4094,5 +4168,48 @@ mod text_scoring_tests {
     fn unknown_text_scoring_type_is_refused() {
         let unknown = TextScoringParams { r#type: 42 };
         assert!(SegmentTextScoringParams::try_from(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prefetch_results_tests {
+    use segment::types::PrefetchResult as SegmentPrefetchResult;
+
+    use super::*;
+
+    fn result(
+        score: Option<f32>,
+        prefetch: Option<segment::types::PrefetchResults>,
+    ) -> SegmentPrefetchResult {
+        SegmentPrefetchResult { score, prefetch }
+    }
+
+    /// Prefetch results cross gRPC between nodes, so they must survive a round trip.
+    #[test]
+    fn prefetch_results_survive_grpc_round_trip() {
+        let results = Some(vec![
+            Some(result(
+                Some(0.55),
+                Some(vec![Some(result(Some(0.88), None))]),
+            )),
+            None,
+            Some(result(Some(11.3), None)),
+            // Unscored prefetch with inner results
+            Some(result(
+                None,
+                Some(vec![None, Some(result(Some(0.1), None))]),
+            )),
+        ]);
+
+        let grpc = prefetch_results_to_grpc(results.clone());
+        assert_eq!(grpc.len(), 4);
+        // A missing prefetch keeps its position as an empty result
+        assert_eq!(grpc[1], PrefetchResult::default());
+
+        assert_eq!(prefetch_results_from_grpc(grpc), results);
+
+        // No results
+        assert!(prefetch_results_to_grpc(None).is_empty());
+        assert_eq!(prefetch_results_from_grpc(vec![]), None);
     }
 }

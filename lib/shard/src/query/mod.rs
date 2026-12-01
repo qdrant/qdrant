@@ -3,6 +3,7 @@ mod conversions;
 pub mod formula;
 pub mod mmr;
 pub mod planned_query;
+pub mod prefetch_results;
 pub mod query_enum;
 pub mod scroll;
 pub mod text;
@@ -50,6 +51,8 @@ pub struct ShardQueryRequest {
     pub params: Option<SearchParams>,
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
+    /// Return the results of each point in every prefetch of the request
+    pub with_prefetch: bool,
 }
 
 impl ShardQueryRequest {
@@ -257,6 +260,7 @@ impl From<CoreSearchRequest> for ShardQueryRequest {
             params,
             with_vector: with_vector.unwrap_or_default(),
             with_payload: with_payload.unwrap_or_default(),
+            with_prefetch: false,
         }
     }
 }

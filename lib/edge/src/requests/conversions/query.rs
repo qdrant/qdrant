@@ -26,6 +26,7 @@ impl From<QueryRequest> for ShardQueryRequest {
             params,
             with_vector,
             with_payload,
+            with_prefetch: false,
         }
     }
 }

@@ -110,6 +110,7 @@ fn request(query: ScoringQuery, limit: usize, offset: usize) -> ShardQueryReques
         params: None,
         with_vector: false.into(),
         with_payload: false.into(),
+        with_prefetch: false,
     }
 }
 

@@ -9,6 +9,7 @@ mod grouping_test;
 mod lookup_test;
 mod multi_vec_test;
 mod pagination_test;
+mod query_prefetch_results_test;
 mod resharding_abort_deferred_points_test;
 mod resharding_start_search_test;
 mod shard_transfer_atomicity_test;

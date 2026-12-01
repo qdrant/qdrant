@@ -48,6 +48,8 @@ pub struct CollectionQueryRequest {
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
     pub lookup_from: Option<LookupLocation>,
+    /// Return the results of each point in every prefetch
+    pub with_prefetch: bool,
 }
 
 impl CollectionQueryRequest {
@@ -60,6 +62,8 @@ impl CollectionQueryRequest {
     pub const DEFAULT_WITH_VECTOR: WithVector = WithVector::Bool(false);
 
     pub const DEFAULT_WITH_PAYLOAD: WithPayloadInterface = WithPayloadInterface::Bool(false);
+
+    pub const DEFAULT_WITH_PREFETCH: bool = false;
 }
 
 /// Lightweight representation of a query request to implement the [`RetrieveRequest`] trait.
@@ -799,6 +803,7 @@ impl CollectionQueryRequest {
             params: self.params,
             with_vector: self.with_vector,
             with_payload: self.with_payload,
+            with_prefetch: self.with_prefetch,
         })
     }
 
@@ -1067,6 +1072,7 @@ mod tests {
                 with_vector: CollectionQueryRequest::DEFAULT_WITH_VECTOR,
                 with_payload: CollectionQueryRequest::DEFAULT_WITH_PAYLOAD,
                 lookup_from: None,
+                with_prefetch: false,
             }
         }
 
