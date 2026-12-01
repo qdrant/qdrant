@@ -37,10 +37,12 @@ async fn get_shared_indexing(
 
         let SharedIndexingConfig { enabled } =
             dispatcher.toc(&auth, &pass).shared_indexing().config();
+        let configured = remote_indexing_configured();
 
         Ok(SharedIndexingStatus {
-            configured: remote_indexing_configured(),
-            enabled,
+            configured,
+            // Without an indexing service, new builds never go to it, whatever the switch says
+            enabled: configured && enabled,
         })
     })
     .await

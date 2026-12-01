@@ -13,7 +13,9 @@ use std::sync::LazyLock;
 
 use common::save_on_disk::SaveOnDisk;
 use schemars::JsonSchema;
-use segment::index::hnsw_index::remote::set_remote_indexing_enabled;
+use segment::index::hnsw_index::remote::{
+    remote_indexing_enabled_by_default, set_remote_indexing_enabled,
+};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -75,17 +77,20 @@ pub struct SharedIndexingSwitch {
 }
 
 impl SharedIndexingSwitch {
-    /// Read [`SHARED_INDEXING_CONFIG_FILE`] under `storage_path`, enabled if it does not exist,
-    /// and apply it. Must run before any optimization starts, so that a disabled switch holds
-    /// from the first build on.
+    /// Read [`SHARED_INDEXING_CONFIG_FILE`] under `storage_path`, and apply it. If it does not
+    /// exist, the switch was never set: it is `indexing_service.enabled_by_default` from the
+    /// settings, see [`remote_indexing_enabled_by_default`]. Must run before any optimization
+    /// starts, so that a disabled switch holds from the first build on.
     pub fn load(storage_path: &Path) -> StorageResult<Self> {
         let config =
-            SaveOnDisk::load_or_init_default(storage_path.join(SHARED_INDEXING_CONFIG_FILE))
-                .map_err(|err| {
-                    StorageError::service_error(format!(
-                        "Failed to read shared indexing config: {err}"
-                    ))
-                })?;
+            SaveOnDisk::load_or_init(storage_path.join(SHARED_INDEXING_CONFIG_FILE), || {
+                SharedIndexingConfig {
+                    enabled: remote_indexing_enabled_by_default(),
+                }
+            })
+            .map_err(|err| {
+                StorageError::service_error(format!("Failed to read shared indexing config: {err}"))
+            })?;
         let switch = Self { config };
         switch.apply();
         Ok(switch)
@@ -124,7 +129,9 @@ impl SharedIndexingSwitch {
 
 #[cfg(test)]
 mod tests {
-    use segment::index::hnsw_index::remote::remote_indexing_enabled;
+    use segment::index::hnsw_index::remote::{
+        remote_indexing_enabled, set_remote_indexing_enabled_by_default,
+    };
 
     use super::*;
 
@@ -152,5 +159,24 @@ mod tests {
             .set_config(SharedIndexingConfig { enabled: true })
             .unwrap();
         assert!(remote_indexing_enabled());
+
+        // Default disabled: in the same test, as it changes the process-wide default
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+
+        // Never set: disabled by default, and nothing is written
+        set_remote_indexing_enabled_by_default(false);
+        let switch = SharedIndexingSwitch::load(dir.path()).unwrap();
+        assert_eq!(switch.config(), SharedIndexingConfig { enabled: false });
+        assert!(!remote_indexing_enabled());
+        assert!(!dir.path().join(SHARED_INDEXING_CONFIG_FILE).exists());
+
+        // Once set, the persisted switch wins over the default
+        let enabled = SharedIndexingConfig { enabled: true };
+        switch.set_config(enabled).unwrap();
+        let reloaded = SharedIndexingSwitch::load(dir.path()).unwrap();
+        assert_eq!(reloaded.config(), enabled);
+        assert!(remote_indexing_enabled());
+
+        set_remote_indexing_enabled_by_default(true);
     }
 }

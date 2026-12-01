@@ -16,7 +16,7 @@ use api::grpc::qdrant::{
 use api::grpc::remote_indexing::index_params_to_grpc;
 use segment::index::hnsw_index::remote::{
     OnFailure, RemoteIndexer, RemoteIndexingConfig, SubmitError, TaskSubmission, TaskToken,
-    set_remote_indexer,
+    set_remote_indexer, set_remote_indexing_enabled_by_default,
 };
 use tokio::runtime::Runtime;
 use tonic::metadata::AsciiMetadataValue;
@@ -39,6 +39,9 @@ pub fn init_remote_indexing(settings: &Settings) -> bool {
         set_remote_indexer(None);
         return false;
     };
+
+    // Before the storage loads the switch, which falls back to this default
+    set_remote_indexing_enabled_by_default(config.enabled_by_default);
 
     if let Err(reason) = indexer_can_call_back(settings) {
         log::error!("Remote indexing is configured but disabled: {reason}");

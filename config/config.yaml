@@ -628,6 +628,11 @@ tls:
 #   # How long the indexer waits for the next payload block before it fails the task.
 #   # Default: 600
 #   max_block_wait_sec: 600
+#   # Whether new index builds use the indexing service until shared indexing is
+#   # enabled or disabled with `PUT /cluster/settings/shared_indexing`. After that,
+#   # the switch set through the API is persisted and takes precedence.
+#   # Default: true
+#   enabled_by_default: true
 #   # Timeout of one submission to the entry point.
 #   # Default: 10
 #   submit_timeout_sec: 10

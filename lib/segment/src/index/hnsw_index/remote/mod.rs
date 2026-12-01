@@ -111,6 +111,10 @@ static REMOTE_INDEXER: RwLock<Option<Arc<dyn RemoteIndexer>>> = RwLock::new(None
 /// through the shared indexing API; the indexer and its config stay as configured.
 static REMOTE_INDEXING_ENABLED: AtomicBool = AtomicBool::new(true);
 
+/// The switch until it is set for the first time through the shared indexing API, from
+/// `indexing_service.enabled_by_default` in the settings.
+static REMOTE_INDEXING_ENABLED_BY_DEFAULT: AtomicBool = AtomicBool::new(true);
+
 thread_local! {
     static THREAD_REMOTE_INDEXER: RefCell<Option<Arc<dyn RemoteIndexer>>> = const { RefCell::new(None) };
 }
@@ -142,6 +146,17 @@ pub fn set_remote_indexing_enabled(enabled: bool) {
 /// Whether new builds may go to the process-wide indexer, see [`set_remote_indexing_enabled`].
 pub fn remote_indexing_enabled() -> bool {
     REMOTE_INDEXING_ENABLED.load(Ordering::Acquire)
+}
+
+/// Whether new builds may go to the process-wide indexer until the switch is set for the
+/// first time. Set at startup, before the switch is loaded.
+pub fn set_remote_indexing_enabled_by_default(enabled: bool) {
+    REMOTE_INDEXING_ENABLED_BY_DEFAULT.store(enabled, Ordering::Release);
+}
+
+/// See [`set_remote_indexing_enabled_by_default`].
+pub fn remote_indexing_enabled_by_default() -> bool {
+    REMOTE_INDEXING_ENABLED_BY_DEFAULT.load(Ordering::Acquire)
 }
 
 /// The indexer for a new build on this thread: like [`remote_indexer`], but `None` while

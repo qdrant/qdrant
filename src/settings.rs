@@ -341,6 +341,15 @@ pub struct IndexingServiceConfig {
     /// Sent with every task, for billing.
     #[serde(default)]
     pub cluster_id: Option<String>,
+    /// Whether new index builds may use the indexing service until shared indexing is enabled
+    /// or disabled for the first time with `PUT /cluster/settings/shared_indexing`. After
+    /// that, the switch set through the API is persisted and takes precedence.
+    #[serde(default = "default_indexing_enabled_by_default")]
+    pub enabled_by_default: bool,
+}
+
+const fn default_indexing_enabled_by_default() -> bool {
+    true
 }
 
 const fn default_min_index_size_bytes() -> usize {
@@ -811,6 +820,10 @@ mod tests {
         assert_eq!(service.max_retries, default_indexing_max_retries());
         assert_eq!(service.max_block_wait_sec, default_max_block_wait_sec());
         assert_eq!(service.submit_timeout_sec, default_submit_timeout_sec());
+        assert_eq!(
+            service.enabled_by_default,
+            default_indexing_enabled_by_default()
+        );
     }
 
     /// Ensure we can successfully deserialize into [`Settings`] with just the default configuration.
