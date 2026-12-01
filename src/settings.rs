@@ -415,16 +415,25 @@ pub struct Settings {
     pub startup_delay_sec: Option<u64>,
     /// Process resource limits (like `ulimit`) applied at startup.
     #[serde(default)]
-    pub resource_limits: ResourceLimitsConfig,
+    pub resource_limits: Option<ResourceLimitsConfig>,
 }
 
 /// Process resource limits applied at startup. Unix only, ignored on other platforms.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ResourceLimitsConfig {
     /// Raise the soft limit on open files (`RLIMIT_NOFILE`) to the hard limit,
-    /// like `ulimit -n $(ulimit -Hn)` does.
+    /// like `ulimit -n $(ulimit -Hn)` does. Not raised if unset.
     #[serde(default)]
-    pub raise_open_files_limit: bool,
+    pub raise_open_files_limit: Option<bool>,
+}
+
+impl ResourceLimitsConfig {
+    pub fn raise_open_files_limit(&self) -> bool {
+        let Self {
+            raise_open_files_limit,
+        } = self;
+        raise_open_files_limit.unwrap_or(false)
+    }
 }
 
 impl Settings {
