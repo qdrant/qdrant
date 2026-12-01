@@ -261,6 +261,8 @@ impl ShardHolder {
                     return Err(cancel::Error::Cancelled.into());
                 }
 
+                // Also validates the untrusted snapshot data. This must complete here, before the
+                // data is moved into the shard directory, see `restore_local_replica_from`
                 ShardReplicaSet::restore_snapshot(
                     snapshot_temp_dir.path(),
                     this_peer_id,
