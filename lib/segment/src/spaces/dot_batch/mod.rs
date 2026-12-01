@@ -103,6 +103,9 @@ fn score_in_passes<T>(
     scores: &mut [ScoreType],
 ) {
     debug_assert!(query.len() >= block_len::<T>());
+    // The kernels write one score per vector of a pass, so every pass needs as many score
+    // slots as vectors
+    assert_eq!(vectors.len(), scores.len());
     let passes = vectors.len().div_ceil(MAX_PASS);
     let pass_size = vectors.len().div_ceil(passes);
 
