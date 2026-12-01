@@ -281,7 +281,7 @@ fn test_gpu_filterable_hnsw() {
 
     let hnsw_dir_gpu_no_idx = Builder::new().prefix("hnsw_gpu_no_idx").tempdir().unwrap();
     let hnsw_gpu_no_idx = {
-        let locked = LockedGpuDevice::new(gpu_device.lock());
+        let locked = LockedGpuDevice::new(gpu_device.lock(), false);
         build_hnsw(
             hnsw_dir_gpu_no_idx.path(),
             &segment_no_idx,
@@ -315,7 +315,7 @@ fn test_gpu_filterable_hnsw() {
 
     let hnsw_dir_gpu_idx = Builder::new().prefix("hnsw_gpu_idx").tempdir().unwrap();
     let hnsw_gpu_idx = {
-        let locked = LockedGpuDevice::new(gpu_device.lock());
+        let locked = LockedGpuDevice::new(gpu_device.lock(), false);
         build_hnsw(
             hnsw_dir_gpu_idx.path(),
             &segment_idx,
@@ -397,7 +397,7 @@ fn test_gpu_build_lends_cpus() {
     assert!(!budget.has_budget_exact(1, 0));
 
     let hnsw_dir = Builder::new().prefix("hnsw").tempdir().unwrap();
-    let locked = LockedGpuDevice::new(gpu_device.lock());
+    let locked = LockedGpuDevice::new(gpu_device.lock(), false);
     let _index = build_hnsw_with_permit(
         hnsw_dir.path(),
         &segment,
@@ -466,7 +466,7 @@ fn test_gpu_before_pipnn() {
     let hnsw_dir = Builder::new().prefix("hnsw_gpu").tempdir().unwrap();
     let (progress_view, progress) = new_progress_tracker();
     let hnsw = with_pipnn_min_points(0, || {
-        let locked = LockedGpuDevice::new(gpu_device.lock());
+        let locked = LockedGpuDevice::new(gpu_device.lock(), false);
         build_hnsw_with_progress(
             hnsw_dir.path(),
             &segment,

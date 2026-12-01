@@ -52,7 +52,7 @@ mod remote_steps;
 mod remote_steps;
 
 use self::block_filter::BlockSkip;
-use self::build_pool::BuildPool;
+use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
@@ -186,7 +186,14 @@ impl HNSWIndex {
             permit.full_cpus(),
         );
 
-        let pool = BuildPool::for_permit(permit, stopped);
+        // The segment holds its GPU for all of its vector indices, whichever method builds
+        // this one
+        let lending = if gpu_device.is_some_and(|device| device.others_wait()) {
+            CpuLending::Never
+        } else {
+            CpuLending::Allowed
+        };
+        let pool = BuildPool::for_permit(permit, stopped, lending);
 
         // `R` may be unsized, while `&mut R` is not
         let mut rng = rng;
