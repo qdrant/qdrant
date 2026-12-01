@@ -193,7 +193,9 @@ impl HNSWIndex {
             GraphBuildOptions {
                 old_index: old_index.as_ref(),
                 gpu_device,
-                has_payload_blocks: progress_payload_blocks.is_some(),
+                payload_indexes: progress_payload_blocks
+                    .as_ref()
+                    .map_or(0, |(_, fields)| fields.len()),
                 remote,
                 main_graph: pipnn_builder::main_graph_algorithm(
                     hnsw_config.indexing_algorithm(),

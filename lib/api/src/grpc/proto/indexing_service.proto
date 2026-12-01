@@ -69,6 +69,10 @@ message IndexingHnswParams {
   // How the main graph is built. Payload block graphs, and main graphs the algorithm does not
   // apply to, are built by HNSW insertion with `ef_construct`.
   IndexingGraphAlgorithm main_graph = 7;
+  // Number of payload indexes whose blocks are linked into the graph: the indexed fields with
+  // HNSW enabled (`enable_hnsw`), none when `payload_m` is 0. How many blocks each of them
+  // gives is decided while building. For billing and scheduling. 0 from older cores.
+  uint64 payload_indexes = 8;
 }
 
 // The algorithm of the main graph, with its parameters, as core resolved them from the

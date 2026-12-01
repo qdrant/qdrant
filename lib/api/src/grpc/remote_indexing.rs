@@ -167,6 +167,7 @@ pub fn index_params_to_grpc(index: &RemoteIndexParams) -> IndexingIndexParams {
                 entry_points_num,
                 payload_m,
                 payload_m0,
+                payload_indexes,
                 main_graph,
             } = hnsw.clone();
             indexing_index_params::Index::Hnsw(IndexingHnswParams {
@@ -176,6 +177,7 @@ pub fn index_params_to_grpc(index: &RemoteIndexParams) -> IndexingIndexParams {
                 entry_points_num: entry_points_num as u64,
                 payload_m: payload_m as u64,
                 payload_m0: payload_m0 as u64,
+                payload_indexes: payload_indexes as u64,
                 main_graph: Some(main_graph_to_grpc(main_graph)),
             })
         }
@@ -200,6 +202,7 @@ pub fn index_params_from_grpc(
                 entry_points_num,
                 payload_m,
                 payload_m0,
+                payload_indexes,
                 main_graph,
             } = hnsw;
             Ok(RemoteIndexParams::Hnsw(HnswBuildParams {
@@ -209,6 +212,7 @@ pub fn index_params_from_grpc(
                 entry_points_num: size(entry_points_num)?,
                 payload_m: size(payload_m)?,
                 payload_m0: size(payload_m0)?,
+                payload_indexes: size(payload_indexes)?,
                 main_graph: main_graph_from_grpc(main_graph)?,
             }))
         }
@@ -542,6 +546,7 @@ mod tests {
             entry_points_num: 10,
             payload_m: 8,
             payload_m0: 16,
+            payload_indexes: 2,
             main_graph,
         })
     }

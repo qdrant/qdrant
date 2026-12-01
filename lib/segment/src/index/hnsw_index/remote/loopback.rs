@@ -18,7 +18,7 @@ use super::executor::{
 use super::registry::{
     HeartbeatAction, REMOTE_INDEXING_TASKS, RemoteTaskError, TaskProgress, TaskToken,
 };
-use super::wire::{SUPPORTED_GRAPH_FORMAT_VERSIONS, WireGraph};
+use super::wire::{RemoteIndexParams, SUPPORTED_GRAPH_FORMAT_VERSIONS, WireGraph};
 use super::{RemoteIndexer, RemoteIndexingConfig, SubmitError, TaskSubmission};
 
 /// What the loopback indexer does with a task.
@@ -160,6 +160,8 @@ pub struct LoopbackIndexer {
     shutdown: Arc<AtomicBool>,
     /// Number of submissions received.
     pub submissions: AtomicUsize,
+    /// The index of each submission received, in order.
+    pub submitted_indexes: Mutex<Vec<RemoteIndexParams>>,
     /// Number of cancellations received.
     pub cancellations: AtomicUsize,
     /// Outcomes of finished runs, in order.
@@ -185,6 +187,7 @@ impl LoopbackIndexer {
             work_dir: std::env::temp_dir(),
             shutdown: Arc::new(AtomicBool::new(false)),
             submissions: AtomicUsize::new(0),
+            submitted_indexes: Mutex::new(Vec::new()),
             cancellations: AtomicUsize::new(0),
             outcomes: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
@@ -233,6 +236,7 @@ impl RemoteIndexer for Arc<LoopbackIndexer> {
 
     fn submit(&self, task: &TaskSubmission) -> Result<(), SubmitError> {
         let attempt = self.submissions.fetch_add(1, Ordering::SeqCst);
+        self.submitted_indexes.lock().push(task.index.clone());
         let behavior = self.behavior(attempt);
         let token = task.token;
         let this = self.clone();

@@ -5663,6 +5663,11 @@ pub struct IndexingHnswParams {
     /// apply to, are built by HNSW insertion with `ef_construct`.
     #[prost(message, optional, tag = "7")]
     pub main_graph: ::core::option::Option<IndexingGraphAlgorithm>,
+    /// Number of payload indexes whose blocks are linked into the graph: the indexed fields with
+    /// HNSW enabled (`enable_hnsw`), none when `payload_m` is 0. How many blocks each of them
+    /// gives is decided while building. For billing and scheduling. 0 from older cores.
+    #[prost(uint64, tag = "8")]
+    pub payload_indexes: u64,
 }
 /// The algorithm of the main graph, with its parameters, as core resolved them from the
 /// collection config and its feature flags: the indexer builds what core would build locally,
