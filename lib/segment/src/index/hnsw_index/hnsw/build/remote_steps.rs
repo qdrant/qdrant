@@ -24,7 +24,7 @@ use crate::index::hnsw_index::remote::blocks::BlockStream;
 use crate::index::hnsw_index::remote::layout::RemoteVectorLayout;
 use crate::index::hnsw_index::remote::metrics::REMOTE_INDEXING_METRICS;
 use crate::index::hnsw_index::remote::wire::{BlockPlan, PlannedBlock, VectorSource};
-use crate::index::hnsw_index::remote::{TaskScope, remote_indexer_for_new_build};
+use crate::index::hnsw_index::remote::{TaskScope, remote_indexer, remote_indexing_enabled};
 use crate::index::struct_payload_index::StructPayloadIndex;
 use crate::types::{PayloadFieldSchema, PayloadKeyType};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
@@ -45,7 +45,11 @@ pub(super) fn build_args(
     quantized_vectors_ref: Option<&QuantizedVectors>,
     progress: &ProgressTracker,
 ) -> Option<RemoteBuildArgs> {
-    let indexer = remote_indexer_for_new_build()?;
+    // Checked for new builds only: one that already went remote keeps its indexer
+    if !remote_indexing_enabled() {
+        return None;
+    }
+    let indexer = remote_indexer()?;
     let layout = RemoteVectorLayout::of(vector_storage_ref)?;
     // `total_vector_count × dim × element size`, like `indexing_threshold_kb`
     let vector_bytes = vector_storage_ref.size_of_available_vectors_in_bytes() as u64;

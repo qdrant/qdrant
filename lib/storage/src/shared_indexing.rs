@@ -13,9 +13,7 @@ use std::sync::LazyLock;
 
 use common::save_on_disk::SaveOnDisk;
 use schemars::JsonSchema;
-use segment::index::hnsw_index::remote::{
-    remote_indexing_enabled_by_default, set_remote_indexing_enabled,
-};
+use segment::index::hnsw_index::remote::{remote_indexing_enabled, set_remote_indexing_enabled};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -78,14 +76,14 @@ pub struct SharedIndexingSwitch {
 
 impl SharedIndexingSwitch {
     /// Read [`SHARED_INDEXING_CONFIG_FILE`] under `storage_path`, and apply it. If it does not
-    /// exist, the switch was never set: it is `indexing_service.enabled_by_default` from the
-    /// settings, see [`remote_indexing_enabled_by_default`]. Must run before any optimization
-    /// starts, so that a disabled switch holds from the first build on.
+    /// exist, the switch was never set: it stays as the settings initialised it, from
+    /// `indexing_service.enabled_by_default`. Must run before any optimization starts, so
+    /// that a disabled switch holds from the first build on.
     pub fn load(storage_path: &Path) -> StorageResult<Self> {
         let config =
             SaveOnDisk::load_or_init(storage_path.join(SHARED_INDEXING_CONFIG_FILE), || {
                 SharedIndexingConfig {
-                    enabled: remote_indexing_enabled_by_default(),
+                    enabled: remote_indexing_enabled(),
                 }
             })
             .map_err(|err| {
@@ -129,10 +127,6 @@ impl SharedIndexingSwitch {
 
 #[cfg(test)]
 mod tests {
-    use segment::index::hnsw_index::remote::{
-        remote_indexing_enabled, set_remote_indexing_enabled_by_default,
-    };
-
     use super::*;
 
     #[test]
@@ -160,11 +154,11 @@ mod tests {
             .unwrap();
         assert!(remote_indexing_enabled());
 
-        // Default disabled: in the same test, as it changes the process-wide default
+        // Disabled by default: in the same test, as the switch is process-wide
         let dir = tempfile::Builder::new().tempdir().unwrap();
 
-        // Never set: disabled by default, and nothing is written
-        set_remote_indexing_enabled_by_default(false);
+        // Never set: disabled by default in the settings, and nothing is written
+        set_remote_indexing_enabled(false);
         let switch = SharedIndexingSwitch::load(dir.path()).unwrap();
         assert_eq!(switch.config(), SharedIndexingConfig { enabled: false });
         assert!(!remote_indexing_enabled());
@@ -173,10 +167,9 @@ mod tests {
         // Once set, the persisted switch wins over the default
         let enabled = SharedIndexingConfig { enabled: true };
         switch.set_config(enabled).unwrap();
+        set_remote_indexing_enabled(false);
         let reloaded = SharedIndexingSwitch::load(dir.path()).unwrap();
         assert_eq!(reloaded.config(), enabled);
         assert!(remote_indexing_enabled());
-
-        set_remote_indexing_enabled_by_default(true);
     }
 }

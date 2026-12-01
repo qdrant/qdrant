@@ -107,13 +107,10 @@ pub trait RemoteIndexer: Send + Sync {
 
 static REMOTE_INDEXER: RwLock<Option<Arc<dyn RemoteIndexer>>> = RwLock::new(None);
 
-/// Whether new builds may go to the process-wide indexer. Switched at runtime, cluster-wide,
-/// through the shared indexing API; the indexer and its config stay as configured.
+/// Whether new builds may go to the indexer. Starts as `indexing_service.enabled_by_default`
+/// from the settings, then switched at runtime, cluster-wide, through the shared indexing
+/// API; the indexer and its config stay as configured.
 static REMOTE_INDEXING_ENABLED: AtomicBool = AtomicBool::new(true);
-
-/// The switch until it is set for the first time through the shared indexing API, from
-/// `indexing_service.enabled_by_default` in the settings.
-static REMOTE_INDEXING_ENABLED_BY_DEFAULT: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
     static THREAD_REMOTE_INDEXER: RefCell<Option<Arc<dyn RemoteIndexer>>> = const { RefCell::new(None) };
@@ -132,46 +129,15 @@ pub fn remote_indexer() -> Option<Arc<dyn RemoteIndexer>> {
         .or_else(|| REMOTE_INDEXER.read().clone())
 }
 
-/// Whether a process-wide indexer is configured, whether or not it is enabled.
-pub fn remote_indexing_configured() -> bool {
-    REMOTE_INDEXER.read().is_some()
-}
-
-/// Let new builds go to the process-wide indexer, or keep them local. Builds that already
-/// went remote are not affected: they hold the indexer, and finish (or retry) with it.
+/// Let new builds go to the indexer, or keep them local. Builds that already went remote are
+/// not affected: they hold the indexer, and finish (or retry) with it.
 pub fn set_remote_indexing_enabled(enabled: bool) {
     REMOTE_INDEXING_ENABLED.store(enabled, Ordering::Release);
 }
 
-/// Whether new builds may go to the process-wide indexer, see [`set_remote_indexing_enabled`].
+/// Whether new builds may go to the indexer, see [`set_remote_indexing_enabled`].
 pub fn remote_indexing_enabled() -> bool {
     REMOTE_INDEXING_ENABLED.load(Ordering::Acquire)
-}
-
-/// Whether new builds may go to the process-wide indexer until the switch is set for the
-/// first time. Set at startup, before the switch is loaded.
-pub fn set_remote_indexing_enabled_by_default(enabled: bool) {
-    REMOTE_INDEXING_ENABLED_BY_DEFAULT.store(enabled, Ordering::Release);
-}
-
-/// See [`set_remote_indexing_enabled_by_default`].
-pub fn remote_indexing_enabled_by_default() -> bool {
-    REMOTE_INDEXING_ENABLED_BY_DEFAULT.load(Ordering::Acquire)
-}
-
-/// The indexer for a new build on this thread: like [`remote_indexer`], but `None` while
-/// remote indexing is disabled. The switch applies to the process-wide indexer only: one set
-/// by [`with_thread_remote_indexer`] is a test's own.
-pub fn remote_indexer_for_new_build() -> Option<Arc<dyn RemoteIndexer>> {
-    THREAD_REMOTE_INDEXER
-        .with_borrow(|indexer| indexer.clone())
-        .or_else(|| {
-            if remote_indexing_enabled() {
-                REMOTE_INDEXER.read().clone()
-            } else {
-                None
-            }
-        })
 }
 
 /// Run `f` with `indexer` used by builds on this thread only. For tests, which share the

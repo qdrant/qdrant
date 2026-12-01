@@ -6,7 +6,7 @@ use actix_web::{HttpResponse, get, put, web};
 use actix_web_validator::{Json, Query};
 use collection::operations::verification::new_unchecked_verification_pass;
 use schemars::JsonSchema;
-use segment::index::hnsw_index::remote::remote_indexing_configured;
+use segment::index::hnsw_index::remote::remote_indexer;
 use serde::{Deserialize, Serialize};
 use storage::content_manager::errors::StorageError;
 use storage::dispatcher::Dispatcher;
@@ -37,7 +37,7 @@ async fn get_shared_indexing(
 
         let SharedIndexingConfig { enabled } =
             dispatcher.toc(&auth, &pass).shared_indexing().config();
-        let configured = remote_indexing_configured();
+        let configured = remote_indexer().is_some();
 
         Ok(SharedIndexingStatus {
             configured,
@@ -63,7 +63,7 @@ async fn update_shared_indexing(
 
         // Nothing to switch: the indexing service is not configured, or it is configured but
         // could not be set up, see the startup log
-        if !remote_indexing_configured() {
+        if remote_indexer().is_none() {
             return Err(StorageError::bad_request(
                 "Shared indexing is not configured on this peer, see `indexing_service` in the \
                  settings",
