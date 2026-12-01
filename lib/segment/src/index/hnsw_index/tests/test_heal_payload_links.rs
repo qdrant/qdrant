@@ -37,6 +37,8 @@ const DIM: usize = 16;
 const POINTS: usize = 3_000;
 const VALUES: usize = 3;
 const HEALS: usize = 6;
+/// Full-scan threshold, below the ~1,000 points of each value.
+const THRESHOLD_POINTS: usize = 256;
 
 /// Heal a graph of payload links only (m = 0) again and again, replacing a quarter of the
 /// points each time. A seeded point keeps its old links and replaces those to removed points;
@@ -64,7 +66,14 @@ fn test_heal_payload_links_repeatedly() {
     let mut rows: Vec<usize> = (0..POINTS).collect();
     let mut next_row = POINTS;
     let segment = make_segment(&dir.path().join("segment_0"), &rows, &vectors, &values);
-    let mut index = build_index(&mut rng, 0, &dir.path().join("hnsw_0"), &segment, &[]);
+    let mut index = build_index(
+        &mut rng,
+        0,
+        THRESHOLD_POINTS,
+        &dir.path().join("hnsw_0"),
+        &segment,
+        &[],
+    );
     for heal in 1..=HEALS {
         rows.shuffle(&mut rng);
         rows.truncate(POINTS * 3 / 4);
@@ -82,12 +91,20 @@ fn test_heal_payload_links_repeatedly() {
         index = build_index(
             &mut rng,
             0,
+            THRESHOLD_POINTS,
             &dir.path().join(format!("hnsw_{heal}")),
             &segment,
             &old_indices,
         );
         if heal == HEALS {
-            let fresh = build_index(&mut rng, 0, &dir.path().join("fresh"), &segment, &[]);
+            let fresh = build_index(
+                &mut rng,
+                0,
+                THRESHOLD_POINTS,
+                &dir.path().join("fresh"),
+                &segment,
+                &[],
+            );
             let healed = two_way_share(&index);
             let fresh = two_way_share(&fresh);
             println!("two-way links: healed {healed:.3}, fresh {fresh:.3}");
@@ -118,8 +135,10 @@ fn two_way_share(index: &HNSWIndex) -> f64 {
 // With fewer, the segment is too small: the block of the new value exceeds the largest block
 // the healed graph builds, `BlockFilter::fits`.
 const OLD_INTEGER_VALUES: usize = 4;
-const POINTS_PER_INTEGER_VALUE: usize = 600;
-const NEW_INTEGER_VALUE_POINTS: usize = 350;
+const POINTS_PER_INTEGER_VALUE: usize = 300;
+const NEW_INTEGER_VALUE_POINTS: usize = 175;
+/// Full-scan threshold, below the 175+ points of each value.
+const INTEGER_THRESHOLD_POINTS: usize = 128;
 
 /// Heal an integer field indexed with `lookup` after a new value reached the threshold. The old
 /// index has no block for that value, but the healed graph must give it one like a fresh build
@@ -162,7 +181,14 @@ fn test_heal_new_integer_value(#[values(0, 16)] m: usize, #[values(false, true)]
         &values,
         range,
     );
-    let old_index = build_index(&mut rng, m, &dir.path().join("old_hnsw"), &old_segment, &[]);
+    let old_index = build_index(
+        &mut rng,
+        m,
+        INTEGER_THRESHOLD_POINTS,
+        &dir.path().join("old_hnsw"),
+        &old_segment,
+        &[],
+    );
     let old_links = links_by_row(&old_index, &old_segment);
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
         old_index,
@@ -174,11 +200,19 @@ fn test_heal_new_integer_value(#[values(0, 16)] m: usize, #[values(false, true)]
     let healed = build_index(
         &mut rng,
         m,
+        INTEGER_THRESHOLD_POINTS,
         &dir.path().join("healed"),
         &segment,
         &old_indices,
     );
-    let fresh = build_index(&mut rng, m, &dir.path().join("fresh"), &segment, &[]);
+    let fresh = build_index(
+        &mut rng,
+        m,
+        INTEGER_THRESHOLD_POINTS,
+        &dir.path().join("fresh"),
+        &segment,
+        &[],
+    );
     let healed_links = links_by_row(&healed, &segment);
     let fresh_links = links_by_row(&fresh, &segment);
 
@@ -303,13 +337,12 @@ fn make_segment(path: &Path, rows: &[usize], vectors: &[Vec<f32>], values: &[usi
 fn build_index<R: Rng + ?Sized>(
     rng: &mut R,
     m: usize,
+    threshold_points: usize,
     path: &Path,
     segment: &Segment,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
 ) -> HNSWIndex {
-    // Each value has at least 350 points, above this threshold (256 points), so it gets
-    // payload links.
-    let full_scan_threshold_kb = 256 * DIM * size_of::<f32>() / 1024;
+    let full_scan_threshold_kb = threshold_points * DIM * size_of::<f32>() / 1024;
     let hnsw_config = HnswConfig {
         m,
         ef_construct: Some(64),
