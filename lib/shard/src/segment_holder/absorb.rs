@@ -57,7 +57,8 @@ impl SegmentHolder {
     /// like any other write to it.
     ///
     /// Returns `false` and leaves the temp segment in the holder if it holds no points, more than
-    /// `max_points` points or deferred points, if it is proxied itself, or if there is no target.
+    /// `max_points` points or deferred points, if it is proxied itself, if points moved out of it
+    /// are not flushed yet, or if there is no target.
     ///
     /// Must be called while updates are blocked. The target is flushed before the temp segment is
     /// dropped, so the moved points are persisted in one of them at all times.
@@ -73,6 +74,18 @@ impl SegmentHolder {
         let tmp_read = tmp_segment.read();
         let point_count = tmp_read.available_point_count();
         if point_count == 0 || point_count > max_points || tmp_read.has_deferred_points() {
+            return Ok(false);
+        }
+
+        // Points moved copy-on-write out of the temp segment are durable only in the temp segment
+        // until a flush persists their destination, so it can't be dropped before that
+        let has_pending_moves_out = self
+            .flush_dependency
+            .lock()
+            .dependencies_of(&tmp_segment_id)
+            .next()
+            .is_some();
+        if has_pending_moves_out {
             return Ok(false);
         }
 
@@ -129,6 +142,15 @@ impl SegmentHolder {
         // A background flush may have captured the target's flushers and not run them yet.
         // Flushing in between would corrupt the target's storage, see `with_flush_serialized`.
         self.with_flush_serialized(|| target_segment.read().flush(true))?;
+
+        // Copy-on-write moves into the temp segment made their source segments depend on it.
+        // Its points are durable in the target now, so those dependencies are satisfied. Left in
+        // place until the next flush, they make the source count as full in
+        // `has_appendable_segment_with_capacity`, and the next update creates a new appendable
+        // segment: the extra segment this absorb is meant to avoid.
+        self.flush_dependency
+            .lock()
+            .retain(|_, depends_on, _| *depends_on != tmp_segment_id);
 
         drop(tmp_read);
         drop(tmp_segment);
