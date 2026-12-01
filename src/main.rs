@@ -409,6 +409,11 @@ fn main() -> anyhow::Result<()> {
 
     setup_panic_hook(reporting_enabled, reporting_id.to_string());
 
+    if let Some(delay_sec) = settings.startup_delay_sec.filter(|&sec| sec > 0) {
+        log::warn!("Delaying startup by {delay_sec} seconds (startup_delay_sec)");
+        std::thread::sleep(Duration::from_secs(delay_sec));
+    }
+
     //
     // Runtime tuning knobs
     //
