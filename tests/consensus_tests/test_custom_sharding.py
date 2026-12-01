@@ -247,7 +247,7 @@ def test_create_shard_key_read_availability(tmp_path: pathlib.Path):
     assert_project_root()
 
     # Bootstrap cluster
-    peer_urls, _, _ = start_cluster(tmp_path, N_PEERS)
+    peer_urls, _, _ = start_cluster(tmp_path, N_PEERS, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
 
     # Wait until all peers submit their metadata to consensus 🙄
     wait_for_peer_metadata(peer_urls[0])
