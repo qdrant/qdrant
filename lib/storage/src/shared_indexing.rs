@@ -25,7 +25,7 @@ pub const SHARED_INDEXING_CONFIG_FILE: &str = "shared_indexing.json";
 /// The first version that knows the `SetSharedIndexing` consensus operation. Older peers
 /// would fail to decode it.
 pub static SHARED_INDEXING_SWITCH_VERSION: LazyLock<semver::Version> =
-    LazyLock::new(|| semver::Version::parse("1.20.3-dev").expect("valid version"));
+    LazyLock::new(|| semver::Version::parse("1.20.4-dev").expect("valid version"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct SharedIndexingConfig {
