@@ -119,6 +119,17 @@ jobs:
         sudo mount -t tmpfs -o size=50%,mode=1777 tmpfs /mnt/test-tmp
         echo "TMPDIR=/mnt/test-tmp" >> "$GITHUB_ENV"
       shell: bash
+    # TEMP: test temp files on a 4 GiB RAM disk on macOS too, where every fsync of a disk file
+    # is an F_FULLFSYNC that flushes the drive cache.
+    - name: Put test temp files on a RAM disk
+      if: matrix.os == 'macos-latest'
+      run: |
+        dev=$(hdiutil attach -nomount ram://8388608 | tr -d '[:space:]')
+        diskutil erasevolume HFS+ ramdisk "$dev"
+        mkdir -p /Volumes/ramdisk/tmp
+        echo "TMPDIR=/Volumes/ramdisk/tmp" >> "$GITHUB_ENV"
+        df -h /Volumes/ramdisk
+      shell: bash
     - name: Run tests
       # Profile "ci" is configured in .config/nextest.toml. A small PR can leave a partition without tests.
       run: cargo nextest run ${{ needs.select-packages.outputs.packages }} --profile ci --locked --partition count:${{ matrix.partition }}/2 --no-tests=warn
