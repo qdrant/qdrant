@@ -33,13 +33,13 @@ def test_delete_collection_while_peer_down(tmp_path: pathlib.Path):
     assert_http_ok(r)
 
     # Leftover of a removal a crash interrupted, as a delete moves the collection here first.
-    leftover = storage / ".deleted" / "interrupted-removal"
-    shutil.copytree(storage / "collections" / COLLECTION_NAME, leftover)
+    deleted = storage / ".deleted"
+    shutil.copytree(storage / "collections" / COLLECTION_NAME, deleted / "interrupted-removal")
 
     restarted = start_peer(peer_dirs[-1], "peer_restarted.log", bootstrap_uri, port=down.p2p_port)
     wait_for_peer_online(restarted)
     wait_for(collection_absent, restarted)
 
+    # Also covers the copy the replayed delete moves into `.deleted` and removes in the background.
     collection_dir = storage / "collections" / COLLECTION_NAME
-    wait_for(lambda: not collection_dir.exists(), wait_for_timeout=10)
-    assert not leftover.exists()
+    wait_for(lambda: not collection_dir.exists() and not any(deleted.glob("*")), wait_for_timeout=10)

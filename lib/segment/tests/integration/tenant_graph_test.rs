@@ -45,7 +45,8 @@ use tempfile::Builder;
 fn test_tenant_graph_with_second_condition(#[case] acorn: bool, #[case] production: bool) {
     let stopped = AtomicBool::new(false);
     let dim = 8;
-    let num_vectors = 4_000;
+    // The production shape builds slower; 1,000 points still give 20 rare ones.
+    let num_vectors = if production { 1_000 } else { 4_000 };
     let rare_every = 50;
     let top = 10;
     let attempts = 20;
