@@ -95,7 +95,7 @@ struct AllDefinitions {
     br: segment::data_types::vector_name_config::VectorNameConfig,
     bs: QuotaStatus,
     bt: SetSharedIndexing,
-    bu: SharedIndexingStatus,
+    bv: SharedIndexingStatus,
 }
 
 fn save_schema<T: JsonSchema>() {
