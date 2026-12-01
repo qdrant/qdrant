@@ -65,12 +65,6 @@ pub struct AppendableMmapMultiTurboVectorStorage {
     deleted_count: usize,
     /// Points that own no records (see [`Self::insert_empty`]). Always deleted.
     empty_count: usize,
-    /// Write points without a vector as empty slots instead of placeholder
-    /// records, see [`FeatureFlags::turbo_multivector_empty_slots`]. Empty
-    /// slots are read either way.
-    ///
-    /// [`FeatureFlags::turbo_multivector_empty_slots`]: common::flags::FeatureFlags::turbo_multivector_empty_slots
-    write_empty_slots: bool,
 
     /// Distance used for scoring / query preprocessing.
     distance: Distance,
@@ -91,7 +85,6 @@ impl std::fmt::Debug for AppendableMmapMultiTurboVectorStorage {
             offsets,
             deleted_count,
             empty_count: _,
-            write_empty_slots: _,
             storage: _,
             quantizer: _,
             deleted: _,
@@ -163,7 +156,6 @@ pub fn open_appendable_turbo_multi_vector_storage(
         deleted,
         deleted_count,
         empty_count,
-        write_empty_slots: common::flags::feature_flags().turbo_multivector_empty_slots,
         distance,
         dim,
         multi_vector_config,
@@ -217,12 +209,6 @@ impl AppendableMmapMultiTurboVectorStorage {
         }
         self.offsets.insert(key as VectorOffsetType, &[offset])?;
         Ok(())
-    }
-
-    /// Whether points without a vector are written as empty slots, see
-    /// [`Self::insert_empty`].
-    pub(crate) fn writes_empty_slots(&self) -> bool {
-        self.write_empty_slots
     }
 
     /// Give `key` a slot without a vector: an offset entry that owns no
@@ -708,21 +694,12 @@ impl MultiTQVectorStorage for AppendableMmapMultiTurboVectorStorage {
         for (blob, deleted) in other_vectors {
             check_process_stopped(stopped)?;
             let key = self.offsets.len() as PointOffsetType;
-            if deleted && self.write_empty_slots {
+            if deleted {
                 // A deleted vector is never read again, so its records are not copied
                 self.insert_empty(key)?;
                 continue;
             }
 
-            // A missing vector stored without records, by the update-only
-            // writer or by a storage with empty slots enabled, gets the
-            // placeholder record this storage writes for one, which every
-            // version reads
-            let blob = if deleted && blob.is_empty() {
-                Cow::Owned(vec![0; record_size])
-            } else {
-                blob
-            };
             if blob.is_empty() || blob.len() % record_size != 0 {
                 return Err(OperationError::service_error(format!(
                     "Malformed multi TQ blob of {} bytes, expected a positive multiple of {record_size}",
@@ -964,7 +941,7 @@ mod tests {
 
     /// Build via `update_from` from oracle-encoded blobs across two batches,
     /// then reopen and verify ranges, persisted bytes, deleted flags, and
-    /// zero-record placeholders.
+    /// empty slots for the deleted vectors.
     #[test]
     fn update_from_builds_and_matches_independent_oracle() {
         let _scope = ambient::test_guard();
@@ -984,8 +961,8 @@ mod tests {
 
                 let oracle = Oracle::new(dim, distance);
                 let inputs = make_multi_vectors(dim, COUNT, seed);
-                // Concatenated expected blob per point; the deleted placeholder at
-                // DELETED is a single zero record, as prefill will produce in PR 2.
+                // Concatenated blob per point; the one at DELETED is the single
+                // zero-record placeholder older versions store for a missing vector.
                 let blobs: Vec<Vec<u8>> = inputs
                     .iter()
                     .enumerate()
@@ -1047,23 +1024,27 @@ mod tests {
 
                 for (i, blob) in blobs.iter().enumerate() {
                     let key = i as PointOffsetType;
-                    // Bytes round-trip verbatim, soft-deleted data included.
+                    let deleted = key == DELETED || key == DELETED_LATE;
+                    // Live bytes round-trip verbatim; deleted vectors keep no records.
+                    let expected: &[u8] = if deleted { &[] } else { blob.as_slice() };
                     assert_eq!(
                         storage.get_multi_tq::<Random>(key).as_ref(),
-                        blob.as_slice(),
+                        expected,
                         "blob mismatch at {i} (seed {seed:#x}, dim {dim})",
                     );
-                    // The placeholder decodes without panicking and keeps the dim.
+                    // An empty slot decodes without panicking and keeps the dim.
                     let retrieved = to_multi(storage.get_vector::<Random>(key));
                     assert_eq!(retrieved.dim, dim);
+                    assert_eq!(retrieved.flattened_vectors.is_empty(), deleted);
                     assert!(retrieved.flattened_vectors.iter().all(|x| x.is_finite()));
                 }
             }
         }
     }
 
-    /// `update_from` copies one storage into a fresh one verbatim — the
-    /// storage-level optimizer move.
+    /// `update_from` copies the live vectors of one storage into a fresh one
+    /// verbatim — the storage-level optimizer move. Deleted vectors land as
+    /// empty slots.
     #[test]
     fn update_from_copies_storage_verbatim() {
         const COUNT: usize = 16;
@@ -1106,9 +1087,15 @@ mod tests {
             }
 
             for k in 0..COUNT as PointOffsetType {
+                let source = src.get_multi_tq::<Random>(k);
+                let expected: &[u8] = if src.is_deleted_vector(k) {
+                    &[]
+                } else {
+                    source.as_ref()
+                };
                 assert_eq!(
                     dst.get_multi_tq::<Random>(k).as_ref(),
-                    src.get_multi_tq::<Random>(k).as_ref(),
+                    expected,
                     "copy: blob diverges at {k} (seed {seed:#x})",
                 );
                 assert_eq!(dst.is_deleted_vector(k), src.is_deleted_vector(k));
@@ -1752,7 +1739,19 @@ mod tests {
             });
             assert_eq!(dst.update_from(&mut it, &stopped).unwrap(), 0..total);
         }
-        assert_matches_model(&dst, &model, &oracle, "dst after copy");
+        // The copy drops the records of deleted vectors: empty slots
+        let dst_model: Vec<Slot> = model
+            .iter()
+            .map(|slot| Slot {
+                encoded: if slot.deleted {
+                    Vec::new()
+                } else {
+                    slot.encoded.clone()
+                },
+                deleted: slot.deleted,
+            })
+            .collect();
+        assert_matches_model(&dst, &dst_model, &oracle, "dst after copy");
         dst.flusher()().unwrap();
         drop(dst);
         let dst = open_appendable_turbo_multi_vector_storage(
@@ -1764,7 +1763,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_matches_model(&dst, &model, &oracle, "dst after reload");
+        assert_matches_model(&dst, &dst_model, &oracle, "dst after reload");
     }
 
     const SEEDS_PER_CELL: u64 = 4;
@@ -1975,12 +1974,8 @@ mod tests {
         }
     }
 
-    fn open_dot(
-        path: &Path,
-        dim: usize,
-        write_empty_slots: bool,
-    ) -> AppendableMmapMultiTurboVectorStorage {
-        let mut storage = open_appendable_turbo_multi_vector_storage(
+    fn open_dot(path: &Path, dim: usize) -> AppendableMmapMultiTurboVectorStorage {
+        open_appendable_turbo_multi_vector_storage(
             path,
             dim,
             Distance::Dot,
@@ -1988,9 +1983,7 @@ mod tests {
             MultiVectorConfig::default(),
             false,
         )
-        .unwrap();
-        storage.write_empty_slots = write_empty_slots;
-        storage
+        .unwrap()
     }
 
     /// Even keys hold one inner vector, odd keys an empty slot: deleted, no
@@ -2039,10 +2032,9 @@ mod tests {
         }
     }
 
-    /// With empty slots, points without a vector take an offset entry and no
-    /// records. A storage that does not write empty slots reads them all the
-    /// same, and so does the read-only storage. The size estimate counts only
-    /// the points with records.
+    /// Points without a vector take an offset entry and no records. They read
+    /// back the same after a reload and through the read-only storage. The
+    /// size estimate counts only the points with records.
     #[test]
     fn missing_points_own_no_records() {
         const DIM: usize = 64;
@@ -2054,7 +2046,7 @@ mod tests {
         let _scope = ambient::test_guard();
 
         let record_size = {
-            let mut storage = open_dot(dir.path(), DIM, true);
+            let mut storage = open_dot(dir.path(), DIM);
             for key in 0..POINTS {
                 if key % 2 == 0 {
                     let multi = multi_of(DIM, 1, u64::from(key));
@@ -2070,7 +2062,7 @@ mod tests {
             storage.quantized_vector_size()
         };
 
-        let storage = open_dot(dir.path(), DIM, false);
+        let storage = open_dot(dir.path(), DIM);
         check_half_empty(&storage, POINTS, DIM);
         assert_eq!(storage.storage.vectors_count(), POINTS as usize / 2);
         assert_eq!(
@@ -2104,7 +2096,7 @@ mod tests {
             .unwrap();
         let _scope = ambient::test_guard();
 
-        let mut storage = open_dot(dir.path(), DIM, true);
+        let mut storage = open_dot(dir.path(), DIM);
         let record_size = storage.quantized_vector_size();
         storage.insert_empty(0).unwrap();
         storage.insert_empty(1).unwrap();
@@ -2124,13 +2116,12 @@ mod tests {
         );
     }
 
-    /// `update_from` with and without empty slots, from live vectors, a vector
-    /// deleted after insert, an older placeholder, and an empty slot. With
-    /// empty slots a deleted vector takes no records. Without them deleted
-    /// records are copied verbatim, and an empty slot gets the placeholder
-    /// record back. Live vectors are copied verbatim either way.
+    /// `update_from` from live vectors, a vector deleted after insert, an
+    /// older placeholder, and an empty slot. A deleted vector lands as an
+    /// empty slot without records, live vectors are copied verbatim, before
+    /// and after a reload.
     #[test]
-    fn update_from_with_and_without_empty_slots() {
+    fn update_from_drops_records_of_deleted_vectors() {
         const DIM: usize = 64;
         let oracle = Oracle::new(DIM, Distance::Dot);
         let record_size = oracle.quantized_size();
@@ -2143,84 +2134,66 @@ mod tests {
             (live(3), false),
         ];
 
-        for write_empty_slots in [false, true] {
-            let dir = Builder::new()
-                .prefix("turbo_multi_empty_slots")
-                .tempdir()
-                .unwrap();
-            let _scope = ambient::test_guard();
-            let stopped = AtomicBool::new(false);
+        let dir = Builder::new()
+            .prefix("turbo_multi_empty_slots")
+            .tempdir()
+            .unwrap();
+        let _scope = ambient::test_guard();
+        let stopped = AtomicBool::new(false);
 
-            let expected: Vec<Vec<u8>> = sources
-                .iter()
-                .map(|(blob, deleted)| match (deleted, write_empty_slots) {
-                    (false, _) => blob.clone(),
-                    (true, true) => Vec::new(),
-                    (true, false) if blob.is_empty() => vec![0; record_size],
-                    (true, false) => blob.clone(),
-                })
-                .collect();
-            let records: usize = expected.iter().map(|blob| blob.len() / record_size).sum();
+        let expected: Vec<Vec<u8>> = sources
+            .iter()
+            .map(|(blob, deleted)| if *deleted { Vec::new() } else { blob.clone() })
+            .collect();
+        let records: usize = expected.iter().map(|blob| blob.len() / record_size).sum();
 
-            let check = |storage: &AppendableMmapMultiTurboVectorStorage| {
-                assert_eq!(storage.storage.vectors_count(), records);
-                for (key, ((_, deleted), blob)) in sources.iter().zip(&expected).enumerate() {
-                    let key = key as PointOffsetType;
-                    assert_eq!(storage.is_deleted_vector(key), *deleted, "{key}");
-                    assert_eq!(
-                        storage.get_multi_tq::<Random>(key).as_ref(),
-                        blob.as_slice(),
-                        "{key}, empty slots: {write_empty_slots}",
-                    );
-                }
-                if write_empty_slots {
-                    assert_eq!(
-                        storage.size_of_available_vectors_in_bytes(),
-                        4 * record_size
-                    );
-                }
-            };
-
-            {
-                let mut storage = open_dot(dir.path(), DIM, write_empty_slots);
-                let mut it = sources
-                    .iter()
-                    .map(|(blob, deleted)| (Cow::from(blob.as_slice()), *deleted));
-                assert_eq!(storage.update_from(&mut it, &stopped).unwrap(), 0..5);
-                check(&storage);
-                storage.flusher()().unwrap();
+        let check = |storage: &AppendableMmapMultiTurboVectorStorage| {
+            assert_eq!(storage.storage.vectors_count(), records);
+            assert_eq!(storage.empty_count, 3);
+            for (key, ((_, deleted), blob)) in sources.iter().zip(&expected).enumerate() {
+                let key = key as PointOffsetType;
+                assert_eq!(storage.is_deleted_vector(key), *deleted, "{key}");
+                assert_eq!(
+                    storage.get_multi_tq::<Random>(key).as_ref(),
+                    blob.as_slice(),
+                    "{key}",
+                );
             }
-            check(&open_dot(dir.path(), DIM, false));
+            assert_eq!(
+                storage.size_of_available_vectors_in_bytes(),
+                4 * record_size
+            );
+        };
+
+        {
+            let mut storage = open_dot(dir.path(), DIM);
+            let mut it = sources
+                .iter()
+                .map(|(blob, deleted)| (Cow::from(blob.as_slice()), *deleted));
+            assert_eq!(storage.update_from(&mut it, &stopped).unwrap(), 0..5);
+            check(&storage);
+            storage.flusher()().unwrap();
         }
+        check(&open_dot(dir.path(), DIM));
     }
 
-    /// A point added without the vector takes an empty slot only when the
-    /// storage writes them, the placeholder record otherwise.
+    /// A point added without the vector takes an empty slot: no records.
     #[test]
-    fn missing_point_follows_the_flag() {
+    fn missing_point_takes_an_empty_slot() {
         const DIM: usize = 64;
-        for write_empty_slots in [false, true] {
-            let dir = Builder::new()
-                .prefix("turbo_multi_empty_slots")
-                .tempdir()
-                .unwrap();
-            let _scope = ambient::test_guard();
+        let dir = Builder::new()
+            .prefix("turbo_multi_empty_slots")
+            .tempdir()
+            .unwrap();
+        let _scope = ambient::test_guard();
 
-            let mut storage = VectorStorageEnum::MultiDenseTurbo(Box::new(open_dot(
-                dir.path(),
-                DIM,
-                write_empty_slots,
-            )));
-            storage.insert_missing(0).unwrap();
-            assert!(storage.is_deleted_vector(0));
-            let VectorStorageEnum::MultiDenseTurbo(turbo) = &storage else {
-                unreachable!();
-            };
-            assert_eq!(
-                turbo.storage.vectors_count(),
-                usize::from(!write_empty_slots)
-            );
-            assert_eq!(turbo.empty_count, usize::from(write_empty_slots));
-        }
+        let mut storage = VectorStorageEnum::MultiDenseTurbo(Box::new(open_dot(dir.path(), DIM)));
+        storage.insert_missing(0).unwrap();
+        assert!(storage.is_deleted_vector(0));
+        let VectorStorageEnum::MultiDenseTurbo(turbo) = &storage else {
+            unreachable!();
+        };
+        assert_eq!(turbo.storage.vectors_count(), 0);
+        assert_eq!(turbo.empty_count, 1);
     }
 }
