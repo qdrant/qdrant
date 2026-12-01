@@ -495,6 +495,26 @@ fn segment_entry_point_scores_what_a_query_sees() {
             LIMIT,
         );
 
+        // Primary clauses that are not the whole filter: their candidates are listed, and
+        // the rest of the filter is checked on them
+        let few_odd: AHashSet<PointIdType> = (0..corpus.len() as u64)
+            .step_by(37)
+            .filter(|id| id % 2 == 1)
+            .map(PointIdType::from)
+            .collect();
+        let mut few_even = Filter::new_must(Condition::HasId(HasIdCondition::from(few.clone())));
+        few_even.must_not = Some(vec![Condition::HasId(HasIdCondition::from(few_odd))]);
+        let expected_few_even: Vec<_> = expected_few
+            .iter()
+            .filter(|hit| hit.idx.is_multiple_of(2))
+            .copied()
+            .collect();
+        assert_top_k(
+            &as_offsets(&score(Some(&few_even), &masked_context)),
+            &expected_few_even,
+            LIMIT,
+        );
+
         // Without primary clauses, listing would scan the segment: the walk is used
         let all_but_few: AHashSet<PointIdType> = (0..corpus.len() as u64)
             .map(PointIdType::from)

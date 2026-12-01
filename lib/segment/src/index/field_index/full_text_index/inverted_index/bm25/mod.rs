@@ -29,6 +29,7 @@ pub use top_k::{ON_DISK_BLOCK, score_top_k};
 
 use super::TokenId;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::FilterCandidates;
 use crate::index::field_index::nested_index::ElementOffsetType;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::types::DEFAULT_SPARSE_FULL_SCAN_THRESHOLD;
@@ -60,9 +61,9 @@ pub struct Bm25Accept<'a> {
     filtered_points: Option<ListFilteredPoints<'a>>,
 }
 
-/// Lists the points `filter` allows if both their count and the cost of finding them fit `budget`.
-pub type ListFilteredPoints<'a> =
-    &'a dyn Fn(usize) -> OperationResult<Option<Vec<PointOffsetType>>>;
+/// Lists the candidates of `filter`'s indexed clauses if both their count and the cost of
+/// finding them fit `budget`. They are not checked against the rest of the filter.
+pub type ListFilteredPoints<'a> = &'a dyn Fn(usize) -> OperationResult<Option<FilterCandidates>>;
 
 impl<'a> Bm25Accept<'a> {
     pub fn new(
@@ -91,6 +92,15 @@ impl<'a> Bm25Accept<'a> {
         Bm25Accept {
             visible: self.visible,
             filter: None,
+            element_point: self.element_point,
+            filtered_points: None,
+        }
+    }
+
+    fn without_listing(&self) -> Bm25Accept<'_> {
+        Bm25Accept {
+            visible: self.visible,
+            filter: self.filter,
             element_point: self.element_point,
             filtered_points: None,
         }
@@ -385,8 +395,10 @@ pub trait TermCursors {
 /// fills the walk's top-k early, and the walk then skips most postings.
 const MAX_LISTED_POINTS: usize = DEFAULT_SPARSE_FULL_SCAN_THRESHOLD - 1;
 
-/// [`score_top_k`], or [`score_points`] when the filter's points are few, and cost fewer seeks
-/// than the postings.
+/// [`score_top_k`], or [`score_points`] when the filter's indexed candidates are few, and cost
+/// fewer seeks than the postings. Candidates that are only a superset of the filter's matches
+/// are checked against it after their seeks, and only those that contain a query term, as the
+/// walk checks the documents of the postings: a check can read the payload.
 #[allow(clippy::too_many_arguments)]
 pub fn score<C: TermCursors, const BLOCK: usize>(
     query: &Bm25Query,
@@ -404,11 +416,14 @@ pub fn score<C: TermCursors, const BLOCK: usize>(
     let postings: usize = (0..terms).map(|term| cursors.posting_len(term)).sum();
     if let Some(list) = accept.filtered_points
         && postings > 0
-        && let Some(mut points) = list(((postings - 1) / terms).min(MAX_LISTED_POINTS))?
+        && let Some(candidates) = list(((postings - 1) / terms).min(MAX_LISTED_POINTS))?
     {
+        let (mut points, accept) = match candidates {
+            FilterCandidates::Matches(points) => (points, accept.without_filter()),
+            FilterCandidates::Superset(points) => (points, accept.without_listing()),
+        };
         points.sort_unstable();
         points.dedup();
-        let accept = accept.without_filter();
         return score_points::<C, BLOCK>(
             query, cursors, &points, doc_lens, &accept, limit, is_stopped,
         );
