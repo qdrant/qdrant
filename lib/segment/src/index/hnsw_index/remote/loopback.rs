@@ -21,7 +21,9 @@ use super::registry::{
 use super::wire::{RemoteIndexParams, SUPPORTED_GRAPH_FORMAT_VERSIONS, WireGraph};
 use super::{RemoteIndexer, RemoteIndexingConfig, SubmitError, TaskSubmission};
 
-/// What the loopback indexer does with a task.
+/// What the loopback indexer does with a task. For tests only (`testing` feature): every
+/// variant except [`Self::Build`] simulates a misbehaving or slow indexer, to check that the
+/// remote indexing protocol survives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackBehavior {
     /// Build and upload.
