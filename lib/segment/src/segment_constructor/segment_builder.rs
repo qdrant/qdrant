@@ -356,8 +356,14 @@ impl SegmentBuilder {
             }
         }
 
-        if !self.defragment_keys.is_empty() {
-            points_to_insert.sort_unstable_by_key(|i| i.ordering);
+        // Copy points in the source segments' storage order, with or without defrag ordering.
+        //
+        // Reading in storage order makes sequential reads more efficient, and
+        // also helps keep points that were inserted together closer.
+        if self.defragment_keys.is_empty() {
+            points_to_insert.sort_unstable_by_key(|i| (i.internal_id, i.segment_index));
+        } else {
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.internal_id, i.segment_index));
         }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
