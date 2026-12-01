@@ -59,3 +59,59 @@ pub fn remove_started_file_indicator() {
         log::warn!("Failed to remove init file indicator: {err}");
     }
 }
+
+/// Raise the soft limit on open files (`RLIMIT_NOFILE`) to the hard limit.
+///
+/// Does the same as `ulimit -n $(ulimit -Hn)` in a startup script, so images without a shell
+/// can still run with the full limit. Failures are logged and Qdrant starts with the current limit.
+#[cfg(unix)]
+pub fn raise_open_files_limit() {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+    let (soft, hard) = match getrlimit(Resource::RLIMIT_NOFILE) {
+        Ok(limits) => limits,
+        Err(err) => {
+            log::warn!("Failed to read open files limit: {err}");
+            return;
+        }
+    };
+
+    if soft >= hard {
+        log::debug!("Open files limit is already at the hard limit ({hard})");
+        return;
+    }
+
+    match setrlimit(Resource::RLIMIT_NOFILE, hard, hard) {
+        Ok(()) => log::info!("Raised open files limit from {soft} to {hard}"),
+        Err(err) => log::warn!("Failed to raise open files limit from {soft} to {hard}: {err}"),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn raise_open_files_limit() {
+    log::warn!("Raising the open files limit is only supported on Unix, ignoring");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use nix::sys::resource::{RLIM_INFINITY, Resource, getrlimit, setrlimit};
+
+    use super::*;
+
+    #[test]
+    fn test_raise_open_files_limit() {
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        // Setting the soft limit to infinity is rejected on Linux, nothing to check then
+        if hard == RLIM_INFINITY || hard < 2 {
+            return;
+        }
+
+        // Lower the soft limit, so there is something to raise
+        let lowered = soft.min(hard / 2);
+        setrlimit(Resource::RLIMIT_NOFILE, lowered, hard).unwrap();
+
+        raise_open_files_limit();
+
+        assert_eq!(getrlimit(Resource::RLIMIT_NOFILE).unwrap(), (hard, hard));
+    }
+}

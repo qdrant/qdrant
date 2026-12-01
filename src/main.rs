@@ -54,9 +54,11 @@ use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_reporting::TelemetryReporter;
 use crate::greeting::welcome;
 use crate::migrations::single_to_cluster::handle_existing_collections;
-use crate::settings::Settings;
+use crate::settings::{ResourceLimitsConfig, Settings};
 use crate::snapshots::{recover_full_snapshot, recover_snapshots};
-use crate::startup::{remove_started_file_indicator, touch_started_file_indicator};
+use crate::startup::{
+    raise_open_files_limit, remove_started_file_indicator, touch_started_file_indicator,
+};
 
 #[cfg(jemalloc)]
 #[global_allocator]
@@ -417,6 +419,14 @@ fn main() -> anyhow::Result<()> {
     //
     // Runtime tuning knobs
     //
+
+    if settings
+        .resource_limits
+        .as_ref()
+        .is_some_and(ResourceLimitsConfig::raise_open_files_limit)
+    {
+        raise_open_files_limit();
+    }
 
     set_global(settings.storage.mmap_advice);
 

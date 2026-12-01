@@ -528,6 +528,12 @@ cluster:
 # For debugging: gives time to inspect the storage of a node that fails on startup.
 # startup_delay_sec: 0
 
+# Process resource limits (like `ulimit`) applied at startup. Unix only.
+# resource_limits:
+#   # Raise the soft limit on open files (RLIMIT_NOFILE) to the hard limit,
+#   # like `ulimit -n $(ulimit -Hn)` does.
+#   raise_open_files_limit: false
+
 # Set to true to prevent service from sending usage statistics to the developers.
 # Read more: https://qdrant.tech/documentation/guides/telemetry
 telemetry_disabled: false

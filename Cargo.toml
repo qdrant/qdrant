@@ -103,6 +103,7 @@ rustls = { version = "0.23.37", default-features = false, features = [
 ] }
 rustls-pki-types = "1.14.0"
 rustls-pemfile = "2.2.0"
+nix = { workspace = true }
 prometheus = { version = "0.14.0", default-features = false }
 validator = { workspace = true }
 jsonwebtoken = { version = "11.0", default-features = false, features = ["rust_crypto"] }
