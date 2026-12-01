@@ -227,6 +227,7 @@ fn is_hnsw_indexed(index: &Indexes) -> bool {
             inline_storage: _,
             indexing_algorithm: _,
             indexing_effort: _,
+            build_datatype: _,
         }) => *m > 0 || payload_m.unwrap_or(*m) > 0,
     }
 }

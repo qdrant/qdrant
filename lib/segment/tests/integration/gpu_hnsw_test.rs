@@ -193,6 +193,7 @@ fn test_gpu_filterable_hnsw() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
 
     // Pre-generate queries
@@ -377,6 +378,7 @@ fn test_gpu_before_pipnn() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
 
     let gpu_instance = gpu::GPU_TEST_INSTANCE.clone();

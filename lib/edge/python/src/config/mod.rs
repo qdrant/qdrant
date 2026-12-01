@@ -1,4 +1,5 @@
 pub mod graph_indexing;
+pub mod hnsw_build_datatype;
 pub mod optimizers;
 pub mod quantization;
 pub mod sparse_vector_data;
@@ -12,6 +13,7 @@ use pyo3::prelude::*;
 use segment::types::{Memory, QuantizationConfig, VectorNameBuf};
 
 pub use self::graph_indexing::*;
+pub use self::hnsw_build_datatype::*;
 pub use self::optimizers::*;
 pub use self::quantization::*;
 pub use self::sparse_vector_data::*;

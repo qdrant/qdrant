@@ -818,6 +818,17 @@ pub struct HnswConfigDiff {
     /// by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `Medium`.
     #[prost(enumeration = "IndexingEffort", optional, tag = "10")]
     pub indexing_effort: ::core::option::Option<i32>,
+    /// Datatype the graph is built from: `Float32` (default), `Turbo8` or `Int8`.
+    /// `Turbo8` builds from a temporary Turbo8 copy of the vectors on disk (about a quarter of
+    /// their size), `Int8` from a temporary int8 scalar quantization in RAM (about one byte per
+    /// dimension and vector). Both are deleted after the build; searches always use the
+    /// original vectors. Applies only to dense `Float32` vectors without quantization, and not
+    /// to GPU indexing or to `Turbo8` with `Manhattan` distance; ignored otherwise.
+    /// Builds faster for vectors with about 200 dimensions or more, but may be slower for fewer
+    /// dimensions or on CPUs without AVX-512 VNNI. `Int8` builds the graph faster than `Turbo8`,
+    /// with slightly lower recall.
+    #[prost(enumeration = "HnswBuildDatatype", optional, tag = "11")]
+    pub build_datatype: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -2581,6 +2592,45 @@ impl IndexingEffort {
             "IndexingEffortMedium" => Some(Self::Medium),
             "IndexingEffortHigh" => Some(Self::High),
             "IndexingEffortXHigh" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+}
+/// Datatype an HNSW graph is built from.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum HnswBuildDatatype {
+    Unknown = 0,
+    /// The original vectors. Default.
+    Float32 = 1,
+    /// A temporary Turbo8 copy of the vectors: about as accurate as `Float32`.
+    Turbo8 = 2,
+    /// Temporary int8 scalar quantization of the vectors: faster than `Turbo8`, slightly lower
+    /// recall.
+    Int8 = 3,
+}
+impl HnswBuildDatatype {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unknown => "HnswBuildDatatypeUnknown",
+            Self::Float32 => "HnswBuildDatatypeFloat32",
+            Self::Turbo8 => "HnswBuildDatatypeTurbo8",
+            Self::Int8 => "HnswBuildDatatypeInt8",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "HnswBuildDatatypeUnknown" => Some(Self::Unknown),
+            "HnswBuildDatatypeFloat32" => Some(Self::Float32),
+            "HnswBuildDatatypeTurbo8" => Some(Self::Turbo8),
+            "HnswBuildDatatypeInt8" => Some(Self::Int8),
             _ => None,
         }
     }

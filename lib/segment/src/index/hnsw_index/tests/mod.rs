@@ -1,3 +1,4 @@
+mod test_build_datatype;
 mod test_compact_graph_layer;
 mod test_graph_connectivity;
 mod test_heal_payload_links;

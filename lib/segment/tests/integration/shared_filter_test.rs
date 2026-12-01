@@ -271,6 +271,7 @@ fn test_hnsw_resolved_filter_plans_like_original() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let hnsw_index = build_hnsw(&segment, hnsw_config, hnsw_dir.path(), &mut rng);
@@ -368,6 +369,7 @@ fn test_hnsw_with_resolved_filter() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let hnsw_index = build_hnsw(&segment, hnsw_config, hnsw_dir.path(), &mut rng);

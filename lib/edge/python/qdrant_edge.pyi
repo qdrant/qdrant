@@ -87,6 +87,13 @@ class IndexingEffort(Enum):
     High = ...
     XHigh = ...
 
+class HnswBuildDatatype(Enum):
+    """Datatype an HNSW graph is built from, see ``HnswIndexConfig.build_datatype``."""
+
+    Float32 = ...
+    Turbo8 = ...
+    Int8 = ...
+
 class EdgeShard:
     """
     The main class representing a Qdrant Edge shard.
@@ -609,6 +616,7 @@ class HnswIndexConfig:
         memory: Optional["Memory"] = None,
         indexing_algorithm: Optional["IndexingAlgorithm"] = None,
         indexing_effort: Optional["IndexingEffort"] = None,
+        build_datatype: Optional["HnswBuildDatatype"] = None,
     ) -> None:
         """
         Create an HnswIndexConfig.
@@ -626,6 +634,12 @@ class HnswIndexConfig:
                     flag if both are set.
             indexing_algorithm: Algorithm that builds the graph. Default: Auto.
             indexing_effort: Effort of graphs built by PiPNN. Default: Medium.
+            build_datatype: Datatype the graph is built from; Float32 when unset. Turbo8 (a
+                    temporary copy on disk) and Int8 (temporary codes in RAM) build faster
+                    from temporary vectors, while searches use the original ones. Only for
+                    dense float32 vectors without quantization, and Turbo8 not with
+                    Manhattan distance; may be slower below about 200 dimensions or on CPUs
+                    without AVX-512 VNNI.
         """
         ...
 
@@ -677,6 +691,11 @@ class HnswIndexConfig:
     @property
     def indexing_effort(self) -> Optional["IndexingEffort"]:
         """Effort of graphs built by PiPNN, or None if not specified."""
+        ...
+
+    @property
+    def build_datatype(self) -> Optional["HnswBuildDatatype"]:
+        """Datatype the graph is built from, or None if not specified."""
         ...
 
 class MultiVectorConfig:

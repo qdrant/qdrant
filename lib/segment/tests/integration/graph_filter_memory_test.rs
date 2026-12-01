@@ -139,6 +139,7 @@ fn indexed_segment(dir: &std::path::Path) -> Segment {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
+        build_datatype: None,
     };
     let temp_dir = Builder::new().prefix("builder").tempdir().unwrap();
     let mut builder = SegmentBuilder::new(
