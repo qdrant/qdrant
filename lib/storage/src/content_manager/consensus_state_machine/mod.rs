@@ -117,6 +117,10 @@ impl ConsensusStateMachine {
                 self.state.plan_set_quota_config(config)?
             }
 
+            ConsensusOperations::SetSharedIndexing(config) => {
+                self.state.plan_set_shared_indexing(config)
+            }
+
             ConsensusOperations::AddPeer { peer_id, uri } => {
                 self.state.plan_add_peer(*peer_id, uri)?
             }

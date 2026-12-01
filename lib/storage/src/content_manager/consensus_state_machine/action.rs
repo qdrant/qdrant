@@ -25,6 +25,7 @@ use crate::content_manager::collection_meta_ops::UpdateCollection;
 use crate::content_manager::collection_meta_ops::{TestSlowDown, TestTransientError};
 use crate::content_manager::errors::StorageResult;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 
 mod display;
 
@@ -214,6 +215,10 @@ pub enum Action {
         config: QuotaConfig,
     },
 
+    SetSharedIndexing {
+        config: SharedIndexingConfig,
+    },
+
     /// Introduce the requested delay on the selected peers
     #[cfg(feature = "staging")]
     TestSlowDown(TestSlowDown),
@@ -272,7 +277,8 @@ impl Action {
             | Action::UpdateAliases { .. }
             | Action::SetPeerMetadata { .. }
             | Action::SetClusterMetadataKey { .. }
-            | Action::SetQuotaConfig { .. } => None,
+            | Action::SetQuotaConfig { .. }
+            | Action::SetSharedIndexing { .. } => None,
 
             // Staging actions only pause or interrupt application on this peer.
             #[cfg(feature = "staging")]
