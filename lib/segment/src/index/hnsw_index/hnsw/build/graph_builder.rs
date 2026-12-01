@@ -4,6 +4,7 @@ use common::types::PointOffsetType;
 use rand::Rng;
 use rayon::ThreadPool;
 
+use super::block_budget::{block_budget, retain_within_budget};
 use super::block_filter::BlockSkip;
 use super::context::GraphBuildContext;
 #[cfg(feature = "gpu")]
@@ -22,7 +23,6 @@ use crate::index::hnsw_index::graph_algorithm::MainGraphAlgorithm;
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::SINGLE_THREADED_HNSW_BUILD_THRESHOLD;
 use crate::index::hnsw_index::hnsw::old_index::OldIndex;
-#[cfg(feature = "gpu")]
 use crate::vector_storage::VectorStorageRead as _;
 
 /// How the graphs of a vector index get built.
@@ -174,12 +174,22 @@ impl<'a> GraphBuilder<'a> {
     /// field, in build order.
     pub fn build_field_blocks(&mut self, field: FieldBlocks<'_>) -> OperationResult<()> {
         let FieldBlocks {
+            field,
             progress,
             skip,
-            blocks,
+            mut blocks,
             loader,
         } = field;
         let counter = progress.track_progress(None);
+        let ctx = &self.local().ctx;
+        let budget = block_budget(
+            ctx.vector_storage.total_vector_count(),
+            ctx.has_main_graph(),
+        );
+        let over_budget = retain_within_budget(&mut blocks, budget, |cardinality| {
+            self.local().fits(cardinality)
+        });
+        over_budget.log(field, budget);
         for block in blocks {
             check_process_stopped(self.local().ctx.stopped)?;
             // Read the points of one block at a time, and only of blocks small enough to build

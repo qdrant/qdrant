@@ -27,6 +27,7 @@ use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 mod block;
+mod block_budget;
 mod block_filter;
 mod context;
 #[cfg(feature = "gpu")]
@@ -263,6 +264,7 @@ impl HNSWIndex {
                 )?;
 
                 builder.build_field_blocks(FieldBlocks {
+                    field: &field,
                     progress: field_progress,
                     skip,
                     blocks,
