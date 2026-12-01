@@ -411,7 +411,7 @@ mod tests {
                 "fou", "four", // shorter than `max_token_len`
                 "hel", "hell", "hello", // exactly `max_token_len`
                 "pla", "plan", "plane", // longer than `max_token_len`
-                "мир", // exactly `min_token_len`, multi-byte
+                "мир",   // exactly `min_token_len`, multi-byte
             ],
         );
 
