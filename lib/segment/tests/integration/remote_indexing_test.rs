@@ -616,8 +616,11 @@ fn build_with_budget(
     ));
     let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
     let done = AtomicBool::new(false);
+    // The build starts once the watcher runs: it must not miss the whole build
+    let watching = std::sync::Barrier::new(2);
     let lent = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
+            watching.wait();
             let mut lent = false;
             while !done.load(Ordering::Relaxed) {
                 lent |= budget.has_budget_exact(3, 0);
@@ -625,6 +628,7 @@ fn build_with_budget(
             }
             lent
         });
+        watching.wait();
         let result = with_thread_remote_indexer(dyn_indexer, || {
             build(&segment, &mut permit, &stopped, &mut rng)
         });
