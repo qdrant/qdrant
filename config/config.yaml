@@ -631,8 +631,8 @@ tls:
 #   # Whether new index builds use the indexing service until shared indexing is
 #   # enabled or disabled with `PUT /cluster/settings/shared_indexing`. After that,
 #   # the switch set through the API is persisted and takes precedence.
-#   # Default: true
-#   enabled_by_default: true
+#   # Default: false
+#   enabled_by_default: false
 #   # Timeout of one submission to the entry point.
 #   # Default: 10
 #   submit_timeout_sec: 10

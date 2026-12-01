@@ -41,7 +41,7 @@ pub fn init_remote_indexing(settings: &Settings) -> bool {
     };
 
     // Until the storage loads the switch: a persisted one takes precedence
-    set_remote_indexing_enabled(config.enabled_by_default);
+    set_remote_indexing_enabled(config.is_enabled_by_default());
 
     if let Err(reason) = indexer_can_call_back(settings) {
         log::error!("Remote indexing is configured but disabled: {reason}");

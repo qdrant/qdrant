@@ -344,13 +344,20 @@ pub struct IndexingServiceConfig {
     /// Whether new index builds may use the indexing service until shared indexing is enabled
     /// or disabled for the first time with `PUT /cluster/settings/shared_indexing`. After
     /// that, the switch set through the API is persisted and takes precedence.
-    #[serde(default = "default_indexing_enabled_by_default")]
-    pub enabled_by_default: bool,
+    /// Not set: disabled, see [`IndexingServiceConfig::is_enabled_by_default`].
+    #[serde(default)]
+    pub enabled_by_default: Option<bool>,
 }
 
-const fn default_indexing_enabled_by_default() -> bool {
-    true
+impl IndexingServiceConfig {
+    /// `enabled_by_default`, resolved: disabled unless set.
+    pub fn is_enabled_by_default(&self) -> bool {
+        self.enabled_by_default
+            .unwrap_or(DEFAULT_INDEXING_ENABLED_BY_DEFAULT)
+    }
 }
+
+const DEFAULT_INDEXING_ENABLED_BY_DEFAULT: bool = false;
 
 const fn default_min_index_size_bytes() -> usize {
     128 * 1024 * 1024
@@ -821,9 +828,15 @@ mod tests {
         assert_eq!(service.max_block_wait_sec, default_max_block_wait_sec());
         assert_eq!(service.submit_timeout_sec, default_submit_timeout_sec());
         assert_eq!(
-            service.enabled_by_default,
-            default_indexing_enabled_by_default()
+            service.is_enabled_by_default(),
+            DEFAULT_INDEXING_ENABLED_BY_DEFAULT
         );
+        // Not set at all: disabled
+        let unset = IndexingServiceConfig {
+            enabled_by_default: None,
+            ..service
+        };
+        assert!(!unset.is_enabled_by_default());
     }
 
     /// Ensure we can successfully deserialize into [`Settings`] with just the default configuration.
