@@ -413,6 +413,18 @@ pub struct Settings {
     /// For debugging: gives time to inspect the storage of a node that fails on startup.
     #[serde(default)]
     pub startup_delay_sec: Option<u64>,
+    /// Process resource limits (like `ulimit`) applied at startup.
+    #[serde(default)]
+    pub resource_limits: ResourceLimitsConfig,
+}
+
+/// Process resource limits applied at startup. Unix only, ignored on other platforms.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct ResourceLimitsConfig {
+    /// Raise the soft limit on open files (`RLIMIT_NOFILE`) to the hard limit,
+    /// like `ulimit -n $(ulimit -Hn)` does.
+    #[serde(default)]
+    pub raise_open_files_limit: bool,
 }
 
 impl Settings {
