@@ -3228,6 +3228,46 @@ fn test_snapshot_absorbs_temp_segment(#[case] append_only_mutations: bool) {
     assert_eq!(vector, Some(VectorInternal::from(vec![0.0, 0.0, 1.0, 1.0])),);
 }
 
+/// The update during the snapshot moves point 1 copy-on-write out of the proxied appendable
+/// segment into the temp segment, so the appendable segment depends on the temp segment for
+/// flushing. Once the temp segment is absorbed, that dependency must go: left behind, it makes
+/// the appendable segment count as full, and the next update creates a new appendable segment,
+/// the extra segment the absorb is meant to avoid.
+#[test]
+fn test_snapshot_absorb_keeps_appendable_capacity() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(&holder, segments_dir.path(), schema, 10, |segments, _| {
+        write_during_snapshot(segments)?;
+        let has_dependency = segments
+            .flush_dependency
+            .lock()
+            .dependencies_of(&segment_id)
+            .next()
+            .is_some();
+        assert!(
+            has_dependency,
+            "test setup must move a point out of the proxied segment"
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let holder = holder.read();
+    assert_eq!(holder.len(), 1, "temp segment must be absorbed");
+    assert!(
+        holder.has_appendable_segment_with_capacity(None),
+        "the absorbed temp segment must not leave the appendable segment counted as full",
+    );
+}
+
 /// A temp segment holding more points than the limit is kept as a regular segment, as before.
 #[test]
 fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
