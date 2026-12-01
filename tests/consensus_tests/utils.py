@@ -16,6 +16,9 @@ from .peer_proxy import PeerProxy
 
 
 WAIT_TIME_SEC = 30
+# Elections wait 4-8 s, longer than a loaded CI runner stalls a peer. Consensus operations take
+# ~2 ticks, so only for tests that don't wait for elections.
+LONGER_ELECTION_TIMEOUT_ENV = {"QDRANT__CLUSTER__CONSENSUS__TICK_PERIOD_MS": "200"}
 RETRY_INTERVAL_SEC = 0.2
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
