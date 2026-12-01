@@ -1,12 +1,12 @@
-//! Readers load an index from `payload_index/config.json`, so it is written last on create and
-//! first on delete; a segment already in the requested state is skipped, so a call resumes.
+//! Readers load an index from `payload_index/config.json`: create writes it last, a delete drops
+//! it and removes the files only after followers reload. A call skips done segments, so it resumes.
 
 use std::path::{Path, PathBuf};
 
 use common::ambient;
 use common::reason::Reason;
 use common::universal_io::{OkNotFound as _, Populate, UniversalAppendFs, UniversalWriteFsAsync};
-use segment::common::operation_error::OperationResult;
+use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::update_metering::indexed_value_bytes;
 use segment::index::payload_config::{
     FullPayloadIndexType, PayloadConfig, PayloadFieldSchemaWithIndexType,
@@ -28,6 +28,20 @@ pub struct PayloadIndexOutcome {
     /// Segments left unvisited because `should_yield` asked to stop.
     pub remaining: usize,
     pub indexed_bytes: u64,
+}
+
+/// Whether a field has index files on segments whose config no longer lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlistedFiles {
+    Present,
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnpublishOutcome {
+    pub changed: usize,
+    /// `Present` means a follower may still read them until it reloads.
+    pub unlisted_files: UnlistedFiles,
 }
 
 struct SegmentRef {
@@ -87,10 +101,37 @@ where
         Ok((self, outcome))
     }
 
-    /// Files a crashed call leaves behind stay unloaded without a config entry, and the next
-    /// create removes them; an error loses the writer. Yields like [`Self::create_payload_index`].
-    pub fn delete_payload_index(
+    /// Drops `field` from every segment's config but keeps its files, which followers read until
+    /// they reload; [`Self::delete_payload_index`] removes them. An error loses the writer.
+    pub fn unpublish_payload_index(
         mut self,
+        field: &JsonPath,
+    ) -> OperationResult<(Self, UnpublishOutcome)> {
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        let mut outcome = UnpublishOutcome {
+            changed: 0,
+            unlisted_files: UnlistedFiles::Absent,
+        };
+        for segment in self.segment_refs() {
+            let config_path = Self::config_path(&segment.path);
+            let mut config = self.load_config(&config_path)?;
+            if config.indices.remove(field).is_some() {
+                self.close_writer(&segment);
+                self.save_config(&config_path, &config)?;
+                self.reopen_writer(&segment)?;
+                outcome.changed += 1;
+            }
+            if !self.field_files(&segment.path, field)?.is_empty() {
+                outcome.unlisted_files = UnlistedFiles::Present;
+            }
+        }
+        Ok((self, outcome))
+    }
+
+    /// Removes the files of an unpublished field, so only once followers reloaded; refuses a field
+    /// still published. Yields like [`Self::create_payload_index`].
+    pub fn delete_payload_index(
+        self,
         field: &JsonPath,
         should_yield: impl Fn() -> bool,
     ) -> OperationResult<(Self, PayloadIndexOutcome)> {
@@ -98,16 +139,20 @@ where
         let mut outcome = PayloadIndexOutcome::default();
         let segments = self.segment_refs();
         for (visited, segment) in segments.iter().enumerate() {
-            let config_path = Self::config_path(&segment.path);
-            let mut config = self.load_config(&config_path)?;
-            if config.indices.remove(field).is_none() {
+            let config = self.load_config(&Self::config_path(&segment.path))?;
+            if config.indices.contains_key(field) {
+                return Err(OperationError::service_error(format!(
+                    "payload index {field} is still published, unpublish it first"
+                )));
+            }
+            let files = self.field_files(&segment.path, field)?;
+            if files.is_empty() {
                 continue;
             }
 
-            self.close_writer(segment);
-            self.save_config(&config_path, &config)?;
-            self.remove_field_files(&segment.path, field)?;
-            self.reopen_writer(segment)?;
+            for file in files {
+                self.fs.remove(&file)?;
+            }
             outcome.changed += 1;
             if should_yield() {
                 outcome.remaining = segments.len() - visited - 1;

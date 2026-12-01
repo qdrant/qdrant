@@ -49,6 +49,7 @@ pub use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 #[cfg(feature = "serverless")]
 pub use update_only::{
     CheckedApplyError, PayloadIndexOutcome, PointAction, PointApplyKind, PointApplyRecord,
-    PointCopy, PointPreview, PointUpdates, PointUsage, SegmentConfigInfo, UpdateBatchOutcome,
-    UpdateBatchPlan, UpdateBatchPreview, UpdateBytes, UpdateMetering, UpdateOnlyEdgeShard,
+    PointCopy, PointPreview, PointUpdates, PointUsage, SegmentConfigInfo, UnlistedFiles,
+    UnpublishOutcome, UpdateBatchOutcome, UpdateBatchPlan, UpdateBatchPreview, UpdateBytes,
+    UpdateMetering, UpdateOnlyEdgeShard,
 };
