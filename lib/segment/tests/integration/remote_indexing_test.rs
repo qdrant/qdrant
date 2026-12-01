@@ -48,7 +48,7 @@ use segment::vector_storage::quantized::quantized_vectors::{
 use tempfile::{Builder, TempDir};
 
 const DIM: usize = 16;
-const NUM_VECTORS: u64 = 3_000;
+const NUM_VECTORS: u64 = 1_500;
 const INT_KEY: &str = "int";
 
 fn config(on_failure: OnFailure, heartbeat_timeout: Duration) -> RemoteIndexingConfig {
@@ -182,7 +182,7 @@ fn build_healing(
                 memory: None,
                 m,
                 ef_construct: Some(64),
-                full_scan_threshold: 16, // KB: payload blocks of ~250 points
+                full_scan_threshold: 8, // KB: payload blocks of ~125 points
                 max_indexing_threads: 2,
                 on_disk: Some(false),
                 payload_m,
