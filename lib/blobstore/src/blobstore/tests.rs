@@ -21,8 +21,9 @@ use tempfile::{Builder, TempDir};
 use super::*;
 use crate::blob::Blob;
 use crate::config::{
-    Compression, DEFAULT_BLOCK_SIZE_BYTES, DEFAULT_PAGE_SIZE_BYTES, DEFAULT_REGION_SIZE_BLOCKS,
-    GridstoreConfig, LogstoreConfig, Mode, compress_lz4, decompress_lz4,
+    Compression, CreateOptions, DEFAULT_BLOCK_SIZE_BYTES, DEFAULT_PAGE_SIZE_BYTES,
+    DEFAULT_REGION_SIZE_BLOCKS, GridstoreConfig, LogstoreConfig, Mode, compress_lz4,
+    decompress_lz4,
 };
 use crate::fixtures::{
     HM_FIELDS, Payload, default_config, empty_storage, empty_storage_mode, empty_storage_sized,
@@ -350,15 +351,24 @@ fn test_storage_files(#[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode) {
     }
 }
 
+/// Many small payloads over several 4 MiB pages (~8 MB), and a few large ones.
 #[rstest]
-#[case(50000, 2)]
-#[case(20, 2000)]
+#[case(10_000, 2, 4 * 1024 * 1024)]
+#[case(20, 2000, DEFAULT_PAGE_SIZE_BYTES)]
 fn test_put_payload(
     #[case] num_payloads: u32,
     #[case] payload_size_factor: usize,
+    #[case] page_size_bytes: usize,
     #[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode,
 ) {
-    let (_dir, mut storage) = empty_storage_mode(mode);
+    let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
+    let config = CreateOptions {
+        page_size_bytes,
+        ..CreateOptions::DEFAULT
+    }
+    .into_config(mode == Mode::AppendOnly);
+    let mut storage: Blobstore<Payload> =
+        Blobstore::new(MmapFs, dir.path().to_path_buf(), config).unwrap();
 
     let rng = &mut rand::make_rng::<rand::rngs::SmallRng>();
 
