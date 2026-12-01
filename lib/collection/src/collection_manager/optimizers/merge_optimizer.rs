@@ -141,6 +141,80 @@ mod tests {
         assert_eq!(check_result.len(), 3);
     }
 
+    /// Plan merges for segments of the given sizes (KiB == vectors at dim 256).
+    fn plan_sizes(sizes: &[usize], max_segment_size_kb: usize) -> Vec<Vec<usize>> {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
+        let dim = 256;
+        let mut holder = SegmentHolder::default();
+        let mut id_to_size = HashMap::new();
+        for &size in sizes {
+            let id = holder.add_new(random_segment(dir.path(), 100, size as u64, dim));
+            id_to_size.insert(id, size);
+        }
+        let mut merge_optimizer = get_merge_optimizer(dir.path(), temp_dir.path(), dim, None);
+        merge_optimizer.set_default_segments_number_for_test(1);
+        merge_optimizer
+            .threshold_config_mut_for_test()
+            .max_segment_size_kb = max_segment_size_kb;
+        let locked_holder = LockedSegmentHolder::new(holder);
+        merge_optimizer
+            .plan_optimizations_for_test(&locked_holder)
+            .into_iter()
+            .map(|batch| batch.iter().map(|id| id_to_size[id]).sorted().collect())
+            .collect()
+    }
+
+    #[test]
+    fn test_merge_does_not_pad_small_segments_with_a_large_one() {
+        // Indexing threshold is 50 KiB: two fresh segments must not drag a
+        // 900 KiB segment into the batch (it would be rewritten to absorb 9 KiB).
+        assert_eq!(plan_sizes(&[2, 7, 900], 2000), Vec::<Vec<usize>>::new());
+        // Small segments still merge among themselves (batch below the floor) ...
+        assert_eq!(plan_sizes(&[2, 7, 30, 900], 2000), vec![vec![2, 7, 30]]);
+        // ... and similar-size large segments still merge.
+        assert_eq!(
+            plan_sizes(&[300, 400, 450], 2000),
+            vec![vec![300, 400, 450]]
+        );
+        // The share is checked on the whole batch, not per added segment:
+        // [100, 250] alone is 71%, but in [100, 250, 300] no input is above 46%.
+        assert_eq!(
+            plan_sizes(&[100, 250, 300], 2000),
+            vec![vec![100, 250, 300]]
+        );
+        // 800 is 73% of [100, 200, 800]; [100, 200] alone is held.
+        assert_eq!(plan_sizes(&[100, 200, 800], 2000), Vec::<Vec<usize>>::new());
+        // A small segment is absorbed when the batch stays balanced.
+        assert_eq!(plan_sizes(&[2, 300, 310], 2000), vec![vec![2, 300, 310]]);
+        assert_eq!(
+            plan_sizes(&[2, 300, 300, 300, 300, 300, 300, 300], 2000),
+            vec![vec![2, 300, 300, 300, 300, 300, 300]]
+        );
+        // A held pair is planned together with a later pair, past a skip.
+        assert_eq!(
+            plan_sizes(&[2, 7, 120, 990, 995], 2000),
+            vec![vec![2, 7], vec![990, 995]]
+        );
+    }
+
+    #[test]
+    fn test_merge_does_not_pair_an_empty_segment_with_one_other() {
+        // Merging an empty appendable segment with one other segment rewrites
+        // that segment and creates a new empty appendable one, so the same
+        // merge would be planned forever. It must not count as a batch, even
+        // below the floor.
+        assert_eq!(
+            plan_sizes(&[0, 30, 990, 995], 2000),
+            Vec::<Vec<usize>>::new()
+        );
+        // With two non-empty small segments it is a real merge.
+        assert_eq!(
+            plan_sizes(&[0, 10, 30, 990, 995], 2000),
+            vec![vec![0, 10, 30], vec![990, 995]]
+        );
+    }
+
     #[test]
     fn test_merge_optimizer() {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();

@@ -15,7 +15,10 @@ use segment::types::{
 };
 
 pub const TEMP_SEGMENTS_PATH: &str = "temp_segments";
-pub const DEFAULT_MAX_SEGMENT_PER_CPU_KB: usize = 256_000;
+/// 30% above the former 256 MB: the merge optimizer won't merge a segment that
+/// would be more than 70% of the result, so segments stop growing at about 70%
+/// of the cap. With this margin they end near the former default.
+pub const DEFAULT_MAX_SEGMENT_PER_CPU_KB: usize = 332_800;
 pub const DEFAULT_INDEXING_THRESHOLD_KB: usize = 10_000;
 pub const DEFAULT_DELETED_THRESHOLD: f64 = 0.2;
 pub const DEFAULT_VACUUM_MIN_VECTOR_NUMBER: usize = 1000;
