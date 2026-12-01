@@ -20,6 +20,8 @@
 //! Every state is also timed under a payload filter on an integer `bucket`
 //! (point id modulo 100), letting 1% and 50% of the points through, and under
 //! an id filter letting 0.01% through, the shape of a rescore of a prefetch.
+//! One more filter adds an unindexed `shade` to the 1% bucket, letting a tenth
+//! of it through: checking `shade` reads the payload of each point it checks.
 //!
 //! `BM25_TEXT_DOCS` overrides the document count, 200k by default like the
 //! sparse baseline, so the two report the same corpus.
@@ -65,6 +67,8 @@ use tokio::sync::RwLock;
 const TEXT_FIELD: &str = "text";
 const BUCKET_FIELD: &str = "bucket";
 const BUCKETS: u64 = 100;
+/// Not indexed: point id divided by `BUCKETS`, modulo 10.
+const SHADE_FIELD: &str = "shade";
 const DEFAULT_POINT_COUNT: usize = 200_000;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const VECTOR_DIM: usize = 4;
@@ -106,6 +110,7 @@ fn corpus_points(documents: &[Vec<String>]) -> Vec<PointStructPersisted> {
             payload: Some(payload_json! {
                 TEXT_FIELD: tokens.join(" "),
                 BUCKET_FIELD: id as u64 % BUCKETS,
+                SHADE_FIELD: id as u64 / BUCKETS % 10,
             }),
         })
         .collect()
@@ -430,6 +435,16 @@ fn bm25_text_bench(c: &mut Criterion) {
             Filter::new_must(Condition::Field(FieldCondition::new_match(
                 bucket.clone(),
                 0.into(),
+            ))),
+        ),
+        (
+            "filter-1pct-unindexed",
+            Filter::new_must(Condition::Field(FieldCondition::new_match(
+                bucket.clone(),
+                0.into(),
+            )))
+            .merge_owned(Filter::new_must(Condition::Field(
+                FieldCondition::new_match(SHADE_FIELD.parse().unwrap(), 0.into()),
             ))),
         ),
         (
