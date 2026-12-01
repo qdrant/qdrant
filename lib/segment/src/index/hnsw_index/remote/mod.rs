@@ -6,13 +6,14 @@
 //! The server exposes the registry to the indexer over internal gRPC.
 //!
 //! Indexer side: [`executor`] rebuilds a storage from what it reads and runs the same graph
-//! builders as core. [`loopback`] wires both sides in-process, for tests and debugging.
+//! builders as core. `loopback` wires both sides in-process, for tests (`testing` feature).
 //!
 //! `lib/segment` has no gRPC: the server registers the transport as a [`RemoteIndexer`].
 
 pub mod blocks;
 pub mod executor;
 pub mod layout;
+#[cfg(feature = "testing")]
 pub mod loopback;
 pub mod metrics;
 pub mod registry;
@@ -87,7 +88,7 @@ pub struct TaskSubmission {
 }
 
 /// Hands tasks to the indexing service. Implemented by the server (gRPC `SubmitTask`, to an
-/// indexer or a queue implementing it) and by [`loopback::LoopbackIndexer`].
+/// indexer or a queue implementing it) and, in tests, by `loopback::LoopbackIndexer`.
 pub trait RemoteIndexer: Send + Sync {
     fn config(&self) -> &RemoteIndexingConfig;
 
