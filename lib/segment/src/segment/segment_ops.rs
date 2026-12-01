@@ -11,6 +11,7 @@ use common::tar_unpack::tar_unpack_file;
 use common::types::{DeferredBehavior, PointOffsetType};
 use fs_err as fs;
 
+use super::snapshot_validation::validate_restored_segment;
 use super::{
     DEPRECATED_PAYLOAD_ROCKSDB_BACKUP_PATH, DEPRECATED_ROCKSDB_BACKUP_PATH, SEGMENT_STATE_FILE,
     SNAPSHOT_FILES_PATH, SNAPSHOT_PATH, Segment,
@@ -740,6 +741,8 @@ impl Segment {
     /// Unpacks and restores the segment snapshot in-place. The original
     /// snapshot is destroyed in the process.
     ///
+    /// A snapshot is untrusted, so the restored segment is validated before it may be loaded.
+    ///
     /// Both of the following calls would result in a directory
     /// `foo/bar/segment-id/` with the segment data:
     ///
@@ -965,13 +968,14 @@ fn restore_snapshot_in_place(snapshot_path: &Path) -> OperationResult<()> {
         }
     };
 
-    if !is_tar {
+    let segment_path = if !is_tar {
         log::debug!(
             "Extracting segment {} from {:?} snapshot",
             segment_id,
             SnapshotFormat::Streamable
         );
         unpack_snapshot(snapshot_path)?;
+        snapshot_path.to_path_buf()
     } else {
         let segment_path = segments_dir.join(segment_id);
         tar_unpack_file(snapshot_path, &segment_path)?;
@@ -996,7 +1000,11 @@ fn restore_snapshot_in_place(snapshot_path: &Path) -> OperationResult<()> {
         }
 
         fs::remove_file(snapshot_path)?;
-    }
+        segment_path
+    };
+
+    // A snapshot is untrusted, check it before the segment can be loaded
+    validate_restored_segment(&segment_path)?;
 
     Ok(())
 }
