@@ -74,18 +74,14 @@ impl PrefixTokenizer {
 
             // Byte offsets where the ngrams of `min_ngram`, `min_ngram + 1`, ... chars end
             let mut ngram_ends = word_cow.char_indices().map(|(i, _)| i).skip(min_ngram);
-            let mut whole_word = false;
             for _ in min_ngram..=max_ngram {
                 match ngram_ends.next() {
                     Some(end) => callback(truncate_cow_ref(&word_cow, end)),
                     None => {
-                        whole_word = true;
+                        callback(word_cow);
                         break;
                     }
                 }
-            }
-            if whole_word {
-                callback(word_cow);
             }
         });
     }
