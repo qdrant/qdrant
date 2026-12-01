@@ -15,7 +15,6 @@ use schemars::JsonSchema;
 use segment::json_path::JsonPath;
 use segment::types::{Filter, PayloadFieldSchema, PayloadKeyType, StrictModeConfig};
 use serde::{Deserialize, Serialize};
-use serde_with::DurationSeconds;
 use shard::operations::payload_ops::*;
 use shard::operations::*;
 use storage::content_manager::collection_meta_ops::*;
@@ -32,15 +31,15 @@ use crate::common::inference::update_requests::*;
 use crate::common::strict_mode::*;
 use crate::common::validate_vectors::validate_vector_dimensions;
 
-#[serde_with::serde_as]
 #[derive(Copy, Clone, Debug, Deserialize, Serialize, Validate)]
 pub struct UpdateParams {
     #[serde(default)]
     pub wait: bool,
     #[serde(default)]
     pub ordering: WriteOrdering,
-    #[serde_as(as = "Option<DurationSeconds<String>>")]
-    pub timeout: Option<Duration>,
+    #[serde(default)]
+    #[validate(range(min = 1))]
+    pub timeout: Option<u64>,
 }
 
 impl UpdateParams {
@@ -49,17 +48,27 @@ impl UpdateParams {
         ordering: Option<api::grpc::qdrant::WriteOrdering>,
         timeout: Option<u64>,
     ) -> tonic::Result<Self> {
+        if timeout == Some(0) {
+            return Err(tonic::Status::invalid_argument(
+                "timeout must be 1 or larger",
+            ));
+        }
+
         let params = Self {
             wait: wait.unwrap_or(false),
             ordering: write_ordering_from_proto(ordering)?,
-            timeout: timeout.map(Duration::from_secs),
+            timeout,
         };
 
         Ok(params)
     }
 
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        self.timeout.map(Duration::from_secs)
+    }
+
     pub(crate) fn timeout_as_secs(&self) -> Option<usize> {
-        self.timeout.map(|timeout| timeout.as_secs() as usize)
+        self.timeout.map(|timeout| timeout as usize)
     }
 }
 
@@ -1016,7 +1025,7 @@ pub async fn do_create_index(
 
     // TODO: Is `submit_collection_meta_op` cancel-safe!? Should be, I think?.. 🤔
     dispatcher
-        .submit_collection_meta_op(consensus_op, auth, params.timeout)
+        .submit_collection_meta_op(consensus_op, auth, params.timeout())
         .await?;
 
     do_create_index_internal(
@@ -1133,7 +1142,7 @@ pub async fn do_delete_index(
             consensus_op,
             auth,
             // Use per-request timeout from params if provided
-            params.timeout,
+            params.timeout(),
         )
         .await?;
 
@@ -1207,7 +1216,7 @@ pub async fn do_create_vector_name(
         .submit_collection_meta_op(
             CollectionMetaOperations::CreateNamedVector(consensus_op),
             auth,
-            params.timeout,
+            params.timeout(),
         )
         .await?;
 
@@ -1271,7 +1280,7 @@ pub async fn do_delete_vector_name(
         .submit_collection_meta_op(
             CollectionMetaOperations::DeleteNamedVector(consensus_op),
             auth,
-            params.timeout,
+            params.timeout(),
         )
         .await?;
 
@@ -1316,15 +1325,13 @@ pub async fn update(
         wait_override,
     } = internal_params;
 
-    let UpdateParams {
-        wait,
-        ordering,
-        timeout,
-    } = params;
+    let UpdateParams { wait, ordering, .. } = params;
 
     // Default missing timeout to the inter-node update timeout so REST/gRPC
     // user requests can't wait indefinitely on a vanished client.
-    let timeout = timeout.or_else(|| Some(toc.get_channel_service().request_timeout()));
+    let timeout = params
+        .timeout()
+        .or_else(|| Some(toc.get_channel_service().request_timeout()));
 
     // Use wait_override if present, otherwise fall back to the wait boolean
     let wait =
