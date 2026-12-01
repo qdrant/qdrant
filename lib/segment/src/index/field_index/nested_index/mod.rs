@@ -50,6 +50,7 @@ use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::MultiValue;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
+use crate::index::FilterCandidates;
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params, ListFilteredPoints};
 use crate::index::payload_config::{FullPayloadIndexType, PayloadIndexType};
@@ -648,17 +649,28 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         let list_elements;
         let filtered_elements = match accept.filtered_points() {
             Some(list_points) => {
-                list_elements =
-                    move |budget: usize| -> OperationResult<Option<Vec<ElementOffsetType>>> {
-                        let Some(points) = list_points(budget)? else {
-                            return Ok(None);
-                        };
+                // The elements of the listed points, which stay matches or candidates as their
+                // points were: the filter is checked on an element's point.
+                list_elements = move |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+                    let Some(candidates) = list_points(budget)? else {
+                        return Ok(None);
+                    };
+                    let elements_of = |points: Vec<PointOffsetType>| {
                         let elements: Vec<ElementOffsetType> = points
                             .iter()
                             .flat_map(|&point| map.point_elements(point))
                             .collect();
-                        Ok((elements.len() <= budget).then_some(elements))
+                        (elements.len() <= budget).then_some(elements)
                     };
+                    Ok(match candidates {
+                        FilterCandidates::Matches(points) => {
+                            elements_of(points).map(FilterCandidates::Matches)
+                        }
+                        FilterCandidates::Superset(points) => {
+                            elements_of(points).map(FilterCandidates::Superset)
+                        }
+                    })
+                };
                 Some(&list_elements as ListFilteredPoints)
             }
             None => None,

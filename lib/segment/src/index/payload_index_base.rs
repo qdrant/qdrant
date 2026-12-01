@@ -32,6 +32,16 @@ pub enum BuildIndexResult {
     IncompatibleSchema,
 }
 
+/// The points a filter's primary clauses select, deduplicated and visible, read from the
+/// field indexes alone: no candidate has been checked against the filter yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterCandidates {
+    /// The primary clauses are the whole filter: these are exactly its matches.
+    Matches(Vec<PointOffsetType>),
+    /// The filter has more conditions: a candidate still has to be checked against it.
+    Superset(Vec<PointOffsetType>),
+}
+
 /// Read-only trait for payload index.
 ///
 /// Defines all read operations on the payload index. Search and retrieval logic
@@ -175,6 +185,17 @@ pub trait PayloadIndexRead {
         deferred_behavior: DeferredBehavior,
         first: Option<usize>,
     ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a>;
+
+    /// The candidates of the filter's primary clauses, without checking any of them against
+    /// the rest of the filter, which can read the payload of every candidate. `None` when
+    /// there are no primary clauses, or one of them has no index to read it from.
+    fn filter_candidates(
+        &self,
+        filter: &Filter,
+        query_cardinality: &CardinalityEstimation,
+        is_stopped: &AtomicBool,
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<Option<FilterCandidates>>;
 
     /// Iterate conditions for payload blocks with minimum size of `threshold`
     /// Required for building HNSW index
