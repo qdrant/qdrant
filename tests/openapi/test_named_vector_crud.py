@@ -320,6 +320,83 @@ def _run_delete_recreate_scroll(wait_for_indexing: bool):
     )
 
 
+def test_add_multivector_to_indexed_collection():
+    """
+    Add a multivector to a collection whose segments are already indexed, set it on existing points,
+    and let the optimizer merge old and new segments: the collection must turn green again.
+    """
+    coll = "test_named_vec_add_multi"
+    dim, multi_dim, num_points = 8, 4, 300
+
+    request_with_validation(
+        api='/collections/{collection_name}',
+        method="DELETE",
+        path_params={'collection_name': coll},
+    )
+    response = request_with_validation(
+        api='/collections/{collection_name}',
+        method="PUT",
+        path_params={'collection_name': coll},
+        body={
+            "vectors": {"dense": {"size": dim, "distance": "Cosine"}},
+            # Vacuum rebuilds the old segments once half their points move out.
+            "optimizers_config": {"indexing_threshold": 1, "default_segment_number": 2, "vacuum_min_vector_number": 100},
+        },
+    )
+    assert response.ok
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': coll},
+        query_params={'wait': 'true'},
+        body={"points": [
+            {"id": i, "vector": {"dense": [float(i * x % 97) / 100 for x in range(dim)]}}
+            for i in range(num_points)
+        ]},
+    )
+    assert response.ok
+    wait_collection_green(coll)
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/vectors/{vector_name}',
+        method="PUT",
+        path_params={'collection_name': coll, 'vector_name': 'multi'},
+        query_params={'wait': 'true'},
+        body={"dense": {"size": multi_dim, "distance": "Cosine", "multivector_config": {"comparator": "max_sim"}}},
+    )
+    assert response.ok
+
+    # Setting it on existing points moves them out of the indexed segments, which the optimizer then rebuilds.
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': coll},
+        query_params={'wait': 'true'},
+        body={"points": [
+            {"id": i, "vector": {"multi": [[float((i + j) * x % 31) / 100 for x in range(multi_dim)] for j in range(2)]}}
+            for i in range(0, num_points, 2)
+        ]},
+    )
+    assert response.ok
+    wait_collection_green(coll)
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/query',
+        method="POST",
+        path_params={'collection_name': coll},
+        body={"query": [[0.1] * multi_dim, [0.2] * multi_dim], "using": "multi", "limit": 5},
+    )
+    assert response.ok
+    assert len(response.json()['result']['points']) == 5
+
+    request_with_validation(
+        api='/collections/{collection_name}',
+        method="DELETE",
+        path_params={'collection_name': coll},
+    )
+
+
 def wait_collection_green(collection_name, timeout=30):
     """Poll collection status until optimizer is idle."""
     start = time.time()
