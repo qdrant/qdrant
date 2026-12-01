@@ -248,6 +248,8 @@ impl Validate for Batch {
 
 impl Validate for PointVectors {
     fn validate(&self) -> Result<(), ValidationErrors> {
+        self.vector.validate()?;
+
         if self.vector.is_empty() {
             let mut err = ValidationError::new("length");
             err.message = Some(Cow::from("must specify vectors to update for point"));
@@ -256,7 +258,7 @@ impl Validate for PointVectors {
             errors.add("vector", err);
             Err(errors)
         } else {
-            self.vector.validate()
+            Ok(())
         }
     }
 }
@@ -305,6 +307,7 @@ pub fn validate_relevance_feedback_input(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{UpdateVectors, VectorStruct};
     use super::*;
 
     fn formula_query_with_defaults(defaults: serde_json::Value) -> FormulaQuery {
@@ -341,5 +344,46 @@ mod tests {
         }));
 
         assert!(query.validate().is_ok());
+    }
+
+    #[test]
+    fn update_vectors_rejects_empty_dense_vector() {
+        let empty = UpdateVectors {
+            points: vec![PointVectors {
+                id: 1.into(),
+                vector: VectorStruct::Single(vec![]),
+            }],
+            shard_key: None,
+            update_filter: None,
+        };
+        let error = empty.validate().unwrap_err().to_string();
+        assert!(error.contains("dense vector must not be empty"), "{error}");
+
+        let present = UpdateVectors {
+            points: vec![PointVectors {
+                id: 1.into(),
+                vector: VectorStruct::Single(vec![0.1, 0.2]),
+            }],
+            shard_key: None,
+            update_filter: None,
+        };
+        assert!(present.validate().is_ok());
+    }
+
+    #[test]
+    fn update_vectors_rejects_absent_vector_collection() {
+        let empty = UpdateVectors {
+            points: vec![PointVectors {
+                id: 1.into(),
+                vector: VectorStruct::Named(Default::default()),
+            }],
+            shard_key: None,
+            update_filter: None,
+        };
+        let error = empty.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("must specify vectors to update for point"),
+            "{error}"
+        );
     }
 }
