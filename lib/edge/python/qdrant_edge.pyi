@@ -635,11 +635,11 @@ class HnswIndexConfig:
             indexing_algorithm: Algorithm that builds the graph. Default: Auto.
             indexing_effort: Effort of graphs built by PiPNN. Default: Medium.
             build_datatype: Datatype the graph is built from; Float32 when unset. Turbo8 (a
-                    temporary copy on disk) and Int8 (temporary codes in RAM) build faster
+                    temporary copy on disk) and Int8 (temporary codes) build faster
                     from temporary vectors, while searches use the original ones. Only for
                     dense float32 vectors without quantization, and Turbo8 not with
-                    Manhattan distance; may be slower below about 200 dimensions or on CPUs
-                    without AVX-512 VNNI.
+                    Manhattan distance; may be slower below about 200 dimensions, and the
+                    speedup depends on the CPU.
         """
         ...
 

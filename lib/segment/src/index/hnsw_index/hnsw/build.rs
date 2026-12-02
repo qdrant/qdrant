@@ -150,8 +150,31 @@ impl HNSWIndex {
             quantized_vectors_ref.as_ref(),
             &progress,
         );
-        // Remote and GPU builds use the segment's own vectors
-        let build_vectors = if remote.is_none() && gpu_device.is_none() {
+
+        let old_index = old_indices
+            .iter()
+            .filter_map(|old_index| {
+                OldIndexCandidate::evaluate(
+                    &feature_flags,
+                    old_index,
+                    &config,
+                    hnsw_global_config,
+                    &vector_storage_ref,
+                    &quantized_vectors_ref,
+                    id_tracker_ref.deref(),
+                )
+            })
+            .max_by_key(|old_index| old_index.valid_points)
+            .map(|old_index| old_index.reuse(total_vector_count));
+
+        // Remote and GPU builds use the segment's own vectors, and so does healing: it keeps most
+        // of an old graph and must not encode every vector for the points it inserts. A build
+        // that links nothing needs no vectors at all.
+        let prepare_build_vectors = remote.is_none()
+            && gpu_device.is_none()
+            && old_index.is_none()
+            && (ctx.has_main_graph() || !payload_block_fields.is_empty());
+        let build_vectors = if prepare_build_vectors {
             BuildVectors::prepare(
                 hnsw_config.build_datatype,
                 path,
@@ -180,22 +203,6 @@ impl HNSWIndex {
                 .collect::<Vec<_>>();
             (progress_additional_links, fields)
         });
-
-        let old_index = old_indices
-            .iter()
-            .filter_map(|old_index| {
-                OldIndexCandidate::evaluate(
-                    &feature_flags,
-                    old_index,
-                    &config,
-                    hnsw_global_config,
-                    &vector_storage_ref,
-                    &quantized_vectors_ref,
-                    id_tracker_ref.deref(),
-                )
-            })
-            .max_by_key(|old_index| old_index.valid_points)
-            .map(|old_index| old_index.reuse(total_vector_count));
 
         debug!(
             "building HNSW for {total_vector_count} vectors with {} CPUs",

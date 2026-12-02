@@ -820,12 +820,12 @@ pub struct HnswConfigDiff {
     pub indexing_effort: ::core::option::Option<i32>,
     /// Datatype the graph is built from: `Float32` (default), `Turbo8` or `Int8`.
     /// `Turbo8` builds from a temporary Turbo8 copy of the vectors on disk (about a quarter of
-    /// their size), `Int8` from a temporary int8 scalar quantization in RAM (about one byte per
+    /// their size), `Int8` from a temporary int8 scalar quantization (about one byte per
     /// dimension and vector). Both are deleted after the build; searches always use the
     /// original vectors. Applies only to dense `Float32` vectors without quantization, and not
     /// to GPU indexing or to `Turbo8` with `Manhattan` distance; ignored otherwise.
-    /// Builds faster for vectors with about 200 dimensions or more, but may be slower for fewer
-    /// dimensions or on CPUs without AVX-512 VNNI. `Int8` builds the graph faster than `Turbo8`,
+    /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
+    /// CPU, but may be slower for fewer dimensions. `Int8` builds the graph faster than `Turbo8`,
     /// with slightly lower recall.
     #[prost(enumeration = "HnswBuildDatatype", optional, tag = "11")]
     pub build_datatype: ::core::option::Option<i32>,

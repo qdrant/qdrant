@@ -17,10 +17,13 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::{Builder, TempDir};
 
-use super::test_pipnn_build::{ANY_SIZE, DIM, NEVER, graph_links, make_segment, recall};
+use super::test_pipnn_build::{
+    ANY_SIZE, DIM, NEVER, POINTS, graph_links, make_segment, make_segment_of, recall,
+};
 use crate::common::operation_error::OperationResult;
 use crate::data_types::vectors::DEFAULT_VECTOR_NAME;
 use crate::entry::entry_point::NonAppendableSegmentEntry as _;
+use crate::index::VectorIndexEnum;
 use crate::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs, with_pipnn_min_points};
 use crate::segment::Segment;
 use crate::segment_constructor::VectorIndexBuildArgs;
@@ -44,6 +47,27 @@ fn build(
     min_points: usize,
     stopped: &AtomicBool,
 ) -> (TempDir, OperationResult<HNSWIndex>) {
+    build_with(
+        segment,
+        quantized,
+        build_datatype,
+        min_points,
+        stopped,
+        &[],
+        4,
+    )
+}
+
+/// As [`build`], on `threads` threads, healing one of `old_indices` if one qualifies.
+fn build_with(
+    segment: &Segment,
+    quantized: &SharedQuantized,
+    build_datatype: Option<HnswBuildDatatype>,
+    min_points: usize,
+    stopped: &AtomicBool,
+    old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
+    threads: usize,
+) -> (TempDir, OperationResult<HNSWIndex>) {
     let parent = Builder::new().prefix("build_datatype").tempdir().unwrap();
     let path = parent.path().join("index");
     let hnsw_config = HnswConfig {
@@ -52,7 +76,7 @@ fn build(
         ef_construct: Some(100),
         // In KB: about 160 vectors of dimension 16, so that searches use the graph
         full_scan_threshold: 10,
-        max_indexing_threads: 4,
+        max_indexing_threads: threads,
         on_disk: Some(false),
         ..HnswConfig::default()
     };
@@ -70,8 +94,8 @@ fn build(
                 hnsw_config,
             },
             VectorIndexBuildArgs {
-                permit: Arc::new(ResourcePermit::dummy(4)),
-                old_indices: &[],
+                permit: Arc::new(ResourcePermit::dummy(threads as u32)),
+                old_indices,
                 gpu_device: None,
                 rng: &mut rng,
                 stopped,
@@ -171,6 +195,43 @@ fn ignored_with_quantization() {
     let (_float32_parent, float32) = build(&segment, &quantized, None, ANY_SIZE, &no_stop);
     assert!(only_index_left(&parent));
     assert!(graph_links(&turbo8.unwrap()) == graph_links(&float32.unwrap()));
+}
+
+/// Healing builds from the segment's own vectors: it keeps most of an old graph, and must not
+/// encode every vector for the points it inserts. On one thread healing is deterministic, so
+/// the graph healed with `turbo8` is the float32 one.
+#[test]
+fn healing_ignores_build_datatype() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    // The old graph has the first 5/6 of the points; healing inserts the rest
+    let old_segment = make_segment_of(
+        &dir.path().join("old"),
+        Distance::Cosine,
+        42,
+        POINTS * 5 / 6,
+    );
+    let segment = make_segment(&dir.path().join("new"), Distance::Cosine, 42);
+    let none = SharedQuantized::default();
+    let no_stop = AtomicBool::new(false);
+    let (_old_parent, old) = build(&old_segment, &none, None, NEVER, &no_stop);
+    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
+        old.unwrap(),
+    )))];
+
+    let heal = |build_datatype| {
+        let (_parent, index) = build_with(
+            &segment,
+            &none,
+            Some(build_datatype),
+            NEVER,
+            &no_stop,
+            &old_indices,
+            1,
+        );
+        graph_links(&index.unwrap())
+    };
+    assert!(heal(HnswBuildDatatype::Turbo8) == heal(HnswBuildDatatype::Float32));
 }
 
 /// Deleted points get no links and nobody links to them.
