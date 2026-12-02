@@ -9,6 +9,8 @@ use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
 use rstest::rstest;
 use segment::types::Distance;
+use shard::files::lineage_path;
+use shard::lineage::LineageKind;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -432,6 +434,52 @@ async fn test_restored_shard_makes_deferred_points_visible_without_writes() {
     target_replica_set.stop_gracefully().await;
 }
 
+/// Full snapshot recovery starts a new lineage: the restored replica numbers its updates
+/// separately from the one the snapshot came from. Even a lineage file inside the snapshot
+/// must not be taken over. Updates keep the lineage. Restarts are covered in
+/// `crate::tests::shard_lineage`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_full_snapshot_recovery_starts_new_lineage() {
+    let _scope = ambient::async_test_guard();
+
+    // The source shard directory has a lineage file, like a snapshot that carries one would
+    let (_snapshot_dir, replica_path) = new_shard_snapshot().await;
+    let source_lineage = *ShardLineage::load_or_create(&replica_path).unwrap().read();
+    assert!(lineage_path(&replica_path).exists());
+
+    let target_collection_dir = Builder::new()
+        .prefix("lineage-restore-target")
+        .tempdir()
+        .unwrap();
+    let target_replica_set =
+        new_shard_replica_set(&target_collection_dir, TEST_TARGET_SHARD_ID).await;
+    let built_lineage = local_lineage(&target_replica_set).await;
+
+    // Updates go through the shard's own WAL and keep the lineage
+    upsert_point(&target_replica_set, 1).await;
+    assert_eq!(local_lineage(&target_replica_set).await, built_lineage);
+
+    let restored = target_replica_set
+        .restore_local_replica_from(
+            &replica_path,
+            RecoveryType::Full,
+            target_collection_dir.path(),
+            cancel::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(restored, "the shard snapshot should have been restored");
+
+    let restored_lineage = local_lineage(&target_replica_set).await;
+    assert_eq!(restored_lineage.kind, LineageKind::Own);
+    assert_ne!(restored_lineage.id, built_lineage.id);
+    assert_ne!(restored_lineage.id, source_lineage.id);
+
+    upsert_point(&target_replica_set, 2).await;
+    assert_eq!(local_lineage(&target_replica_set).await, restored_lineage);
+    target_replica_set.stop_gracefully().await;
+}
+
 /// Build a valid unpacked shard snapshot to recover from.
 ///
 /// Returns the temp dir - which the caller must keep alive - and the replica path
@@ -453,6 +501,14 @@ async fn new_shard_snapshot() -> (TempDir, std::path::PathBuf) {
     );
 
     (collection_dir, replica_path)
+}
+
+async fn local_lineage(replica_set: &ShardReplicaSet) -> ShardLineage {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.lineage(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
 }
 
 async fn upsert_point(replica_set: &ShardReplicaSet, id: u64) {
