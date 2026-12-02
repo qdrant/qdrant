@@ -19,7 +19,7 @@ use crate::read_only::tests::{
     test_config,
 };
 use crate::{
-    EdgeConfig, EdgeOptimizersConfig, EdgeShard, PayloadIndexOutcome, UnlistedFiles,
+    EdgeConfig, EdgeOptimizersConfig, EdgeShard, PayloadIndexOutcome, UnlistedFiles, UnpublishFor,
     UnpublishOutcome, UpdateOnlyEdgeShard,
 };
 
@@ -241,7 +241,9 @@ fn another_schema_replaces_the_index_after_unpublish() {
     let follower = open_follower(dir.path());
 
     let text = schema(PayloadSchemaType::Text);
-    let (writer, unpublished) = writer.unpublish_payload_index(&tag(), Some(&text)).unwrap();
+    let (writer, unpublished) = writer
+        .unpublish_payload_index(&tag(), UnpublishFor::Replace(&text))
+        .unwrap();
     assert_eq!(unpublished.changed, segments);
     assert_eq!(unpublished.unlisted_files, UnlistedFiles::Present);
     assert_eq!(
@@ -284,7 +286,9 @@ fn delete_removes_the_index_and_writes_do_not_bring_it_back() {
     let follower = open_follower(dir.path());
     assert_eq!(tag_facet_total(&follower), LIVE + 2);
 
-    let (writer, unpublished) = writer.unpublish_payload_index(&tag(), None).unwrap();
+    let (writer, unpublished) = writer
+        .unpublish_payload_index(&tag(), UnpublishFor::Delete)
+        .unwrap();
     assert_eq!(unpublished.changed, segments);
     assert!(recorded(dir.path()).iter().all(Option::is_none));
     follower.live_reload().unwrap();
@@ -312,7 +316,9 @@ fn unpublish_keeps_the_files_a_loaded_follower_reads() {
     let (writer, _) = create(writer, dir.path(), PayloadSchemaType::Keyword);
     let follower = open_follower(dir.path());
 
-    let (writer, unpublished) = writer.unpublish_payload_index(&tag(), None).unwrap();
+    let (writer, unpublished) = writer
+        .unpublish_payload_index(&tag(), UnpublishFor::Delete)
+        .unwrap();
     assert_eq!(unpublished.changed, segments);
     assert_eq!(unpublished.unlisted_files, UnlistedFiles::Present);
     assert!(recorded(dir.path()).iter().all(Option::is_none));
@@ -323,7 +329,9 @@ fn unpublish_keeps_the_files_a_loaded_follower_reads() {
     );
 
     // A retry after a crash finds nothing to unpublish but still reports the files.
-    let (writer, retried) = writer.unpublish_payload_index(&tag(), None).unwrap();
+    let (writer, retried) = writer
+        .unpublish_payload_index(&tag(), UnpublishFor::Delete)
+        .unwrap();
     assert_eq!(
         retried,
         UnpublishOutcome {
@@ -334,7 +342,9 @@ fn unpublish_keeps_the_files_a_loaded_follower_reads() {
 
     follower.live_reload().unwrap();
     let (writer, _) = writer.delete_payload_index(&tag(), || false).unwrap();
-    let (_writer, after) = writer.unpublish_payload_index(&tag(), None).unwrap();
+    let (_writer, after) = writer
+        .unpublish_payload_index(&tag(), UnpublishFor::Delete)
+        .unwrap();
     assert_eq!(after.unlisted_files, UnlistedFiles::Absent);
 }
 
@@ -354,7 +364,9 @@ fn a_yielded_delete_is_finished_by_the_next() {
     let writer = UpdateOnlyEdgeShard::open_mmap(dir.path()).unwrap();
     let segments = writer.segments_count();
     let (writer, _) = create(writer, dir.path(), PayloadSchemaType::Keyword);
-    let (writer, _) = writer.unpublish_payload_index(&tag(), None).unwrap();
+    let (writer, _) = writer
+        .unpublish_payload_index(&tag(), UnpublishFor::Delete)
+        .unwrap();
 
     let (writer, first) = writer.delete_payload_index(&tag(), || true).unwrap();
     assert_eq!((first.changed, first.remaining), (1, segments - 1));
@@ -392,7 +404,7 @@ fn unpublish_keeps_an_index_of_the_kept_schema() {
 
     let keyword = schema(PayloadSchemaType::Keyword);
     let (_writer, unpublished) = writer
-        .unpublish_payload_index(&tag(), Some(&keyword))
+        .unpublish_payload_index(&tag(), UnpublishFor::Replace(&keyword))
         .unwrap();
     assert_eq!(
         unpublished,

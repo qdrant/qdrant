@@ -44,6 +44,16 @@ pub struct UnpublishOutcome {
     pub unlisted_files: UnlistedFiles,
 }
 
+/// Why a field's index is unpublished, which decides what gets unpublished.
+#[derive(Clone, Copy, Debug)]
+pub enum UnpublishFor<'a> {
+    /// Before [`UpdateOnlyEdgeShard::delete_payload_index`]: unpublishes the index of any schema.
+    Delete,
+    /// Before [`UpdateOnlyEdgeShard::create_payload_index`] with this schema: unpublishes only an
+    /// index of another schema, so segments already built with this one stay published.
+    Replace(&'a PayloadFieldSchema),
+}
+
 struct SegmentRef {
     uuid: Uuid,
     path: PathBuf,
@@ -54,7 +64,8 @@ impl<Fs> UpdateOnlyEdgeShard<Fs>
 where
     Fs: UniversalAppendFs + UniversalWriteFsAsync,
 {
-    /// Refuses an index of another schema, which [`Self::unpublish_payload_index`] drops first.
+    /// Refuses an index of another schema, which [`Self::unpublish_payload_index`] with
+    /// [`UnpublishFor::Replace`] drops first.
     /// `temp_path` is local scratch for the build; an error loses the writer. `should_yield` is
     /// asked after each segment changed, so a call progresses.
     pub fn create_payload_index(
@@ -105,12 +116,12 @@ where
         Ok((self, outcome))
     }
 
-    /// Drops `field` from every segment's config unless it has the `keep` schema, and keeps the
-    /// files, which followers read until they reload. An error loses the writer.
+    /// Drops `field` from every segment's config as `purpose` says, and keeps the files, which
+    /// followers read until they reload. An error loses the writer.
     pub fn unpublish_payload_index(
         mut self,
         field: &JsonPath,
-        keep: Option<&PayloadFieldSchema>,
+        purpose: UnpublishFor<'_>,
     ) -> OperationResult<(Self, UnpublishOutcome)> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let mut outcome = UnpublishOutcome {
@@ -123,7 +134,10 @@ where
             let unpublish = config
                 .indices
                 .get(field)
-                .is_some_and(|indexed| keep.is_none_or(|keep| indexed.schema != *keep));
+                .is_some_and(|indexed| match purpose {
+                    UnpublishFor::Delete => true,
+                    UnpublishFor::Replace(schema) => indexed.schema != *schema,
+                });
             if unpublish {
                 config.indices.remove(field);
                 self.close_writer(&segment);
