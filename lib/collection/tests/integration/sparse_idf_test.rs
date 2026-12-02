@@ -65,6 +65,7 @@ async fn sparse_idf_collection_fixture(path: &std::path::Path) -> Collection {
             SparseVectorParams {
                 index: None,
                 modifier: Some(Modifier::Idf),
+                datatype: None,
             },
         )])),
         shard_number: NonZeroU32::new(1).unwrap(),

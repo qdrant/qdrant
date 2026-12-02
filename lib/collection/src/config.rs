@@ -680,9 +680,28 @@ impl CollectionParams {
         &mut self,
         update_vectors: &SparseVectorsConfig,
     ) -> CollectionResult<()> {
+        // Check every vector before changing any, so a rejected update leaves the config intact.
+        // Stored values can't be converted in place. Repeating the current datatype is
+        // accepted, so a full config can be sent back unchanged.
+        for (vector_name, update_params) in update_vectors.0.iter() {
+            // Read only, `_mut` for its missing-vector error
+            let current = self.get_sparse_vector_params_mut(vector_name)?.datatype;
+            if let Some(datatype) = update_params.datatype
+                && datatype != current.unwrap_or_default()
+            {
+                return Err(CollectionError::bad_input(format!(
+                    "Storage datatype of sparse vector `{vector_name}` can only be set at collection creation"
+                )));
+            }
+        }
+
         for (vector_name, update_params) in update_vectors.0.iter() {
             let sparse_vector_params = self.get_sparse_vector_params_mut(vector_name)?;
-            let SparseVectorParams { index, modifier } = update_params.clone();
+            let SparseVectorParams {
+                index,
+                modifier,
+                datatype: _, // checked above
+            } = update_params.clone();
 
             if let Some(modifier) = modifier {
                 sparse_vector_params.modifier = Some(modifier);
@@ -782,8 +801,7 @@ impl CollectionParams {
                             },
                             storage_type: params.storage_type(),
                             modifier: params.modifier,
-                            // Collections always store sparse vectors as float32 for now
-                            datatype: None,
+                            datatype: params.datatype.map(VectorStorageDatatype::from),
                         },
                     )
                 })

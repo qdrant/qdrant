@@ -234,7 +234,11 @@ pub fn build_segment_optimizer_config(
             config
                 .iter()
                 .map(|(name, params)| {
-                    let SparseVectorParams { index, modifier } = params;
+                    let SparseVectorParams {
+                        index,
+                        modifier,
+                        datatype,
+                    } = params;
 
                     (
                         name.clone(),
@@ -247,8 +251,7 @@ pub fn build_segment_optimizer_config(
                                 .map(VectorStorageDatatype::from),
                             storage_type: params.storage_type(),
                             modifier: *modifier,
-                            // Collections always store sparse vectors as float32 for now
-                            storage_datatype: None,
+                            storage_datatype: datatype.map(VectorStorageDatatype::from),
                         },
                     )
                 })
@@ -363,6 +366,7 @@ mod tests {
                 SparseVectorParams {
                     index: None,
                     modifier: None,
+                    datatype: None,
                 },
             )])),
             ..CollectionParams::empty()

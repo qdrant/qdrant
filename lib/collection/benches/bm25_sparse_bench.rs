@@ -208,6 +208,7 @@ fn shard_with(
                 // term frequencies are baked into the stored vectors and IDF is
                 // applied to the query at search time.
                 modifier: Some(Modifier::Idf),
+                datatype: None,
             },
         )])),
         ..CollectionParams::empty()

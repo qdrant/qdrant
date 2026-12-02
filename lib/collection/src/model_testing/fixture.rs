@@ -169,6 +169,7 @@ pub(super) async fn fixture(
                     SparseVectorParams {
                         index: None,
                         modifier: None,
+                        datatype: None,
                     },
                 );
             }

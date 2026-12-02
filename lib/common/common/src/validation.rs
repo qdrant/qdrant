@@ -94,6 +94,17 @@ pub fn sparse_turbo16_unsupported_error() -> ValidationError {
     err
 }
 
+/// Build the `ValidationError` for a sparse vector whose stored values are
+/// configured with `datatype`, which sparse vector storage doesn't support.
+/// Shared between REST and gRPC validators.
+pub fn sparse_storage_datatype_unsupported_error(datatype: &str) -> ValidationError {
+    let mut err = ValidationError::new("unsupported_sparse_storage_datatype");
+    err.message = Some(Cow::Owned(format!(
+        "sparse vectors can be stored only as `float32` or `float16`, not `{datatype}`"
+    )));
+    err
+}
+
 /// Validate that `value` is a non-empty string.
 pub fn validate_not_empty(value: &str) -> Result<(), ValidationError> {
     if value.is_empty() {

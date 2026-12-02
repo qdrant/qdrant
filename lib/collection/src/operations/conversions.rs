@@ -893,13 +893,18 @@ impl TryFrom<api::grpc::qdrant::SparseVectorParams> for SparseVectorParams {
                     // XXX: Invalid values silently converted to None
                     api::grpc::qdrant::Modifier::try_from(x).ok())
                 .map(Modifier::from),
+            datatype: None, // not in the gRPC API yet
         })
     }
 }
 
 impl From<SparseVectorParams> for api::grpc::qdrant::SparseVectorParams {
     fn from(sparse_vector_params: SparseVectorParams) -> Self {
-        let SparseVectorParams { index, modifier } = sparse_vector_params;
+        let SparseVectorParams {
+            index,
+            modifier,
+            datatype: _, // not in the gRPC API yet
+        } = sparse_vector_params;
         Self {
             index: index.map(|index_config| {
                 let SparseIndexParams {

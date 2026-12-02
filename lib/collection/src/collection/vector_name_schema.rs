@@ -139,6 +139,8 @@ fn sparse_config_to_params(config: &SparseVectorConfig) -> SparseVectorParams {
             datatype: Some(storage_datatype_to_collection(dt)),
         }),
         modifier: *modifier,
+        // Named sparse vectors added to an existing collection keep float32 storage
+        datatype: None,
     }
 }
 
@@ -236,8 +238,11 @@ fn sparse_schema_matches(existing: &SparseVectorParams, config: &SparseVectorCon
     let SparseVectorConfig { modifier, datatype } = config;
 
     let existing_datatype = existing.index.as_ref().and_then(|index| index.datatype);
+    // Compare with what creating the vector would store; unset means float32
+    let stored_as = |params: &SparseVectorParams| params.datatype.unwrap_or_default();
     existing.modifier == *modifier
         && existing_datatype == datatype.map(storage_datatype_to_collection)
+        && stored_as(existing) == stored_as(&sparse_config_to_params(config))
 }
 
 pub fn remove_vector_from_config(
