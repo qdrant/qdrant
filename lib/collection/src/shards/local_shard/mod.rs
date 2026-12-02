@@ -57,6 +57,7 @@ use segment::types::{
     SeqNumberType, StrictModeConfig,
 };
 use shard::files::{NEWEST_CLOCKS_PATH, OLDEST_CLOCKS_PATH, ShardDataFiles};
+use shard::lineage::ShardLineage;
 use shard::operations::CollectionUpdateOperations;
 use shard::operations::optimization::{OptimizationSegmentInfo, PendingOptimization};
 use shard::operations::point_ops::{PointInsertOperationsInternal, PointOperations};
@@ -154,11 +155,14 @@ pub struct LocalShard {
     /// Effective optimizer config, with any node-local `optimizers_overwrite` applied.
     /// Used everywhere the override must win over the persisted collection config.
     effective_optimizers_config: OptimizersConfig,
+
+    /// Lineage id of this shard's history of updates, persisted in the shard directory
+    lineage: SaveOnDisk<ShardLineage>,
 }
 
 /// Shard holds information about segments and WAL.
 impl LocalShard {
-    /// Moves `wal`, `segments` and `clocks` data from one path to another.
+    /// Moves `wal`, `segments`, `clocks` and `lineage` data from one path to another.
     pub async fn move_data(from: &Path, to: &Path) -> CollectionResult<()> {
         log::debug!(
             "Moving local shard from {} to {}",
@@ -176,6 +180,7 @@ impl LocalShard {
             newest_clocks_path: newest_clocks_path_from,
             oldest_clocks_path: oldest_clocks_path_from,
             applied_seq_path: applied_seq_path_from,
+            lineage_path: lineage_path_from,
         } = shard_data_files_from;
 
         let ShardDataFiles {
@@ -185,6 +190,7 @@ impl LocalShard {
             newest_clocks_path: newest_clocks_path_to,
             oldest_clocks_path: oldest_clocks_path_to,
             applied_seq_path: applied_seq_path_to,
+            lineage_path: lineage_path_to,
         } = shard_data_files_to;
 
         move_dir(wal_from, wal_to).await?;
@@ -204,6 +210,10 @@ impl LocalShard {
 
         if applied_seq_path_from.exists() {
             move_file(applied_seq_path_from, applied_seq_path_to).await?;
+        }
+
+        if lineage_path_from.exists() {
+            move_file(lineage_path_from, lineage_path_to).await?;
         }
 
         Ok(())
@@ -227,6 +237,7 @@ impl LocalShard {
             newest_clocks_path,
             oldest_clocks_path,
             applied_seq_path,
+            lineage_path,
         } = shard_data_files;
 
         if wal_path.exists() {
@@ -253,6 +264,10 @@ impl LocalShard {
             tokio_fs::remove_file(applied_seq_path).await?;
         }
 
+        if lineage_path.exists() {
+            tokio_fs::remove_file(lineage_path).await?;
+        }
+
         Ok(())
     }
 
@@ -269,6 +284,7 @@ impl LocalShard {
         optimizer_resource_budget: ResourceBudget,
         shard_path: &Path,
         clocks: LocalShardClocks,
+        lineage: SaveOnDisk<ShardLineage>,
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
     ) -> Self {
@@ -360,6 +376,7 @@ impl LocalShard {
             update_operation_lock: scroll_read_lock,
             applied_seq_handler,
             effective_optimizers_config,
+            lineage,
         }
     }
 
@@ -548,6 +565,8 @@ impl LocalShard {
 
         let clocks = LocalShardClocks::load(shard_path)?;
 
+        let lineage = ShardLineage::load_or_create(shard_path)?;
+
         // Always make sure we have any appendable segments, needed for update operations
         if !segment_holder.has_appendable_segment() {
             debug_assert!(
@@ -582,6 +601,7 @@ impl LocalShard {
             optimizer_resource_budget,
             shard_path,
             clocks,
+            lineage,
             update_runtime,
             search_runtime,
         )
@@ -593,6 +613,11 @@ impl LocalShard {
         log_load_timing(shard_path, "total", total_started);
 
         Ok(local_shard)
+    }
+
+    /// Lineage of this shard's history of updates
+    pub fn lineage(&self) -> ShardLineage {
+        *self.lineage.read()
     }
 
     pub fn shard_path(&self) -> PathBuf {
@@ -739,6 +764,8 @@ impl LocalShard {
         // Finalize the holder, wiring up the segment manifest from the freshly populated set.
         let segment_holder = segment_holder.build(shard_path)?;
 
+        let lineage = ShardLineage::create(shard_path)?;
+
         let local_shard = LocalShard::new(
             collection_id,
             segment_holder,
@@ -751,6 +778,7 @@ impl LocalShard {
             optimizer_resource_budget,
             shard_path,
             LocalShardClocks::default(),
+            lineage,
             update_runtime,
             search_runtime,
         )
@@ -1799,4 +1827,5 @@ common::impl_send_sync_checked!(LocalShard {
     update_operation_lock,
     applied_seq_handler,
     effective_optimizers_config,
+    lineage,
 });

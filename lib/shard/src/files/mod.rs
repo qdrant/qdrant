@@ -10,6 +10,8 @@ pub const SEGMENT_MANIFEST_FILE: &str = "segments_manifest.json";
 pub const NEWEST_CLOCKS_PATH: &str = "newest_clocks.json";
 pub const OLDEST_CLOCKS_PATH: &str = "oldest_clocks.json";
 pub const APPLIED_SEQ_FILE: &str = "applied_seq.json";
+/// Lineage id of the shard, see [`crate::lineage::ShardLineage`].
+pub const LINEAGE_FILE: &str = "lineage.json";
 
 /// Shard represents all files, associated with a shard data (excluding configs)
 /// Useful to not forget some files, while making operations on shard data
@@ -21,6 +23,7 @@ pub struct ShardDataFiles {
     pub newest_clocks_path: PathBuf,
     pub oldest_clocks_path: PathBuf,
     pub applied_seq_path: PathBuf,
+    pub lineage_path: PathBuf,
 }
 
 #[inline]
@@ -56,6 +59,11 @@ pub fn applied_seq_path(shard_path: &Path) -> PathBuf {
 }
 
 #[inline]
+pub fn lineage_path(shard_path: &Path) -> PathBuf {
+    shard_path.join(LINEAGE_FILE)
+}
+
+#[inline]
 pub fn get_shard_data_files(shard_path: &Path) -> ShardDataFiles {
     ShardDataFiles {
         wal_path: wal_path(shard_path),
@@ -64,6 +72,7 @@ pub fn get_shard_data_files(shard_path: &Path) -> ShardDataFiles {
         newest_clocks_path: newest_clocks_path(shard_path),
         oldest_clocks_path: oldest_clocks_path(shard_path),
         applied_seq_path: applied_seq_path(shard_path),
+        lineage_path: lineage_path(shard_path),
     }
 }
 
@@ -83,6 +92,7 @@ pub fn clear_data(shard_path: &Path) -> std::io::Result<()> {
         newest_clocks_path,
         oldest_clocks_path,
         applied_seq_path,
+        lineage_path,
     } = shard_data_files;
 
     if wal_path.exists() {
@@ -109,6 +119,10 @@ pub fn clear_data(shard_path: &Path) -> std::io::Result<()> {
         fs::remove_file(applied_seq_path)?;
     }
 
+    if lineage_path.exists() {
+        fs::remove_file(lineage_path)?;
+    }
+
     Ok(())
 }
 
@@ -123,6 +137,7 @@ pub fn move_data(from_shard_path: &Path, to_shard_path: &Path) -> std::io::Resul
         newest_clocks_path: from_newest_clocks_path,
         oldest_clocks_path: from_oldest_clocks_path,
         applied_seq_path: from_applied_seq_path,
+        lineage_path: from_lineage_path,
     } = from_shard_data_files;
 
     let ShardDataFiles {
@@ -132,6 +147,7 @@ pub fn move_data(from_shard_path: &Path, to_shard_path: &Path) -> std::io::Resul
         newest_clocks_path: to_newest_clocks_path,
         oldest_clocks_path: to_oldest_clocks_path,
         applied_seq_path: to_applied_seq_path,
+        lineage_path: to_lineage_path,
     } = to_shard_data_files;
 
     if from_wal_path.exists() {
@@ -156,6 +172,10 @@ pub fn move_data(from_shard_path: &Path, to_shard_path: &Path) -> std::io::Resul
 
     if from_applied_seq_path.exists() {
         common::fs::move_file(&from_applied_seq_path, &to_applied_seq_path)?;
+    }
+
+    if from_lineage_path.exists() {
+        common::fs::move_file(&from_lineage_path, &to_lineage_path)?;
     }
 
     Ok(())
