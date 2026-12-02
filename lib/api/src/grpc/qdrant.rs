@@ -594,6 +594,12 @@ pub struct SparseVectorParams {
     /// If set - apply modifier to the vector values
     #[prost(enumeration = "Modifier", optional, tag = "2")]
     pub modifier: ::core::option::Option<i32>,
+    /// Datatype used to store the vector values, independent of `index.datatype`.
+    /// Only `Float32` and `Float16` are supported. `Float16` rounds the values to
+    /// half precision, and values beyond its range (±65504) overflow to infinity.
+    /// Can only be set at collection creation. Default: Float32
+    #[prost(enumeration = "Datatype", optional, tag = "3")]
+    pub datatype: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]

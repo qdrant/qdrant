@@ -214,3 +214,24 @@ fn missing_vector_is_reported_before_datatype() {
     );
     assert_eq!(params, before);
 }
+
+#[test]
+fn datatype_survives_grpc_round_trip() {
+    use api::grpc::qdrant as grpc;
+
+    for datatype in [None, Some(Datatype::Float32), Some(Datatype::Float16)] {
+        let params = sparse(datatype, Some(Modifier::Idf));
+        let message = grpc::SparseVectorParams::from(params.clone());
+        assert_eq!(SparseVectorParams::try_from(message).unwrap(), params);
+    }
+
+    let message = |datatype| grpc::SparseVectorParams {
+        index: None,
+        modifier: None,
+        datatype: Some(datatype),
+    };
+    // `Default` means unset
+    let unset = SparseVectorParams::try_from(message(grpc::Datatype::Default as i32)).unwrap();
+    assert_eq!(unset.datatype, None);
+    assert!(SparseVectorParams::try_from(message(100)).is_err());
+}
