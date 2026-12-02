@@ -8,6 +8,7 @@ use std::path::Path;
 use api::rest::SearchRequestInternal;
 use collection::collection::Collection;
 use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use collection::discovery::discover;
 use collection::operations::CollectionUpdateOperations;
 use collection::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
@@ -15,14 +16,15 @@ use collection::operations::point_ops::{
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use collection::operations::types::{
-    CollectionError, PointRequestInternal, RecommendRequestInternal, VectorsConfig,
+    CollectionError, CollectionResult, ContextExamplePair, DiscoverRequestInternal,
+    PointRequestInternal, RecommendExample, RecommendRequestInternal, VectorsConfig,
 };
 use collection::operations::vector_params_builder::VectorParamsBuilder;
 use collection::recommendations::recommend_by;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::vectors::{NamedVector, VectorStructInternal};
-use segment::types::{Distance, VectorName, WithPayloadInterface, WithVector};
+use segment::types::{Distance, ScoredPoint, VectorName, WithPayloadInterface, WithVector};
 use tempfile::Builder;
 
 use crate::common::{N_SHARDS, TEST_OPTIMIZERS_CONFIG, new_local_collection};
@@ -313,4 +315,120 @@ async fn test_multi_vec_with_shards(shard_number: u32) {
             }
         }
     }
+}
+
+/// Collection where points 1 and 2 only have `vec2`, and point 3 has both vectors
+async fn discover_missing_vector_fixture(collection_path: &Path) -> Collection {
+    let collection = multi_vec_collection_fixture(collection_path, 1).await;
+
+    let points = (1..=3u64)
+        .map(|i| {
+            let mut vectors = NamedVectors::default();
+            if i == 3 {
+                vectors.insert(VECTOR1_NAME.to_owned(), vec![1.0, 0.0, 0.0, 0.0].into());
+            }
+            vectors.insert(
+                VECTOR2_NAME.to_owned(),
+                vec![i as f32, 1.0, 0.0, 0.0].into(),
+            );
+            PointStructPersisted {
+                id: i.into(),
+                vector: VectorStructPersisted::from(VectorStructInternal::from(vectors)),
+                payload: None,
+            }
+        })
+        .collect();
+    let insert_points = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::PointsList(points),
+    ));
+    collection
+        .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    collection
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_discover_context_without_named_vector() {
+    let collection_dir = Builder::new()
+        .prefix("test_discover_context_without_named_vector")
+        .tempdir()
+        .unwrap();
+    let collection = discover_missing_vector_fixture(collection_dir.path()).await;
+
+    let pair = |positive: u64, negative: u64| {
+        Some(vec![ContextExamplePair {
+            positive: positive.into(),
+            negative: negative.into(),
+        }])
+    };
+    let target = RecommendExample::Dense(vec![0.1, 0.2, 0.3, 0.4]);
+
+    // Neither context point has `vec1`
+    let result = discover_using(&collection, VECTOR1_NAME, Some(target.clone()), pair(1, 2)).await;
+    assert_matches!(
+        result,
+        Err(CollectionError::BadRequest { description })
+            if description == r#"Point 1 does not have vector "vec1""#
+    );
+
+    // Only the negative point lacks `vec1`
+    let result = discover_using(&collection, VECTOR1_NAME, Some(target.clone()), pair(3, 1)).await;
+    assert_matches!(
+        result,
+        Err(CollectionError::BadRequest { description })
+            if description == r#"Point 1 does not have vector "vec1""#
+    );
+
+    // Same request with `vec2` works
+    let result = discover_using(&collection, VECTOR2_NAME, Some(target), pair(1, 2)).await;
+    assert_matches!(result, Ok(_));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_discover_target_without_named_vector() {
+    let collection_dir = Builder::new()
+        .prefix("test_discover_target_without_named_vector")
+        .tempdir()
+        .unwrap();
+    let collection = discover_missing_vector_fixture(collection_dir.path()).await;
+
+    let result = discover_using(&collection, VECTOR1_NAME, Some(1.into()), None).await;
+    assert_matches!(
+        result,
+        Err(CollectionError::BadRequest { description })
+            if description == r#"Point 1 does not have vector "vec1""#
+    );
+}
+
+async fn discover_using(
+    collection: &Collection,
+    using: &VectorName,
+    target: Option<RecommendExample>,
+    context: Option<Vec<ContextExamplePair>>,
+) -> CollectionResult<Vec<ScoredPoint>> {
+    discover(
+        DiscoverRequestInternal {
+            target,
+            context,
+            filter: None,
+            params: None,
+            limit: 5,
+            offset: None,
+            with_payload: None,
+            with_vector: None,
+            using: Some(using.to_owned().into()),
+            lookup_from: None,
+        },
+        collection,
+        |_name| async { unreachable!("should not be called in this test") },
+        None,
+        None,
+        ShardSelectorInternal::All,
+        None,
+    )
+    .measured(AmbientContext::new())
+    .await
 }
