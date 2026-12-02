@@ -455,6 +455,39 @@ impl<'a, W: Weight> CompressedPostingListIterator<'a, W> {
         }
     }
 
+    /// Moves the position to the first element of the current chunk, or of the remainder, whose
+    /// id is not below `record_id`, or to the end of it. Clears the cached current element.
+    fn jump_below(&mut self, record_id: PointOffsetType) {
+        let pos = self.pos.0;
+        let chunks_len = self.list.chunks_len();
+        let skip = if pos / CHUNK_SIZE < chunks_len {
+            if !self.unpacked {
+                self.list
+                    .decompress_chunk(pos / CHUNK_SIZE, &mut self.decompressed_chunk);
+                self.unpacked = true;
+            }
+            let start = pos % CHUNK_SIZE;
+            let skip = skip_below(&self.decompressed_chunk[start..], |&id| id, record_id);
+            if start + skip == CHUNK_SIZE {
+                // On the first element of the next chunk, not unpacked yet.
+                self.unpacked = false;
+            }
+            // Account the weights as read, as stepping over the elements one by one did.
+            HwMetric::VectorIoRead.bump(size_of::<W>() * skip * self.list.vector_io_read_unit);
+            skip
+        } else {
+            let start = pos - chunks_len * CHUNK_SIZE;
+            let skip = match self.list.remainders.get(start..) {
+                Some(rest) => skip_below(rest, |e| e.record_id, record_id),
+                None => 0,
+            };
+            HwMetric::VectorIoRead
+                .bump(size_of::<GenericPostingElement<W>>() * skip * self.list.vector_io_read_unit);
+            skip
+        };
+        self.pos = (pos + skip, None);
+    }
+
     #[inline]
     fn next_from(&mut self, peek: PostingElementEx) -> PostingElement {
         if self.pos.0 / CHUNK_SIZE < self.list.chunks.len() {
@@ -569,6 +602,10 @@ impl<W: Weight> PostingListIter for CompressedPostingListIterator<'_, W> {
             }
         };
 
+        // Jump over the ids below `record_id` within the chunk or the remainder, instead of
+        // stepping one element at a time below.
+        self.jump_below(record_id);
+
         while let Some(current_element) = self.peek() {
             // Save the current element to avoid further peeking
             self.pos = (self.pos.0, Some(current_element.record_id));
@@ -680,6 +717,20 @@ impl<W: Weight> Iterator for CompressedPostingListStdIterator<'_, W> {
 /// Find the amount of elements in the sorted array that are less or equal to `val`. In other words,
 /// the first index `i` such that `data[i] > val`, or `data.len()` if all elements are less or equal
 /// to `val`.
+/// Ids checked one by one before searching: a nearby target, as in dense filtered sets, is
+/// found without paying for a binary search.
+const LINEAR_PROBE: usize = 4;
+
+/// Number of leading elements of `sorted` whose id is below `id`.
+#[inline]
+fn skip_below<T>(sorted: &[T], key: impl Fn(&T) -> PointOffsetType, id: PointOffsetType) -> usize {
+    let probe = sorted.len().min(LINEAR_PROBE);
+    match sorted[..probe].iter().position(|e| key(e) >= id) {
+        Some(skip) => skip,
+        None => probe + sorted[probe..].partition_point(|e| key(e) < id),
+    }
+}
+
 fn count_le_sorted<T: Copy + Eq + Ord>(val: T, data: &[T]) -> usize {
     if data.last().is_none_or(|&x| x < val) {
         // Happy case
@@ -720,6 +771,63 @@ mod tests {
             assert_eq!(iter.len_to_end(), 0);
         }
         assert!(iter.next().is_none());
+    }
+
+    /// `skip_to` lands where a scan of the plain list would: on the first element at or after
+    /// the cursor whose id is not below the target, returning it if the id is equal. Covers
+    /// targets inside chunks, on chunk boundaries, in the remainder, past the end, repeated, and
+    /// behind the cursor, interleaved with `next`.
+    #[test]
+    fn test_skip_to_matches_scan() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let _scope = ambient::test_guard();
+        let mut rng = StdRng::seed_from_u64(42);
+        for len in [0, 1, 3, 127, 128, 129, 255, 256, 300, 1000] {
+            for max_gap in [1, 2, 5, 100] {
+                let mut id = rng.random_range(0..10);
+                let records: Vec<(PointOffsetType, DimWeight)> = (0..len)
+                    .map(|i| {
+                        id += rng.random_range(1..=max_gap);
+                        (id, i as DimWeight)
+                    })
+                    .collect();
+                let list = CompressedPostingList::<f32>::from(records.clone());
+                let max_id = records.last().map_or(10, |r| r.0) + 5;
+                for _ in 0..20 {
+                    let mut iter = list.iter();
+                    let mut cursor = 0;
+                    let mut target = 0;
+                    while target <= max_id {
+                        target = match rng.random_range(0..10) {
+                            0 => target.saturating_sub(rng.random_range(0..3)),
+                            1 => {
+                                // `next`, then a target from where it stands.
+                                let e = iter.next();
+                                assert_eq!(
+                                    e.map(|e| e.record_id),
+                                    records.get(cursor).map(|r| r.0)
+                                );
+                                cursor = (cursor + 1).min(records.len());
+                                target
+                            }
+                            _ => target + rng.random_range(0..2 * max_gap * 4),
+                        };
+                        let found = iter.skip_to(target);
+                        cursor += records[cursor..].partition_point(|r| r.0 < target);
+                        let at = records.get(cursor);
+                        assert_eq!(
+                            found.map(|e| (e.record_id, e.weight)),
+                            at.filter(|r| r.0 == target).copied(),
+                            "len {len}, gap {max_gap}, target {target}",
+                        );
+                        assert_eq!(iter.len_to_end(), records.len() - cursor);
+                        assert_eq!(iter.peek().map(|e| e.record_id), at.map(|r| r.0));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
