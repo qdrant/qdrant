@@ -2,6 +2,7 @@ pub mod clock_set;
 mod execute_read_operation;
 mod locally_disabled_peers;
 mod partial_snapshot_meta;
+mod read_errors;
 mod read_ops;
 pub mod replica_set_state;
 mod shard_transfer;
