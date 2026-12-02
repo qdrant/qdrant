@@ -59,7 +59,12 @@ pub(super) fn make_segment(path: &Path, distance: Distance, seed: u64) -> Segmen
     make_segment_of(path, distance, seed, POINTS)
 }
 
-fn make_segment_of(path: &Path, distance: Distance, seed: u64, points: usize) -> Segment {
+pub(super) fn make_segment_of(
+    path: &Path,
+    distance: Distance,
+    seed: u64,
+    points: usize,
+) -> Segment {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut segment = build_simple_segment(path, DIM, distance).unwrap();
     for n in 0..points as u64 {

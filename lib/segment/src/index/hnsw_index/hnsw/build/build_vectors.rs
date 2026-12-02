@@ -17,8 +17,8 @@ use tempfile::TempDir;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::vectors::VectorRef;
 use crate::types::{
-    Distance, HnswBuildDatatype, Memory, QuantizationConfig, ScalarQuantization,
-    ScalarQuantizationConfig, ScalarType, VectorStorageDatatype,
+    Distance, HnswBuildDatatype, QuantizationConfig, ScalarQuantization, ScalarQuantizationConfig,
+    ScalarType, VectorStorageDatatype,
 };
 use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::open_appendable_memmap_vector_storage;
 use crate::vector_storage::quantized::quantized_vectors::{
@@ -159,14 +159,14 @@ fn dense_float32_dim(storage: &VectorStorageEnum) -> Option<usize> {
     }
 }
 
-/// Scalar int8 quantization over the whole value range, in RAM.
+/// Scalar int8 quantization over the whole value range, placed as quantization is by default.
 fn scalar_int8() -> QuantizationConfig {
     #[expect(deprecated, reason = "`always_ram` must be set, `memory` replaces it")]
     let scalar = ScalarQuantizationConfig {
         r#type: ScalarType::Int8,
         quantile: None,
         always_ram: None,
-        memory: Some(Memory::Pinned),
+        memory: None,
     };
     QuantizationConfig::Scalar(ScalarQuantization { scalar })
 }
