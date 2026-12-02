@@ -10,7 +10,17 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Download and install protoc ${{ inputs.version }}
+    # The release zip is pinned, so cache it: most runs then skip the download
+    # from GitHub's release CDN entirely.
+    - name: Cache protoc ${{ inputs.version }}
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/protoc-${{ inputs.version }}
+        key: protoc-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Download protoc ${{ inputs.version }}
+      if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         PROTOC_VERSION: ${{ inputs.version }}
@@ -34,8 +44,22 @@ runs:
         zip="$RUNNER_TEMP/protoc.zip"
         url="https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${suffix}.zip"
 
-        echo "Downloading $url"
-        curl -fsSL --retry 3 --retry-delay 2 -o "$zip" "$url"
+        # GitHub's release asset CDN sometimes rejects a freshly signed redirect
+        # with the non-standard status `618 jwt:expired`, which `curl --retry`
+        # does not treat as transient. Retry the whole request: each attempt
+        # starts from github.com and gets a newly signed URL.
+        max_attempts=5
+        for attempt in $(seq 1 "$max_attempts"); do
+          echo "Downloading $url (attempt $attempt/$max_attempts)"
+          if curl -fsSL --retry 3 --retry-delay 2 -o "$zip" "$url"; then
+            break
+          fi
+          if [ "$attempt" -eq "$max_attempts" ]; then
+            echo "::error::Failed to download protoc after $max_attempts attempts"
+            exit 1
+          fi
+          sleep $((attempt * 5))
+        done
 
         mkdir -p "$install_dir"
         unzip -q -o "$zip" -d "$install_dir"
@@ -43,5 +67,12 @@ runs:
 
         chmod +x "$install_dir/bin/"* 2>/dev/null || true
 
+    - name: Install protoc ${{ inputs.version }}
+      shell: bash
+      env:
+        PROTOC_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        install_dir="$RUNNER_TEMP/protoc-$PROTOC_VERSION"
         echo "$install_dir/bin" >> "$GITHUB_PATH"
         "$install_dir/bin/protoc" --version
