@@ -17,6 +17,7 @@ use segment::types::{PayloadFieldSchema, SegmentConfig};
 use shard::files::SEGMENTS_PATH;
 use uuid::Uuid;
 
+use crate::edge_shard::check_sparse_storage_supported;
 use crate::read_only::{ListedSegment, LocalSegmentEnumerator, SegmentEnumerator};
 use crate::read_view::build_segment_pool;
 use crate::update_only::UpdateOnlyEdgeShard;
@@ -74,6 +75,12 @@ impl<Fs: UniversalAppendFs> UpdateOnlyEdgeShard<Fs> {
                     let _scope = handoff.enter_guard();
                     let ListedSegment { path, writable } = listing;
                     let segment = LookupSegment::open(fs.clone(), &path, deferred_threshold_kb)?;
+                    check_sparse_storage_supported(&segment.segment_config).map_err(|err| {
+                        OperationError::service_error(format!(
+                            "segment {} can't be opened for writing: {err}",
+                            path.display(),
+                        ))
+                    })?;
                     let writer = UpdateOnlySegmentEnum::open(
                         fs.clone(),
                         &path,
@@ -147,6 +154,7 @@ where
         temp_path: &Path,
     ) -> OperationResult<(Self, Uuid)> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        check_sparse_storage_supported(config)?;
         // Built locally: the append-only components have no create path over a backend.
         fs_err::create_dir_all(temp_path)?;
         let scratch = tempfile::Builder::new()

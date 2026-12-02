@@ -5,6 +5,8 @@ mod payload_schema;
 mod serverless;
 mod shard_read;
 mod snapshots;
+#[cfg(test)]
+mod sparse_storage_tests;
 mod update;
 mod update_log;
 
@@ -21,8 +23,10 @@ use parking_lot::Mutex;
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::entry::{NonAppendableSegmentEntry as _, ReadSegmentEntry as _};
 use segment::pending_changes::PersistedProxyChanges;
+use segment::segment::{SEGMENT_STATE_FILE, Segment};
 use segment::segment_constructor::{build_segment, load_segment, normalize_segment_dir};
-use segment::types::SeqNumberType;
+use segment::types::{SegmentConfig, SeqNumberType};
+use segment::vector_storage::sparse::SparseStorageDatatype;
 use shard::files::{SEGMENTS_PATH, WAL_PATH, segment_manifest_path};
 use shard::segment_holder::locked::LockedSegmentHolder;
 use shard::segment_holder::{FlushMode, PostFlushOutcome, SegmentHolder};
@@ -504,6 +508,75 @@ pub(crate) fn scan_segment_dirs(segments_path: &Path) -> OperationResult<HashMap
     Ok(result)
 }
 
+/// Check the stored config of each segment directory with
+/// [`check_sparse_storage_supported`] without opening the segments, so they are
+/// rejected before loading repairs or replays anything in them.
+///
+/// A directory whose state file is missing or isn't in the current format is
+/// left for the load to judge: it either migrates an older format, which can't
+/// hold float16 sparse vectors, or reports the problem better.
+pub(crate) fn check_segment_dirs_supported<'a>(
+    segment_paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> OperationResult<()> {
+    for segment_path in segment_paths {
+        if !segment_path.join(SEGMENT_STATE_FILE).exists() {
+            continue;
+        }
+        let Ok(state) = Segment::load_state(segment_path) else {
+            continue;
+        };
+        check_sparse_storage_supported(&state.config).map_err(|err| {
+            OperationError::service_error(format!(
+                "segment {} can't be opened for writing: {err}",
+                segment_path.display(),
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// [`check_segment_dirs_supported`] for the segments of an unpacked snapshot,
+/// skipping the directories a load would skip or delete. Nothing is changed on
+/// disk, unlike in [`scan_segment_dirs`].
+pub(crate) fn check_snapshot_segments_supported(snapshot_path: &Path) -> OperationResult<()> {
+    let segments_path = shard::files::segments_path(snapshot_path);
+    if !segments_path.is_dir() {
+        return Ok(());
+    }
+    let mut segment_paths = Vec::new();
+    for entry in fs::read_dir(&segments_path)? {
+        let path = entry?.path();
+        let skipped = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| name.starts_with('.') || name.ends_with(".deleted"));
+        if path.is_dir() && !skipped {
+            segment_paths.push(path);
+        }
+    }
+    check_segment_dirs_supported(&segment_paths)
+}
+
+/// Edge creates sparse vector storages as float32 only, so it can't write next to
+/// a segment holding them in another format: its new segments wouldn't accept
+/// the raw bytes of the existing points.
+pub(crate) fn check_sparse_storage_supported(
+    segment_config: &SegmentConfig,
+) -> OperationResult<()> {
+    for (vector_name, sparse_config) in &segment_config.sparse_vector_data {
+        match sparse_config.storage_datatype()? {
+            SparseStorageDatatype::Float32 => {}
+            SparseStorageDatatype::Float16 => {
+                return Err(OperationError::validation_error(format!(
+                    "sparse vector `{vector_name}` is stored as float16, \
+                     which Edge doesn't support",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Load all segments and fold their configs into a single derived [`EdgeConfig`] — the
 /// derived-from-segments layer of the config fallback chain. Segments are folded in UUID order so
 /// the derivation is deterministic, and each segment is checked for compatibility against the
@@ -514,6 +587,9 @@ fn load_segments(segments_path: &Path) -> OperationResult<(SegmentHolder, Option
 
     let mut segment_dirs: Vec<_> = scan_segment_dirs(segments_path)?.into_iter().collect();
     segment_dirs.sort_unstable_by_key(|(segment_uuid, _)| *segment_uuid);
+
+    // Before any segment is loaded, repaired or replayed
+    check_segment_dirs_supported(segment_dirs.iter().map(|(_, segment_path)| segment_path))?;
 
     for (segment_uuid, segment_path) in segment_dirs {
         let mut segment = load_segment(

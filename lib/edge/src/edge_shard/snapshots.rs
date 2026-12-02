@@ -7,12 +7,16 @@ use segment::common::operation_error::OperationResult;
 use shard::snapshots::snapshot_manifest::SnapshotManifest;
 use shard::snapshots::snapshot_utils::{SnapshotMergePlan, SnapshotUtils};
 
+use super::check_snapshot_segments_supported;
 use crate::EdgeShard;
 
 impl EdgeShard {
     pub fn unpack_snapshot(snapshot_path: &Path, target_path: &Path) -> OperationResult<()> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
-        SnapshotUtils::unpack_snapshot(snapshot_path, target_path)
+        SnapshotUtils::unpack_snapshot(snapshot_path, target_path)?;
+        // Reject early with a clear error. The unpacked files stay in `target_path`,
+        // as on any other unpack failure, and `EdgeShard::load` rejects them too
+        check_snapshot_segments_supported(target_path)
     }
 
     pub fn snapshot_manifest(&self) -> OperationResult<SnapshotManifest> {
@@ -27,6 +31,10 @@ impl EdgeShard {
         snapshot_manifest: &SnapshotManifest,
     ) -> OperationResult<Self> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+
+        // Reject an unsupported snapshot before the merge replaces local segments
+        check_snapshot_segments_supported(snapshot_path)?;
+
         let merge_plan = SnapshotUtils::partial_snapshot_merge_plan(
             shard_path,
             current_manifest,
