@@ -15,6 +15,7 @@ use crate::grpc::dynamic_channel_pool::DynamicChannelPool;
 use crate::grpc::dynamic_pool::CountedItem;
 use crate::grpc::qdrant::HealthCheckRequest;
 use crate::grpc::qdrant::qdrant_client::QdrantClient;
+use crate::grpc::timeout_status::classify_timeout;
 
 /// Maximum lifetime of a gRPC channel.
 ///
@@ -297,7 +298,7 @@ impl TransportChannelPool {
                         channel.report_success();
                         return Ok(body);
                     },
-                    Err(err) => RequestFailure::RequestError(err)
+                    Err(err) => RequestFailure::RequestError(classify_timeout(err))
                 }
             }
             res = self.check_connectability(uri) => {
