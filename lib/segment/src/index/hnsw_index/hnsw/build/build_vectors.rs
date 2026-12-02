@@ -4,6 +4,7 @@
 //! searches score the segment's own vectors.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use common::flags::FeatureFlags;
@@ -101,11 +102,65 @@ impl BuildVectors {
     }
 }
 
+/// What a remote build that falls back needs to build from the build vectors, as a local build
+/// would have: it prepares them only then. They go to `slot`, which outlives the builders that
+/// borrow them.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(feature = "remote-indexing"),
+    expect(dead_code, reason = "only remote builds fall back")
+)]
+pub(super) struct FallbackBuildVectors<'a> {
+    pub slot: &'a OnceLock<BuildVectors>,
+    pub build_datatype: BuildDatatype,
+    pub index_path: &'a Path,
+    pub vector_storage: &'a VectorStorageEnum,
+    pub quantized: Option<&'a QuantizedVectors>,
+    pub max_threads: usize,
+}
+
+#[cfg_attr(
+    not(feature = "remote-indexing"),
+    expect(dead_code, reason = "only remote builds fall back")
+)]
+impl<'a> FallbackBuildVectors<'a> {
+    /// The vector storage and quantized vectors to build from, see [`BuildVectors::select`],
+    /// with the build vectors prepared in `slot`. `None` if the build datatype doesn't apply.
+    pub fn prepare(
+        self,
+        stopped: &AtomicBool,
+    ) -> OperationResult<Option<(&'a VectorStorageEnum, Option<&'a QuantizedVectors>)>> {
+        let slot: &'a OnceLock<BuildVectors> = self.slot;
+        let build_vectors = match slot.get() {
+            Some(build_vectors) => build_vectors,
+            None => {
+                let Some(build_vectors) = BuildVectors::prepare(
+                    self.build_datatype,
+                    self.index_path,
+                    self.vector_storage,
+                    self.quantized,
+                    self.max_threads,
+                    stopped,
+                )?
+                else {
+                    return Ok(None);
+                };
+                slot.get_or_init(|| build_vectors)
+            }
+        };
+        Ok(Some(BuildVectors::select(
+            Some(build_vectors),
+            self.vector_storage,
+            self.quantized,
+        )))
+    }
+}
+
 /// The dimension of the vectors if a build of `storage` scores a Turbo8 copy of them for
-/// `build_datatype`. `None` (logged) to build from the segment's own vectors: for
-/// [`BuildDatatype::Float32`], quantized vectors, Manhattan distance, or a storage that isn't
-/// dense float32 or is empty.
-fn applicable(
+/// `build_datatype`, as a local build does and a remote build sends. `None` (logged) to build
+/// from the segment's own vectors: for [`BuildDatatype::Float32`], quantized vectors, Manhattan
+/// distance, or a storage that isn't dense float32 or is empty.
+pub(super) fn applicable(
     build_datatype: BuildDatatype,
     storage: &VectorStorageEnum,
     quantized: Option<&QuantizedVectors>,
@@ -275,7 +330,7 @@ mod tests {
     }
 
     /// Turbo8 scores Manhattan distances by dequantizing both vectors, far slower than float32:
-    /// no Turbo8 copy there.
+    /// no Turbo8 copy there, locally or for a remote build.
     #[test]
     fn turbo8_skips_manhattan() {
         let _scope = common::ambient::test_guard();
