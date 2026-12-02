@@ -53,9 +53,9 @@ impl Quotas for QuotaService {
 
         let UpdateQuotasRequest { config, wait } = request.into_inner();
 
-        let config = quota_config_from_grpc(require_config(config)?);
+        let config = update_config_from_grpc(config);
 
-        update_quota_status(&self.dispatcher, &auth, Some(config), wait).await?;
+        update_quota_status(&self.dispatcher, &auth, config, wait).await?;
 
         let response = UpdateQuotasResponse {
             result: true,
@@ -98,10 +98,11 @@ fn quota_config_to_grpc(config: storage::quota::QuotaConfig) -> QuotaConfig {
     }
 }
 
-/// An absent `config` is rejected rather than defaulted: an empty config would
-/// silently disable the quotas for a client that forgot to set the field.
-fn require_config(config: Option<QuotaConfig>) -> Result<QuotaConfig, Status> {
-    config.ok_or_else(|| Status::invalid_argument("Missing quota config"))
+/// An absent `config` stays `None`, which `update_quota_status` treats as an
+/// access-checked no-op, like `PUT /quotas` with `{}`. It is never replaced by
+/// a default config, which would silently disable the quotas cluster-wide.
+fn update_config_from_grpc(config: Option<QuotaConfig>) -> Option<storage::quota::QuotaConfig> {
+    config.map(quota_config_from_grpc)
 }
 
 /// `config`'s percent fields are already range-checked to fit in `0..=100` by
@@ -167,9 +168,12 @@ mod tests {
     }
 
     #[test]
-    fn test_update_rejects_missing_config() {
-        let err = require_config(None).expect_err("a missing config must be rejected");
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    fn test_update_missing_config_is_noop() {
+        assert_eq!(
+            update_config_from_grpc(None),
+            None,
+            "a missing config must be a no-op, not a default config",
+        );
 
         let all_unset = QuotaConfig {
             enabled: false,
@@ -177,7 +181,9 @@ mod tests {
             max_disk_usage_percent: None,
             release_margin_percent: None,
         };
-        assert!(!require_config(Some(all_unset)).unwrap().enabled);
+        let config =
+            update_config_from_grpc(Some(all_unset)).expect("an explicit config must be applied");
+        assert!(!config.enabled);
     }
 
     #[test]
