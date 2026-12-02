@@ -825,10 +825,8 @@ impl<TStorage: EncodedStorage> SymmetricVectors for EncodedVectorsU8<TStorage> {
     fn symmetric_vector<'a>(&'a self, data: &'a [u8]) -> impl Iterator<Item = f32> + 'a {
         let Metadata::Int8(metadata) = &self.metadata;
         let (alpha, offset) = (metadata.alpha, metadata.offset);
-        let (_, code) = Self::parse_vec_data(data);
-        code[..metadata.actual_dim]
-            .iter()
-            .map(move |&c| alpha * f32::from(c) + offset)
+        let (_, code) = Self::parse_vec_data(data, metadata.actual_dim);
+        code.iter().map(move |&c| alpha * f32::from(c) + offset)
     }
 
     fn duplicate_key<'c>(&self, code: &'c [u8]) -> DuplicateKey<'c> {
