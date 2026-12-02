@@ -8446,7 +8446,7 @@ pub struct SearchBatchPoints {
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WithLookup {
     /// Name of the collection to use for points lookup
     #[prost(string, tag = "1")]
@@ -8457,6 +8457,10 @@ pub struct WithLookup {
     /// Options for specifying which vectors to include (or not)
     #[prost(message, optional, tag = "3")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
+    /// Specify in which shards of the lookup collection to look for the points.
+    /// If not specified - use the same shard key selector as the main request.
+    #[prost(message, optional, tag = "4")]
+    pub shard_key_selector: ::core::option::Option<ShardKeySelector>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]

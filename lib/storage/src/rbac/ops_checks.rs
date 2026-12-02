@@ -562,6 +562,7 @@ mod tests_ops {
                 collection_name: "col2".to_string(),
                 with_payload: Some(WithPayloadInterface::Bool(true)),
                 with_vectors: Some(WithVector::Bool(true)),
+                shard_key: None,
             }),
         };
 

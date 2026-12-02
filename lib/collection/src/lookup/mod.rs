@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::rest::ShardKeySelector;
 use futures::Future;
 use itertools::Itertools;
 use segment::types::{PointIdType, WithPayloadInterface, WithVector};
@@ -27,6 +28,10 @@ pub struct WithLookup {
 
     /// Options for specifying which vectors to include (or not)
     pub with_vectors: Option<WithVector>,
+
+    /// Shards of the lookup collection to look in.
+    /// If `None`, the shard selection of the main request is used.
+    pub shard_key: Option<ShardKeySelector>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -58,10 +63,24 @@ where
         return Ok(HashMap::new());
     }
 
+    let WithLookup {
+        collection_name: _,
+        with_payload,
+        with_vectors,
+        shard_key,
+    } = request;
+
     let point_request = PointRequestInternal {
         ids,
-        with_payload: request.with_payload,
-        with_vector: request.with_vectors.unwrap_or_default(),
+        with_payload,
+        with_vector: with_vectors.unwrap_or_default(),
+    };
+
+    // The lookup collection may be sharded differently than the main one,
+    // so an explicit shard key takes precedence over the inherited selection.
+    let lookup_shard_selection = match shard_key {
+        Some(shard_key) => ShardSelectorInternal::from(shard_key),
+        None => shard_selection.clone(),
     };
 
     let result = collection
@@ -69,7 +88,7 @@ where
             point_request,
             read_consistency,
             routing_token,
-            shard_selection,
+            &lookup_shard_selection,
             timeout,
         )
         .await?
