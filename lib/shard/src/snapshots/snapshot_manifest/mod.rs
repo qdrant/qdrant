@@ -10,14 +10,47 @@ use segment::segment::snapshot::SEGMENT_MANIFEST_FILE_NAME;
 use segment::types::SeqNumberType;
 
 use crate::files::segments_path;
+use crate::lineage::LineageId;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(transparent)]
+mod wire;
+
+/// Segment ids and file versions of a shard, plus the lineage id of the history they belong to.
+///
+/// Serialized as `{"lineage_id": ..., "segments": {...}}` when the lineage id is set, and as a
+/// bare map of segments (the format before lineage ids) when it's not. Both formats are
+/// accepted when parsing. See [`wire`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotManifest {
+    /// Lineage id of the shard the manifest was taken from, if known.
+    ///
+    /// `None` for manifests from older versions, Edge shards, and manifests loaded from a
+    /// snapshot.
+    lineage_id: Option<LineageId>,
     segments: HashMap<String, SegmentManifest>,
 }
 
 impl SnapshotManifest {
+    pub fn lineage_id(&self) -> Option<LineageId> {
+        self.lineage_id
+    }
+
+    pub fn set_lineage_id(&mut self, lineage_id: Option<LineageId>) {
+        self.lineage_id = lineage_id;
+    }
+
+    /// Segments of the manifest, in the format before lineage ids.
+    ///
+    /// Use this to send the manifest to a peer that may run an older version, which accepts
+    /// only a bare map of segments.
+    pub fn segments(&self) -> &HashMap<String, SegmentManifest> {
+        &self.segments
+    }
+
+    /// Whether both manifests have the same segments and file versions, ignoring lineage ids.
+    pub fn same_segments(&self, other: &Self) -> bool {
+        self.segments == other.segments
+    }
+
     /// Creates a `SnapshotManifest` by looking at the files of the unpacked snapshot
     ///
     /// # Arguments

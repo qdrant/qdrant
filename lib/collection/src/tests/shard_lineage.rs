@@ -79,6 +79,10 @@ async fn test_shard_lineage_lifecycle() {
     let built = shard.lineage();
     assert_eq!(built.kind, LineageKind::Own);
     assert!(lineage_path(shard_path).exists());
+
+    // The snapshot manifest carries the lineage id
+    let manifest = shard.snapshot_manifest().await.unwrap();
+    assert_eq!(manifest.lineage_id(), Some(built.id));
     shard.stop_gracefully().await;
 
     // Restart keeps the lineage
