@@ -12,7 +12,6 @@ use common::universal_io::{MmapFs, Populate, UniversalRead};
 
 use super::super::Encodable;
 use super::super::lifecycle::{HISTOGRAM_MAX_BUCKET_SIZE, HISTOGRAM_PRECISION};
-use super::super::numeric_index_read::NumericIndexRead;
 use super::super::on_disk_numeric_index::OnDiskNumericIndex;
 use super::{InMemoryNumericIndex, MutableNumericIndex, storage_options};
 use crate::common::Flusher;
@@ -68,15 +67,23 @@ impl<T: Encodable + Numericable + Default + StoredValue> InMemoryNumericIndex<T>
     /// # Warning
     ///
     /// Expensive because this reads the full on-disk index.
+    ///
+    /// Fails if any point's values can't be read, rather than building an
+    /// index that silently misses those points.
     pub(in super::super) fn from_on_disk<S: UniversalRead>(
         on_disk_index: &OnDiskNumericIndex<T, S>,
-    ) -> Self {
-        let point_count = on_disk_index.storage.point_to_values.len();
+    ) -> OperationResult<Self> {
+        let storage = &on_disk_index.storage;
+        let point_count = storage.point_to_values.len();
 
-        (0..point_count as PointOffsetType)
-            .filter_map(|idx| on_disk_index.get_values(idx).map(|values| (idx, values)))
-            .flat_map(|(idx, values)| values.into_iter().map(move |value| (idx, value)))
-            .collect::<InMemoryNumericIndex<T>>()
+        let points_values = (0..point_count as PointOffsetType)
+            .filter(|&idx| storage.deleted.is_active(idx))
+            .map(|idx| OperationResult::Ok((idx, storage.point_to_values.values_iter(idx)?)));
+        itertools::process_results(points_values, |points_values| {
+            points_values
+                .flat_map(|(idx, values)| values.into_iter().flatten().map(move |v| (idx, *v)))
+                .collect::<InMemoryNumericIndex<T>>()
+        })
     }
 }
 
