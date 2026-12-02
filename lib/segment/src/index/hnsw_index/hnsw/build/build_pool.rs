@@ -89,6 +89,19 @@ impl<'a> BuildPool<'a> {
         }
     }
 
+    /// The CPUs the build works with: those it holds, and those it lent.
+    #[cfg(feature = "remote-indexing")]
+    pub fn full_cpus(&self) -> usize {
+        match &self.cpus {
+            BuildCpus::Fixed(num_threads) => *num_threads,
+            BuildCpus::Permit {
+                state,
+                stopped: _,
+                lending: _,
+            } => state.lock().permit.full_cpus() as usize,
+        }
+    }
+
     /// The thread pool. The first call takes back the CPUs that were lent, which may wait
     /// for other tasks to release theirs, and fails if the build is stopped meanwhile. Every
     /// later call fails then as well.

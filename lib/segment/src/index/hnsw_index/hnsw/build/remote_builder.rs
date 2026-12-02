@@ -7,12 +7,14 @@ use bitvec::vec::BitVec;
 use common::progress_tracker::ProgressTracker;
 use common::types::PointOffsetType;
 
+use super::build_vectors::FallbackBuildVectors;
 use super::graph_builder::{GraphBuilder, GraphBuilderMethod};
 use super::local_builder::LocalBuilder;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::index::hnsw_index::graph_algorithm::MainGraphAlgorithm;
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::remote::blocks::BlockStream;
+use crate::index::hnsw_index::remote::encoding::RangeEncoder;
 use crate::index::hnsw_index::remote::layout::RemoteVectorLayout;
 use crate::index::hnsw_index::remote::metrics::REMOTE_INDEXING_METRICS;
 use crate::index::hnsw_index::remote::registry::{
@@ -62,8 +64,19 @@ pub(in crate::index::hnsw_index::hnsw) struct RemoteBuildArgs {
     pub quantization: Option<RemoteQuantization>,
     /// For [`VectorSource::Quantized`]: served to the indexer, like `vector_storage`.
     pub quantized_vectors: Option<SharedQuantizedVectors>,
+    /// For [`VectorSource::Storage`]: how the vectors are encoded when served, if not as
+    /// `vector_storage` holds them. `layout` describes them as served.
+    pub encoding: Option<RemoteEncoding>,
     /// Shows the indexer's progress in the optimizations view.
     pub progress: ProgressTracker,
+}
+
+/// How core encodes the vectors it serves, instead of sending what the storage holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::index::hnsw_index::hnsw) enum RemoteEncoding {
+    /// Turbo8 codes of float32 vectors, for the `turbo8_graph_building` feature flag: the
+    /// indexer builds from them as from a Turbo8 storage.
+    Turbo8,
 }
 
 /// Whether a build of `vector_bytes` goes remote with `config` (D11).
@@ -92,6 +105,8 @@ struct Prepared {
     /// The first attempt, submitted before the payload blocks are prepared. Taken by
     /// `build_remotely`.
     first: Option<Result<TaskHandle, SubmitError>>,
+    /// Encodes the vectors as the indexer reads them, for [`RemoteBuildArgs::encoding`].
+    encoder: Option<Arc<RangeEncoder>>,
 }
 
 /// Has an indexing service build the graph (D1, D2). The service decides how: core sends no
@@ -99,9 +114,13 @@ struct Prepared {
 /// indexer builds the main graph. What fails remotely is built by `cpu`, which also holds the
 /// graph.
 pub(in crate::index::hnsw_index::hnsw) struct RemoteBuilder<'a> {
-    /// The local method: builds everything if the remote build fails. Never `Remote`.
-    pub cpu: GraphBuilder<'a>,
+    /// The local method: builds everything if the remote build fails. Never `Remote`. Always
+    /// set, except while [`Self::fall_back_to_build_vectors`] replaces it.
+    cpu: Option<GraphBuilder<'a>>,
     args: RemoteBuildArgs,
+    /// For builds with [`RemoteBuildArgs::encoding`]: the local method builds from the build
+    /// vectors if the remote build fails, as a local build would have.
+    fallback_build_vectors: Option<FallbackBuildVectors<'a>>,
     /// Payload indexes whose blocks the graph links, sent with the task.
     payload_indexes: usize,
     /// What the local build would build the main graph with: sent to the indexer.
@@ -118,16 +137,59 @@ impl<'a> RemoteBuilder<'a> {
         args: RemoteBuildArgs,
         payload_indexes: usize,
         main_graph: MainGraphAlgorithm,
+        fallback_build_vectors: Option<FallbackBuildVectors<'a>>,
     ) -> Self {
         Self {
-            cpu,
+            cpu: Some(cpu),
             args,
+            fallback_build_vectors,
             payload_indexes,
             main_graph,
             blocks: Arc::new(BlockStream::default()),
             prepared: None,
             state: RemoteState::Pending,
         }
+    }
+
+    /// The local method, see [`Self::cpu`](field@Self::cpu).
+    pub fn cpu(&mut self) -> &mut GraphBuilder<'a> {
+        Self::local_method(&mut self.cpu)
+    }
+
+    /// Like [`Self::cpu`](fn@Self::cpu), borrowing the field only.
+    fn local_method<'b>(cpu: &'b mut Option<GraphBuilder<'a>>) -> &'b mut GraphBuilder<'a> {
+        cpu.as_mut()
+            .expect("the local method is only taken while it is replaced")
+    }
+
+    /// The remote build gave up. For a build with [`RemoteBuildArgs::encoding`], select the
+    /// local method again with the build vectors, which a local build would have built from:
+    /// PiPNN takes its scorer from the vectors when it is created.
+    fn fall_back_to_build_vectors(&mut self) -> OperationResult<()> {
+        let Some(fallback) = self
+            .fallback_build_vectors
+            .filter(|_| self.args.encoding.is_some())
+        else {
+            return Ok(());
+        };
+        let stopped = self.cpu().local().ctx.stopped;
+        let Some((vector_storage, quantized_vectors)) = fallback.prepare(stopped)? else {
+            return Ok(());
+        };
+        let cpu = self
+            .cpu
+            .take()
+            .expect("the local method is only taken here");
+        self.cpu = Some(match cpu.into_local() {
+            Ok(mut local) => {
+                local.ctx.vector_storage = vector_storage;
+                local.ctx.quantized_vectors = quantized_vectors;
+                GraphBuilder::without_gpu(local, None, self.main_graph.clone())
+            }
+            // Never: the local method of a remote build is HNSW or PiPNN
+            Err(cpu) => *cpu,
+        });
+        Ok(())
     }
 
     /// Submit the first attempt, so that the indexer starts on the main graph, and return the
@@ -157,7 +219,7 @@ impl<'a> RemoteBuilder<'a> {
         if self.prepared.is_some() {
             return;
         }
-        let local = self.cpu.local();
+        let local = Self::local_method(&mut self.cpu).local();
         let params = Self::params(
             &self.args,
             local,
@@ -169,6 +231,14 @@ impl<'a> RemoteBuilder<'a> {
             deleted.set(point as usize, false);
         }
         let points_to_index = local.points.len();
+        // Created only now that the build goes remote
+        let encoder = self.args.encoding.map(|encoding| match encoding {
+            RemoteEncoding::Turbo8 => Arc::new(RangeEncoder::turbo8(
+                self.args.layout.dim,
+                self.args.layout.distance,
+                local.pool.full_cpus(),
+            )),
+        });
         self.args.progress.start();
         let counter = self
             .args
@@ -179,12 +249,13 @@ impl<'a> RemoteBuilder<'a> {
             deleted: Arc::new(deleted),
             counter,
             first: None,
+            encoder,
         };
         let first = submit_attempt(&self.args, &self.blocks, &prepared, 0);
         if first.is_ok() {
             // The indexer builds the main graph, while one thread prepares the payload blocks
             // here
-            self.cpu.local().pool.lend_cpus();
+            self.cpu().local().pool.lend_cpus();
         }
         prepared.first = Some(first);
         self.prepared = Some(prepared);
@@ -233,7 +304,7 @@ impl<'a> RemoteBuilder<'a> {
         // Blocks not streamed by the caller: there are none
         self.blocks.finish();
         self.prepare();
-        let stopped = self.cpu.local().ctx.stopped;
+        let stopped = self.cpu().local().ctx.stopped;
         let Some(prepared) = self.prepared.as_mut() else {
             unreachable!("prepared above");
         };
@@ -262,7 +333,7 @@ impl<'a> RemoteBuilder<'a> {
             let handle = match submitted {
                 Ok(handle) => {
                     // The indexer builds: this build only waits
-                    self.cpu.local().pool.lend_cpus();
+                    Self::local_method(&mut self.cpu).local().pool.lend_cpus();
                     handle
                 }
                 Err(SubmitError::Transient(_)) => continue,
@@ -281,7 +352,7 @@ impl<'a> RemoteBuilder<'a> {
                     let task_id = handle.task_id();
                     drop(handle);
                     let timer = Instant::now();
-                    let local = self.cpu.local();
+                    let local = Self::local_method(&mut self.cpu).local();
                     let builder = graph.into_graph_layers_builder(
                         local.ctx.main_params.hnsw_m,
                         local.ctx.main_params.ef_construct,
@@ -376,6 +447,7 @@ fn submit_attempt(
         vector_storage: args.vector_storage.clone(),
         deleted: prepared.deleted.clone(),
         quantized_vectors: args.quantized_vectors.clone(),
+        encoder: prepared.encoder.clone(),
     });
     handle.set_progress_counter(prepared.counter.clone());
     let submission = TaskSubmission {
@@ -428,7 +500,7 @@ impl GraphBuilderMethod for RemoteBuilder<'_> {
     fn build_main(&mut self) -> OperationResult<()> {
         match self.build_remotely()? {
             Some(graph) => {
-                let local = self.cpu.local();
+                let local = self.cpu().local();
                 local.graph = graph;
                 // The local phases only time CPU work, so they end unstarted
                 drop(local.ctx.progress.take());
@@ -444,7 +516,8 @@ impl GraphBuilderMethod for RemoteBuilder<'_> {
                     self.args.scope,
                 );
                 self.state = RemoteState::FellBack;
-                self.cpu.build_main()
+                self.fall_back_to_build_vectors()?;
+                self.cpu().build_main()
             }
         }
     }
@@ -456,16 +529,20 @@ impl GraphBuilderMethod for RemoteBuilder<'_> {
     ) -> OperationResult<()> {
         // Called only after a fallback: remote blocks are linked by the indexer
         debug_assert!(!self.blocks_linked());
-        self.cpu.build_block(points, counter)
+        self.cpu().build_block(points, counter)
     }
 
     fn finalize(self) -> OperationResult<(GraphLayersBuilder, usize)> {
-        self.cpu.finalize()
+        self.cpu
+            .expect("the local method is only taken while it is replaced")
+            .finalize()
     }
 
     fn seeds_payload_blocks(&self) -> bool {
         // Remote builds never heal (D12), and neither does the fallback, also when an old graph
         // was passed over for covering too few points
-        self.cpu.seeds_payload_blocks()
+        self.cpu
+            .as_ref()
+            .is_some_and(GraphBuilderMethod::seeds_payload_blocks)
     }
 }

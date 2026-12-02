@@ -20,6 +20,7 @@ use rand::RngExt as _;
 use uuid::Uuid;
 
 use super::blocks::{BlockStream, BlocksBatch};
+use super::encoding::RangeEncoder;
 use super::metrics::REMOTE_INDEXING_METRICS;
 use super::wire::{GraphLimits, RemoteGraphParams, VectorSource, WireGraph};
 use crate::common::operation_error::OperationError;
@@ -157,6 +158,9 @@ pub struct TaskState {
     /// For [`VectorSource::Quantized`]: the quantized vectors whose codes are served instead
     /// of the vectors. Taken on revoke, like `vector_storage`.
     quantized_vectors: RwLock<Option<SharedQuantizedVectors>>,
+    /// For [`VectorSource::Storage`]: encodes the vectors of `vector_storage` as served. Taken on
+    /// revoke, like `vector_storage`.
+    encoder: RwLock<Option<Arc<RangeEncoder>>>,
     /// One flag per point: set if the point is not linked (deleted, or without vector).
     deleted: Arc<BitVec>,
     inner: Mutex<TaskInner>,
@@ -222,6 +226,8 @@ pub struct NewTask {
     /// For [`VectorSource::Quantized`]: the quantized vectors whose codes `read_vectors`
     /// serves.
     pub quantized_vectors: Option<SharedQuantizedVectors>,
+    /// For [`VectorSource::Storage`]: serve the vectors encoded by it, not as stored.
+    pub encoder: Option<Arc<RangeEncoder>>,
 }
 
 /// The quantized vectors of a segment under construction, as the vector index holds them.
@@ -238,6 +244,7 @@ impl TaskRegistry {
             vector_storage,
             deleted,
             quantized_vectors,
+            encoder,
         } = task;
         let task_id = Uuid::new_v4();
         let now = Instant::now();
@@ -248,6 +255,7 @@ impl TaskRegistry {
             blocks,
             vector_storage: RwLock::new(Some(vector_storage)),
             quantized_vectors: RwLock::new(quantized_vectors),
+            encoder: RwLock::new(encoder),
             deleted,
             inner: Mutex::new(TaskInner {
                 status: TaskStatus::Queued,
@@ -287,6 +295,7 @@ impl TaskRegistry {
             // Waits for reads in flight
             state.vector_storage.write().take();
             state.quantized_vectors.write().take();
+            state.encoder.write().take();
             let mut tombstones = self.tombstones.lock();
             let now = Instant::now();
             tombstones.retain(|_, (at, _)| now.duration_since(*at) < TOMBSTONE_TTL);
@@ -349,7 +358,8 @@ impl TaskRegistry {
     }
 
     /// `ReadVectors`: the vectors from `start`, until `end` or about [`READ_CHUNK_BYTES`]:
-    /// their storage-native bytes, or their quantized codes for [`VectorSource::Quantized`].
+    /// their storage-native bytes, their codes from the task's encoder, or their quantized codes
+    /// for [`VectorSource::Quantized`].
     /// An empty entry means the point has no vector, or is not linked. Returns the vectors and
     /// the offset to continue from.
     ///
@@ -380,11 +390,20 @@ impl TaskRegistry {
                     return Err(RemoteTaskError::PermissionDenied);
                 };
                 let storage = storage.borrow();
-                read_chunk(&state.deleted, start, end, |point| {
-                    Ok(storage
-                        .vector_bytes_opt::<Sequential>(point)?
-                        .unwrap_or_default())
-                })?
+                match state.encoder.read().as_ref() {
+                    Some(encoder) => read_encoded_chunk(
+                        &state.deleted,
+                        start,
+                        end,
+                        encoder.code_size(),
+                        |points| encoder.encode(&storage, points),
+                    )?,
+                    None => read_chunk(&state.deleted, start, end, |point| {
+                        Ok(storage
+                            .vector_bytes_opt::<Sequential>(point)?
+                            .unwrap_or_default())
+                    })?,
+                }
             }
             VectorSource::Quantized => {
                 let guard = state.quantized_vectors.read();
@@ -578,6 +597,49 @@ fn read_chunk(
     Ok((vectors, next))
 }
 
+/// Like [`read_chunk`], with codes of `code_size` bytes that `encode` makes for the points to
+/// link, all in one call, in order. The chunk ends where `read_chunk`'s would.
+fn read_encoded_chunk(
+    deleted: &BitVec,
+    start: PointOffsetType,
+    end: PointOffsetType,
+    code_size: usize,
+    encode: impl FnOnce(&[PointOffsetType]) -> Result<Vec<Vec<u8>>, OperationError>,
+) -> Result<(Vec<Vec<u8>>, PointOffsetType), RemoteTaskError> {
+    let mut linked = Vec::new();
+    let mut size = 0;
+    let mut next = start;
+    while next < end && size < READ_CHUNK_BYTES {
+        if deleted[next as usize] {
+            // Not linked: no need to send it
+            size += 1;
+        } else {
+            size += code_size.max(1);
+            linked.push(next);
+        }
+        next += 1;
+    }
+    let codes = encode(&linked)?;
+    if codes.len() != linked.len() {
+        return Err(RemoteTaskError::Internal(format!(
+            "{} codes for {} points",
+            codes.len(),
+            linked.len(),
+        )));
+    }
+    let mut codes = codes.into_iter();
+    let vectors = (start..next)
+        .map(|point| {
+            if deleted[point as usize] {
+                Vec::new()
+            } else {
+                codes.next().unwrap_or_default()
+            }
+        })
+        .collect();
+    Ok((vectors, next))
+}
+
 /// Why waiting on a task ended without an outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitInterrupt {
@@ -726,10 +788,32 @@ mod tests {
             vector_storage: storage.clone(),
             deleted: Arc::new(deleted),
             quantized_vectors: None,
+            encoder: None,
         };
         (task, storage)
     }
 
+    /// Encoded reads end their chunks where storage reads do: a real build reads its vectors in
+    /// many chunks.
+    #[test]
+    fn encoded_chunks_end_where_storage_chunks_end() {
+        // About 3 codes per chunk, every third point not linked
+        let code_size = READ_CHUNK_BYTES / 3 + 1;
+        let deleted: BitVec = (0..10).map(|point| point % 3 == 1).collect();
+        let code = |point: PointOffsetType| vec![point as u8; code_size];
+        let (mut start, mut chunks) = (0, 0);
+        while start < 10 {
+            let plain = read_chunk(&deleted, start, 10, |point| Ok(code(point))).unwrap();
+            let encoded = read_encoded_chunk(&deleted, start, 10, code_size, |points| {
+                Ok(points.iter().map(|&point| code(point)).collect())
+            })
+            .unwrap();
+            assert_eq!(encoded, plain);
+            assert!(plain.1 > start);
+            (start, chunks) = (plain.1, chunks + 1);
+        }
+        assert!(chunks >= 3, "{chunks} chunks");
+    }
     #[test]
     fn token_lifecycle() {
         let (task, storage) = new_task(5);

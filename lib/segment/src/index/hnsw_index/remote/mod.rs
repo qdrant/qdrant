@@ -11,6 +11,7 @@
 //! `lib/segment` has no gRPC: the server registers the transport as a [`RemoteIndexer`].
 
 pub mod blocks;
+pub mod encoding;
 pub mod executor;
 pub mod layout;
 #[cfg(feature = "testing")]
