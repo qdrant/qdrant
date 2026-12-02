@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::ambient;
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
+use common::types::{DetailsLevel, TelemetryDetail};
 use fs_err as fs;
 use segment::pending_changes::PersistedProxyChanges;
 use shard::files::lineage_path;
@@ -83,6 +85,16 @@ async fn test_shard_lineage_lifecycle() {
     // The snapshot manifest carries the lineage id
     let manifest = shard.snapshot_manifest().await.unwrap();
     assert_eq!(manifest.lineage_id(), Some(built.id));
+
+    // So does the shard telemetry, at the lowest details level
+    let telemetry = shard
+        .get_telemetry_data(
+            TelemetryDetail::new(DetailsLevel::Level0, false),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(telemetry.lineage_id, Some(built.id));
     shard.stop_gracefully().await;
 
     // Restart keeps the lineage

@@ -34,6 +34,13 @@ def run_update_points_in_background(peer_url, collection_name, init_offset=0, th
     return p
 
 
+def local_shard_lineage_id(collection_cluster_info, shard_id):
+    local_shard = next(s for s in collection_cluster_info['local_shards'] if s['shard_id'] == shard_id)
+    lineage_id = local_shard['lineage_id']
+    assert isinstance(lineage_id, str)
+    return lineage_id
+
+
 # Transfer shards from one node to another
 #
 # Simply does the most basic transfer: no concurrent updates during the
@@ -88,6 +95,23 @@ def test_shard_snapshot_transfer(tmp_path: pathlib.Path):
     receiver_collection_cluster_info = get_collection_cluster_info(peer_api_uris[2], COLLECTION_NAME)
     number_local_shards = len(receiver_collection_cluster_info['local_shards'])
     assert number_local_shards == 2
+
+    # The snapshot transfer starts a new history of updates on the receiver
+    transfer_collection_cluster_info = get_collection_cluster_info(peer_api_uris[0], COLLECTION_NAME)
+    sender_lineage_id = local_shard_lineage_id(transfer_collection_cluster_info, shard_id)
+    receiver_lineage_id = local_shard_lineage_id(receiver_collection_cluster_info, shard_id)
+    assert sender_lineage_id != receiver_lineage_id
+
+    # Distributed telemetry reports the lineage id of every replica, as each peer does
+    r = requests.get(f"{peer_api_uris[1]}/cluster/telemetry", params={"details_level": 3})
+    assert_http_ok(r)
+    shards = r.json()["result"]["collections"][COLLECTION_NAME]["shards"]
+    replicas = next(shard for shard in shards if shard["id"] == shard_id)["replicas"]
+    lineage_ids = {replica["peer_id"]: replica.get("lineage_id") for replica in replicas}
+    assert lineage_ids == {
+        from_peer_id: sender_lineage_id,
+        to_peer_id: receiver_lineage_id,
+    }
 
     # Point counts must be consistent across nodes
     counts = []

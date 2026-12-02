@@ -11840,6 +11840,12 @@
           },
           "state": {
             "$ref": "#/components/schemas/ReplicaState"
+          },
+          "lineage_id": {
+            "description": "Id of the history of updates of this replica. Replicas with the same lineage id have applied the same sequence of operations, so they can be synced with partial snapshots.",
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
           }
         }
       },
@@ -12793,6 +12799,12 @@
                 "nullable": true
               }
             ]
+          },
+          "lineage_id": {
+            "description": "Id of the history of updates of this shard. Replicas with the same lineage id have applied the same sequence of operations, so they can be synced with partial snapshots.",
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
           }
         }
       },
@@ -17471,6 +17483,12 @@
                 "nullable": true
               }
             ]
+          },
+          "lineage_id": {
+            "description": "Id of the history of updates of this replica. Replicas with the same lineage id have applied the same sequence of operations, so they can be synced with partial snapshots.",
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
           }
         }
       },

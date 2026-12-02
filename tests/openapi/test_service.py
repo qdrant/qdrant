@@ -162,13 +162,13 @@ def test_telemetry_detail(level: int):
             assert set(local_shard.keys()) == {
                 'variant_name', 'status', 'total_optimized_points', 'vectors_size_bytes',
                 'payloads_size_bytes', 'num_points', 'num_vectors', 'num_vectors_by_name', 'optimizations', 'async_scorer',
-                'update_queue'
+                'update_queue', 'lineage_id'
             }
         elif level >= 4:
             assert set(local_shard.keys()) == {
                 'variant_name', 'status', 'total_optimized_points', 'vectors_size_bytes',
                 'payloads_size_bytes', 'num_points', 'num_vectors', 'num_vectors_by_name', 'segments', 'optimizations',
-                'async_scorer', 'indexed_only_excluded_vectors', 'update_queue'
+                'async_scorer', 'indexed_only_excluded_vectors', 'update_queue', 'lineage_id'
             }
 
             segment = local_shard['segments'][0]

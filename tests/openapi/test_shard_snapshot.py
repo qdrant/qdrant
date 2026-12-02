@@ -90,8 +90,43 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
     assert max(vector_file_versions) >= delete_op
 
 
+def get_lineage_id(collection_name, shard_id=0):
+    """Lineage id of a local shard, checking that cluster info, telemetry and the snapshot manifest agree"""
+    response = request_with_validation(
+        api='/collections/{collection_name}/cluster',
+        method="GET",
+        path_params={'collection_name': collection_name},
+    )
+    assert response.ok
+    local_shard = next(s for s in response.json()['result']['local_shards'] if s['shard_id'] == shard_id)
+    lineage_id = local_shard['lineage_id']
+    assert isinstance(lineage_id, str)
+
+    response = request_with_validation(
+        api='/telemetry',
+        method="GET",
+        query_params={'details_level': 3},
+    )
+    assert response.ok
+    collections = response.json()['result']['collections']['collections']
+    collection = next(c for c in collections if c['id'] == collection_name)
+    replica_set = next(s for s in collection['shards'] if s['id'] == shard_id)
+    assert replica_set['local']['lineage_id'] == lineage_id
+
+    response = requests.get(
+        f"{QDRANT_HOST}/collections/{collection_name}/shards/{shard_id}/snapshot/partial/manifest",
+        headers=qdrant_host_headers(),
+    )
+    assert response.ok
+    assert response.json()['result']['lineage_id'] == lineage_id
+
+    return lineage_id
+
+
 def test_shard_snapshot_operations(http_server, collection_name):
     (srv_dir, srv_url) = http_server
+
+    lineage_id = get_lineage_id(collection_name)
 
     # no snapshot on collection
     response = request_with_validation(
@@ -180,6 +215,9 @@ def test_shard_snapshot_operations(http_server, collection_name):
         },
     )
     assert response.ok
+
+    # A full snapshot recovery starts a new history of updates
+    assert get_lineage_id(collection_name) != lineage_id
 
 
 @pytest.mark.timeout(20)

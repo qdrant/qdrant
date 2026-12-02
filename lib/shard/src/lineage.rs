@@ -8,15 +8,17 @@
 
 use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 
 use common::save_on_disk::{self, SaveOnDisk};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::files::lineage_path;
 
 /// Identifies one history of updates of a local shard.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct LineageId(Uuid);
 
@@ -27,6 +29,14 @@ impl LineageId {
 
     pub fn as_uuid(&self) -> Uuid {
         self.0
+    }
+}
+
+impl FromStr for LineageId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::from_str(s).map(Self)
     }
 }
 

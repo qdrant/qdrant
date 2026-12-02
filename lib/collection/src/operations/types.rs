@@ -40,6 +40,7 @@ use semver::Version;
 use serde::{self, Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value};
 pub use shard::count::CountRequestInternal;
+use shard::lineage::LineageId;
 use shard::payload_index_schema::PayloadIndexSchema;
 pub use shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 pub use shard::scroll::ScrollRequestInternal;
@@ -432,6 +433,10 @@ pub struct LocalShardInfo {
     pub points_count: usize,
     /// Is replica active
     pub state: ReplicaState,
+    /// Id of the history of updates of this replica. Replicas with the same lineage id have
+    /// applied the same sequence of operations, so they can be synced with partial snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<LineageId>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

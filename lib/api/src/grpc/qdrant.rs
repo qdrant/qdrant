@@ -2110,6 +2110,10 @@ pub struct LocalShardInfo {
     /// User-defined shard key
     #[prost(message, optional, tag = "4")]
     pub shard_key: ::core::option::Option<ShardKey>,
+    /// Id of the history of updates of this replica (UUID). Replicas with the same lineage id
+    /// have applied the same sequence of operations.
+    #[prost(string, optional, tag = "5")]
+    pub lineage_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -16517,6 +16521,9 @@ pub struct LocalShardTelemetry {
         ::prost::alloc::string::String,
         u64,
     >,
+    /// Lineage id of the shard (UUID)
+    #[prost(string, optional, tag = "13")]
+    pub lineage_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
