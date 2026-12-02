@@ -251,10 +251,13 @@ impl<'a, W: Weight> CompressedPostingListView<'a, W> {
                         } else {
                             IdChunkPosition::After
                         }
-                    } else {
+                    } else if position > 0 {
                         // There are no remainder, so we don't know the last id of the last chunk
                         // Therefore, it is still possible that the id is in the last chunk
                         IdChunkPosition::Chunk(position - 1)
+                    } else {
+                        // No chunks and no remainder: the list is empty
+                        IdChunkPosition::Before
                     }
                 } else if position == 0 {
                     // The id is smaller than the first element of the first chunk
@@ -702,6 +705,21 @@ mod tests {
 
     fn cases() -> Vec<Vec<(PointOffsetType, DimWeight)>> {
         CASES.iter().copied().map(mk_case).collect()
+    }
+
+    /// An empty list has no chunk to look an id up in: `skip_to` finds nothing, and doesn't
+    /// underflow computing the chunk.
+    #[test]
+    fn test_skip_to_empty() {
+        let _scope = ambient::test_guard();
+        let list = CompressedPostingList::<f32>::from(vec![]);
+        let mut iter = list.iter();
+        for id in [0, 1, 10_000, PointOffsetType::MAX] {
+            assert!(iter.skip_to(id).is_none());
+            assert!(iter.peek().is_none());
+            assert_eq!(iter.len_to_end(), 0);
+        }
+        assert!(iter.next().is_none());
     }
 
     #[test]
