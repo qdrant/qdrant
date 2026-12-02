@@ -1,4 +1,9 @@
 mod entry;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by segment manifests next")
+)]
+mod file_observations;
 pub mod memory;
 mod search;
 mod segment_ops;

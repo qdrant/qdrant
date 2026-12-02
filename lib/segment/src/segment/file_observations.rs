@@ -1,0 +1,347 @@
+//! Per-file versions for segment manifests, derived from each file's size and modification time.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
+
+use crate::types::SeqNumberType;
+
+/// How long after a file's modification time its size and modification time are trusted to
+/// identify its content.
+///
+/// File systems take the modification time from a coarse clock, so a write that keeps the size
+/// and lands in the same clock tick leaves both unchanged. A file modified less than this long
+/// ago could still change that way, so it is not remembered.
+const RACY_WINDOW: Duration = Duration::from_secs(1);
+
+/// Remembers when each file of a segment was last seen changing.
+///
+/// A segment manifest gives each file a version: an upper bound on the operation that last
+/// changed the file. Versions from the segment's version tracker cover a whole storage, so a
+/// change to one page of a storage makes all its pages look changed. This keeps, per file, the
+/// size and modification time it had when it was last seen changing, together with the
+/// segment version at that moment. As long as both stay the same, that version still bounds
+/// the file's last change.
+///
+/// Kept in memory only: after a restart every file is seen changing once.
+#[derive(Debug, Default)]
+pub struct FileObservations {
+    observations: Mutex<HashMap<PathBuf, FileObservation>>,
+}
+
+/// Whether [`FileObservations::version`] records a file it sees changing.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Observe {
+    /// Record files seen changing, at the current version.
+    ///
+    /// Only right after the segment was flushed. Linux updates a file's modification time only on
+    /// the first write through mmap to a clean page, and later writes to a page that is already
+    /// dirty keep it. If a file were recorded while a page is dirty, a later write to that page
+    /// would keep its size and modification time, and the recorded version would miss it. After
+    /// a flush every page is clean, so the next write updates the modification time.
+    Record,
+    /// Only use what was recorded before, and record nothing.
+    Lookup,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct FileObservation {
+    len: u64,
+    modified: SystemTime,
+    version: SeqNumberType,
+}
+
+impl FileObservations {
+    /// The segment version at which the file was last seen changing.
+    ///
+    /// `key` identifies the file across calls, and `path` is where to read its metadata. If the
+    /// file kept the size and modification time it was recorded with, the recorded version is
+    /// returned. Otherwise the file counts as changed now, at `current_version`:
+    ///
+    /// - [`Observe::Record`] records it at `current_version`, which is returned.
+    /// - [`Observe::Lookup`] returns `None`.
+    ///
+    /// Also returns `None` if the file's metadata can't be read, e.g. because it doesn't exist.
+    pub fn version(
+        &self,
+        key: &Path,
+        path: &Path,
+        current_version: SeqNumberType,
+        observe: Observe,
+    ) -> Option<SeqNumberType> {
+        self.version_at(key, path, current_version, observe, SystemTime::now())
+    }
+
+    fn version_at(
+        &self,
+        key: &Path,
+        path: &Path,
+        current_version: SeqNumberType,
+        observe: Observe,
+        now: SystemTime,
+    ) -> Option<SeqNumberType> {
+        let metadata = fs_err::metadata(path).ok()?;
+        let len = metadata.len();
+        let modified = metadata.modified().ok()?;
+
+        // A modification time in the future is treated as recent
+        let is_racy = now
+            .duration_since(modified)
+            .map_or(true, |age| age < RACY_WINDOW);
+
+        let mut observations = self.observations.lock();
+
+        // A recently modified file is never taken as unchanged, even if it matches what was
+        // recorded: after the clock stepped back, a write could have kept both
+        if !is_racy
+            && let Some(observation) = observations.get(key)
+            && observation.len == len
+            && observation.modified == modified
+        {
+            return Some(observation.version);
+        }
+
+        match observe {
+            Observe::Lookup => None,
+
+            Observe::Record => {
+                if is_racy {
+                    // Seen as changed again on the next call
+                    observations.remove(key);
+                } else {
+                    let observation = FileObservation {
+                        len,
+                        modified,
+                        version: current_version,
+                    };
+                    observations.insert(key.to_path_buf(), observation);
+                }
+
+                Some(current_version)
+            }
+        }
+    }
+
+    /// Forget the files `keep` returns `false` for, e.g. the ones a segment no longer has.
+    pub fn retain(&self, keep: impl Fn(&Path) -> bool) {
+        self.observations.lock().retain(|key, _| keep(key));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use fs_err::File;
+    use tempfile::Builder;
+
+    use super::*;
+
+    /// Write `content` to `path`, with its modification time set to `modified`
+    fn write_file(path: &Path, content: &[u8], modified: SystemTime) {
+        let mut file = File::create(path).unwrap();
+        file.write_all(content).unwrap();
+        file.file().set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn test_unchanged_file_keeps_its_version() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+
+        assert_eq!(
+            observations.version(key, &path, 10, Observe::Record),
+            Some(10)
+        );
+        assert_eq!(
+            observations.version(key, &path, 20, Observe::Record),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn test_changed_file_gets_current_version() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        assert_eq!(
+            observations.version(key, &path, 10, Observe::Record),
+            Some(10)
+        );
+
+        // Same size, different modification time
+        write_file(&path, b"xyz", modified + Duration::from_secs(1));
+        assert_eq!(
+            observations.version(key, &path, 20, Observe::Record),
+            Some(20)
+        );
+
+        // Different size, same modification time
+        write_file(&path, b"xyzw", modified + Duration::from_secs(1));
+        assert_eq!(
+            observations.version(key, &path, 30, Observe::Record),
+            Some(30)
+        );
+
+        assert_eq!(
+            observations.version(key, &path, 40, Observe::Record),
+            Some(30)
+        );
+    }
+
+    /// A file modified within the racy window is seen as changed on every call, until it's old
+    /// enough to be remembered
+    #[test]
+    fn test_recently_modified_file_is_not_remembered() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        let racy_now = modified + RACY_WINDOW / 2;
+        let later = modified + RACY_WINDOW * 2;
+
+        assert_eq!(
+            observations.version_at(key, &path, 10, Observe::Record, racy_now),
+            Some(10)
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 20, Observe::Record, racy_now),
+            Some(20)
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 30, Observe::Record, later),
+            Some(30)
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 40, Observe::Record, later),
+            Some(30)
+        );
+    }
+
+    /// A lookup only uses what was recorded, and records nothing itself
+    #[test]
+    fn test_lookup_records_nothing() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+
+        assert_eq!(observations.version(key, &path, 10, Observe::Lookup), None);
+        assert_eq!(
+            observations.version(key, &path, 20, Observe::Record),
+            Some(20)
+        );
+        assert_eq!(
+            observations.version(key, &path, 30, Observe::Lookup),
+            Some(20)
+        );
+
+        write_file(&path, b"xyz", modified + Duration::from_secs(1));
+        assert_eq!(observations.version(key, &path, 40, Observe::Lookup), None);
+        assert_eq!(
+            observations.version(key, &path, 50, Observe::Record),
+            Some(50)
+        );
+    }
+
+    /// A recorded file that now looks recently modified, e.g. after the clock stepped back, is
+    /// taken as changed, even though its size and modification time match
+    #[test]
+    fn test_recently_modified_file_is_not_taken_as_unchanged() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        let later = modified + RACY_WINDOW * 2;
+        let stepped_back = modified + RACY_WINDOW / 2;
+
+        assert_eq!(
+            observations.version_at(key, &path, 10, Observe::Record, later),
+            Some(10)
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 20, Observe::Lookup, stepped_back),
+            None
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 30, Observe::Record, stepped_back),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn test_missing_file_has_no_version() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("missing.dat");
+
+        let observations = FileObservations::default();
+
+        assert_eq!(
+            observations.version(Path::new("missing.dat"), &path, 10, Observe::Record),
+            None
+        );
+    }
+
+    #[test]
+    fn test_retain_forgets_other_files() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        assert_eq!(
+            observations.version(key, &path, 10, Observe::Record),
+            Some(10)
+        );
+
+        observations.retain(|_| false);
+
+        assert_eq!(
+            observations.version(key, &path, 20, Observe::Record),
+            Some(20)
+        );
+    }
+}
