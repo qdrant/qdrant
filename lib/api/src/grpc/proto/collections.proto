@@ -127,7 +127,8 @@ message SparseVectorParams {
   optional Modifier modifier = 2;
   // Datatype used to store the vector values, independent of `index.datatype`.
   // Only `Float32` and `Float16` are supported. `Float16` rounds the values to
-  // half precision, and values beyond its range (±65504) overflow to infinity.
+  // half precision, and updates with values outside its range (±65504),
+  // infinities or NaN are rejected.
   // Can only be set at collection creation. Default: Float32
   optional Datatype datatype = 3;
 }

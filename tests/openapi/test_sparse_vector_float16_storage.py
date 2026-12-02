@@ -155,3 +155,62 @@ def test_unsupported_datatype_is_rejected(collection_name, datatype):
     )
     assert not response.ok
     assert "can be stored only as `float32` or `float16`" in response.json()["status"]["error"]
+
+
+def sparse_point(point_id, value):
+    return {"id": point_id, "vector": {"text": {"indices": [0, 3], "values": [0.5, value]}}}
+
+
+def upsert(collection_name, value, wait="true"):
+    return request_with_validation(
+        api="/collections/{collection_name}/points",
+        method="PUT",
+        path_params={"collection_name": collection_name},
+        query_params={"wait": wait},
+        body={"points": [sparse_point(10, value)]},
+    )
+
+
+FLOAT16_RANGE_ERROR = "values must be finite and within ±65504"
+
+
+@pytest.mark.parametrize("wait", ["true", "false"])
+@pytest.mark.parametrize("value", [70000.0, -65520.0])
+def test_upsert_outside_float16_range_is_rejected(collection_name, value, wait):
+    response = upsert(collection_name, value, wait=wait)
+    assert response.status_code == 400, response.json()
+    assert FLOAT16_RANGE_ERROR in response.json()["status"]["error"]
+
+
+def test_update_vectors_outside_float16_range_is_rejected(collection_name):
+    response = request_with_validation(
+        api="/collections/{collection_name}/points/vectors",
+        method="PUT",
+        path_params={"collection_name": collection_name},
+        query_params={"wait": "true"},
+        body={"points": [sparse_point(1, 70000.0)]},
+    )
+    assert response.status_code == 400, response.json()
+    assert FLOAT16_RANGE_ERROR in response.json()["status"]["error"]
+
+
+def test_batch_upsert_outside_float16_range_is_rejected(collection_name):
+    response = request_with_validation(
+        api="/collections/{collection_name}/points/batch",
+        method="POST",
+        path_params={"collection_name": collection_name},
+        query_params={"wait": "true"},
+        body={"operations": [{"upsert": {"points": [sparse_point(10, 70000.0)]}}]},
+    )
+    assert response.status_code == 400, response.json()
+    assert FLOAT16_RANGE_ERROR in response.json()["status"]["error"]
+
+
+def test_largest_float16_value_is_accepted(collection_name):
+    response = upsert(collection_name, 65504.0)
+    assert response.ok, response.json()
+
+
+def test_float32_storage_accepts_values_beyond_float16_range(collection_name):
+    response = upsert(float32_twin(collection_name), 70000.0)
+    assert response.ok, response.json()

@@ -1600,8 +1600,8 @@ pub struct SparseVectorParams {
     /// - For `float32` datatype - values are stored as single-precision floating point
     ///   numbers, 4 bytes.
     /// - For `float16` datatype - values are stored as half-precision floating point
-    ///   numbers, 2 bytes. Values are rounded to half precision, and values beyond the
-    ///   float16 range (±65504) overflow to infinity.
+    ///   numbers, 2 bytes. Values are rounded to half precision. Updates with values
+    ///   outside the float16 range (±65504), infinities or NaN are rejected.
     ///
     /// Other datatypes are not supported. Can only be set at collection creation.
     /// Default: float32

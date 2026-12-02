@@ -14,6 +14,8 @@ use crate::common::operation_error::OperationError;
 ///
 /// The cast is a plain `f16::from_f32`, as for dense float16 storage: values
 /// round to about 3 significant digits, and values beyond ±65504 become infinity.
+/// The API rejects such values before they reach the storage, see
+/// [`SparseStorageDatatype::can_store`](super::SparseStorageDatatype::can_store).
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub struct StoredSparseVectorF16 {
     /// Compressed u64 indices, encoded as in [`StoredSparseVector`]
