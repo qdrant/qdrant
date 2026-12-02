@@ -1,4 +1,4 @@
-# Source-linked documentation proposal; see source-map.md.
+# Source-linked documentation proposal; see ownership-overview.md.
 canvas: {background: "#ffffff"}
 theme:
   text: {size: 28, color: "#17251F"}
