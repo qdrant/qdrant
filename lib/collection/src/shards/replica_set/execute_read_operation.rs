@@ -1,5 +1,4 @@
 use std::cmp;
-use std::fmt::Write as _;
 use std::ops::Deref as _;
 
 use futures::future::{self, BoxFuture};
@@ -8,6 +7,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use rand::seq::SliceRandom as _;
 
 use super::ShardReplicaSet;
+use super::read_errors::read_operations_error;
 use crate::operations::consistency_params::{ReadConsistency, ReadConsistencyType};
 use crate::operations::routing::RoutingToken;
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -389,19 +389,7 @@ impl ShardReplicaSet {
         if responses.len() >= required_successful_results {
             Ok(responses)
         } else {
-            let errors_count = errors.len();
-            let operations_count = responses.len() + errors.len();
-            let errors_separator = if !errors.is_empty() { ":" } else { "" };
-
-            let mut message = format!(
-                "{errors_count} of {operations_count} read operations failed{errors_separator}"
-            );
-
-            for error in errors {
-                write!(&mut message, "\n  {error}").expect("writing into String always succeeds");
-            }
-
-            Err(CollectionError::service_error(message))
+            Err(read_operations_error(responses.len(), errors))
         }
     }
 }

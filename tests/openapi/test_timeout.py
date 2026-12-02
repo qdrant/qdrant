@@ -59,8 +59,8 @@ def test_search_timeout(collection_name):
     )
     
     assert not response.ok
-    assert response.status_code == 500
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1 seconds")
+    assert response.status_code == 408
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1s")
 
 def test_search_batch_timeout(collection_name):
     response = request_with_validation(
@@ -93,8 +93,8 @@ def test_search_batch_timeout(collection_name):
     )
     
     assert not response.ok
-    assert response.status_code == 500
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1 seconds")
+    assert response.status_code == 408
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1s")
     
     
 def test_search_groups_timeout(collection_name):
@@ -114,7 +114,7 @@ def test_search_groups_timeout(collection_name):
     
     assert not response.ok
     assert response.status_code == 408
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'GroupBy' timed out after 1 seconds")
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'GroupBy' timed out after 1s")
     
 
 def test_recommend_timeout(collection_name):
@@ -136,8 +136,8 @@ def test_recommend_timeout(collection_name):
     )
     
     assert not response.ok
-    assert response.status_code == 500
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1 seconds")
+    assert response.status_code == 408
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1s")
     
     
 def test_recommend_batch_timeout(collection_name):
@@ -173,8 +173,8 @@ def test_recommend_batch_timeout(collection_name):
     )
     
     assert not response.ok
-    assert response.status_code == 500
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1 seconds")
+    assert response.status_code == 408
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1s")
     
 
 def test_recommend_groups_timeout(collection_name):
@@ -199,7 +199,7 @@ def test_recommend_groups_timeout(collection_name):
     
     assert not response.ok
     assert response.status_code == 408
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'GroupBy' timed out after 1 seconds")
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'GroupBy' timed out after 1s")
     
     
 def test_discover_timeout(collection_name):
@@ -224,5 +224,5 @@ def test_discover_timeout(collection_name):
     )
     
     assert not response.ok
-    assert response.status_code == 500
-    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1 seconds")
+    assert response.status_code == 408
+    assert response.json()['status']['error'].__contains__("Timeout error: Operation 'Search' timed out after 1s")
