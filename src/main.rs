@@ -134,7 +134,7 @@ struct Args {
     /// If it doesn't have - it'll remove other peers from voters promote
     ///             the current peer to the leader and the single member of the cluster.
     ///             It'll also compact consensus WAL to force snapshot
-    #[arg(long, action, default_value_t = false)]
+    #[arg(long, action, default_value_t = false, env = "QDRANT_REINIT")]
     reinit: bool,
 }
 
