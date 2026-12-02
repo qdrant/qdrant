@@ -38,3 +38,4 @@ mod tenant_graph_test;
 mod text_bm25_test;
 mod text_statistics_test;
 mod unindexed_text_match_test;
+mod vector_datatypes_test;
