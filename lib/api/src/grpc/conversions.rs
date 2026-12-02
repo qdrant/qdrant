@@ -3664,6 +3664,7 @@ impl From<HardwareUsage> for HardwareData {
             HwMetric::VectorIoWrite => m(vector_io_write),
             HwMetric::RemoteIoCachedRead => m(remote_io_cached_read),
             HwMetric::RemoteIoNonCachedRead => m(remote_io_non_cached_read),
+            HwMetric::RemoteIoRounds => 0,
         })
     }
 }

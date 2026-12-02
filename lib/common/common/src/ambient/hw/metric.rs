@@ -16,6 +16,7 @@ pub enum HwMetric {
     VectorIoWrite = 6,
     RemoteIoCachedRead = 7,
     RemoteIoNonCachedRead = 8,
+    RemoteIoRounds = 9,
 }
 
 impl HwMetric {
