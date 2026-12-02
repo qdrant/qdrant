@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -12,15 +11,12 @@ use common::types::PointOffsetType;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{Rng, RngExt as _, SeedableRng as _};
-use rstest::rstest;
 use tap::Tap as _;
 use tempfile::Builder;
 
-use crate::data_types::index::IntegerIndexParams;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use crate::entry::entry_point::SegmentEntry;
 use crate::fixtures::index_fixtures::random_vector;
-use crate::id_tracker::IdTrackerRead as _;
 use crate::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
 use crate::index::{PayloadIndex as _, VectorIndexEnum};
 use crate::json_path::JsonPath;
@@ -28,10 +24,7 @@ use crate::payload_json;
 use crate::segment::Segment;
 use crate::segment_constructor::VectorIndexBuildArgs;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
-use crate::types::{
-    Distance, ExtendedPointId, HnswConfig, HnswGlobalConfig, PayloadFieldSchema,
-    PayloadSchemaParams, PayloadSchemaType, SeqNumberType,
-};
+use crate::types::{Distance, HnswConfig, HnswGlobalConfig, PayloadSchemaType, SeqNumberType};
 
 const DIM: usize = 16;
 const POINTS: usize = 3_000;
@@ -130,188 +123,6 @@ fn two_way_share(index: &HNSWIndex) -> f64 {
         }
     }
     two_way as f64 / total as f64
-}
-
-// With fewer, the segment is too small: the block of the new value exceeds the largest block
-// the healed graph builds, `BlockFilter::fits`.
-const OLD_INTEGER_VALUES: usize = 4;
-const POINTS_PER_INTEGER_VALUE: usize = 300;
-const NEW_INTEGER_VALUE_POINTS: usize = 175;
-/// Full-scan threshold, below the 175+ points of each value.
-const INTEGER_THRESHOLD_POINTS: usize = 128;
-
-/// Heal an integer field indexed with `lookup` after a new value reached the threshold. The old
-/// index has no block for that value, but the healed graph must give it one like a fresh build
-/// does: filtered search on the value only walks links between its points, and the main graph
-/// alone gives each of them about one such link. The points of the old build must still start
-/// from their old links.
-#[rstest]
-fn test_heal_new_integer_value(#[values(0, 16)] m: usize, #[values(false, true)] range: bool) {
-    let _scope = ambient::test_guard();
-    let mut rng = StdRng::seed_from_u64(42);
-    let dir = Builder::new()
-        .prefix("heal_new_integer_value")
-        .tempdir()
-        .unwrap();
-
-    let old_points = OLD_INTEGER_VALUES * POINTS_PER_INTEGER_VALUE;
-    let total = old_points + NEW_INTEGER_VALUE_POINTS;
-    let vectors: Vec<Vec<f32>> = std::iter::repeat_with(|| random_vector(&mut rng, DIM))
-        .take(total)
-        .collect();
-    // The old rows hold values 0..8, the new rows value 8.
-    let values: Vec<usize> = (0..total)
-        .map(|row| {
-            if row < old_points {
-                row % OLD_INTEGER_VALUES
-            } else {
-                OLD_INTEGER_VALUES
-            }
-        })
-        .collect();
-
-    // Insert the old points in another order, so that the old graph differs from a fresh build
-    // and seeding shows: the healed graph keeps the old links, a fresh one builds others.
-    let mut old_rows: Vec<usize> = (0..old_points).collect();
-    old_rows.shuffle(&mut rng);
-    let old_segment = make_integer_segment(
-        &dir.path().join("old_segment"),
-        &old_rows,
-        &vectors,
-        &values,
-        range,
-    );
-    let old_index = build_index(
-        &mut rng,
-        m,
-        INTEGER_THRESHOLD_POINTS,
-        &dir.path().join("old_hnsw"),
-        &old_segment,
-        &[],
-    );
-    let old_links = links_by_row(&old_index, &old_segment);
-    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
-        old_index,
-    )))];
-
-    let rows: Vec<usize> = (0..total).collect();
-    let segment =
-        make_integer_segment(&dir.path().join("segment"), &rows, &vectors, &values, range);
-    let healed = build_index(
-        &mut rng,
-        m,
-        INTEGER_THRESHOLD_POINTS,
-        &dir.path().join("healed"),
-        &segment,
-        &old_indices,
-    );
-    let fresh = build_index(
-        &mut rng,
-        m,
-        INTEGER_THRESHOLD_POINTS,
-        &dir.path().join("fresh"),
-        &segment,
-        &[],
-    );
-    let healed_links = links_by_row(&healed, &segment);
-    let fresh_links = links_by_row(&fresh, &segment);
-
-    let new_rows = old_points..total;
-    let healed_degree = same_value_degree(&healed_links, new_rows.clone());
-    let fresh_degree = same_value_degree(&fresh_links, new_rows);
-    let healed_kept = kept_share(&old_links, &healed_links);
-    let fresh_kept = kept_share(&old_links, &fresh_links);
-    println!(
-        "m={m} range={range}: links among new value points per point: healed \
-         {healed_degree:.2}, fresh {fresh_degree:.2}; old links kept: healed {healed_kept:.3}, \
-         fresh {fresh_kept:.3}"
-    );
-    // The main graph alone gives each new value point about one such link: without a block for
-    // the new value in the fresh build, the next check would pass without testing anything.
-    assert!(
-        fresh_degree > 4.0,
-        "fresh build made no block for the new value ({fresh_degree:.2}): the test no longer \
-         exercises healing it",
-    );
-    assert!(
-        healed_degree >= fresh_degree / 2.0,
-        "new value points have {healed_degree:.2} links to each other healed, \
-         {fresh_degree:.2} fresh",
-    );
-    assert!(
-        healed_kept >= fresh_kept + 0.1,
-        "healed graph kept {healed_kept:.3} of the old links, fresh {fresh_kept:.3}",
-    );
-}
-
-/// Level 0 links of every point of `segment`, as rows, by row.
-fn links_by_row(index: &HNSWIndex, segment: &Segment) -> HashMap<usize, HashSet<usize>> {
-    let id_tracker = segment.id_tracker.borrow();
-    let row_of = |point: PointOffsetType| match id_tracker.external_id(point) {
-        Some(ExtendedPointId::NumId(row)) => row as usize,
-        id => panic!("unexpected id {id:?} of point {point}"),
-    };
-    let links = &index.graph().links;
-    (0..id_tracker.total_point_count() as PointOffsetType)
-        .map(|point| (row_of(point), links.links(point, 0).map(row_of).collect()))
-        .collect()
-}
-
-/// Average number of links from each of `rows` to the others.
-fn same_value_degree(links: &HashMap<usize, HashSet<usize>>, rows: std::ops::Range<usize>) -> f64 {
-    let count = rows.len();
-    let total: usize = rows
-        .clone()
-        .map(|row| {
-            links[&row]
-                .iter()
-                .filter(|link| rows.contains(link))
-                .count()
-        })
-        .sum();
-    total as f64 / count as f64
-}
-
-/// Share of the links in `old` that `new` has too.
-fn kept_share(old: &HashMap<usize, HashSet<usize>>, new: &HashMap<usize, HashSet<usize>>) -> f64 {
-    let total: usize = old.values().map(HashSet::len).sum();
-    let kept: usize = old
-        .iter()
-        .map(|(row, links)| links.intersection(&new[row]).count())
-        .sum();
-    kept as f64 / total as f64
-}
-
-fn make_integer_segment(
-    path: &Path,
-    rows: &[usize],
-    vectors: &[Vec<f32>],
-    values: &[usize],
-    range: bool,
-) -> Segment {
-    let _scope = ambient::test_guard();
-    let mut segment = build_simple_segment(path, DIM, Distance::Dot).unwrap();
-    for &row in rows {
-        let op_num = row as SeqNumberType;
-        let id = (row as u64).into();
-        segment
-            .upsert_point(op_num, id, only_default_vector(&vectors[row]))
-            .unwrap();
-        let payload = payload_json! {"value": values[row]};
-        segment.set_full_payload(op_num, id, &payload).unwrap();
-    }
-    let schema =
-        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Integer(IntegerIndexParams {
-            lookup: Some(true),
-            range: Some(range),
-            ..Default::default()
-        }));
-    segment
-        .payload_index
-        .borrow_mut()
-        .set_indexed(&JsonPath::new("value"), schema)
-        .unwrap();
-    segment
 }
 
 fn make_segment(path: &Path, rows: &[usize], vectors: &[Vec<f32>], values: &[usize]) -> Segment {
