@@ -19,7 +19,8 @@ use crate::read_only::tests::{
     test_config,
 };
 use crate::{
-    EdgeConfig, EdgeOptimizersConfig, EdgeShard, PayloadIndexOutcome, UpdateOnlyEdgeShard,
+    EdgeConfig, EdgeOptimizersConfig, EdgeShard, PayloadIndexOutcome, UnlistedFiles,
+    UnpublishOutcome, UpdateOnlyEdgeShard,
 };
 
 /// 301 to 1000 in the immutable segment, 1001 to 1010 but 1005 in the appendable one.
@@ -271,12 +272,13 @@ fn delete_removes_the_index_and_writes_do_not_bring_it_back() {
     let follower = open_follower(dir.path());
     assert_eq!(tag_facet_total(&follower), LIVE + 2);
 
+    let (writer, unpublished) = writer.unpublish_payload_index(&tag()).unwrap();
+    assert_eq!(unpublished.changed, segments);
+    assert!(recorded(dir.path()).iter().all(Option::is_none));
+    follower.live_reload().unwrap();
     let (writer, outcome) = writer.delete_payload_index(&tag(), || false).unwrap();
     assert_eq!(outcome.changed, segments);
-    assert!(recorded(dir.path()).iter().all(Option::is_none));
     assert_eq!(tag_files(dir.path(), ""), 0);
-
-    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), LIVE + 2);
 
     let (_writer, stored) = writer
@@ -288,4 +290,63 @@ fn delete_removes_the_index_and_writes_do_not_bring_it_back() {
         0,
         "a write recreated the deleted index"
     );
+}
+
+#[test]
+fn unpublish_keeps_the_files_a_loaded_follower_reads() {
+    let dir = tagged_leader("edge-pi-unpublish");
+    let writer = UpdateOnlyEdgeShard::open_mmap(dir.path()).unwrap();
+    let segments = writer.segments_count();
+    let (writer, _) = create(writer, dir.path(), PayloadSchemaType::Keyword);
+    let follower = open_follower(dir.path());
+
+    let (writer, unpublished) = writer.unpublish_payload_index(&tag()).unwrap();
+    assert_eq!(unpublished.changed, segments);
+    assert_eq!(unpublished.unlisted_files, UnlistedFiles::Present);
+    assert!(recorded(dir.path()).iter().all(Option::is_none));
+    assert_eq!(
+        tag_facet_total(&follower),
+        LIVE,
+        "the loaded index lost its files"
+    );
+
+    // A retry after a crash finds nothing to unpublish but still reports the files.
+    let (writer, retried) = writer.unpublish_payload_index(&tag()).unwrap();
+    assert_eq!(
+        retried,
+        UnpublishOutcome {
+            changed: 0,
+            unlisted_files: UnlistedFiles::Present,
+        },
+    );
+
+    follower.live_reload().unwrap();
+    let (writer, _) = writer.delete_payload_index(&tag(), || false).unwrap();
+    let (_writer, after) = writer.unpublish_payload_index(&tag()).unwrap();
+    assert_eq!(after.unlisted_files, UnlistedFiles::Absent);
+}
+
+#[test]
+fn delete_refuses_a_published_index() {
+    let dir = tagged_leader("edge-pi-published");
+    let writer = UpdateOnlyEdgeShard::open_mmap(dir.path()).unwrap();
+    let (writer, _) = create(writer, dir.path(), PayloadSchemaType::Keyword);
+
+    assert!(writer.delete_payload_index(&tag(), || false).is_err());
+    assert!(tag_files(dir.path(), "") > 0);
+}
+
+#[test]
+fn a_yielded_delete_is_finished_by_the_next() {
+    let dir = tagged_leader("edge-pi-delete-yield");
+    let writer = UpdateOnlyEdgeShard::open_mmap(dir.path()).unwrap();
+    let segments = writer.segments_count();
+    let (writer, _) = create(writer, dir.path(), PayloadSchemaType::Keyword);
+    let (writer, _) = writer.unpublish_payload_index(&tag()).unwrap();
+
+    let (writer, first) = writer.delete_payload_index(&tag(), || true).unwrap();
+    assert_eq!((first.changed, first.remaining), (1, segments - 1));
+    let (_writer, second) = writer.delete_payload_index(&tag(), || false).unwrap();
+    assert_eq!(second.changed, segments - 1);
+    assert_eq!(tag_files(dir.path(), ""), 0);
 }
