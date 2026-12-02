@@ -1,8 +1,9 @@
 use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
 
 use common::types::ScoreType;
 
-use super::{BLOCK, MAX_PASS, prefetch_block};
+use super::{BLOCK, MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
 use crate::data_types::vectors::VectorElementType;
 
 /// Floats per register.
@@ -31,8 +32,11 @@ pub(super) unsafe fn dot_similarity_blocked_neon(
     unsafe {
         let n = query.len();
         let blocked = n - n % BLOCK;
+        // Prefetches per tail, the same for every vector of the pass
+        let tail_lines = lines_in_tail::<VectorElementType>(n - blocked);
         let q = query.as_ptr();
-        let mut sums = [[vdupq_n_f32(0.0); 4]; MAX_PASS];
+        let mut slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let sums = pass_sums(&mut slots, vectors.len(), [vdupq_n_f32(0.0); 4]);
 
         let mut b = 0;
         while b < blocked {
@@ -41,10 +45,14 @@ pub(super) unsafe fn dot_similarity_blocked_neon(
                 *reg = vld1q_f32(q.add(b + k * LANES));
             }
             let has_next = b + BLOCK < blocked;
-            for (vector, sums) in vectors.iter().zip(&mut sums) {
+            // After the last block, its tail if there is one
+            let has_tail = !has_next && blocked < n;
+            for (vector, sums) in vectors.iter().zip(sums.iter_mut()) {
                 let p = vector.as_ptr().add(b);
                 if has_next {
                     prefetch_block(p.add(BLOCK));
+                } else if has_tail {
+                    prefetch_tail(p.add(BLOCK), vector.as_ptr().add(n), tail_lines);
                 }
                 for (k, reg) in query_block.iter().enumerate() {
                     let sum = &mut sums[k % 4];
@@ -54,7 +62,7 @@ pub(super) unsafe fn dot_similarity_blocked_neon(
             b += BLOCK;
         }
 
-        for ((score, vector), sums) in scores.iter_mut().zip(vectors).zip(&mut sums) {
+        for ((score, vector), sums) in scores.iter_mut().zip(vectors).zip(sums.iter_mut()) {
             let p = vector.as_ptr();
             let mut i = blocked;
             while i + STEP <= n {

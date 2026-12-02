@@ -4,6 +4,9 @@ use super::BLOCK;
 use crate::data_types::vectors::VectorElementTypeHalf;
 use crate::spaces::dot_batch::MAX_PASS;
 
+// `neon.c` sizes its accumulators and blocks with `HALF_MAX_PASS` 16 and `HALF_BLOCK` 128
+const _: () = assert!(MAX_PASS == 16 && BLOCK == 128);
+
 unsafe extern "C" {
     /// `spaces/metric_f16/cpp/neon.c`: the blocked form of `dotProduct_half_4x4`, which
     /// `neon_dot_similarity_half` calls; same sums in the same order, so the same scores.
@@ -28,8 +31,10 @@ pub(super) unsafe fn dot_similarity_half_blocked_neon(
     vectors: &[&[VectorElementTypeHalf]],
     scores: &mut [ScoreType],
 ) {
-    debug_assert!(query.len() >= BLOCK && vectors.len() <= MAX_PASS);
+    debug_assert!(query.len() >= BLOCK);
     debug_assert_eq!(vectors.len(), scores.len());
+    // The C function's accumulators have room for `MAX_PASS` vectors
+    assert!(vectors.len() <= MAX_PASS);
 
     let mut pointers = [std::ptr::null::<VectorElementTypeHalf>(); MAX_PASS];
     for (pointer, vector) in pointers.iter_mut().zip(vectors) {

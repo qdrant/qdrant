@@ -1,17 +1,19 @@
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
 
 use common::types::ScoreType;
 
 use super::{BLOCK, BytesSimilarity};
-use crate::spaces::dot_batch::{MAX_PASS, prefetch_block};
+use crate::spaces::dot_batch::{MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
 use crate::spaces::simple_avx::hsum256_ps_avx;
 
 /// Bytes per register and per step of `avx_dot_similarity_bytes` and
 /// `avx_cosine_similarity_bytes`.
 const STEP: usize = 32;
 
-/// Blocked dot products or cosine similarities (see the parent modules), the query's block in
-/// 16 registers: its even and its odd bytes, as 16-bit values.
+/// Blocked dot products or cosine similarities (see the parent modules), the query's block split
+/// once per pass into its even and its odd bytes, as 16-bit values. That is 16 registers' worth,
+/// and AVX2 has 16 in all, so part of it is kept on the stack.
 ///
 /// Every vector sums the same 16-bit products as `avx_dot_similarity_bytes` (and, for cosine,
 /// the same squares as `avx_cosine_similarity_bytes`) into the same lanes of 32-bit integers,
@@ -34,9 +36,13 @@ pub(super) unsafe fn similarity_bytes_blocked_avx2<S: BytesSimilarity>(
     unsafe {
         let n = query.len();
         let blocked = n - n % BLOCK;
+        // Prefetches per tail, the same for every vector of the pass
+        let tail_lines = lines_in_tail::<u8>(n - blocked);
         let q = query.as_ptr();
-        let mut dots = [_mm256_setzero_si256(); MAX_PASS];
-        let mut norms = [_mm256_setzero_si256(); MAX_PASS];
+        let mut dot_slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let mut norm_slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let dots = pass_sums(&mut dot_slots, vectors.len(), _mm256_setzero_si256());
+        let norms = pass_sums(&mut norm_slots, vectors.len(), _mm256_setzero_si256());
 
         let mut b = 0;
         while b < blocked {
@@ -45,10 +51,14 @@ pub(super) unsafe fn similarity_bytes_blocked_avx2<S: BytesSimilarity>(
                 *planes = split(load(q.add(b + k * STEP)));
             }
             let has_next = b + BLOCK < blocked;
-            for (vector, (dot, norm)) in vectors.iter().zip(dots.iter_mut().zip(&mut norms)) {
+            // After the last block, its tail if there is one
+            let has_tail = !has_next && blocked < n;
+            for (vector, (dot, norm)) in vectors.iter().zip(dots.iter_mut().zip(norms.iter_mut())) {
                 let p = vector.as_ptr().add(b);
                 if has_next {
                     prefetch_block(p.add(BLOCK));
+                } else if has_tail {
+                    prefetch_tail(p.add(BLOCK), vector.as_ptr().add(n), tail_lines);
                 }
                 for (k, [query_low, query_high]) in query_block.iter().enumerate() {
                     let [low, high] = split(load(p.add(k * STEP)));
@@ -63,7 +73,7 @@ pub(super) unsafe fn similarity_bytes_blocked_avx2<S: BytesSimilarity>(
             b += BLOCK;
         }
 
-        finish::<S>(query, vectors, blocked, &dots, &norms, scores);
+        finish::<S>(query, vectors, blocked, dots, norms, scores);
     }
 }
 

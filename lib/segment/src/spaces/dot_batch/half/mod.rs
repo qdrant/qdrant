@@ -35,7 +35,9 @@ pub(crate) fn dot_similarity_half_batch(
         && query.len() >= BLOCK
         && let Some(kernel) = pass_kernel()
     {
-        score_in_passes(kernel, query, vectors, scores);
+        // SAFETY: `pass_kernel` picked a kernel this CPU supports, the query has at least one
+        // block, and there are at least two vectors.
+        unsafe { score_in_passes(kernel, query, vectors, scores) };
         return;
     }
 

@@ -1,9 +1,10 @@
 use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
 
 use common::types::ScoreType;
 
 use super::{BLOCK, BytesSimilarity};
-use crate::spaces::dot_batch::{MAX_PASS, prefetch_block};
+use crate::spaces::dot_batch::{MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
 
 /// Bytes per register and per step of `neon_dot_similarity_bytes` and
 /// `neon_cosine_similarity_bytes`.
@@ -31,9 +32,13 @@ pub(super) unsafe fn similarity_bytes_blocked_neon<S: BytesSimilarity>(
     unsafe {
         let n = query.len();
         let blocked = n - n % BLOCK;
+        // Prefetches per tail, the same for every vector of the pass
+        let tail_lines = lines_in_tail::<u8>(n - blocked);
         let q = query.as_ptr();
-        let mut dots = [vdupq_n_u32(0); MAX_PASS];
-        let mut norms = [vdupq_n_u32(0); MAX_PASS];
+        let mut dot_slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let mut norm_slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let dots = pass_sums(&mut dot_slots, vectors.len(), vdupq_n_u32(0));
+        let norms = pass_sums(&mut norm_slots, vectors.len(), vdupq_n_u32(0));
 
         let mut b = 0;
         while b < blocked {
@@ -42,10 +47,14 @@ pub(super) unsafe fn similarity_bytes_blocked_neon<S: BytesSimilarity>(
                 *reg = vld1q_u8(q.add(b + k * STEP));
             }
             let has_next = b + BLOCK < blocked;
-            for (vector, (dot, norm)) in vectors.iter().zip(dots.iter_mut().zip(&mut norms)) {
+            // After the last block, its tail if there is one
+            let has_tail = !has_next && blocked < n;
+            for (vector, (dot, norm)) in vectors.iter().zip(dots.iter_mut().zip(norms.iter_mut())) {
                 let p = vector.as_ptr().add(b);
                 if has_next {
                     prefetch_block(p.add(BLOCK));
+                } else if has_tail {
+                    prefetch_tail(p.add(BLOCK), vector.as_ptr().add(n), tail_lines);
                 }
                 for (k, reg) in query_block.iter().enumerate() {
                     let x = vld1q_u8(p.add(k * STEP));
@@ -57,8 +66,11 @@ pub(super) unsafe fn similarity_bytes_blocked_neon<S: BytesSimilarity>(
 
         let query_norm = if S::NORMS { norm(query) } else { 0.0 };
         let steps = n - n % STEP;
-        for (((score, vector), &dot), &norm) in
-            scores.iter_mut().zip(vectors).zip(&dots).zip(&norms)
+        for (((score, vector), &dot), &norm) in scores
+            .iter_mut()
+            .zip(vectors)
+            .zip(dots.iter())
+            .zip(norms.iter())
         {
             let p = vector.as_ptr();
             let (mut dot, mut norm) = (dot, norm);

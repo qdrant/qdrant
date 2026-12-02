@@ -4,8 +4,9 @@
 //! The query is cut into blocks of [`BLOCK_BYTES`] bytes. A block is loaded into registers once
 //! and multiplied with the same block of every vector of a pass before the next block, so
 //! the query loads are shared by the whole pass. While a vector's block is scored, the cache
-//! lines of its next block are prefetched, so they are on their way during the visits to the
-//! other vectors of the pass.
+//! lines of its next block (after its last block: of its tail, if the length is not a multiple
+//! of the block) are prefetched, so they are on their way during the visits to the other
+//! vectors of the pass.
 //!
 //! Every kernel reproduces the one-vector kernel that the metric's `similarity` uses on the
 //! same CPU: it keeps the same partial sums and adds the same products to them in the same
@@ -39,7 +40,7 @@ const BLOCK: usize = BLOCK_BYTES / size_of::<VectorElementType>();
 /// Most vectors in one pass over the query blocks. More vectors share each query load, but
 /// each one is another memory stream in flight. 16 is about the number of new neighbors of
 /// one HNSW expansion, so a typical HNSW batch is one pass; larger batches are split into
-/// passes of equal size.
+/// passes of nearly equal size (17 vectors: 9 and 8).
 const MAX_PASS: usize = 16;
 
 /// A kernel that scores one pass.
@@ -63,7 +64,9 @@ pub(crate) fn dot_similarity_batch(
         && query.len() >= BLOCK
         && let Some(kernel) = pass_kernel()
     {
-        score_in_passes(kernel, query, vectors, scores);
+        // SAFETY: `pass_kernel` picked a kernel this CPU supports, the query has at least one
+        // block, and there are at least two vectors.
+        unsafe { score_in_passes(kernel, query, vectors, scores) };
         return;
     }
 
@@ -93,16 +96,20 @@ fn pass_kernel() -> Option<PassKernel<VectorElementType>> {
     None
 }
 
-/// Scores `vectors` with `kernel` in passes of equal size, at most [`MAX_PASS`] each.
+/// Scores `vectors` with `kernel` in passes of nearly equal size, at most [`MAX_PASS`] each.
+/// There must be at least one vector.
 ///
-/// `kernel` must be supported by this CPU and `query` have at least one block of elements.
-fn score_in_passes<T>(
+/// # Safety
+/// The CPU must support `kernel`'s instruction set, and `query` has at least one block of
+/// elements.
+unsafe fn score_in_passes<T>(
     kernel: PassKernel<T>,
     query: &[T],
     vectors: &[impl AsRef<[T]>],
     scores: &mut [ScoreType],
 ) {
     debug_assert!(query.len() >= block_len::<T>());
+    debug_assert!(!vectors.is_empty());
     // The kernels write one score per vector of a pass, so every pass needs as many score
     // slots as vectors
     assert_eq!(vectors.len(), scores.len());
@@ -117,7 +124,7 @@ fn score_in_passes<T>(
             // The kernels read `query.len()` elements of every vector
             assert_eq!(slot.len(), query.len());
         }
-        // SAFETY: the caller picked a kernel this CPU supports and a query of at least one
+        // SAFETY: the caller guarantees a kernel this CPU supports and a query of at least one
         // block; the pass has at most `MAX_PASS` vectors of the query's length and one score
         // slot each.
         unsafe { kernel(query, pass, scores) };
@@ -129,6 +136,13 @@ const fn block_len<T>() -> usize {
     BLOCK_BYTES / size_of::<T>()
 }
 
+/// Cache line size assumed by the prefetches, in bytes.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+const CACHE_LINE: usize = 64;
+
 /// Prefetches the cache lines that start inside the block at `block`: 4 lines of 64 bytes.
 /// A line that starts before `block` belongs to the block before.
 #[cfg(any(
@@ -137,12 +151,68 @@ const fn block_len<T>() -> usize {
 ))]
 #[inline(always)]
 fn prefetch_block<T>(block: *const T) {
-    /// Cache line size assumed, in bytes.
-    const CACHE_LINE: usize = 64;
-
     let block = block.cast::<u8>();
     let first = block.wrapping_add(block.addr().wrapping_neg() % CACHE_LINE);
     for line in 0..BLOCK_BYTES / CACHE_LINE {
         common::prefetch::prefetch_read(first.wrapping_add(line * CACHE_LINE));
     }
+}
+
+/// The most cache lines that can start inside a tail of `len` elements: [`prefetch_tail`]'s
+/// `lines` for every vector of a pass.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline(always)]
+fn lines_in_tail<T>(len: usize) -> usize {
+    (len * size_of::<T>()).div_ceil(CACHE_LINE)
+}
+
+/// Prefetches the cache lines that start inside the tail `start..end` of a vector, the values
+/// after its last block (less than a block). A line that starts before `start` belongs to the
+/// last block.
+///
+/// Without it, a vector of one block and a tail (such as 96 or 100 `float32` values) gets no
+/// prefetch at all, and its tail is read only after the pass's last block.
+///
+/// It always issues `lines` prefetches ([`lines_in_tail`] of the tail's length), each address
+/// clamped to the line holding the vector's last byte: a tail that starts fewer lines prefetches
+/// that line again, which is already on its way. How many lines start inside a tail depends on
+/// the vector's alignment, which changes from vector to vector when the vector length is not a
+/// multiple of the line size; a loop that stopped at the vector's end would mispredict its exit.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline(always)]
+fn prefetch_tail<T>(start: *const T, end: *const T, lines: usize) {
+    let start = start.cast::<u8>();
+    let last = end.cast::<u8>().wrapping_sub(1);
+    let last = last.wrapping_sub(last.addr() % CACHE_LINE);
+    let first = start.wrapping_add(start.addr().wrapping_neg() % CACHE_LINE);
+    for line in 0..lines {
+        common::prefetch::prefetch_read(first.wrapping_add(line * CACHE_LINE).min(last));
+    }
+}
+
+/// The accumulators of the `len` vectors of a pass: the first `len` of the [`MAX_PASS`] `slots`,
+/// each set to `zero`. Only these are written: zeroing all slots costs more than it saves when
+/// a pass has a few vectors, as in HNSW searches on sparse graphs.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline(always)]
+fn pass_sums<A: Copy>(
+    slots: &mut [std::mem::MaybeUninit<A>; MAX_PASS],
+    len: usize,
+    zero: A,
+) -> &mut [A] {
+    let slots = &mut slots[..len];
+    for slot in slots.iter_mut() {
+        slot.write(zero);
+    }
+    // SAFETY: the `len` slots were set just above.
+    unsafe { common::maybe_uninit::assume_init_mut(slots) }
 }

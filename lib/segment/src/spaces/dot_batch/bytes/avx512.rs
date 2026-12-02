@@ -1,9 +1,10 @@
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
 
 use common::types::ScoreType;
 
 use super::{BLOCK, BytesSimilarity, avx2};
-use crate::spaces::dot_batch::{MAX_PASS, prefetch_block};
+use crate::spaces::dot_batch::{MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
 
 /// Bytes per register: two steps of the AVX2 one-vector kernels.
 const LANES: usize = 64;
@@ -32,9 +33,13 @@ pub(super) unsafe fn similarity_bytes_blocked_avx512<S: BytesSimilarity>(
     unsafe {
         let n = query.len();
         let blocked = n - n % BLOCK;
+        // Prefetches per tail, the same for every vector of the pass
+        let tail_lines = lines_in_tail::<u8>(n - blocked);
         let q = query.as_ptr();
-        let mut dots = [_mm512_setzero_si512(); MAX_PASS];
-        let mut norms = [_mm512_setzero_si512(); MAX_PASS];
+        let mut dot_slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let mut norm_slots = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let dots = pass_sums(&mut dot_slots, vectors.len(), _mm512_setzero_si512());
+        let norms = pass_sums(&mut norm_slots, vectors.len(), _mm512_setzero_si512());
 
         let mut b = 0;
         while b < blocked {
@@ -43,10 +48,14 @@ pub(super) unsafe fn similarity_bytes_blocked_avx512<S: BytesSimilarity>(
                 *planes = split(load(q.add(b + k * LANES)));
             }
             let has_next = b + BLOCK < blocked;
-            for (vector, (dot, norm)) in vectors.iter().zip(dots.iter_mut().zip(&mut norms)) {
+            // After the last block, its tail if there is one
+            let has_tail = !has_next && blocked < n;
+            for (vector, (dot, norm)) in vectors.iter().zip(dots.iter_mut().zip(norms.iter_mut())) {
                 let p = vector.as_ptr().add(b);
                 if has_next {
                     prefetch_block(p.add(BLOCK));
+                } else if has_tail {
+                    prefetch_tail(p.add(BLOCK), vector.as_ptr().add(n), tail_lines);
                 }
                 for (k, [query_low, query_high]) in query_block.iter().enumerate() {
                     let [low, high] = split(load(p.add(k * LANES)));
@@ -61,26 +70,19 @@ pub(super) unsafe fn similarity_bytes_blocked_avx512<S: BytesSimilarity>(
             b += BLOCK;
         }
 
-        let mut dots_256 = [_mm256_setzero_si256(); MAX_PASS];
-        let mut norms_256 = [_mm256_setzero_si256(); MAX_PASS];
+        let mut dot_slots_256 = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let mut norm_slots_256 = [const { MaybeUninit::uninit() }; MAX_PASS];
+        let dots_256 = pass_sums(&mut dot_slots_256, vectors.len(), _mm256_setzero_si256());
+        let norms_256 = pass_sums(&mut norm_slots_256, vectors.len(), _mm256_setzero_si256());
         for ((dot_256, norm_256), (dot, norm)) in dots_256
             .iter_mut()
-            .zip(&mut norms_256)
-            .zip(dots.iter().zip(&norms))
-            .take(vectors.len())
+            .zip(norms_256.iter_mut())
+            .zip(dots.iter().zip(norms.iter()))
         {
             *dot_256 = fold(*dot);
             *norm_256 = fold(*norm);
         }
-        let count = vectors.len();
-        avx2::finish::<S>(
-            query,
-            vectors,
-            blocked,
-            &dots_256[..count],
-            &norms_256[..count],
-            scores,
-        );
+        avx2::finish::<S>(query, vectors, blocked, dots_256, norms_256, scores);
     }
 }
 

@@ -76,7 +76,9 @@ fn similarity_batch<S: BytesSimilarity, M: Metric<VectorElementTypeByte>>(
         && query.len() >= BLOCK
         && let Some(kernel) = pass_kernel::<S>()
     {
-        score_in_passes(kernel, query, vectors, scores);
+        // SAFETY: `pass_kernel` picked a kernel this CPU supports, the query has at least one
+        // block, and there are at least two vectors.
+        unsafe { score_in_passes(kernel, query, vectors, scores) };
         return;
     }
 
