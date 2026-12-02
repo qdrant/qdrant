@@ -56,6 +56,15 @@ const MAX_BATCH_OPS: usize = 10_000;
 /// Number of times to retry transferring updates batch
 const BATCH_RETRIES: usize = MAX_RETRY_COUNT;
 
+/// Largest batch at the end of the WAL that is transferred while holding `update_lock`.
+/// A larger one is transferred without the lock first, so writes to the shard are only blocked
+/// for the few operations that arrive meanwhile.
+const MAX_LOCKED_TAIL_OPS: usize = 64;
+
+/// Maximum number of times the end of the WAL is transferred without `update_lock`.
+/// Halving the tail each round from `MAX_BATCH_OPS` reaches `MAX_LOCKED_TAIL_OPS` within this.
+const MAX_UNLOCKED_TAIL_ROUNDS: usize = 8;
+
 /// QueueProxyShard shard
 ///
 /// QueueProxyShard is a wrapper type for a LocalShard.
@@ -552,12 +561,33 @@ impl Inner {
     /// This should be fine as operations are idempotent.
     pub async fn transfer_all_missed_updates(&self) -> CollectionResult<()> {
         let mut update_lock = None;
+        let mut unlocked_tail_rounds = 0;
+        let mut previous_unlocked_tail = None;
         // First read not under `update_lock`
         let mut batch = self
             .read_wal_batch(self.transfer_from.load(Ordering::Relaxed))
             .await?;
 
         loop {
+            // Send a large batch at the end of the WAL before taking `update_lock`, and wait until
+            // the remote has applied it, so only the writes that arrive meanwhile are transferred
+            // under the lock.
+            if update_lock.is_none()
+                && batch.reached_end
+                && send_tail_unlocked(
+                    batch.operations.len(),
+                    previous_unlocked_tail,
+                    unlocked_tail_rounds,
+                )
+                && let Some(last_idx) = batch.last_idx
+            {
+                unlocked_tail_rounds += 1;
+                previous_unlocked_tail = Some(batch.operations.len());
+                self.send_wal_batch(batch, true).await?;
+                batch = self.read_wal_batch(last_idx + 1).await?;
+                continue;
+            }
+
             // Once a batch reaches the end of the WAL (or appears empty), acquire `update_lock`
             // and hold it for the rest of the transfer so no new writes can accumulate.
             // If the batch was empty without the lock, re-read under lock to confirm — otherwise
@@ -965,6 +995,20 @@ impl ShardOperation for Inner {
     }
 }
 
+/// Whether a batch that reaches the end of the WAL is transferred before taking `update_lock`.
+///
+/// Only worth it while the remote catches up faster than new writes arrive, so each tail must be
+/// at most half of the previous one. Otherwise the lock is taken right away.
+fn send_tail_unlocked(
+    tail_ops: usize,
+    previous_unlocked_tail: Option<usize>,
+    unlocked_rounds: usize,
+) -> bool {
+    tail_ops > MAX_LOCKED_TAIL_OPS
+        && unlocked_rounds < MAX_UNLOCKED_TAIL_ROUNDS
+        && previous_unlocked_tail.is_none_or(|previous| tail_ops <= previous / 2)
+}
+
 /// Transfer a prepared batch of operations without retries
 ///
 /// # Cancel safety
@@ -1048,5 +1092,29 @@ fn is_forwarded(operation: &CollectionUpdateOperations) -> bool {
         | CollectionUpdateOperations::VectorNameOperation(_) => true,
         #[cfg(feature = "staging")]
         CollectionUpdateOperations::StagingOperation(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_send_tail_unlocked() {
+        // First large tail of the pass
+        assert!(send_tail_unlocked(8_000, None, 0));
+        // Small tail
+        assert!(!send_tail_unlocked(MAX_LOCKED_TAIL_OPS, None, 0));
+        // Tail at most half of the previous one
+        assert!(send_tail_unlocked(4_000, Some(8_000), 1));
+        // Tail not shrinking enough
+        assert!(!send_tail_unlocked(4_001, Some(8_000), 1));
+        assert!(!send_tail_unlocked(9_000, Some(800), 1));
+        // Bound reached
+        assert!(!send_tail_unlocked(
+            1_000,
+            Some(100_000),
+            MAX_UNLOCKED_TAIL_ROUNDS
+        ));
     }
 }
