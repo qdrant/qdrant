@@ -160,7 +160,11 @@ impl<'a> GraphLayersHealer<'a> {
             for (&idx, &score) in neighbours.iter().zip(&scores_buffer) {
                 if !self.point_deleted(idx) {
                     // This point is on the "border", as it is reachable from the deleted
-                    // And is not deleted itself
+                    // And is not deleted itself. Mark it visited so a border point
+                    // reachable from several deleted points is a candidate only once.
+                    if visited_list.check_and_update_visited(idx) {
+                        continue;
+                    }
                     nearest.push(ScoredPointOffset { idx, score });
                 } else {
                     // This is just another deleted point

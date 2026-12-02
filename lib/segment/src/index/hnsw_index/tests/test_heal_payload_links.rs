@@ -345,3 +345,62 @@ fn build_index<R: Rng + ?Sized>(
     )
     .unwrap()
 }
+
+/// Heal a Dot graph whose vectors have different norms. A point reachable from several removed
+/// points must become a shortcut candidate only once: under Dot the heuristic does not always
+/// drop the second copy (`score(b, b)` can be below `score(q, b)`), and a link held twice makes
+/// graph search return that point twice (#11751).
+#[rstest]
+fn test_heal_no_duplicate_links(#[values(0.05, 0.15)] removed: f64) {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(7);
+    let dir = Builder::new()
+        .prefix("heal_duplicate_links")
+        .tempdir()
+        .unwrap();
+
+    let vectors: Vec<Vec<f32>> = std::iter::repeat_with(|| {
+        let scale: f32 = rng.random_range(0.1..10.0);
+        random_vector(&mut rng, DIM)
+            .into_iter()
+            .map(|x| x * scale)
+            .collect()
+    })
+    .take(POINTS)
+    .collect();
+    let values: Vec<usize> = (0..POINTS).map(|_| rng.random_range(0..VALUES)).collect();
+
+    let mut rows: Vec<usize> = (0..POINTS).collect();
+    let segment = make_segment(&dir.path().join("segment_0"), &rows, &vectors, &values);
+    let index = build_index(&mut rng, 16, &dir.path().join("hnsw_0"), &segment, &[]);
+    assert_eq!(points_with_duplicate_links(&index), 0);
+
+    rows.shuffle(&mut rng);
+    rows.truncate(((1.0 - removed) * POINTS as f64) as usize);
+    rows.sort_unstable();
+    let segment = make_segment(&dir.path().join("segment_1"), &rows, &vectors, &values);
+    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(index)))];
+    let healed = build_index(
+        &mut rng,
+        16,
+        &dir.path().join("hnsw_1"),
+        &segment,
+        &old_indices,
+    );
+    assert_eq!(points_with_duplicate_links(&healed), 0);
+}
+
+/// Number of (point, level) pairs whose links hold the same point more than once.
+fn points_with_duplicate_links(index: &HNSWIndex) -> usize {
+    let links = &index.graph().links;
+    let mut count = 0;
+    for point in 0..links.num_points() as PointOffsetType {
+        for level in 0..=links.point_level(point) {
+            let mut seen = HashSet::new();
+            if !links.links(point, level).all(|link| seen.insert(link)) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
