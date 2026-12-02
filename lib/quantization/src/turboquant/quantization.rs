@@ -3,6 +3,7 @@ use num_traits::AsPrimitive;
 use crate::DistanceType;
 use crate::turboquant::angular::AngularCorrection;
 use crate::turboquant::encoding::TqVectorExtras;
+use crate::turboquant::radial::RadialCorrection;
 use crate::turboquant::rotation::HadamardRotation;
 use crate::turboquant::simd::grid::{GridSimd, GridWidth, WriteBack};
 use crate::turboquant::simd::{
@@ -29,6 +30,8 @@ pub struct TurboQuantizer {
     folded_factors: Option<BlockedFactors>,
     /// TQ+ 1 and 1.5 bits for Euclid: how the symmetric scores come from the sign scores
     pub(super) angular: Option<AngularCorrection>,
+    /// TQ+ 2 and 4 bits for Euclid: how the symmetric scores come from the code dot and norms
+    pub(super) radial: Option<RadialCorrection>,
 }
 
 /// TQ+ per-coordinate shift+scale: pulls each rotated, length-rescaled
@@ -124,6 +127,9 @@ pub(crate) struct SymmetricCorrection {
     mm: f32,
 }
 
+/// A dimension-order kernel of folded TQ+ codes: `Σ q_a · q_b` of two code vectors.
+type FoldedKernel = fn(&[u8], &[u8], &[i16]) -> i64;
+
 /// The codes of a stored query folded once, see [`TurboQuantizer::stored_query`].
 pub(crate) struct FoldedStoredQuery {
     query: FoldedQuery,
@@ -147,12 +153,15 @@ impl SymmetricCorrection {
 /// The matrix operands keep these per vector.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SymmetricValues {
-    /// [`TqVectorExtras::scaling_factor`]
+    /// [`TqVectorExtras::scaling_factor`], or for TQ+ for Euclid: the length over `sqrt(d)`
+    /// at 1 and 1.5 bits, the length of the centered vector at 2 and 4 bits, see
+    /// [`RadialCorrection`]
     pub scale: f32,
     /// [`TqVectorExtras::l2_length`] squared, for L2
     pub l2_sq: f32,
-    /// For TQ+: [`TqVectorExtras::ec_correction`] of 2 and 4 bits, or
-    /// [`AngularCorrection::radius`] of 1 and 1.5 bits for Euclid
+    /// For TQ+: [`TqVectorExtras::ec_correction`] of 2 and 4 bits, or for Euclid
+    /// [`AngularCorrection::radius`] of 1 and 1.5 bits and [`RadialCorrection`]'s `ρ²` of 2
+    /// and 4 bits
     pub correction: f32,
 }
 
@@ -197,6 +206,7 @@ impl TurboQuantizer {
             error_correction,
             folded_factors,
             angular,
+            radial: _,
         } = self;
 
         folded_factors.as_ref().map_or(0, BlockedFactors::ram_usage)
@@ -259,8 +269,28 @@ impl TurboQuantizer {
                 rotation_dim,
                 error_correction.as_ref(),
             ),
+            radial: Self::radial(bits, distance, padded_dim, error_correction.as_ref()),
             error_correction,
         }
+    }
+
+    /// TQ+ 2 and 4 bits for Euclid: the correction of the symmetric scores, `None` otherwise.
+    fn radial(
+        bits: TQBits,
+        distance: DistanceType,
+        padded_dim: usize,
+        error_correction: Option<&ErrorCorrection>,
+    ) -> Option<RadialCorrection> {
+        match bits {
+            TQBits::Bits2 | TQBits::Bits4 => {}
+            TQBits::Bits1 | TQBits::Bits1_5 | TQBits::Bits8 | TQBits::Bits16 => return None,
+        }
+        match distance {
+            DistanceType::L2 => {}
+            DistanceType::Cosine | DistanceType::Dot | DistanceType::L1 => return None,
+        }
+        let ec = error_correction?;
+        Some(RadialCorrection::new(padded_dim, ec.mm_const))
     }
 
     /// TQ+ 1 and 1.5 bits for Euclid: the correction of the symmetric scores, `None` otherwise.
@@ -636,6 +666,10 @@ impl TurboQuantizer {
     /// Their distance is only close to the score, which takes the cosine of the angle between
     /// the signs where the vectors have its linear estimate.
     ///
+    /// At 2 and 4 bits with TQ+, L2 scores the vectors that [`RadialCorrection`] rebuilds the
+    /// same way: the shift plus the reverted centered centroids scaled to the vector's radius,
+    /// times its length.
+    ///
     /// L1 isn't represented at any width: its score is taken after the inverse rotation, which
     /// doesn't preserve L1 distances.
     pub(crate) fn symmetric_vector<'a>(
@@ -655,21 +689,54 @@ impl TurboQuantizer {
                 step: f64,
                 rotation_dim: usize,
             },
+            /// With the TQ+ correction reverted, its distance from the shift times `stretch`
+            Radial {
+                ec: &'a ErrorCorrection,
+                stretch: f64,
+            },
         }
         let (centroids, extras) = self.unpack_vector(quantized);
-        let (scale, decode) = match (&self.angular, &self.error_correction) {
-            (Some(angular), Some(ec)) => (
-                angular.scale(extras.l2_length()),
-                Decode::Rebuilt {
-                    ec,
-                    step: f64::from(angular.step(extras.ec_correction())),
-                    rotation_dim: self.rotation.dim(),
-                },
-            ),
-            (None, Some(ec)) if self.scores_correction() => {
-                (extras.scaling_factor(), Decode::Reverted(ec))
+        let radial = match (&self.radial, &self.error_correction) {
+            (Some(radial), Some(ec)) => {
+                // `‖X − M‖ / ‖u‖`, the radius over the norm of the centered centroids `u`
+                let (centered, _) = self.unpack_vector(quantized);
+                let centered_sq: f64 = centered
+                    .enumerate()
+                    .map(|(i, c)| (c / f64::from(ec.scale[i])).powi(2))
+                    .sum();
+                let rho_sq = radial
+                    .values(extras.l2_length(), extras.ec_correction())
+                    .correction;
+                let radius = (f64::from(rho_sq) * self.padded_dim as f64).sqrt();
+                let stretch = if centered_sq > 0.0 {
+                    radius / centered_sq.sqrt()
+                } else {
+                    0.0
+                };
+                Some((ec, stretch))
             }
-            (Some(_) | None, Some(_) | None) => (extras.scaling_factor(), Decode::Centroid),
+            (Some(_) | None, Some(_) | None) => None,
+        };
+        let (scale, decode) = if let Some((ec, stretch)) = radial {
+            (
+                extras.l2_length() / (self.padded_dim as f32).sqrt(),
+                Decode::Radial { ec, stretch },
+            )
+        } else {
+            match (&self.angular, &self.error_correction) {
+                (Some(angular), Some(ec)) => (
+                    angular.scale(extras.l2_length()),
+                    Decode::Rebuilt {
+                        ec,
+                        step: f64::from(angular.step(extras.ec_correction())),
+                        rotation_dim: self.rotation.dim(),
+                    },
+                ),
+                (None, Some(ec)) if self.scores_correction() => {
+                    (extras.scaling_factor(), Decode::Reverted(ec))
+                }
+                (Some(_) | None, Some(_) | None) => (extras.scaling_factor(), Decode::Centroid),
+            }
         };
         let scale = f64::from(scale);
         centroids.enumerate().map(move |(i, c)| {
@@ -687,6 +754,9 @@ impl TurboQuantizer {
                         0.0
                     };
                     sign - f64::from(ec.shift[i])
+                }
+                Decode::Radial { ec, stretch } => {
+                    c / f64::from(ec.scale[i]) * stretch - f64::from(ec.shift[i])
                 }
             };
             (c * scale) as f32
@@ -734,6 +804,15 @@ impl TurboQuantizer {
         };
         let (data_v2, extra_v2) = self.split_vector(v2);
         let values_v2 = self.symmetric_values(&extra_v2);
+
+        if self.radial.is_some() {
+            let [dot, norm_v1, norm_v2] = self.score_symmetric_norms(data_v1, data_v2);
+            return RadialCorrection::distance(
+                dot as f32,
+                &RadialCorrection::with_code_norm(*values_v1, norm_v1),
+                &RadialCorrection::with_code_norm(values_v2, norm_v2),
+            );
+        }
 
         // For TQ+, the per-coord-weighted `Σ X+_a_i · X+_b_i · D'_i²` comes
         // from the folded kernels, plus the precomputed `xm_a + xm_b − ⟨M, M⟩`.
@@ -814,6 +893,14 @@ impl TurboQuantizer {
         };
         let (codes, extras) = self.split_vector(vec);
         let values_vec = self.symmetric_values(&extras);
+        if self.radial.is_some() {
+            let [dot, norm_vec] = folded.query.score_norm(codes, factors);
+            return RadialCorrection::distance(
+                dot as f32,
+                &RadialCorrection::with_code_norm(*values, folded.query.norm()),
+                &RadialCorrection::with_code_norm(values_vec, norm_vec),
+            );
+        }
         let raw_int = folded.query.score(codes, factors);
         let raw_dot = folded
             .correction
@@ -854,6 +941,10 @@ impl TurboQuantizer {
                 correction: angular.radius(extras.ec_correction()),
             };
         }
+        // TQ+ 2 and 4 bits for Euclid: the values of `RadialCorrection`, see there
+        if let Some(radial) = &self.radial {
+            return radial.values(extras.l2_length(), extras.ec_correction());
+        }
         let correction = if self.scores_correction() {
             extras.ec_correction()
         } else {
@@ -863,6 +954,22 @@ impl TurboQuantizer {
             scale: extras.scaling_factor(),
             l2_sq,
             correction,
+        }
+    }
+
+    /// [`Self::symmetric_values`] of a vector as the matrix operands keep it, with its `codes`.
+    /// TQ+ at 2 and 4 bits for Euclid divides the `scale` by the norm of the folded codes once
+    /// here, where the per-pair scorers take the norms from the kernels, see
+    /// [`RadialCorrection`].
+    pub(crate) fn matrix_values(
+        &self,
+        codes: &[u8],
+        extras: &TqVectorExtras<'_>,
+    ) -> SymmetricValues {
+        let values = self.symmetric_values(extras);
+        match self.radial {
+            Some(_) => RadialCorrection::with_code_norm(values, self.code_norm(codes)),
+            None => values,
         }
     }
 
@@ -881,6 +988,46 @@ impl TurboQuantizer {
     /// different bytes. Euclid reads it there, see [`AngularCorrection`].
     pub(crate) fn stores_ignored_correction(&self) -> bool {
         self.error_correction.is_some() && !self.scores_correction() && self.angular.is_none()
+    }
+
+    /// TQ+ 2 and 4 bits: `Σ q_a · q_b` of the folded codes `a` and `b`, and their squared
+    /// norms `Σ q_a²` and `Σ q_b²`. The block-order kernels count all three in one pass; the
+    /// dimension-order ones, on CPUs without them, take one pass each.
+    fn score_symmetric_norms(&self, a: &[u8], b: &[u8]) -> [i64; 3] {
+        if let Some(factors) = &self.folded_factors {
+            return factors.score_symmetric_norms(a, b);
+        }
+        let (score, factors) = self.dimension_order_folded();
+        [
+            score(a, b, factors),
+            score(a, a, factors),
+            score(b, b, factors),
+        ]
+    }
+
+    /// TQ+ 2 and 4 bits for Euclid: `Σ q²` of the folded `codes`, see [`RadialCorrection`].
+    pub(crate) fn code_norm(&self, codes: &[u8]) -> i64 {
+        if let Some(factors) = &self.folded_factors {
+            return factors.score_symmetric(codes, codes);
+        }
+        let (score, factors) = self.dimension_order_folded();
+        score(codes, codes, factors)
+    }
+
+    /// TQ+ 2 and 4 bits: the dimension-order folded kernel of the width and its factors.
+    fn dimension_order_folded(&self) -> (FoldedKernel, &[i16]) {
+        let ec = self
+            .error_correction
+            .as_ref()
+            .expect("TQ+ codes of 2 and 4 bits have their error correction");
+        let score: FoldedKernel = match self.bits {
+            TQBits::Bits2 => score_2bit_internal_folded,
+            TQBits::Bits4 => score_4bit_internal_folded,
+            TQBits::Bits1 | TQBits::Bits1_5 | TQBits::Bits8 | TQBits::Bits16 => {
+                unreachable!("TQ+ folds codes of 2 and 4 bits only, not {:?}", self.bits)
+            }
+        };
+        (score, &ec.d_prime_q15)
     }
 
     /// TQ+ symmetric-scoring slow path.

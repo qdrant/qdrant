@@ -11,6 +11,7 @@ pub mod math;
 pub mod matrix;
 mod permutation;
 pub mod quantization;
+mod radial;
 pub mod rotation;
 pub mod simd;
 
