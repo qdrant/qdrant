@@ -86,6 +86,8 @@ pub struct SparseVectorOptimizerConfig {
     pub index_datatype: Option<VectorStorageDatatype>,
     pub storage_type: SparseVectorStorageType,
     pub modifier: Option<Modifier>,
+    /// Datatype of the stored vector values, independent of `index_datatype`.
+    pub storage_datatype: Option<VectorStorageDatatype>,
 }
 
 impl SparseVectorOptimizerConfig {
@@ -115,6 +117,7 @@ impl SparseVectorOptimizerConfig {
             },
             storage_type: self.storage_type,
             modifier: self.modifier,
+            datatype: self.storage_datatype,
         }
     }
 }

@@ -165,6 +165,8 @@ impl SparseVectorConfig {
             },
             storage_type: Default::default(),
             modifier: *modifier,
+            // Named sparse vectors added to an existing collection keep float32 storage
+            datatype: None,
         }
     }
 }

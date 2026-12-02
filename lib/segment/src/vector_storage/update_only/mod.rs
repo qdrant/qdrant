@@ -155,11 +155,10 @@ impl<S: UniversalAppend + 'static> UpdateOnlyVectorStorage<S> {
     pub fn open_sparse(
         fs: &impl UniversalAppendFs<AppendFile = S>,
         path: &Path,
+        datatype: SparseStorageDatatype,
     ) -> OperationResult<Self> {
         Ok(Self::Sparse(Box::new(UpdateOnlySparseVectorStorage::open(
-            fs,
-            path,
-            SparseStorageDatatype::Float32,
+            fs, path, datatype,
         )?)))
     }
 

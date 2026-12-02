@@ -15,5 +15,7 @@ pub mod query_context;
 pub mod segment_record;
 pub mod tiny_map;
 pub mod update_metering;
+#[cfg(test)]
+mod update_metering_tests;
 pub mod vector_name_config;
 pub mod vectors;

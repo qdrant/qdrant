@@ -9,6 +9,7 @@ pub mod update_only;
 pub mod volatile_sparse_vector_storage;
 
 pub use sparse_storage_datatype::SparseStorageDatatype;
+#[cfg(test)]
 pub(crate) use stored_sparse_vectors::StoredSparseVector;
 
 use crate::types::Distance;

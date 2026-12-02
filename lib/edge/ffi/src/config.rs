@@ -1020,6 +1020,8 @@ impl From<SparseVectorDataConfig> for SegmentSparseVectorDataConfig {
             },
             storage_type: SparseVectorStorageType::Mmap,
             modifier: modifier.map(SegmentModifier::from),
+            // Edge stores sparse vectors as float32 only
+            datatype: None,
         }
     }
 }
@@ -1036,6 +1038,7 @@ impl From<SegmentSparseVectorDataConfig> for SparseVectorDataConfig {
                 },
             storage_type: _,
             modifier,
+            datatype: _, // edge stores sparse vectors as float32 only
         } = c;
         SparseVectorDataConfig {
             full_scan_threshold: full_scan_threshold.map(|v| v as u64),

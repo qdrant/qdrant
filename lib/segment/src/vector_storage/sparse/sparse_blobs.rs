@@ -66,3 +66,40 @@ pub(crate) fn decode_untrusted_sparse_bytes(
         SparseStorageDatatype::Float16 => StoredSparseVectorF16::decode_untrusted_bytes(bytes),
     }
 }
+
+/// Round `vector` to the values a storage of `datatype` keeps, so an index built
+/// from it agrees with what reading the storage back returns.
+pub(crate) fn round_to_stored(datatype: SparseStorageDatatype, vector: &mut SparseVector) {
+    match datatype {
+        SparseStorageDatatype::Float32 => {}
+        SparseStorageDatatype::Float16 => {
+            for value in &mut vector.values {
+                *value = StoredSparseVectorF16::stored_value(*value).to_f32();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_matches_stored_values() {
+        let vector = SparseVector::new(vec![3, 1], vec![0.1, 1000.3]).unwrap();
+        for datatype in [
+            SparseStorageDatatype::Float32,
+            SparseStorageDatatype::Float16,
+        ] {
+            let mut rounded = vector.clone();
+            round_to_stored(datatype, &mut rounded);
+            let mut stored =
+                decode_untrusted_sparse_bytes(datatype, &encode_sparse_bytes(datatype, &vector))
+                    .unwrap();
+            // The stored forms sort by index
+            rounded.sort_by_indices();
+            stored.sort_by_indices();
+            assert_eq!(rounded, stored, "{datatype:?}");
+        }
+    }
+}

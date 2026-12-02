@@ -782,6 +782,8 @@ impl CollectionParams {
                             },
                             storage_type: params.storage_type(),
                             modifier: params.modifier,
+                            // Collections always store sparse vectors as float32 for now
+                            datatype: None,
                         },
                     )
                 })

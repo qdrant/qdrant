@@ -43,6 +43,7 @@ fn segment_config(index_type: SparseIndexType, datatype: VectorStorageDatatype) 
                 index: SparseIndexConfig::new(None, index_type, Some(datatype), None),
                 storage_type: SparseVectorStorageType::Mmap,
                 modifier: None,
+                datatype: None,
             },
         )]),
         payload_storage_type: Default::default(),

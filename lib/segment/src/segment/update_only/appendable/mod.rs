@@ -165,11 +165,15 @@ impl<Fs: UniversalAppendFs> StoreComponents<Fs> {
                     sparse_vectors = config
                         .sparse_vector_data
                         .par_iter()
-                        .map(|(vector_name, _config)| {
+                        .map(|(vector_name, sparse_vector_config)| {
                             let _scope = handoff.enter_guard();
                             let path = get_vector_storage_path(segment_path, vector_name);
                             let components = VectorComponents {
-                                storage: UpdateOnlyVectorStorage::open_sparse(fs, &path)?,
+                                storage: UpdateOnlyVectorStorage::open_sparse(
+                                    fs,
+                                    &path,
+                                    sparse_vector_config.storage_datatype()?,
+                                )?,
                                 quantized: None,
                             };
                             Ok((vector_name.clone(), components))

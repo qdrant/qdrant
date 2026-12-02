@@ -366,12 +366,10 @@ pub trait SparseVectorStorageRead: VectorStorageRead {
         F: FnMut(usize, SparseVector);
 
     /// Serialized sparse vector bytes, in the storage-native on-disk form of
-    /// the storage's datatype ([`StoredSparseVector`] for float32). Never
+    /// the storage's datatype (`StoredSparseVector` for float32). Never
     /// zero-copy: re-encoding allocates the returned buffer. Prefer this over
     /// [`Self::with_sparse_bytes_opt`] when an owned `Vec<u8>` is needed, to
     /// skip an extra copy.
-    ///
-    /// [`StoredSparseVector`]: super::sparse::StoredSparseVector
     fn sparse_bytes_opt<P: AccessPattern>(
         &self,
         key: PointOffsetType,

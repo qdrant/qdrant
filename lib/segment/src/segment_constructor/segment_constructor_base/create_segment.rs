@@ -110,7 +110,7 @@ pub(super) fn create_segment(
         let started = Instant::now();
         let vector_storage = sp(create_sparse_vector_storage(
             &vector_storage_path,
-            &sparse_config.storage_type,
+            sparse_config,
         )?);
         log_load_timing(
             segment_path,

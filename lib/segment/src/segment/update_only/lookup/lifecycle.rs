@@ -19,7 +19,6 @@ use crate::segment::{SEGMENT_STATE_FILE, SegmentVersion};
 use crate::segment_constructor::{get_vector_index_path, get_vector_storage_path};
 use crate::types::{SegmentConfig, SegmentState};
 use crate::vector_storage::read_only::VectorStorageReadEnum;
-use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::read_only::ReadOnlySparseVectorStorage;
 
 /// Every component of an update-only segment is opened cold: a writer touches
@@ -178,13 +177,13 @@ impl<Fs: UniversalReadFsAsync> LookupSegment<Fs> {
             })?;
             vector_data.insert(vector_name.clone(), Arc::new(AtomicRefCell::new(storage)));
         }
-        for vector_name in config.sparse_vector_data.keys() {
+        for (vector_name, sparse_vector_config) in &config.sparse_vector_data {
             let path = get_vector_storage_path(segment_path, vector_name);
             let storage =
                 VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
                     &fs,
                     &path,
-                    SparseStorageDatatype::Float32,
+                    sparse_vector_config.storage_datatype()?,
                     WRITER_POPULATE,
                 )?));
             vector_data.insert(vector_name.clone(), Arc::new(AtomicRefCell::new(storage)));
@@ -228,12 +227,12 @@ impl<Fs: UniversalReadFsAsync> LookupSegment<Fs> {
                 Some(WRITER_POPULATE),
             )?;
         }
-        for vector_name in config.sparse_vector_data.keys() {
+        for (vector_name, sparse_vector_config) in &config.sparse_vector_data {
             let path = get_vector_storage_path(segment_path, vector_name);
             ReadOnlySparseVectorStorage::<Fs::File>::preopen(
                 fs,
                 &path,
-                SparseStorageDatatype::Float32,
+                sparse_vector_config.storage_datatype()?,
                 WRITER_POPULATE,
             )?;
         }

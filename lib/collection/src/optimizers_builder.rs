@@ -247,6 +247,8 @@ pub fn build_segment_optimizer_config(
                                 .map(VectorStorageDatatype::from),
                             storage_type: params.storage_type(),
                             modifier: *modifier,
+                            // Collections always store sparse vectors as float32 for now
+                            storage_datatype: None,
                         },
                     )
                 })

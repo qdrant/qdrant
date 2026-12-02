@@ -35,7 +35,6 @@ use crate::types::{
 use crate::vector_storage::VectorStorageRead;
 use crate::vector_storage::quantized::quantized_vectors::ReadOnlyQuantizedVectors;
 use crate::vector_storage::read_only::VectorStorageReadEnum;
-use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::read_only::ReadOnlySparseVectorStorage;
 
 fn schedule_static_files<Fs: UniversalReadFsAsync>(cached_fs: &CachedFs<Fs>, segment_path: &Path) {
@@ -318,7 +317,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             ReadOnlySparseVectorStorage::<S>::preopen(
                 fs,
                 &path,
-                SparseStorageDatatype::Float32,
+                sparse_vector_config.storage_datatype()?,
                 sparse_storage_populate(sparse_vector_config),
             )?;
             check_process_stopped(is_stopped)?;
@@ -450,7 +449,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
                 VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
                     &fs,
                     &path,
-                    SparseStorageDatatype::Float32,
+                    sparse_vector_config.storage_datatype()?,
                     sparse_storage_populate(sparse_vector_config),
                 )?));
             vector_storages.insert(vector_name.clone(), Arc::new(AtomicRefCell::new(storage)));

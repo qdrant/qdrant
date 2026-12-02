@@ -23,6 +23,12 @@ pub struct StoredSparseVectorF16 {
 }
 
 impl StoredSparseVectorF16 {
+    /// How a value is kept. Anything that must agree with the stored values,
+    /// such as an index built from the input vector, rounds with this.
+    pub(crate) fn stored_value(value: f32) -> f16 {
+        f16::from_f32(value)
+    }
+
     /// Fallible counterpart of [`Blob::from_bytes`] for bytes from outside this
     /// storage, see [`StoredSparseVector::decode_untrusted_bytes`].
     ///
@@ -30,15 +36,9 @@ impl StoredSparseVectorF16 {
     /// float32 bytes of a non-empty vector are longer than float16 ones, so a
     /// float32 blob fails here instead of decoding into wrong values.
     pub(crate) fn decode_untrusted_bytes(data: &[u8]) -> Result<SparseVector, OperationError> {
-        let stored: StoredSparseVectorF16 = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .reject_trailing_bytes()
-            .deserialize(data)
-            .map_err(|err| {
-                OperationError::malformed_vector_blob(format!(
-                    "Malformed sparse vector blob: {err}"
-                ))
-            })?;
+        let stored: StoredSparseVectorF16 = strict_bincode().deserialize(data).map_err(|err| {
+            OperationError::malformed_vector_blob(format!("Malformed sparse vector blob: {err}"))
+        })?;
         SparseVector::try_from(stored).map_err(|_| {
             OperationError::malformed_vector_blob(
                 "Malformed sparse vector blob: index out of u32 range",
@@ -47,11 +47,23 @@ impl StoredSparseVectorF16 {
     }
 }
 
+/// The encoding of `bincode::serialize`, with trailing bytes rejected.
+fn strict_bincode() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+}
+
 impl From<&SparseVector> for StoredSparseVectorF16 {
     fn from(vector: &SparseVector) -> Self {
         let mut stored_indices: Vec<_> =
             vector.indices.iter().copied().map(DimId64::from).collect();
-        let mut stored_values: Vec<_> = vector.values.iter().copied().map(f16::from_f32).collect();
+        let mut stored_values: Vec<_> = vector
+            .values
+            .iter()
+            .copied()
+            .map(Self::stored_value)
+            .collect();
 
         double_sort(&mut stored_indices, &mut stored_values);
 
@@ -86,8 +98,11 @@ impl Blob for StoredSparseVectorF16 {
         bincode::serialize(&self).expect("Sparse vector serialization should not fail")
     }
 
+    /// Strict like [`Self::decode_untrusted_bytes`]: the bytes carry no format tag,
+    /// so float32 blobs read by a storage configured as float16 fail here instead
+    /// of decoding into wrong values.
     fn from_bytes(data: &[u8]) -> Result<Self, BlobstoreError> {
-        bincode::deserialize(data).map_err(|err| {
+        strict_bincode().deserialize(data).map_err(|err| {
             BlobstoreError::decode_error(format!("Failed to deserialize sparse vector: {err}"))
         })
     }
@@ -152,10 +167,12 @@ mod tests {
         assert!(StoredSparseVectorF16::decode_untrusted_bytes(&[1, 2, 3]).is_err());
     }
 
-    /// Bytes of the float32 form must not decode as float16.
+    /// Bytes of the float32 form must not decode as float16, from outside the
+    /// storage or from its own blobs.
     #[test]
-    fn untrusted_f32_bytes_are_rejected() {
+    fn f32_bytes_are_rejected() {
         let f32_bytes = StoredSparseVector::from(&vector()).to_bytes();
         assert!(StoredSparseVectorF16::decode_untrusted_bytes(&f32_bytes).is_err());
+        assert!(StoredSparseVectorF16::from_bytes(&f32_bytes).is_err());
     }
 }
