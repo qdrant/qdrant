@@ -55,6 +55,7 @@ impl Segment {
             segment_config,
             error_status: _,
             pending_changes_logs: _,
+            file_observations: _,
         } = self;
 
         let sparse_names = &segment_config.sparse_vector_data;
