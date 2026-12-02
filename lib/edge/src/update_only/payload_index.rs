@@ -44,6 +44,16 @@ pub struct UnpublishOutcome {
     pub unlisted_files: UnlistedFiles,
 }
 
+/// Why a field's index is unpublished, which decides what gets unpublished.
+#[derive(Clone, Copy, Debug)]
+pub enum UnpublishFor<'a> {
+    /// Before [`UpdateOnlyEdgeShard::delete_payload_index`]: unpublishes the index of any schema.
+    Delete,
+    /// Before [`UpdateOnlyEdgeShard::create_payload_index`] with this schema: unpublishes only an
+    /// index of another schema, so segments already built with this one stay published.
+    Replace(&'a PayloadFieldSchema),
+}
+
 struct SegmentRef {
     uuid: Uuid,
     path: PathBuf,
@@ -54,8 +64,10 @@ impl<Fs> UpdateOnlyEdgeShard<Fs>
 where
     Fs: UniversalAppendFs + UniversalWriteFsAsync,
 {
-    /// Replaces an index of another schema. `temp_path` is local scratch for the build; an error
-    /// loses the writer. `should_yield` is asked after each segment changed, so a call progresses.
+    /// Refuses an index of another schema, which [`Self::unpublish_payload_index`] with
+    /// [`UnpublishFor::Replace`] drops first.
+    /// `temp_path` is local scratch for the build; an error loses the writer. `should_yield` is
+    /// asked after each segment changed, so a call progresses.
     pub fn create_payload_index(
         mut self,
         field: &JsonPath,
@@ -70,12 +82,15 @@ where
         for (visited, segment) in segments.iter().enumerate() {
             let config_path = Self::config_path(&segment.path);
             let mut config = self.load_config(&config_path)?;
-            if config
-                .indices
-                .get(field)
-                .is_some_and(|indexed| indexed.schema == *schema && !indexed.types.is_empty())
-            {
-                continue;
+            if let Some(indexed) = config.indices.get(field) {
+                if indexed.schema != *schema {
+                    return Err(OperationError::service_error(format!(
+                        "payload index {field} has another schema, unpublish it first"
+                    )));
+                }
+                if !indexed.types.is_empty() {
+                    continue;
+                }
             }
 
             self.close_writer(segment);
@@ -101,11 +116,12 @@ where
         Ok((self, outcome))
     }
 
-    /// Drops `field` from every segment's config but keeps its files, which followers read until
-    /// they reload; [`Self::delete_payload_index`] removes them. An error loses the writer.
+    /// Drops `field` from every segment's config as `purpose` says, and keeps the files, which
+    /// followers read until they reload. An error loses the writer.
     pub fn unpublish_payload_index(
         mut self,
         field: &JsonPath,
+        purpose: UnpublishFor<'_>,
     ) -> OperationResult<(Self, UnpublishOutcome)> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let mut outcome = UnpublishOutcome {
@@ -115,13 +131,23 @@ where
         for segment in self.segment_refs() {
             let config_path = Self::config_path(&segment.path);
             let mut config = self.load_config(&config_path)?;
-            if config.indices.remove(field).is_some() {
+            let unpublish = config
+                .indices
+                .get(field)
+                .is_some_and(|indexed| match purpose {
+                    UnpublishFor::Delete => true,
+                    UnpublishFor::Replace(schema) => indexed.schema != *schema,
+                });
+            if unpublish {
+                config.indices.remove(field);
                 self.close_writer(&segment);
                 self.save_config(&config_path, &config)?;
                 self.reopen_writer(&segment)?;
                 outcome.changed += 1;
             }
-            if !self.field_files(&segment.path, field)?.is_empty() {
+            if !config.indices.contains_key(field)
+                && !self.field_files(&segment.path, field)?.is_empty()
+            {
                 outcome.unlisted_files = UnlistedFiles::Present;
             }
         }
