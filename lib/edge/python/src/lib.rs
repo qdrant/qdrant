@@ -40,8 +40,6 @@ mod qdrant_edge {
     #[pymodule_export]
     use super::config::graph_indexing::{PyIndexingAlgorithm, PyIndexingEffort};
     #[pymodule_export]
-    use super::config::hnsw_build_datatype::PyHnswBuildDatatype;
-    #[pymodule_export]
     use super::config::quantization::{
         PyBinaryQuantizationConfig, PyBinaryQuantizationEncoding,
         PyBinaryQuantizationQueryEncoding, PyCompressionRatio, PyProductQuantizationConfig,

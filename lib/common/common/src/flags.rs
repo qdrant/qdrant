@@ -105,6 +105,20 @@ pub struct FeatureFlags {
     /// Disabled by default.
     pub pipnn_graph_building: bool,
 
+    /// Build the HNSW graphs of dense float32 vectors without quantization from a temporary
+    /// Turbo8 copy of the vectors: both the main graph (HNSW or PiPNN) and the payload blocks.
+    /// The copy is written to disk next to the segment, about a quarter of the vectors' size,
+    /// and deleted after the build. Searches always score the original vectors. Not used for
+    /// Manhattan distance, GPU builds, or builds that heal an old graph. Builds on a remote
+    /// indexer are sent Turbo8 codes instead of the float32 vectors. Only changes how graphs
+    /// are built: the resulting graph has the same format either way.
+    ///
+    /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
+    /// CPU, but may be slower for fewer dimensions.
+    ///
+    /// Disabled by default.
+    pub turbo8_graph_building: bool,
+
     /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],
     /// [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`],
     /// [`Self::compact_logstore_tracker`] and [`Self::versioned_deletes`].
@@ -132,6 +146,7 @@ impl Default for FeatureFlags {
             combined_vector_storage: true,
             versioned_deletes: false,
             pipnn_graph_building: false,
+            turbo8_graph_building: false,
             serverless_compatible: false,
         }
     }
@@ -176,6 +191,7 @@ impl FeatureFlags {
             // Deliberately not enabled by `all`: it changes the persisted storage format.
             versioned_deletes: false,
             pipnn_graph_building: true,
+            turbo8_graph_building: true,
             serverless_compatible: false,
         }
     }

@@ -51,7 +51,6 @@ fn indexed_config(
         inline_storage: Some(inline_storage),
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
     #[expect(
         deprecated,

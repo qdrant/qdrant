@@ -146,7 +146,6 @@ mod tests {
             inline_storage: None,
             indexing_algorithm: None,
             indexing_effort: None,
-            build_datatype: None,
         };
 
         let mut dense_overrides = HashMap::new();
@@ -300,7 +299,6 @@ mod tests {
             inline_storage: None,
             indexing_algorithm: None,
             indexing_effort: None,
-            build_datatype: None,
         };
 
         let mut hnsw_config_vector1 = hnsw_config_collection;

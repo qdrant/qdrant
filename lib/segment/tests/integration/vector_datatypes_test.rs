@@ -83,7 +83,6 @@ fn test_every_datatype_builds_and_searches(
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     });
 
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();

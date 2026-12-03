@@ -148,7 +148,6 @@ fn build_hnsw_index<R: Rng + ?Sized>(
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
 
     let permit_cpu_count = get_num_indexing_threads(hnsw_config.max_indexing_threads);
@@ -359,7 +358,6 @@ fn build_payload_hnsw_index<R: Rng + ?Sized>(
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
 
     HNSWIndex::build(

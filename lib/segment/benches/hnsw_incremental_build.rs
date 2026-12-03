@@ -374,7 +374,6 @@ fn build_hnsw_index<R: Rng + ?Sized>(
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
 
     let open_args = HnswIndexOpenArgs {

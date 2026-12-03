@@ -128,7 +128,6 @@ fn test_on_disk_segment_snapshot(
                     inline_storage: inline_storage.then_some(true),
                     indexing_algorithm: None,
                     indexing_effort: None,
-                    build_datatype: None,
                 }),
                 quantization_config: inline_storage.then(|| {
                     QuantizationConfig::from(ScalarQuantizationConfig {

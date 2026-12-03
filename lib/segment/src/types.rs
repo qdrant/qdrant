@@ -39,9 +39,7 @@ use validator::{Validate, ValidationError, ValidationErrors};
 use zerocopy::native_endian::U64;
 
 mod graph_indexing;
-mod hnsw_build_datatype;
 pub use self::graph_indexing::{IndexingAlgorithm, IndexingEffort};
-pub use self::hnsw_build_datatype::HnswBuildDatatype;
 use crate::common::anonymize::Anonymize;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::{self, MaybeOneOrMany, MultiValue};
@@ -937,17 +935,6 @@ pub struct HnswConfig {
     /// by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing_effort: Option<IndexingEffort>,
-    /// Datatype the graph is built from: `float32` (default), `turbo8` or `int8`.
-    /// `turbo8` builds from a temporary Turbo8 copy of the vectors on disk (about a quarter of
-    /// their size), `int8` from a temporary int8 scalar quantization (about one byte per
-    /// dimension and vector). Both are deleted after the build; searches always use the
-    /// original vectors. Applies only to dense `float32` vectors without quantization, and not
-    /// to GPU indexing or to `turbo8` with `Manhattan` distance; ignored otherwise.
-    /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
-    /// CPU, but may be slower for fewer dimensions. `int8` builds the graph faster than `turbo8`,
-    /// with slightly lower recall.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_datatype: Option<HnswBuildDatatype>,
 }
 
 impl HnswConfig {
@@ -975,8 +962,6 @@ impl HnswConfig {
             // Compared resolved, so that setting the default explicitly does not trigger a rebuild
             indexing_algorithm: _,
             indexing_effort: _,
-            // Changes how future builds run, not what a built graph is for
-            build_datatype: _,
         } = *self;
 
         m != other.m
@@ -1809,7 +1794,6 @@ impl Default for HnswConfig {
             inline_storage: None,
             indexing_algorithm: None,
             indexing_effort: None,
-            build_datatype: None,
         }
     }
 }
@@ -5189,45 +5173,6 @@ mod tests {
 
     use super::test_utils::{build_polygon, build_polygon_with_interiors};
     use super::*;
-
-    #[test]
-    fn build_datatype_change_needs_no_rebuild() {
-        let float32 = HnswConfig::default();
-        for build_datatype in [
-            HnswBuildDatatype::Float32,
-            HnswBuildDatatype::Turbo8,
-            HnswBuildDatatype::Int8,
-        ] {
-            let other = HnswConfig {
-                build_datatype: Some(build_datatype),
-                ..float32
-            };
-            assert!(
-                !float32.mismatch_requires_rebuild(&other),
-                "{build_datatype:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn build_datatype_round_trips_and_defaults_to_unset() {
-        let config = HnswConfig {
-            build_datatype: Some(HnswBuildDatatype::Turbo8),
-            ..HnswConfig::default()
-        };
-        let json = serde_json::to_string(&config).unwrap();
-        assert!(json.contains(r#""build_datatype":"turbo8""#), "{json}");
-        assert_eq!(serde_json::from_str::<HnswConfig>(&json).unwrap(), config);
-        // Configs written before the field existed read as unset and write no field
-        let old: HnswConfig =
-            serde_json::from_str(r#"{"m": 16, "full_scan_threshold": 10000}"#).unwrap();
-        assert_eq!(old.build_datatype, None);
-        assert!(
-            !serde_json::to_string(&old)
-                .unwrap()
-                .contains("build_datatype")
-        );
-    }
 
     #[test]
     fn test_memory_legacy_mapping() {

@@ -50,7 +50,7 @@ mod remote_steps;
 mod remote_steps;
 
 use self::block_filter::BlockSkip;
-use self::build_vectors::BuildVectors;
+use self::build_vectors::{BuildDatatype, BuildVectors};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
@@ -141,6 +141,8 @@ impl HNSWIndex {
         });
         let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
 
+        let build_datatype = BuildDatatype::from_feature_flags(&feature_flags);
+
         // Remote indexing, if configured and the vector data is large enough (§4.2)
         let remote = remote_steps::build_args(
             path,
@@ -176,7 +178,7 @@ impl HNSWIndex {
             && (ctx.has_main_graph() || !payload_block_fields.is_empty());
         let build_vectors = if prepare_build_vectors {
             BuildVectors::prepare(
-                hnsw_config.build_datatype,
+                build_datatype,
                 path,
                 &vector_storage_ref,
                 quantized_vectors_ref.as_ref(),

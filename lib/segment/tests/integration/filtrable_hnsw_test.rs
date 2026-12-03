@@ -97,7 +97,6 @@ fn test_filterable_hnsw() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
 
     let vector_storage = &segment.vector_data[DEFAULT_VECTOR_NAME].vector_storage;
@@ -289,7 +288,6 @@ fn test_hnsw_search_top_zero(#[case] num_vectors: u64, #[case] full_scan_thresho
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
 
     let vector_storage = &segment.vector_data[DEFAULT_VECTOR_NAME].vector_storage;
@@ -417,7 +415,6 @@ fn acorn_searches_are_counted_separately() {
                 inline_storage: None,
                 indexing_algorithm: None,
                 indexing_effort: None,
-                build_datatype: None,
             },
         },
         VectorIndexBuildArgs {

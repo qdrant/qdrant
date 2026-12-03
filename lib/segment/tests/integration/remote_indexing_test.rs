@@ -190,7 +190,6 @@ fn build_healing(
                 inline_storage: None,
                 indexing_algorithm: None,
                 indexing_effort: None,
-                build_datatype: None,
             },
         },
         VectorIndexBuildArgs {
