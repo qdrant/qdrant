@@ -182,14 +182,14 @@ fn test_set_empty_payload() {
 
     let point_id = 42;
 
-    let values_count = index.inner().get_values(point_id).unwrap().count();
+    let values_count = index.inner().get_values(point_id).unwrap().unwrap().count();
 
     assert_ne!(values_count, 0);
 
     let payload = serde_json::json!(null);
     index.add_point(point_id, &[&payload]).unwrap();
 
-    let values_count = index.inner().get_values(point_id).unwrap().count();
+    let values_count = index.inner().get_values(point_id).unwrap().unwrap().count();
 
     assert_eq!(values_count, 0);
 }
@@ -437,6 +437,36 @@ fn test_pinned_numeric_index_load_fails_on_unreadable_values() {
         result.is_err(),
         "a pinned index must not load when its values can't be read",
     );
+}
+
+/// Per-point reads of an on-disk index happen at query time. A read that
+/// fails must surface as an error, not as a point without values.
+#[test]
+fn test_on_disk_numeric_index_reports_unreadable_values() {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::Mmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    // Keep the header but cut off the per-point ranges and values, so every
+    // per-point read runs past the end of the file.
+    let point_to_values = temp_dir.path().join("point_to_values.bin");
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(&point_to_values)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+
+    let index = open_index_from_disk(temp_dir.path(), IndexType::Mmap, &empty_deleted());
+    assert!(index.get_values(0).is_err());
+    assert!(index.values_count(0).is_err());
+    assert!(index.values_is_empty(0).is_err());
 }
 
 #[rstest]
@@ -971,10 +1001,10 @@ fn test_remove_reopen() {
 
     // Per-point queries: deleted points report no values; live points still
     // see their original value.
-    assert_eq!(index.values_count(0), 1);
-    assert_eq!(index.values_count(1), 0);
-    assert_eq!(index.values_count(2), 1);
-    assert_eq!(index.values_count(3), 0);
+    assert_eq!(index.values_count(0).unwrap(), 1);
+    assert_eq!(index.values_count(1).unwrap(), 0);
+    assert_eq!(index.values_count(2).unwrap(), 1);
+    assert_eq!(index.values_count(3).unwrap(), 0);
 }
 
 /// Regression test for #9049: fractional `f64` range bounds were truncated
@@ -1085,7 +1115,7 @@ fn test_block_index_fallback_equivalence() {
     // pairs at the edges of a block.
     let stored_values = (0..3000)
         .step_by(97)
-        .flat_map(|idx| index.get_values(idx).into_iter().flatten())
+        .flat_map(|idx| index.get_values(idx).unwrap().into_iter().flatten())
         .collect_vec();
     drop(index);
 

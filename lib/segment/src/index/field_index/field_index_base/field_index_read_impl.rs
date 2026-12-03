@@ -206,15 +206,15 @@ impl FieldIndexRead for FieldIndex {
 
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         Ok(match self {
-            FieldIndex::IntIndex(index) => index.values_count(point_id),
-            FieldIndex::DatetimeIndex(index) => index.values_count(point_id),
+            FieldIndex::IntIndex(index) => index.values_count(point_id)?,
+            FieldIndex::DatetimeIndex(index) => index.values_count(point_id)?,
             FieldIndex::IntMapIndex(index) => index.values_count(point_id),
             FieldIndex::KeywordIndex(index) => index.values_count(point_id),
-            FieldIndex::FloatIndex(index) => index.values_count(point_id),
+            FieldIndex::FloatIndex(index) => index.values_count(point_id)?,
             FieldIndex::GeoIndex(index) => index.values_count(point_id),
             FieldIndex::BoolIndex(index) => index.values_count(point_id)?,
             FieldIndex::FullTextIndex(index) => index.values_count(point_id),
-            FieldIndex::UuidIndex(index) => index.values_count(point_id),
+            FieldIndex::UuidIndex(index) => index.values_count(point_id)?,
             FieldIndex::UuidMapIndex(index) => index.values_count(point_id),
             FieldIndex::NullIndex(index) => index.values_count(point_id)?,
             FieldIndex::Nested(index) => index.values_count(point_id)?,
@@ -223,15 +223,15 @@ impl FieldIndexRead for FieldIndex {
 
     fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         Ok(match self {
-            FieldIndex::IntIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::DatetimeIndex(index) => index.values_is_empty(point_id),
+            FieldIndex::IntIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::DatetimeIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::IntMapIndex(index) => index.values_is_empty(point_id),
             FieldIndex::KeywordIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::FloatIndex(index) => index.values_is_empty(point_id),
+            FieldIndex::FloatIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::GeoIndex(index) => index.values_is_empty(point_id),
             FieldIndex::BoolIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::FullTextIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::UuidIndex(index) => index.values_is_empty(point_id),
+            FieldIndex::UuidIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::UuidMapIndex(index) => index.values_is_empty(point_id),
             FieldIndex::NullIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::Nested(index) => index.values_is_empty(point_id)?,
