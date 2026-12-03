@@ -249,7 +249,11 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ClearPayloadPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("ClearPayloadPoints.points", ""),
             ("UpdateBatchPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
-            ("UpdateBatchPoints.operations", "length(min = 1)"),
+            ("UpdateBatchPoints.operations", "length(min = 1), nested"),
+            ("PointsUpdateOperation.operation", ""),
+            // The existing `DeletePoints.points` rule already matches the nested
+            // `PointsUpdateOperation.DeletePoints` by suffix; `ClearPayload` needs its own.
+            ("PointsUpdateOperation.ClearPayload.points", ""),
             ("CreateFieldIndexCollection.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("CreateFieldIndexCollection.field_name", "length(min = 1)"),
             ("CreateFieldIndexCollection.field_index_params", ""),
@@ -405,6 +409,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("SearchMatrixPoints.timeout", "range(min = 1)")
         ], &[
             "SparseVectorCreationConfig",
+            "PointsUpdateOperation.ClearPayload",
         ])
         .type_attribute(".", "#[derive(serde::Serialize)]")
         // Service: points_internal_service.proto
