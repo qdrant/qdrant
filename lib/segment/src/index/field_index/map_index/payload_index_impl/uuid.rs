@@ -229,10 +229,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                let estimations = uuids
-                    .into_iter()
-                    .map(|uuid| index.match_cardinality(&uuid))
-                    .collect::<OperationResult<Vec<_>>>()?;
+                let mut estimations = Vec::with_capacity(uuids.len());
+                index.count_for_values_batch(uuids.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
