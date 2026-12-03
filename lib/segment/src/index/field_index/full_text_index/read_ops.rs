@@ -461,6 +461,12 @@ pub struct FullTextConditionChecker<'a, T> {
     parsed_query: ParsedQuery,
 }
 
+impl<'a, T> FullTextConditionChecker<'a, T> {
+    pub fn index(&self) -> &'a T {
+        self.index
+    }
+}
+
 impl<T: FullTextIndexRead> ConditionChecker for FullTextConditionChecker<'_, T> {
     type Error = OperationError;
 

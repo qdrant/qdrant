@@ -1,7 +1,12 @@
+use std::sync::Arc;
+
 use common::ambient;
 use common::bitvec::BitVec;
 use common::condition_checker::{ConditionChecker, assert_congruence};
-use common::universal_io::MmapFs;
+use common::universal_io::{
+    CachedFs, CachedReadFs as _, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
+    MmapFile, MmapFs, Populate, UniversalReadFs,
+};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use rand::prelude::*;
@@ -9,6 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::data_types::index::TextIndexParams;
+use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::index_selector::IndexSelector;
 use crate::index::field_index::{
     FieldIndexBuilderTrait, PayloadFieldIndexRead, ReadOnlyFieldIndex,
@@ -229,6 +235,32 @@ fn check_index<T: Serialize>(
             let index = index.unwrap().unwrap();
             let checker = index.condition_checker(condition);
             assert_congruence(&checker.unwrap().unwrap(), n as _, &mut rng);
+
+            // Same files through the disk cache: boxed checkers
+            let local = tempfile::tempdir().unwrap();
+            let cache_fs = DiskCacheFs::<MmapFile>::from_context(DiskCacheFsContext {
+                config: Arc::new(
+                    DiskCacheConfig::new(dir.to_path_buf(), local.path().to_path_buf()).unwrap(),
+                ),
+                remote: Default::default(),
+            })
+            .unwrap();
+            let mut cache_fs = CachedFs::new(cache_fs, dir).unwrap();
+            cache_fs.cache_file_info().unwrap();
+            for populate in [None, Some(Populate::Blocking)] {
+                let index = ReadOnlyFieldIndex::<DiskCache<MmapFile>>::open(
+                    &cache_fs, dir, &field, schema, &r#type, n, &deleted, populate,
+                );
+                let index = index.unwrap().unwrap();
+                let checker = index.condition_checker(condition).unwrap().unwrap();
+                // `Pinned` builds a heap index; `Blocking` opens a `Cold` build cached
+                let cold = memory == Memory::Cold && populate.is_none();
+                // full-text with unseen tokens is `Constant`
+                if !matches!(checker, ConditionCheckerEnum::Constant(_)) {
+                    assert_eq!(checker.reads_cold_index(), cold, "{memory:?} {populate:?}");
+                }
+                assert_congruence(&checker, n, &mut rng);
+            }
         }
     }
 }
