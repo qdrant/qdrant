@@ -9880,6 +9880,7 @@ pub struct PointsUpdateOperation {
 /// Nested message and enum types in `PointsUpdateOperation`.
 pub mod points_update_operation {
     #[allow(clippy::all)]
+    #[derive(validator::Validate)]
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct PointStructList {
@@ -9891,12 +9892,14 @@ pub mod points_update_operation {
         /// Filter to apply when updating existing points. Only points matching this filter will be updated.
         /// Points that don't match will keep their current state. New points will be inserted regardless of the filter.
         #[prost(message, optional, tag = "3")]
+        #[validate(nested)]
         pub update_filter: ::core::option::Option<super::Filter>,
         /// Mode of the upsert operation: insert_only, upsert (default), update_only
         #[prost(enumeration = "super::UpdateMode", optional, tag = "4")]
         pub update_mode: ::core::option::Option<i32>,
     }
     #[allow(clippy::all)]
+    #[derive(validator::Validate)]
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SetPayload {
@@ -9907,6 +9910,7 @@ pub mod points_update_operation {
         >,
         /// Affected points
         #[prost(message, optional, tag = "2")]
+        #[validate(nested)]
         pub points_selector: ::core::option::Option<super::PointsSelector>,
         /// Option for custom sharding to specify used shard keys
         #[prost(message, optional, tag = "3")]
@@ -9916,6 +9920,7 @@ pub mod points_update_operation {
         pub key: ::core::option::Option<::prost::alloc::string::String>,
     }
     #[allow(clippy::all)]
+    #[derive(validator::Validate)]
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct OverwritePayload {
@@ -9926,6 +9931,7 @@ pub mod points_update_operation {
         >,
         /// Affected points
         #[prost(message, optional, tag = "2")]
+        #[validate(nested)]
         pub points_selector: ::core::option::Option<super::PointsSelector>,
         /// Option for custom sharding to specify used shard keys
         #[prost(message, optional, tag = "3")]
@@ -9935,6 +9941,7 @@ pub mod points_update_operation {
         pub key: ::core::option::Option<::prost::alloc::string::String>,
     }
     #[allow(clippy::all)]
+    #[derive(validator::Validate)]
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct DeletePayload {
@@ -9942,12 +9949,14 @@ pub mod points_update_operation {
         pub keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
         /// Affected points
         #[prost(message, optional, tag = "2")]
+        #[validate(nested)]
         pub points_selector: ::core::option::Option<super::PointsSelector>,
         /// Option for custom sharding to specify used shard keys
         #[prost(message, optional, tag = "3")]
         pub shard_key_selector: ::core::option::Option<super::ShardKeySelector>,
     }
     #[allow(clippy::all)]
+    #[derive(validator::Validate)]
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct UpdateVectors {
@@ -9959,14 +9968,17 @@ pub mod points_update_operation {
         pub shard_key_selector: ::core::option::Option<super::ShardKeySelector>,
         /// If specified, only points that match this filter will be updated
         #[prost(message, optional, tag = "3")]
+        #[validate(nested)]
         pub update_filter: ::core::option::Option<super::Filter>,
     }
     #[allow(clippy::all)]
+    #[derive(validator::Validate)]
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct DeleteVectors {
         /// Affected points
         #[prost(message, optional, tag = "1")]
+        #[validate(nested)]
         pub points_selector: ::core::option::Option<super::PointsSelector>,
         /// List of vector names to delete
         #[prost(message, optional, tag = "2")]

@@ -653,11 +653,16 @@ impl Validate for super::qdrant::points_update_operation::Operation {
     fn validate(&self) -> Result<(), ValidationErrors> {
         use grpc::points_update_operation::Operation;
         match self {
+            Operation::Upsert(op) => op.validate(),
+            Operation::DeleteDeprecated(selector) => selector.validate(),
+            Operation::SetPayload(op) => op.validate(),
+            Operation::OverwritePayload(op) => op.validate(),
+            Operation::DeletePayload(op) => op.validate(),
+            Operation::UpdateVectors(op) => op.validate(),
+            Operation::DeleteVectors(op) => op.validate(),
             Operation::DeletePoints(op) => op.validate(),
             Operation::ClearPayload(op) => op.validate(),
-            Operation::DeleteDeprecated(selector) => selector.validate(),
             Operation::ClearPayloadDeprecated(selector) => selector.validate(),
-            _ => Ok(()),
         }
     }
 }
@@ -1210,5 +1215,74 @@ mod tests {
         assert!(batch(delete, selector(1)).validate().is_ok());
         assert!(batch(clear_payload, selector(0)).validate().is_err());
         assert!(batch(clear_payload, selector(1)).validate().is_ok());
+    }
+
+    #[test]
+    fn test_update_batch_validates_every_operation_selector() {
+        // Every batch operation that carries a selector or filter must descend
+        // into it, not just delete and clear-payload, so a batch request cannot
+        // bypass the rules the single-operation endpoints enforce.
+        fn filter(min_count: usize) -> Option<Filter> {
+            Some(Filter {
+                min_should: Some(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                ..Default::default()
+            })
+        }
+
+        fn selector(min_count: usize) -> Option<PointsSelector> {
+            Some(PointsSelector {
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(
+                    filter(min_count).unwrap(),
+                )),
+            })
+        }
+
+        fn operations(min_count: usize) -> Vec<points_update_operation::Operation> {
+            use points_update_operation as op;
+            vec![
+                op::Operation::Upsert(op::PointStructList {
+                    update_filter: filter(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::SetPayload(op::SetPayload {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::OverwritePayload(op::OverwritePayload {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::DeletePayload(op::DeletePayload {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::UpdateVectors(op::UpdateVectors {
+                    update_filter: filter(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::DeleteVectors(op::DeleteVectors {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+            ]
+        }
+
+        let batch = |operation: points_update_operation::Operation| UpdateBatchPoints {
+            collection_name: "test".into(),
+            operations: vec![PointsUpdateOperation {
+                operation: Some(operation),
+            }],
+            ..Default::default()
+        };
+
+        for operation in operations(0) {
+            assert!(batch(operation).validate().is_err());
+        }
+        for operation in operations(1) {
+            assert!(batch(operation).validate().is_ok());
+        }
     }
 }
