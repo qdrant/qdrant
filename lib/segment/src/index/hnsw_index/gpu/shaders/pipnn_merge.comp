@@ -1,0 +1,42 @@
+#version 460
+// Merge: one invocation per result row of a launch, merges the row's partial lists (one per
+// column tile of its job) into its final KTOP picks, NO_PICK in the slots left over.
+#extension GL_GOOGLE_include_directive : require
+#include "pipnn_common.comp"
+
+layout(local_size_x = WORKGROUP) in;
+
+layout(set = 0, binding = BINDING_PARTIAL_SCORES) readonly restrict buffer PartialScores {
+    float data[];
+} partialScores;
+
+layout(set = 0, binding = BINDING_PARTIAL_COLS) readonly restrict buffer PartialCols {
+    uint data[];
+} partialCols;
+
+layout(set = 0, binding = BINDING_RESULT_SCORES) writeonly restrict buffer ResultScores {
+    float data[];
+} resultScores;
+
+layout(set = 0, binding = BINDING_RESULT_COLS) writeonly restrict buffer ResultCols {
+    uint data[];
+} resultCols;
+
+void main() {
+    uint g = group_index() * WORKGROUP + gl_LocalInvocationIndex;
+    if (g >= params.resultRows) {
+        return;
+    }
+    Job job = load_job(jobs.data[params.rowJobsAt + g]);
+    uint T = (job.cols + TC - 1) / TC;
+    uint base = job.partialFirst + (g - job.resultFirst) * T * KTOP;
+    TOPK_INIT(bs, bc)
+    for (uint e = 0; e < T * KTOP; e++) {
+        uint c = partialCols.data[base + e];
+        if (c != NO_PICK) TOPK_INSERT(bs, bc, partialScores.data[base + e], c)
+    }
+    [[unroll]] for (uint q = 0; q < KTOP; q++) {
+        resultScores.data[g * KTOP + q] = bs[q];
+        resultCols.data[g * KTOP + q] = bc[q];
+    }
+}

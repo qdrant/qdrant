@@ -8,11 +8,17 @@
 mod original;
 mod pair_scorer;
 mod quantized;
+#[cfg(any(test, feature = "gpu"))]
+mod score_form;
 #[cfg(test)]
 pub(crate) mod test_fixture;
 
 use common::types::PointOffsetType;
 use quantization::DuplicateKey;
+#[cfg(feature = "gpu")]
+pub use score_form::F32Metric;
+#[cfg(feature = "gpu")]
+pub use score_form::F32ScoreForm;
 
 use crate::common::operation_error::OperationResult;
 use crate::vector_storage::VectorStorageEnum;
