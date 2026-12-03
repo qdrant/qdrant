@@ -131,7 +131,6 @@ fn build_immutable_segment(
                 storage_type: VectorStorageType::Mmap,
                 index: Indexes::Hnsw(HnswConfig {
                     inline_storage: inline_storage.then_some(true),
-                    build_datatype: None,
                     ..HnswConfig::default()
                 }),
                 quantization_config,

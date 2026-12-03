@@ -1,4 +1,4 @@
-//! Builds through `HNSWIndex::build` with `hnsw_config.build_datatype` set.
+//! Builds through `HNSWIndex::build` with the `turbo8_graph_building` feature flag.
 
 // Deprecated storage placement params (`on_disk`, `always_ram`) are still part of the configs
 #![allow(deprecated)]
@@ -29,8 +29,8 @@ use crate::segment::Segment;
 use crate::segment_constructor::VectorIndexBuildArgs;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{
-    Distance, HnswBuildDatatype, HnswConfig, HnswGlobalConfig, Memory, QuantizationConfig,
-    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SeqNumberType,
+    Distance, HnswConfig, HnswGlobalConfig, Memory, QuantizationConfig, ScalarQuantization,
+    ScalarQuantizationConfig, ScalarType, SeqNumberType,
 };
 use crate::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
@@ -38,19 +38,27 @@ use crate::vector_storage::quantized::quantized_vectors::{
 
 type SharedQuantized = Arc<AtomicRefCell<Option<QuantizedVectors>>>;
 
+/// Feature flags with `turbo8_graph_building` on.
+fn turbo8() -> FeatureFlags {
+    FeatureFlags {
+        turbo8_graph_building: true,
+        ..FeatureFlags::default()
+    }
+}
+
 /// Builds the index of `segment` at `<parent>/index` on 4 threads with seed 1, PiPNN's minimum
 /// size at `min_points`, and returns the parent directory with the result.
 fn build(
     segment: &Segment,
     quantized: &SharedQuantized,
-    build_datatype: Option<HnswBuildDatatype>,
+    feature_flags: FeatureFlags,
     min_points: usize,
     stopped: &AtomicBool,
 ) -> (TempDir, OperationResult<HNSWIndex>) {
     build_with(
         segment,
         quantized,
-        build_datatype,
+        feature_flags,
         min_points,
         stopped,
         &[],
@@ -62,16 +70,15 @@ fn build(
 fn build_with(
     segment: &Segment,
     quantized: &SharedQuantized,
-    build_datatype: Option<HnswBuildDatatype>,
+    feature_flags: FeatureFlags,
     min_points: usize,
     stopped: &AtomicBool,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
     threads: usize,
 ) -> (TempDir, OperationResult<HNSWIndex>) {
-    let parent = Builder::new().prefix("build_datatype").tempdir().unwrap();
+    let parent = Builder::new().prefix("turbo8_build").tempdir().unwrap();
     let path = parent.path().join("index");
     let hnsw_config = HnswConfig {
-        build_datatype,
         m: 16,
         ef_construct: Some(100),
         // In KB: about 160 vectors of dimension 16, so that searches use the graph
@@ -100,7 +107,7 @@ fn build_with(
                 rng: &mut rng,
                 stopped,
                 hnsw_global_config: &HnswGlobalConfig::default(),
-                feature_flags: FeatureFlags::default(),
+                feature_flags,
                 inline_vectors: false,
                 progress: ProgressTracker::new_for_test(),
             },
@@ -116,13 +123,10 @@ fn only_index_left(parent: &TempDir) -> bool {
         .all(|entry| entry.unwrap().file_name() == "index")
 }
 
-/// The graph is built from the build datatype (PiPNN is deterministic, so its graph differs
-/// from the float32 one), searches as well, and nothing temporary is left.
+/// The graph is built from the Turbo8 copy (PiPNN is deterministic, so its graph differs from
+/// the float32 one), searches as well, and nothing temporary is left.
 #[rstest]
-fn builds_from_build_datatype(
-    #[values(HnswBuildDatatype::Turbo8, HnswBuildDatatype::Int8)] build_datatype: HnswBuildDatatype,
-    #[values(ANY_SIZE, NEVER)] min_points: usize,
-) {
+fn builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usize) {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let segment = make_segment(dir.path(), Distance::Cosine, 42);
@@ -132,30 +136,30 @@ fn builds_from_build_datatype(
     let (_float32_parent, float32) = build(
         &segment,
         &none,
-        Some(HnswBuildDatatype::Float32),
+        FeatureFlags::default(),
         min_points,
         &no_stop,
     );
     let float32 = float32.unwrap();
-    let (parent, index) = build(&segment, &none, Some(build_datatype), min_points, &no_stop);
+    let (parent, index) = build(&segment, &none, turbo8(), min_points, &no_stop);
     let index = index.unwrap();
 
     assert!(only_index_left(&parent));
     let (float32_recall, index_recall) = (recall(&float32, 7), recall(&index, 7));
     assert!(
         index_recall >= float32_recall - 0.05,
-        "{build_datatype:?} recall {index_recall}, float32 {float32_recall}",
+        "Turbo8 recall {index_recall}, float32 {float32_recall}",
     );
     if min_points == ANY_SIZE {
         assert!(
             graph_links(&index) != graph_links(&float32),
-            "{build_datatype:?} built the float32 graph",
+            "Turbo8 built the float32 graph",
         );
     }
 }
 
-/// With quantization the build scores the quantized vectors as without the setting: the same
-/// PiPNN graph.
+/// With quantization the build scores the quantized vectors as without the flag: the same PiPNN
+/// graph.
 #[test]
 fn ignored_with_quantization() {
     let _scope = ambient::test_guard();
@@ -185,23 +189,23 @@ fn ignored_with_quantization() {
     .unwrap();
     let quantized = SharedQuantized::new(AtomicRefCell::new(Some(quantized)));
 
-    let (parent, turbo8) = build(
+    let (parent, with_turbo8) = build(&segment, &quantized, turbo8(), ANY_SIZE, &no_stop);
+    let (_float32_parent, float32) = build(
         &segment,
         &quantized,
-        Some(HnswBuildDatatype::Turbo8),
+        FeatureFlags::default(),
         ANY_SIZE,
         &no_stop,
     );
-    let (_float32_parent, float32) = build(&segment, &quantized, None, ANY_SIZE, &no_stop);
     assert!(only_index_left(&parent));
-    assert!(graph_links(&turbo8.unwrap()) == graph_links(&float32.unwrap()));
+    assert!(graph_links(&with_turbo8.unwrap()) == graph_links(&float32.unwrap()));
 }
 
 /// Healing builds from the segment's own vectors: it keeps most of an old graph, and must not
 /// encode every vector for the points it inserts. On one thread healing is deterministic, so
-/// the graph healed with `turbo8` is the float32 one.
+/// the graph healed with the flag on is the float32 one.
 #[test]
-fn healing_ignores_build_datatype() {
+fn healing_ignores_turbo8() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     // The old graph has the first 5/6 of the points; healing inserts the rest
@@ -214,16 +218,22 @@ fn healing_ignores_build_datatype() {
     let segment = make_segment(&dir.path().join("new"), Distance::Cosine, 42);
     let none = SharedQuantized::default();
     let no_stop = AtomicBool::new(false);
-    let (_old_parent, old) = build(&old_segment, &none, None, NEVER, &no_stop);
+    let (_old_parent, old) = build(
+        &old_segment,
+        &none,
+        FeatureFlags::default(),
+        NEVER,
+        &no_stop,
+    );
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
         old.unwrap(),
     )))];
 
-    let heal = |build_datatype| {
+    let heal = |feature_flags| {
         let (_parent, index) = build_with(
             &segment,
             &none,
-            Some(build_datatype),
+            feature_flags,
             NEVER,
             &no_stop,
             &old_indices,
@@ -231,12 +241,12 @@ fn healing_ignores_build_datatype() {
         );
         graph_links(&index.unwrap())
     };
-    assert!(heal(HnswBuildDatatype::Turbo8) == heal(HnswBuildDatatype::Float32));
+    assert!(heal(turbo8()) == heal(FeatureFlags::default()));
 }
 
 /// Deleted points get no links and nobody links to them.
 #[test]
-fn deleted_points_unlinked_with_build_datatype() {
+fn deleted_points_unlinked_with_turbo8() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let mut segment = make_segment(dir.path(), Distance::Cosine, 42);
@@ -254,7 +264,7 @@ fn deleted_points_unlinked_with_build_datatype() {
     let (_parent, index) = build(
         &segment,
         &SharedQuantized::default(),
-        Some(HnswBuildDatatype::Turbo8),
+        turbo8(),
         ANY_SIZE,
         &AtomicBool::new(false),
     );
@@ -272,14 +282,14 @@ fn deleted_points_unlinked_with_build_datatype() {
 }
 
 #[test]
-fn empty_segment_with_build_datatype() {
+fn empty_segment_with_turbo8() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let segment = build_simple_segment(dir.path(), DIM, Distance::Cosine).unwrap();
     let (parent, index) = build(
         &segment,
         &SharedQuantized::default(),
-        Some(HnswBuildDatatype::Turbo8),
+        turbo8(),
         NEVER,
         &AtomicBool::new(false),
     );
@@ -295,7 +305,7 @@ fn stopped_build_leaves_no_build_vectors() {
     let (parent, index) = build(
         &segment,
         &SharedQuantized::default(),
-        Some(HnswBuildDatatype::Turbo8),
+        turbo8(),
         ANY_SIZE,
         &AtomicBool::new(true),
     );

@@ -9,9 +9,9 @@ use segment::types::{
     BinaryQuantizationEncoding as SegmentBinaryQuantizationEncoding,
     BinaryQuantizationQueryEncoding as SegmentBinaryQuantizationQueryEncoding,
     CompressionRatio as SegmentCompressionRatio, Distance as SegmentDistance,
-    HnswBuildDatatype as SegmentHnswBuildDatatype, HnswConfig as SegmentHnswConfig, Indexes,
-    IndexingAlgorithm as SegmentIndexingAlgorithm, IndexingEffort as SegmentIndexingEffort,
-    Memory as SegmentMemory, MultiVectorComparator as SegmentMultiVectorComparator,
+    HnswConfig as SegmentHnswConfig, Indexes, IndexingAlgorithm as SegmentIndexingAlgorithm,
+    IndexingEffort as SegmentIndexingEffort, Memory as SegmentMemory,
+    MultiVectorComparator as SegmentMultiVectorComparator,
     MultiVectorConfig as SegmentMultiVectorConfig, PayloadStorageType, ProductQuantization,
     ProductQuantizationConfig, QuantizationConfig as SegmentQuantizationConfig, ScalarQuantization,
     ScalarQuantizationConfig, ScalarType as SegmentScalarType, SegmentConfig,
@@ -399,28 +399,6 @@ impl From<IndexingAlgorithm> for SegmentIndexingAlgorithm {
     }
 }
 
-/// Datatype an HNSW graph is built from, see `HnswIndexConfig::build_datatype`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum HnswBuildDatatype {
-    /// The original vectors. Default.
-    Float32,
-    /// A temporary Turbo8 copy of the vectors: about as accurate as `Float32`.
-    Turbo8,
-    /// Temporary int8 scalar quantization of the vectors: faster than `Turbo8`,
-    /// slightly lower recall.
-    Int8,
-}
-
-impl From<HnswBuildDatatype> for SegmentHnswBuildDatatype {
-    fn from(build_datatype: HnswBuildDatatype) -> Self {
-        match build_datatype {
-            HnswBuildDatatype::Float32 => SegmentHnswBuildDatatype::Float32,
-            HnswBuildDatatype::Turbo8 => SegmentHnswBuildDatatype::Turbo8,
-            HnswBuildDatatype::Int8 => SegmentHnswBuildDatatype::Int8,
-        }
-    }
-}
-
 impl From<SegmentIndexingAlgorithm> for IndexingAlgorithm {
     fn from(algorithm: SegmentIndexingAlgorithm) -> Self {
         match algorithm {
@@ -459,16 +437,6 @@ impl From<SegmentIndexingEffort> for IndexingEffort {
             SegmentIndexingEffort::Medium => IndexingEffort::Medium,
             SegmentIndexingEffort::High => IndexingEffort::High,
             SegmentIndexingEffort::XHigh => IndexingEffort::XHigh,
-        }
-    }
-}
-
-impl From<SegmentHnswBuildDatatype> for HnswBuildDatatype {
-    fn from(build_datatype: SegmentHnswBuildDatatype) -> Self {
-        match build_datatype {
-            SegmentHnswBuildDatatype::Float32 => HnswBuildDatatype::Float32,
-            SegmentHnswBuildDatatype::Turbo8 => HnswBuildDatatype::Turbo8,
-            SegmentHnswBuildDatatype::Int8 => HnswBuildDatatype::Int8,
         }
     }
 }
@@ -779,14 +747,6 @@ pub struct HnswIndexConfig {
     /// `ef_construct`. Defaults to `Medium` when unset.
     #[uniffi(default = None)]
     pub indexing_effort: Option<IndexingEffort>,
-    /// Datatype the graph is built from; `Float32` when unset. `Turbo8` (a
-    /// temporary copy on disk) and `Int8` (temporary codes) build faster
-    /// from temporary vectors, while searches use the original ones. Only for
-    /// dense float32 vectors without quantization, and `Turbo8` not with
-    /// Manhattan distance; may be slower below about 200 dimensions, and the
-    /// speedup depends on the CPU.
-    #[uniffi(default = None)]
-    pub build_datatype: Option<HnswBuildDatatype>,
 }
 
 // The FFI surface only carries the `memory` placement; the deprecated
@@ -805,7 +765,6 @@ impl From<HnswIndexConfig> for SegmentHnswConfig {
             payload_m,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = c;
         SegmentHnswConfig {
             m: crate::error::clamp_usize(m),
@@ -818,7 +777,6 @@ impl From<HnswIndexConfig> for SegmentHnswConfig {
             inline_storage: None,
             indexing_algorithm: indexing_algorithm.map(SegmentIndexingAlgorithm::from),
             indexing_effort: indexing_effort.map(SegmentIndexingEffort::from),
-            build_datatype: build_datatype.map(SegmentHnswBuildDatatype::from),
         }
     }
 }
@@ -839,7 +797,6 @@ impl From<SegmentHnswConfig> for HnswIndexConfig {
             inline_storage: _,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = c;
         HnswIndexConfig {
             m: m as u64,
@@ -854,7 +811,6 @@ impl From<SegmentHnswConfig> for HnswIndexConfig {
             payload_m: payload_m.map(|v| v as u64),
             indexing_algorithm: indexing_algorithm.map(IndexingAlgorithm::from),
             indexing_effort: indexing_effort.map(IndexingEffort::from),
-            build_datatype: build_datatype.map(HnswBuildDatatype::from),
         }
     }
 }

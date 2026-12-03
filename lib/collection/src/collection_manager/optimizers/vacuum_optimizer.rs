@@ -310,7 +310,6 @@ mod tests {
             inline_storage: None,
             indexing_algorithm: None,
             indexing_effort: None,
-            build_datatype: None,
         };
 
         // Optimizers used in test

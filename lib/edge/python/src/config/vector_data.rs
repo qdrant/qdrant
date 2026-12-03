@@ -12,7 +12,6 @@ use pyo3::prelude::*;
 use segment::types::*;
 
 use super::graph_indexing::{PyIndexingAlgorithm, PyIndexingEffort};
-use super::hnsw_build_datatype::PyHnswBuildDatatype;
 use super::quantization::*;
 use crate::repr::*;
 
@@ -200,7 +199,7 @@ pub struct PyHnswIndexConfig(pub HnswConfig);
 impl PyHnswIndexConfig {
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (m, ef_construct, full_scan_threshold, max_indexing_threads=0, on_disk=None, payload_m=None, inline_storage=None, memory=None, indexing_algorithm=None, indexing_effort=None, build_datatype=None))]
+    #[pyo3(signature = (m, ef_construct, full_scan_threshold, max_indexing_threads=0, on_disk=None, payload_m=None, inline_storage=None, memory=None, indexing_algorithm=None, indexing_effort=None))]
     pub fn new(
         m: usize,
         ef_construct: Option<usize>,
@@ -212,7 +211,6 @@ impl PyHnswIndexConfig {
         memory: Option<PyMemory>,
         indexing_algorithm: Option<PyIndexingAlgorithm>,
         indexing_effort: Option<PyIndexingEffort>,
-        build_datatype: Option<PyHnswBuildDatatype>,
     ) -> Self {
         Self(HnswConfig {
             m,
@@ -225,7 +223,6 @@ impl PyHnswIndexConfig {
             inline_storage,
             indexing_algorithm: indexing_algorithm.map(IndexingAlgorithm::from),
             indexing_effort: indexing_effort.map(IndexingEffort::from),
-            build_datatype: build_datatype.map(HnswBuildDatatype::from),
         })
     }
 
@@ -283,11 +280,6 @@ impl PyHnswIndexConfig {
         self.0.indexing_effort.map(PyIndexingEffort::from)
     }
 
-    #[getter]
-    pub fn build_datatype(&self) -> Option<PyHnswBuildDatatype> {
-        self.0.build_datatype.map(PyHnswBuildDatatype::from)
-    }
-
     pub fn __repr__(&self) -> String {
         self.repr()
     }
@@ -307,7 +299,6 @@ impl PyHnswIndexConfig {
             inline_storage: _,
             indexing_algorithm: _,
             indexing_effort: _,
-            build_datatype: _,
         } = self.0;
     }
 }

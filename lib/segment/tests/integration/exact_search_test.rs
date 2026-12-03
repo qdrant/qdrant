@@ -81,7 +81,6 @@ fn exact_search_test() {
         inline_storage: None,
         indexing_algorithm: None,
         indexing_effort: None,
-        build_datatype: None,
     };
 
     payload_index_ptr

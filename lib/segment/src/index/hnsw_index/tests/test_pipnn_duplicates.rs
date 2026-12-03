@@ -101,7 +101,6 @@ fn build_pipnn_index(segment: &Segment, path: &Path, seed: u64) -> HNSWIndex {
         // The fanout of `high`: with the smaller fanout of `medium`, a search on this small
         // segment can miss a whole group of copies
         indexing_effort: Some(IndexingEffort::High),
-        build_datatype: None,
     };
     let vector_data = &segment.vector_data[DEFAULT_VECTOR_NAME];
     let (_progress_view, progress) = new_progress_tracker();

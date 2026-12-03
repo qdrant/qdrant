@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use api::conversions::json::json_path_from_proto;
 use api::grpc::conversions::{
-    convert_hnsw_build_datatype_from_proto_lossy, convert_hnsw_build_datatype_to_proto,
     convert_indexing_algorithm_from_proto_lossy, convert_indexing_algorithm_to_proto,
     convert_indexing_effort_from_proto_lossy, convert_indexing_effort_to_proto,
     convert_memory_from_proto, convert_memory_from_proto_lossy, convert_memory_to_proto,
@@ -254,7 +253,6 @@ impl From<api::grpc::qdrant::HnswConfigDiff> for HnswConfigDiff {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = value;
         Self {
             m: m.map(|v| v as usize),
@@ -267,7 +265,6 @@ impl From<api::grpc::qdrant::HnswConfigDiff> for HnswConfigDiff {
             inline_storage,
             indexing_algorithm: convert_indexing_algorithm_from_proto_lossy(indexing_algorithm),
             indexing_effort: convert_indexing_effort_from_proto_lossy(indexing_effort),
-            build_datatype: convert_hnsw_build_datatype_from_proto_lossy(build_datatype),
         }
     }
 }
@@ -285,7 +282,6 @@ impl From<HnswConfigDiff> for api::grpc::qdrant::HnswConfigDiff {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = value;
         Self {
             m: m.map(|v| v as u64),
@@ -298,7 +294,6 @@ impl From<HnswConfigDiff> for api::grpc::qdrant::HnswConfigDiff {
             inline_storage,
             indexing_algorithm: convert_indexing_algorithm_to_proto(indexing_algorithm),
             indexing_effort: convert_indexing_effort_to_proto(indexing_effort),
-            build_datatype: convert_hnsw_build_datatype_to_proto(build_datatype),
         }
     }
 }
@@ -499,7 +494,6 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = hnsw_config;
 
         let CollectionParams {
@@ -593,7 +587,6 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
                     inline_storage,
                     indexing_algorithm: convert_indexing_algorithm_to_proto(indexing_algorithm),
                     indexing_effort: convert_indexing_effort_to_proto(indexing_effort),
-                    build_datatype: convert_hnsw_build_datatype_to_proto(build_datatype),
                 }),
                 optimizer_config: Some(api::grpc::qdrant::OptimizersConfigDiff {
                     deleted_threshold: Some(deleted_threshold),

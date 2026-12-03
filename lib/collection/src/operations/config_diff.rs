@@ -7,8 +7,8 @@ use std::num::NonZeroU32;
 use api::rest::MaxOptimizationThreads;
 use schemars::JsonSchema;
 use segment::types::{
-    BinaryQuantization, HnswBuildDatatype, HnswConfig, IndexingAlgorithm, IndexingEffort, Memory,
-    ProductQuantization, ScalarQuantization, StrictModeConfig, TurboQuantization,
+    BinaryQuantization, HnswConfig, IndexingAlgorithm, IndexingEffort, Memory, ProductQuantization,
+    ScalarQuantization, StrictModeConfig, TurboQuantization,
 };
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationErrors};
@@ -94,17 +94,6 @@ pub struct HnswConfigDiff {
     /// by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing_effort: Option<IndexingEffort>,
-    /// Datatype the graph is built from: `float32` (default), `turbo8` or `int8`.
-    /// `turbo8` builds from a temporary Turbo8 copy of the vectors on disk (about a quarter of
-    /// their size), `int8` from a temporary int8 scalar quantization (about one byte per
-    /// dimension and vector). Both are deleted after the build; searches always use the
-    /// original vectors. Applies only to dense `float32` vectors without quantization, and not
-    /// to GPU indexing or to `turbo8` with `Manhattan` distance; ignored otherwise.
-    /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
-    /// CPU, but may be slower for fewer dimensions. `int8` builds the graph faster than `turbo8`,
-    /// with slightly lower recall.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_datatype: Option<HnswBuildDatatype>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Validate, Clone, PartialEq, Eq, Hash)]
@@ -258,7 +247,6 @@ impl DiffConfig<HnswConfigDiff> for HnswConfig {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = diff;
 
         HnswConfig {
@@ -272,7 +260,6 @@ impl DiffConfig<HnswConfigDiff> for HnswConfig {
             inline_storage: inline_storage.or(self.inline_storage),
             indexing_algorithm: indexing_algorithm.or(self.indexing_algorithm),
             indexing_effort: indexing_effort.or(self.indexing_effort),
-            build_datatype: build_datatype.or(self.build_datatype),
         }
     }
 }
@@ -290,7 +277,6 @@ impl DiffConfig<HnswConfigDiff> for HnswConfigDiff {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = diff;
 
         HnswConfigDiff {
@@ -304,7 +290,6 @@ impl DiffConfig<HnswConfigDiff> for HnswConfigDiff {
             inline_storage: inline_storage.or(self.inline_storage),
             indexing_algorithm: indexing_algorithm.or(self.indexing_algorithm),
             indexing_effort: indexing_effort.or(self.indexing_effort),
-            build_datatype: build_datatype.or(self.build_datatype),
         }
     }
 }
@@ -468,7 +453,6 @@ impl From<HnswConfig> for HnswConfigDiff {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         } = config;
 
         HnswConfigDiff {
@@ -482,7 +466,6 @@ impl From<HnswConfig> for HnswConfigDiff {
             inline_storage,
             indexing_algorithm,
             indexing_effort,
-            build_datatype,
         }
     }
 }

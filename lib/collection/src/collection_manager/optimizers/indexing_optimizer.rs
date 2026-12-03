@@ -845,7 +845,6 @@ mod tests {
             inline_storage: None,
             indexing_algorithm: None,
             indexing_effort: None,
-            build_datatype: None,
         };
 
         {
@@ -1094,7 +1093,6 @@ mod tests {
                     inline_storage: params.hnsw_inline_storage,
                     indexing_algorithm: None,
                     indexing_effort: None,
-                    build_datatype: None,
                 };
                 let quantization_config = params.quantized.map(|quantized| {
                     QuantizationConfig::Binary(BinaryQuantization {

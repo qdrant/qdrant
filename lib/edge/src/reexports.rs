@@ -28,7 +28,7 @@ mod reexports_from_qdrant_crates {
         AcornSearchParams, AnyVariants, BinaryQuantizationConfig, BinaryQuantizationEncoding,
         BinaryQuantizationQueryEncoding, CompressionRatio, Condition, DateTimeWrapper, Distance,
         ExtendedPointId as PointId, FieldCondition, Filter, GeoBoundingBox, GeoLineString,
-        GeoPoint, GeoPolygon, GeoRadius, HasIdCondition, HasVectorCondition, HnswBuildDatatype,
+        GeoPoint, GeoPolygon, GeoRadius, HasIdCondition, HasVectorCondition,
         HnswConfig as HnswIndexConfig, IdfCorpusParams, IdfParams, IdfScope, IndexingAlgorithm,
         IndexingEffort, IsEmptyCondition, IsNullCondition, Match, MatchAny, MatchExcept,
         MatchPhrase, MatchPrefix, MatchSubstring, MatchText, MatchTextAny, MatchValue, Memory,

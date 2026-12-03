@@ -138,7 +138,6 @@ fn build_index_with(
         inline_storage: None,
         indexing_algorithm,
         indexing_effort,
-        build_datatype: None,
     };
     let (progress_view, progress) = new_progress_tracker();
     let mut rng = StdRng::seed_from_u64(seed);
