@@ -50,10 +50,16 @@ pub struct Bm25Accept<'a, 'f> {
     visible: &'a dyn Fn(PointOffsetType) -> bool,
     /// May read storage, and fail.
     filter: Option<&'a OptimizedFilter<'f>>,
+    /// Builds `filter` once there are documents to score.
+    filter_builder: Option<&'a Bm25FilterBuilder<'f>>,
     /// The point that owns a scored document, when the index scores the elements
     /// of a nested array instead of points. `filter` is checked on that point.
     element_point: Option<&'a dyn Fn(ElementOffsetType) -> Option<PointOffsetType>>,
 }
+
+/// Builds the outer filter of a [`Bm25Accept`].
+/// Building may read storage, so an index calls it only once it has documents to score.
+pub type Bm25FilterBuilder<'f> = dyn Fn() -> OperationResult<OptimizedFilter<'f>> + 'f;
 
 impl<'a, 'f> Bm25Accept<'a, 'f> {
     pub fn new(
@@ -63,8 +69,24 @@ impl<'a, 'f> Bm25Accept<'a, 'f> {
         Self {
             visible,
             filter,
+            filter_builder: None,
             element_point: None,
         }
+    }
+
+    /// The same masks with an outer filter that the scorer builds.
+    pub fn with_filter_builder(self, filter_builder: &'a Bm25FilterBuilder<'f>) -> Self {
+        Self {
+            visible: self.visible,
+            filter: self.filter,
+            filter_builder: Some(filter_builder),
+            element_point: self.element_point,
+        }
+    }
+
+    /// The outer filter, built if there is a builder.
+    pub fn build_filter(&self) -> OperationResult<Option<OptimizedFilter<'f>>> {
+        self.filter_builder.map(|build| build()).transpose()
     }
 
     /// The same filter for an index whose documents are elements of a nested array:
@@ -79,6 +101,7 @@ impl<'a, 'f> Bm25Accept<'a, 'f> {
         Bm25Accept {
             visible,
             filter: self.filter,
+            filter_builder: self.filter_builder,
             element_point: Some(element_point),
         }
     }
@@ -97,6 +120,20 @@ impl<'a, 'f> Bm25Accept<'a, 'f> {
         Bm25Accept {
             visible,
             filter: self.filter,
+            filter_builder: self.filter_builder,
+            element_point: self.element_point,
+        }
+    }
+
+    /// The same masks with `filter` as the outer filter, if there is one.
+    pub fn with_filter<'b>(
+        &'b self,
+        filter: Option<&'b OptimizedFilter<'f>>,
+    ) -> Bm25Accept<'b, 'f> {
+        Bm25Accept {
+            visible: self.visible,
+            filter: filter.or(self.filter),
+            filter_builder: None,
             element_point: self.element_point,
         }
     }
