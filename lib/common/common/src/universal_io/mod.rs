@@ -33,7 +33,7 @@ pub use self::op_stats::{LATENCY_BOUNDS, LATENCY_BUCKETS, OpGuard, OpStats, OpSt
 pub use self::simple_disk_cache::{
     DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, DiskCacheRemote,
 };
-pub use self::sorted_block_index::SortedBlockIndex;
+pub use self::sorted_block_index::{BLOCK_SIZE_BYTES, SortedBlockIndex};
 pub use self::traits::{
     CachedReadFs, ChunkSink, Item, OpenExtra, OwnedPipeline, ReadPipeline, UniversalAppend,
     UniversalAppendFs, UniversalFlush, UniversalRead, UniversalReadAsync, UniversalReadFs,

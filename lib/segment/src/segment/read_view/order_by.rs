@@ -114,9 +114,14 @@ where
             .stream_range(&order_by.as_range())?
             // We can't early-stop the iterator for deferred points because the items are sorted
             // lexicographically by type `(T, internalID)`.
-            .filter(|&(_, internal_id)| {
-                deferred_behavior.with_deferred_points()
-                    || internal_id < self.deferred_internal_id().unwrap_or(PointOffsetType::MAX)
+            .filter(|item| match item {
+                Ok((_, internal_id)) => {
+                    deferred_behavior.with_deferred_points()
+                        || *internal_id
+                            < self.deferred_internal_id().unwrap_or(PointOffsetType::MAX)
+                }
+                // Keep errors, so that they are reported
+                Err(_) => true,
             });
 
         let directed_range_iter = match order_by.direction() {
@@ -125,13 +130,19 @@ where
         };
 
         let filtered_iter = match filter {
-            None => Either::Left(directed_range_iter.map(Ok)),
+            None => Either::Left(directed_range_iter),
             Some(filter) => {
                 let filter_context = self.payload_index.filter_context(filter)?;
 
                 Either::Right(
                     directed_range_iter
-                        .try_filter(move |(_, internal_id)| filter_context.check(*internal_id)),
+                        .map(move |item| {
+                            let (value, internal_id) = item?;
+                            Ok(filter_context
+                                .check(internal_id)?
+                                .then_some((value, internal_id)))
+                        })
+                        .filter_map(Result::transpose),
                 )
             }
         };

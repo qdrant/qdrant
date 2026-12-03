@@ -6,9 +6,11 @@ use std::collections::VecDeque;
 use common::types::PointOffsetType;
 
 use super::{ElementMapRead, ElementOffsetType};
+use crate::common::operation_error::OperationResult;
 use crate::data_types::order_by::OrderValue;
 
 type ValuePoint = (OrderValue, PointOffsetType);
+type ValueElement = (OrderValue, ElementOffsetType);
 
 /// The `(value, point)` pairs of `(value, element)` pairs sorted by value, in the order
 /// and with the uniqueness of the flattened index: by value, then by point, each pair
@@ -27,22 +29,26 @@ type ValuePoint = (OrderValue, PointOffsetType);
 /// Each end buffers a run of its own. A run is always taken whole from the pairs neither
 /// end has taken yet, which are a sorted, contiguous part of `inner` (the pairs held in
 /// `front_next` and `back_next` included), so a value never ends up in both runs.
+///
+/// An error reading `inner` is yielded once, and ends the iteration.
 pub(super) struct PointRuns<'a, I, M> {
     inner: I,
     element_map: &'a M,
     /// Read from the front of `inner` past the end of the front run
-    front_next: Option<(OrderValue, ElementOffsetType)>,
+    front_next: Option<ValueElement>,
     /// Read from the back of `inner` past the start of the back run
-    back_next: Option<(OrderValue, ElementOffsetType)>,
+    back_next: Option<ValueElement>,
     /// The run being yielded by `next`, sorted
     front: VecDeque<ValuePoint>,
     /// The run being yielded by `next_back`, sorted
     back: VecDeque<ValuePoint>,
+    /// Whether reading `inner` failed, which ends the iteration
+    failed: bool,
 }
 
 impl<'a, I, M> PointRuns<'a, I, M>
 where
-    I: DoubleEndedIterator<Item = (OrderValue, ElementOffsetType)>,
+    I: DoubleEndedIterator<Item = OperationResult<ValueElement>>,
     M: ElementMapRead,
 {
     pub(super) fn new(inner: I, element_map: &'a M) -> Self {
@@ -53,33 +59,40 @@ where
             back_next: None,
             front: VecDeque::new(),
             back: VecDeque::new(),
+            failed: false,
         }
     }
 
     /// The first pair not taken by either end yet.
-    fn pop_front_pair(&mut self) -> Option<(OrderValue, ElementOffsetType)> {
-        self.front_next
-            .take()
-            .or_else(|| self.inner.next())
-            .or_else(|| self.back_next.take())
+    fn pop_front_pair(&mut self) -> OperationResult<Option<ValueElement>> {
+        if let Some(pair) = self.front_next.take() {
+            return Ok(Some(pair));
+        }
+        if let Some(pair) = self.inner.next() {
+            return pair.map(Some);
+        }
+        Ok(self.back_next.take())
     }
 
     /// The last pair not taken by either end yet.
-    fn pop_back_pair(&mut self) -> Option<(OrderValue, ElementOffsetType)> {
-        self.back_next
-            .take()
-            .or_else(|| self.inner.next_back())
-            .or_else(|| self.front_next.take())
+    fn pop_back_pair(&mut self) -> OperationResult<Option<ValueElement>> {
+        if let Some(pair) = self.back_next.take() {
+            return Ok(Some(pair));
+        }
+        if let Some(pair) = self.inner.next_back() {
+            return pair.map(Some);
+        }
+        Ok(self.front_next.take())
     }
 
     /// Fill `front` with the next run, `false` if there is none left.
-    fn fill_front(&mut self) -> bool {
-        let Some((value, element)) = self.pop_front_pair() else {
-            return false;
+    fn fill_front(&mut self) -> OperationResult<bool> {
+        let Some((value, element)) = self.pop_front_pair()? else {
+            return Ok(false);
         };
         let mut run = std::mem::take(&mut self.front);
         self.push(&mut run, value, element);
-        while let Some((next_value, element)) = self.pop_front_pair() {
+        while let Some((next_value, element)) = self.pop_front_pair()? {
             if next_value != value {
                 self.front_next = Some((next_value, element));
                 break;
@@ -87,17 +100,17 @@ where
             self.push(&mut run, value, element);
         }
         self.front = sorted_by_point(run);
-        true
+        Ok(true)
     }
 
     /// Fill `back` with the previous run, `false` if there is none left.
-    fn fill_back(&mut self) -> bool {
-        let Some((value, element)) = self.pop_back_pair() else {
-            return false;
+    fn fill_back(&mut self) -> OperationResult<bool> {
+        let Some((value, element)) = self.pop_back_pair()? else {
+            return Ok(false);
         };
         let mut run = std::mem::take(&mut self.back);
         self.push(&mut run, value, element);
-        while let Some((next_value, element)) = self.pop_back_pair() {
+        while let Some((next_value, element)) = self.pop_back_pair()? {
             if next_value != value {
                 self.back_next = Some((next_value, element));
                 break;
@@ -105,7 +118,16 @@ where
             self.push(&mut run, value, element);
         }
         self.back = sorted_by_point(run);
-        true
+        Ok(true)
+    }
+
+    /// Stop yielding after an error.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.front_next = None;
+        self.back_next = None;
+        self.front.clear();
+        self.back.clear();
     }
 
     /// Add the point that owns `element`, if any.
@@ -126,19 +148,27 @@ fn sorted_by_point(run: VecDeque<ValuePoint>) -> VecDeque<ValuePoint> {
 
 impl<I, M> Iterator for PointRuns<'_, I, M>
 where
-    I: DoubleEndedIterator<Item = (OrderValue, ElementOffsetType)>,
+    I: DoubleEndedIterator<Item = OperationResult<ValueElement>>,
     M: ElementMapRead,
 {
-    type Item = ValuePoint;
+    type Item = OperationResult<ValuePoint>;
 
-    fn next(&mut self) -> Option<ValuePoint> {
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         loop {
             if let Some(item) = self.front.pop_front() {
-                return Some(item);
+                return Some(Ok(item));
             }
-            if !self.fill_front() {
+            match self.fill_front() {
+                Ok(true) => {}
                 // Only the back run is left
-                return self.back.pop_front();
+                Ok(false) => return self.back.pop_front().map(Ok),
+                Err(err) => {
+                    self.fail();
+                    return Some(Err(err));
+                }
             }
         }
     }
@@ -146,16 +176,24 @@ where
 
 impl<I, M> DoubleEndedIterator for PointRuns<'_, I, M>
 where
-    I: DoubleEndedIterator<Item = (OrderValue, ElementOffsetType)>,
+    I: DoubleEndedIterator<Item = OperationResult<ValueElement>>,
     M: ElementMapRead,
 {
-    fn next_back(&mut self) -> Option<ValuePoint> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         loop {
             if let Some(item) = self.back.pop_back() {
-                return Some(item);
+                return Some(Ok(item));
             }
-            if !self.fill_back() {
-                return self.front.pop_back();
+            match self.fill_back() {
+                Ok(true) => {}
+                Ok(false) => return self.front.pop_back().map(Ok),
+                Err(err) => {
+                    self.fail();
+                    return Some(Err(err));
+                }
             }
         }
     }
@@ -167,6 +205,7 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
+    use crate::common::operation_error::OperationError;
     use crate::index::field_index::nested_index::{ElementMap, ElementMapBuilder};
     use crate::index::payload_config::IndexMutability;
 
@@ -207,23 +246,53 @@ mod tests {
             expected.sort_unstable();
             expected.dedup();
 
-            let mut runs = PointRuns::new(pairs.into_iter(), &map);
+            let mut runs = PointRuns::new(pairs.into_iter().map(Ok), &map);
             let mut front = Vec::new();
             let mut back = Vec::new();
             loop {
                 let item = if rng.random_bool(0.5) {
-                    runs.next().map(|item| front.push(item))
+                    runs.next().map(|item| front.push(item.unwrap()))
                 } else {
-                    runs.next_back().map(|item| back.push(item))
+                    runs.next_back().map(|item| back.push(item.unwrap()))
                 };
                 if item.is_none() {
                     break;
                 }
             }
-            assert_eq!(runs.next(), None);
+            assert!(runs.next().is_none());
             back.reverse();
             front.extend(back);
             assert_eq!(front, expected);
         }
+    }
+
+    /// An error reading the pairs is yielded once, then the iteration ends.
+    #[test]
+    fn point_runs_end_after_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = ElementMapBuilder::default();
+        for point in 0..4 {
+            builder.add(point, 1).unwrap();
+        }
+        let map = ElementMap::create(
+            dir.path().join("map"),
+            IndexMutability::Immutable,
+            &builder,
+            0,
+            true,
+        )
+        .unwrap();
+
+        let pairs = vec![
+            Ok((OrderValue::Int(1), 0)),
+            Err(OperationError::service_error("read failed")),
+            Ok((OrderValue::Int(2), 1)),
+            Ok((OrderValue::Int(3), 2)),
+        ];
+        let mut runs = PointRuns::new(pairs.into_iter(), &map);
+        // The run of value 1 isn't complete until the pair after it is read
+        assert!(runs.next().unwrap().is_err());
+        assert!(runs.next().is_none());
+        assert!(runs.next_back().is_none());
     }
 }

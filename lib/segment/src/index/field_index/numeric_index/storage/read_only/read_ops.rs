@@ -107,18 +107,20 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
-        let boxed: Box<dyn DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> = match self {
-            ReadOnlyNumericIndexInner::Appendable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            ReadOnlyNumericIndexInner::Immutable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            ReadOnlyNumericIndexInner::OnDisk(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-        };
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
+        let boxed: Box<dyn DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_> =
+            match self {
+                ReadOnlyNumericIndexInner::Appendable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                ReadOnlyNumericIndexInner::Immutable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                ReadOnlyNumericIndexInner::OnDisk(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+            };
         Ok(boxed)
     }
 
@@ -179,7 +181,8 @@ where
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         query::stream_range(self, range)
     }
 }
