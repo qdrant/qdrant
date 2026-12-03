@@ -13,7 +13,7 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::index::payload_config::StorageType;
-use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, GeoPoint, PayloadKeyType};
 
 /// Dispatcher impl: forwards every [`GeoIndexRead`] method to the active
@@ -222,7 +222,7 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        read_ops::filter_into(self, condition, sink)
     }
 
     fn estimate_cardinality(

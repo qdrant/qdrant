@@ -31,6 +31,7 @@ use crate::index::field_index::geo_hash::{
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{CheckGeoPoint, FieldCondition, GeoPoint, PayloadKeyType};
 
@@ -237,6 +238,50 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
     }
 
     Ok(None)
+}
+
+/// Batched counterpart of [`filter`].
+pub(super) fn filter_into<G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    condition: &FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    if let Some(geo_bounding_box) = &condition.geo_bounding_box {
+        let geo_hashes = rectangle_hashes(geo_bounding_box, GEO_QUERY_MAX_REGION)?;
+        push_matching(geo, geo_hashes, geo_bounding_box, sink)?;
+        return Ok(true);
+    }
+
+    if let Some(geo_radius) = &condition.geo_radius {
+        let geo_hashes = circle_hashes(geo_radius, GEO_QUERY_MAX_REGION)?;
+        push_matching(geo, geo_hashes, geo_radius, sink)?;
+        return Ok(true);
+    }
+
+    if let Some(geo_polygon) = &condition.geo_polygon {
+        let geo_hashes = polygon_hashes(geo_polygon, GEO_QUERY_MAX_REGION)?;
+        push_matching(geo, geo_hashes, &geo_polygon.convert(), sink)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn push_matching<G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    geo_hashes: Vec<GeoHash>,
+    shape: &impl CheckGeoPoint,
+    sink: &mut impl PointSink,
+) -> OperationResult<()> {
+    geo.for_each_matching_value(
+        geo.iterator(geo_hashes)?.map(|point| (point, point)),
+        |value| shape.check_point(value),
+        |point, matched| {
+            if matched {
+                sink.push(point);
+            }
+        },
+    )
 }
 
 pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(

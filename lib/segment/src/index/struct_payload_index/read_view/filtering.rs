@@ -1,7 +1,7 @@
 use common::types::{DeferredBehavior, PointOffsetType};
 
 use super::StructPayloadIndexReadView;
-use super::materialization::MaterializationHint;
+use super::materialization::{MaterializationHint, reads_posting_list};
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -42,19 +42,33 @@ where
             .transpose()
     }
 
+    /// `first`: see [`PayloadIndexRead::iter_filtered_points_first`].
     pub(super) fn query_field<'q>(
         &'q self,
         condition: &'q PrimaryCondition,
+        first: Option<usize>,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'q>>> {
         match condition {
             PrimaryCondition::Condition(field_condition) => {
                 let Some(field_indexes) = self.field_indexes.get(&field_condition.key) else {
                     return Ok(None);
                 };
-                field_indexes
-                    .iter()
-                    .find_map(|field_index| field_index.filter(field_condition).transpose())
-                    .transpose()
+                for field_index in field_indexes {
+                    // Drained cold index that checks points one by one: one batched pass.
+                    if first.is_none()
+                        && field_index.is_cold()
+                        && !reads_posting_list(field_condition)
+                    {
+                        let mut points = Vec::new();
+                        if field_index.filter_into(field_condition, &mut points)? {
+                            return Ok(Some(Box::new(points.into_iter())));
+                        }
+                    }
+                    if let Some(points) = field_index.filter(field_condition)? {
+                        return Ok(Some(points));
+                    }
+                }
+                Ok(None)
             }
             PrimaryCondition::Ids(ids) => {
                 Ok(Some(Box::new(ids.resolved_point_offsets.iter().copied())))

@@ -114,10 +114,20 @@ fn condition_for_geo_box(key: &str, geo_bounding_box: GeoBoundingBox) -> FieldCo
 }
 
 /// Run a filter query and return the matching point offsets, sorted.
+/// Also checks that `filter_into` yields the same point set.
 fn filtered_points(index: &GeoIndex, condition: &FieldCondition) -> Vec<PointOffsetType> {
     let _scope = ambient::test_guard();
     let mut points: Vec<PointOffsetType> = index.filter(condition).unwrap().unwrap().collect();
     points.sort_unstable();
+
+    let mut pushed = Vec::new();
+    assert!(index.filter_into(condition, &mut pushed).unwrap());
+    pushed.sort_unstable();
+    pushed.dedup();
+    let mut unique = points.clone();
+    unique.dedup();
+    assert_eq!(pushed, unique, "filter_into vs filter for {condition:?}");
+
     points
 }
 
