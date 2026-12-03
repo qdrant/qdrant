@@ -610,6 +610,52 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
     Ok(())
 }
 
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11925>.
+///
+/// A wide geo bounding box that crosses the antimeridian may have both corners
+/// in the same low-precision geohash cell. The geohash coverage used to stop at
+/// that single cell, even though the requested longitudes wrap around the whole
+/// globe, so the indexed segments silently dropped matching points that the
+/// plain payload scan found. Verify all segment variants agree.
+#[test]
+fn test_geo_bounding_box_crossing_antimeridian() -> Result<()> {
+    let test_segments = TestSegments::new();
+    let _scope = ambient::test_guard();
+
+    let query_filter = Filter::new_must(Condition::Field(FieldCondition::new_geo_bounding_box(
+        JsonPath::new(GEO_KEY),
+        GeoBoundingBox {
+            top_left: GeoPoint::new_unchecked(-0.1585271095280234, -72.68231617923877),
+            bottom_right: GeoPoint::new_unchecked(-33.90022915278294, -78.55463156518043),
+        },
+    )));
+
+    let is_stopped = AtomicBool::new(false);
+    let matched_ids = |segment: &Segment| {
+        let mut ids = segment
+            .payload_index
+            .borrow()
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))
+            .unwrap();
+        ids.sort_unstable();
+        ids
+    };
+
+    let plain = matched_ids(&test_segments.plain_segment);
+    ensure!(!plain.is_empty(), "regression case must match some points");
+
+    ensure!(
+        matched_ids(&test_segments.struct_segment) == plain,
+        "struct index lost points inside a bounding box crossing the antimeridian"
+    );
+    ensure!(
+        matched_ids(&test_segments.mmap_segment) == plain,
+        "mmap index lost points inside a bounding box crossing the antimeridian"
+    );
+
+    Ok(())
+}
+
 /// Test read operations on segments.
 /// The segments fixtures are created only once to improve test speed.
 #[test]

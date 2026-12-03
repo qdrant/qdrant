@@ -291,6 +291,9 @@ struct GeohashBoundingBox {
     #[cfg_attr(not(test), expect(dead_code))]
     south_east: GeoHash, // field is not involved in the calculations, but is kept for symmetry
     north_east: GeoHash,
+    /// The rectangle wraps around the antimeridian, so it covers the longitudes
+    /// outside the short interval between `north_west` and `north_east`.
+    crosses_antimeridian: bool,
 }
 
 impl GeohashBoundingBox {
@@ -315,6 +318,15 @@ impl GeohashBoundingBox {
         let to_column = self.south_west.truncate(precision);
 
         loop {
+            // When the rectangle crosses the antimeridian and both row endpoints
+            // truncate to the same geohash at this precision, the covered
+            // longitudes wrap all the way around the globe. A single cell does
+            // not cover them, so report that this precision needs too many
+            // regions and let the caller fall back to a coarser one.
+            if self.crosses_antimeridian && precision > 0 && from_row == to_row {
+                return None;
+            }
+
             let mut current = from_row;
             loop {
                 seen.push(current);
@@ -368,6 +380,7 @@ impl TryFrom<GeoBoundingBox> for GeohashBoundingBox {
             south_west: encode(min_lon, min_lat)?,
             south_east: encode(max_lon, min_lat)?,
             north_east: encode(max_lon, max_lat)?,
+            crosses_antimeridian: min_lon > max_lon,
         })
     }
 }
@@ -779,6 +792,7 @@ mod tests {
             south_west: GeoHash::new(b"s").unwrap(),
             south_east: GeoHash::new(b"t").unwrap(),
             north_east: GeoHash::new(b"v").unwrap(),
+            crosses_antimeridian: false,
         };
         let mut geo_area = rect.geohash_regions(1, 100).unwrap();
         let mut expected = vec![
@@ -800,6 +814,7 @@ mod tests {
             south_west: GeoHash::new(b"dr5ru46ne2ux").unwrap(),
             south_east: GeoHash::new(b"dr5ru6ryw0cp").unwrap(),
             north_east: GeoHash::new(b"dr5rumpfq534").unwrap(),
+            crosses_antimeridian: false,
         };
 
         // calling `rect.geohash_regions()` is too expensive
@@ -813,6 +828,7 @@ mod tests {
             south_west: GeoHash::new(b"dr5ru46").unwrap(),
             south_east: GeoHash::new(b"dr5ru6r").unwrap(),
             north_east: GeoHash::new(b"dr5rump").unwrap(),
+            crosses_antimeridian: false,
         };
 
         let geo_area = rect.geohash_regions(7, 1000).unwrap();
@@ -826,6 +842,7 @@ mod tests {
             south_west: GeoHash::new(b"dr5ru4").unwrap(),
             south_east: GeoHash::new(b"dr5ru6").unwrap(),
             north_east: GeoHash::new(b"dr5rum").unwrap(),
+            crosses_antimeridian: false,
         };
 
         let mut geo_area = rect.geohash_regions(6, 100).unwrap();
