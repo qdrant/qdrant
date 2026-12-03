@@ -566,6 +566,14 @@ mod tests {
                 .collect();
             for (r, (got_row, want_row)) in std::iter::zip(&got, &want).enumerate() {
                 let row = job.rows[r];
+                // Not left to the tolerance: a row scores itself about as well as a near copy
+                match job.cols {
+                    MatrixCols::Rows => assert!(
+                        got_row.iter().all(|&(c, _)| c as usize != r),
+                        "job {j}, row {r} picks itself: {got_row:?}"
+                    ),
+                    MatrixCols::Other(_) => {}
+                }
                 assert_rows_match(
                     got_row,
                     want_row,

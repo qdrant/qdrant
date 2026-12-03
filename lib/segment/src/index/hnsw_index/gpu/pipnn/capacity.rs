@@ -21,8 +21,10 @@ pub(crate) struct LaunchCapacity {
     max_buffer_bytes: u64,
     budget: u64,
     /// Most result rows of a launch: the number of vectors (`vectors.count()`), where the jobs'
-    /// rows could add up to more. It bounds the host memory of the picks a call holds: at most
-    /// 2 launches of `count × k × 8 B`.
+    /// rows could add up to more. It bounds the raw picks a call holds: at most 2 launches of
+    /// `count × k × 8 B`. Consuming a launch also copies each of its jobs into a result of its
+    /// own, up to one more launch of `count × (k × 8 + 4) B`, and a job cut across launches keeps
+    /// its whole result, `rows × (k × 8 + 4) B`, until its last part comes in.
     max_rows: usize,
 }
 

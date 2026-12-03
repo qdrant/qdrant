@@ -1519,20 +1519,22 @@ mod orchestration_tests {
             let sample = std::iter::once((tree.done, tree.total)).chain(counts);
             listed.then(|| sample.collect::<Vec<_>>())
         };
-        let samples = std::thread::scope(|scope| {
+        let (samples, observed) = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| {
                 // Only the samples that differ from the one before, so that they are bounded by
-                // the steps of the progress and not by how long the build takes
-                let mut samples = Vec::new();
+                // the steps of the progress and not by how long the build takes. Counts them all:
+                // the scheduler may let the sampler see no change at all
+                let (mut samples, mut observed) = (Vec::new(), 0usize);
                 while !finished.load(Ordering::Acquire) {
-                    if let Some(sample) = sample()
-                        && samples.last() != Some(&sample)
-                    {
-                        samples.push(sample);
+                    if let Some(sample) = sample() {
+                        observed += 1;
+                        if samples.last() != Some(&sample) {
+                            samples.push(sample);
+                        }
                     }
                     std::thread::yield_now();
                 }
-                samples
+                (samples, observed)
             });
             let stopped = AtomicBool::new(false);
             let links = {
@@ -1553,7 +1555,7 @@ mod orchestration_tests {
         });
         let points = points_with_links(&fixture.points, &levels, hnsw_m(), &[]);
         let totals = [build_total(points), points, points, points];
-        assert!(samples.len() > 1, "no samples");
+        assert!(observed > 1, "no samples");
         for (counter, &total) in totals.iter().enumerate() {
             let counts: Vec<_> = samples.iter().map(|sample| sample[counter]).collect();
             assert!(

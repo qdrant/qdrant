@@ -73,8 +73,6 @@ impl<'m> GpuPhase<'m> {
         let Some(picks) = self.run_locked(jobs, reserve.as_ref(), stopped)? else {
             return Ok(None);
         };
-        #[cfg(test)]
-        let picks = self.matrix.injected_bad_pick(picks);
         // Outside the lock: a pick past its job's columns would panic PiPNN later
         match call.check_picks(launch, &picks) {
             Ok(()) => Ok(Some(picks)),
@@ -145,7 +143,12 @@ impl<'m> GpuPhase<'m> {
         add_nanos_since(&stats.launch_nanos, running);
         match picks {
             Ok(picks) => {
-                stats.launches.fetch_add(1, Ordering::Relaxed);
+                let launch = stats.launches.fetch_add(1, Ordering::Relaxed) + 1;
+                // By this launch's own number, which a launch of another call can't change
+                #[cfg(test)]
+                let picks = self.matrix.injected_bad_pick(launch, picks);
+                #[cfg(not(test))]
+                let _ = launch;
                 Ok(Some(picks))
             }
             Err(error) => {
@@ -179,7 +182,8 @@ impl<'m> GpuPhase<'m> {
 
 impl DynPhase for GpuPhase<'_> {
     /// Packs the jobs into launches ([`Plan`]) and runs them in order, consuming launch `i`
-    /// on the pool while launch `i + 1` runs. A call holds the picks of at most 2 launches. Its
+    /// on the pool while launch `i + 1` runs. A call holds the raw picks of at most 2 launches,
+    /// see [`LaunchCapacity`] for the rest of its host memory. Its
     /// first launch grows the launch buffers to its largest, so that the others don't reallocate.
     ///
     /// After a GPU error, a pick outside its job's columns included, the jobs not consumed yet

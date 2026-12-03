@@ -64,6 +64,9 @@ pub struct Device {
     /// `maxPerStageDescriptorStorageBuffers`.
     max_per_stage_descriptor_storage_buffers: usize,
 
+    /// `maxDescriptorSetStorageBuffers`.
+    max_descriptor_set_storage_buffers: usize,
+
     /// `maxComputeWorkGroupInvocations`.
     max_compute_work_group_invocations: usize,
 
@@ -210,6 +213,7 @@ impl Device {
         let max_compute_shared_memory_size;
         let max_memory_allocation_size;
         let max_per_stage_descriptor_storage_buffers;
+        let max_descriptor_set_storage_buffers;
         let max_compute_work_group_invocations;
         let max_compute_work_group_size;
         let max_compute_workgroup_subgroups;
@@ -229,6 +233,8 @@ impl Device {
             max_compute_shared_memory_size = props.limits.max_compute_shared_memory_size as usize;
             max_per_stage_descriptor_storage_buffers =
                 props.limits.max_per_stage_descriptor_storage_buffers as usize;
+            max_descriptor_set_storage_buffers =
+                props.limits.max_descriptor_set_storage_buffers as usize;
             max_compute_work_group_invocations =
                 props.limits.max_compute_work_group_invocations as usize;
             max_compute_work_group_size = [
@@ -392,6 +398,7 @@ impl Device {
             max_compute_shared_memory_size,
             max_memory_allocation_size,
             max_per_stage_descriptor_storage_buffers,
+            max_descriptor_set_storage_buffers,
             max_compute_work_group_invocations,
             max_compute_work_group_size,
             max_compute_workgroup_subgroups,
@@ -471,6 +478,12 @@ impl Device {
     /// Limit `maxPerStageDescriptorStorageBuffers`, a count of buffers.
     pub fn max_per_stage_descriptor_storage_buffers(&self) -> usize {
         self.max_per_stage_descriptor_storage_buffers
+    }
+
+    /// Limit `maxDescriptorSetStorageBuffers`, a count of buffers: the most storage buffers of
+    /// all the descriptor sets of a pipeline layout.
+    pub fn max_descriptor_set_storage_buffers(&self) -> usize {
+        self.max_descriptor_set_storage_buffers
     }
 
     /// Limit `maxComputeWorkGroupInvocations`, a count of invocations.

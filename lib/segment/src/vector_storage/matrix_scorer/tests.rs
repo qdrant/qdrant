@@ -663,6 +663,7 @@ fn for_each_top_k_reports_before_it_consumes() {
     // Jobs of three and two calls
     let jobs = &points.jobs()[..2];
     let reported: Vec<AtomicUsize> = jobs.iter().map(|_| AtomicUsize::new(0)).collect();
+    let held: Vec<AtomicBool> = jobs.iter().map(|_| AtomicBool::new(false)).collect();
     pool(4)
         .install(|| {
             cpu_jobs::for_each_top_k(
@@ -671,8 +672,8 @@ fn for_each_top_k_reports_before_it_consumes() {
                 jobs,
                 &AtomicBool::new(false),
                 &|job, rows| {
-                    // The first report of a job outlasts its other calls
-                    if reported[job].load(Ordering::Relaxed) == 0 {
+                    // The first report of a job, and only it, outlasts the job's other calls
+                    if !held[job].swap(true, Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(30));
                     }
                     reported[job].fetch_add(rows, Ordering::Relaxed);
