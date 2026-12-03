@@ -57,11 +57,15 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
         end_bound: Bound<Point<T>>,
     ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a>;
 
+    /// Pairs of the range in ascending order, double-ended for descending.
+    ///
+    /// Each item is a result: a variant may read the range lazily, so a read
+    /// can fail during iteration.
     fn orderable_values_range(
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_>;
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>;
 
     /// Number of `(value, point)` pairs in the given range.
     ///

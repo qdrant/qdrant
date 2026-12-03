@@ -63,10 +63,12 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         Ok(self
             .in_memory_index
-            .orderable_values_range(start_bound, end_bound))
+            .orderable_values_range(start_bound, end_bound)
+            .map(Ok))
     }
 
     fn get_histogram(&self) -> &Histogram<T> {
