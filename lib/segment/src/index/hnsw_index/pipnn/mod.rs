@@ -11,6 +11,7 @@
 //!    one per hash bucket of the residual direction ([`sketches`]). The result doesn't depend on
 //!    the order candidates arrive in.
 //! 4. Final prune ([`prune`]): the HNSW heuristic cuts each reservoir down to the degree limit.
+//!    A [`prune_backend::PruneBackend`], such as a GPU, can take the levels it accepts, in batches.
 //! 5. Fallback links ([`link_empty_lists`]): a point left without links, such as one with a NaN
 //!    in its vector, links the next point of its level that has links.
 //! 6. Backlinks ([`backlinks`]): every point is appended to the lists of its links that have
@@ -72,7 +73,7 @@
 //! |---|---|---|
 //! | Reservoirs of 64 slots | 652 | Leaf k-NN and final prune |
 //! | Leaves, about 30 per point | 120 | Leaf k-NN |
-//! | Partitioning, fanout 10 | about 65 | Partitioning, before the reservoirs |
+//! | Partitioning, fanout `[10, 3]` | about 105 (xhigh's `[15, 3]` holds more) | Partitioning, before the reservoirs |
 //! | Result, before the links | about 50 | Throughout |
 //! | Sketches | 48 | Throughout |
 //! | Fingerprints | 8 | Until the duplicates are found, before partitioning |
@@ -91,8 +92,8 @@ mod leaf;
 mod partition;
 mod progress;
 mod prune;
+pub(super) mod prune_backend;
 mod sketches;
-mod top_k_pool;
 pub(super) mod vectors;
 
 use std::borrow::Cow;
@@ -109,6 +110,7 @@ use rayon::prelude::*;
 use self::hash_prune::Reservoirs;
 pub(super) use self::partition::PartitionParams;
 use self::progress::{BuildProgress, Phase, Share};
+use self::prune_backend::PruneBackend;
 use self::sketches::Sketches;
 use self::vectors::IndexBuildVectors;
 use super::HnswM;
@@ -185,6 +187,7 @@ impl PipnnParams {
 ///   `not_deleted` must have a point flag for each of them: as for HNSW, a missing flag counts
 ///   as deleted. HNSW takes both for granted, its points come from the id tracker in order;
 ///   debug builds check them here, once for all parts.
+/// - `prune_backend`, if given, prunes the levels it takes, in batches; the CPU prunes the rest.
 /// - All vectors come from `source`, the quantized ones where configured, as HNSW scores them:
 ///   `scorer` must score them, the sketches project them, and the final prune scores its pairs
 ///   with them.
@@ -211,6 +214,7 @@ pub(super) fn build_links(
     source: IndexBuildVectors<'_>,
     not_deleted: &NotDeletedChecker<'_>,
     scorer: &MatrixScorer<'_>,
+    prune_backend: Option<&dyn PruneBackend>,
     points: &[PointOffsetType],
     point_level: impl Fn(PointOffsetType) -> usize + Sync,
     hnsw_m: HnswM,
@@ -288,6 +292,7 @@ pub(super) fn build_links(
 
     let build = Build {
         scorer,
+        prune_backend,
         sketches: &sketches,
         source,
         not_deleted,
@@ -494,6 +499,7 @@ fn broken_invariant(
 /// What all levels of one [`build_links`] call share.
 struct Build<'a, 's> {
     scorer: &'a MatrixScorer<'s>,
+    prune_backend: Option<&'a dyn PruneBackend>,
     sketches: &'a Sketches,
     source: IndexBuildVectors<'a>,
     not_deleted: &'a NotDeletedChecker<'a>,
@@ -538,6 +544,7 @@ impl Build<'_, '_> {
             level_m,
             self.source,
             self.not_deleted,
+            self.prune_backend,
             self.stopped,
             progress.start(Phase::Prune),
         )?;
@@ -788,6 +795,7 @@ mod orchestration_tests {
                 self.source(),
                 &self.not_deleted(),
                 &self.scorer(),
+                None,
                 points,
                 |point| levels[point as usize],
                 hnsw_m,
@@ -851,6 +859,7 @@ mod orchestration_tests {
             let stopped = AtomicBool::new(false);
             f(&Build {
                 scorer: &scorer,
+                prune_backend: None,
                 sketches,
                 source: self.source(),
                 not_deleted: &self.not_deleted(),
@@ -1339,6 +1348,7 @@ mod orchestration_tests {
                     IndexBuildVectors::Original(storage),
                     &storage.not_deleted_checker(&fixture.deleted),
                     &fixture.scorer(),
+                    None,
                     points,
                     |point| levels[point as usize],
                     hnsw_m(),
@@ -1376,6 +1386,7 @@ mod orchestration_tests {
             fixture.source(),
             &fixture.not_deleted(),
             &fixture.scorer(),
+            None,
             &fixture.points,
             |point| {
                 stopped.store(true, Ordering::Relaxed);
@@ -1477,6 +1488,15 @@ mod orchestration_tests {
         check_links(&links, points, &levels, hnsw_m());
     }
 
+    /// Sets its flag when it's dropped, also by a panic.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     /// While a build runs, its total and each phase only rise, under totals that are fixed from
     /// the start, and end at them.
     #[test]
@@ -1501,9 +1521,13 @@ mod orchestration_tests {
         };
         let samples = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| {
+                // Only the samples that differ from the one before, so that they are bounded by
+                // the steps of the progress and not by how long the build takes
                 let mut samples = Vec::new();
                 while !finished.load(Ordering::Acquire) {
-                    if let Some(sample) = sample() {
+                    if let Some(sample) = sample()
+                        && samples.last() != Some(&sample)
+                    {
                         samples.push(sample);
                     }
                     std::thread::yield_now();
@@ -1511,15 +1535,19 @@ mod orchestration_tests {
                 samples
             });
             let stopped = AtomicBool::new(false);
-            let links = fixture.build_links(
-                &fixture.points,
-                &levels,
-                hnsw_m(),
-                &params(),
-                &stopped,
-                &progress,
-            );
-            finished.store(true, Ordering::Release);
+            let links = {
+                // Also if the build panics: the scope waits for the sampler, which runs until
+                // the build has finished
+                let _finish = SetOnDrop(&finished);
+                fixture.build_links(
+                    &fixture.points,
+                    &levels,
+                    hnsw_m(),
+                    &params(),
+                    &stopped,
+                    &progress,
+                )
+            };
             links.unwrap().unwrap();
             sampler.join().unwrap()
         });
@@ -1591,15 +1619,18 @@ mod orchestration_tests {
                 }
                 None
             });
-            let result = fixture.build_links(
-                &fixture.points,
-                &levels,
-                hnsw_m(),
-                &params(),
-                &stopped,
-                &progress,
-            );
-            finished.store(true, Ordering::Release);
+            let result = {
+                // Also if the build panics, see `progress_rises_to_its_total`
+                let _finish = SetOnDrop(&finished);
+                fixture.build_links(
+                    &fixture.points,
+                    &levels,
+                    hnsw_m(),
+                    &params(),
+                    &stopped,
+                    &progress,
+                )
+            };
             (result, stopper.join().unwrap())
         });
         let at_stop = at_stop.expect("the build ended before it made progress");

@@ -291,10 +291,11 @@ impl Instance {
         shader_name: &str,
         defines: Option<&HashMap<String, Option<String>>>,
         includes: Option<&HashMap<String, String>>,
+        optimization: ShaderOptimization,
     ) -> GpuResult<Vec<u8>> {
         let mut options = shaderc::CompileOptions::new()
             .map_err(|_| GpuError::Other("Failed to create shaderc compile options".to_string()))?;
-        options.set_optimization_level(shaderc::OptimizationLevel::Performance);
+        options.set_optimization_level(shaderc::OptimizationLevel::from(optimization));
         options.set_target_env(
             shaderc::TargetEnv::Vulkan,
             shaderc::EnvVersion::Vulkan1_3 as u32,

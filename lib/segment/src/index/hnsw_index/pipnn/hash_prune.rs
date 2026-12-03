@@ -65,6 +65,11 @@ pub(super) struct Reservoirs {
 }
 
 impl Reservoirs {
+    /// Slots per point.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Reservoirs for `points` (sorted, distinct: the points of one level), `capacity` each.
     ///
     /// Allocates and initializes all slots up front, in parallel on the current rayon pool.

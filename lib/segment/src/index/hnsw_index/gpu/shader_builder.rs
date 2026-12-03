@@ -8,6 +8,7 @@ pub struct ShaderBuilder {
     shader_code: String,
     includes: HashMap<String, String>,
     defines: HashMap<String, Option<String>>,
+    optimization: gpu::ShaderOptimization,
 }
 
 pub trait ShaderBuilderParameters {
@@ -39,7 +40,14 @@ impl ShaderBuilder {
             shader_code: Default::default(),
             includes,
             defines,
+            optimization: gpu::ShaderOptimization::Performance,
         }
+    }
+
+    /// The SPIR-V optimization level; `Performance` unless set.
+    pub fn with_optimization(&mut self, optimization: gpu::ShaderOptimization) -> &mut Self {
+        self.optimization = optimization;
+        self
     }
 
     pub fn with_parameters<T: ShaderBuilderParameters>(&mut self, parameters: &T) -> &mut Self {
@@ -61,6 +69,7 @@ impl ShaderBuilder {
             shader_name,
             Some(&self.defines),
             Some(&self.includes),
+            self.optimization,
         )?;
         log::debug!("Shader compilation took: {:?}", timer.elapsed());
         Ok(gpu::Shader::new(self.device.clone(), &compiled)?)

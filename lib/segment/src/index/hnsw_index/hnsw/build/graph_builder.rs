@@ -79,9 +79,12 @@ impl<'a> GraphBuilder<'a> {
     /// The methods are tried in this order:
     /// 1. Small segments, or nothing to build: HNSW, or healing if there is an old graph.
     ///    Nothing else would pay off.
-    /// 2. A GPU: GPU, even if the old graph could be healed. Points keep their levels from the
-    ///    old graph, and what fails on the GPU is built by the method of rules 3 to 5, which
-    ///    the GPU method keeps for the whole build: the old graph is healed if the GPU fails.
+    /// 2. A GPU: if rules 3 to 5 pick PiPNN, PiPNN with the GPU scorer, see
+    ///    [`PipnnBuilder::with_gpu`]. It keeps the CPU scorer if the GPU can't take the
+    ///    vectors, and falls back to it after a GPU error, never to GPU HNSW. Otherwise GPU
+    ///    HNSW, even if the old graph could be healed. Points keep their levels from the old
+    ///    graph, and what fails on the GPU is built by the method of rules 3 and 5, which the
+    ///    GPU method keeps for the whole build: the old graph is healed if the GPU fails.
     /// 3. An old graph worth healing: healing.
     /// 4. PiPNN, if `options.main_graph` is PiPNN and it applies, see [`PipnnBuilder::new`].
     ///    The caller resolves `main_graph` from the `indexing_algorithm` and `indexing_effort`
@@ -137,17 +140,31 @@ impl<'a> GraphBuilder<'a> {
         if let Some(gpu_device) = gpu_device
             && (local.ctx.has_main_graph() || has_payload_blocks)
             && local.ctx.vector_storage.total_vector_count() >= SINGLE_THREADED_HNSW_BUILD_THRESHOLD
-            && let Some(gpu) = GpuState::new(&local.ctx, gpu_device)?
         {
-            return Ok(Self::Gpu(Box::new(GpuBuilder {
-                cpu: Self::without_gpu(local, old_index, main_graph),
-                gpu,
-            })));
+            return match Self::without_gpu(local, old_index, main_graph) {
+                Self::Pipnn(pipnn) => Ok(Self::Pipnn(pipnn.with_gpu(gpu_device)?)),
+                // `without_gpu` picks neither `Gpu` nor `Remote`
+                cpu @ (Self::Hnsw(_) | Self::Healing(_) | Self::Gpu(_)) => {
+                    Self::gpu_hnsw(cpu, gpu_device)
+                }
+                #[cfg(feature = "remote-indexing")]
+                cpu @ Self::Remote(_) => Self::gpu_hnsw(cpu, gpu_device),
+            };
         }
         #[cfg(not(feature = "gpu"))]
         let _ = (gpu_device, has_payload_blocks);
 
         Ok(Self::without_gpu(local, old_index, main_graph))
+    }
+
+    /// GPU HNSW, with `cpu` building what the GPU fails to build. `cpu` alone if the GPU fails
+    /// to take the vectors.
+    #[cfg(feature = "gpu")]
+    fn gpu_hnsw(mut cpu: Self, gpu_device: &LockedGpuDevice<'_>) -> OperationResult<Self> {
+        Ok(match GpuState::new(&cpu.local().ctx, gpu_device)? {
+            Some(gpu) => Self::Gpu(Box::new(GpuBuilder { cpu, gpu })),
+            None => cpu,
+        })
     }
 
     /// The method `select` picks without a GPU: healing if there is an old graph worth
