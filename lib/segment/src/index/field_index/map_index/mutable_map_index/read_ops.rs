@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -52,12 +52,19 @@ where
         self.in_memory_index.get_unique_values_count()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         self.in_memory_index.get_count_for_value(value)
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         self.in_memory_index.get_iterator(value)
+    }
+
+    fn iter_for_values<V: Borrow<N> + 'a>(
+        &'a self,
+        values: impl Iterator<Item = V> + 'a,
+    ) -> OperationResult<IdIter<'a>> {
+        self.in_memory_index.iter_for_values(values)
     }
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()> {

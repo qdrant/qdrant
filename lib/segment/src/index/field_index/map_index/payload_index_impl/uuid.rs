@@ -148,7 +148,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let Ok(uuid) = Uuid::from_str(uuid_string) else {
                     return Ok(None);
                 };
-                Some(Box::new(index.get_iterator(&uuid.as_u128())))
+                Some(index.get_iterator(&uuid.as_u128())?)
             }
             ValueVariants::Integer(_) => None,
             ValueVariants::Bool(_) => None,
@@ -185,9 +185,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let mut points = IndexSet::new();
                 index.for_each_value(|key| {
                     if !excluded_uuids.contains(key) {
-                        index.get_iterator(key).for_each(|p| {
-                            points.insert(p);
-                        });
+                        points.extend(index.get_iterator(key)?);
                     }
                     Ok(())
                 })?;
@@ -211,7 +209,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let Some(uuid) = Uuid::from_str(uuid_string).ok() else {
                     return Ok(None);
                 };
-                let mut estimation = index.match_cardinality(&uuid.as_u128());
+                let mut estimation = index.match_cardinality(&uuid.as_u128())?;
                 estimation
                     .primary_clauses
                     .push(PrimaryCondition::Condition(Box::new(condition.clone())));
@@ -234,7 +232,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let estimations = uuids
                     .into_iter()
                     .map(|uuid| index.match_cardinality(&uuid))
-                    .collect::<Vec<_>>();
+                    .collect::<OperationResult<Vec<_>>>()?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
@@ -267,7 +265,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                Some(index.except_cardinality(&excluded_uuids))
+                Some(index.except_cardinality(&excluded_uuids)?)
             }
             AnyVariants::Integers(_) => None,
         },
@@ -282,7 +280,7 @@ fn for_each_payload_block_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
     f: &mut dyn FnMut(PayloadBlockCondition) -> OperationResult<()>,
 ) -> OperationResult<()> {
     index.for_each_value(|value| {
-        let count = index.get_count_for_value(value).unwrap_or(0);
+        let count = index.get_count_for_value(value)?.unwrap_or(0);
         if count >= threshold {
             f(PayloadBlockCondition {
                 condition: FieldCondition::new_match(

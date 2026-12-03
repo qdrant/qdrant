@@ -88,32 +88,20 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         self.storage.value_to_points.keys_count()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         // Since `value_to_points.get` doesn't actually force read from disk for all values
         // we need to only account for the overhead of hashmap lookup
         HwMetric::PayloadIndexIoRead.bump(READ_ENTRY_OVERHEAD);
 
-        match self
+        Ok(self
             .storage
             .value_to_points
-            .unbatched_get_values_count(value)
-        {
-            Ok(Some(count)) => Some(count),
-            Ok(None) => None,
-            Err(err) => {
-                debug_assert!(
-                    false,
-                    "Error while getting count for a map index value: {err:?}",
-                );
-                log::error!("Error while getting count for a map index value: {err:?}");
-                None
-            }
-        }
+            .unbatched_get_values_count(value)?)
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
-        match self.storage.value_to_points.unbatched_get(value) {
-            Ok(Some(values)) => {
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
+        Ok(match self.storage.value_to_points.unbatched_get(value)? {
+            Some(values) => {
                 // We're iterating over the whole (mmapped) slice
                 HwMetric::PayloadIndexIoRead
                     .bump(size_of_val(values.as_slice()) + READ_ENTRY_OVERHEAD);
@@ -125,20 +113,12 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
                         .filter(move |idx| deleted.is_active(*idx)),
                 )
             }
-            Ok(None) => {
+            None => {
                 HwMetric::PayloadIndexIoRead.bump(READ_ENTRY_OVERHEAD);
 
                 Box::new(iter::empty())
             }
-            Err(err) => {
-                debug_assert!(
-                    false,
-                    "Error while getting iterator for a map index value: {err:?}",
-                );
-                log::error!("Error while getting iterator for a map index value: {err:?}");
-                Box::new(iter::empty())
-            }
-        }
+        })
     }
 
     /// Batched override of [`MapIndexRead::for_values_map`].
