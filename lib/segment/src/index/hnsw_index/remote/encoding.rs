@@ -19,7 +19,7 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 
 /// Encodes float32 vectors as Turbo8, with the bytes a Turbo8 storage of them holds: those of
 /// the local build's Turbo8 copy, and those the indexer recreates a Turbo8 storage from.
-pub struct RangeEncoder {
+pub(crate) struct RangeEncoder {
     quantizer: TurboQuantizer,
     code_size: usize,
     threads: usize,
