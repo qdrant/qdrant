@@ -10124,20 +10124,36 @@ pub struct ScoredPoint {
     pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
 /// Result of a point in a single prefetch of a query.
-/// An empty `PrefetchResult` means that the point did not come out of this prefetch,
-/// or that this prefetch does not produce a score (order by, sample, no query).
+/// If `kind` is unset, the point did not come out of this prefetch.
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrefetchResult {
-    /// Score the point had in this prefetch, before it was rescored by the parent query.
-    /// Unset if the point did not come out of this prefetch, or if the prefetch has no score.
-    #[prost(float, optional, tag = "1")]
-    pub score: ::core::option::Option<f32>,
     /// Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
     #[prost(message, repeated, tag = "2")]
     pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
+    #[prost(oneof = "prefetch_result::Kind", tags = "1, 3")]
+    pub kind: ::core::option::Option<prefetch_result::Kind>,
 }
+/// Nested message and enum types in `PrefetchResult`.
+pub mod prefetch_result {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        /// The point came out of this prefetch with this score, before it was rescored by the parent query.
+        #[prost(float, tag = "1")]
+        Score(f32),
+        /// The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+        #[prost(message, tag = "3")]
+        Unscored(super::PrefetchResultUnscored),
+    }
+}
+/// Marks a point that came out of a prefetch without a score.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefetchResultUnscored {}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

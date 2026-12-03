@@ -66,12 +66,13 @@ use crate::grpc::qdrant::{
     IsNullCondition, ListCollectionsResponse, ListShardKeysResponse, Match, MinShould,
     NamedVectors, NestedCondition, PayloadExcludeSelector, PayloadIncludeSelector,
     PayloadIndexParams, PayloadSchemaInfo, PayloadSchemaType, PointId, PointStruct,
-    PointsOperationResponse, PointsOperationResponseInternal, PrefetchResult, ProductQuantization,
-    QuantizationConfig, QuantizationSearchParams, QuantizationType, RepeatedIntegers,
-    RepeatedStrings, ScalarQuantization, ScoredPoint, SearchParams, ShardKey, ShardKeyDescription,
-    StopwordsSet, StrictModeConfig, TextIndexParams, TextScoringParams, TextScoringType,
-    TokenizerType, UpdateResult, UpdateResultInternal, ValuesCount, VectorsSelector,
-    WithPayloadSelector, WithVectorsSelector, shard_key, with_vectors_selector,
+    PointsOperationResponse, PointsOperationResponseInternal, PrefetchResult,
+    PrefetchResultUnscored, ProductQuantization, QuantizationConfig, QuantizationSearchParams,
+    QuantizationType, RepeatedIntegers, RepeatedStrings, ScalarQuantization, ScoredPoint,
+    SearchParams, ShardKey, ShardKeyDescription, StopwordsSet, StrictModeConfig, TextIndexParams,
+    TextScoringParams, TextScoringType, TokenizerType, UpdateResult, UpdateResultInternal,
+    ValuesCount, VectorsSelector, WithPayloadSelector, WithVectorsSelector, prefetch_result,
+    shard_key, with_vectors_selector,
 };
 use crate::grpc::{
     self, BinaryQuantizationEncoding, BinaryQuantizationQueryEncoding, DecayParamsExpression,
@@ -1308,7 +1309,8 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
 
 /// Converts the results of a point in each prefetch to gRPC.
 ///
-/// A list element can't be null in gRPC, so a missing result becomes an empty [`PrefetchResult`].
+/// A list element can't be null in gRPC, so a missing result becomes a [`PrefetchResult`]
+/// without a `kind`.
 pub fn prefetch_results_to_grpc(
     results: Option<segment::types::PrefetchResults>,
 ) -> Vec<PrefetchResult> {
@@ -1321,8 +1323,8 @@ pub fn prefetch_results_to_grpc(
 
 /// Converts the results of a point in each prefetch from gRPC.
 ///
-/// An empty list means that there are no results. An empty [`PrefetchResult`] means that
-/// the point did not come out of that prefetch.
+/// An empty list means that there are no results. A [`PrefetchResult`] without a `kind` means
+/// that the point did not come out of that prefetch.
 pub fn prefetch_results_from_grpc(
     results: Vec<PrefetchResult>,
 ) -> Option<segment::types::PrefetchResults> {
@@ -1332,25 +1334,33 @@ pub fn prefetch_results_from_grpc(
     let results = results
         .into_iter()
         .map(|result| {
-            let PrefetchResult { score, prefetch } = result;
-            if score.is_none() && prefetch.is_empty() {
-                None
-            } else {
-                Some(segment::types::PrefetchResult {
-                    score,
-                    prefetch: prefetch_results_from_grpc(prefetch),
-                })
-            }
+            let PrefetchResult { kind, prefetch } = result;
+            let score = match kind? {
+                prefetch_result::Kind::Score(score) => Some(score),
+                prefetch_result::Kind::Unscored(PrefetchResultUnscored {}) => None,
+            };
+            Some(segment::types::PrefetchResult {
+                score,
+                prefetch: prefetch_results_from_grpc(prefetch),
+            })
         })
         .collect();
     Some(results)
+}
+
+/// Kind of a [`PrefetchResult`] of a point that came out of the prefetch.
+fn prefetch_result_kind(score: Option<f32>) -> prefetch_result::Kind {
+    match score {
+        Some(score) => prefetch_result::Kind::Score(score),
+        None => prefetch_result::Kind::Unscored(PrefetchResultUnscored {}),
+    }
 }
 
 impl From<segment::types::PrefetchResult> for PrefetchResult {
     fn from(result: segment::types::PrefetchResult) -> Self {
         let segment::types::PrefetchResult { score, prefetch } = result;
         Self {
-            score,
+            kind: Some(prefetch_result_kind(score)),
             prefetch: prefetch_results_to_grpc(prefetch),
         }
     }
@@ -1360,7 +1370,7 @@ impl From<rest::PrefetchResult> for PrefetchResult {
     fn from(result: rest::PrefetchResult) -> Self {
         let rest::PrefetchResult { score, prefetch } = result;
         Self {
-            score,
+            kind: Some(prefetch_result_kind(score)),
             prefetch: rest_prefetch_results_to_grpc(prefetch),
         }
     }
@@ -4199,10 +4209,14 @@ mod prefetch_results_tests {
                 None,
                 Some(vec![None, Some(result(Some(0.1), None))]),
             )),
+            // Unscored leaf prefetch (order by, sample) must stay distinct from a missing one
+            Some(result(None, None)),
+            // Zero is a valid score
+            Some(result(Some(0.0), None)),
         ]);
 
         let grpc = prefetch_results_to_grpc(results.clone());
-        assert_eq!(grpc.len(), 4);
+        assert_eq!(grpc.len(), 6);
         // A missing prefetch keeps its position as an empty result
         assert_eq!(grpc[1], PrefetchResult::default());
 
