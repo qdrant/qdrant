@@ -5498,6 +5498,29 @@ mod tests {
         assert_eq!(datetime.timestamp(), datetime_no_z.timestamp());
     }
 
+    #[rstest]
+    #[case::t_sep_z("2015-02-01T06:00Z", "2015-02-01T06:00:00Z")]
+    #[case::space_sep_z("2015-02-01 06:00Z", "2015-02-01T06:00:00Z")]
+    #[case::t_sep_positive_offset("2015-02-01T06:00+02:00", "2015-02-01T04:00:00Z")]
+    #[case::space_sep_negative_offset("2015-02-01 06:00-0230", "2015-02-01T08:30:00Z")]
+    fn test_minute_precision_timezone_aware_datetimes(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let datetime = DateTimePayloadType::from_str(input).unwrap();
+        let expected = DateTimePayloadType::from_str(expected).unwrap();
+        assert_eq!(datetime, expected);
+    }
+
+    #[rstest]
+    #[case::missing_minutes("2015-02-01T06Z")]
+    #[case::fractional_minutes("2015-02-01T06:00.5Z")]
+    #[case::truncated_offset("2015-02-01T06:00+")]
+    #[case::trailing_characters("2015-02-01T06:00Zjunk")]
+    fn test_malformed_minute_precision_timezone_aware_datetimes(#[case] input: &str) {
+        assert!(DateTimePayloadType::from_str(input).is_err());
+    }
+
     /// Sub-microsecond digits must be truncated on parse, so that range filters give the same
     /// result with and without a payload index. See: <https://github.com/qdrant/qdrant/issues/11087>
     #[rstest]
