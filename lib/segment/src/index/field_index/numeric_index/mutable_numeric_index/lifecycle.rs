@@ -67,9 +67,6 @@ impl<T: Encodable + Numericable + Default + StoredValue> InMemoryNumericIndex<T>
     /// # Warning
     ///
     /// Expensive because this reads the full on-disk index.
-    ///
-    /// Fails if any point's values can't be read, rather than building an
-    /// index that silently misses those points.
     pub(in super::super) fn from_on_disk<S: UniversalRead>(
         on_disk_index: &OnDiskNumericIndex<T, S>,
     ) -> OperationResult<Self> {

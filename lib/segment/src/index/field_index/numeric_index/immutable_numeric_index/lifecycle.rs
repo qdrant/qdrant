@@ -23,9 +23,6 @@ where
     S: UniversalRead,
 {
     /// Open and load immutable numeric index from mmap storage.
-    ///
-    /// Fails if any point's values can't be read, rather than loading an
-    /// index that silently misses those points.
     pub(in super::super) fn load_from_on_disk(
         index: OnDiskNumericIndex<T, S>,
     ) -> OperationResult<Self> {
