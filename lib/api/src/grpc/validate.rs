@@ -1140,9 +1140,7 @@ mod tests {
                 ..Default::default()
             };
             Some(PointsSelector {
-                points_selector_one_of: Some(
-                    points_selector::PointsSelectorOneOf::Filter(filter),
-                ),
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(filter)),
             })
         }
 
@@ -1175,9 +1173,7 @@ mod tests {
                 ..Default::default()
             };
             Some(PointsSelector {
-                points_selector_one_of: Some(
-                    points_selector::PointsSelectorOneOf::Filter(filter),
-                ),
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(filter)),
             })
         }
 
