@@ -117,7 +117,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             live_reload_lock: Default::default(),
             waterline: waterline.map(|highest| Mutex::new(Waterline { highest, gate: 0 })),
         };
-        shard.live_reload_impl(is_stopped, waterline)?;
+        shard.live_reload_impl(is_stopped, waterline, None)?;
 
         // Open-only config overlay: caller-provided tunables win over the segment-derived ones
         // (`live_reload` re-derives from the segments alone — see the `config` field docs). For an

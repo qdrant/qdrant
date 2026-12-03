@@ -241,6 +241,45 @@ fn deletes_wait_for_the_waterline() {
     assert_eq!(approximate_count(&follower), POINTS - 2);
 }
 
+/// A reload whose lock wait runs out on a busy segment reports it, and leaves the deletes it covers
+/// held: the caller must not take it for converged, or they would stay held until the next write.
+#[test]
+fn a_busy_segment_keeps_deletes_held_until_a_later_reload() {
+    use std::time::Duration;
+
+    use crate::LiveReloadOutcome;
+
+    let leader = vacuumed_leader("edge-deletes-busy");
+    recreate_payload_storages_append_only(leader.path());
+    let follower = open_gated(leader.path(), BEFORE);
+
+    let (_writer, outcome) = writer(leader.path())
+        .apply_batch(delete_batch(DELETE, [DELETED]))
+        .unwrap();
+    assert_eq!(outcome.deleted, 1);
+
+    let locks = follower.segment_locks();
+    let reads: Vec<_> = locks.iter().map(|lock| lock.read()).collect();
+    let outcome = follower
+        .with(&EdgeScope::new())
+        .live_reload_up_to_within(DELETE, Duration::from_millis(50))
+        .unwrap();
+    assert_eq!(outcome, LiveReloadOutcome::LockBusy);
+    drop(reads);
+    assert!(
+        served_vector(&follower, DELETED).is_some(),
+        "the delete is still held"
+    );
+
+    let outcome = follower
+        .with(&EdgeScope::new())
+        .live_reload_up_to_within(DELETE, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(outcome, LiveReloadOutcome::Complete);
+    assert_eq!(served_vector(&follower, DELETED), None);
+    assert_eq!(exact_count(&follower), POINTS - 1);
+}
+
 /// Lists the segments of a shard directory, hiding some and adding some that do not exist.
 #[derive(Clone, Default)]
 struct Listing {

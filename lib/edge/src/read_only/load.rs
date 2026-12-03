@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use common::ambient::{self, ThreadPoolExt};
 use common::universal_io::{IsNotFound as _, UniversalReadFsAsync};
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rayon::ThreadPool;
 use rayon::prelude::*;
 use segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
@@ -154,6 +155,11 @@ where
 /// preload reopens the segment (see [`reopen_after_failed_reload`]). Returns
 /// each segment's reload result, in input order.
 ///
+/// `lock_wait` bounds each wait for a segment's write lock. A queued writer
+/// blocks new readers, so an unbounded wait stalls the segment's searches for as
+/// long as the slowest one in flight; a segment whose lock stays busy past the
+/// wait is reported [`SegmentReload::LockBusy`] and keeps its previous state.
+///
 /// Cooperative cancellation: `is_stopped` is checked between segments and
 /// between stages; a set flag yields [`OperationError::Cancelled`] as the
 /// outer error. A segment's reload is applied atomically under its write
@@ -170,7 +176,8 @@ pub(crate) fn reload_segments_parallel<S>(
     load_profile: Option<&LoadProfile>,
     gating: DeleteGating,
     is_stopped: &AtomicBool,
-) -> OperationResult<Vec<(Uuid, OperationResult<()>)>>
+    lock_wait: Option<Duration>,
+) -> OperationResult<Vec<(Uuid, OperationResult<SegmentReload>)>>
 where
     S: UniversalReadExt + 'static,
     S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
@@ -195,7 +202,8 @@ where
     //    failed skip the point-delta phases and surface that error as their result.
     //    The components each apply swaps out are kept in `retired` and freed once
     //    every lock is released, so slow drops never stall readers.
-    let mut results: Vec<Option<(Uuid, OperationResult<()>)>> = vec![None; segments.len()];
+    let mut results: Vec<Option<(Uuid, OperationResult<SegmentReload>)>> =
+        vec![None; segments.len()];
     let mut retired = Vec::new();
     // Parallel index list keeps `pending` at the same shape as the input `segments`
     // vec (avoids clippy::type_complexity on a 3-tuple of generics).
@@ -207,8 +215,12 @@ where
         match diff_res {
             Ok(diff) => {
                 if !diff.is_empty() {
-                    // The write guard is a temporary, released at the end of this statement.
-                    retired.push(segment.write().apply_config_reload(diff));
+                    // A busy segment skips its point-delta reload too: it builds on the config.
+                    let Some(mut locked) = write_within(&segment, lock_wait) else {
+                        results[index] = Some((uuid, Ok(SegmentReload::LockBusy)));
+                        continue;
+                    };
+                    retired.push(locked.apply_config_reload(diff));
                 }
                 pending_indices.push(index);
                 pending.push((uuid, segment));
@@ -251,14 +263,26 @@ where
                 check_process_stopped(is_stopped)?;
                 let _scope = handoff.enter_guard();
                 let result = max_committed_id_res.and_then(|max_committed_id| {
-                    let mut segment = segment.write();
-                    segment.live_reload(max_committed_id).or_else(|err| {
-                        if requires_reopen(&err) {
-                            reopen_after_failed_reload(&mut segment, err, fs, load_profile, gating)
-                        } else {
-                            Err(err)
-                        }
-                    })
+                    // Busy: the staged delta is dropped, and the next reload fetches it again.
+                    let Some(mut segment) = write_within(&segment, lock_wait) else {
+                        return Ok(SegmentReload::LockBusy);
+                    };
+                    segment
+                        .live_reload(max_committed_id)
+                        .or_else(|err| {
+                            if requires_reopen(&err) {
+                                reopen_after_failed_reload(
+                                    &mut segment,
+                                    err,
+                                    fs,
+                                    load_profile,
+                                    gating,
+                                )
+                            } else {
+                                Err(err)
+                            }
+                        })
+                        .map(|()| SegmentReload::Applied)
                 });
                 Ok((index, uuid, result))
             })
@@ -273,6 +297,25 @@ where
         .into_iter()
         .map(|slot| slot.expect("every segment gets a reload result"))
         .collect())
+}
+
+/// How one segment's reload ended, when it did not fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SegmentReload {
+    Applied,
+    /// Reads held the segment's lock past the wait: it keeps its previous state.
+    LockBusy,
+}
+
+/// The write lock, waiting at most `wait` for the readers; `None` waits as long as it takes.
+pub(crate) fn write_within<T>(
+    lock: &RwLock<T>,
+    wait: Option<Duration>,
+) -> Option<RwLockWriteGuard<'_, T>> {
+    match wait {
+        None => Some(lock.write()),
+        Some(wait) => lock.try_write_for(wait),
+    }
 }
 
 /// Whether a failed reload left the segment in a state only a reopen recovers.

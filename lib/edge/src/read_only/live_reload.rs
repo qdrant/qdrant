@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use common::universal_io::{IsNotFound as _, UniversalReadFsAsync};
 use parking_lot::RwLock;
@@ -12,7 +13,9 @@ use segment::segment::read_only::ReadOnlySegment;
 use segment::types::SeqNumberType;
 use uuid::Uuid;
 
-use crate::read_only::load::{load_segments_parallel, reload_segments_parallel};
+use crate::read_only::load::{
+    SegmentReload, load_segments_parallel, reload_segments_parallel, write_within,
+};
 use crate::read_only::{ListedSegment, ReadOnlyEdgeShard};
 use crate::{EdgeConfig, EdgeScope, Scoped};
 
@@ -25,6 +28,10 @@ pub enum LiveReloadOutcome {
     /// against a re-read manifest); re-run against the fresh manifest to pick up
     /// their replacements.
     ManifestChanged,
+    /// Reads held a segment's write lock past the reload's lock wait (only the `_within`
+    /// reloads have one). The segments reloaded before keep their new state, the busy ones their
+    /// previous one, and deletes the reload would have released stay held. Retry later.
+    LockBusy,
 }
 
 impl<S: UniversalReadExt + 'static> Scoped<'_, ReadOnlyEdgeShard<S>> {
@@ -38,7 +45,20 @@ impl<S: UniversalReadExt + 'static> Scoped<'_, ReadOnlyEdgeShard<S>> {
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
         let _scope = self.scope.handoff().into_scope();
-        self.shard.live_reload_impl(self.scope.is_stopped(), None)
+        self.shard
+            .live_reload_impl(self.scope.is_stopped(), None, None)
+    }
+
+    /// [`live_reload`](Self::live_reload), waiting at most `lock_wait` for each segment's write
+    /// lock: past it, the reload stops with [`LiveReloadOutcome::LockBusy`] instead of stalling
+    /// the segment's reads behind its queued writer.
+    pub fn live_reload_within(&self, lock_wait: Duration) -> OperationResult<LiveReloadOutcome>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        let _scope = self.scope.handoff().into_scope();
+        self.shard
+            .live_reload_impl(self.scope.is_stopped(), None, Some(lock_wait))
     }
 
     /// [`ReadOnlyEdgeShard::live_reload_up_to`] in this scope.
@@ -48,7 +68,23 @@ impl<S: UniversalReadExt + 'static> Scoped<'_, ReadOnlyEdgeShard<S>> {
     {
         let _scope = self.scope.handoff().into_scope();
         self.shard
-            .live_reload_impl(self.scope.is_stopped(), Some(waterline))
+            .live_reload_impl(self.scope.is_stopped(), Some(waterline), None)
+    }
+
+    /// [`live_reload_up_to`](Self::live_reload_up_to) with the lock wait of
+    /// [`live_reload_within`](Self::live_reload_within). A [`LiveReloadOutcome::LockBusy`] reload
+    /// does not raise the delete gate unless every listed segment loaded its new data.
+    pub fn live_reload_up_to_within(
+        &self,
+        waterline: SeqNumberType,
+        lock_wait: Duration,
+    ) -> OperationResult<LiveReloadOutcome>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        let _scope = self.scope.handoff().into_scope();
+        self.shard
+            .live_reload_impl(self.scope.is_stopped(), Some(waterline), Some(lock_wait))
     }
 }
 
@@ -102,6 +138,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         &self,
         is_stopped: &AtomicBool,
         waterline: Option<SeqNumberType>,
+        lock_wait: Option<Duration>,
     ) -> OperationResult<LiveReloadOutcome>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
@@ -126,17 +163,21 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         let mut listed = None;
         let mut outcome = LiveReloadOutcome::ManifestChanged;
         for _ in 0..MAX_ATTEMPTS {
-            let attempt = self.live_reload_attempt(is_stopped)?;
+            let attempt = self.live_reload_attempt(is_stopped, lock_wait)?;
             listed = Some(attempt.listed);
             outcome = attempt.outcome;
             match outcome {
-                LiveReloadOutcome::Complete => break,
+                // A busy lock is likely busy on a re-run too: leave it to the next reload.
+                LiveReloadOutcome::Complete | LiveReloadOutcome::LockBusy => break,
                 LiveReloadOutcome::ManifestChanged => {}
             }
         }
 
         match outcome {
             LiveReloadOutcome::Complete => {}
+            LiveReloadOutcome::LockBusy => {
+                log::debug!("shard live_reload stopped on a busy segment lock");
+            }
             LiveReloadOutcome::ManifestChanged => {
                 // Attempts exhausted without converging. The shard is still consistent — every
                 // completed swap was atomic — it just may not reflect the newest segments yet;
@@ -150,7 +191,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
 
         if let Some(waterline) = waterline {
             let listed = listed.expect("at least one attempt ran");
-            self.finish_gated_reload(&outcome, &listed, waterline)?;
+            let released = self.finish_gated_reload(&outcome, &listed, waterline, lock_wait)?;
+            // Held deletes still to release: the caller must not treat the reload as converged.
+            if !released {
+                outcome = LiveReloadOutcome::LockBusy;
+            }
         }
         Ok(outcome)
     }
@@ -158,13 +203,15 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// The last steps of a reload of a follower that gates deletes. A complete reload, one that
     /// converged and holds every listed segment, raises the gate to its `waterline` and drops the
     /// segments the manifest no longer lists. Either way, the held deletes the gate covers are
-    /// released in every segment, now that all of them have loaded their new data.
+    /// released in every segment, now that all of them have loaded their new data. Returns `false`
+    /// when a segment's lock stayed busy past `lock_wait`: its deletes stay held until a later reload.
     fn finish_gated_reload(
         &self,
         outcome: &LiveReloadOutcome,
         listed: &HashMap<Uuid, ListedSegment>,
         waterline: SeqNumberType,
-    ) -> OperationResult<()>
+        lock_wait: Option<Duration>,
+    ) -> OperationResult<bool>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
@@ -173,7 +220,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
                 let holder = self.segments.read();
                 listed.keys().all(|uuid| holder.contains(uuid))
             }
-            LiveReloadOutcome::ManifestChanged => false,
+            LiveReloadOutcome::ManifestChanged | LiveReloadOutcome::LockBusy => false,
         };
 
         let gate = {
@@ -189,12 +236,17 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         };
 
         let mut first_error = None;
+        let mut released = true;
         let segments = self.segments.read().read_handles();
         for segment in segments {
             if !segment.read().releases_held_deletes(gate) {
                 continue;
             }
-            if let Err(err) = segment.write().release_held_deletes(gate) {
+            let Some(mut locked) = write_within(&segment, lock_wait) else {
+                released = false;
+                continue;
+            };
+            if let Err(err) = locked.release_held_deletes(gate) {
                 log::error!("releasing held deletes failed: {err}");
                 first_error.get_or_insert(err);
             }
@@ -214,7 +266,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
 
         match first_error {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => Ok(released),
         }
     }
 
@@ -265,7 +317,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// A follower that gates deletes keeps the segments the manifest no longer lists, and reloads
     /// them with the others, until a complete reload drops them, see
     /// [`finish_gated_reload`](Self::finish_gated_reload).
-    fn live_reload_attempt(&self, is_stopped: &AtomicBool) -> OperationResult<Attempt>
+    fn live_reload_attempt(
+        &self,
+        is_stopped: &AtomicBool,
+        lock_wait: Option<Duration>,
+    ) -> OperationResult<Attempt>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
@@ -347,13 +403,16 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             self.load_profile.as_ref(),
             gating,
             is_stopped,
+            lock_wait,
         )?;
 
         let mut not_found: Vec<(Uuid, OperationError)> = Vec::new();
         let mut first_hard_error: Option<OperationError> = None;
+        let mut busy = false;
         for (uuid, result) in results {
             match result {
-                Ok(()) => {}
+                Ok(SegmentReload::Applied) => {}
+                Ok(SegmentReload::LockBusy) => busy = true,
                 // An essential file is gone; whether that is benign (the leader removed the
                 // segment while we reloaded it) is decided against a re-read manifest below.
                 Err(err) if err.is_not_found() => not_found.push((uuid, err)),
@@ -406,7 +465,12 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         }
         check_process_stopped(is_stopped)?;
         Ok(Attempt {
-            outcome,
+            // Busy wins over a changed manifest: a re-run would wait on the same lock.
+            outcome: if busy {
+                LiveReloadOutcome::LockBusy
+            } else {
+                outcome
+            },
             listed: on_disk,
         })
     }

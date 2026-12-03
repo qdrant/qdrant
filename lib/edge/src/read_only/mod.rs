@@ -133,4 +133,12 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     pub fn segments_count(&self) -> usize {
         self.segments.read().len()
     }
+
+    /// The segments' locks, for tests that hold them the way a search does.
+    #[cfg(test)]
+    pub(crate) fn segment_locks(
+        &self,
+    ) -> Vec<Arc<RwLock<segment::segment::read_only::ReadOnlySegment<S>>>> {
+        self.segments.read().read_handles()
+    }
 }
