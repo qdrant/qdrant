@@ -322,18 +322,8 @@ impl LocalShard {
             mpsc::channel(shared_storage_config.update_queue_size);
         update_handler.run_workers(update_receiver);
 
-        let read_rate_limiter = config.strict_mode_config.as_ref().and_then(|strict_mode| {
-            strict_mode
-                .read_rate_limit
-                .map(RateLimiter::new_per_minute)
-                .map(ParkingMutex::new)
-        });
-        let write_rate_limiter = config.strict_mode_config.as_ref().and_then(|strict_mode| {
-            strict_mode
-                .write_rate_limit
-                .map(RateLimiter::new_per_minute)
-                .map(ParkingMutex::new)
-        });
+        let (read_rate_limiter, write_rate_limiter) =
+            strict_mode_rate_limiters(config.strict_mode_config.as_ref());
 
         drop(config); // release `shared_config` from borrow checker
 
@@ -1117,17 +1107,8 @@ impl LocalShard {
     /// That order ensures `info()` never reports the new strict-mode state
     /// while the rate limiters are still on the old one.
     pub fn on_strict_mode_config_update(&mut self, new_strict_mode: &StrictModeConfig) {
-        let strict_mode = Some(new_strict_mode).filter(|cfg| cfg.enabled == Some(true));
-
-        let read_rate_limit_per_min = strict_mode.and_then(|cfg| cfg.read_rate_limit);
-        let write_rate_limit_per_min = strict_mode.and_then(|cfg| cfg.write_rate_limit);
-
-        self.read_rate_limiter = read_rate_limit_per_min
-            .map(RateLimiter::new_per_minute)
-            .map(ParkingMutex::new);
-        self.write_rate_limiter = write_rate_limit_per_min
-            .map(RateLimiter::new_per_minute)
-            .map(ParkingMutex::new);
+        (self.read_rate_limiter, self.write_rate_limiter) =
+            strict_mode_rate_limiters(Some(new_strict_mode));
     }
 
     pub async fn estimate_cardinality<'a>(
@@ -1775,6 +1756,28 @@ fn collect_segment_memory_metadata(
     }
 }
 
+/// Build read and write rate limiters from the strict mode config.
+/// Rate limits only apply when strict mode is enabled.
+fn strict_mode_rate_limiters(
+    strict_mode: Option<&StrictModeConfig>,
+) -> (
+    Option<ParkingMutex<RateLimiter>>,
+    Option<ParkingMutex<RateLimiter>>,
+) {
+    let strict_mode = strict_mode.filter(|cfg| cfg.enabled == Some(true));
+
+    let read_rate_limiter = strict_mode
+        .and_then(|cfg| cfg.read_rate_limit)
+        .map(RateLimiter::new_per_minute)
+        .map(ParkingMutex::new);
+    let write_rate_limiter = strict_mode
+        .and_then(|cfg| cfg.write_rate_limit)
+        .map(RateLimiter::new_per_minute)
+        .map(ParkingMutex::new);
+
+    (read_rate_limiter, write_rate_limiter)
+}
+
 // Speeds up compilation of the `qdrant` binary, see `common::impl_send_sync_checked`.
 common::impl_send_sync_checked!(LocalShard {
     collection_name,
@@ -1800,3 +1803,38 @@ common::impl_send_sync_checked!(LocalShard {
     applied_seq_handler,
     effective_optimizers_config,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strict_mode_rate_limiters_require_enabled() {
+        let config = |enabled| StrictModeConfig {
+            enabled,
+            read_rate_limit: Some(1),
+            write_rate_limit: Some(1),
+            ..Default::default()
+        };
+
+        for enabled in [None, Some(false)] {
+            let (read, write) = strict_mode_rate_limiters(Some(&config(enabled)));
+            assert!(
+                read.is_none(),
+                "read limiter built with enabled={enabled:?}"
+            );
+            assert!(
+                write.is_none(),
+                "write limiter built with enabled={enabled:?}"
+            );
+        }
+
+        let (read, write) = strict_mode_rate_limiters(Some(&config(Some(true))));
+        assert!(read.is_some());
+        assert!(write.is_some());
+
+        let (read, write) = strict_mode_rate_limiters(None);
+        assert!(read.is_none());
+        assert!(write.is_none());
+    }
+}
