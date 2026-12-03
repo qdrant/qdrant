@@ -11,7 +11,7 @@ use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Random, Sequential};
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
 use crate::universal_io::simple_disk_cache::{
-    DiskCache, DiskCacheRemote, block_aligned_fetch, to_block_range,
+    BLOCK_SIZE, DiskCache, DiskCacheRemote, block_aligned_fetch, to_block_range,
 };
 use crate::universal_io::{ReadPipeline, UioResult, UniversalIoError, UniversalRead, UserData};
 
@@ -25,6 +25,11 @@ pub(super) const REMOTE_READ_ALIGNMENT: usize = 1;
 
 /// Most bytes one merged fetch may span, so many adjacent misses are still read in parallel.
 const MAX_MERGED_FETCH_BYTES: u64 = 1024 * 1024;
+
+/// Widest gap, in blocks, between an unsent fetch and a miss that still merges into it:
+/// a trimmed miss starts past its cached first block.
+/// The gap is fetched again.
+const MAX_MERGE_GAP_BLOCKS: u32 = 1;
 
 /// One remote read for one or more adjacent misses of this pipeline.
 ///
@@ -49,7 +54,7 @@ impl<'file, R: UniversalRead> RemoteFetch<'file, R> {
             && range.end <= self.blocks_range.end
     }
 
-    /// Take `guard` if it overlaps or directly follows this unsent fetch, else give it back.
+    /// Take `guard` if it overlaps or closely follows this unsent fetch, else give it back.
     fn try_extend(
         &mut self,
         file: &DiskCache<R>,
@@ -61,7 +66,8 @@ impl<'file, R: UniversalRead> RemoteFetch<'file, R> {
         let byte_range = &placeholder.blocks_byte_range;
         let extends = std::ptr::eq(self.file, file)
             && self.is_sequential == is_sequential
-            && (self.blocks_range.start..=self.blocks_range.end).contains(&blocks_range.start)
+            && (self.blocks_range.start..=self.blocks_range.end + MAX_MERGE_GAP_BLOCKS)
+                .contains(&blocks_range.start)
             && byte_range.end.max(self.blocks_byte_range.end) - self.blocks_byte_range.start
                 <= MAX_MERGED_FETCH_BYTES;
         if !extends {
@@ -136,6 +142,18 @@ where
             is_sequential: P::IS_SEQUENTIAL,
         });
     }
+
+    // Only from the first to the last missing block:
+    // a read reaching into a cached neighbor block doesn't fetch it again.
+    let Some(missing) = local.missing_span(blocks_range) else {
+        return Ok(Source::Local {
+            range,
+            is_sequential: P::IS_SEQUENTIAL,
+        });
+    };
+    let block_bytes = |block: u32| u64::from(block) * BLOCK_SIZE as u64;
+    let range =
+        range.start.max(block_bytes(missing.start))..range.end.min(block_bytes(missing.end));
 
     // BLOCK_SIZE aligned, clamped to EOF. `range` is non-empty here, so the
     // block range is non-empty and `block_aligned_fetch` yields `Some`.

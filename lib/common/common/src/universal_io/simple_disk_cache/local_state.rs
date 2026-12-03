@@ -150,6 +150,15 @@ impl LocalState {
         self.fetched.lock().contains_range(blocks_range)
     }
 
+    /// The blocks of `blocks_range` from its first to its last block not cached yet, if any.
+    pub(super) fn missing_span(&self, blocks_range: Range<u32>) -> Option<Range<u32>> {
+        let fetched = self.fetched.lock();
+        let mut missing = blocks_range.filter(|&block| !fetched.contains(block));
+        let start = missing.next()?;
+        let end = missing.next_back().unwrap_or(start) + 1;
+        Some(start..end)
+    }
+
     /// # Safety
     /// `byte_range` must have been populated first, caller must ensure `self.fetched` references the
     /// blocks for the byte range.
