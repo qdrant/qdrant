@@ -261,7 +261,9 @@ where
         };
 
         let probe = FilterProbe::Lazy {
-            context: self.payload_index.filter_context(filter)?,
+            context: self
+                .payload_index
+                .filter_context_for_serial_checks(filter)?,
         };
 
         // Phase 1: sample candidate values that match the filter.
