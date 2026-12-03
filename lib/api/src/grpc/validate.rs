@@ -653,17 +653,24 @@ impl Validate for super::qdrant::points_update_operation::Operation {
     fn validate(&self) -> Result<(), ValidationErrors> {
         use grpc::points_update_operation::Operation;
         match self {
-            Operation::Upsert(op) => op.validate(),
+            Operation::Upsert(op) => validate_optional(&op.update_filter),
             Operation::DeleteDeprecated(selector) => selector.validate(),
-            Operation::SetPayload(op) => op.validate(),
-            Operation::OverwritePayload(op) => op.validate(),
-            Operation::DeletePayload(op) => op.validate(),
-            Operation::UpdateVectors(op) => op.validate(),
-            Operation::DeleteVectors(op) => op.validate(),
-            Operation::DeletePoints(op) => op.validate(),
-            Operation::ClearPayload(op) => op.validate(),
+            Operation::SetPayload(op) => validate_optional(&op.points_selector),
+            Operation::OverwritePayload(op) => validate_optional(&op.points_selector),
+            Operation::DeletePayload(op) => validate_optional(&op.points_selector),
+            Operation::UpdateVectors(op) => validate_optional(&op.update_filter),
+            Operation::DeleteVectors(op) => validate_optional(&op.points_selector),
+            Operation::DeletePoints(op) => validate_optional(&op.points),
+            Operation::ClearPayload(op) => validate_optional(&op.points),
             Operation::ClearPayloadDeprecated(selector) => selector.validate(),
         }
+    }
+}
+
+fn validate_optional<T: Validate>(value: &Option<T>) -> Result<(), ValidationErrors> {
+    match value {
+        Some(value) => value.validate(),
+        None => Ok(()),
     }
 }
 
@@ -1131,7 +1138,7 @@ mod tests {
         // The delete request must validate its point selector and descend into
         // the filter; an empty `min_should` with `min_count == 0` matches every
         // point and would otherwise delete the whole collection (see #11860).
-        fn selector(min_count: usize) -> Option<PointsSelector> {
+        fn selector(min_count: u64) -> Option<PointsSelector> {
             let filter = Filter {
                 min_should: Some(MinShould {
                     conditions: vec![],
@@ -1164,7 +1171,7 @@ mod tests {
         // Batch delete and clear-payload operations carry the same point
         // selector; the batch request must descend into each operation so an
         // empty `min_should` cannot wipe the collection (see #11860).
-        fn selector(min_count: usize) -> Option<PointsSelector> {
+        fn selector(min_count: u64) -> Option<PointsSelector> {
             let filter = Filter {
                 min_should: Some(MinShould {
                     conditions: vec![],
@@ -1218,7 +1225,7 @@ mod tests {
         // Every batch operation that carries a selector or filter must descend
         // into it, not just delete and clear-payload, so a batch request cannot
         // bypass the rules the single-operation endpoints enforce.
-        fn filter(min_count: usize) -> Option<Filter> {
+        fn filter(min_count: u64) -> Option<Filter> {
             Some(Filter {
                 min_should: Some(MinShould {
                     conditions: vec![],
@@ -1228,7 +1235,7 @@ mod tests {
             })
         }
 
-        fn selector(min_count: usize) -> Option<PointsSelector> {
+        fn selector(min_count: u64) -> Option<PointsSelector> {
             Some(PointsSelector {
                 points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(
                     filter(min_count).unwrap(),
@@ -1236,7 +1243,7 @@ mod tests {
             })
         }
 
-        fn operations(min_count: usize) -> Vec<points_update_operation::Operation> {
+        fn operations(min_count: u64) -> Vec<points_update_operation::Operation> {
             use points_update_operation as op;
             vec![
                 op::Operation::Upsert(op::PointStructList {

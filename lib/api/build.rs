@@ -251,15 +251,6 @@ fn configure_validation(builder: Builder) -> Builder {
             ("UpdateBatchPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("UpdateBatchPoints.operations", "length(min = 1), nested"),
             ("PointsUpdateOperation.operation", ""),
-            ("PointsUpdateOperation.PointStructList.update_filter", ""),
-            ("PointsUpdateOperation.SetPayload.points_selector", ""),
-            ("PointsUpdateOperation.OverwritePayload.points_selector", ""),
-            ("PointsUpdateOperation.DeletePayload.points_selector", ""),
-            ("PointsUpdateOperation.UpdateVectors.update_filter", ""),
-            ("PointsUpdateOperation.DeleteVectors.points_selector", ""),
-            // The existing `DeletePoints.points` rule already matches the nested
-            // `PointsUpdateOperation.DeletePoints` by suffix; `ClearPayload` needs its own.
-            ("PointsUpdateOperation.ClearPayload.points", ""),
             ("CreateFieldIndexCollection.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("CreateFieldIndexCollection.field_name", "length(min = 1)"),
             ("CreateFieldIndexCollection.field_index_params", ""),
@@ -415,13 +406,6 @@ fn configure_validation(builder: Builder) -> Builder {
             ("SearchMatrixPoints.timeout", "range(min = 1)")
         ], &[
             "SparseVectorCreationConfig",
-            "PointsUpdateOperation.PointStructList",
-            "PointsUpdateOperation.SetPayload",
-            "PointsUpdateOperation.OverwritePayload",
-            "PointsUpdateOperation.DeletePayload",
-            "PointsUpdateOperation.UpdateVectors",
-            "PointsUpdateOperation.DeleteVectors",
-            "PointsUpdateOperation.ClearPayload",
         ])
         .type_attribute(".", "#[derive(serde::Serialize)]")
         // Service: points_internal_service.proto
