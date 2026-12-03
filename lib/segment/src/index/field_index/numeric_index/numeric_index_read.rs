@@ -38,9 +38,16 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()>;
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>>;
+    /// Values of point `idx`, `None` if it has none or is deleted.
+    ///
+    /// Returns an error if a read fails, rather than reporting the point as
+    /// having no values.
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>>;
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize>;
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>>;
 
     fn total_unique_values_count(&self) -> OperationResult<usize>;
 
@@ -88,8 +95,8 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
 
     // Default-method helpers derived from the required methods above.
 
-    fn values_is_empty(&self, idx: PointOffsetType) -> bool {
-        self.values_count(idx).unwrap_or(0) == 0
+    fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.values_count(idx)?.unwrap_or(0) == 0)
     }
 
     fn get_telemetry_data(&self) -> PayloadIndexTelemetry {

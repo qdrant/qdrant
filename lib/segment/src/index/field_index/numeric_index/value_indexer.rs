@@ -172,7 +172,11 @@ impl NumericIndexIntoInnerValue<UuidIntType, UuidPayloadType>
 impl NumericIndex<IntPayloadType, IntPayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             self.get_values(point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .map(|v| Value::Number(Number::from(v)))
@@ -184,7 +188,11 @@ impl NumericIndex<IntPayloadType, IntPayloadType> {
 impl NumericIndex<IntPayloadType, DateTimePayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             self.get_values(point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .filter_map(|v| serde_json::to_value(DateTimePayloadType::from_timestamp(v)?).ok())
@@ -196,7 +204,11 @@ impl NumericIndex<IntPayloadType, DateTimePayloadType> {
 impl NumericIndex<FloatPayloadType, FloatPayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             self.get_values(point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .filter_map(|v| Some(Value::Number(Number::from_f64(v)?)))
@@ -208,7 +220,11 @@ impl NumericIndex<FloatPayloadType, FloatPayloadType> {
 impl NumericIndex<UuidIntType, UuidPayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             self.get_values(point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .map(|value| Value::String(UuidPayloadType::from_u128(value).to_string()))
