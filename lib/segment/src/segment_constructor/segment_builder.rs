@@ -449,9 +449,8 @@ impl SegmentBuilder {
             let source_refs: Vec<&VectorStorageEnum> =
                 other_vector_storages.iter().map(|s| &**s).collect();
 
-            // Points are copied in external-id order, which is random in the sources' storage
-            // order (e.g. UUIDs in appendable segments). Load each source storage into the page
-            // cache sequentially upfront, so the random reads below don't hit the disk.
+            // Points are read in external-id order, which can be a random pattern in case of
+            // appendable segments with UUIDs. Populate storage first.
             for source in &source_refs {
                 check_process_stopped(stopped)?;
                 source.populate()?;
@@ -480,7 +479,7 @@ impl SegmentBuilder {
         let _scope =
             ambient::unmeasured_guard(reason("Disposable counter for internal operations."));
 
-        // Same as for vectors: payloads are read in random storage order, populate them first.
+        // Same as for vectors: payloads can be read in random storage order, populate them first.
         for segment in segments {
             check_process_stopped(stopped)?;
             segment.payload_storage.borrow().populate()?;
