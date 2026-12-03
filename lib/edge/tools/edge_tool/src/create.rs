@@ -102,7 +102,6 @@ fn config_from_flags(args: &CreateArgs) -> Result<EdgeConfig> {
     Ok(builder.build())
 }
 
-/// Parse `--config`: inline JSON, or `@PATH` to read it from a file.
 fn config_from_json(raw: &str) -> Result<EdgeConfig> {
     let json = match raw.strip_prefix('@') {
         Some(path) => fs_err::read_to_string(path)?,

@@ -1,5 +1,3 @@
-//! Per-phase IO statistics: printed to stderr, and recorded as JSON for `--stats-json`.
-
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -9,7 +7,6 @@ use serde_json::{Map, Value, json};
 
 use crate::report::print_io_stats;
 
-/// Where a phase started: the counters and the clock at that point.
 #[must_use = "pass the mark to `PhaseLog::finish` to report the phase"]
 pub struct PhaseMark {
     before: RemoteIoStatsSnapshot,
