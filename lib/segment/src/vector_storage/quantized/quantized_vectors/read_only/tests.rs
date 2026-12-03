@@ -144,6 +144,7 @@ fn read_only_matches_read_write(
         storage.datatype(),
         None,
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -204,6 +205,7 @@ fn score_point_reports_a_failed_read(
         storage.datatype(),
         None,
         storage.is_cold(),
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -255,6 +257,7 @@ fn cold_override_demotes_pinned_to_mmap(#[case] config: QuantizationConfig) {
         storage.datatype(),
         None,
         on_disk,
+        storage.total_vector_count(),
         Some(Populate::No),
     )
     .unwrap()
@@ -339,6 +342,7 @@ fn read_only_matches_read_write_multivector(
         storage.datatype(),
         Some(&multivector_config),
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -401,6 +405,7 @@ fn multivector_score_point_reports_a_failed_read(
         // Cold, so the scalar storage is mapped rather than loaded into RAM:
         // a read past offsets held in RAM is an index panic, not a failed read.
         true,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -512,6 +517,7 @@ fn preopen_then_open_through_cached_fs(
         storage.datatype(),
         None,
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -573,6 +579,7 @@ fn preopen_then_open_multivector_through_cached_fs(
         storage.datatype(),
         Some(&multivector_config),
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -662,6 +669,7 @@ fn reload_chunked_preserves_scores(preload: bool) {
         storage.datatype(),
         None,
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()

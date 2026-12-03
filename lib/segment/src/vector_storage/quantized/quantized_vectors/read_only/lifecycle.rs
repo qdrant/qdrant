@@ -3,10 +3,10 @@ use std::path::Path;
 use common::universal_io::{
     CachedReadFs, OkNotFound, Populate, UniversalRead, UniversalReadFs, read_json_via,
 };
-use quantization::EncodedVectorsPQ;
 use quantization::encoded_vectors_binary::EncodedVectorsBin;
 use quantization::encoded_vectors_tq::EncodedVectorsTQ;
 use quantization::encoded_vectors_u8::EncodedVectorsU8;
+use quantization::{EncodedVectors as _, EncodedVectorsPQ};
 use strum::IntoEnumIterator;
 
 use super::ReadOnlyQuantizedVectors;
@@ -166,12 +166,14 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
     /// chunked format (the latter only produced by Binary/TurboQuant). Unlike
     /// [`QuantizedVectors::load`], this never creates or quantizes anything.
     ///
-    /// `distance`, `datatype`, `multivector_config` and `cold_vector_storage` describe
-    /// the original (source) vector storage this quantization was built for.
+    /// `distance`, `datatype`, `multivector_config`, `cold_vector_storage` and `points_count`
+    /// describe the original (source) vector storage this quantization was built for.
+    /// `points_count` is only used to validate immutable multivector offsets.
     /// `populate_override` mirrors [`preopen`](Self::preopen): it demotes the effective
     /// placement — a demoted pinned placement opens the lazy mmap loaders over the same
     /// flat files instead of the RAM ones, and a demoted cached placement skips the
     /// page-cache priming.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
@@ -179,6 +181,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         datatype: VectorStorageDatatype,
         multivector_config: Option<&MultiVectorConfig>,
         cold_vector_storage: bool,
+        points_count: usize,
         populate_override: Option<Populate>,
     ) -> OperationResult<Option<Self>> {
         let config_path = QuantizedVectors::get_config_path(path);
@@ -200,6 +203,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
                 multivector_config,
                 cold_vector_storage,
                 memory_placement,
+                points_count,
             )?,
             None => Self::open_single(fs, path, &config, cold_vector_storage, memory_placement)?,
         };
@@ -296,6 +300,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         multivector_config: &MultiVectorConfig,
         cold_vector_storage: bool,
         memory_placement: Memory,
+        points_count: usize,
     ) -> OperationResult<ReadOnlyQuantizedVectorStorage<S>> {
         let data_path = QuantizedVectors::get_data_path(path, config.storage_type);
         let meta_path = QuantizedVectors::get_meta_path(path);
@@ -308,72 +313,69 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         let ram = || QuantizedRamStorage::from_file::<S>(fs, &data_path, size);
         let mmap = || QuantizedStorage::<S>::from_file(fs, &data_path, size);
         let chunked = || QuantizedChunkedStorageRead::<S>::open(fs, &data_path, size);
-        let ram_offsets = || MultivectorOffsetsStorageRam::open::<S>(fs, &offsets_path);
-        let mmap_offsets = || MultivectorOffsetsStorageMmap::<S>::open(fs, &offsets_path);
+        // Immutable offsets are validated against the inner storage, as they may come from a
+        // crafted snapshot, like in `QuantizedVectors::load_multi`. Appendable (chunked) offsets
+        // are not, see there.
+        let ram_offsets = |inner_vectors_count| {
+            let offsets = MultivectorOffsetsStorageRam::open::<S>(fs, &offsets_path)?;
+            offsets.validate(points_count, inner_vectors_count)?;
+            OperationResult::Ok(offsets)
+        };
+        let mmap_offsets = |inner_vectors_count| {
+            let offsets = MultivectorOffsetsStorageMmap::<S>::open(fs, &offsets_path)?;
+            offsets.validate_through_read(points_count, inner_vectors_count)?;
+            OperationResult::Ok(offsets)
+        };
         let chunked_offsets = || MultivectorOffsetsStorageChunkedRead::<S>::open(fs, &offsets_path);
 
         let storage =
             match Self::placed_storage_kind(config, cold_vector_storage, memory_placement)? {
                 QuantizedStorageKind::ScalarRam => {
                     let inner = EncodedVectorsU8::load(fs, ram()?, &meta_path)?;
+                    let offsets = ram_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::ScalarRamMulti(
-                        QuantizedMultivectorStorage::new(
-                            dim,
-                            inner,
-                            ram_offsets()?,
-                            *multivector_config,
-                        ),
+                        QuantizedMultivectorStorage::new(dim, inner, offsets, *multivector_config),
                     )
                 }
                 QuantizedStorageKind::ScalarMmap => {
                     let inner = EncodedVectorsU8::load(fs, mmap()?, &meta_path)?;
+                    let offsets = mmap_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::ScalarMmapMulti(
-                        QuantizedMultivectorStorage::new(
-                            dim,
-                            inner,
-                            mmap_offsets()?,
-                            *multivector_config,
-                        ),
+                        QuantizedMultivectorStorage::new(dim, inner, offsets, *multivector_config),
                     )
                 }
                 QuantizedStorageKind::PqRam => {
                     let inner = EncodedVectorsPQ::load(fs, ram()?, &meta_path)?;
+                    let offsets = ram_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::PQRamMulti(QuantizedMultivectorStorage::new(
                         dim,
                         inner,
-                        ram_offsets()?,
+                        offsets,
                         *multivector_config,
                     ))
                 }
                 QuantizedStorageKind::PqMmap => {
                     let inner = EncodedVectorsPQ::load(fs, mmap()?, &meta_path)?;
+                    let offsets = mmap_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::PQMmapMulti(QuantizedMultivectorStorage::new(
                         dim,
                         inner,
-                        mmap_offsets()?,
+                        offsets,
                         *multivector_config,
                     ))
                 }
                 QuantizedStorageKind::BinaryRam => {
                     let inner = EncodedVectorsBin::load(fs, ram()?, &meta_path)?;
+                    let offsets = ram_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::BinaryRamMulti(
-                        QuantizedMultivectorStorage::new(
-                            dim,
-                            inner,
-                            ram_offsets()?,
-                            *multivector_config,
-                        ),
+                        QuantizedMultivectorStorage::new(dim, inner, offsets, *multivector_config),
                     )
                 }
                 QuantizedStorageKind::BinaryMmap => {
                     let inner = EncodedVectorsBin::load(fs, mmap()?, &meta_path)?;
+                    let offsets = mmap_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::BinaryMmapMulti(
-                        QuantizedMultivectorStorage::new(
-                            dim,
-                            inner,
-                            mmap_offsets()?,
-                            *multivector_config,
-                        ),
+                        QuantizedMultivectorStorage::new(dim, inner, offsets, *multivector_config),
                     )
                 }
                 QuantizedStorageKind::BinaryChunked => {
@@ -389,19 +391,21 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
                 }
                 QuantizedStorageKind::TqRam => {
                     let inner = EncodedVectorsTQ::load(fs, ram()?, &meta_path)?;
+                    let offsets = ram_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::TQRamMulti(QuantizedMultivectorStorage::new(
                         dim,
                         inner,
-                        ram_offsets()?,
+                        offsets,
                         *multivector_config,
                     ))
                 }
                 QuantizedStorageKind::TqMmap => {
                     let inner = EncodedVectorsTQ::load(fs, mmap()?, &meta_path)?;
+                    let offsets = mmap_offsets(inner.vectors_count())?;
                     ReadOnlyQuantizedVectorStorage::TQMmapMulti(QuantizedMultivectorStorage::new(
                         dim,
                         inner,
-                        mmap_offsets()?,
+                        offsets,
                         *multivector_config,
                     ))
                 }

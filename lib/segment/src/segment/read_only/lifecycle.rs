@@ -598,9 +598,14 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
         let vector_index_path = get_vector_index_path(segment_path, vector_name);
 
         let quantized_vectors = if segment_config.quantization_config(vector_name).is_some() {
-            let (distance, datatype, on_disk) = {
+            let (distance, datatype, on_disk, points_count) = {
                 let storage = vector_storage.borrow();
-                (storage.distance(), storage.datatype(), storage.is_cold())
+                (
+                    storage.distance(),
+                    storage.datatype(),
+                    storage.is_cold(),
+                    storage.total_vector_count(),
+                )
             };
             let quantized_populate =
                 load_profile.and_then(|profile| profile.quantized_vectors_placement(vector_name));
@@ -611,6 +616,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
                 datatype,
                 vector_config.multivector_config.as_ref(),
                 on_disk,
+                points_count,
                 quantized_populate,
             )?
         } else {
