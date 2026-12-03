@@ -2,7 +2,7 @@ use std::io::Read as _;
 use std::ops::DerefMut as _;
 use std::path::{Path, PathBuf};
 
-use common::generic_consts::Random;
+use common::generic_consts::{Random, Sequential};
 use common::mmap::{Advice, AdviceSetting, Flusher, MmapSlice};
 use common::types::PointOffsetType;
 use common::universal_io::{
@@ -224,6 +224,32 @@ impl<S: UniversalRead> MultivectorOffsetsStorageMmap<S> {
             offsets,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Check offsets opened through `S`. See [`validate_offsets_count`] and [`validate_offsets`].
+    ///
+    /// Same check as [`MultivectorOffsetsStorageMmap::<MmapFile>::validate`], but every read goes
+    /// through `S`, for read-only storages. Reads the file in sequential batches.
+    pub fn validate_through_read(
+        &self,
+        points_count: usize,
+        inner_vectors_count: usize,
+    ) -> OperationResult<()> {
+        /// Number of offsets to read at once, 512 KiB
+        const BATCH_LEN: usize = 64 * 1024;
+
+        let len = self.offsets.len()? as usize;
+        validate_offsets_count(len, points_count)?;
+
+        let ranges = (0..len).step_by(BATCH_LEN).map(|first_id| {
+            let batch_len = (len - first_id).min(BATCH_LEN);
+            let byte_offset = (first_id * size_of::<MultivectorOffset>()) as u64;
+            (first_id, ReadRange::new(byte_offset, batch_len as u64))
+        });
+        self.offsets
+            .read_batch::<_, _, OperationError>(ranges, Sequential, |first_id, batch| {
+                validate_offsets(batch, first_id, inner_vectors_count)
+            })
     }
 
     pub fn populate(&self) -> OperationResult<()> {

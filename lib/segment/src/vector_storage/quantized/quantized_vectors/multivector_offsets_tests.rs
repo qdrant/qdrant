@@ -10,11 +10,14 @@ use std::sync::atomic::AtomicBool;
 use common::ambient;
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
+use common::universal_io::{MmapFile, MmapFs};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rstest::rstest;
 
-use super::{QuantizedVectorStorage, QuantizedVectors, QuantizedVectorsStorageType};
+use super::{
+    QuantizedVectorStorage, QuantizedVectors, QuantizedVectorsStorageType, ReadOnlyQuantizedVectors,
+};
 use crate::common::operation_error::OperationError;
 use crate::data_types::vectors::{QueryVector, VectorRef};
 use crate::fixtures::payload_fixtures::random_multi_vector;
@@ -107,6 +110,25 @@ fn build_storage(rng: &mut StdRng) -> VectorStorageEnum {
         storage.delete_vector(id).unwrap();
     }
     storage
+}
+
+/// Open the quantized vectors at `path` through the read-only path, in the placement of the config.
+fn open_read_only(
+    storage: &VectorStorageEnum,
+    path: &Path,
+) -> Result<ReadOnlyQuantizedVectors<MmapFile>, OperationError> {
+    let multivector_config = MultiVectorConfig::default();
+    ReadOnlyQuantizedVectors::<MmapFile>::open(
+        &MmapFs,
+        path,
+        storage.distance(),
+        storage.datatype(),
+        Some(&multivector_config),
+        storage.is_cold(),
+        storage.total_vector_count(),
+        None,
+    )
+    .map(|quantized| quantized.expect("quantization config exists"))
 }
 
 fn read_offsets(path: &Path) -> Vec<MultivectorOffset> {
@@ -208,6 +230,21 @@ fn load_validates_multivector_offsets(
             );
         }
     }
+    // Same through the read-only path
+    {
+        let read_only = open_read_only(&storage, dir.path()).unwrap();
+        let query_id = rng.random_range(0..NUM_POINTS as PointOffsetType);
+        let query = QueryVector::Nearest(storage.get_vector::<Random>(query_id).to_owned());
+        let created_scorer = created.raw_scorer(query.clone()).unwrap();
+        let read_only_scorer = read_only.raw_scorer(query).unwrap();
+        for id in 0..NUM_POINTS as PointOffsetType {
+            assert_eq!(
+                created_scorer.score_point(id),
+                read_only_scorer.score_point(id),
+                "read-only score mismatch at point {id}",
+            );
+        }
+    }
     drop((created, loaded));
 
     let offsets_path =
@@ -230,6 +267,14 @@ fn load_validates_multivector_offsets(
         assert!(
             matches!(err, OperationError::InconsistentStorage { .. }),
             "{method:?} {memory:?} {corruption:?}: unexpected error {err}",
+        );
+
+        let Err(err) = open_read_only(&storage, dir.path()) else {
+            panic!("{method:?} {memory:?} opened read-only offsets corrupted with {corruption:?}");
+        };
+        assert!(
+            matches!(err, OperationError::InconsistentStorage { .. }),
+            "{method:?} {memory:?} {corruption:?}: unexpected read-only error {err}",
         );
     }
 }
