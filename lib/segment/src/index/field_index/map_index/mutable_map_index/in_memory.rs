@@ -6,6 +6,7 @@ use std::iter;
 use blobstore::Blob;
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
+use itertools::Itertools as _;
 use roaring::RoaringBitmap;
 
 use super::super::read_ops::MapIndexRead;
@@ -168,15 +169,27 @@ where
         self.map.len()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
-        self.map.get(value).map(|p| p.len() as usize)
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
+        Ok(self.map.get(value).map(|p| p.len() as usize))
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
-        self.map
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
+        Ok(self
+            .map
             .get(value)
             .map(|ids| Box::new(ids.iter()) as IdIter)
-            .unwrap_or_else(|| Box::new(iter::empty::<PointOffsetType>()))
+            .unwrap_or_else(|| Box::new(iter::empty::<PointOffsetType>())))
+    }
+
+    fn iter_for_values<V: Borrow<N> + 'a>(
+        &'a self,
+        values: impl Iterator<Item = V> + 'a,
+    ) -> OperationResult<IdIter<'a>> {
+        Ok(Box::new(
+            values
+                .flat_map(move |value| self.map.get(value.borrow()).into_iter().flatten())
+                .unique(),
+        ))
     }
 
     fn for_each_value(&self, mut f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()> {

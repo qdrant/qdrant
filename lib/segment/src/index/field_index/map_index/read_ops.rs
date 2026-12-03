@@ -7,7 +7,6 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
-use itertools::Itertools;
 
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
@@ -50,9 +49,9 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
     fn get_unique_values_count(&self) -> usize;
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize>;
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>>;
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_>;
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>>;
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()>;
 
@@ -114,7 +113,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     ) -> OperationResult<()> {
         for value in values {
             let value = value.borrow();
-            let mut ids = self.get_iterator(value);
+            let mut ids = self.get_iterator(value)?;
             f(value, &mut ids)?;
         }
         Ok(())
@@ -124,17 +123,11 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     fn iter_for_values<V: Borrow<N> + 'a>(
         &'a self,
         values: impl Iterator<Item = V> + 'a,
-    ) -> OperationResult<IdIter<'a>> {
-        Ok(Box::new(
-            values
-                .flat_map(move |value| self.get_iterator(value.borrow()))
-                .unique(),
-        ))
-    }
+    ) -> OperationResult<IdIter<'a>>;
 
-    fn match_cardinality(&self, value: &N) -> CardinalityEstimation {
-        let values_count = self.get_count_for_value(value).unwrap_or(0);
-        CardinalityEstimation::exact(values_count)
+    fn match_cardinality(&self, value: &N) -> OperationResult<CardinalityEstimation> {
+        let values_count = self.get_count_for_value(value)?.unwrap_or(0);
+        Ok(CardinalityEstimation::exact(values_count))
     }
 
     /// Estimates cardinality for `except` clause
@@ -146,7 +139,10 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     /// # Returns
     ///
     /// * `CardinalityEstimation` - estimation of cardinality
-    fn except_cardinality<K, A>(&self, excluded: &IndexSet<K, A>) -> CardinalityEstimation
+    fn except_cardinality<K, A>(
+        &self,
+        excluded: &IndexSet<K, A>,
+    ) -> OperationResult<CardinalityEstimation>
     where
         A: BuildHasher,
         K: Borrow<N> + Hash + Eq,
@@ -159,7 +155,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         let mut total_excluded_value_count = 0usize;
         let mut excluded_unique_values_count = 0usize;
         for val in excluded {
-            if let Some(count) = self.get_count_for_value(val.borrow()) {
+            if let Some(count) = self.get_count_for_value(val.borrow())? {
                 excluded_unique_values_count += 1;
                 total_excluded_value_count += count;
             }
@@ -177,7 +173,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
         if non_excluded_values_count == 0 || max_values_per_point == 0 {
             debug_assert_eq!(non_excluded_values_count, 0);
-            return CardinalityEstimation::exact(0);
+            return Ok(CardinalityEstimation::exact(0));
         }
 
         let min_not_excluded_by_values = non_excluded_values_count.div_ceil(max_values_per_point);
@@ -193,12 +189,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
             .max(min)
             .min(max);
 
-        CardinalityEstimation {
+        Ok(CardinalityEstimation {
             primary_clauses: vec![],
             min,
             exp,
             max,
-        }
+        })
     }
 
     fn except_set<K, A>(
@@ -212,9 +208,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         let mut points = IndexSet::<PointOffsetType>::new();
         self.for_each_value(|key| {
             if !excluded.contains(key.borrow()) {
-                self.get_iterator(key.borrow()).for_each(|p| {
-                    points.insert(p);
-                });
+                points.extend(self.get_iterator(key.borrow())?);
             }
             Ok(())
         })?;
@@ -353,7 +347,7 @@ where
         }
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         match self {
             MapIndex::Mutable(index) => index.get_count_for_value(value),
             MapIndex::Immutable(index) => index.get_count_for_value(value),
@@ -361,7 +355,7 @@ where
         }
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         match self {
             MapIndex::Mutable(index) => index.get_iterator(value),
             MapIndex::Immutable(index) => index.get_iterator(value),
@@ -419,7 +413,6 @@ where
         }
     }
 
-    // Dispatch instead of using default impl, for on-disk impl to use batched reads
     fn iter_for_values<V: Borrow<N> + 'a>(
         &'a self,
         values: impl Iterator<Item = V> + 'a,
