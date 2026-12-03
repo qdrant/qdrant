@@ -4,8 +4,8 @@ use std::mem::MaybeUninit;
 use common::types::ScoreType;
 
 use super::{BLOCK, BytesSimilarity};
+use crate::spaces::dot_batch::hsum::hsum256_ps_avx;
 use crate::spaces::dot_batch::{MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
-use crate::spaces::simple_avx::hsum256_ps_avx;
 
 /// Bytes per register and per step of `avx_dot_similarity_bytes` and
 /// `avx_cosine_similarity_bytes`.

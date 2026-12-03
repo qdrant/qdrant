@@ -66,6 +66,14 @@ impl<TStorage: TurboMultiScoring> QueryScorer for TurboMultiQueryScorer<'_, TSto
             })
     }
 
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_stored_batch(ids, scores)
+    }
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
         self.storage.score_internal_max_similarity(point_a, point_b)
     }

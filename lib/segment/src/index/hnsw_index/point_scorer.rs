@@ -68,11 +68,14 @@ struct RemappedRawScorer<'a> {
     to_global: &'a [PointOffsetType],
 }
 
-impl RawScorer for RemappedRawScorer<'_> {
-    fn score_points(
+impl RemappedRawScorer<'_> {
+    /// Maps `points` to segment ids, a chunk at a time, and scores each chunk with `score` on the
+    /// inner scorer.
+    fn score_remapped(
         &self,
         points: &[PointOffsetType],
         scores: &mut [ScoreType],
+        score: impl Fn(&dyn RawScorer, &[PointOffsetType], &mut [ScoreType]) -> OperationResult<()>,
     ) -> OperationResult<()> {
         let mut global = [0; VECTOR_READ_BATCH_SIZE];
         for (points, scores) in points
@@ -83,9 +86,31 @@ impl RawScorer for RemappedRawScorer<'_> {
             for (global, &local) in global.iter_mut().zip(points) {
                 *global = self.to_global[local as usize];
             }
-            self.inner.score_points(global, scores)?;
+            score(self.inner.as_ref(), global, scores)?;
         }
         Ok(())
+    }
+}
+
+impl RawScorer for RemappedRawScorer<'_> {
+    fn score_points(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_remapped(points, scores, |inner, points, scores| {
+            inner.score_points(points, scores)
+        })
+    }
+
+    fn score_points_scattered(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_remapped(points, scores, |inner, points, scores| {
+            inner.score_points_scattered(points, scores)
+        })
     }
 
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
@@ -328,6 +353,36 @@ impl<'a> FilteredScorer<'a> {
         point_ids: &mut Vec<PointOffsetType>,
         limit: usize,
     ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
+        self.retain_matches(point_ids, limit);
+        self.score_points_unfiltered(point_ids)
+    }
+
+    /// Filters `point_ids` as [`Self::score_points`] does, without a limit, and scores the rest
+    /// with [`RawScorer::score_points`]: rescoring keeps the regular path, the blocked kernels
+    /// of [`RawScorer::score_points_scattered`] are for HNSW only.
+    ///
+    /// **Warning**: `point_ids` will be wrecked during the execution.
+    pub fn rescore_points(
+        &mut self,
+        point_ids: &mut Vec<PointOffsetType>,
+    ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
+        self.retain_matches(point_ids, 0);
+
+        if self.scores_buffer.len() < point_ids.len() {
+            self.scores_buffer.resize(point_ids.len(), 0.0);
+        }
+
+        self.raw_scorer
+            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
+
+        Ok(std::iter::zip(point_ids.iter(), &self.scores_buffer)
+            .map(|(&idx, &score)| ScoredPointOffset { idx, score }))
+    }
+
+    /// Keeps the points of `point_ids` that pass the filters, at most `limit` of them (`0`: no
+    /// limit).
+    #[inline(always)]
+    fn retain_matches(&self, point_ids: &mut Vec<PointOffsetType>, limit: usize) {
         let mut n = self
             .filters
             .check_batched(point_ids, Select::Matches, Rest::Discard)
@@ -336,10 +391,11 @@ impl<'a> FilteredScorer<'a> {
             n = n.min(limit);
         }
         point_ids.truncate(n);
-
-        self.score_points_unfiltered(point_ids)
     }
 
+    /// Scores `point_ids` as points far apart in the storage
+    /// ([`RawScorer::score_points_scattered`]): this scorer scores HNSW neighbors, in search
+    /// (also filtered and ACORN), graph building and healing.
     pub fn score_points_unfiltered(
         &mut self,
         point_ids: &[PointOffsetType],
@@ -349,7 +405,7 @@ impl<'a> FilteredScorer<'a> {
         }
 
         self.raw_scorer
-            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
+            .score_points_scattered(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
 
         Ok(std::iter::zip(point_ids, &self.scores_buffer)
             .map(|(&idx, &score)| ScoredPointOffset { idx, score }))

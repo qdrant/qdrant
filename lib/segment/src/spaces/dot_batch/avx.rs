@@ -3,9 +3,9 @@ use std::mem::MaybeUninit;
 
 use common::types::ScoreType;
 
+use super::hsum::four_way_hsum;
 use super::{BLOCK, MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
 use crate::data_types::vectors::VectorElementType;
-use crate::spaces::simple_avx::four_way_hsum;
 
 /// Floats per register.
 const LANES: usize = 8;

@@ -5,7 +5,6 @@ use common::types::ScoreType;
 use super::tools::is_length_zero_or_normalized;
 use crate::data_types::vectors::{DenseVector, VectorElementType};
 
-#[inline]
 #[target_feature(enable = "avx")]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn hsum256_ps_avx(x: __m256) -> f32 {
@@ -17,7 +16,6 @@ pub unsafe fn hsum256_ps_avx(x: __m256) -> f32 {
 }
 
 /// Calculates the hsum (horizontal sum) of four 32 byte registers.
-#[inline]
 #[target_feature(enable = "avx")]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn four_way_hsum(a: __m256, b: __m256, c: __m256, d: __m256) -> f32 {

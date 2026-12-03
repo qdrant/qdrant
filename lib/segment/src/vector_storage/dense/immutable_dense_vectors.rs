@@ -149,15 +149,62 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
         keys: &[PointOffsetType],
         mut f: F,
     ) -> OperationResult<()> {
-        self.for_each_chunk_in_batch(keys, |offset, vectors| {
-            for (vector_idx, vector) in vectors.iter().enumerate() {
-                f(offset + vector_idx, vector);
+        if TypedStorage::<ReadOnly<S>, T>::kind().can_be_async() {
+            return self.for_each_in_batch_async(keys, f);
+        }
+
+        if keys.len() > 1 {
+            self.storage.will_need(keys.iter().filter_map(|&key| {
+                Some(ReadRange {
+                    byte_offset: self.data_offset(key)? as u64,
+                    length: self.dim as u64,
+                })
+            }));
+        }
+
+        // The `f` is most likely a scorer function. Fetching all vectors first, and then scoring
+        // them is more cache friendly, than fetching and scoring in a single loop.
+
+        let mut vectors_buffer = [const { MaybeUninit::uninit() }; VECTOR_READ_BATCH_SIZE];
+
+        for (batch_idx, keys) in keys.chunks(VECTOR_READ_BATCH_SIZE).enumerate() {
+            // The first failed read ends the batch and is returned below.
+            let mut failed = None;
+            let vectors = if is_read_with_prefetch_efficient(keys) {
+                let iter = keys.iter().map_while(|&point_offset| {
+                    self.read_vector::<Sequential>(point_offset)
+                        .map_err(|err| failed = Some(err))
+                        .ok()
+                });
+
+                maybe_uninit_fill_from(&mut vectors_buffer, iter).0
+            } else {
+                let iter = keys.iter().map_while(|&point_offset| {
+                    self.read_vector::<Random>(point_offset)
+                        .map_err(|err| failed = Some(err))
+                        .ok()
+                });
+
+                maybe_uninit_fill_from(&mut vectors_buffer, iter).0
+            };
+            if let Some(err) = failed {
+                return Err(err);
             }
-        })
+
+            let batch_offset = VECTOR_READ_BATCH_SIZE * batch_idx;
+
+            for (vector_idx, vec) in vectors.iter().enumerate() {
+                f(batch_offset + vector_idx, vec);
+            }
+        }
+
+        Ok(())
     }
 
     /// Like [`Self::for_each_in_batch`], but hands over up to [`VECTOR_READ_BATCH_SIZE`]
-    /// consecutive vectors of the batch at once, with the index of the first.
+    /// consecutive vectors of the batch at once, with the index of the first. Only random-access
+    /// scoring reads through it (HNSW, see `RawScorer::score_points_scattered`); plain search
+    /// reads through [`Self::for_each_in_batch`].
     pub fn for_each_chunk_in_batch<F: FnMut(usize, &[Cow<'_, [T]>])>(
         &self,
         keys: &[PointOffsetType],

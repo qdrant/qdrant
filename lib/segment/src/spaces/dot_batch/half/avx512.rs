@@ -5,8 +5,8 @@ use common::types::ScoreType;
 
 use super::BLOCK;
 use crate::data_types::vectors::VectorElementTypeHalf;
+use crate::spaces::dot_batch::hsum::hsum256_ps_avx;
 use crate::spaces::dot_batch::{MAX_PASS, lines_in_tail, pass_sums, prefetch_block, prefetch_tail};
-use crate::spaces::simple_avx::hsum256_ps_avx;
 
 /// Values per register.
 const LANES: usize = 16;

@@ -20,6 +20,8 @@ mod avx;
 mod avx512;
 pub(crate) mod bytes;
 pub(crate) mod half;
+#[cfg(target_arch = "x86_64")]
+mod hsum;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 #[cfg(test)]

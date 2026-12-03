@@ -39,7 +39,7 @@ fn batch_scores_equal_single_scores() -> Result<()> {
     let mut scorer =
         FilteredScorer::new_for_test(query, &storage, id_tracker.deleted_point_bitslice());
 
-    // Consecutive ids, then scattered ids: chunks of both kinds and one mixed chunk
+    // Consecutive ids, then scattered ids, all through the batch kernels (HNSW's scattered path)
     let mut ids: Vec<PointOffsetType> = (100..180).collect();
     ids.extend((0..POINTS as PointOffsetType).sample(&mut rng, 150));
 
