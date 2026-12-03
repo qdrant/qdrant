@@ -32,6 +32,14 @@ impl GeoIndexRead for MutableGeoIndex {
         self.in_memory_index.values_of_hash(hash)
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        self.in_memory_index.counts_of_hashes_batch(hashes, f)
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,

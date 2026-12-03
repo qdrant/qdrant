@@ -18,6 +18,7 @@ use fs_err as fs;
 use memmap2::MmapMut;
 
 use super::super::mutable_geo_index::InMemoryGeoIndex;
+use super::super::read_ops::default_counts_of_hashes_batch;
 use super::{
     COUNTS_PER_HASH, COUNTS_PER_HASH_BLOCK_INDEX, Counts, DELETED_PATH, OnDiskGeoIndex, POINTS_MAP,
     POINTS_MAP_BLOCK_INDEX, POINTS_MAP_IDS, PointKeyValue, STATS_PATH, Storage, StoredGeoIndexStat,
@@ -345,6 +346,40 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             .counts_of_hash(hash)?
             .map(|c| c.values as usize)
             .unwrap_or(0))
+    }
+
+    /// Counts of all `hashes` in one batched read of their blocks.
+    pub fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        mut f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        let Some(block_index) = &self.storage.counts_per_hash_block_index else {
+            return default_counts_of_hashes_batch(self, hashes, f);
+        };
+        let ranges = hashes.map(|(user_data, hash)| {
+            let block = block_index.find_block(|counts| counts.hash.normalize().cmp(&hash));
+            HwMetric::PayloadIndexIoRead.bump(block.len() * size_of::<Counts>());
+            let range = ReadRange::new(
+                (block.start * size_of::<Counts>()) as u64,
+                block.len() as u64,
+            );
+            ((user_data, hash), range)
+        });
+        self.storage.counts_per_hash.read_batch(
+            ranges,
+            Random,
+            |(user_data, hash), counts: &[Counts]| {
+                let found = counts
+                    .binary_search_by(|counts| counts.hash.normalize().cmp(&hash))
+                    .ok()
+                    .map(|idx| counts[idx]);
+                let (points, values) =
+                    found.map_or((0, 0), |c| (c.points as usize, c.values as usize));
+                f(user_data, points, values);
+                OperationResult::Ok(())
+            },
+        )
     }
 
     fn counts_of_hash(&self, hash: GeoHash) -> OperationResult<Option<Counts>> {

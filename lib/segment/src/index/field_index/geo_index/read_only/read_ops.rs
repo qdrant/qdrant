@@ -61,6 +61,24 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyGeoIndex::Appendable(index) => {
+                GeoIndexRead::counts_of_hashes_batch(index, hashes, f)
+            }
+            ReadOnlyGeoIndex::Immutable(index) => {
+                GeoIndexRead::counts_of_hashes_batch(index, hashes, f)
+            }
+            ReadOnlyGeoIndex::OnDisk(index) => {
+                GeoIndexRead::counts_of_hashes_batch(index, hashes, f)
+            }
+        }
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,
