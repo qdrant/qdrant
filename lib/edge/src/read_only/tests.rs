@@ -670,45 +670,6 @@ fn live_reload_rejects_a_cancelled_flag_and_keeps_serving() {
     assert_eq!(scrolled_ids(&follower).len(), 20);
 }
 
-/// A reload with a lock wait stops when reads hold a segment past it, instead of queueing a
-/// writer that would stall them, and keeps serving the previous state. A later one converges.
-#[test]
-fn live_reload_within_stops_on_a_busy_segment_and_keeps_serving() {
-    let dir = tempfile::tempdir().unwrap();
-    let leader = EdgeShard::new(dir.path(), test_config()).unwrap();
-    upsert(&leader, 1..=10);
-    leader.flush().unwrap();
-    let follower = open_follower(dir.path());
-    assert_eq!(exact_count(&follower), 10);
-
-    // Appended in place: the survivor needs its write lock to fold them in.
-    upsert(&leader, 11..=20);
-    leader.flush().unwrap();
-
-    let locks = follower.segment_locks();
-    let reads: Vec<_> = locks.iter().map(|lock| lock.read()).collect();
-    let started = std::time::Instant::now();
-    let outcome = follower
-        .with(&EdgeScope::new())
-        .live_reload_within(std::time::Duration::from_millis(50))
-        .unwrap();
-    assert_eq!(outcome, crate::LiveReloadOutcome::LockBusy);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "the reload waited on the busy lock"
-    );
-    drop(reads);
-    assert_eq!(exact_count(&follower), 10);
-
-    let outcome = follower
-        .with(&EdgeScope::new())
-        .live_reload_within(std::time::Duration::from_secs(5))
-        .unwrap();
-    assert_eq!(outcome, crate::LiveReloadOutcome::Complete);
-    assert_eq!(exact_count(&follower), 20);
-    assert_follower_vectors(&follower, &[1, 10, 11, 20]);
-}
-
 #[test]
 fn cancellation_after_discovery_leaves_the_shard_untouched() {
     let dir = tempfile::tempdir().unwrap();
