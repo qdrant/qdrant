@@ -133,8 +133,13 @@ impl FromStr for DateTimePayloadType {
             // Attempt to parse the input string in the specified formats:
             // - YYYY-MM-DD'T'HH:MM:SS-HHMM (timezone without colon)
             // - YYYY-MM-DD HH:MM:SS-HHMM (timezone without colon)
+            // - YYYY-MM-DD'T'HH:MM-HHMM (timezone without colon, without seconds)
+            // - YYYY-MM-DD HH:MM-HHMM (timezone without colon, without seconds)
+            // The %#z timezone specifier also accepts Z and colon-separated offsets.
             .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%#z"))
             .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z"))
+            .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M%#z"))
+            .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M%#z"))
             .map(|dt| chrono::DateTime::<chrono::Utc>::from(dt).into())
         {
             return Ok(datetime);
@@ -5503,10 +5508,7 @@ mod tests {
     #[case::space_sep_z("2015-02-01 06:00Z", "2015-02-01T06:00:00Z")]
     #[case::t_sep_positive_offset("2015-02-01T06:00+02:00", "2015-02-01T04:00:00Z")]
     #[case::space_sep_negative_offset("2015-02-01 06:00-0230", "2015-02-01T08:30:00Z")]
-    fn test_minute_precision_timezone_aware_datetimes(
-        #[case] input: &str,
-        #[case] expected: &str,
-    ) {
+    fn test_minute_precision_timezone_aware_datetimes(#[case] input: &str, #[case] expected: &str) {
         let datetime = DateTimePayloadType::from_str(input).unwrap();
         let expected = DateTimePayloadType::from_str(expected).unwrap();
         assert_eq!(datetime, expected);
