@@ -78,6 +78,54 @@ impl LocalState {
         })
     }
 
+    /// Reopen a mirror a previous instance left behind, trusting `fetched` for
+    /// its blocks. `None` if the file is gone or not `len` bytes long.
+    pub(super) fn reuse(
+        local_path: impl AsRef<Path>,
+        len: u64,
+        fetched: RoaringBitmap,
+        options: OpenOptions,
+    ) -> UioResult<Option<Self>> {
+        let OpenOptions {
+            writeable: _,
+            need_sequential,
+            populate: _,
+            advice,
+        } = options;
+
+        match fs::metadata(local_path.as_ref()) {
+            Ok(metadata) if metadata.len() == len => {}
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+
+        let mmap = MmapFs.open(
+            local_path.as_ref(),
+            OpenOptions {
+                writeable: true,
+                need_sequential,
+                populate: Populate::No,
+                advice,
+            },
+            (),
+        )?;
+
+        let total_blocks = len.div_ceil(BLOCK_SIZE as u64);
+        let fully_populated = fetched.len() == total_blocks;
+        Ok(Some(LocalState {
+            mmap: UnsafeCell::new(mmap),
+            fetched: Mutex::new(fetched),
+            fully_populated: AtomicBool::new(fully_populated),
+            placeholders: Arc::new(PlaceholderRegistry::new()),
+        }))
+    }
+
+    /// The populated blocks, for a mirror that outlives this instance.
+    pub(super) fn fetched_blocks(&self) -> RoaringBitmap {
+        self.fetched.lock().clone()
+    }
+
     pub(super) fn resize(&mut self, local_path: impl AsRef<Path>, new_len: u64) -> UioResult<()> {
         let mmap = self.mmap.get_mut();
         let current_len = mmap.len::<u8>()?;

@@ -6,14 +6,15 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use tempfile::TempPath;
 
 use super::file::{DiskCache, State};
-use super::fs::{DiskCacheFs, unique_local_path};
+use super::fs::{DiskCacheFs, PreparedMirror};
 use super::local_state::LocalState;
 use super::pipeline::{REMOTE_READ_ALIGNMENT, Source, pick_source, read_local};
-use super::{DiskCacheRemote, block_aligned_fetch};
+use super::{DiskCacheRemote, missing_fetch};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::traits::read_from_via_read_bytes;
@@ -38,7 +39,11 @@ where
             options.populate
         };
 
-        let local_path = unique_local_path(self.config.local_path_for(path.as_ref())?);
+        let PreparedMirror {
+            local_path,
+            kept,
+            reused,
+        } = self.prepare_mirror(&path, &extra, options)?;
 
         let remote_extra = extra.remote_extra.clone().with_prevent_caching(true);
 
@@ -46,13 +51,20 @@ where
             Populate::Auto | Populate::No => match extra.known_len {
                 Some(len) => State::ready(
                     self.open_remote(&path, remote_extra.clone())?,
-                    LocalState::new(&local_path, len, options)?,
+                    match reused {
+                        Some(local) => local,
+                        None => LocalState::new(&local_path, len, options)?,
+                    },
                 ),
                 None => State::Uninit,
             },
             Populate::PreferBackground | Populate::Blocking => {
                 let remote = self.open_remote(&path, remote_extra.clone())?;
-                let local = if extra.known_len == Some(0) {
+                let local = if let Some(local) =
+                    reused.filter(|local| local.fully_populated.load(Ordering::Acquire))
+                {
+                    local
+                } else if extra.known_len == Some(0) {
                     LocalState::new(&local_path, 0, options)?
                 } else {
                     // The mirror is created at the length of the file as read, which differs
@@ -78,15 +90,23 @@ where
                     None => remote.len::<u8>()?,
                 };
                 let byte_range = read_range.into_byte_range::<u8>();
-                let (block_range, fetch_range) =
-                    block_aligned_fetch(byte_range, file_len).expect("range should not be empty");
-
-                let content = remote
-                    .read_bytes_async(fetch_range.clone(), Sequential, REMOTE_READ_ALIGNMENT)
-                    .await?;
-
-                let local = LocalState::new(&local_path, file_len, options)?;
-                unsafe { local.write_mmap_bytes(&content, block_range) };
+                let fetched = match missing_fetch(reused.as_ref(), byte_range, file_len) {
+                    Some((block_range, fetch_range)) => {
+                        let content = remote
+                            .read_bytes_async(fetch_range, Sequential, REMOTE_READ_ALIGNMENT)
+                            .await?;
+                        Some((block_range, content))
+                    }
+                    None => None,
+                };
+                // Created only once the fetch succeeded, so a failed open leaves no mirror.
+                let local = match reused {
+                    Some(local) => local,
+                    None => LocalState::new(&local_path, file_len, options)?,
+                };
+                if let Some((block_range, content)) = fetched {
+                    unsafe { local.write_mmap_bytes(&content, block_range) };
+                }
                 State::ready(remote, local)
             }
         };
@@ -99,6 +119,7 @@ where
             options,
             state,
             extra.known_etag,
+            kept,
         ))
     }
 
