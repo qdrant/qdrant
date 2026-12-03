@@ -139,3 +139,27 @@ fn adjacent_misses_share_a_get() {
     let blocks = (0..1000).map(|block| block * BLOCK);
     assert_eq!(batch_cost(&file, &stats, blocks), (1, 1000u64.div_ceil(64)));
 }
+
+#[test]
+fn cached_edge_is_not_fetched_again() {
+    let _scope = ambient::test_guard();
+    let tmp = tempfile::tempdir().unwrap();
+    let (file, stats) = open_cold(tmp.path(), 6);
+    assert_eq!(batch_cost(&file, &stats, [BLOCK, 4 * BLOCK]), (1, 2));
+    let cost = |ranges: [ReadRange; 2]| -> (u64 /* GETs */, u64 /* bytes */) {
+        let before = stats.snapshot();
+        file.read_batch(ranges.map(|range| ((), range)), Random, |(), _: &[u8]| {
+            UioResult::Ok(())
+        })
+        .unwrap();
+        let delta = stats.snapshot().delta_since(&before);
+        let read = delta.op(Op::Read);
+        (read.completed, read.bytes)
+    };
+    let spanning = |block: u64| ReadRange::new(block * BLOCK + BLOCK - 1, 2);
+    assert_eq!(cost([spanning(1), ReadRange::one(2 * BLOCK)]), (1, BLOCK));
+    assert_eq!(
+        cost([ReadRange::one(3 * BLOCK), spanning(4)]),
+        (2, 2 * BLOCK)
+    );
+}
