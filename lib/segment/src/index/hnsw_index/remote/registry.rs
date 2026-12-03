@@ -227,7 +227,7 @@ pub struct NewTask {
     /// serves.
     pub quantized_vectors: Option<SharedQuantizedVectors>,
     /// For [`VectorSource::Storage`]: serve the vectors encoded by it, not as stored.
-    pub encoder: Option<Arc<RangeEncoder>>,
+    pub(crate) encoder: Option<Arc<RangeEncoder>>,
 }
 
 /// The quantized vectors of a segment under construction, as the vector index holds them.
