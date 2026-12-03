@@ -282,15 +282,23 @@ impl TaskRegistry {
     }
 
     fn revoke(&self, token: &TaskToken, reason: Tombstone) {
-        let removed = self.tasks.lock().remove(token);
+        let removed = {
+            // Insert the tombstone before releasing the tasks lock, so that a heartbeat
+            // cannot observe the task as removed but not yet tombstoned.
+            let mut tasks = self.tasks.lock();
+            let removed = tasks.remove(token);
+            if removed.is_some() {
+                let mut tombstones = self.tombstones.lock();
+                let now = Instant::now();
+                tombstones.retain(|_, (at, _)| now.duration_since(*at) < TOMBSTONE_TTL);
+                tombstones.insert(*token, (now, reason));
+            }
+            removed
+        };
         if let Some(state) = removed {
             // Waits for reads in flight
             state.vector_storage.write().take();
             state.quantized_vectors.write().take();
-            let mut tombstones = self.tombstones.lock();
-            let now = Instant::now();
-            tombstones.retain(|_, (at, _)| now.duration_since(*at) < TOMBSTONE_TTL);
-            tombstones.insert(*token, (now, reason));
         }
     }
 
@@ -753,6 +761,39 @@ mod tests {
             REMOTE_INDEXING_TASKS.upload(&token, WireGraph::default()),
             Err(RemoteTaskError::PermissionDenied)
         ));
+    }
+
+    #[test]
+    fn cancelled_token_answers_heartbeats_while_storage_is_still_released() {
+        let (task, _storage) = new_task(3);
+        let handle = REMOTE_INDEXING_TASKS.register(task);
+        let token = handle.token();
+
+        // Revoking removes the task from the registry, then waits for reads in flight on the
+        // storage to finish. Hold one such read to widen that window.
+        let state = handle.state().clone();
+        let read_guard = state.vector_storage.read();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(handle));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while REMOTE_INDEXING_TASKS.get(&token).is_ok() {
+                assert!(Instant::now() < deadline, "task was not revoked in time");
+                std::thread::yield_now();
+            }
+
+            // A heartbeat that races with revocation must still be told that the task was
+            // cancelled, not that the token is unknown.
+            assert_eq!(
+                REMOTE_INDEXING_TASKS
+                    .heartbeat(&token, TaskProgress::default())
+                    .unwrap(),
+                HeartbeatAction::Cancel
+            );
+
+            drop(read_guard);
+        });
     }
 
     #[test]
