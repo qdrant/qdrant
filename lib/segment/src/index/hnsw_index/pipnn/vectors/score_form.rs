@@ -83,6 +83,7 @@ impl IndexBuildVectors<'_> {
     ///
     /// Not every form is exact: TurboQuant datatype vectors at 4 bits, and TurboQuant
     /// quantization at 1 and 1.5 bits for Euclid and at 2 and 4 bits, score only approximately.
+    /// So do f16 vectors on aarch64, whose CPU kernels round each product to f16.
     #[must_use]
     pub fn f32_score_form(self) -> Option<F32ScoreForm> {
         match self {
@@ -225,6 +226,7 @@ fn quantized_form(
 mod tests {
     use common::ambient;
     use common::types::PointOffsetType;
+    use half::f16;
     use quantization::turboquant::TQBits;
     use rand::rngs::StdRng;
     use rand::{RngExt as _, SeedableRng as _};
@@ -257,8 +259,35 @@ mod tests {
         vectors
     }
 
+    /// How the CPU's score may round beyond f32 arithmetic.
+    #[derive(Clone, Copy, Debug)]
+    enum CpuRounding {
+        F32,
+        /// Each product rounded to f16, and for Euclid each difference too, as the f16 kernels of
+        /// aarch64 do (`spaces/metric_f16/cpp/neon.c`).
+        F16,
+    }
+
+    /// The most that rounding each term to f16 can change the score of `a` and `b` by: f16 rounds
+    /// to a relative error of at most `u = 2^-11`, so a product by `u |x y|`, and a squared
+    /// rounded difference by `3u (x - y)^2`.
+    fn f16_rounding_bound(metric: F32Metric, a: &[f32], b: &[f32]) -> f32 {
+        let u = f16::EPSILON.to_f32() / 2.0;
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| match metric {
+                F32Metric::Euclid => 3.0 * u * (x - y) * (x - y),
+                F32Metric::Dot | F32Metric::CosineInvNorms => u * (x * y).abs(),
+            })
+            .sum()
+    }
+
     /// The GPU's way to score all pairs of the first [`POINTS`] points against the CPU's.
-    fn assert_scores_as_the_cpu(source: IndexBuildVectors<'_>, expected: F32Metric) {
+    fn assert_scores_as_the_cpu(
+        source: IndexBuildVectors<'_>,
+        expected: F32Metric,
+        rounding: CpuRounding,
+    ) {
         let form = source.f32_score_form().unwrap();
         assert_eq!(form.metric, expected);
         let vectors = read_all(source);
@@ -277,8 +306,12 @@ mod tests {
                     F32Metric::Euclid => values[a] + values[b],
                     F32Metric::Dot | F32Metric::CosineInvNorms => 0.0,
                 };
+                let rounding_error = match rounding {
+                    CpuRounding::F32 => 0.0,
+                    CpuRounding::F16 => f16_rounding_bound(form.metric, &vectors[a], &vectors[b]),
+                };
                 assert!(
-                    (got - want).abs() <= 1e-4 * want.abs().max(scale).max(1.0),
+                    (got - want).abs() <= 1e-4 * want.abs().max(scale).max(1.0) + rounding_error,
                     "{a} {b}: {got} vs {want}"
                 );
             }
@@ -346,7 +379,11 @@ mod tests {
             (_, Distance::Euclid) => F32Metric::Euclid,
             (_, Distance::Dot | Distance::Cosine | Distance::Manhattan) => F32Metric::Dot,
         };
-        assert_scores_as_the_cpu(IndexBuildVectors::Original(&storage), expected);
+        let rounding = match kind {
+            Kind::F16 => CpuRounding::F16,
+            Kind::F32 | Kind::U8 | Kind::Turbo(_) => CpuRounding::F32,
+        };
+        assert_scores_as_the_cpu(IndexBuildVectors::Original(&storage), expected, rounding);
     }
 
     #[rstest]
@@ -378,7 +415,7 @@ mod tests {
             (false, Distance::Euclid) => F32Metric::Euclid,
             (false, _) => F32Metric::Dot,
         };
-        assert_scores_as_the_cpu(fixture.source(), expected);
+        assert_scores_as_the_cpu(fixture.source(), expected, CpuRounding::F32);
     }
 
     #[rstest]
@@ -388,7 +425,7 @@ mod tests {
     ) {
         let _scope = ambient::test_guard();
         let fixture = Fixture::new(&turbo(bits), distance, false);
-        assert_scores_as_the_cpu(fixture.source(), F32Metric::Dot);
+        assert_scores_as_the_cpu(fixture.source(), F32Metric::Dot, CpuRounding::F32);
     }
 
     /// Formats that score only approximately, and so only have to have a form: TurboQuant TQ+
