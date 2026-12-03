@@ -649,19 +649,6 @@ impl Validate for super::qdrant::points_selector::PointsSelectorOneOf {
     }
 }
 
-impl Validate for grpc::GeoDistance {
-    fn validate(&self) -> Result<(), ValidationErrors> {
-        let grpc::GeoDistance { origin, to: _ } = self;
-        let mut errors = ValidationErrors::new();
-        errors.merge_self("origin", origin.validate());
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
-    }
-}
-
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
