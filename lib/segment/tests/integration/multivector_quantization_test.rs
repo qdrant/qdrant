@@ -67,6 +67,8 @@ fn sames_count(a: &[Vec<ScoredPointOffset>], b: &[Vec<ScoredPointOffset>]) -> us
         .count()
 }
 
+/// One index build per quantization, distance and storage; every query variant listed
+/// with its `ef` and minimal accuracy (out of 100) searches it.
 #[rstest]
 // `test_attr(ignore = ...)` (not just `ignore = ...`) is required for rstest
 // to forward the attribute to each generated per-case test function. See
@@ -75,122 +77,64 @@ fn sames_count(a: &[Vec<ScoredPointOffset>], b: &[Vec<ScoredPointOffset>]) -> us
     target_os = "windows",
     test_attr(ignore = "slow on Windows, not OS-specific")
 )]
-#[case::nearest_binary_dot(
-    QueryVariant::Nearest,
+#[case::binary_dot(
     QuantizationVariant::Binary,
     Distance::Dot,
     128, // dim
-    32, // ef
     false,
-    25., // min_acc out of 100
+    vec![
+        ("nearest", QueryVariant::Nearest, 32, 25.),
+        ("discover", QueryVariant::Discover, 128, 20.),
+        ("recobestscore", QueryVariant::RecoBestScore, 64, 20.),
+        ("recosumscores", QueryVariant::RecoSumScores, 64, 20.),
+    ],
 )]
-#[case::discover_binary_dot(
-    QueryVariant::Discover,
-    QuantizationVariant::Binary,
-    Distance::Dot,
-    128, // dim
-    128, // ef
-    false,
-    20., // min_acc out of 100
-)]
-#[case::recobestscore_binary_dot(
-    QueryVariant::RecoBestScore,
-    QuantizationVariant::Binary,
-    Distance::Dot,
-    128, // dim
-    64, // ef
-    false,
-    20., // min_acc out of 100
-)]
-#[case::recosumscores_binary_dot(
-    QueryVariant::RecoSumScores,
-    QuantizationVariant::Binary,
-    Distance::Dot,
-    128, // dim
-    64, // ef
-    false,
-    20., // min_acc out of 100
-)]
-#[case::nearest_binary_cosine(
-    QueryVariant::Nearest,
+#[case::binary_cosine(
     QuantizationVariant::Binary,
     Distance::Cosine,
     128, // dim
-    32, // ef
     false,
-    25., // min_acc out of 100
-)]
-#[case::discover_binary_cosine(
-    QueryVariant::Discover,
-    QuantizationVariant::Binary,
-    Distance::Cosine,
-    128, // dim
-    128, // ef
-    false,
-    15., // min_acc out of 100
-)]
-#[case::recobestscore_binary_cosine(
-    QueryVariant::RecoBestScore,
-    QuantizationVariant::Binary,
-    Distance::Cosine,
-    128, // dim
-    64, // ef
-    false,
-    15., // min_acc out of 100
-)]
-#[case::recosumscores_binary_cosine(
-    QueryVariant::RecoSumScores,
-    QuantizationVariant::Binary,
-    Distance::Cosine,
-    128, // dim
-    64, // ef
-    false,
-    15., // min_acc out of 100
+    vec![
+        ("nearest", QueryVariant::Nearest, 32, 25.),
+        ("discover", QueryVariant::Discover, 128, 15.),
+        ("recobestscore", QueryVariant::RecoBestScore, 64, 15.),
+        ("recosumscores", QueryVariant::RecoSumScores, 64, 15.),
+    ],
 )]
 #[case::nearest_scalar_dot(
-    QueryVariant::Nearest,
     QuantizationVariant::Scalar,
     Distance::Dot,
     32, // dim
-    32, // ef
     false,
-    80., // min_acc out of 100
+    vec![("nearest", QueryVariant::Nearest, 32, 80.)],
 )]
 #[case::nearest_scalar_cosine(
-    QueryVariant::Nearest,
     QuantizationVariant::Scalar,
     Distance::Cosine,
     32, // dim
-    32, // ef
     false,
-    80., // min_acc out of 100
+    vec![("nearest", QueryVariant::Nearest, 32, 80.)],
 )]
 #[case::nearest_pq_dot(
-    QueryVariant::Nearest,
     QuantizationVariant::PQ,
     Distance::Dot,
     16, // dim
-    32, // ef
     false,
-    70., // min_acc out of 100
+    vec![("nearest", QueryVariant::Nearest, 32, 70.)],
 )]
 #[case::nearest_scalar_cosine_on_disk(
-    QueryVariant::Nearest,
     QuantizationVariant::Scalar,
     Distance::Cosine,
     32, // dim
-    32, // ef
     true,
-    80., // min_acc out of 100
+    vec![("nearest", QueryVariant::Nearest, 32, 80.)],
 )]
 fn test_multivector_quantization_hnsw(
-    #[case] query_variant: QueryVariant,
     #[case] quantization_variant: QuantizationVariant,
     #[case] distance: Distance,
     #[case] dim: usize,
-    #[case] ef: usize,
     #[case] on_disk: bool,
-    #[case] min_acc: f64, // out of 100
+    #[case] variants: Vec<(&str, QueryVariant, usize, f64)>, // (name, query, ef, min_acc out of 100)
 ) {
     use segment::payload_json;
     use segment::segment_constructor::VectorIndexBuildArgs;
@@ -351,65 +295,70 @@ fn test_multivector_quantization_hnsw(
     .unwrap();
 
     let top = 5;
-    let mut sames = 0;
     let attempts = 100;
-    for _ in 0..attempts {
-        let query = random_query(&query_variant, &mut rng, dim);
+    // Every variant searches with the same queries, whatever the variants before it drew
+    let query_seed: u64 = rng.random();
+    for (name, query_variant, ef, min_acc) in variants {
+        let mut rng = StdRng::seed_from_u64(query_seed);
+        let mut sames = 0;
+        for _ in 0..attempts {
+            let query = random_query(&query_variant, &mut rng, dim);
 
-        let range_size = 40;
-        let left_range = rng.random_range(0..400);
-        let right_range = left_range + range_size;
+            let range_size = 40;
+            let left_range = rng.random_range(0..400);
+            let right_range = left_range + range_size;
 
-        let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
-            JsonPath::new(int_key),
-            Range {
-                lt: None,
-                gt: None,
-                gte: Some(OrderedFloat(f64::from(left_range))),
-                lte: Some(OrderedFloat(f64::from(right_range))),
-            },
-        )));
+            let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
+                JsonPath::new(int_key),
+                Range {
+                    lt: None,
+                    gt: None,
+                    gte: Some(OrderedFloat(f64::from(left_range))),
+                    lte: Some(OrderedFloat(f64::from(right_range))),
+                },
+            )));
 
-        let filter_query = Some(&filter);
+            let filter_query = Some(&filter);
 
-        let index_result = hnsw_index
-            .search(
-                &[&query],
-                filter_query,
-                top,
-                Some(&SearchParams {
-                    hnsw_ef: Some(ef),
-                    quantization: Some(QuantizationSearchParams {
-                        oversampling: Some(1.3),
+            let index_result = hnsw_index
+                .search(
+                    &[&query],
+                    filter_query,
+                    top,
+                    Some(&SearchParams {
+                        hnsw_ef: Some(ef),
+                        quantization: Some(QuantizationSearchParams {
+                            oversampling: Some(1.3),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
-                    ..Default::default()
-                }),
-                &Default::default(),
-            )
-            .unwrap();
+                    &Default::default(),
+                )
+                .unwrap();
 
-        let plain_result = hnsw_index
-            .search(
-                &[&query],
-                filter_query,
-                top,
-                Some(&SearchParams {
-                    hnsw_ef: Some(ef),
-                    quantization: Some(QuantizationSearchParams {
-                        ignore: true,
+            let plain_result = hnsw_index
+                .search(
+                    &[&query],
+                    filter_query,
+                    top,
+                    Some(&SearchParams {
+                        hnsw_ef: Some(ef),
+                        quantization: Some(QuantizationSearchParams {
+                            ignore: true,
+                            ..Default::default()
+                        }),
+                        exact: true,
                         ..Default::default()
                     }),
-                    exact: true,
-                    ..Default::default()
-                }),
-                &Default::default(),
-            )
-            .unwrap();
+                    &Default::default(),
+                )
+                .unwrap();
 
-        sames += sames_count(&plain_result, &index_result);
+            sames += sames_count(&plain_result, &index_result);
+        }
+        let acc = 100.0 * sames as f64 / (attempts * top) as f64;
+        println!("{name}: sames = {sames}, attempts = {attempts}, top = {top}, acc = {acc}");
+        assert!(acc > min_acc, "{name}: acc {acc} <= {min_acc}");
     }
-    let acc = 100.0 * sames as f64 / (attempts * top) as f64;
-    println!("sames = {sames}, attempts = {attempts}, top = {top}, acc = {acc}");
-    assert!(acc > min_acc);
 }
