@@ -37,6 +37,7 @@ impl Validate for PointsSelector {
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Validate)]
 #[serde(rename_all = "snake_case")]
 pub struct FilterSelector {
+    #[validate(nested)]
     pub filter: Filter,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_key: Option<ShardKeySelector>,
@@ -345,7 +346,7 @@ mod tests {
     use std::str::FromStr;
 
     use api::rest::{Batch, BatchVectorStruct, PointInsertOperations, PointsBatch};
-    use segment::types::{ExtendedPointId, PointIdType};
+    use segment::types::{ExtendedPointId, MinShould, PointIdType};
 
     use super::*;
 
@@ -455,5 +456,24 @@ mod tests {
             update_mode: None,
         });
         assert!(batch.validate().is_err());
+    }
+
+    #[test]
+    fn validate_filter_selector_rejects_empty_min_should() {
+        // An empty `min_should` with `min_count == 0` matches every point, so a
+        // delete or clear-payload selector using it would wipe the collection.
+        // The selector must descend into its filter to reject it (see #11860).
+        fn selector(min_count: usize) -> PointsSelector {
+            PointsSelector::FilterSelector(FilterSelector {
+                filter: Filter::new_min_should(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                shard_key: None,
+            })
+        }
+
+        assert!(selector(0).validate().is_err());
+        assert!(selector(1).validate().is_ok());
     }
 }

@@ -666,10 +666,11 @@ mod tests {
     use validator::Validate;
 
     use crate::grpc::qdrant::{
-        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, FieldCondition, GeoBoundingBox, GeoLineString, GeoPoint,
-        GeoPolygon, GeoRadius, PayloadIndexParams, SearchParams, SearchPoints, TextIndexParams,
-        UpdateCollection, create_vector_name_request, payload_index_params, vector,
+        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DeletePoints,
+        DenseVector, DenseVectorCreationConfig, FieldCondition, Filter, GeoBoundingBox,
+        GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, PayloadIndexParams,
+        PointsSelector, SearchParams, SearchPoints, TextIndexParams, UpdateCollection,
+        create_vector_name_request, payload_index_params, points_selector, vector,
     };
 
     #[test]
@@ -1104,5 +1105,40 @@ mod tests {
         ] {
             assert!(params.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn test_delete_points_rejects_empty_min_should_filter() {
+        // The delete request must validate its point selector and descend into
+        // the filter; an empty `min_should` with `min_count == 0` matches every
+        // point and would otherwise delete the whole collection (see #11860).
+        fn selector(min_count: usize) -> Option<PointsSelector> {
+            let filter = Filter {
+                min_should: Some(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                ..Default::default()
+            };
+            Some(PointsSelector {
+                points_selector_one_of: Some(
+                    points_selector::PointsSelectorOneOf::Filter(filter),
+                ),
+            })
+        }
+
+        let invalid = DeletePoints {
+            collection_name: "test".into(),
+            points: selector(0),
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let valid = DeletePoints {
+            collection_name: "test".into(),
+            points: selector(1),
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
     }
 }
