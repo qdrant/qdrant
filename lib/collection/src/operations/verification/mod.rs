@@ -454,7 +454,9 @@ pub fn check_grouping_field(
 mod test {
     use std::sync::Arc;
 
-    use api::rest::{PointInsertOperations, PointStruct, PointsList, SearchRequestInternal};
+    use api::rest::{
+        BaseGroupRequest, PointInsertOperations, PointStruct, PointsList, SearchRequestInternal,
+    };
     use common::ambient::{AmbientContext, AmbientFutureExt};
     use common::budget::ResourceBudget;
     use segment::types::{
@@ -469,8 +471,8 @@ mod test {
     use crate::operations::point_ops::{FilterSelector, PointsSelector};
     use crate::operations::shared_storage_config::SharedStorageConfig;
     use crate::operations::types::{
-        CollectionError, CountRequestInternal, DiscoverRequestInternal, SearchRequest,
-        SearchRequestBatch,
+        CollectionError, CountRequestInternal, DiscoverRequestInternal,
+        RecommendGroupsRequestInternal, SearchRequest, SearchRequestBatch,
     };
     use crate::optimizers_builder::OptimizersConfig;
     use crate::shards::channel_service::ChannelService;
@@ -493,6 +495,7 @@ mod test {
         test_request_exact(&collection).await;
         test_search_batch_limit(&collection).await;
         test_upsert_batch_limit(&collection).await;
+        test_recommend_groups_group_by(&collection).await;
     }
 
     async fn test_query_limit(collection: &Collection) {
@@ -762,6 +765,35 @@ mod test {
             update_mode: None,
         });
         assert_strict_mode_success(request, collection).await;
+    }
+
+    async fn test_recommend_groups_group_by(collection: &Collection) {
+        let request = |group_by: &str| RecommendGroupsRequestInternal {
+            positive: vec![],
+            negative: vec![],
+            strategy: None,
+            filter: None,
+            params: None,
+            with_payload: None,
+            with_vector: None,
+            score_threshold: None,
+            using: None,
+            lookup_from: None,
+            group_request: BaseGroupRequest {
+                group_by: group_by.parse().unwrap(),
+                group_size: 2,
+                limit: 2,
+                with_lookup: None,
+            },
+        };
+
+        assert_strict_mode_error_contains(
+            request(UNINDEXED_KEY),
+            collection,
+            "Index required but not found",
+        )
+        .await;
+        assert_strict_mode_success(request(INDEXED_KEY), collection).await;
     }
 
     async fn assert_strict_mode_error<R: StrictModeVerification>(
