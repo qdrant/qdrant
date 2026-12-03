@@ -326,7 +326,6 @@ mod tests {
         assert_eq!(profile.payload_storage_placement(), None);
     }
 
-    /// 🤖 A filter without payload conditions shares the profile of no filter at all.
     #[test]
     fn filter_without_payload_conditions_parks_payload_storage_cold() {
         let unfiltered = LoadProfile::for_search("dense", None);
@@ -346,7 +345,6 @@ mod tests {
         assert_eq!(profile.payload_storage_placement(), None);
     }
 
-    /// 🤖 Ordering by a field and filtering on it share one profile.
     #[test]
     fn order_by_key_warms_like_a_filter_key() {
         let by_price = Filter::new_must(match_condition("price", "1"));
