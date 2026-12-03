@@ -41,17 +41,19 @@ where
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (OrderValue, PointOffsetType)> + '_> {
+    ) -> OperationResult<
+        impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
+    > {
         Ok(match self {
             NumericFieldIndexView::IntIndex(index) => Either::Left(
                 index
                     .stream_range(range)?
-                    .map(|(v, p)| (OrderValue::from(v), p)),
+                    .map(|item| item.map(|(v, p)| (OrderValue::from(v), p))),
             ),
             NumericFieldIndexView::FloatIndex(index) => Either::Right(
                 index
                     .stream_range(range)?
-                    .map(|(v, p)| (OrderValue::from(v), p)),
+                    .map(|item| item.map(|(v, p)| (OrderValue::from(v), p))),
             ),
         })
     }
@@ -102,7 +104,9 @@ pub trait NumericFieldIndexRead {
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (OrderValue, PointOffsetType)> + '_>;
+    ) -> OperationResult<
+        impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
+    >;
 }
 
 impl<'a, I, F> NumericFieldIndexRead for NumericFieldIndexView<'a, I, F>
@@ -120,7 +124,9 @@ where
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (OrderValue, PointOffsetType)> + '_> {
+    ) -> OperationResult<
+        impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
+    > {
         StreamRange::stream_range(self, range)
     }
 }

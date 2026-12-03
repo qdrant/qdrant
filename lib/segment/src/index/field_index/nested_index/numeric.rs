@@ -39,7 +39,9 @@ impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (OrderValue, PointOffsetType)> + '_> {
+    ) -> OperationResult<
+        impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
+    > {
         Ok(PointRuns::new(
             self.inner.stream_range(range)?,
             self.element_map,
@@ -70,7 +72,9 @@ impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead for Nume
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (OrderValue, PointOffsetType)> + '_> {
+    ) -> OperationResult<
+        impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
+    > {
         Ok(match self {
             NumericView::Plain(index) => {
                 Either::Left(NumericFieldIndexRead::stream_range(index, range)?)
