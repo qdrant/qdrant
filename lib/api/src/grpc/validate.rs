@@ -453,7 +453,7 @@ impl Validate for super::qdrant::expression::Variant {
             grpc::expression::Variant::Constant(_) => Ok(()),
             grpc::expression::Variant::Variable(_) => Ok(()),
             grpc::expression::Variant::Condition(condition) => condition.validate(),
-            grpc::expression::Variant::GeoDistance(_) => Ok(()),
+            grpc::expression::Variant::GeoDistance(geo_distance) => geo_distance.validate(),
             grpc::expression::Variant::Datetime(_) => Ok(()),
             grpc::expression::Variant::DatetimeKey(_) => Ok(()),
             grpc::expression::Variant::Mult(mult_expression) => mult_expression.validate(),
@@ -649,6 +649,19 @@ impl Validate for super::qdrant::points_selector::PointsSelectorOneOf {
     }
 }
 
+impl Validate for grpc::GeoDistance {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let grpc::GeoDistance { origin, to: _ } = self;
+        let mut errors = ValidationErrors::new();
+        errors.merge_self("origin", origin.validate());
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
@@ -667,9 +680,10 @@ mod tests {
 
     use crate::grpc::qdrant::{
         CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, FieldCondition, GeoBoundingBox, GeoLineString, GeoPoint,
-        GeoPolygon, GeoRadius, PayloadIndexParams, SearchParams, SearchPoints, TextIndexParams,
-        UpdateCollection, create_vector_name_request, payload_index_params, vector,
+        DenseVectorCreationConfig, Expression, FieldCondition, Formula, GeoBoundingBox,
+        GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, PayloadIndexParams, Query,
+        QueryPoints, SearchParams, SearchPoints, SumExpression, TextIndexParams, UpdateCollection,
+        create_vector_name_request, expression, payload_index_params, query, vector,
     };
 
     #[test]
@@ -1103,6 +1117,54 @@ mod tests {
             },
         ] {
             assert!(params.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_formula_geo_distance_rejects_out_of_range_coordinates() {
+        let make_query = |lon: f64, lat: f64| QueryPoints {
+            collection_name: "geof".into(),
+            query: Some(Query {
+                variant: Some(query::Variant::Formula(Formula {
+                    expression: Some(Expression {
+                        variant: Some(expression::Variant::Sum(SumExpression {
+                            sum: vec![
+                                Expression {
+                                    variant: Some(expression::Variant::Variable("$score".into())),
+                                },
+                                Expression {
+                                    variant: Some(expression::Variant::GeoDistance(GeoDistance {
+                                        origin: Some(GeoPoint { lon, lat }),
+                                        to: "loc".into(),
+                                    })),
+                                },
+                            ],
+                        })),
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+
+        assert!(make_query(1.0, 2.0).validate().is_ok());
+        assert!(make_query(180.0, -90.0).validate().is_ok());
+        assert!(make_query(-180.0, 90.0).validate().is_ok());
+
+        for (lon, lat) in [
+            (1000.0, 1000.0),
+            (180.1, 0.0),
+            (-180.1, 0.0),
+            (0.0, 90.1),
+            (0.0, -90.1),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let err = make_query(lon, lat).validate().unwrap_err().to_string();
+            assert!(
+                err.contains("[-90;90]") && err.contains("[-180;180]"),
+                "expected coordinate range error for ({lon}, {lat}), got: {err}"
+            );
         }
     }
 }
