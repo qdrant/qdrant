@@ -10,6 +10,9 @@ mod lifecycle;
 mod live_reload;
 mod read_ops;
 
+#[cfg(test)]
+mod io_error_tests;
+
 /// Read-only counterpart of [`MapIndex`][1], parameterised by a
 /// [`UniversalRead`] storage.
 ///
