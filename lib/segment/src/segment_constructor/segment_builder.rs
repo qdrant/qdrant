@@ -357,7 +357,9 @@ impl SegmentBuilder {
         }
 
         if !self.defragment_keys.is_empty() {
-            points_to_insert.sort_unstable_by_key(|i| i.ordering);
+            // Group by defrag key, keeping external-id order within each group.
+            // External ids are unique after dedup, so this is a total order.
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.external_id));
         }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
@@ -446,6 +448,15 @@ impl SegmentBuilder {
 
             let source_refs: Vec<&VectorStorageEnum> =
                 other_vector_storages.iter().map(|s| &**s).collect();
+
+            // Points are copied in external-id order, which is random in the sources' storage
+            // order (e.g. UUIDs in appendable segments). Load each source storage into the page
+            // cache sequentially upfront, so the random reads below don't hit the disk.
+            for source in &source_refs {
+                check_process_stopped(stopped)?;
+                source.populate()?;
+            }
+
             let internal_range = merge_from(
                 &mut vector_data.vector_storage,
                 &points_to_insert,
@@ -468,6 +479,12 @@ impl SegmentBuilder {
 
         let _scope =
             ambient::unmeasured_guard(reason("Disposable counter for internal operations."));
+
+        // Same as for vectors: payloads are read in random storage order, populate them first.
+        for segment in segments {
+            check_process_stopped(stopped)?;
+            segment.payload_storage.borrow().populate()?;
+        }
 
         let internal_id_iter = new_internal_range.zip(points_to_insert.iter());
 
