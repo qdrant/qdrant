@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 use edge::{
-    CreateIndex, Distance, EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard,
+    CreateIndex, Distance, EdgeConfig, EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard,
     EdgeSparseVectorParams, EdgeVectorParams, FieldIndexOperations, JsonPath, PayloadFieldSchema,
     PayloadSchemaParams, PayloadSchemaType, TextIndexParamsBuilder, TextScoringParams,
     TextScoringType, UpdateOperation,
@@ -17,13 +17,58 @@ const DEFAULT_DENSE_NAME: &str = "dense";
 const DEFAULT_SPARSE_NAME: &str = "sparse";
 
 pub fn run(args: CreateArgs) -> Result<()> {
+    let payload_index = parse_payload_index_specs(&args.payload_index)?;
+    let config = match &args.config {
+        Some(raw) => config_from_json(raw)?,
+        None => config_from_flags(&args)?,
+    };
+    let mut dense = config.vectors.keys().cloned().collect::<Vec<_>>();
+    let mut sparse = config.sparse_vectors.keys().cloned().collect::<Vec<_>>();
+    dense.sort();
+    sparse.sort();
+
+    fs_err::create_dir_all(&args.path)
+        .with_context(|| format!("failed to create directory {}", args.path.display()))?;
+    let shard = EdgeShard::new(&args.path, config).with_context(|| {
+        format!(
+            "failed to create edge collection at {}",
+            args.path.display()
+        )
+    })?;
+    log::info!(
+        "created edge collection at {}: dense vector(s) {dense:?}, sparse vector(s) {sparse:?}",
+        args.path.display(),
+    );
+
+    for (name, field_schema) in payload_index {
+        let field_name: JsonPath = name
+            .parse()
+            .map_err(|()| anyhow!("invalid payload field name: {name:?}"))?;
+        shard
+            .update(UpdateOperation::FieldIndexOperation(
+                FieldIndexOperations::CreateIndex(CreateIndex {
+                    field_name,
+                    field_schema: Some(field_schema.clone()),
+                }),
+            ))
+            .with_context(|| format!("failed to create payload index on {name:?}"))?;
+        log::info!("created payload index: {name} ({field_schema:?})");
+    }
+
+    shard
+        .flush()
+        .context("failed to flush the new collection")?;
+    log::info!("collection ready at {}", args.path.display());
+    Ok(())
+}
+
+fn config_from_flags(args: &CreateArgs) -> Result<EdgeConfig> {
     let dense = parse_dense_specs(&args.dense)?;
     let sparse = parse_sparse_specs(&args.sparse);
     check_no_duplicate_names(&dense, &sparse)?;
     if dense.is_empty() && sparse.is_empty() {
         bail!("collection needs at least one vector: pass --dense <SIZE> and/or --sparse");
     }
-    let payload_index = parse_payload_index_specs(&args.payload_index)?;
 
     let distance: Distance = args.distance.into();
     let mut builder = EdgeConfigBuilder::new().on_disk_payload(args.on_disk_payload);
@@ -54,47 +99,21 @@ pub fn run(args: CreateArgs) -> Result<()> {
             ..Default::default()
         });
     }
+    Ok(builder.build())
+}
 
-    fs_err::create_dir_all(&args.path)
-        .with_context(|| format!("failed to create directory {}", args.path.display()))?;
-    let shard = EdgeShard::new(&args.path, builder.build()).with_context(|| {
-        format!(
-            "failed to create edge collection at {}",
-            args.path.display()
-        )
-    })?;
-    log::info!(
-        "created edge collection at {}: {} dense vector(s) {:?}, {} sparse vector(s) {:?}",
-        args.path.display(),
-        dense.len(),
-        dense
-            .iter()
-            .map(|(name, size)| format!("{name:?}({size})"))
-            .collect::<Vec<_>>(),
-        sparse.len(),
-        sparse,
-    );
-
-    for (name, field_schema) in payload_index {
-        let field_name: JsonPath = name
-            .parse()
-            .map_err(|()| anyhow!("invalid payload field name: {name:?}"))?;
-        shard
-            .update(UpdateOperation::FieldIndexOperation(
-                FieldIndexOperations::CreateIndex(CreateIndex {
-                    field_name,
-                    field_schema: Some(field_schema.clone()),
-                }),
-            ))
-            .with_context(|| format!("failed to create payload index on {name:?}"))?;
-        log::info!("created payload index: {name} ({field_schema:?})");
+/// Parse `--config`: inline JSON, or `@PATH` to read it from a file.
+fn config_from_json(raw: &str) -> Result<EdgeConfig> {
+    let json = match raw.strip_prefix('@') {
+        Some(path) => fs_err::read_to_string(path)?,
+        None => raw.to_string(),
+    };
+    let config: EdgeConfig =
+        serde_json::from_str(&json).context("--config is not a valid EdgeConfig")?;
+    if config.vectors.is_empty() && config.sparse_vectors.is_empty() {
+        bail!("--config needs at least one dense or sparse vector");
     }
-
-    shard
-        .flush()
-        .context("failed to flush the new collection")?;
-    log::info!("collection ready at {}", args.path.display());
-    Ok(())
+    Ok(config)
 }
 
 /// Parse `--dense` specs. A single bare `SIZE` names the vector

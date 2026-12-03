@@ -42,6 +42,10 @@ edge-tool create [OPTIONS] <PATH>
 - `--indexing-threshold-kb <N>` — indexing threshold in KB: segments larger than this get an HNSW
   index built for them by `optimize` (omit to use the built-in default).
 - `--on-disk-payload` — store payload on disk (mmap) instead of RAM.
+- `--config <JSON|@PATH>` — a complete `EdgeConfig` (inline JSON, or `@PATH` to read a file) in place of
+  the vector, quantization, optimizer and payload-storage flags above. Use it for knobs those flags
+  don't cover: per-vector `memory` placement, `datatype`, `hnsw_config` (`m`, `payload_m`,
+  `inline_storage`), per-vector quantization, segment count. `--payload-index` still applies.
 
 `PATH` must not already contain segment data.
 
