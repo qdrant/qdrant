@@ -107,12 +107,11 @@ impl<'a> GpuMatrix<'a> {
         Ok(())
     }
 
-    /// Tests only: `picks` of the launch just run, broken if a test asked for it, see
+    /// Tests only: `picks` of the `launch`th launch (from 1), broken if a test asked for it, see
     /// [`Self::break_pick_of_launch`].
     #[cfg(test)]
-    pub(super) fn injected_bad_pick(&self, mut picks: LaunchPicks) -> LaunchPicks {
-        let launches = self.stats.launches.load(Ordering::Relaxed);
-        if launches == self.bad_pick_launch.load(Ordering::Relaxed) {
+    pub(super) fn injected_bad_pick(&self, launch: usize, mut picks: LaunchPicks) -> LaunchPicks {
+        if launch == self.bad_pick_launch.load(Ordering::Relaxed) {
             picks.break_first_pick();
         }
         picks

@@ -35,7 +35,8 @@ pub(crate) struct VramLimits {
     pub share_bytes: u64,
     /// Largest single buffer: min(maxStorageBufferRange, maxMemoryAllocationSize).
     pub max_buffer_bytes: u64,
-    /// maxPerStageDescriptorStorageBuffers.
+    /// min(maxPerStageDescriptorStorageBuffers, maxDescriptorSetStorageBuffers): a kernel's one
+    /// stage and its pipeline layout hold the same bindings.
     pub max_storage_bindings: usize,
 }
 
@@ -48,7 +49,9 @@ impl VramLimits {
             share_bytes: (memory.budget_bytes() / builds).min(memory.available_bytes()),
             max_buffer_bytes: (device.max_buffer_size() as u64)
                 .min(device.max_memory_allocation_size() as u64),
-            max_storage_bindings: device.max_per_stage_descriptor_storage_buffers(),
+            max_storage_bindings: device
+                .max_per_stage_descriptor_storage_buffers()
+                .min(device.max_descriptor_set_storage_buffers()),
         }
     }
 }
