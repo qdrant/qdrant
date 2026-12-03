@@ -13,6 +13,7 @@ use crate::index::condition_checker::TestBitOfId;
 use crate::index::field_index::bool_index::{
     BoolConditionChecker, ImmutableBoolIndex, MutableBoolIndex, ReadOnlyBoolIndex,
 };
+use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead as _;
 use crate::index::field_index::full_text_index::{
     FullTextConditionChecker, FullTextIndex, ReadOnlyFullTextIndex,
 };
@@ -118,7 +119,8 @@ impl ConditionCheckerEnum<'_> {
             Self::Plain(_) | Self::TestBitOfId(_) => false,
             Self::BoolImmutable(_) | Self::BoolMutable(_) | Self::BoolRoMmap(_) => false,
             Self::NullImmutable(_) | Self::NullMutable(_) | Self::NullRoMmap(_) => false,
-            Self::FullTextWritable(_) | Self::FullTextRoMmap(_) => false,
+            Self::FullTextWritable(c) => c.index().is_cold(),
+            Self::FullTextRoMmap(c) => c.index().is_cold(),
             Self::GeoRadiusWritable(c) => c.index().is_cold(),
             Self::GeoBoundingBoxWritable(c) => c.index().is_cold(),
             Self::GeoPolygonWritable(c) => c.index().is_cold(),
