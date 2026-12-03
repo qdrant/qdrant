@@ -184,6 +184,11 @@ pub struct ConnectionArgs {
     /// Record every network storage request and save into this file.
     #[arg(long)]
     pub uio_trace: Option<PathBuf>,
+
+    /// Write per-phase (open, prepare, query, reload) wall time and remote IO counters to this
+    /// JSON file.
+    #[arg(long)]
+    pub stats_json: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -306,6 +311,15 @@ pub struct SearchArgs {
     /// Search exhaustively without the HNSW approximation (slow, exact).
     #[arg(long, default_value_t = false)]
     pub exact: bool,
+
+    /// Allow ACORN for filtered searches whose estimated selectivity is low enough.
+    #[arg(long, default_value_t = false)]
+    pub acorn: bool,
+
+    /// Highest estimated filter selectivity (0.0 to 1.0) that still uses ACORN. Omit for the
+    /// engine default.
+    #[arg(long, requires = "acorn")]
+    pub acorn_max_selectivity: Option<f64>,
 }
 
 #[derive(ClapArgs, Debug)]
