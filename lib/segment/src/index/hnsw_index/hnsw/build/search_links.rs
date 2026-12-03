@@ -256,7 +256,7 @@ pub(super) fn find_search_links(
 impl SearchLinks {
     /// Add the links to the graph of `local`, after the links it has. Returns how many were
     /// new.
-    pub fn merge(self, local: &mut LocalBuilder<'_>) -> usize {
+    pub fn merge(self, local: &LocalBuilder<'_>) -> usize {
         let Self {
             links,
             entry_points,
