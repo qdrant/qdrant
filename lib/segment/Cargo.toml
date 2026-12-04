@@ -251,3 +251,7 @@ harness = false
 [[bench]]
 name = "cold_io"
 harness = false
+
+[[bench]]
+name = "chunked_cold_read"
+harness = false
