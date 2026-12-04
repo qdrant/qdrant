@@ -18,7 +18,7 @@ const DEFAULT_UPDATE_QUEUE_SIZE_LISTENER: usize = DEFAULT_UPDATE_QUEUE_SIZE;
 /// Default for [`SharedStorageConfig::temp_segment_absorb_max_points`]. Covers the writes that a
 /// snapshot under moderate write load collects, while keeping the move short, since updates are
 /// blocked while it runs.
-const DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS: usize = 1000;
+const DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS: usize = 512;
 /// Maximum number of operations which are stored in RAM in update worker queue.
 /// If there are more pending operations, operation data
 /// will be read from WAL when processing the operation.
