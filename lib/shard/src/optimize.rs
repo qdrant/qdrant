@@ -450,6 +450,7 @@ fn finish_optimization(
     proxy_ids: &[SegmentId],
     cow_segment_id_opt: Option<SegmentId>,
     index_change_replay: IndexChangeReplay,
+    absorb_max_points: usize,
     stopped: &AtomicBool,
 ) -> OperationResult<usize> {
     // This block locks all write operations with collection. It should be fast.
@@ -539,8 +540,13 @@ fn finish_optimization(
 
     if let Some(cow_segment_id) = cow_segment_id_opt {
         // Temp segment might be taken into another parallel optimization
-        // so it is not necessary exist by this time
-        writable_segment_holder.remove_segment_if_not_needed(cow_segment_id)?;
+        // so it is not necessary exist by this time.
+        //
+        // If another appendable segment appeared meanwhile, move the temp segment's points into
+        // it, so the optimization doesn't leave an extra segment behind. Otherwise the temp
+        // segment is the shard's only appendable segment and is kept as such. Updates are still
+        // blocked here, as required.
+        writable_segment_holder.release_tmp_segment(cow_segment_id, absorb_max_points)?;
     }
 
     let read_segment_holder = RwLockWriteGuard::downgrade(writable_segment_holder);
@@ -694,6 +700,7 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
     telemetry_counter: &Mutex<OperationDurationsAggregator>,
     factory: &F,
     on_successful_start: Box<dyn FnOnce()>,
+    absorb_max_points: usize,
 ) -> OperationResult<OptimizationResult> {
     check_process_stopped(stopped)?;
 
@@ -862,6 +869,7 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
         &proxy_ids,
         cow_segment_id_opt,
         IndexChangeReplay::of(factory),
+        absorb_max_points,
         stopped,
     ) {
         Ok(points_count) => points_count,
@@ -1045,6 +1053,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Apply,
+            0,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1106,6 +1115,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Skip,
+            0,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1119,6 +1129,82 @@ mod tests {
                 .contains_key(&field_name)
         );
         assert!(!result_segment.has_point(1.into(), DeferredBehavior::WithDeferred));
+    }
+
+    /// When another appendable segment appeared while an optimization ran, finishing it moves the
+    /// points of the optimization's temp segment there and removes the temp segment, so the
+    /// optimization doesn't leave an extra segment behind. Each point keeps its version. Over the
+    /// limit, the temp segment is kept, as before.
+    #[rstest::rstest]
+    #[case::absorbed(10)]
+    #[case::over_limit(1)]
+    fn finish_optimization_absorbs_temp_segment(#[case] absorb_max_points: usize) {
+        use common::ambient;
+        use segment::data_types::vectors::only_default_vector;
+        use segment::entry::SegmentEntry as _;
+
+        use crate::fixtures::empty_segment;
+
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        let wrapped = LockedSegment::new(build_segment_1(dir.path()));
+        let mut holder = SegmentHolder::default();
+        let segment_id = holder.add_new_locked(wrapped.clone());
+
+        // The optimization's temp segment, holding two points written while it ran
+        let mut cow_segment = empty_segment(dir.path());
+        cow_segment
+            .upsert_point(100, 100.into(), only_default_vector(&[0.0, 1.0, 0.0, 1.0]))
+            .unwrap();
+        cow_segment
+            .upsert_point(101, 101.into(), only_default_vector(&[1.0, 1.0, 0.0, 0.0]))
+            .unwrap();
+        let cow_segment_id = holder.add_new(cow_segment);
+
+        // An appendable segment that appeared while the optimization ran
+        let target_segment_id = holder.add_new(empty_segment(dir.path()));
+
+        let optimized_segment = build_segment_1(dir.path());
+        let holder = LockedSegmentHolder::new(holder);
+        let locked_proxy = LockedSegment::from(ProxySegment::new(wrapped.clone()));
+        holder
+            .write()
+            .replace(segment_id, locked_proxy.clone())
+            .unwrap();
+
+        finish_optimization(
+            &holder,
+            vec![locked_proxy],
+            optimized_segment,
+            &ProxyChanges::default(),
+            &[segment_id],
+            Some(cow_segment_id),
+            IndexChangeReplay::Apply,
+            absorb_max_points,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let holder = holder.read();
+        let absorbed = absorb_max_points >= 2;
+        assert_eq!(holder.get(cow_segment_id).is_none(), absorbed);
+
+        let expected_segment_id = if absorbed {
+            target_segment_id
+        } else {
+            cow_segment_id
+        };
+        for (point_id, version) in [(100, 100), (101, 101)] {
+            let copies: Vec<_> = holder
+                .iter()
+                .filter_map(|(segment_id, segment)| {
+                    let version = segment.get().read().point_version(point_id.into())?;
+                    Some((segment_id, version))
+                })
+                .collect();
+            assert_eq!(copies, [(expected_segment_id, version)]);
+        }
     }
 
     /// The optimizer propagates in two passes: `optimize_segment_propagate_changes` applies a
@@ -1189,6 +1275,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Apply,
+            0,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1302,6 +1389,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Apply,
+            0,
             &AtomicBool::new(false),
         );
         POST_SWAP_FAILURE_HOOK.with(|hook| *hook.borrow_mut() = None);

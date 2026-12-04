@@ -69,10 +69,10 @@ pub struct PerformanceConfig {
     pub io_uring: Option<IoUringMode>,
     #[serde(default, flatten)]
     pub load_concurrency: LoadConcurrencyConfig,
-    /// Points written while a shard snapshot is taken go into a temporary segment. If it holds
-    /// at most this many points when the snapshot is done, they are moved into an existing
-    /// appendable segment and the temporary segment is removed. Otherwise it is kept as a regular
-    /// segment. `0` always keeps it.
+    /// Points written while a shard snapshot is taken, or while segments are optimized, go into a
+    /// temporary segment. If it holds at most this many points when that is done, they are moved
+    /// into another appendable segment and the temporary segment is removed. Otherwise it is kept
+    /// as a regular segment. `0` always keeps it.
     ///
     /// The shard blocks reads and writes while the points are moved, so keep this small.
     #[serde(default)]
