@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 
 use ahash::AHashMap;
 use common::ambient::AmbientFutureExt;
@@ -50,11 +51,18 @@ impl Collection {
 
         // Apply config first — this updates the collection-level vector definitions
         let new_config = config.clone();
+
+        // Persist a higher shard_number only after its shard folders exist
+        let target_shard_number = config.params.shard_number;
+        let mut config = config;
+        config.params.shard_number = old_collection_config.shard_number.min(target_shard_number);
+
         self.apply_config(config).await?;
         self.apply_shard_transfers(transfers, this_peer_id, abort_transfer)
             .await?;
         self.apply_reshard_state(resharding).await?;
         self.apply_shard_info(shards, shards_key_mapping).await?;
+        self.apply_shard_number(target_shard_number).await?;
         self.apply_payload_index_schema(payload_index_schema)
             .await?;
         // Reconcile named vectors at the segment level to match the new config.
@@ -144,6 +152,17 @@ impl Collection {
             .await
             .resharding_state
             .write(|state| *state = resharding)?;
+        Ok(())
+    }
+
+    async fn apply_shard_number(&self, shard_number: NonZeroU32) -> CollectionResult<()> {
+        let mut config = self.collection_config.write().await;
+        if config.params.shard_number != shard_number {
+            let mut new_config = config.clone();
+            new_config.params.shard_number = shard_number;
+            new_config.save(&self.path)?;
+            *config = new_config;
+        }
         Ok(())
     }
 
