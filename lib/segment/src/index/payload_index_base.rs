@@ -182,11 +182,14 @@ pub trait PayloadIndexRead {
 
     /// The candidates of the filter's primary clauses, without checking any of them against
     /// the rest of the filter, which can read the payload of every candidate. `None` when
-    /// there are no primary clauses, or one of them has no index to read it from.
+    /// there are no primary clauses, one of them has no index to read it from, or they hold
+    /// more than `max_points` candidates: the estimate that chose the clauses can be far too
+    /// low, as for a text match of tokens that always appear together.
     fn filter_candidates(
         &self,
         filter: &Filter,
         query_cardinality: &CardinalityEstimation,
+        max_points: usize,
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Option<FilterCandidates>>;

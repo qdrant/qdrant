@@ -512,6 +512,7 @@ where
                 self.payload_index.filter_candidates(
                     filter,
                     &cardinality,
+                    budget,
                     context.is_stopped(),
                     DeferredBehavior::VisibleOnly,
                 )
