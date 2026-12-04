@@ -599,7 +599,7 @@ fn heartbeats_keep_a_slow_task_alive() {
 /// Build with `behaviors` and a permit for all 4 CPUs of a budget. Returns the budget, the
 /// permit as the build left it, and whether 3 CPUs were available at some point of the build.
 fn build_with_budget(
-    on_failure: OnFailure,
+    config: RemoteIndexingConfig,
     behaviors: Vec<LoopbackBehavior>,
 ) -> (ResourceBudget, ResourcePermit, bool) {
     let _scope = ambient::test_guard();
@@ -610,10 +610,7 @@ fn build_with_budget(
     let mut permit = budget.try_acquire(4, 0).unwrap();
     assert!(!budget.has_budget_exact(1, 0));
 
-    let indexer = Arc::new(LoopbackIndexer::new(
-        config(on_failure, Duration::from_secs(10)),
-        behaviors,
-    ));
+    let indexer = Arc::new(LoopbackIndexer::new(config, behaviors));
     let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
     let done = AtomicBool::new(false);
     // The build starts once the watcher runs: it must not miss the whole build
@@ -644,7 +641,10 @@ fn build_with_budget(
 /// takes the CPUs back if it builds locally.
 #[test]
 fn cpus_are_lent_while_the_indexer_builds() {
-    let (budget, permit, lent) = build_with_budget(OnFailure::Local, vec![LoopbackBehavior::Build]);
+    let (budget, permit, lent) = build_with_budget(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::Build],
+    );
     assert!(lent, "CPUs were not lent");
     assert_eq!((permit.num_cpus, permit.full_cpus()), (1, 4));
     assert!(budget.has_budget_exact(3, 0));
@@ -655,7 +655,13 @@ fn cpus_are_lent_while_the_indexer_builds() {
 /// The local build after a failed remote one takes the CPUs back.
 #[test]
 fn fallback_takes_the_cpus_back() {
-    let (budget, permit, lent) = build_with_budget(OnFailure::Local, vec![LoopbackBehavior::Fail]);
+    // The indexer never fetches the task: core lends the CPUs for the 300ms lease, long enough
+    // for the watcher to see it, then builds locally. An indexer that fails right away would
+    // lend them for a moment only, which a slow runner misses.
+    let (budget, permit, lent) = build_with_budget(
+        config(OnFailure::Local, Duration::from_millis(300)),
+        vec![LoopbackBehavior::Ignore],
+    );
     assert!(lent, "CPUs were not lent");
     assert_eq!((permit.num_cpus, permit.full_cpus()), (4, 4));
     assert!(!budget.has_budget_exact(1, 0));
@@ -666,8 +672,10 @@ fn fallback_takes_the_cpus_back() {
 /// A submission that is refused lends nothing: there is nothing to wait for.
 #[test]
 fn refused_submission_keeps_the_cpus() {
-    let (_budget, permit, lent) =
-        build_with_budget(OnFailure::Local, vec![LoopbackBehavior::RefusePermanently]);
+    let (_budget, permit, lent) = build_with_budget(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::RefusePermanently],
+    );
     assert!(!lent, "CPUs were lent");
     assert_eq!((permit.num_cpus, permit.full_cpus()), (4, 4));
 }
