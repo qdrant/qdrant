@@ -133,9 +133,9 @@ pub trait GeoIndexRead {
         let (mut total_points, mut total_values) = (0, 0);
         let (mut sum, mut maximum_per_hash) = (0, 0);
         let requests = iter::once((true, common_hash)).chain(values.iter().map(|&h| (false, h)));
-        self.counts_of_hashes_batch(requests, |is_common, points, values| {
+        self.counts_of_hashes_batch(requests, |is_common, points, values_of_hash| {
             if is_common {
-                (total_points, total_values) = (points, values);
+                (total_points, total_values) = (points, values_of_hash);
             } else {
                 sum += points;
                 maximum_per_hash = max(maximum_per_hash, points);

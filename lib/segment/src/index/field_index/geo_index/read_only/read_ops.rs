@@ -67,15 +67,9 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         f: impl FnMut(U, usize, usize),
     ) -> OperationResult<()> {
         match self {
-            ReadOnlyGeoIndex::Appendable(index) => {
-                GeoIndexRead::counts_of_hashes_batch(index, hashes, f)
-            }
-            ReadOnlyGeoIndex::Immutable(index) => {
-                GeoIndexRead::counts_of_hashes_batch(index, hashes, f)
-            }
-            ReadOnlyGeoIndex::OnDisk(index) => {
-                GeoIndexRead::counts_of_hashes_batch(index, hashes, f)
-            }
+            ReadOnlyGeoIndex::Appendable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::Immutable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::OnDisk(index) => index.counts_of_hashes_batch(hashes, f),
         }
     }
 
