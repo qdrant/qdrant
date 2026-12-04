@@ -203,25 +203,9 @@ fn test_cardinality_exp(#[case] index_type: IndexType) {
     cardinality_request(&index, Range::from_bounds(10.0..20.0));
     cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..));
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(110.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(110.0..));
 }
 
 #[rstest]
@@ -444,12 +428,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
@@ -495,12 +474,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![3, 4, 6, 7, 8, 9],
     );
 
@@ -571,12 +545,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
@@ -633,12 +602,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![3, 4, 6, 7, 8, 9],
     );
 
@@ -714,12 +678,7 @@ fn test_numeric_index_reload_short_deleted_bitslice(#[case] index_type: IndexTyp
     // empty payload), every other id live including those beyond the bitslice.
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![2, 3, 5, 6, 7, 8, 9],
     );
     assert_eq!(index.inner().get_points_count(), 7);
@@ -788,12 +747,7 @@ fn test_numeric_index_open_compact_deleted_mask(#[case] index_type: IndexType) {
     // Same expectations as the legacy-format test.
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![2, 3, 5, 6, 7, 8, 9],
     );
     assert_eq!(index.inner().get_points_count(), 7);
@@ -913,10 +867,7 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `gte: 1.5` ⇒ `>= 1.5` ⇒ integer 1 must NOT match, integer 2 must match.
     assert_eq!(
-        run(Range {
-            gte: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(1.5..)),
         vec![1],
         "gte: 1.5 must exclude integer 1",
     );

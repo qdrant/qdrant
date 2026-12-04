@@ -5495,15 +5495,7 @@ mod tests {
             .validate()
             .unwrap();
         corpus_params(Filter::new_must(Condition::Field(
-            FieldCondition::new_range(
-                JsonPath::new("year"),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat(2024.0)),
-                    lte: None,
-                },
-            ),
+            FieldCondition::new_range(JsonPath::new("year"), Range::from_bounds_float(2024.0..)),
         )))
         .validate()
         .unwrap();
