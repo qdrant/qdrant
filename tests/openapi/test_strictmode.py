@@ -1074,6 +1074,42 @@ def test_strict_mode_read_rate_limiting(collection_name):
         assert response.ok, "Rate limiting should be disabled now"
 
 
+def test_strict_mode_read_rate_limiting_disabled_on_create(collection_name):
+    drop_collection(collection_name)
+
+    response = request_with_validation(
+        api='/collections/{collection_name}',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        body={
+            "vectors": {
+                "size": 4,
+                "distance": "Dot",
+            },
+            "strict_mode_config": {
+                "read_rate_limit": 1,
+            },
+        }
+    )
+    assert response.ok
+
+    strict_mode = get_strict_mode(collection_name)
+    assert strict_mode['read_rate_limit'] == 1
+    assert not strict_mode.get('enabled')
+
+    for _ in range(8):
+        response = request_with_validation(
+            api='/collections/{collection_name}/points/query',
+            method="POST",
+            path_params={'collection_name': collection_name},
+            body={
+                "query": [0.2, 0.1, 0.9, 0.7],
+                "limit": 4
+            }
+        )
+        assert response.ok, "Rate limiting should not apply while strict mode is disabled"
+
+
 def test_strict_mode_max_collection_payload_size_upsert(collection_name):
     basic_collection_setup(collection_name=collection_name, on_disk_payload=True)  # Clear collection to not depend on other tests
 
