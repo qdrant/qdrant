@@ -309,6 +309,7 @@ where
         &self,
         filter: &Filter,
         query_cardinality: &CardinalityEstimation,
+        max_points: usize,
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Option<FilterCandidates>> {
@@ -331,8 +332,12 @@ where
             .filter_deferred_and_deleted(primary_iterators.into_iter().flatten(), deferred_behavior)
             .stop_if(is_stopped)
             .filter(|&id| !visited_list.check_and_update_visited(id))
+            .take(max_points.saturating_add(1))
             .collect();
         check_process_stopped(is_stopped)?;
+        if points.len() > max_points {
+            return Ok(None);
+        }
         let primary_clauses_match_filter =
             self.primary_clauses_match_filter(filter, query_cardinality)?;
         Ok(Some(if primary_clauses_match_filter {

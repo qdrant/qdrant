@@ -262,6 +262,7 @@ impl PayloadIndexRead for PlainPayloadIndex {
         &self,
         _filter: &Filter,
         _query_cardinality: &CardinalityEstimation,
+        _max_points: usize,
         _is_stopped: &AtomicBool,
         _deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Option<FilterCandidates>> {
