@@ -184,8 +184,7 @@ where
     log::info!("opened shard with {} segment(s)", shard.segments_count());
 
     let before_prepare = phases.start();
-    let result =
-        trace::span!("prepare").enter(|| request.fill_random_vector(&shard.with(&current_scope())));
+    let result = trace::span!("prepare").enter(|| request.fill_random_vector(&shard));
     phases.finish("prepare", before_prepare)?;
     result?;
 
