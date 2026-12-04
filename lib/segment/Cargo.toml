@@ -259,3 +259,7 @@ harness = false
 [[bench]]
 name = "quantized_cold_read"
 harness = false
+
+[[bench]]
+name = "segment_cold_search"
+harness = false
