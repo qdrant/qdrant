@@ -144,12 +144,7 @@ fn cardinality_request(
     index: &NumericIndex<FloatPayloadType, FloatPayloadType>,
     query: Range<FloatPayloadType>,
 ) -> CardinalityEstimation {
-    let ordered_range = Range {
-        lt: query.lt.map(OrderedFloat::from),
-        gt: query.gt.map(OrderedFloat::from),
-        gte: query.gte.map(OrderedFloat::from),
-        lte: query.lte.map(OrderedFloat::from),
-    };
+    let ordered_range = query.map(OrderedFloat::from);
 
     let estimation =
         query::range_cardinality(index.inner(), &RangeInterface::Float(ordered_range)).unwrap();
@@ -879,12 +874,7 @@ fn test_cond<T: NumericIndexValue + PartialOrd + Clone + 'static>(
 ) where
     Vec<T>: Blob,
 {
-    let ordered_range = Range {
-        lt: rng.lt.map(OrderedFloat::from),
-        gt: rng.gt.map(OrderedFloat::from),
-        gte: rng.gte.map(OrderedFloat::from),
-        lte: rng.lte.map(OrderedFloat::from),
-    };
+    let ordered_range = rng.map(OrderedFloat::from);
 
     let condition = FieldCondition::new_range(JsonPath::new("unused"), ordered_range);
     let _scope = ambient::test_guard();
