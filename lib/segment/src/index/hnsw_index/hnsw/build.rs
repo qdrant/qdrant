@@ -188,10 +188,9 @@ impl HNSWIndex {
 
         // The segment holds its GPU for all of its vector indices, whichever method builds
         // this one
-        let lending = if gpu_device.is_some_and(|device| device.others_wait()) {
-            CpuLending::Never
-        } else {
-            CpuLending::Allowed
+        let lending = match gpu_device {
+            Some(_) => CpuLending::Never,
+            None => CpuLending::Allowed,
         };
         let pool = BuildPool::for_permit(permit, stopped, lending);
 

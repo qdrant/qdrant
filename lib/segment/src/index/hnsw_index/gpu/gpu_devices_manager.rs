@@ -16,22 +16,11 @@ pub struct GpuDevicesMaganer {
 
 pub struct LockedGpuDevice<'a> {
     locked_device: MutexGuard<'a, Arc<gpu::Device>>,
-    /// Whether other builds wait for the device to be free, see `wait_free`.
-    others_wait: bool,
 }
 
 impl<'a> LockedGpuDevice<'a> {
-    pub fn new(locked_device: MutexGuard<'a, Arc<gpu::Device>>, others_wait: bool) -> Self {
-        Self {
-            locked_device,
-            others_wait,
-        }
-    }
-
-    /// Whether other builds wait for this device, holding their CPUs, instead of building on
-    /// the CPU.
-    pub fn others_wait(&self) -> bool {
-        self.others_wait
+    pub fn new(locked_device: MutexGuard<'a, Arc<gpu::Device>>) -> Self {
+        Self { locked_device }
     }
 
     pub fn device(&self) -> Arc<gpu::Device> {
@@ -138,7 +127,7 @@ impl GpuDevicesMaganer {
         loop {
             for device in &self.devices {
                 if let Some(guard) = device.try_lock() {
-                    return Ok(Some(LockedGpuDevice::new(guard, self.wait_free)));
+                    return Ok(Some(LockedGpuDevice::new(guard)));
                 }
             }
 

@@ -24,9 +24,10 @@ pub(in crate::index::hnsw_index::hnsw) struct BuildPool<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::index::hnsw_index::hnsw) enum CpuLending {
     Allowed,
-    /// The build holds a GPU that other builds wait for, with their CPUs held. If it lent
-    /// its CPUs, one of them could take them and then wait for the GPU. Taking the CPUs
-    /// back would wait for that build, which waits for this one: neither would ever finish.
+    /// The segment holds a GPU, which other builds wait for with their CPUs held. If this
+    /// build lent its CPUs, one of them could take them and then wait for the GPU. Taking
+    /// the CPUs back would wait for that build, which waits for this one: neither would
+    /// ever finish.
     Never,
 }
 
@@ -38,10 +39,7 @@ enum BuildCpus<'a> {
     Permit {
         permit: Mutex<&'a mut ResourcePermit>,
         stopped: &'a AtomicBool,
-        #[cfg_attr(
-            not(any(feature = "remote-indexing", feature = "gpu")),
-            expect(dead_code)
-        )]
+        #[cfg_attr(not(feature = "remote-indexing"), expect(dead_code))]
         lending: CpuLending,
     },
 }
@@ -100,7 +98,7 @@ impl<'a> BuildPool<'a> {
     ///
     /// Does nothing once the pool exists: its threads are counted by the CPUs held. Nor if the
     /// build must not lend, see [`CpuLending::Never`].
-    #[cfg(any(feature = "remote-indexing", feature = "gpu"))]
+    #[cfg(feature = "remote-indexing")]
     pub fn lend_cpus(&self) {
         if self.pool.get().is_some() {
             return;
@@ -120,13 +118,13 @@ impl<'a> BuildPool<'a> {
     }
 }
 
-#[cfg(all(test, any(feature = "remote-indexing", feature = "gpu")))]
+#[cfg(all(test, feature = "remote-indexing"))]
 mod tests {
     use common::budget::ResourceBudget;
 
     use super::*;
 
-    /// A build that holds a GPU others wait for keeps its CPUs: a build that took them and
+    /// A build on a segment that holds a GPU keeps its CPUs: a build that took them and
     /// then waited for the GPU would never give them back.
     #[test]
     fn cpus_are_lent_only_where_allowed() {

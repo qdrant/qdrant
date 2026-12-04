@@ -67,13 +67,6 @@ pub mod gpu {
         pub struct LockedGpuDevice<'a> {
             phantom: std::marker::PhantomData<&'a usize>,
         }
-
-        impl LockedGpuDevice<'_> {
-            /// There is no device to wait for.
-            pub fn others_wait(&self) -> bool {
-                false
-            }
-        }
     }
 }
 
