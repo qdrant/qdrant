@@ -150,6 +150,54 @@ pub trait GraphLayersBase {
         Ok(search_context.nearest)
     }
 
+    /// Variation of [`GraphLayersBase::search_on_level`] that reports every point it scores to
+    /// `observe`, including the ones that do not enter the result.
+    ///
+    /// Follows only the first `links_limit` links of a point.
+    fn search_on_level_observed(
+        &self,
+        level_entries: &[ScoredPointOffset],
+        level: usize,
+        ef: usize,
+        points_scorer: &mut FilteredScorer,
+        links_limit: usize,
+        mut observe: impl FnMut(ScoredPointOffset),
+    ) -> OperationResult<FixedLengthPriorityQueue<ScoredPointOffset>> {
+        let mut visited_list = self.get_visited_list_from_pool();
+        let mut search_context = SearchContext::with_entries(ef, level_entries, &mut visited_list);
+        for &entry in level_entries {
+            observe(entry);
+        }
+
+        let limit = self.get_m(level);
+        let mut points_ids: Vec<PointOffsetType> = Vec::with_capacity(2 * limit);
+
+        while let Some(candidate) = search_context.candidates.pop() {
+            if candidate.score < search_context.lower_bound() {
+                break;
+            }
+
+            points_ids.clear();
+            let mut links_seen = 0;
+            self.for_each_link(candidate.idx, level, |link| {
+                links_seen += 1;
+                if links_seen <= links_limit && !visited_list.check(link) {
+                    points_ids.push(link);
+                }
+            });
+
+            points_scorer
+                .score_points(&mut points_ids, limit)?
+                .for_each(|score_point| {
+                    observe(score_point);
+                    search_context.process_candidate(score_point);
+                    visited_list.check_and_update_visited(score_point.idx);
+                });
+        }
+
+        Ok(search_context.nearest)
+    }
+
     /// Variation of [`GraphLayersBase::search_on_level`] that implements the
     /// ACORN-1 algorithm.
     ///
