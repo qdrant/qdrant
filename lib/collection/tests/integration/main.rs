@@ -7,6 +7,7 @@ mod create_shard_key_test;
 mod distance_matrix_test;
 mod grouping_test;
 mod lookup_test;
+mod missing_shard_dir_test;
 mod multi_vec_test;
 mod pagination_test;
 mod resharding_abort_deferred_points_test;
