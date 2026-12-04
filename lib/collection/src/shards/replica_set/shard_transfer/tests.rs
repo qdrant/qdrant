@@ -3,6 +3,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::grpc::qdrant as grpc;
+use api::grpc::qdrant::points_internal_server::{PointsInternal, PointsInternalServer};
+use api::grpc::update_operation::Update;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
@@ -12,6 +15,8 @@ use segment::types::Distance;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
+use tokio_util::task::AbortOnDropHandle;
+use tonic::{Request, Response, Status};
 
 use super::*;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
@@ -178,6 +183,224 @@ async fn test_queue_proxify_local_out_of_wal_bounds_keeps_local_shard() {
     ));
     assert_eq!(count_points(&replica_set).await, 1);
 
+    replica_set.stop_gracefully().await;
+}
+
+/// A remote that records the per-operation wait level of every update batch it receives, and
+/// declines an operation that is waited for, like a set-payload on a point it does not have.
+#[derive(Clone, Default)]
+struct RecordingRemote {
+    batches: Arc<Mutex<Vec<Vec<Option<i32>>>>>,
+}
+
+#[tonic::async_trait]
+impl PointsInternal for RecordingRemote {
+    async fn update_batch(
+        &self,
+        request: Request<grpc::UpdateBatchInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        let waits: Vec<_> = request
+            .into_inner()
+            .operations
+            .into_iter()
+            .map(|operation| match operation.update {
+                Some(Update::Upsert(upsert)) => upsert.wait_override,
+                other => panic!("unexpected update: {other:?}"),
+            })
+            .collect();
+        let declined = waits.last() == Some(&Some(grpc::WaitUntil::Segment as i32));
+        self.batches.lock().push(waits);
+        if declined {
+            return Err(Status::not_found("No point with id 1 found"));
+        }
+        Ok(Response::new(grpc::PointsOperationResponseInternal {
+            result: Some(grpc::UpdateResultInternal {
+                operation_id: Some(0),
+                status: grpc::UpdateStatus::Completed as i32,
+                clock_tag: None,
+            }),
+            time: 0.0,
+            hardware_usage: None,
+            inference_usage: None,
+        }))
+    }
+
+    async fn upsert(
+        &self,
+        _request: Request<grpc::UpsertPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn sync(
+        &self,
+        _request: Request<grpc::SyncPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete(
+        &self,
+        _request: Request<grpc::DeletePointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn update_vectors(
+        &self,
+        _request: Request<grpc::UpdateVectorsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_vectors(
+        &self,
+        _request: Request<grpc::DeleteVectorsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn set_payload(
+        &self,
+        _request: Request<grpc::SetPayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn overwrite_payload(
+        &self,
+        _request: Request<grpc::SetPayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_payload(
+        &self,
+        _request: Request<grpc::DeletePayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn clear_payload(
+        &self,
+        _request: Request<grpc::ClearPayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn create_field_index(
+        &self,
+        _request: Request<grpc::CreateFieldIndexCollectionInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_field_index(
+        &self,
+        _request: Request<grpc::DeleteFieldIndexCollectionInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn create_vector_name(
+        &self,
+        _request: Request<grpc::CreateVectorNameInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_vector_name(
+        &self,
+        _request: Request<grpc::DeleteVectorNameInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn core_search_batch(
+        &self,
+        _request: Request<grpc::CoreSearchBatchPointsInternal>,
+    ) -> Result<Response<grpc::SearchBatchResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn recommend(
+        &self,
+        _request: Request<grpc::RecommendPointsInternal>,
+    ) -> Result<Response<grpc::RecommendResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn query_batch(
+        &self,
+        _request: Request<grpc::QueryBatchPointsInternal>,
+    ) -> Result<Response<grpc::QueryBatchResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn facet(
+        &self,
+        _request: Request<grpc::FacetCountsInternal>,
+    ) -> Result<Response<grpc::FacetResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn scroll(
+        &self,
+        _request: Request<grpc::ScrollPointsInternal>,
+    ) -> Result<Response<grpc::ScrollResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn count(
+        &self,
+        _request: Request<grpc::CountPointsInternal>,
+    ) -> Result<Response<grpc::CountResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn get(
+        &self,
+        _request: Request<grpc::GetPointsInternal>,
+    ) -> Result<Response<grpc::GetResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+}
+
+/// The batch goes WAL-only, then its last operation is sent once more and waited for. A decline
+/// of that re-send counts as applied and does not trigger the one-by-one fallback.
+#[tokio::test]
+async fn test_queue_proxy_waits_on_last_operation_only() {
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let replica_set = new_shard_replica_set(&collection_dir).await;
+
+    upsert_point(&replica_set, 1).await;
+    let from_version = replica_set.wal_version().await.unwrap();
+    upsert_point(&replica_set, 2).await;
+    upsert_point(&replica_set, 3).await;
+
+    let remote = RecordingRemote::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_address = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let connection = listener.accept().await.map(|(stream, _)| stream);
+        Some((connection, listener))
+    });
+    let server = tonic::transport::Server::builder()
+        .add_service(PointsInternalServer::new(remote.clone()))
+        .serve_with_incoming(incoming);
+    let _server = AbortOnDropHandle::new(tokio::spawn(server));
+
+    let channel_service = ChannelService::new(6333, false, None, None);
+    channel_service.id_to_address.write().insert(
+        TEST_REMOTE_PEER_ID,
+        format!("http://{remote_address}").parse().unwrap(),
+    );
+    let remote_shard = RemoteShard::new(
+        TEST_SHARD_ID,
+        TEST_COLLECTION_ID.to_string(),
+        TEST_REMOTE_PEER_ID,
+        channel_service,
+    );
+
+    let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
+    replica_set
+        .queue_proxify_local(remote_shard, from_version, progress)
+        .await
+        .unwrap();
+    replica_set.queue_proxy_flush().await.unwrap();
+
+    let wal = Some(grpc::WaitUntil::Wal as i32);
+    let segment = Some(grpc::WaitUntil::Segment as i32);
+    assert_eq!(
+        *remote.batches.lock(),
+        vec![vec![wal, wal, wal], vec![segment]],
+    );
+
+    replica_set.revert_queue_proxy_local().await;
     replica_set.stop_gracefully().await;
 }
 

@@ -32,13 +32,13 @@ use super::update_tracker::UpdateTracker;
 use crate::collection_manager::optimizers::TrackerLog;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::memory_reporter::CollectionMemoryReport;
-use crate::operations::OperationWithClockTag;
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{
     CollectionError, CollectionInfo, CollectionResult, CountResult, OptimizersStatus,
     PointRequestInternal, UpdateResult,
 };
 use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
+use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::shards::telemetry::LocalShardTelemetry;
@@ -55,6 +55,15 @@ const MAX_BATCH_OPS: usize = 10_000;
 
 /// Number of times to retry transferring updates batch
 const BATCH_RETRIES: usize = MAX_RETRY_COUNT;
+
+/// Largest batch at the end of the WAL that is transferred while holding `update_lock`.
+/// A larger one is transferred without the lock first, so writes to the shard are only blocked
+/// for the few operations that arrive meanwhile.
+const MAX_LOCKED_TAIL_OPS: usize = 64;
+
+/// Maximum number of times the end of the WAL is transferred without `update_lock`.
+/// Halving the tail each round from `MAX_BATCH_OPS` reaches `MAX_LOCKED_TAIL_OPS` within this.
+const MAX_UNLOCKED_TAIL_ROUNDS: usize = 8;
 
 /// QueueProxyShard shard
 ///
@@ -552,12 +561,33 @@ impl Inner {
     /// This should be fine as operations are idempotent.
     pub async fn transfer_all_missed_updates(&self) -> CollectionResult<()> {
         let mut update_lock = None;
+        let mut unlocked_tail_rounds = 0;
+        let mut previous_unlocked_tail = None;
         // First read not under `update_lock`
         let mut batch = self
             .read_wal_batch(self.transfer_from.load(Ordering::Relaxed))
             .await?;
 
         loop {
+            // Send a large batch at the end of the WAL before taking `update_lock`, and wait until
+            // the remote has applied it, so only the writes that arrive meanwhile are transferred
+            // under the lock.
+            if update_lock.is_none()
+                && batch.reached_end
+                && send_tail_unlocked(
+                    batch.operations.len(),
+                    previous_unlocked_tail,
+                    unlocked_tail_rounds,
+                )
+                && let Some(last_idx) = batch.last_idx
+            {
+                unlocked_tail_rounds += 1;
+                previous_unlocked_tail = Some(batch.operations.len());
+                self.send_wal_batch(batch, true).await?;
+                batch = self.read_wal_batch(last_idx + 1).await?;
+                continue;
+            }
+
             // Once a batch reaches the end of the WAL (or appears empty), acquire `update_lock`
             // and hold it for the rest of the transfer so no new writes can accumulate.
             // If the batch was empty without the lock, re-read under lock to confirm — otherwise
@@ -578,10 +608,10 @@ impl Inner {
             // Send the current batch and prefetch the next one concurrently. This overlaps the
             // network round-trip with the WAL read for the next batch.
             // Note: this temporarily holds two batches in memory (~2x MAX_BATCH_BYTES).
-            let is_last = batch.reached_end;
+            let wait_for_segment = batch.reached_end;
             let next_from = last_idx + 1;
             let (send_result, read_result) = tokio::join!(
-                self.send_wal_batch(batch, is_last),
+                self.send_wal_batch(batch, wait_for_segment),
                 self.read_wal_batch(next_from),
             );
             send_result?;
@@ -667,8 +697,8 @@ impl Inner {
 
     /// Send a batch of WAL operations to the remote shard with retries.
     ///
-    /// When `is_last` is true, waits for the remote to write to segment (stronger consistency).
-    /// Otherwise, only waits for WAL write on the remote.
+    /// Only waits for WAL write on the remote. When `wait_for_segment` is true, also waits until
+    /// the remote has written the batch to segment (stronger consistency).
     ///
     /// # Cancel safety
     ///
@@ -676,7 +706,11 @@ impl Inner {
     ///
     /// If cancelled - none, some or all operations may be transmitted to the remote.
     /// The `transfer_from` cursor may not be updated, causing idempotent re-sends on retry.
-    async fn send_wal_batch(&self, wal_batch: WalBatch, is_last: bool) -> CollectionResult<()> {
+    async fn send_wal_batch(
+        &self,
+        wal_batch: WalBatch,
+        wait_for_segment: bool,
+    ) -> CollectionResult<()> {
         let WalBatch {
             operations,
             last_idx,
@@ -699,10 +733,18 @@ impl Inner {
         //    updates are actually applied, we might create an inconsistency for read operations.
         //  - Why Segment and not Visible? We only need the data to be written, not necessarily
         //    visible through deferred indexing. Waiting for full visibility would be unnecessarily slow.
-        let wait = if is_last {
-            WaitUntil::Segment
+        //
+        // The batch itself only waits for the WAL, so an operation declined when applied (as it
+        // was on this node) does not fail it. The remote applies operations in order, so waiting
+        // for its last operation, sent once more, waits for the whole batch.
+        let wait_operation = if wait_for_segment {
+            operations
+                .iter()
+                .rev()
+                .find(|operation| is_forwarded(&operation.operation))
+                .cloned()
         } else {
-            WaitUntil::Wal
+            None
         };
 
         // Set initial progress on the first batch
@@ -711,13 +753,26 @@ impl Inner {
             self.progress.lock().set(0, total as usize);
         }
 
-        // Build the request once, moving the operations into it, so retries below never copy
+        // Build the requests once, moving the operations into them, so retries below never copy
         // the operation data again.
         let request = Arc::new(
             self.remote_shard
-                .build_update_batch(operations, wait, None, WriteOrdering::Weak)
+                .build_update_batch(operations, WaitUntil::Wal, None, WriteOrdering::Weak)
                 .await?,
         );
+        let wait_request = match wait_operation {
+            Some(operation) => Some(Arc::new(
+                self.remote_shard
+                    .build_update_batch(
+                        vec![operation],
+                        WaitUntil::Segment,
+                        None,
+                        WriteOrdering::Weak,
+                    )
+                    .await?,
+            )),
+            None => None,
+        };
 
         // Transfer batch with retries and store last transferred ID
         for remaining_attempts in (0..BATCH_RETRIES).rev() {
@@ -726,6 +781,11 @@ impl Inner {
                 .await
             {
                 Ok(()) => {
+                    // Only move on once the wait succeeded, so a retried transfer waits again
+                    if let Some(wait_request) = &wait_request {
+                        self.wait_until_applied(wait_request).await?;
+                    }
+
                     if let Some(idx) = last_idx {
                         self.transfer_from.store(idx + 1, Ordering::Relaxed);
 
@@ -737,6 +797,45 @@ impl Inner {
                 Err(err) if remaining_attempts > 0 => {
                     log::error!(
                         "Failed to transfer batch of updates to peer {}, retrying: {err}",
+                        self.remote_shard.peer_id,
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Send the last operation of a transferred batch once more and wait until the remote has
+    /// written it to segment, with retries.
+    ///
+    /// Re-applying it is safe: transferred operations carry a forced clock tag and are
+    /// idempotent.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe.
+    async fn wait_until_applied(&self, request: &Arc<UpdateBatchInternal>) -> CollectionResult<()> {
+        for remaining_attempts in (0..BATCH_RETRIES).rev() {
+            match self
+                .remote_shard
+                .forward_update_batch(Arc::clone(request))
+                .unmeasured(reason("Internal operation"))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                // Declined when applied, as on this node: the remote still got this far
+                Err(err) if !err.is_transient() => {
+                    log::debug!(
+                        "Operation declined by peer {} while waiting for transferred updates: {err}",
+                        self.remote_shard.peer_id,
+                    );
+                    return Ok(());
+                }
+                Err(err) if remaining_attempts > 0 => {
+                    log::error!(
+                        "Failed to wait for transferred updates on peer {}, retrying: {err}",
                         self.remote_shard.peer_id,
                     );
                 }
@@ -896,6 +995,20 @@ impl ShardOperation for Inner {
     }
 }
 
+/// Whether a batch that reaches the end of the WAL is transferred before taking `update_lock`.
+///
+/// Only worth it while the remote catches up faster than new writes arrive, so each tail must be
+/// at most half of the previous one. Otherwise the lock is taken right away.
+fn send_tail_unlocked(
+    tail_ops: usize,
+    previous_unlocked_tail: Option<usize>,
+    unlocked_rounds: usize,
+) -> bool {
+    tail_ops > MAX_LOCKED_TAIL_OPS
+        && unlocked_rounds < MAX_UNLOCKED_TAIL_ROUNDS
+        && previous_unlocked_tail.is_none_or(|previous| tail_ops <= previous / 2)
+}
+
 /// Transfer a prepared batch of operations without retries
 ///
 /// # Cancel safety
@@ -916,7 +1029,7 @@ async fn transfer_batch(
         // A transient error is a delivery failure: let the caller retry the whole batch.
         Err(err) if err.is_transient() => return Err(err),
         // A non-transient error means some operation in the batch is permanently
-        // rejected by the remote (e.g. bad request, missing point). The batch is
+        // rejected by the remote (e.g. bad request). The batch is
         // applied sequentially and aborts at the first such operation, so we cannot
         // tell which one failed. Re-send the batch one-by-one to isolate and skip
         // the offending operation(s); see the loop below.
@@ -966,5 +1079,42 @@ fn skip_if_rejected(
             );
             Ok(())
         }
+    }
+}
+
+/// Whether [`RemoteShard::build_update_batch`] puts the operation into the request it builds.
+fn is_forwarded(operation: &CollectionUpdateOperations) -> bool {
+    match operation {
+        CollectionUpdateOperations::PointOperation(_)
+        | CollectionUpdateOperations::VectorOperation(_)
+        | CollectionUpdateOperations::PayloadOperation(_)
+        | CollectionUpdateOperations::FieldIndexOperation(_)
+        | CollectionUpdateOperations::VectorNameOperation(_) => true,
+        #[cfg(feature = "staging")]
+        CollectionUpdateOperations::StagingOperation(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_send_tail_unlocked() {
+        // First large tail of the pass
+        assert!(send_tail_unlocked(8_000, None, 0));
+        // Small tail
+        assert!(!send_tail_unlocked(MAX_LOCKED_TAIL_OPS, None, 0));
+        // Tail at most half of the previous one
+        assert!(send_tail_unlocked(4_000, Some(8_000), 1));
+        // Tail not shrinking enough
+        assert!(!send_tail_unlocked(4_001, Some(8_000), 1));
+        assert!(!send_tail_unlocked(9_000, Some(800), 1));
+        // Bound reached
+        assert!(!send_tail_unlocked(
+            1_000,
+            Some(100_000),
+            MAX_UNLOCKED_TAIL_ROUNDS
+        ));
     }
 }
