@@ -4,7 +4,7 @@ use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
 use itertools::Itertools;
 
-use super::super::read_ops::GeoIndexRead;
+use super::super::read_ops::{GeoIndexRead, default_counts_of_hashes_batch};
 use super::ImmutableGeoIndex;
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::geo_hash::GeoHash;
@@ -31,6 +31,14 @@ impl<S: UniversalRead> GeoIndexRead for ImmutableGeoIndex<S> {
 
     fn values_of_hash(&self, hash: GeoHash) -> OperationResult<usize> {
         Ok(ImmutableGeoIndex::values_of_hash(self, hash))
+    }
+
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        default_counts_of_hashes_batch(self, hashes, f)
     }
 
     fn check_values_any(
