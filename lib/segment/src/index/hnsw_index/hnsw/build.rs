@@ -27,6 +27,8 @@ use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 mod block;
+#[cfg(feature = "remote-indexing")]
+mod block_budget;
 mod block_filter;
 mod context;
 #[cfg(feature = "gpu")]
