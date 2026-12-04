@@ -305,6 +305,17 @@ impl TaskRegistry {
 
     // --- Indexer side, called by the gRPC service ---
 
+    /// Refuse a token of no live or recently revoked task. Checked before a request is
+    /// decoded, so a caller without a token cannot make core decode a message.
+    pub fn check_token(&self, token: &TaskToken) -> Result<(), RemoteTaskError> {
+        let live = self.tasks.lock().contains_key(token);
+        if live || self.tombstones.lock().contains_key(token) {
+            Ok(())
+        } else {
+            Err(RemoteTaskError::PermissionDenied)
+        }
+    }
+
     /// `GetTask`: the task parameters and the block plan. Marks the task as running.
     pub fn get_task(&self, token: &TaskToken) -> Result<TaskDescription, RemoteTaskError> {
         let state = self.get(token)?;
