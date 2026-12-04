@@ -8,8 +8,8 @@ use common::ambient::trace::Op;
 use common::ambient::{self, AmbientContext};
 use common::generic_consts::Random;
 use common::universal_io::{
-    DiskCache, DiskCacheConfig, DiskCacheFs, OpenOptions, Populate, ReadRange, UioResult,
-    UniversalRead as _, UniversalReadFs as _,
+    DiskCache, DiskCacheConfig, DiskCacheFs, OpenOptions, Populate, ReadPipeline as _, ReadRange,
+    UioResult, UniversalRead, UniversalReadFs as _,
 };
 use fs_err as fs;
 
@@ -104,4 +104,27 @@ fn batch_through_window_is_a_round_per_window() {
     let rounds = 1000usize.div_ceil(BLOB_PIPELINE_CAPACITY);
     let blocks = (0..1000).map(|block| block * BLOCK);
     assert_eq!(batch_cost(&file, &stats, blocks), (rounds, 1000));
+}
+
+#[test]
+fn follower_of_in_flight_fetch_shares_its_round() {
+    let _scope = ambient::test_guard();
+    let tmp = tempfile::tempdir().unwrap();
+    let (file, stats) = open_cold(tmp.path(), 2);
+    let ctx = AmbientContext::new();
+    ctx.measure(|| {
+        let mut pipeline = <File as UniversalRead>::ReadPipeline::<'_, u64>::new().unwrap();
+        pipeline.schedule::<Random>(0, &file, 0..1, 1).unwrap();
+        pipeline
+            .schedule::<Random>(BLOCK, &file, BLOCK..BLOCK + 1, 1)
+            .unwrap();
+        let (first, _) = pipeline.wait().unwrap().unwrap();
+        let other = BLOCK - first;
+        pipeline
+            .schedule::<Random>(other + 10, &file, other + 10..other + 11, 1)
+            .unwrap();
+        while pipeline.wait().unwrap().is_some() {}
+    });
+    assert_eq!(ctx.hw_data()[HwMetric::RemoteIoRounds], 1);
+    assert_eq!(stats.snapshot().op(Op::Read).completed, 2);
 }

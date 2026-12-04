@@ -49,6 +49,8 @@ where
     range: Range<u64>,
     is_sequential: bool,
     placeholder: Arc<Placeholder>,
+    /// Shares a fetch this pipeline has in flight, so its leader's round.
+    follower: bool,
 }
 
 /// Outcome of [`pick_source`]: either the requested range is already available
@@ -205,11 +207,13 @@ where
     where
         R: DiskCacheRemote,
     {
-        if self.in_round == 0 {
-            HwMetric::RemoteIoRounds.bump(1);
-            self.in_round = std::mem::take(&mut self.next_round);
+        if !read.follower {
+            if self.in_round == 0 {
+                HwMetric::RemoteIoRounds.bump(1);
+                self.in_round = std::mem::take(&mut self.next_round);
+            }
+            self.in_round -= 1;
         }
-        self.in_round -= 1;
         let slice = unsafe { read_local::<R>(read.file, read.range, read.is_sequential)? };
         Ok((read.user_data, ACow::Borrowed(slice)))
     }
@@ -270,6 +274,8 @@ where
                 self.in_flight.clear();
                 self.pending.clear();
                 self.remote_pipeline.take();
+                self.in_round = 0;
+                self.next_round = 0;
                 return Err(err);
             }
         };
@@ -366,6 +372,7 @@ where
                     .find(|(_, inflight)| inflight.covers(file, &blocks_range))
                     .map(|(_, inflight)| inflight.guard.placeholder().clone());
 
+                let follower = self_placeholder.is_some();
                 let placeholder = if let Some(placeholder) = self_placeholder {
                     placeholder
                 } else {
@@ -392,8 +399,9 @@ where
                     range,
                     is_sequential: P::IS_SEQUENTIAL,
                     placeholder,
+                    follower,
                 });
-                self.next_round += 1;
+                self.next_round += usize::from(!follower);
             }
         }
         Ok(())
