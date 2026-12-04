@@ -324,7 +324,6 @@ mod tests {
     use std::str::FromStr;
 
     use ahash::AHashSet;
-    use ordered_float::OrderedFloat;
 
     use super::*;
     use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
@@ -514,12 +513,7 @@ mod tests {
 
         let with_bad_rating = Condition::Field(FieldCondition::new_range(
             JsonPath::new("rating"),
-            Range {
-                lt: None,
-                gt: None,
-                gte: None,
-                lte: Some(OrderedFloat(5.)),
-            },
+            Range::from_bounds_float(..=5.0),
         ));
 
         let query = Filter::new_must(match_red.clone());

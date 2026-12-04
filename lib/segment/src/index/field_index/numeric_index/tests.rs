@@ -341,12 +341,7 @@ fn test_numeric_index_load_from_disk(#[case] index_type: IndexType) {
 
     test_cond(
         &new_index,
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 }
@@ -440,12 +435,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
@@ -477,12 +467,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![3, 4, 6, 7, 8],
     );
 
@@ -543,12 +528,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
@@ -591,12 +571,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![3, 4, 6, 7, 8],
     );
 
@@ -863,10 +838,7 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `lte: 1.5` ⇒ `<= 1.5` ⇒ integer 1 must match, integer 2 must NOT.
     assert_eq!(
-        run(Range {
-            lte: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(..=1.5)),
         vec![0],
         "lte: 1.5 must include integer 1 and exclude 2",
     );
