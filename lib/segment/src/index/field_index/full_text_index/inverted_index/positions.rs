@@ -50,7 +50,7 @@ impl UnsizedValue for Positions {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub struct TokenPosition {
     token_id: TokenId,
     position: u32,

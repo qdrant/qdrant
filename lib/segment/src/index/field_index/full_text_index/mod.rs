@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+mod fuzzy_index;
 use std::path::PathBuf;
 
 use common::universal_io::MmapFile;
