@@ -455,21 +455,17 @@ mod tests {
         ));
         let shipped_in_february = Condition::Field(FieldCondition::new_datetime_range(
             JsonPath::new("shipped_at"),
-            Range {
-                lt: Some(DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()),
-                gt: None,
-                gte: Some(DateTimeWrapper::from_str("2020-02-01T00:00:00Z").unwrap()),
-                lte: None,
-            },
+            Range::from_bounds(
+                DateTimeWrapper::from_str("2020-02-01T00:00:00Z").unwrap()
+                    ..DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap(),
+            ),
         ));
         let shipped_in_march = Condition::Field(FieldCondition::new_datetime_range(
             JsonPath::new("shipped_at"),
-            Range {
-                lt: Some(DateTimeWrapper::from_str("2020-04-01T00:00:00Z").unwrap()),
-                gt: None,
-                gte: Some(DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()),
-                lte: None,
-            },
+            Range::from_bounds(
+                DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()
+                    ..DateTimeWrapper::from_str("2020-04-01T00:00:00Z").unwrap(),
+            ),
         ));
         let with_delivery = Condition::Field(FieldCondition::new_match(
             JsonPath::new("has_delivery"),

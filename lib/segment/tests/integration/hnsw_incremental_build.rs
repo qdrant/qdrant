@@ -12,7 +12,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use itertools::Itertools as _;
-use ordered_float::OrderedFloat;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{Rng, RngExt, SeedableRng as _};
@@ -409,12 +408,7 @@ fn filtered_recall(
             PayloadKind::Keyword => FieldCondition::new_match(key, format!("v{value}").into()),
             PayloadKind::Float => FieldCondition::new_range(
                 key,
-                Range {
-                    gte: Some(OrderedFloat(value as f64)),
-                    lt: Some(OrderedFloat(value as f64 + 1.0)),
-                    gt: None,
-                    lte: None,
-                },
+                Range::from_bounds_float(value as f64..value as f64 + 1.0),
             ),
         };
         let filter = Filter::new_must(Condition::Field(condition));

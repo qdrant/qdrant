@@ -196,44 +196,12 @@ fn test_set_empty_payload() {
 fn test_cardinality_exp(#[case] index_type: IndexType) {
     let (_temp_dir, index) = random_index(1000, 1, index_type);
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(60.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
+    cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
     let (_temp_dir, index) = random_index(1000, 2, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(60.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
+    cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
     cardinality_request(
         &index,
@@ -889,26 +857,10 @@ fn test_cond<T: NumericIndexValue + PartialOrd + Clone + 'static>(
 #[case(IndexType::RamMmap)]
 fn test_empty_cardinality(#[case] index_type: IndexType) {
     let (_temp_dir, index) = random_index(0, 1, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
 
     let (_temp_dir, index) = random_index(0, 0, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
 }
 
 /// Reopen an immutable numeric index with an id-tracker deletion bitslice and

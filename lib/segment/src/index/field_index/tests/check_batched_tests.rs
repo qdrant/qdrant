@@ -54,12 +54,7 @@ fn geo() {
 
 #[test]
 fn numeric() {
-    let range = Range {
-        lt: Some(OrderedFloat(75.0)),
-        gt: None,
-        gte: Some(OrderedFloat(25.0)),
-        lte: None,
-    };
+    let range = Range::from_bounds_float(25.0..75.0);
     check_index(
         &PayloadFieldSchema::FieldType(PayloadSchemaType::Float),
         &FieldCondition::new_range(JsonPath::new(KEY), range),
