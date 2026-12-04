@@ -15,18 +15,14 @@ use crate::index::field_index::PayloadBlockCondition;
 /// The blocks of one field hold at most this many times the points of the segment, in total.
 ///
 /// Linking a point of a block takes 0.5 to 0.8 of the time of a point of the main graph, as
-/// measured, so the blocks of one field take at most about 13 times as long as the main
+/// measured, so the blocks of one field take at most about 6 times as long as the main
 /// graph.
-///
-/// Half this budget costs much more recall than it saves time: on a text field of abstracts,
-/// filters on one token keep a recall of 0.985 with this budget and 0.93 with half of it,
-/// against 0.99 without a budget.
 ///
 /// With one value per point, a field whose blocks do not overlap holds every point once, a
 /// numeric field twice, and an integer field with both lookup and range three times: all far
 /// below the budget. Text fields and fields with many values per point can exceed it, and
 /// then filters on the blocks left out lose recall: this trades build time for it.
-const BLOCK_BUDGET_SEGMENTS: usize = 16;
+const BLOCK_BUDGET_SEGMENTS: usize = 8;
 
 /// The budget of one field, in points, in a segment of `total_vector_count` points.
 ///
