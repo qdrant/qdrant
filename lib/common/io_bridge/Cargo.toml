@@ -17,8 +17,13 @@ strum = { workspace = true }
 tokio = { workspace = true }
 aligned-vec = "0.6.4"
 log = { workspace = true }
+fs-err = { workspace = true, optional = true }
 
 [dev-dependencies]
 common = { path = "../common", features = ["testing"] }
+io_bridge = { path = ".", features = ["testing"] }
 ahash = { workspace = true }
 tempfile = { workspace = true }
+
+[features]
+testing = ["dep:fs-err"]

@@ -70,6 +70,11 @@ where
     V: VectorStorageRead,
     F: FieldIndexRead,
 {
+    #[cfg(feature = "testing")]
+    pub fn field_indexes(&self) -> &'a AHashMap<PayloadKeyType, Vec<F>> {
+        self.field_indexes
+    }
+
     /// Number of available points -- excludes soft-deleted points.
     pub fn available_point_count(&self) -> usize {
         self.id_tracker.available_point_count()
