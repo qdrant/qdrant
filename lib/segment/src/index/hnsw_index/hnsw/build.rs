@@ -30,6 +30,7 @@ mod block;
 #[cfg(feature = "remote-indexing")]
 mod block_budget;
 mod block_filter;
+mod build_pool;
 mod context;
 #[cfg(feature = "gpu")]
 mod gpu_builder;
@@ -51,6 +52,7 @@ mod remote_steps;
 mod remote_steps;
 
 use self::block_filter::BlockSkip;
+use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
@@ -181,10 +183,16 @@ impl HNSWIndex {
 
         debug!(
             "building HNSW for {total_vector_count} vectors with {} CPUs",
-            permit.num_cpus,
+            permit.full_cpus(),
         );
 
-        let pool = build_thread_pool(permit.num_cpus as usize)?;
+        // The segment holds its GPU for all of its vector indices, whichever method builds
+        // this one
+        let lending = match gpu_device {
+            Some(_) => CpuLending::Never,
+            None => CpuLending::Allowed,
+        };
+        let pool = BuildPool::for_permit(permit, stopped, lending);
 
         // `R` may be unsized, while `&mut R` is not
         let mut rng = rng;
