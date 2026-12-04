@@ -1931,7 +1931,7 @@ fn test_double_proxies() {
         outer_segments_lock,
         &outer_proxy_ids,
         outer_tmp_segment,
-        0,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -1947,7 +1947,7 @@ fn test_double_proxies() {
         holder.upgradable_read(),
         &inner_proxy_ids,
         inner_tmp_segment,
-        0,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -2726,7 +2726,7 @@ fn snapshot_all_segments_with(
     holder: &LockedSegmentHolder,
     segments_dir: &Path,
     schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
-    absorb_max_points: usize,
+    absorb_limits: TmpSegmentAbsorbLimits,
     mut operation: impl FnMut(&SegmentHolder, &RwLock<dyn SegmentEntry>) -> OperationResult<()>,
 ) -> OperationResult<()> {
     let segments_lock = holder.upgradable_read();
@@ -2746,8 +2746,16 @@ fn snapshot_all_segments_with(
         segments_lock,
         &proxy_ids,
         tmp_segment_id,
-        absorb_max_points,
+        absorb_limits,
     )
+}
+
+/// Absorb limits that move up to `max_points` points, with no indexing threshold
+fn absorb_up_to(max_points: usize) -> TmpSegmentAbsorbLimits {
+    TmpSegmentAbsorbLimits {
+        max_points,
+        indexing_threshold_kb: usize::MAX,
+    }
 }
 
 fn delete_through_proxies(
@@ -2794,7 +2802,7 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
         &holder,
         segments_dir.path(),
         schema.clone(),
-        0,
+        TmpSegmentAbsorbLimits::DISABLED,
         |segments, wrapped| {
             delete_through_proxies(segments, 100, 1.into())?;
             segments.flush_all(FlushMode::Sync, true)?;
@@ -2825,11 +2833,17 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
         fs_err::File::create(snapshot_file.path()).unwrap(),
     );
     let temp_dir = Builder::new().prefix("temp_dir").tempdir().unwrap();
-    snapshot_all_segments_with(&holder, segments_dir.path(), schema, 0, |_, wrapped| {
-        wrapped
-            .read()
-            .take_snapshot(temp_dir.path(), &tar, SnapshotFormat::Streamable, None)
-    })
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        TmpSegmentAbsorbLimits::DISABLED,
+        |_, wrapped| {
+            wrapped
+                .read()
+                .take_snapshot(temp_dir.path(), &tar, SnapshotFormat::Streamable, None)
+        },
+    )
     .unwrap();
     tar.blocking_finish().unwrap();
 
@@ -3208,9 +3222,13 @@ fn test_snapshot_absorbs_temp_segment(#[case] append_only_mutations: bool) {
     let schema =
         Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
 
-    snapshot_all_segments_with(&holder, segments_dir.path(), schema, 10, |segments, _| {
-        write_during_snapshot(segments)
-    })
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
     .unwrap();
 
     let holder = holder.read();
@@ -3244,20 +3262,26 @@ fn test_snapshot_absorb_keeps_appendable_capacity() {
     let schema =
         Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
 
-    snapshot_all_segments_with(&holder, segments_dir.path(), schema, 10, |segments, _| {
-        write_during_snapshot(segments)?;
-        let has_dependency = segments
-            .flush_dependency
-            .lock()
-            .dependencies_of(&segment_id)
-            .next()
-            .is_some();
-        assert!(
-            has_dependency,
-            "test setup must move a point out of the proxied segment"
-        );
-        Ok(())
-    })
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| {
+            write_during_snapshot(segments)?;
+            let has_dependency = segments
+                .flush_dependency
+                .lock()
+                .dependencies_of(&segment_id)
+                .next()
+                .is_some();
+            assert!(
+                has_dependency,
+                "test setup must move a point out of the proxied segment"
+            );
+            Ok(())
+        },
+    )
     .unwrap();
 
     let holder = holder.read();
@@ -3280,9 +3304,13 @@ fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
     let schema =
         Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
 
-    snapshot_all_segments_with(&holder, segments_dir.path(), schema, 1, |segments, _| {
-        write_during_snapshot(segments)
-    })
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(1),
+        |segments, _| write_during_snapshot(segments),
+    )
     .unwrap();
 
     let holder = holder.read();
@@ -3293,4 +3321,101 @@ fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
     };
     assert_ne!(tmp_segment_id, segment_id);
     assert_eq!(version, 100);
+}
+
+/// The temp segment is kept if moving its points would take the vector storage of the
+/// appendable segment to the indexing threshold of 1 KB, 64 vectors of 4 dimensions. The
+/// appendable segment counts the 5 vectors of `build_segment_1` plus `extra_points`, and the
+/// temp segment 2.
+#[rstest::rstest]
+#[case::reaches_threshold(57, 2)]
+#[case::below_threshold(56, 1)]
+fn test_snapshot_absorb_respects_indexing_threshold(
+    #[case] extra_points: u64,
+    #[case] expected_segments: usize,
+) {
+    use segment::data_types::vectors::only_default_vector;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = build_segment_1(dir.path());
+    for point_id in 1000..1000 + extra_points {
+        segment
+            .upsert_point(
+                10,
+                point_id.into(),
+                only_default_vector(&[1.0, 1.0, 1.0, 1.0]),
+            )
+            .unwrap();
+    }
+    let mut holder = SegmentHolder::default();
+    holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    let limits = TmpSegmentAbsorbLimits {
+        max_points: 10,
+        indexing_threshold_kb: 1,
+    };
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        limits,
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    assert_eq!(holder.read().len(), expected_segments);
+}
+
+/// The temp segment is kept if its points would get internal IDs at or past the deferred
+/// threshold of the appendable segment, where they would be hidden from search. The appendable
+/// segment holds 5 points, internal IDs 0 to 4, and the 2 moved points take IDs 5 and 6.
+#[rstest::rstest]
+#[case::reaches_deferred(6, 2)]
+#[case::below_deferred(7, 1)]
+fn test_snapshot_absorb_respects_deferred_threshold(
+    #[case] deferred_internal_id: u32,
+    #[case] expected_segments: usize,
+) {
+    use segment::data_types::vectors::only_default_vector;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = empty_segment_with_deferred(dir.path(), deferred_internal_id);
+    for point_id in 1..=5u64 {
+        segment
+            .upsert_point(
+                point_id,
+                point_id.into(),
+                only_default_vector(&[1.0, 0.0, 1.0, 0.0]),
+            )
+            .unwrap();
+    }
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    let holder = holder.read();
+    assert_eq!(holder.len(), expected_segments);
+    let segment = holder.get(segment_id).unwrap().get();
+    assert!(
+        !segment.read().has_deferred_points(),
+        "moved points must not become deferred",
+    );
 }

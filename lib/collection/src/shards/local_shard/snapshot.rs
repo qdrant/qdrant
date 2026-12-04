@@ -17,7 +17,7 @@ use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
 use shard::segment_holder::locked::LockedSegmentHolder;
-use shard::segment_holder::{FlushMode, SegmentHolder};
+use shard::segment_holder::{FlushMode, SegmentHolder, TmpSegmentAbsorbLimits};
 use shard::snapshots::snapshot_manifest::SnapshotManifest;
 use shard::snapshots::snapshot_utils::SnapshotUtils;
 use shard::wal::SerdeWal;
@@ -66,7 +66,7 @@ impl LocalShard {
         let shard_path = self.path.clone();
 
         let segments_path = Self::segments_path(&self.path);
-        let (segment_config, deferred_internal_id) = {
+        let (segment_config, deferred_internal_id, absorb_limits) = {
             let collection_config = self.collection_config.read().await;
             (
                 collection_config.to_base_segment_config(),
@@ -76,13 +76,17 @@ impl LocalShard {
                         .optimizer_config
                         .get_deferred_points_threshold_bytes(),
                 ),
+                TmpSegmentAbsorbLimits {
+                    max_points: self.shared_storage_config.temp_segment_absorb_max_points,
+                    indexing_threshold_kb: collection_config
+                        .optimizer_config
+                        .get_indexing_threshold_kb(),
+                },
             )
         };
 
         let applied_seq_handler = self.applied_seq_handler.clone();
         let applied_seq_path = applied_seq_handler.path().to_path_buf();
-
-        let absorb_max_points = self.shared_storage_config.temp_segment_absorb_max_points;
 
         let tar = tar.clone();
         let temp_path = temp_path.to_path_buf();
@@ -175,7 +179,7 @@ impl LocalShard {
                     format,
                     manifest.as_ref(),
                     Some(&applied_seq_handler),
-                    absorb_max_points,
+                    absorb_limits,
                 )?;
 
                 // Staging delay: widen the window between snapshotting the segments and archiving
@@ -356,7 +360,7 @@ impl LocalShard {
 ///
 /// Shortcuts at the first failing segment snapshot.
 ///
-/// See [`SegmentHolder::unproxy_all_segments`] for `absorb_max_points`.
+/// See [`SegmentHolder::unproxy_all_segments`] for `absorb_limits`.
 #[expect(clippy::too_many_arguments)]
 pub fn snapshot_all_segments(
     segments: LockedSegmentHolder,
@@ -369,7 +373,7 @@ pub fn snapshot_all_segments(
     format: SnapshotFormat,
     manifest: Option<&SnapshotManifest>,
     applied_seq_handler: Option<&AppliedSeqHandler>,
-    absorb_max_points: usize,
+    absorb_limits: TmpSegmentAbsorbLimits,
 ) -> OperationResult<()> {
     // Snapshotting may take long-running read locks on segments blocking incoming writes, do
     // this through proxied segments to allow writes to continue.
@@ -386,7 +390,7 @@ pub fn snapshot_all_segments(
         segment_config,
         payload_index_schema,
         deferred_internal_id,
-        absorb_max_points,
+        absorb_limits,
         |segment| {
             let read_segment = segment.read();
             let request_segment_manifest = if let Some(manifest) = manifest {
@@ -426,8 +430,8 @@ pub fn snapshot_all_segments(
 ///
 /// As part of this process, a new segment is created. All proxies direct their writes to this
 /// segment. The segment is added to the collection if it has any operations, otherwise it is
-/// deleted when all segments are unproxied again. If it holds at most `absorb_max_points`
-/// points, they are moved into another appendable segment instead, and it is deleted as well.
+/// deleted when all segments are unproxied again. If it fits within `absorb_limits`, its points
+/// are moved into another appendable segment instead, and it is deleted as well.
 ///
 /// It is recommended to provide collection parameters. The segment configuration will be
 /// sourced from it.
@@ -441,7 +445,7 @@ pub fn proxy_all_segments_and_apply<F>(
     segment_config: Option<SegmentConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     deferred_internal_id: Option<PointOffsetType>,
-    absorb_max_points: usize,
+    absorb_limits: TmpSegmentAbsorbLimits,
     mut operation: F,
 ) -> OperationResult<()>
 where
@@ -528,7 +532,7 @@ where
         segments_lock,
         &remaining_proxy_ids,
         tmp_segment_id,
-        absorb_max_points,
+        absorb_limits,
     )?;
 
     result
