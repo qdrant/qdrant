@@ -404,4 +404,37 @@ mod tests {
         assert!(check_resharding_destination(3, 0, None, Some(ReshardingDirection::Down)).is_err());
         assert!(check_resharding_destination(3, 0, None, None).is_err());
     }
+
+    #[test]
+    fn validate_resharding_transfer_into_missing_replica() {
+        let transfer = transfer(
+            1,
+            Some(0),
+            1,
+            2,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+        let all_peers = HashSet::from([1, 2]);
+        let source_replicas = HashMap::from([(1, ReplicaState::Active)]);
+        // Peer 2 has no replica of destination shard 0
+        let destination_replicas = HashMap::from([(1, ReplicaState::Active)]);
+
+        let validate = |direction| {
+            validate_transfer(
+                &transfer,
+                &all_peers,
+                Some(&source_replicas),
+                Some(&destination_replicas),
+                &HashSet::new(),
+                &ShardKeyMapping::default(),
+                Some(direction),
+            )
+        };
+
+        assert!(validate(ReshardingDirection::Up).is_ok());
+        assert!(matches!(
+            validate(ReshardingDirection::Down),
+            Err(CollectionError::BadRequest { .. }),
+        ));
+    }
 }
