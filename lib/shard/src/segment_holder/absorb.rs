@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use common::ambient;
+use common::reason::reason;
 use common::types::DeferredBehavior;
 use parking_lot::RwLock;
 use segment::common::operation_error::{OperationError, OperationResult};
@@ -67,6 +69,10 @@ impl SegmentHolder {
         tmp_segment_id: SegmentId,
         max_points: usize,
     ) -> OperationResult<bool> {
+        let _scope = ambient::unmeasured_guard(reason(
+            "Moving points of a temp segment is an internal operation, not part of any request",
+        ));
+
         let Some(LockedSegment::Original(tmp_segment)) = self.get(tmp_segment_id).cloned() else {
             return Ok(false);
         };
