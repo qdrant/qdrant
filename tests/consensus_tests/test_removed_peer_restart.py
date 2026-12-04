@@ -13,6 +13,9 @@ def test_force_removed_peer_restart_keeps_raft_stable(tmp_path: pathlib.Path):
     """A peer force-removed while down and then restarted on its old storage must not disturb the cluster:
     the remaining peers keep their leader and Raft term."""
     peer_api_uris, peer_dirs, bootstrap_uri = start_cluster(tmp_path, N_PEERS)
+    # Raft drops a conf change proposed while the promotion to voter is still unapplied.
+    wait_for(all_peers_are_voters, peer_api_uris)
+    wait_for_same_applied_commit(peer_api_uris)
     removed_id = get_cluster_info(peer_api_uris[-1])["peer_id"]
 
     down = processes.pop()
