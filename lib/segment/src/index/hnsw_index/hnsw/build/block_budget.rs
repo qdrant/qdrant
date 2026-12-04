@@ -5,10 +5,6 @@
 //! frequent token, and a field with many values per point has a block for every frequent
 //! value, so the blocks of one field can hold dozens of times the points of the segment, and
 //! take dozens of times longer to link than the main graph.
-//!
-//! Only remote builds have a budget: the shared indexer needs a build whose cost follows from
-//! the size of the segment. A local build links every block, and keeps the recall of the
-//! filters on them.
 
 use std::fmt::Display;
 
@@ -19,14 +15,18 @@ use crate::index::field_index::PayloadBlockCondition;
 /// The blocks of one field hold at most this many times the points of the segment, in total.
 ///
 /// Linking a point of a block takes 0.5 to 0.8 of the time of a point of the main graph, as
-/// measured, so the blocks of one field take at most about 6 times as long as the main
+/// measured, so the blocks of one field take at most about 13 times as long as the main
 /// graph.
+///
+/// Half this budget costs much more recall than it saves time: on a text field of abstracts,
+/// filters on one token keep a recall of 0.985 with this budget and 0.93 with half of it,
+/// against 0.99 without a budget.
 ///
 /// With one value per point, a field whose blocks do not overlap holds every point once, a
 /// numeric field twice, and an integer field with both lookup and range three times: all far
 /// below the budget. Text fields and fields with many values per point can exceed it, and
 /// then filters on the blocks left out lose recall: this trades build time for it.
-const BLOCK_BUDGET_SEGMENTS: usize = 8;
+const BLOCK_BUDGET_SEGMENTS: usize = 16;
 
 /// The budget of one field, in points, in a segment of `total_vector_count` points.
 ///
@@ -76,9 +76,9 @@ impl OverBudget {
 /// is then not linked, being mostly deleted or connected already, still counts.
 ///
 /// `fits` must be a size limit. A looser limit then keeps the same blocks among those under a
-/// stricter one, because larger blocks take budget only after all smaller ones: core selects
-/// with a looser limit than the indexer applies, and the blocks linked are those the exact
-/// limit would have selected.
+/// stricter one, because larger blocks take budget only after all smaller ones: a remote
+/// build, which selects with a looser limit than the indexer applies, links the same blocks
+/// as a local one.
 #[must_use = "the blocks left out should be logged"]
 pub(super) fn retain_within_budget(
     blocks: &mut Vec<PayloadBlockCondition>,
