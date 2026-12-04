@@ -83,6 +83,12 @@ fn main() {
             search_pass(&segment, threads, params, filtered);
             let warm = median(3, || search_pass(&segment, threads, params, filtered));
             report(name, "warm", threads, warm);
+
+            // Populated: vectors, index and quantized vectors resident
+            populate(&segment);
+            search_pass(&segment, threads, params, filtered);
+            let populated = median(3, || search_pass(&segment, threads, params, filtered));
+            report(name, "populated", threads, populated);
         }
     }
 }
@@ -153,6 +159,17 @@ fn random_id_filter(rng: &mut SmallRng) -> Filter {
         .map(|_| PointIdType::from(rng.random_range(0..POINTS as u64)))
         .collect();
     Filter::new_must(Condition::HasId(HasIdCondition::from(ids)))
+}
+
+/// Populate what a `Memory::Cold` segment leaves on disk.
+fn populate(segment: &Segment) {
+    for vector_data in segment.vector_data.values() {
+        vector_data.vector_storage.borrow().populate().unwrap();
+        vector_data.vector_index.borrow().populate().unwrap();
+        if let Some(quantized) = vector_data.quantized_vectors.borrow().as_ref() {
+            quantized.populate().unwrap();
+        }
+    }
 }
 
 /// Load the segment at `path` with nothing of it in the page cache.
