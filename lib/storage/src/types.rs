@@ -73,7 +73,7 @@ pub struct PerformanceConfig {
     /// at most this many points when the snapshot is done, they are moved into an existing
     /// appendable segment and the temporary segment is removed, unless that would take the
     /// appendable segment to the indexing threshold. Otherwise it is kept as a regular segment.
-    /// `0` always keeps it. Unset uses the default of 1000.
+    /// `0` always keeps it. Unset uses the default of 512.
     ///
     /// The shard blocks reads and writes while the points are moved, so keep this small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
