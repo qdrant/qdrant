@@ -722,6 +722,7 @@ mod tests {
         let token = handle.token();
         assert_eq!(Arc::strong_count(&storage), 2);
 
+        REMOTE_INDEXING_TASKS.check_token(&token).unwrap();
         let description = REMOTE_INDEXING_TASKS.get_task(&token).unwrap();
         assert_eq!(description.task_id, handle.task_id());
         let (vectors, next) = REMOTE_INDEXING_TASKS.read_vectors(&token, 0, 100).unwrap();
@@ -739,6 +740,10 @@ mod tests {
         // Unknown tokens learn nothing
         let other = TaskToken::random();
         assert!(matches!(
+            REMOTE_INDEXING_TASKS.check_token(&other),
+            Err(RemoteTaskError::PermissionDenied)
+        ));
+        assert!(matches!(
             REMOTE_INDEXING_TASKS.get_task(&other),
             Err(RemoteTaskError::PermissionDenied)
         ));
@@ -750,6 +755,7 @@ mod tests {
         // Core gives up: heartbeat says CANCEL, everything else is denied, storage released
         drop(handle);
         assert_eq!(Arc::strong_count(&storage), 1);
+        REMOTE_INDEXING_TASKS.check_token(&token).unwrap();
         assert_eq!(
             REMOTE_INDEXING_TASKS
                 .heartbeat(&token, TaskProgress::default())
