@@ -545,63 +545,76 @@ pub(super) unsafe fn fold_4bit_blocked_avx512(
 }
 
 /// [`super::score_4bit_blocked`] on AVX-512, one accumulator per half of a block, so that
-/// consecutive `vpdpwssd` don't wait for each other.
+/// consecutive `vpdpwssd` don't wait for each other. With `NORM`, also `Σ q(codes)²`.
 ///
 /// # Safety
 ///
 /// The CPU must support AVX-512 BW and VNNI; `codes`, `query` and the factors must cover the
 /// factors' blocks.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-pub(super) unsafe fn score_4bit_blocked_avx512(
+pub(super) unsafe fn score_4bit_blocked_avx512<const NORM: bool>(
     query: &[i16],
     factors: &BlockedFactors,
     codes: &[u8],
-) -> i64 {
+) -> [i64; 2] {
     use core::arch::x86_64::*;
     unsafe {
         let codebook = _mm512_loadu_si512(SIGNED_CODEBOOK_WORDS.as_ptr().cast());
         let mut acc = [_mm512_setzero_si512(); 2];
+        let mut norm = [_mm512_setzero_si512(); 2];
         for block in 0..factors.layout.blocks() {
             let codes = unpack_blocked_avx512(codebook, codes, block);
             for (part, code) in codes.into_iter().enumerate() {
                 let position = (2 * block + part) * LANES_512;
                 let folded = _mm512_mulhrs_epi16(code, load_i16_512(&factors.factors, position));
                 acc[part] = _mm512_dpwssd_epi32(acc[part], load_i16_512(query, position), folded);
+                if NORM {
+                    norm[part] = _mm512_dpwssd_epi32(norm[part], folded, folded);
+                }
             }
         }
-        reduce_512(&acc)
+        [reduce_512(&acc), if NORM { reduce_512(&norm) } else { 0 }]
     }
 }
 
-/// [`super::score_4bit_internal_blocked`] on AVX-512.
+/// [`super::score_4bit_internal_blocked`] on AVX-512. With `NORMS`, also `Σ q(a)²` and
+/// `Σ q(b)²`.
 ///
 /// # Safety
 ///
 /// The CPU must support AVX-512 BW and VNNI; `a`, `b` and the factors must cover the factors'
 /// blocks.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-pub(super) unsafe fn score_4bit_internal_blocked_avx512(
+pub(super) unsafe fn score_4bit_internal_blocked_avx512<const NORMS: bool>(
     factors: &BlockedFactors,
     a: &[u8],
     b: &[u8],
-) -> i64 {
+) -> [i64; 3] {
     use core::arch::x86_64::*;
     unsafe {
         let codebook = _mm512_loadu_si512(SIGNED_CODEBOOK_WORDS.as_ptr().cast());
         let mut acc = [_mm512_setzero_si512(); 2];
+        let mut norm_a = [_mm512_setzero_si512(); 2];
+        let mut norm_b = [_mm512_setzero_si512(); 2];
         for block in 0..factors.layout.blocks() {
             let codes_a = unpack_blocked_avx512(codebook, a, block);
             let codes_b = unpack_blocked_avx512(codebook, b, block);
             for part in 0..2 {
                 let factor = load_i16_512(&factors.factors, (2 * block + part) * LANES_512);
-                acc[part] = _mm512_dpwssd_epi32(
-                    acc[part],
-                    _mm512_mulhrs_epi16(codes_a[part], factor),
-                    _mm512_mulhrs_epi16(codes_b[part], factor),
-                );
+                let folded_a = _mm512_mulhrs_epi16(codes_a[part], factor);
+                let folded_b = _mm512_mulhrs_epi16(codes_b[part], factor);
+                acc[part] = _mm512_dpwssd_epi32(acc[part], folded_a, folded_b);
+                if NORMS {
+                    norm_a[part] = _mm512_dpwssd_epi32(norm_a[part], folded_a, folded_a);
+                    norm_b[part] = _mm512_dpwssd_epi32(norm_b[part], folded_b, folded_b);
+                }
             }
         }
-        reduce_512(&acc)
+        if NORMS {
+            [reduce_512(&acc), reduce_512(&norm_a), reduce_512(&norm_b)]
+        } else {
+            [reduce_512(&acc), 0, 0]
+        }
     }
 }
 
@@ -692,21 +705,22 @@ pub(super) unsafe fn fold_4bit_blocked_avx2(
     }
 }
 
-/// [`super::score_4bit_blocked`] on AVX2.
+/// [`super::score_4bit_blocked`] on AVX2. With `NORM`, also `Σ q(codes)²`.
 ///
 /// # Safety
 ///
 /// The CPU must support AVX2; `codes`, `query` and the factors must cover the factors' blocks.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn score_4bit_blocked_avx2(
+pub(super) unsafe fn score_4bit_blocked_avx2<const NORM: bool>(
     query: &[i16],
     factors: &BlockedFactors,
     codes: &[u8],
-) -> i64 {
+) -> [i64; 2] {
     use core::arch::x86_64::*;
     unsafe {
         let codebook = signed_codebook_avx2();
         let mut acc = [_mm256_setzero_si256(); 2];
+        let mut norm = [_mm256_setzero_si256(); 2];
         for block in 0..factors.layout.blocks() {
             let codes = unpack_blocked_avx2(codebook, codes, block);
             for (part, code) in codes.into_iter().enumerate() {
@@ -714,40 +728,56 @@ pub(super) unsafe fn score_4bit_blocked_avx2(
                 let folded = _mm256_mulhrs_epi16(code, load_i16_256(&factors.factors, position));
                 let products = _mm256_madd_epi16(load_i16_256(query, position), folded);
                 acc[part % 2] = _mm256_add_epi32(acc[part % 2], products);
+                if NORM {
+                    let squares = _mm256_madd_epi16(folded, folded);
+                    norm[part % 2] = _mm256_add_epi32(norm[part % 2], squares);
+                }
             }
         }
-        reduce_256(&acc)
+        [reduce_256(&acc), if NORM { reduce_256(&norm) } else { 0 }]
     }
 }
 
-/// [`super::score_4bit_internal_blocked`] on AVX2.
+/// [`super::score_4bit_internal_blocked`] on AVX2. With `NORMS`, also `Σ q(a)²` and
+/// `Σ q(b)²`.
 ///
 /// # Safety
 ///
 /// The CPU must support AVX2; `a`, `b` and the factors must cover the factors' blocks.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn score_4bit_internal_blocked_avx2(
+pub(super) unsafe fn score_4bit_internal_blocked_avx2<const NORMS: bool>(
     factors: &BlockedFactors,
     a: &[u8],
     b: &[u8],
-) -> i64 {
+) -> [i64; 3] {
     use core::arch::x86_64::*;
     unsafe {
         let codebook = signed_codebook_avx2();
         let mut acc = [_mm256_setzero_si256(); 2];
+        let mut norm_a = [_mm256_setzero_si256(); 2];
+        let mut norm_b = [_mm256_setzero_si256(); 2];
         for block in 0..factors.layout.blocks() {
             let codes_a = unpack_blocked_avx2(codebook, a, block);
             let codes_b = unpack_blocked_avx2(codebook, b, block);
             for part in 0..4 {
                 let factor = load_i16_256(&factors.factors, (4 * block + part) * LANES_256);
-                let products = _mm256_madd_epi16(
-                    _mm256_mulhrs_epi16(codes_a[part], factor),
-                    _mm256_mulhrs_epi16(codes_b[part], factor),
-                );
+                let folded_a = _mm256_mulhrs_epi16(codes_a[part], factor);
+                let folded_b = _mm256_mulhrs_epi16(codes_b[part], factor);
+                let products = _mm256_madd_epi16(folded_a, folded_b);
                 acc[part % 2] = _mm256_add_epi32(acc[part % 2], products);
+                if NORMS {
+                    let squares_a = _mm256_madd_epi16(folded_a, folded_a);
+                    let squares_b = _mm256_madd_epi16(folded_b, folded_b);
+                    norm_a[part % 2] = _mm256_add_epi32(norm_a[part % 2], squares_a);
+                    norm_b[part % 2] = _mm256_add_epi32(norm_b[part % 2], squares_b);
+                }
             }
         }
-        reduce_256(&acc)
+        if NORMS {
+            [reduce_256(&acc), reduce_256(&norm_a), reduce_256(&norm_b)]
+        } else {
+            [reduce_256(&acc), 0, 0]
+        }
     }
 }
 

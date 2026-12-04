@@ -277,49 +277,53 @@ pub(super) unsafe fn fold_2bit_blocked(factors: &BlockedFactors, codes: &[u8], v
 }
 
 /// `Σ query · q(codes)` over the whole blocks of the 2-bit `codes`, with `query` folded in block
-/// order: the kernels of [`super::FoldedQuery::score`].
+/// order, and with `NORM` also `Σ q(codes)²`, else 0: the kernels of
+/// [`super::FoldedQuery::score`].
 ///
 /// # Safety
 ///
 /// `query` and `codes` must cover the whole blocks of `factors`.
-pub(super) unsafe fn score_2bit_blocked(
+pub(super) unsafe fn score_2bit_blocked<const NORM: bool>(
     query: &[i16],
     factors: &BlockedFactors,
     codes: &[u8],
-) -> i64 {
+) -> [i64; 2] {
     // SAFETY: `factors` hold a backend this CPU runs; the caller covers the blocks
     unsafe {
         match factors.backend {
             #[cfg(target_arch = "x86_64")]
-            BlockedBackend::Avx512 => x64::score_2bit_blocked_avx512(query, factors, codes),
+            BlockedBackend::Avx512 => x64::score_2bit_blocked_avx512::<NORM>(query, factors, codes),
             #[cfg(target_arch = "x86_64")]
-            BlockedBackend::Avx2 => x64::score_2bit_blocked_avx2(query, factors, codes),
+            BlockedBackend::Avx2 => x64::score_2bit_blocked_avx2::<NORM>(query, factors, codes),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            BlockedBackend::Neon => arm::score_2bit_blocked_neon(query, factors, codes),
+            BlockedBackend::Neon => arm::score_2bit_blocked_neon::<NORM>(query, factors, codes),
         }
     }
 }
 
 /// `Σ q(a) · q(b)` over the whole blocks of the 2-bit `a` and `b`, both folded per pair, in block
-/// order: the kernels of [`super::BlockedFactors::score_symmetric`].
+/// order, and with `NORMS` also `Σ q(a)²` and `Σ q(b)²`, else 0: the kernels of
+/// [`super::BlockedFactors::score_symmetric`].
 ///
 /// # Safety
 ///
 /// `a` and `b` must cover the whole blocks of `factors`.
-pub(super) unsafe fn score_2bit_internal_blocked(
+pub(super) unsafe fn score_2bit_internal_blocked<const NORMS: bool>(
     factors: &BlockedFactors,
     a: &[u8],
     b: &[u8],
-) -> i64 {
+) -> [i64; 3] {
     // SAFETY: `factors` hold a backend this CPU runs; the caller covers the blocks
     unsafe {
         match factors.backend {
             #[cfg(target_arch = "x86_64")]
-            BlockedBackend::Avx512 => x64::score_2bit_internal_blocked_avx512(factors, a, b),
+            BlockedBackend::Avx512 => {
+                x64::score_2bit_internal_blocked_avx512::<NORMS>(factors, a, b)
+            }
             #[cfg(target_arch = "x86_64")]
-            BlockedBackend::Avx2 => x64::score_2bit_internal_blocked_avx2(factors, a, b),
+            BlockedBackend::Avx2 => x64::score_2bit_internal_blocked_avx2::<NORMS>(factors, a, b),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            BlockedBackend::Neon => arm::score_2bit_internal_blocked_neon(factors, a, b),
+            BlockedBackend::Neon => arm::score_2bit_internal_blocked_neon::<NORMS>(factors, a, b),
         }
     }
 }
