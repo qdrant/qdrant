@@ -1,11 +1,12 @@
 //! The prepared read request: built once from the CLI, run on every (re)load, rendered as rows.
 
 use anyhow::{Context, Result, anyhow, bail};
+use edge::external::ordered_float::OrderedFloat;
 use edge::{
-    Bm25Params, CountRequest, DEFAULT_VECTOR_NAME, EdgeShardRead, FacetRequest, FacetValue,
-    IdfCorpusParams, IdfParams, JsonPath, LoadProfile, NamedQuery, OrderByInterface, PointId,
-    QueryEnum, QueryRequest, Record, ScoredPoint, ScrollRequest, SearchParams, SearchRequest,
-    TextQueryBuilder, TextQueryScoring, VectorInternal, WithPayloadInterface,
+    AcornSearchParams, Bm25Params, CountRequest, DEFAULT_VECTOR_NAME, EdgeShardRead, FacetRequest,
+    FacetValue, IdfCorpusParams, IdfParams, JsonPath, LoadProfile, NamedQuery, OrderByInterface,
+    PointId, QueryEnum, QueryRequest, Record, ScoredPoint, ScrollRequest, SearchParams,
+    SearchRequest, TextQueryBuilder, TextQueryScoring, VectorInternal, WithPayloadInterface,
 };
 
 use crate::cli::Command;
@@ -104,10 +105,17 @@ impl PreparedRequest {
                     using: args.using.clone(),
                 });
 
-                let params = (args.hnsw_ef.is_some() || args.exact).then(|| SearchParams {
-                    hnsw_ef: args.hnsw_ef,
-                    exact: args.exact,
-                    ..Default::default()
+                let acorn = acorn_params(args.acorn, args.acorn_max_selectivity)?;
+                let params = (args.hnsw_ef.is_some() || args.exact || acorn.is_some()).then(|| {
+                    SearchParams {
+                        hnsw_ef: args.hnsw_ef,
+                        exact: args.exact,
+                        quantization: None,
+                        indexed_only: false,
+                        acorn,
+                        idf: None,
+                        max_sparse_dims: None,
+                    }
                 });
 
                 Ok(Self::Search(SearchRequest {
@@ -396,4 +404,21 @@ fn facet_value_json(value: &FacetValue) -> serde_json::Value {
             serde_json::Value::String(edge::external::uuid::Uuid::from_u128(*u).to_string())
         }
     }
+}
+
+fn acorn_params(enable: bool, max_selectivity: Option<f64>) -> Result<Option<AcornSearchParams>> {
+    if !enable {
+        return Ok(None);
+    }
+    let max_selectivity = match max_selectivity {
+        Some(value) if !(0.0..=1.0).contains(&value) => {
+            bail!("--acorn-max-selectivity must be within 0.0..=1.0 (got {value})")
+        }
+        Some(value) => Some(OrderedFloat(value)),
+        None => None,
+    };
+    Ok(Some(AcornSearchParams {
+        enable: true,
+        max_selectivity,
+    }))
 }
