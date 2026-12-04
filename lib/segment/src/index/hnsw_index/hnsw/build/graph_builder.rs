@@ -5,6 +5,7 @@ use rand::Rng;
 use rayon::ThreadPool;
 
 use super::block_filter::BlockSkip;
+use super::build_vectors::FallbackBuildVectors;
 use super::context::GraphBuildContext;
 #[cfg(feature = "gpu")]
 use super::gpu_builder::{GpuBuilder, GpuState};
@@ -71,6 +72,9 @@ pub(super) struct GraphBuildOptions<'a> {
     /// The algorithm of the main graph, where it applies. A remote build sends it to the
     /// indexer, which builds with it.
     pub main_graph: MainGraphAlgorithm,
+    /// For a remote build that falls back: how to build from the build vectors, as a local
+    /// build would have. `None` on the indexer, which never falls back.
+    pub fallback_build_vectors: Option<FallbackBuildVectors<'a>>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -105,6 +109,7 @@ impl<'a> GraphBuilder<'a> {
             payload_indexes,
             remote,
             main_graph,
+            fallback_build_vectors,
         } = options;
         let has_payload_blocks = payload_indexes > 0;
 
@@ -129,6 +134,7 @@ impl<'a> GraphBuilder<'a> {
                     remote,
                     payload_indexes,
                     main_graph,
+                    fallback_build_vectors,
                 ));
             }
         }
@@ -153,7 +159,7 @@ impl<'a> GraphBuilder<'a> {
     /// The method `select` picks without a GPU: healing if there is an old graph worth
     /// healing, otherwise PiPNN if `main_graph` asks for it and it applies, HNSW if not.
     /// `local` has the levels of `old_index`.
-    fn without_gpu(
+    pub(super) fn without_gpu(
         local: LocalBuilder<'a>,
         old_index: Option<&'a OldIndex<'a>>,
         main_graph: MainGraphAlgorithm,
@@ -168,6 +174,21 @@ impl<'a> GraphBuilder<'a> {
                 }
             }
             (None, MainGraphAlgorithm::Hnsw) => Self::Hnsw(HnswBuilder(local)),
+        }
+    }
+
+    /// The state an HNSW or PiPNN method builds on, to select a method for it again, e.g. with
+    /// other vectors. `Err` with the method itself for the methods that hold more than that.
+    #[cfg(feature = "remote-indexing")]
+    pub(super) fn into_local(self) -> Result<LocalBuilder<'a>, Box<Self>> {
+        match self {
+            GraphBuilder::Hnsw(HnswBuilder(local)) => Ok(local),
+            GraphBuilder::Pipnn(builder) => Ok(builder.local),
+            other @ GraphBuilder::Healing(_) => Err(Box::new(other)),
+            #[cfg(feature = "gpu")]
+            other @ GraphBuilder::Gpu(_) => Err(Box::new(other)),
+            #[cfg(feature = "remote-indexing")]
+            other @ GraphBuilder::Remote(_) => Err(Box::new(other)),
         }
     }
 
@@ -239,7 +260,7 @@ impl<'a> GraphBuilder<'a> {
             #[cfg(feature = "gpu")]
             GraphBuilder::Gpu(builder) => builder.cpu.local(),
             #[cfg(feature = "remote-indexing")]
-            GraphBuilder::Remote(builder) => builder.cpu.local(),
+            GraphBuilder::Remote(builder) => builder.cpu().local(),
         }
     }
 }

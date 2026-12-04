@@ -1,6 +1,6 @@
 use std::ops::Deref as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use common::bitvec::BitSlice;
@@ -50,7 +50,7 @@ mod remote_steps;
 mod remote_steps;
 
 use self::block_filter::BlockSkip;
-use self::build_vectors::{BuildDatatype, BuildVectors};
+use self::build_vectors::{BuildDatatype, BuildVectors, FallbackBuildVectors};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
@@ -150,6 +150,7 @@ impl HNSWIndex {
             &vector_storage_ref,
             &quantized_vectors,
             quantized_vectors_ref.as_ref(),
+            build_datatype,
             &progress,
         );
 
@@ -169,9 +170,10 @@ impl HNSWIndex {
             .max_by_key(|old_index| old_index.valid_points)
             .map(|old_index| old_index.reuse(total_vector_count));
 
-        // Remote and GPU builds use the segment's own vectors, and so does healing: it keeps most
-        // of an old graph and must not encode every vector for the points it inserts. A build
-        // that links nothing needs no vectors at all.
+        // GPU builds use the segment's own vectors, and so does healing: it keeps most of an old
+        // graph and must not encode every vector for the points it inserts. A build that links
+        // nothing needs no vectors at all. A remote build encodes Turbo8 codes as the indexer
+        // reads them, and prepares the build vectors only if it falls back.
         let prepare_build_vectors = remote.is_none()
             && gpu_device.is_none()
             && old_index.is_none()
@@ -212,6 +214,8 @@ impl HNSWIndex {
         );
 
         let pool = build_thread_pool(permit.num_cpus as usize)?;
+        // The build vectors of a remote build that falls back, prepared by the remote builder
+        let fallback_build_vectors = OnceLock::new();
 
         // `R` may be unsized, while `&mut R` is not
         let mut rng = rng;
@@ -230,6 +234,14 @@ impl HNSWIndex {
                     hnsw_config.indexing_algorithm(),
                     hnsw_config.indexing_effort(),
                 ),
+                fallback_build_vectors: Some(FallbackBuildVectors {
+                    slot: &fallback_build_vectors,
+                    build_datatype,
+                    index_path: path,
+                    vector_storage: &vector_storage_ref,
+                    quantized: quantized_vectors_ref.as_ref(),
+                    max_threads: permit.num_cpus as usize,
+                }),
             },
         )?;
 
@@ -314,6 +326,7 @@ impl HNSWIndex {
         drop(old_index);
         // Deletes the temporary vectors the graph was built from
         drop(build_vectors);
+        drop(fallback_build_vectors);
 
         config.indexed_vector_count.replace(indexed_vectors);
 
@@ -358,7 +371,7 @@ impl HNSWIndex {
 
 /// Rayon pool for graph construction. On Linux its threads run at low priority so they
 /// interfere less with serving traffic.
-fn build_thread_pool(num_threads: usize) -> OperationResult<ThreadPool> {
+pub(crate) fn build_thread_pool(num_threads: usize) -> OperationResult<ThreadPool> {
     let pool = rayon::ThreadPoolBuilder::new()
         .thread_name(|idx| format!("hnsw-build-{idx}"))
         .num_threads(num_threads)

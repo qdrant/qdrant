@@ -22,6 +22,8 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 mod build;
 #[cfg(feature = "remote-indexing")]
+pub(crate) use build::build_thread_pool;
+#[cfg(feature = "remote-indexing")]
 pub(crate) use build::remote_executor::build_requested_graph;
 mod old_index;
 pub mod read_only;

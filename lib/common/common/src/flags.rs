@@ -109,7 +109,8 @@ pub struct FeatureFlags {
     /// Turbo8 copy of the vectors: both the main graph (HNSW or PiPNN) and the payload blocks.
     /// The copy is written to disk next to the segment, about a quarter of the vectors' size,
     /// and deleted after the build. Searches always score the original vectors. Not used for
-    /// Manhattan distance, GPU builds, or builds that heal an old graph. Only changes how graphs
+    /// Manhattan distance, GPU builds, or builds that heal an old graph. Builds on a remote
+    /// indexer are sent Turbo8 codes instead of the float32 vectors. Only changes how graphs
     /// are built: the resulting graph has the same format either way.
     ///
     /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the

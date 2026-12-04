@@ -157,10 +157,20 @@ fn build_m(
     m: usize,
     payload_m: Option<usize>,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
-    build_healing(segment, permit, stopped, rng, m, payload_m, &[])
+    build_healing(
+        segment,
+        permit,
+        stopped,
+        rng,
+        m,
+        payload_m,
+        &[],
+        FeatureFlags::default(),
+    )
 }
 
-/// Like [`build_m`], with the graphs of `old_indices` to heal.
+/// Like [`build_m`], with the graphs of `old_indices` to heal, with `feature_flags`.
+#[allow(clippy::too_many_arguments)]
 fn build_healing(
     segment: &Segment,
     permit: Arc<ResourcePermit>,
@@ -169,6 +179,7 @@ fn build_healing(
     m: usize,
     payload_m: Option<usize>,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
+    feature_flags: FeatureFlags,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let data = &segment.vector_data[DEFAULT_VECTOR_NAME];
@@ -199,7 +210,7 @@ fn build_healing(
             rng,
             stopped,
             hnsw_global_config: &HnswGlobalConfig::default(),
-            feature_flags: FeatureFlags::default(),
+            feature_flags,
             inline_vectors: false,
             progress: ProgressTracker::new_for_test(),
         },
@@ -213,9 +224,21 @@ fn build_with(
     stopped: &AtomicBool,
     rng: &mut StdRng,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
+    build_with_flags(indexer, segment, stopped, rng, FeatureFlags::default())
+}
+
+/// Like [`build_with`], with `feature_flags`.
+fn build_with_flags(
+    indexer: &Arc<LoopbackIndexer>,
+    segment: &Segment,
+    stopped: &AtomicBool,
+    rng: &mut StdRng,
+    feature_flags: FeatureFlags,
+) -> OperationResult<(TempDir, HNSWIndex)> {
     let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
     with_thread_remote_indexer(dyn_indexer, || {
-        build(segment, Arc::new(ResourcePermit::dummy(2)), stopped, rng)
+        let permit = Arc::new(ResourcePermit::dummy(2));
+        build_healing(segment, permit, stopped, rng, 16, None, &[], feature_flags)
     })
 }
 
@@ -461,6 +484,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
             16,
             None,
             &old_indices,
+            FeatureFlags::default(),
         )
     })
     .unwrap();
@@ -606,11 +630,12 @@ fn heartbeats_keep_a_slow_task_alive() {
     );
 }
 
-/// Local and remote build of the same segment: the remote one must be as good, and must
-/// have read `expected_bytes` (within 10%).
+/// Local and remote build of the same segment, both with `feature_flags`: the remote one must
+/// be as good, and must have read `expected_bytes` (within 10%).
 fn check_remote_matches_local(
     datatype: Option<VectorStorageDatatype>,
     quantization: Option<QuantizationConfig>,
+    feature_flags: FeatureFlags,
     expected_bytes: usize,
 ) {
     let _scope = ambient::test_guard();
@@ -618,11 +643,15 @@ fn check_remote_matches_local(
     let (_dir, segment) = segment_with(&mut rng, datatype, quantization);
     let stopped = AtomicBool::new(false);
 
-    let (_local_dir, local) = build(
+    let (_local_dir, local) = build_healing(
         &segment,
         Arc::new(ResourcePermit::dummy(2)),
         &stopped,
         &mut rng,
+        16,
+        None,
+        &[],
+        feature_flags,
     )
     .unwrap();
     let local_accuracy = accuracy(&segment, &local, &mut StdRng::seed_from_u64(1));
@@ -631,7 +660,8 @@ fn check_remote_matches_local(
         config(OnFailure::Local, Duration::from_secs(10)),
         vec![LoopbackBehavior::Build],
     ));
-    let (_remote_dir, remote) = build_with(&indexer, &segment, &stopped, &mut rng).unwrap();
+    let (_remote_dir, remote) =
+        build_with_flags(&indexer, &segment, &stopped, &mut rng, feature_flags).unwrap();
     assert_eq!(
         indexer.wait_outcomes(1, Duration::from_secs(5)),
         vec![RunOutcome::Uploaded]
@@ -667,8 +697,20 @@ fn scalar_quantization_sends_quantized_vectors_only() {
                 memory: None,
             },
         })),
+        FeatureFlags::default(),
         LIVE_POINTS * (DIM + 4),
     );
+}
+
+fn binary_quantization() -> QuantizationConfig {
+    QuantizationConfig::Binary(BinaryQuantization {
+        binary: BinaryQuantizationConfig {
+            always_ram: Some(true),
+            memory: None,
+            encoding: None,
+            query_encoding: None,
+        },
+    })
 }
 
 #[test]
@@ -676,14 +718,8 @@ fn binary_quantization_sends_quantized_vectors_only() {
     // One bit per dimension, padded to 128 bits: 16 bytes for these 16 dimensions
     check_remote_matches_local(
         None,
-        Some(QuantizationConfig::Binary(BinaryQuantization {
-            binary: BinaryQuantizationConfig {
-                always_ram: Some(true),
-                memory: None,
-                encoding: None,
-                query_encoding: None,
-            },
-        })),
+        Some(binary_quantization()),
+        FeatureFlags::default(),
         LIVE_POINTS * 16,
     );
 }
@@ -701,6 +737,7 @@ fn quantized_codes_do_not_depend_on_how_core_stores_them() {
                 memory: None,
             },
         })),
+        FeatureFlags::default(),
         LIVE_POINTS * (DIM + 4),
     );
 }
@@ -718,6 +755,7 @@ fn turbo_quantization_sends_quantized_vectors_only() {
                 bits: Some(TurboQuantBitSize::Bits8),
             },
         })),
+        FeatureFlags::default(),
         LIVE_POINTS * (DIM + 4),
     );
 }
@@ -735,6 +773,7 @@ fn product_quantization_sends_storage_vectors() {
                 memory: None,
             },
         })),
+        FeatureFlags::default(),
         LIVE_POINTS * DIM * 4,
     );
 }
@@ -746,7 +785,35 @@ fn turbo_storage_is_built_remotely() {
     check_remote_matches_local(
         Some(VectorStorageDatatype::Turbo8),
         None,
+        FeatureFlags::default(),
         LIVE_POINTS * (DIM + 4),
+    );
+}
+
+/// Feature flags with `turbo8_graph_building` on.
+fn turbo8_graph_building() -> FeatureFlags {
+    FeatureFlags {
+        turbo8_graph_building: true,
+        ..FeatureFlags::default()
+    }
+}
+
+#[test]
+fn turbo8_graph_building_sends_turbo8_codes() {
+    // Encoded as the indexer reads them: 16 bytes of codes plus 4 for Cosine, instead of 64
+    // bytes of float32
+    check_remote_matches_local(None, None, turbo8_graph_building(), LIVE_POINTS * (DIM + 4));
+}
+
+#[test]
+fn quantized_vectors_send_their_codes_with_turbo8_graph_building() {
+    // Turbo8 graph building doesn't apply to quantized vectors: their binary codes are sent, 16
+    // bytes per vector, not Turbo8's 20
+    check_remote_matches_local(
+        None,
+        Some(binary_quantization()),
+        turbo8_graph_building(),
+        LIVE_POINTS * 16,
     );
 }
 
