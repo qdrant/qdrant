@@ -159,11 +159,14 @@ impl SegmentHolder {
     }
 
     /// Unproxy all shard segments for [`proxy_all_segments_and_apply`].
+    ///
+    /// See [`Self::release_tmp_segment`] for `absorb_max_points`.
     pub fn unproxy_all_segments(
         segments: &LockedSegmentHolder,
         segments_lock: RwLockUpgradableReadGuard<SegmentHolder>,
         proxy_ids: &[SegmentId],
         tmp_segment_id: SegmentId,
+        absorb_max_points: usize,
     ) -> OperationResult<()> {
         // Propagate all changes in the proxies into their wrapped segments and put the wrapped
         // segments back into the segment holder. On failure nothing is unwrapped: every proxy
@@ -178,8 +181,10 @@ impl SegmentHolder {
             "temp segment must exist",
         );
 
-        // Remove temporary appendable segment, if we don't need it anymore
-        write_segments.remove_segment_if_not_needed(tmp_segment_id)?;
+        // Move the points of the temp segment into another appendable segment, so the snapshot
+        // doesn't leave an extra segment behind, or remove it if it's empty. Updates are still
+        // blocked here, as required.
+        write_segments.release_tmp_segment(tmp_segment_id, absorb_max_points)?;
 
         drop(updates_guard); // Release updates lock as soon as possible
 

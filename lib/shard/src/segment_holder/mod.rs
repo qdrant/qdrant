@@ -1,3 +1,4 @@
+mod absorb;
 mod flush;
 pub mod locked;
 pub use flush::FlushMode;
