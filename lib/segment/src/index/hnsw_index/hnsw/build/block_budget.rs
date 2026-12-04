@@ -5,6 +5,10 @@
 //! frequent token, and a field with many values per point has a block for every frequent
 //! value, so the blocks of one field can hold dozens of times the points of the segment, and
 //! take dozens of times longer to link than the main graph.
+//!
+//! Only remote builds have a budget: the shared indexer needs a build whose cost follows from
+//! the size of the segment. A local build links every block, and keeps the recall of the
+//! filters on them.
 
 use std::fmt::Display;
 
@@ -72,9 +76,9 @@ impl OverBudget {
 /// is then not linked, being mostly deleted or connected already, still counts.
 ///
 /// `fits` must be a size limit. A looser limit then keeps the same blocks among those under a
-/// stricter one, because larger blocks take budget only after all smaller ones: a remote
-/// build, which selects with a looser limit than the indexer applies, links the same blocks
-/// as a local one.
+/// stricter one, because larger blocks take budget only after all smaller ones: core selects
+/// with a looser limit than the indexer applies, and the blocks linked are those the exact
+/// limit would have selected.
 #[must_use = "the blocks left out should be logged"]
 pub(super) fn retain_within_budget(
     blocks: &mut Vec<PayloadBlockCondition>,

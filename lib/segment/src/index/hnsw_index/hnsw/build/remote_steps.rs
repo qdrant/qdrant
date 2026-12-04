@@ -225,9 +225,13 @@ fn min_average_links(m0: usize, indexed: usize, total: usize) -> usize {
 /// this uses a bound that is not below it, see [`min_average_links`]. The indexer applies the
 /// exact limit, and the connectivity check (O1).
 ///
-/// Leaves out the blocks over the budget of their field too, like a local build. The indexer
-/// knows nothing of the budget: it links what it is sent. The looser size limit selects the
-/// same blocks as the exact one, see [`retain_within_budget`].
+/// Leaves out the blocks over the budget of their field too, which a local build does not:
+/// it links every block. The indexer knows nothing of the budget: it links what it is sent.
+/// The looser size limit selects the same blocks as the exact one, see
+/// [`retain_within_budget`].
+///
+/// A remote build that falls back reuses the blocks prepared here, when their plan is finished,
+/// so it links within the budget too.
 fn stream_payload_blocks<'f>(
     fields: impl IntoIterator<Item = (&'f PayloadKeyType, &'f PayloadFieldSchema)>,
     payload_index: &StructPayloadIndex,
