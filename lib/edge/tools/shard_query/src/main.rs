@@ -179,8 +179,7 @@ where
     log::info!("opened shard with {} segment(s)", shard.segments_count());
 
     let before_prepare = stats.snapshot();
-    let result =
-        trace::span!("prepare").enter(|| request.fill_random_vector(&shard.with(&current_scope())));
+    let result = trace::span!("prepare").enter(|| request.fill_random_vector(&shard));
     print_io_stats("prepare", &stats.snapshot().delta_since(&before_prepare));
     result?;
 
