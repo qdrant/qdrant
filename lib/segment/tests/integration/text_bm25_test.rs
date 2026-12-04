@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use ahash::AHashSet;
 use common::ambient;
 use common::bitvec::BitVec;
-use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
+use common::types::{DeferredBehavior, PointOffsetType, ScoreType, ScoredPointOffset};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::data_types::index::TextIndexParams;
@@ -20,17 +20,19 @@ use segment::data_types::query_context::{
 };
 use segment::entry::entry_point::SegmentEntry;
 use segment::entry::{NonAppendableSegmentEntry, ReadSegmentEntry};
-use segment::index::field_index::FieldIndex;
 use segment::index::field_index::full_text_index::full_text_index_read::score_bm25;
 use segment::index::field_index::full_text_index::tokenizers::Tokenizer;
 use segment::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
+use segment::index::field_index::{FieldIndex, PrimaryCondition};
+use segment::index::{FilterCandidates, PayloadIndexRead};
 use segment::json_path::JsonPath;
 use segment::payload_json;
 use segment::segment::Segment;
 use segment::segment_constructor::build_segment;
 use segment::types::{
-    Condition, ExtendedPointId, Filter, HasIdCondition, PayloadFieldSchema, PayloadSchemaParams,
-    PointIdType, ScoredPoint, SegmentConfig, SeqNumberType, WithPayload, WithVector,
+    Condition, ExtendedPointId, FieldCondition, Filter, HasIdCondition, Match, PayloadFieldSchema,
+    PayloadSchemaParams, PayloadSchemaType, PointIdType, ScoredPoint, SegmentConfig, SeqNumberType,
+    WithPayload, WithVector,
 };
 use tempfile::Builder;
 
@@ -475,6 +477,78 @@ fn segment_entry_point_scores_what_a_query_sees() {
             .copied()
             .collect();
         assert_top_k(&as_offsets(&score(None, &masked_context)), &unmasked, LIMIT);
+
+        // Narrow filters, scored from the listed points where that is cheaper
+        let few: AHashSet<PointIdType> = (0..corpus.len() as u64)
+            .step_by(37)
+            .map(PointIdType::from)
+            .collect();
+        let is_few = |idx: PointOffsetType| idx.is_multiple_of(37);
+        let few_ids = Filter::new_must(Condition::HasId(HasIdCondition::from(few.clone())));
+        let expected_few: Vec<_> = expected
+            .iter()
+            .filter(|hit| is_few(hit.idx) && !mask[hit.idx as usize])
+            .copied()
+            .collect();
+        assert_top_k(
+            &as_offsets(&score(Some(&few_ids), &masked_context)),
+            &expected_few,
+            LIMIT,
+        );
+
+        // Primary clauses that are not the whole filter: their candidates are listed, and
+        // the rest of the filter is checked on them
+        let few_odd: AHashSet<PointIdType> = (0..corpus.len() as u64)
+            .step_by(37)
+            .filter(|id| id % 2 == 1)
+            .map(PointIdType::from)
+            .collect();
+        let mut few_even = Filter::new_must(Condition::HasId(HasIdCondition::from(few.clone())));
+        few_even.must_not = Some(vec![Condition::HasId(HasIdCondition::from(few_odd))]);
+        let expected_few_even: Vec<_> = expected_few
+            .iter()
+            .filter(|hit| hit.idx.is_multiple_of(2))
+            .copied()
+            .collect();
+        assert_top_k(
+            &as_offsets(&score(Some(&few_even), &masked_context)),
+            &expected_few_even,
+            LIMIT,
+        );
+
+        // Without primary clauses, listing would scan the segment: the walk is used
+        let all_but_few: AHashSet<PointIdType> = (0..corpus.len() as u64)
+            .map(PointIdType::from)
+            .filter(|id| !few.contains(id))
+            .collect();
+        let not_others = Filter::new_must_not(Condition::HasId(HasIdCondition::from(all_but_few)));
+        let expected_not_others: Vec<_> = expected
+            .iter()
+            .filter(|hit| is_few(hit.idx))
+            .copied()
+            .collect();
+        assert_top_k(
+            &as_offsets(&score(Some(&not_others), &segment_context)),
+            &expected_not_others,
+            LIMIT,
+        );
+
+        // A text filter on the field BM25 scores
+        let term = &terms[0];
+        let has_term = Filter::new_must(Condition::Field(FieldCondition::new_match(
+            field(),
+            Match::new_text(term),
+        )));
+        let expected_has_term: Vec<_> = expected
+            .iter()
+            .filter(|hit| corpus[hit.idx as usize].split(' ').any(|word| word == term))
+            .copied()
+            .collect();
+        assert_top_k(
+            &as_offsets(&score(Some(&has_term), &segment_context)),
+            &expected_has_term,
+            LIMIT,
+        );
     }
 }
 
@@ -556,4 +630,162 @@ fn segment_entry_point_skips_deferred_points() {
         assert_top_k(&as_offsets(&points), &visible, LIMIT);
     }
     assert!(deferred_hits > 0, "the queries must reach deferred points");
+}
+
+/// A text match on tokens that always appear together is estimated as if they were
+/// independent: "red green blue" on a tenth of the points is estimated at a thousandth.
+/// That low estimate makes it the filter's primary clause, so listing the filter's points
+/// reads all of its matches. The listing must give up once it passes its budget, and BM25
+/// must still rank exactly what the filter lets through.
+#[test]
+fn correlated_text_filter_lists_at_most_the_budget() {
+    let _scoring = TextIndexParams::override_scoring(true);
+
+    const POINTS: u64 = 800;
+    const QUERIES: usize = 10;
+    let tagged = |id: u64| id.is_multiple_of(10);
+    let in_brand = |id: u64| id.is_multiple_of(40);
+    let tags = JsonPath::new("tags");
+    let brand = JsonPath::new("brand");
+
+    let mut rng = StdRng::seed_from_u64(17);
+    let corpus: Vec<String> = (0..POINTS).map(|_| document(&mut rng)).collect();
+    let dir = Builder::new().prefix("bm25_correlated").tempdir().unwrap();
+    let config = SegmentConfig {
+        vector_data: Default::default(),
+        sparse_vector_data: HashMap::new(),
+        payload_storage_type: Default::default(),
+        id_tracker_memory: None,
+    };
+    let (mut segment, _) = build_segment(&dir.path().join("segment"), &config, None, true).unwrap();
+    let _scope = ambient::test_guard();
+    let schemas = [
+        (field(), PayloadSchemaParams::Text(text_params())),
+        (
+            tags.clone(),
+            PayloadSchemaParams::Text(TextIndexParams::default()),
+        ),
+    ];
+    let mut op_num: SeqNumberType = 0;
+    for (path, params) in schemas {
+        op_num += 1;
+        segment
+            .create_field_index(
+                op_num,
+                &path,
+                Some(&PayloadFieldSchema::FieldParams(params)),
+            )
+            .unwrap();
+    }
+    op_num += 1;
+    segment
+        .create_field_index(
+            op_num,
+            &brand,
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Integer)),
+        )
+        .unwrap();
+    for (id, document) in corpus.iter().enumerate() {
+        let id = id as u64;
+        op_num += 1;
+        segment
+            .upsert_point(op_num, PointIdType::from(id), NamedVectors::default())
+            .unwrap();
+        let tag = if tagged(id) {
+            "red green blue"
+        } else {
+            "plain"
+        };
+        let brand_id = if in_brand(id) { 0 } else { 1 + id % 7 };
+        segment
+            .set_payload(
+                op_num,
+                PointIdType::from(id),
+                &payload_json! { "text": document.as_str(), "tags": tag, "brand": brand_id },
+                &None,
+            )
+            .unwrap();
+    }
+
+    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        tags.clone(),
+        Match::new_text("red green blue"),
+    )))
+    .merge_owned(Filter::new_must(Condition::Field(
+        FieldCondition::new_match(brand, 0.into()),
+    )));
+    let tagged_count = (0..POINTS).filter(|&id| tagged(id)).count();
+    let brand_count = (0..POINTS).filter(|&id| in_brand(id)).count();
+
+    segment.payload_index.borrow().with_view(|index| {
+        let estimation = index.estimate_cardinality(&filter).unwrap();
+        // The setup this test is about: the text match is the primary clause, and the
+        // estimate lets a budget below its real match count through.
+        assert!(
+            matches!(
+                estimation.primary_clauses.as_slice(),
+                [PrimaryCondition::Condition(condition)] if condition.key == tags,
+            ),
+            "the text match must be the primary clause: {estimation:?}",
+        );
+        assert!(estimation.max <= brand_count, "{estimation:?}");
+        let budget = tagged_count - 1;
+        let is_stopped = AtomicBool::new(false);
+        let list = |max_points| {
+            index
+                .filter_candidates(
+                    &filter,
+                    &estimation,
+                    max_points,
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap()
+        };
+        assert!(
+            list(budget).is_none(),
+            "{tagged_count} candidates must not be listed under a budget of {budget}",
+        );
+        match list(tagged_count) {
+            Some(FilterCandidates::Superset(points)) => assert_eq!(points.len(), tagged_count),
+            other => panic!("expected all {tagged_count} candidates as a superset, got {other:?}"),
+        }
+    });
+
+    let tokenizer = Tokenizer::new_from_text_index_params(&text_params());
+    let tokenized = [TokenizedSegment::new(&tokenizer, &corpus, &[])];
+    let reference = Reference {
+        segments: &tokenized,
+        params: Bm25Params::default(),
+    };
+    for _ in 0..QUERIES {
+        let query = (0..rng.random_range(1..=4))
+            .map(|_| word(&mut rng))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut terms = Vec::new();
+        tokenizer.tokenize_query(&query, |token| terms.push(token.into_owned()));
+        let mut query_context = QueryContext::default();
+        query_context.init_text_stats(&field(), None, terms.iter().cloned());
+        segment.fill_query_context(&mut query_context).unwrap();
+        let segment_context = query_context.get_segment_query_context();
+        let expected: Vec<_> = reference
+            .rank(0, &terms)
+            .into_iter()
+            .filter(|hit| in_brand(u64::from(hit.idx)))
+            .collect();
+        let points = segment
+            .score_bm25(
+                &field(),
+                &terms,
+                Bm25Params::default(),
+                &WithPayload::from(false),
+                &WithVector::Bool(false),
+                Some(&filter),
+                LIMIT,
+                &segment_context,
+            )
+            .unwrap();
+        assert_top_k(&as_offsets(&points), &expected, LIMIT);
+    }
 }
