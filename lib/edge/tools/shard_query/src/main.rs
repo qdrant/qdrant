@@ -160,7 +160,6 @@ where
 
     log::info!("Load profile: {load_profile:?}");
 
-    let scope = EdgeScope::new();
     let options = ReadOnlyOpenOptions {
         config,
         load_profile,
@@ -171,21 +170,21 @@ where
     let before_open = stats.snapshot();
     let shard = trace::span!("open")
         .enter(|| {
+            let scope = current_scope();
             ReadOnlyEdgeShard::<DiskCache<BlobFile<A>>>::open(cached_fs, prefix, options, &scope)
         })
         .context("failed to open read-only edge shard over object storage");
     print_io_stats("open", &stats.snapshot().delta_since(&before_open));
     let shard = shard?;
-    let scoped = shard.with(&scope);
     log::info!("opened shard with {} segment(s)", shard.segments_count());
 
     let before_prepare = stats.snapshot();
-    let result = trace::span!("prepare").enter(|| request.fill_random_vector(&scoped));
+    let result = trace::span!("prepare").enter(|| request.fill_random_vector(&shard));
     print_io_stats("prepare", &stats.snapshot().delta_since(&before_prepare));
     result?;
 
     let before_query = stats.snapshot();
-    let result = trace::span!("query").enter(|| request.run(&scoped));
+    let result = trace::span!("query").enter(|| request.run(&shard.with(&current_scope())));
     print_io_stats("query", &stats.snapshot().delta_since(&before_query));
     let (rows, next_offset) = result?;
     request.print_full(&rows, next_offset.as_ref())?;
@@ -206,7 +205,7 @@ where
         }
 
         let before_reload = stats.snapshot();
-        let result = trace::span!("reload").enter(|| scoped.live_reload());
+        let result = trace::span!("reload").enter(|| shard.with(&current_scope()).live_reload());
         print_io_stats("reload", &stats.snapshot().delta_since(&before_reload));
         if let Err(err) = result {
             // The shard keeps serving its previous state; retry on the next trigger.
@@ -219,7 +218,7 @@ where
         );
 
         let before_query = stats.snapshot();
-        let result = trace::span!("query").enter(|| request.run(&scoped));
+        let result = trace::span!("query").enter(|| request.run(&shard.with(&current_scope())));
         print_io_stats("query", &stats.snapshot().delta_since(&before_query));
         let (rows, _) = result?;
         println!("--- live_reload #{iteration}: diff vs previous results ---");
@@ -279,6 +278,17 @@ fn main() -> Result<()> {
     sink.send(cpu_sampler.finish());
     sink.stop();
     result
+}
+
+/// An [`EdgeScope`] running in the current ambient context, so that shard IO
+/// lands under the current trace span with `--uio-trace`. A plain
+/// [`EdgeScope::new`] would start its own untraced root and hide every request
+/// from the trace.
+fn current_scope() -> EdgeScope {
+    ambient::current()
+        .context()
+        .cloned()
+        .map_or_else(EdgeScope::new, EdgeScope::from_context)
 }
 
 /// Default local mirror directory. The mirror is keyed by `--prefix`-relative

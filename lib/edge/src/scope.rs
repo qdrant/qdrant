@@ -23,6 +23,16 @@ impl EdgeScope {
         }
     }
 
+    /// Run operations in an existing context, e.g. a span of a traced request:
+    /// they are measured into its request and traced under its span.
+    #[cfg(feature = "serverless")]
+    pub fn from_context(ctx: AmbientContext) -> Self {
+        Self {
+            ctx,
+            is_stopped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Attach a cancellation flag.
     ///
     /// When the flag is set to `true`, all operations in this scope are
