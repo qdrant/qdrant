@@ -9,7 +9,7 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::{self, Hash, Hasher};
 use std::mem;
 use std::num::NonZeroU32;
-use std::ops::Deref;
+use std::ops::{Bound, Deref, RangeBounds};
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -3716,6 +3716,22 @@ impl<T: Copy + PartialOrd> Range<T> {
     }
 }
 
+impl<T: Clone> Range<T> {
+    pub fn from_bounds(range: impl RangeBounds<T>) -> Self {
+        let (gte, gt) = match range.start_bound().cloned() {
+            Bound::Included(start) => (Some(start), None),
+            Bound::Excluded(start) => (None, Some(start)),
+            Bound::Unbounded => (None, None),
+        };
+        let (lte, lt) = match range.end_bound().cloned() {
+            Bound::Included(end) => (Some(end), None),
+            Bound::Excluded(end) => (None, Some(end)),
+            Bound::Unbounded => (None, None),
+        };
+        Range { lt, gt, gte, lte }
+    }
+}
+
 /// Values count filter request
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Copy, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -5173,6 +5189,21 @@ mod tests {
 
     use super::test_utils::{build_polygon, build_polygon_with_interiors};
     use super::*;
+
+    #[test]
+    fn test_range_from_bounds() {
+        let range = |lt, gt, gte, lte| Range { lt, gt, gte, lte };
+        assert_eq!(
+            Range::from_bounds(1..2),
+            range(Some(2), None, Some(1), None)
+        );
+        assert_eq!(Range::from_bounds(..=2), range(None, None, None, Some(2)));
+        let after_1 = (Bound::Excluded(1), Bound::Unbounded);
+        assert_eq!(
+            Range::from_bounds(after_1),
+            range(None, Some(1), None, None)
+        );
+    }
 
     #[test]
     fn test_memory_legacy_mapping() {
