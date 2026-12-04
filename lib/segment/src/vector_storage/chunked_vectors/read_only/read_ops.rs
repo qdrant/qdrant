@@ -1,10 +1,12 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::iter;
 use std::mem::MaybeUninit;
 
 use ahash::AHashMap;
 use common::generic_consts::{AccessPattern, Random, Sequential};
 use common::maybe_uninit::maybe_uninit_fill_from;
+use common::mmap::advice::with_single_fault_check;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadPipeline, ReadRange, TypedStorage, UniversalRead, UserData};
 
@@ -149,6 +151,27 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
         self.get_many_impl(key, count, P::IS_SEQUENTIAL)
     }
 
+    /// Hint the pages of every vector in `keys` before they are read one by
+    /// one, so a cold batch waits for overlapping IO instead of one synchronous
+    /// fault per vector. The chunk storages skip the hint when resident.
+    ///
+    /// A batch can span many chunk files; they all share one fault check, else
+    /// only the first chunk would be hinted (see [`with_single_fault_check`]).
+    fn will_need_batch(&self, keys: &[PointOffsetType]) {
+        with_single_fault_check(|| {
+            for &key in keys {
+                let Some(parts) = self.read_ranges(key.offset(), 1) else {
+                    continue;
+                };
+                for (chunk_idx, range) in parts {
+                    if let Some(chunk) = self.chunks.get(chunk_idx) {
+                        chunk.will_need(iter::once(range));
+                    }
+                }
+            }
+        });
+    }
+
     pub fn for_each_in_batch<F>(
         &self,
         keys: &[PointOffsetType],
@@ -168,6 +191,10 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
                 callback(idx, vectors.as_ref());
                 Ok(())
             });
+        }
+
+        if keys.len() > 1 {
+            self.will_need_batch(keys);
         }
 
         // The `f` is most likely a scorer function. Fetching all vectors first, and then scoring
