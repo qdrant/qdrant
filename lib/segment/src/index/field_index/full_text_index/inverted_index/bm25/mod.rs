@@ -342,6 +342,10 @@ impl Bm25Query {
 /// One cursor per query term, in the query's term order. The driver only ever
 /// moves cursors forward.
 pub trait TermCursors {
+    /// Most filtered points scored directly, as the sparse index's plain search: a wider
+    /// filter fills the walk's top-k early, and the walk then skips most postings.
+    const MAX_LISTED_POINTS: usize = DEFAULT_MAX_LISTED_POINTS;
+
     /// The document the cursor for `term` stands on, `None` once exhausted.
     fn current(&self, term: usize) -> Option<PointOffsetType>;
 
@@ -391,9 +395,8 @@ pub trait TermCursors {
     fn tf(&mut self, term: usize, doc: PointOffsetType) -> u32;
 }
 
-/// Most filtered points scored directly, as the sparse index's plain search: a wider filter
-/// fills the walk's top-k early, and the walk then skips most postings.
-const MAX_LISTED_POINTS: usize = DEFAULT_SPARSE_FULL_SCAN_THRESHOLD - 1;
+/// [`TermCursors::MAX_LISTED_POINTS`] unless the cursors seek at a higher cost.
+const DEFAULT_MAX_LISTED_POINTS: usize = DEFAULT_SPARSE_FULL_SCAN_THRESHOLD - 1;
 
 /// [`score_top_k`], or [`score_points`] when the filter's indexed candidates are few, and cost
 /// fewer seeks than the postings. Candidates that are only a superset of the filter's matches
@@ -416,7 +419,7 @@ pub fn score<C: TermCursors, const BLOCK: usize>(
     let postings: usize = (0..terms).map(|term| cursors.posting_len(term)).sum();
     if let Some(list) = accept.filtered_points
         && postings > 0
-        && let Some(candidates) = list(((postings - 1) / terms).min(MAX_LISTED_POINTS))?
+        && let Some(candidates) = list(((postings - 1) / terms).min(C::MAX_LISTED_POINTS))?
     {
         let (mut points, accept) = match candidates {
             FilterCandidates::Matches(points) => (points, accept.without_filter()),

@@ -511,7 +511,7 @@ fn filtered_points_get_the_posting_budget(#[values(300, 40_000)] documents: u32)
         "listed points skip the filter"
     );
     // At most the sparse index's plain-search threshold, whatever the postings
-    let cap = MAX_LISTED_POINTS;
+    let cap = <MutableCursors as TermCursors>::MAX_LISTED_POINTS;
     assert_eq!(offered.get(), Some(((postings - 1) / 2).min(cap)));
     if documents > 10_000 {
         assert!((postings - 1) / 2 > cap, "the large corpus reaches the cap");
