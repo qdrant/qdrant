@@ -6,22 +6,28 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use atomic_refcell::AtomicRefCell;
 use common::ambient;
 use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::{ProgressTracker, ProgressTree, new_progress_tracker};
-use common::types::ScoredPointOffset;
+use common::types::{PointOffsetType, ScoredPointOffset};
 use ordered_float::OrderedFloat;
 use parking_lot::Mutex;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
+use rand_distr::StandardNormal;
+use rstest::rstest;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_vector};
 use segment::entry::entry_point::SegmentEntry;
 use segment::fixtures::payload_fixtures::{random_int_payload, random_vector};
 use segment::index::hnsw_index::get_num_indexing_threads;
 use segment::index::hnsw_index::gpu::gpu_devices_manager::LockedGpuDevice;
 use segment::index::hnsw_index::gpu::set_gpu_groups_count;
-use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs, with_pipnn_min_points};
+use segment::index::hnsw_index::hnsw::{
+    HNSWIndex, HnswIndexOpenArgs, gpu_pipnn_builds, with_gpu_pipnn_share_bytes,
+    with_pipnn_min_points,
+};
 use segment::index::{PayloadIndex, VectorIndexRead};
 use segment::json_path::JsonPath;
 use segment::payload_json;
@@ -29,8 +35,12 @@ use segment::segment::Segment;
 use segment::segment_constructor::VectorIndexBuildArgs;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::types::{
-    Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig, PayloadSchemaType,
-    Range, SearchParams, SeqNumberType,
+    Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig, IndexingEffort,
+    PayloadSchemaType, QuantizationConfig, Range, ScalarQuantizationConfig, ScalarType,
+    SearchParams, SeqNumberType,
+};
+use segment::vector_storage::quantized::quantized_vectors::{
+    QuantizedVectors, QuantizedVectorsStorageType,
 };
 use tempfile::Builder;
 
@@ -355,11 +365,12 @@ fn find_progress<'a>(tree: &'a ProgressTree, name: &str) -> Option<&'a ProgressT
         .find_map(|child| find_progress(child, name))
 }
 
-/// Where PiPNN applies, the GPU still builds the main graph: PiPNN only builds what the GPU
-/// fails to build. The CPU main graph phase never runs, and blocks and recall are as with
-/// the GPU alone.
+/// Where PiPNN applies, a GPU builds its main graph: PiPNN with the GPU scorer and the GPU prune,
+/// not GPU HNSW.
+/// Payload blocks are built on the CPU. The graph finds the exact top 3 at ef 32 for at least 90
+/// of 100 random queries.
 #[test]
-fn test_gpu_before_pipnn() {
+fn test_gpu_pipnn_where_pipnn_applies() {
     let _scope = ambient::test_guard();
     let stopped = AtomicBool::new(false);
     let dim = 8;
@@ -382,7 +393,6 @@ fn test_gpu_before_pipnn() {
     let gpu_device = Mutex::new(
         gpu::Device::new(gpu_instance.clone(), &gpu_instance.physical_devices()[0]).unwrap(),
     );
-    set_gpu_groups_count(Some(64));
 
     let seg_dir = Builder::new().prefix("seg_idx").tempdir().unwrap();
     let segment = create_test_segment(
@@ -395,27 +405,18 @@ fn test_gpu_before_pipnn() {
         true,
     );
     let hnsw_dir = Builder::new().prefix("hnsw_gpu").tempdir().unwrap();
-    let (progress_view, progress) = new_progress_tracker();
+    let builds = gpu_pipnn_builds();
     let hnsw = with_pipnn_min_points(0, || {
         let locked = LockedGpuDevice::new(gpu_device.lock());
-        build_hnsw_with_progress(
+        build_hnsw(
             hnsw_dir.path(),
             &segment,
             hnsw_config,
             Some(&locked),
             &stopped,
-            progress,
         )
     });
-    set_gpu_groups_count(None);
-
-    let progress = progress_view.snapshot("index");
-    let main_graph = find_progress(&progress, "main_graph").expect("main graph progress");
-    assert!(
-        // A phase dropped without running ends finished, with zero duration
-        main_graph.duration_sec == Some(0.0),
-        "the CPU built the main graph: {main_graph:?}",
-    );
+    assert_eq!(gpu_pipnn_builds(), builds + 1, "not built by GPU PiPNN");
 
     let mut query_rng = StdRng::seed_from_u64(12345);
     let top = 3;
@@ -442,4 +443,244 @@ fn test_gpu_before_pipnn() {
         })
         .count();
     assert!(hits >= 90, "hits: {hits} of {attempts}");
+}
+
+/// `count` vectors of `dim` floats, each drawn from the standard normal distribution.
+fn normal_vectors(rng: &mut StdRng, count: usize, dim: usize) -> Vec<Vec<f32>> {
+    (0..count)
+        .map(|_| {
+            (0..dim)
+                .map(|_| rng.sample::<f32, _>(StandardNormal))
+                .collect()
+        })
+        .collect()
+}
+
+/// A segment of `vectors`, with their positions as ids, and no payload.
+fn create_vectors_segment(dir: &Path, distance: Distance, vectors: &[Vec<f32>]) -> Segment {
+    let mut segment = build_simple_segment(dir, vectors[0].len(), distance).unwrap();
+    for (n, vector) in vectors.iter().enumerate() {
+        segment
+            .upsert_point(
+                n as SeqNumberType,
+                (n as u64).into(),
+                only_default_vector(vector),
+            )
+            .unwrap();
+    }
+    segment
+}
+
+/// Quantizes the vectors of `segment` with `config`, into `dir`.
+fn quantize(segment: &mut Segment, config: &QuantizationConfig, dir: &Path) {
+    for vector_data in segment.vector_data.values_mut() {
+        let quantized = QuantizedVectors::create(
+            &vector_data.vector_storage.borrow(),
+            config,
+            QuantizedVectorsStorageType::Immutable,
+            dir,
+            4,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        vector_data.quantized_vectors = Arc::new(AtomicRefCell::new(Some(quantized)));
+    }
+}
+
+/// The `top` points of `segment` nearest to `query` by `distance`, by brute force over
+/// `vectors`, the vectors `segment` was made of.
+fn exact_top(
+    segment: &Segment,
+    vectors: &[Vec<f32>],
+    query: &[f32],
+    distance: Distance,
+    top: usize,
+) -> HashSet<PointOffsetType> {
+    let score = |vector: &[f32]| {
+        let dot: f32 = std::iter::zip(vector, query).map(|(a, b)| a * b).sum();
+        match distance {
+            Distance::Cosine => dot / vector.iter().map(|x| x * x).sum::<f32>().sqrt(),
+            Distance::Dot => dot,
+            Distance::Euclid | Distance::Manhattan => unimplemented!("not used by the tests"),
+        }
+    };
+    let mut scored: Vec<(f32, usize)> = vectors.iter().map(|v| score(v)).zip(0..).collect();
+    scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    scored[..top]
+        .iter()
+        .map(|&(_, n)| segment.get_internal_id((n as u64).into()).unwrap())
+        .collect()
+}
+
+/// Recall@`top` of `index` searched at `ef` for `queries`, against `truth`, the exact `top` of
+/// each query.
+fn recall(
+    index: &HNSWIndex,
+    queries: &[Vec<f32>],
+    truth: &[HashSet<PointOffsetType>],
+    top: usize,
+    ef: usize,
+) -> f64 {
+    let params = SearchParams {
+        hnsw_ef: Some(ef),
+        ..Default::default()
+    };
+    let found: usize = std::iter::zip(queries, truth)
+        .map(|(query, truth)| {
+            let query = QueryVector::from(query.clone());
+            index
+                .search(&[&query], None, top, Some(&params), &Default::default())
+                .unwrap()[0]
+                .iter()
+                .filter(|scored| truth.contains(&scored.idx))
+                .count()
+        })
+        .sum();
+    found as f64 / (top * queries.len()) as f64
+}
+
+fn int8_quantization() -> QuantizationConfig {
+    ScalarQuantizationConfig {
+        r#type: ScalarType::Int8,
+        quantile: None,
+        always_ram: None,
+        memory: None,
+    }
+    .into()
+}
+
+/// GPU PiPNN builds main graphs as good as CPU PiPNN's, from the original vectors and from
+/// quantized ones: recall@10 at most `bound` below CPU PiPNN's.
+///
+/// `bound` is twice the spread of CPU PiPNN's recall over the build seeds 100, 101 and 102
+/// (2,000 neighbors each), at least 0.01. Measured: f32 Cosine 0.6865, 0.6810, 0.6845 (spread
+/// 0.0055), SQ Dot 0.7440, 0.7585, 0.7395 (spread 0.0190). GPU PiPNN had the same for f32
+/// Cosine, and 0.7440, 0.7575, 0.7405 for SQ Dot.
+#[rstest]
+#[case::f32_cosine(Distance::Cosine, None, 0.011)]
+#[case::sq_dot(Distance::Dot, Some(int8_quantization()), 0.038)]
+fn gpu_pipnn_recall_matches_cpu(
+    #[case] distance: Distance,
+    #[case] quantization: Option<QuantizationConfig>,
+    #[case] bound: f64,
+) {
+    let _scope = ambient::test_guard();
+    let stopped = AtomicBool::new(false);
+    let (points, dim, queries, top, ef) = (20_000, 64, 200, 10, 64);
+    let hnsw_config = HnswConfig {
+        m: 16,
+        ef_construct: Some(100),
+        full_scan_threshold: 10, // KB
+        max_indexing_threads: 4,
+        on_disk: Some(false),
+        memory: None,
+        payload_m: None,
+        inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: Some(IndexingEffort::Medium),
+    };
+
+    let mut rng = StdRng::seed_from_u64(42);
+    let vectors = normal_vectors(&mut rng, points + queries, dim);
+    // Held out: not in the segment
+    let (vectors, queries) = vectors.split_at(points);
+    let seg_dir = Builder::new().prefix("seg").tempdir().unwrap();
+    let quantized_dir = Builder::new().prefix("quantized").tempdir().unwrap();
+    let mut segment = create_vectors_segment(seg_dir.path(), distance, vectors);
+    if let Some(quantization) = &quantization {
+        quantize(&mut segment, quantization, quantized_dir.path());
+    }
+    let truth: Vec<_> = queries
+        .iter()
+        .map(|query| exact_top(&segment, vectors, query, distance, top))
+        .collect();
+
+    let gpu_instance = gpu::GPU_TEST_INSTANCE.clone();
+    let gpu_device = Mutex::new(
+        gpu::Device::new(gpu_instance.clone(), &gpu_instance.physical_devices()[0]).unwrap(),
+    );
+
+    let builds = gpu_pipnn_builds();
+    let cpu_dir = Builder::new().prefix("hnsw_cpu").tempdir().unwrap();
+    let cpu = with_pipnn_min_points(0, || {
+        build_hnsw(cpu_dir.path(), &segment, hnsw_config, None, &stopped)
+    });
+    assert_eq!(
+        gpu_pipnn_builds(),
+        builds,
+        "a CPU build counted as GPU PiPNN"
+    );
+    let gpu_dir = Builder::new().prefix("hnsw_gpu").tempdir().unwrap();
+    let gpu = with_pipnn_min_points(0, || {
+        let locked = LockedGpuDevice::new(gpu_device.lock());
+        build_hnsw(
+            gpu_dir.path(),
+            &segment,
+            hnsw_config,
+            Some(&locked),
+            &stopped,
+        )
+    });
+    assert_eq!(gpu_pipnn_builds(), builds + 1, "not built by GPU PiPNN");
+
+    let cpu_recall = recall(&cpu, queries, &truth, top, ef);
+    let gpu_recall = recall(&gpu, queries, &truth, top, ef);
+    assert!(
+        gpu_recall >= cpu_recall - bound,
+        "GPU PiPNN recall {gpu_recall}, CPU PiPNN recall {cpu_recall}, bound {bound}",
+    );
+}
+
+/// A GPU without room for the vectors leaves the main graph to CPU PiPNN, not to GPU HNSW.
+#[test]
+fn too_little_vram_keeps_cpu_pipnn() {
+    let _scope = ambient::test_guard();
+    let stopped = AtomicBool::new(false);
+    let hnsw_config = HnswConfig {
+        m: 16,
+        ef_construct: Some(100),
+        full_scan_threshold: 10, // KB
+        max_indexing_threads: 2,
+        on_disk: Some(false),
+        memory: None,
+        payload_m: None,
+        inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
+    };
+    let mut rng = StdRng::seed_from_u64(42);
+    let seg_dir = Builder::new().prefix("seg").tempdir().unwrap();
+    let segment = create_vectors_segment(
+        seg_dir.path(),
+        Distance::Cosine,
+        &normal_vectors(&mut rng, 5_000, 16),
+    );
+
+    let gpu_instance = gpu::GPU_TEST_INSTANCE.clone();
+    let gpu_device = Mutex::new(
+        gpu::Device::new(gpu_instance.clone(), &gpu_instance.physical_devices()[0]).unwrap(),
+    );
+
+    let builds = gpu_pipnn_builds();
+    let hnsw_dir = Builder::new().prefix("hnsw_gpu").tempdir().unwrap();
+    let (progress_view, progress) = new_progress_tracker();
+    with_gpu_pipnn_share_bytes(1, || {
+        with_pipnn_min_points(0, || {
+            let locked = LockedGpuDevice::new(gpu_device.lock());
+            build_hnsw_with_progress(
+                hnsw_dir.path(),
+                &segment,
+                hnsw_config,
+                Some(&locked),
+                &stopped,
+                progress,
+            )
+        })
+    });
+    assert_eq!(gpu_pipnn_builds(), builds, "built by GPU PiPNN");
+    let progress = progress_view.snapshot("index");
+    assert!(
+        find_progress(&progress, "leaf_knn").is_some(),
+        "the main graph wasn't built by PiPNN: {progress:?}",
+    );
 }

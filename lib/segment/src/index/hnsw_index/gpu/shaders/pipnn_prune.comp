@@ -1,0 +1,179 @@
+#version 460
+// Prune: the final prune of a batch of points, one workgroup per point. The point's candidates
+// are its slab rows `firsts[p]..firsts[p + 1]` (gathered by pipnn_gather.comp, best first by
+// reservoir score), at most SLOTS of them.
+//
+// WORKGROUP = 256 invocations in a 16 x 16 grid score every pair of the candidates with
+// pipnn_tile.comp's dot-product loop (rows = columns = the candidates, each invocation
+// (SLOTS / 16) x (SLOTS / 16) dot products, staged STAGE_FLOATS floats at a time through
+// shared memory, `precise` fused multiply-adds, slices of 256 floats added in order) and
+// combine them into pair scores in shared memory. Invocation 0 then runs the HNSW heuristic as
+// `LinksContainer::fill_from_sorted_with_heuristic` does: candidate c is dropped at the first
+// selected link e where `c.score == e.score ? s(c, e) >= c.score : s(c, e) > c.score`, a NaN
+// s(c, e) is never redundant, and the walk stops at `levelM` links. s(c, e) is
+// `combine(dot(c, e), value[c], value[e])`, the candidate first, as the CPU calls
+// `score(candidate, existing)`; c.score and e.score are the batch's reservoir scores. The
+// output is `levelM` positions per point (into its candidates), in selection order, NO_PICK in
+// the slots left over.
+#extension GL_GOOGLE_include_directive : require
+#include "pipnn_common.comp"
+
+#ifndef PIPNN_PRUNE
+#error "the prune kernel needs the prune's parameters"
+#endif
+#if WORKGROUP != 256
+#error "the 16 x 16 grid of the prune kernel needs 256 invocations"
+#endif
+#if SLOTS % 16 != 0 || SLOTS < 16 || SLOTS > MAX_SLOTS
+#error "the candidate slots must be a multiple of 16, at most MAX_SLOTS (an 8 x 8 block per invocation)"
+#endif
+#if PADDED_DIM % STAGE_FLOATS != 0 || STAGE_FLOATS % 4 != 0 || 256 % STAGE_FLOATS != 0
+#error "rows must be padded to whole stages of whole vec4"
+#endif
+// SHARED_WORDS comes from `prune_shared_words`: the stage or the pair scores, which alias,
+// whichever is larger.
+#if STAGE_FLOATS * (SLOTS + 4) > SHARED_WORDS || SLOTS * SLOTS > SHARED_WORDS
+#error "SHARED_WORDS is below what the prune kernel uses"
+#endif
+
+layout(local_size_x = WORKGROUP) in;
+
+layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
+    vec4 data[];
+} slab;
+
+layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
+    float data[];
+} slabValues;
+
+// `points + 1` entries: the first slab row of each point's candidates, then the end
+layout(set = 0, binding = BINDING_FIRSTS) readonly restrict buffer Firsts {
+    uint data[];
+} firsts;
+
+// The reservoir score of each slab row
+layout(set = 0, binding = BINDING_SCORES) readonly restrict buffer Scores {
+    float data[];
+} scores;
+
+// `levelM` positions per point
+layout(set = 0, binding = BINDING_LINKS) writeonly restrict buffer Links {
+    uint data[];
+} links;
+
+const uint BK = STAGE_FLOATS;
+// vec4 per row and stage
+const uint BV = BK / 4;
+const uint SLICE = 256;
+// Rows and columns of each invocation's block
+const uint MR = SLOTS / 16;
+// Row stride of the stage (transposed, a row of BK floats per slot)
+const uint SA = SLOTS + 4;
+// vec4 loads per invocation per stage
+const uint IA = (SLOTS * BV + WORKGROUP - 1) / WORKGROUP;
+// 32-bit words: the stage, then the pair scores as their bits, `SLOTS` per row
+shared uint sm[SHARED_WORDS];
+
+void main() {
+    uint p = group_index();
+    // The same for the whole workgroup, so no invocation misses a barrier
+    if (p >= params.points) {
+        return;
+    }
+    uint first = firsts.data[p];
+    uint n = firsts.data[p + 1] - first;
+    uint tid = gl_LocalInvocationIndex, tx = tid % 16, ty = tid / 16;
+
+    // The slab vec4 this invocation loads per stage: piece idx % BV of candidate idx / BV
+    uint abase[IA];
+    bool aok[IA];
+    [[unroll]] for (uint it = 0; it < IA; it++) {
+        uint idx = tid + it * WORKGROUP;
+        uint r = idx / BV;
+        aok[it] = idx < SLOTS * BV && r < n;
+        abase[it] = aok[it] ? (first + r) * ROW_VEC4S + idx % BV : 0;
+    }
+
+    precise float acc[MR][MR];
+    precise float tot[MR][MR];
+    [[unroll]] for (uint i = 0; i < MR; i++)
+        [[unroll]] for (uint j = 0; j < MR; j++) { acc[i][j] = 0.0; tot[i][j] = 0.0; }
+    for (uint k0 = 0; k0 < PADDED_DIM; k0 += BK) {
+        [[unroll]] for (uint it = 0; it < IA; it++) {
+            uint idx = tid + it * WORKGROUP;
+            if (idx < SLOTS * BV) {
+                uvec4 a = floatBitsToUint(aok[it] ? slab.data[abase[it] + k0 / 4] : vec4(0.0));
+                uint lr = idx / BV, lq = idx % BV;
+                sm[(lq * 4 + 0) * SA + lr] = a.x; sm[(lq * 4 + 1) * SA + lr] = a.y;
+                sm[(lq * 4 + 2) * SA + lr] = a.z; sm[(lq * 4 + 3) * SA + lr] = a.w;
+            }
+        }
+        barrier();
+        // The stage holds both operands: rows ty * MR.., columns tx * MR..
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+            float ar[MR], br[MR];
+            [[unroll]] for (uint i = 0; i < MR; i++) ar[i] = uintBitsToFloat(sm[kk * SA + ty * MR + i]);
+            [[unroll]] for (uint j = 0; j < MR; j++) br[j] = uintBitsToFloat(sm[kk * SA + tx * MR + j]);
+            [[unroll]] for (uint i = 0; i < MR; i++)
+                [[unroll]] for (uint j = 0; j < MR; j++) acc[i][j] = fma(ar[i], br[j], acc[i][j]);
+        }
+        barrier();
+        if ((k0 + BK) % SLICE == 0 || k0 + BK >= PADDED_DIM) {
+            bool firstSlice = k0 + BK <= SLICE;
+            [[unroll]] for (uint i = 0; i < MR; i++)
+                [[unroll]] for (uint j = 0; j < MR; j++) {
+                    tot[i][j] = firstSlice ? acc[i][j] : tot[i][j] + acc[i][j];
+                    acc[i][j] = 0.0;
+                }
+        }
+    }
+
+    // The pair scores into shared memory (the stage is free after the loop's last barrier):
+    // s(candidate r, candidate c) at r * SLOTS + c
+    [[unroll]] for (uint i = 0; i < MR; i++) {
+        uint r = ty * MR + i;
+        if (r < n) {
+            float valueR = slabValues.data[first + r];
+            [[unroll]] for (uint j = 0; j < MR; j++) {
+                uint c = tx * MR + j;
+                if (c < n) {
+                    float score = combine(tot[i][j], valueR, slabValues.data[first + c]);
+                    sm[r * SLOTS + c] = floatBitsToUint(score);
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (tid != 0) {
+        return;
+    }
+    // The heuristic: positions of the selected links, in selection order
+    uint sel[SLOTS];
+    uint count = 0;
+    for (uint j = 0; j < n && count < params.levelM; j++) {
+        float cs = scores.data[first + j];
+        bool redundant = false;
+        for (uint q = 0; q < count; q++) {
+            uint s = sm[j * SLOTS + sel[q]];
+            // A NaN pair score is never redundant
+            if (is_nan_bits(s)) {
+                continue;
+            }
+            float es = scores.data[first + sel[q]];
+            float sf = uintBitsToFloat(s);
+            if (cs == es ? sf >= cs : sf > cs) {
+                redundant = true;
+                break;
+            }
+        }
+        if (!redundant) {
+            sel[count] = j;
+            links.data[p * params.levelM + count] = j;
+            count++;
+        }
+    }
+    for (uint q = count; q < params.levelM; q++) {
+        links.data[p * params.levelM + q] = NO_PICK;
+    }
+}

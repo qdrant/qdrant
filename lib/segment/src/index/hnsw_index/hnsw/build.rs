@@ -58,6 +58,8 @@ use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
 #[cfg(feature = "testing")]
 pub use self::pipnn_builder::with_pipnn_min_points;
+#[cfg(all(feature = "gpu", feature = "testing"))]
+pub use self::pipnn_builder::{gpu_pipnn_builds, with_gpu_pipnn_share_bytes};
 
 impl HNSWIndex {
     pub fn build<R: Rng + ?Sized>(
