@@ -250,7 +250,10 @@ storage:
     m: 16
 
     # Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build index.
-    ef_construct: 100
+    # If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium` (the default), 200 for `high`,
+    # 400 for `xhigh`.
+    # Setting it here makes it explicit for every new collection, so that `indexing_effort` no longer changes it.
+    # ef_construct: 100
 
     # Minimal size threshold (in KiloBytes) below which full-scan is preferred over HNSW search.
     # This measures the total size of vectors being queried against.
@@ -484,6 +487,7 @@ service:
   # If disabled, snapshot recovery will only work with local files and uploads.
   # Disabling this can mitigate SSRF risks in environments where the Qdrant node
   # has access to internal resources that should not be reachable by users.
+  # Snapshot shard transfers between cluster peers keep working.
   # Default: true
   # enable_snapshot_url_recovery: true
 
@@ -519,6 +523,16 @@ cluster:
     # replaying a huge amount of operations.
     # If 0 - disable compaction
     compact_wal_entries: 128
+
+# Wait this many seconds after startup, before loading any data.
+# For debugging: gives time to inspect the storage of a node that fails on startup.
+# startup_delay_sec: 0
+
+# Process resource limits (like `ulimit`) applied at startup. Unix only.
+# resource_limits:
+#   # Raise the soft limit on open files (RLIMIT_NOFILE) to the hard limit,
+#   # like `ulimit -n $(ulimit -Hn)` does.
+#   raise_open_files_limit: false
 
 # Set to true to prevent service from sending usage statistics to the developers.
 # Read more: https://qdrant.tech/documentation/guides/telemetry
@@ -569,3 +583,58 @@ tls:
 #   # Each entry is a JSON line with `"kind": "audit"`, to tell it apart from regular logs.
 #   # Default: file
 #   output: file
+
+# Remote indexing: build large HNSW graphs on an external indexing service
+# instead of this node. The node submits a task, the indexer connects back to
+# the internal gRPC port, reads the vectors, and uploads the graph.
+#
+# Requires `cluster.enabled`, `service.api_key` and
+# `service.enforce_internal_auth`, and does not work with
+# `cluster.p2p.enable_tls`. Otherwise it stays off, with an error in the log.
+#
+# indexing_service:
+#   # Where tasks are submitted: the indexing service, or a queue in front of it.
+#   # With `https://`, the connection is encrypted and the server verified.
+#   url: http://indexer:6340
+#   # Sent with every submission as `api-key`. Use an `https://` URL with it,
+#   # or it travels in cleartext, along with the task tokens.
+#   # api_key: your_secret_indexer_key
+#   # CA certificate that signed the certificate of an `https://` entry point.
+#   # Default: the system root certificates
+#   # ca_cert: ./tls/indexer_cacert.pem
+#   # Internal gRPC address of this node, as the indexer reaches it. Set per node.
+#   advertise_url: http://qdrant-0.qdrant-headless:6335
+#   # Build remotely only if the vector data of a vector name is at least this large.
+#   # Default: 134217728 (128 MB)
+#   min_index_size_bytes: 134217728
+#   # Heal an old graph locally only if it holds at least this share of the
+#   # points of the new segment, from 0 to 1. 0 always heals.
+#   # Default: 0.5
+#   min_healing_coverage: 0.5
+#   # Give a task up if the indexer does not call within this time. At least 10: the indexer
+#   # heartbeats every 5 seconds.
+#   # Default: 60
+#   heartbeat_timeout_sec: 60
+#   # Give a submitted task up if no indexer fetches it within this time.
+#   # Default: 300
+#   queue_timeout_sec: 300
+#   # What to do when a remote build fails:
+#   #   local - build locally right away
+#   #   retry - submit again, up to `max_retries` times, then build locally
+#   # Default: local
+#   on_failure: local
+#   # Default: 3
+#   max_retries: 3
+#   # How long the indexer waits for the next payload block before it fails the task.
+#   # Default: 600
+#   max_block_wait_sec: 600
+#   # Whether new index builds use the indexing service until shared indexing is
+#   # enabled or disabled with `PUT /cluster/settings/shared_indexing`. After that,
+#   # the switch set through the API is persisted and takes precedence.
+#   # Default: false
+#   enabled_by_default: false
+#   # Timeout of one submission to the entry point.
+#   # Default: 10
+#   submit_timeout_sec: 10
+#   # Sent with every task, for billing.
+#   # cluster_id: your_cluster_id

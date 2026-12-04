@@ -9,6 +9,7 @@ use common::ambient::hw::{self, HwMetric};
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
 use ecow::EcoString;
+use indexmap::IndexSet;
 use rstest::rstest;
 use serde_json::Value;
 use tempfile::Builder;
@@ -245,7 +246,8 @@ fn test_int_disk_map_index(#[case] index_type: IndexType) {
 
     assert!(
         !index
-            .except_cardinality(std::iter::empty())
+            .except_cardinality(&IndexSet::<IntPayloadType>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -285,7 +287,8 @@ fn test_string_disk_map_index(#[case] index_type: IndexType) {
 
     assert!(
         !index
-            .except_cardinality(vec![].into_iter())
+            .except_cardinality(&IndexSet::<String>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -303,7 +306,8 @@ fn test_empty_index(#[case] index_type: IndexType) {
 
     assert!(
         index
-            .except_cardinality(std::iter::empty())
+            .except_cardinality(&IndexSet::<String>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -411,15 +415,15 @@ fn test_map_index_reload(#[case] index_type: IndexType) {
         );
     }
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&1).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&1).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![0, 3]);
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![0, 4]);
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&3).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&3).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![3, 4]);
 }
@@ -482,7 +486,7 @@ fn test_map_index_reload_short_deleted_bitslice(#[case] index_type: IndexType) {
         "id 4 should be live (beyond bitslice)"
     );
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![3]);
 }
@@ -960,6 +964,52 @@ fn test_str_prefix_payload_blocks() {
     assert_eq!(value_blocks, vec![4, 4, 4]);
 }
 
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_str_prefix_payload_blocks_utf8(#[case] index_type: IndexType) {
+    use crate::index::field_index::FieldIndex;
+    use crate::json_path::JsonPath;
+    use crate::types::Match;
+
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
+    let data: Vec<Vec<EcoString>> = ["az", "az", "aé", "aê", "bz", "bé", "bê", "céa", "céb"]
+        .into_iter()
+        .map(|value| vec![EcoString::from(value)])
+        .collect();
+
+    save_map_index::<str>(&data, temp_dir.path(), index_type, |v| v.to_string().into());
+    let index = FieldIndex::KeywordIndex(load_map_index(&data, temp_dir.path(), index_type));
+    let key = JsonPath::new("test");
+
+    let mut prefix_blocks = Vec::new();
+    let mut value_blocks = Vec::new();
+    index
+        .for_each_payload_block(1, key.clone(), &mut |block| {
+            if let Some(Match::Prefix(prefix)) = &block.condition.r#match {
+                let points = index.filter(&block.condition)?.unwrap().count();
+                prefix_blocks.push((prefix.prefix.clone(), block.cardinality, points));
+            } else {
+                value_blocks.push((block.condition, block.cardinality));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // The heavy exact value suppresses the whole "a" prefix. All three "b"
+    // values belong to one block, and "cé" ends at a valid character boundary.
+    assert_eq!(
+        value_blocks,
+        vec![(FieldCondition::new_match(key, "az".to_string().into()), 2)]
+    );
+    assert_eq!(
+        prefix_blocks,
+        vec![("b".to_string(), 3, 3), ("cé".to_string(), 2, 2)]
+    );
+}
+
 /// `prefix_index.bin` must be tracked by `files()` / `immutable_files()`
 /// (snapshot manifest) exactly when the index is built with the prefix
 /// option.
@@ -1002,4 +1052,61 @@ fn test_prefix_index_file_tracking(#[case] with_prefix: bool) {
         temp_dir.path().join(PREFIX_INDEX_PATH).exists(),
         with_prefix
     );
+}
+
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
+    // Segment only contains keys 10 and 20 (plus key 30 whose only point is deleted),
+    // while the `except` filter includes keys absent from this segment (1..=5).
+    let data = vec![vec![10i64], vec![10], vec![20], vec![30]];
+
+    let temp_dir = Builder::new()
+        .prefix("except_absent_dir")
+        .tempdir()
+        .unwrap();
+    save_map_index::<IntPayloadType>(&data, temp_dir.path(), index_type, |v| (*v).into());
+    let mut index = load_map_index::<IntPayloadType>(&data, temp_dir.path(), index_type);
+    index.remove_point(3).unwrap();
+
+    // Excluding absent values + 1 present value (10) leaves point 2 (value 20) matching.
+    let excluded = IndexSet::from([1i64, 2, 3, 4, 5, 10]);
+    let est = index.except_cardinality(&excluded).unwrap();
+    assert_eq!(est.min, 1);
+    if index_type != IndexType::Mmap {
+        assert_eq!(est.max, 1);
+    } else {
+        assert!(est.min <= est.exp && est.exp <= est.max);
+    }
+
+    // Excluding all keys in the segment (10, 20, 30) yields exact 0 across all storage types.
+    let excluded_all = IndexSet::from([10i64, 20, 30]);
+    let est_zero = index.except_cardinality(&excluded_all).unwrap();
+    assert!(est_zero.equals_min_exp_max(&CardinalityEstimation::exact(0)));
+
+    // Excluding only the live keys (10, 20) while deleted key 30 remains in the index
+    // must not panic; MutableGridstore and RamMmap decrement `values_count` on delete so
+    // they return exact 0 immediately.
+    let excluded_live = IndexSet::from([10i64, 20]);
+    let est_live = index.except_cardinality(&excluded_live).unwrap();
+    if index_type != IndexType::Mmap {
+        assert!(est_live.equals_min_exp_max(&CardinalityEstimation::exact(0)));
+    } else {
+        assert!(est_live.min <= est_live.exp && est_live.exp <= est_live.max);
+    }
+
+    // Multi-valued point [10, 20] with excluded [1, 2, 10] still matches via 20.
+    let multi_data = vec![vec![10i64, 20]];
+    let multi_dir = Builder::new().prefix("except_multi_dir").tempdir().unwrap();
+    save_map_index::<IntPayloadType>(&multi_data, multi_dir.path(), index_type, |v| (*v).into());
+    let multi_index = load_map_index::<IntPayloadType>(&multi_data, multi_dir.path(), index_type);
+    let est_multi = multi_index
+        .except_cardinality(&IndexSet::from([1i64, 2, 10]))
+        .unwrap();
+    assert_eq!(est_multi.min, 1);
+    assert_eq!(est_multi.exp, 1);
+    assert_eq!(est_multi.max, 1);
 }

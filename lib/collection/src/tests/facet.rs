@@ -34,7 +34,6 @@ use rand::SeedableRng;
 use rand::distr::Distribution;
 use rand::rngs::StdRng;
 use rand_distr::Zipf;
-use rstest::rstest;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::data_types::vectors::VectorStructInternal;
 use segment::json_path::JsonPath;
@@ -342,26 +341,35 @@ async fn build_facet_fixture() -> ShardFixture {
 }
 
 /// Sweep no-filter / selective / broad filtering for both a low- and a
-/// high-cardinality field, comparing approximate faceting against exact.
+/// high-cardinality field, comparing approximate faceting against exact. All
+/// cases read the same fixture, so it is built once.
 #[tokio::test(flavor = "multi_thread")]
-#[rstest]
-#[case::low_card_no_filter(COLOUR_KEY, None)]
-#[case::low_card_selective_filter(COLOUR_KEY, Some(seq_below(SELECTIVE)))]
-#[case::low_card_broad_filter(COLOUR_KEY, Some(seq_below(BROAD)))]
-#[case::high_card_no_filter(TAG_KEY, None)]
-#[case::high_card_selective_filter(TAG_KEY, Some(seq_below(SELECTIVE)))]
-#[case::high_card_broad_filter(TAG_KEY, Some(seq_below(BROAD)))]
-async fn approx_facet_matches_exact_across_strategies(
-    #[case] key: &str,
-    #[case] filter: Option<Filter>,
-) {
+async fn approx_facet_matches_exact_across_strategies() {
     let fixture = build_facet_fixture().await;
-    let approx = fixture.approx(key, filter.clone()).await;
-    let exact = fixture.exact(key, filter.clone()).await;
-    assert_eq!(
-        approx, exact,
-        "approximate faceting must reproduce exact counts",
-    );
+    let cases = [
+        ("low_card_no_filter", COLOUR_KEY, None),
+        (
+            "low_card_selective_filter",
+            COLOUR_KEY,
+            Some(seq_below(SELECTIVE)),
+        ),
+        ("low_card_broad_filter", COLOUR_KEY, Some(seq_below(BROAD))),
+        ("high_card_no_filter", TAG_KEY, None),
+        (
+            "high_card_selective_filter",
+            TAG_KEY,
+            Some(seq_below(SELECTIVE)),
+        ),
+        ("high_card_broad_filter", TAG_KEY, Some(seq_below(BROAD))),
+    ];
+    for (name, key, filter) in cases {
+        let approx = fixture.approx(key, filter.clone()).await;
+        let exact = fixture.exact(key, filter).await;
+        assert_eq!(
+            approx, exact,
+            "{name}: approximate faceting must reproduce exact counts",
+        );
+    }
 
     fixture.shard.stop_gracefully().await;
 }

@@ -42,6 +42,7 @@ use crate::actix::api::retrieve_api::{get_point, get_points, scroll_points};
 use crate::actix::api::search_api::config_search_api;
 use crate::actix::api::service_api::config_service_api;
 use crate::actix::api::shards_api::config_shards_api;
+use crate::actix::api::shared_indexing_api::config_shared_indexing_api;
 use crate::actix::api::snapshot_api::config_snapshots_api;
 use crate::actix::api::update_api::config_update_api;
 use crate::actix::api::vector_name_api::config_vector_name_api;
@@ -50,7 +51,7 @@ use crate::actix::web_ui::{WEB_UI_PATH, web_ui_factory, web_ui_folder};
 use crate::common::auth::AuthKeys;
 use crate::common::debugger::DebuggerState;
 use crate::common::health;
-use crate::common::http_client::HttpClient;
+use crate::common::http_client::{HttpClient, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
 use crate::settings::{Settings, max_web_workers};
 use crate::tracing::LoggerHandle;
@@ -62,7 +63,7 @@ pub async fn index() -> impl Responder {
 
 pub fn init(
     dispatcher: Arc<Dispatcher>,
-    telemetry_collector: Arc<tokio::sync::Mutex<TelemetryCollector>>,
+    telemetry_collector: Arc<TelemetryCollector>,
     health_checker: Option<Arc<health::HealthChecker>>,
     settings: Settings,
     logger_handle: LoggerHandle,
@@ -75,15 +76,15 @@ pub fn init(
             AuthKeys::try_create(&settings.service, dispatcher.toc(&auth, &pass).clone());
         let upload_dir = dispatcher.toc(&auth, &pass).upload_dir().unwrap();
         let dispatcher_data = web::Data::from(dispatcher);
-        let actix_telemetry_collector = telemetry_collector
-            .lock()
-            .await
-            .actix_telemetry_collector
-            .clone();
+        let actix_telemetry_collector = telemetry_collector.actix_telemetry_collector.clone();
         let debugger_state = web::Data::new(DebuggerState::from_settings(&settings));
         let telemetry_collector_data = web::Data::from(telemetry_collector);
         let logger_handle_data = web::Data::new(logger_handle);
-        let http_client = web::Data::new(HttpClient::from_settings(&settings)?);
+        // Users can provide snapshot URLs through the REST API, always verify server certificates
+        let http_client = web::Data::new(HttpClient::from_settings(
+            &settings,
+            ServerCertVerification::Strict,
+        )?);
         let health_checker = web::Data::new(health_checker);
         let web_ui_available = web_ui_folder(&settings);
         let service_config = web::Data::new(settings.service.clone());
@@ -168,6 +169,7 @@ pub fn init(
                 .configure(config_local_shard_api)
                 .configure(config_audit_api)
                 .configure(config_quota_api)
+                .configure(config_shared_indexing_api)
                 // Ordering of services is important for correct path pattern matching
                 // See: <https://github.com/qdrant/qdrant/issues/3543>
                 .service(scroll_points)

@@ -1,7 +1,8 @@
+use std::io::Read as _;
 use std::ops::DerefMut as _;
 use std::path::{Path, PathBuf};
 
-use common::generic_consts::Random;
+use common::generic_consts::{Random, Sequential};
 use common::mmap::{Advice, AdviceSetting, Flusher, MmapSlice};
 use common::types::PointOffsetType;
 use common::universal_io::{
@@ -12,7 +13,7 @@ use fs_err as fs;
 use memmap2::MmapMut;
 
 use super::{MultivectorOffset, MultivectorOffsetsStorage, MultivectorOffsetsStorageWrite};
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::vector_storage::VectorOffsetType;
 use crate::vector_storage::chunked_vectors::ChunkedVectors;
 use crate::vector_storage::chunked_vectors::read_only::ReadOnlyChunkedVectors;
@@ -44,6 +45,13 @@ impl MultivectorOffsetsStorageRam {
             offsets: offsets_mmap_type.deref_mut().iter().copied().collect(),
             path: path.to_path_buf(),
         })
+    }
+
+    /// Check offsets loaded from disk. See [`validate_offsets_count`] and [`validate_offsets`].
+    pub fn validate(&self, points_count: usize, inner_vectors_count: usize) -> OperationResult<()> {
+        let Self { offsets, path: _ } = self;
+        validate_offsets_count(offsets.len(), points_count)?;
+        validate_offsets(offsets, 0, inner_vectors_count)
     }
 
     fn open_options(populate: Populate) -> OpenOptions {
@@ -160,6 +168,28 @@ impl MultivectorOffsetsStorageMmap<MmapFile> {
     pub fn load(path: &Path) -> OperationResult<Self> {
         Self::open(&MmapFs, path)
     }
+
+    /// Check offsets loaded from disk. See [`validate_offsets_count`] and [`validate_offsets`].
+    ///
+    /// Reads the file with plain sequential reads in batches, rather than through the mapping,
+    /// which is advised for random access and would not read ahead.
+    pub fn validate(&self, points_count: usize, inner_vectors_count: usize) -> OperationResult<()> {
+        /// Number of offsets to read at once, 512 KiB
+        const BATCH_LEN: usize = 64 * 1024;
+
+        let len = self.offsets.len()? as usize;
+        validate_offsets_count(len, points_count)?;
+
+        let mut file = fs::File::open(&self.path)?;
+        let mut buffer = vec![MultivectorOffset::default(); len.min(BATCH_LEN)];
+        for first_id in (0..len).step_by(BATCH_LEN) {
+            let batch = &mut buffer[..(len - first_id).min(BATCH_LEN)];
+            file.read_exact(bytemuck::cast_slice_mut(batch))?;
+            validate_offsets(batch, first_id, inner_vectors_count)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl<S: UniversalRead> MultivectorOffsetsStorageMmap<S> {
@@ -194,6 +224,32 @@ impl<S: UniversalRead> MultivectorOffsetsStorageMmap<S> {
             offsets,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Check offsets opened through `S`. See [`validate_offsets_count`] and [`validate_offsets`].
+    ///
+    /// Same check as [`MultivectorOffsetsStorageMmap::<MmapFile>::validate`], but every read goes
+    /// through `S`, for read-only storages. Reads the file in sequential batches.
+    pub fn validate_through_read(
+        &self,
+        points_count: usize,
+        inner_vectors_count: usize,
+    ) -> OperationResult<()> {
+        /// Number of offsets to read at once, 512 KiB
+        const BATCH_LEN: usize = 64 * 1024;
+
+        let len = self.offsets.len()? as usize;
+        validate_offsets_count(len, points_count)?;
+
+        let ranges = (0..len).step_by(BATCH_LEN).map(|first_id| {
+            let batch_len = (len - first_id).min(BATCH_LEN);
+            let byte_offset = (first_id * size_of::<MultivectorOffset>()) as u64;
+            (first_id, ReadRange::new(byte_offset, batch_len as u64))
+        });
+        self.offsets
+            .read_batch::<_, _, OperationError>(ranges, Sequential, |first_id, batch| {
+                validate_offsets(batch, first_id, inner_vectors_count)
+            })
     }
 
     pub fn populate(&self) -> OperationResult<()> {
@@ -476,6 +532,44 @@ impl<S: UniversalRead> MultivectorOffsetsStorage for MultivectorOffsetsStorageCh
     }
 }
 
+/// Check that there is an offset for each of the `points_count` points.
+///
+/// Scoring expects an offset for every point and panics otherwise. An immutable storage is
+/// always created with one offset per point.
+fn validate_offsets_count(offsets_count: usize, points_count: usize) -> OperationResult<()> {
+    if offsets_count < points_count {
+        return Err(OperationError::inconsistent_storage(format!(
+            "Quantized multivector storage has {offsets_count} offsets, but {points_count} points",
+        )));
+    }
+    Ok(())
+}
+
+/// Check that every offset only addresses existing inner vectors.
+///
+/// Scoring expects this and panics otherwise. Offsets loaded from disk may come from a crafted
+/// snapshot, so check them before use. `first_id` is the point offset of the first entry in
+/// `offsets`.
+fn validate_offsets(
+    offsets: &[MultivectorOffset],
+    first_id: usize,
+    inner_vectors_count: usize,
+) -> OperationResult<()> {
+    for (index, &MultivectorOffset { start, count }) in offsets.iter().enumerate() {
+        let in_bounds = start
+            .checked_add(count)
+            .is_some_and(|end| end as usize <= inner_vectors_count);
+        if !in_bounds {
+            return Err(OperationError::inconsistent_storage(format!(
+                "Quantized multivector offset of point {} addresses {count} inner vectors \
+                 starting at {start}, but there are only {inner_vectors_count}",
+                first_id + index,
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn create_offsets_file_from_iter(
     path: &Path,
     count: usize,
@@ -508,4 +602,80 @@ fn create_offsets_file_from_iter(
     }
     offsets_mmap_type.flusher()()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offset(start: PointOffsetType, count: PointOffsetType) -> MultivectorOffset {
+        MultivectorOffset { start, count }
+    }
+
+    #[test]
+    fn validate_offsets_bounds() {
+        // Ending exactly at the last inner vector is valid, so is an empty multivector at the end
+        validate_offsets(&[offset(0, 2), offset(2, 3), offset(5, 0)], 0, 5).unwrap();
+        validate_offsets(&[], 0, 0).unwrap();
+        validate_offsets(&[offset(0, 0)], 0, 0).unwrap();
+
+        // One past the end, past the end, and overflowing `u32`
+        validate_offsets(&[offset(0, 2), offset(2, 4)], 0, 5).unwrap_err();
+        validate_offsets(&[offset(6, 0)], 0, 5).unwrap_err();
+        validate_offsets(&[offset(1, 0)], 0, 0).unwrap_err();
+        validate_offsets(&[offset(u32::MAX, 2)], 0, usize::MAX).unwrap_err();
+        validate_offsets(&[offset(0xFFFF_FFF0, 2)], 0, 19_520).unwrap_err();
+    }
+
+    #[test]
+    fn validate_offsets_count_bounds() {
+        validate_offsets_count(3, 3).unwrap();
+        validate_offsets_count(4, 3).unwrap();
+        validate_offsets_count(2, 3).unwrap_err();
+        validate_offsets_count(0, 0).unwrap();
+    }
+
+    /// Spans several read batches, with the invalid offset in the last one, in the RAM and mmap
+    /// storage.
+    #[test]
+    fn validate_offsets_storages() {
+        let dir = tempfile::Builder::new()
+            .prefix("multivector-offsets")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("offsets.data");
+
+        let count = 2 * 64 * 1024 + 3;
+        let valid = (0..count as PointOffsetType).map(|id| offset(id * 2, 2));
+        let inner_vectors_count = count * 2;
+        let mut invalid: Vec<_> = valid.clone().collect();
+        invalid[count - 2] = offset(inner_vectors_count as PointOffsetType - 1, 2);
+
+        let mmap = MultivectorOffsetsStorageMmap::create(&path, valid.clone(), count).unwrap();
+        mmap.validate(count, inner_vectors_count).unwrap();
+        mmap.validate(count + 1, inner_vectors_count).unwrap_err();
+        drop(mmap);
+        let ram = MultivectorOffsetsStorageRam::load(&path).unwrap();
+        ram.validate(count, inner_vectors_count).unwrap();
+        ram.validate(count + 1, inner_vectors_count).unwrap_err();
+        drop(ram);
+
+        fs_err::write(&path, bytemuck::cast_slice(&invalid)).unwrap();
+        let err = MultivectorOffsetsStorageMmap::load(&path)
+            .unwrap()
+            .validate(count, inner_vectors_count)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("point {}", count - 2)),
+            "{err}"
+        );
+        let err = MultivectorOffsetsStorageRam::load(&path)
+            .unwrap()
+            .validate(count, inner_vectors_count)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("point {}", count - 2)),
+            "{err}"
+        );
+    }
 }

@@ -9,7 +9,7 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::{self, Hash, Hasher};
 use std::mem;
 use std::num::NonZeroU32;
-use std::ops::Deref;
+use std::ops::{Bound, Deref, RangeBounds};
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -22,7 +22,10 @@ use common::stable_hash::StableHash;
 use common::types::{PointOffsetType, ScoreType};
 use ecow::EcoString;
 use fnv::FnvBuildHasher;
-use geo::{Contains, Coord, Distance as GeoDistance, Haversine, LineString, Point, Polygon};
+use geo::{
+    BoundingRect, Contains, Coord, Distance as GeoDistance, Haversine, LineString, Point, Polygon,
+    Rect,
+};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use num_derive::FromPrimitive;
@@ -35,8 +38,8 @@ use uuid::Uuid;
 use validator::{Validate, ValidationError, ValidationErrors};
 use zerocopy::native_endian::U64;
 
-mod hnsw_config_serde;
-use self::hnsw_config_serde::HnswConfigDeserialize;
+mod graph_indexing;
+pub use self::graph_indexing::{IndexingAlgorithm, IndexingEffort};
 use crate::common::anonymize::Anonymize;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::{self, MaybeOneOrMany, MultiValue};
@@ -682,6 +685,7 @@ pub struct AcornSearchParams {
 
 /// Additional parameters of the search
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Validate, Clone, PartialEq, Default, Hash)]
+#[validate(schema(function = "validate_search_params"))]
 #[serde(rename_all = "snake_case")]
 pub struct SearchParams {
     /// Params relevant to HNSW index
@@ -691,6 +695,7 @@ pub struct SearchParams {
     pub hnsw_ef: Option<usize>,
 
     /// Search without approximation. If set to true, search may run long but with exact results.
+    /// Cannot be used together with `max_sparse_dims`.
     #[serde(default)]
     pub exact: bool,
 
@@ -720,6 +725,38 @@ pub struct SearchParams {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idf: Option<IdfParams>,
+
+    /// Only applicable to sparse vectors.
+    /// Keep only the provided number of dimensions from the query. Dimensions are selected by
+    /// largest absolute weight. This parameter enables approximate sparse search (Qdrant's
+    /// default is exact): use with caution. Cannot be used together with `exact`.
+    #[serde(default)]
+    #[validate(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sparse_dims: Option<usize>,
+}
+
+/// `exact` promises exact results, and `max_sparse_dims` makes sparse search approximate.
+/// The two contradict each other, so they are rejected together. Allowing the combination
+/// later is easier than forbidding it after clients rely on it.
+pub fn validate_search_params(params: &SearchParams) -> Result<(), ValidationError> {
+    let SearchParams {
+        hnsw_ef: _,
+        exact,
+        quantization: _,
+        indexed_only: _,
+        acorn: _,
+        idf: _,
+        max_sparse_dims,
+    } = params;
+    if *exact && max_sparse_dims.is_some() {
+        return Err(
+            ValidationError::new("exact_with_max_sparse_dims").with_message(Cow::Borrowed(
+                "`max_sparse_dims` cannot be used together with `exact`",
+            )),
+        );
+    }
+    Ok(())
 }
 
 /// Population over which IDF statistics are computed for scoring — the *IDF
@@ -843,8 +880,7 @@ impl Indexes {
 #[derive(
     Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Validate, Anonymize,
 )]
-// Reads a missing `ef_construct` as the default, without making it optional in the JSON schema
-#[serde(rename_all = "snake_case", from = "HnswConfigDeserialize")]
+#[serde(rename_all = "snake_case")]
 #[anonymize(false)]
 pub struct HnswConfig {
     /// Number of edges per node in the index graph. Larger the value - more accurate the search, more space required.
@@ -853,9 +889,11 @@ pub struct HnswConfig {
     /// This setting alone does not guarantee exact search.
     pub m: usize,
     /// Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build index.
-    // Read as `DEFAULT_HNSW_EF_CONSTRUCT` if missing, see `HnswConfigDeserialize`
+    /// If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium`,
+    /// 200 for `high`, 400 for `xhigh`.
     #[validate(range(min = 4))]
-    pub ef_construct: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ef_construct: Option<usize>,
     /// Minimal size threshold (in KiloBytes) below which full-scan is preferred over HNSW search.
     /// This measures the total size of vectors being queried against.
     /// When the maximum estimated amount of points that a condition satisfies is smaller than
@@ -890,6 +928,13 @@ pub struct HnswConfig {
     /// Requires quantized vectors to be enabled. Multi-vectors are not supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_storage: Option<bool>,
+    /// Algorithm that builds the graph. Default: `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexing_algorithm: Option<IndexingAlgorithm>,
+    /// How much work the graph build may spend on quality. Sets the parameters of graphs built
+    /// by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexing_effort: Option<IndexingEffort>,
 }
 
 impl HnswConfig {
@@ -904,7 +949,8 @@ impl HnswConfig {
     pub fn mismatch_requires_rebuild(&self, other: &Self) -> bool {
         let HnswConfig {
             m,
-            ef_construct,
+            // Compared resolved, so that a default derived from the effort counts as set
+            ef_construct: _,
             full_scan_threshold,
             max_indexing_threads: _,
             payload_m,
@@ -913,10 +959,13 @@ impl HnswConfig {
             on_disk: _,
             memory: _,
             inline_storage,
+            // Compared resolved, so that setting the default explicitly does not trigger a rebuild
+            indexing_algorithm: _,
+            indexing_effort: _,
         } = *self;
 
         m != other.m
-            || ef_construct != other.ef_construct
+            || self.ef_construct() != other.ef_construct()
             || full_scan_threshold != other.full_scan_threshold
             || payload_m != other.payload_m
             // Data on disk is the same, we have a unit test for that. We can eventually optimize
@@ -924,6 +973,35 @@ impl HnswConfig {
             // to flip this flag
             || self.memory_placement() != other.memory_placement()
             || inline_storage != other.inline_storage
+            || self.indexing_algorithm() != other.indexing_algorithm()
+            || self.indexing_effort() != other.indexing_effort()
+    }
+
+    /// Algorithm that builds the graph, [`IndexingAlgorithm::Auto`] if unset.
+    pub fn indexing_algorithm(&self) -> IndexingAlgorithm {
+        self.indexing_algorithm.unwrap_or_default()
+    }
+
+    /// Effort of the graph build, [`IndexingEffort::Medium`] if unset.
+    pub fn indexing_effort(&self) -> IndexingEffort {
+        self.indexing_effort.unwrap_or_default()
+    }
+
+    /// Effective `ef_construct`: the configured value, or the default of the effort if unset.
+    pub fn ef_construct(&self) -> usize {
+        self.ef_construct
+            .unwrap_or_else(|| self.indexing_effort().default_ef_construct())
+    }
+
+    /// This config with `ef_construct` set to its effective value. Configs that are persisted
+    /// with segments or returned by the API go through this, so that they always carry a value
+    /// and stay readable by versions where `ef_construct` is required.
+    #[must_use]
+    pub fn with_resolved_ef_construct(self) -> Self {
+        Self {
+            ef_construct: Some(self.ef_construct()),
+            ..self
+        }
     }
 
     /// Effective memory placement of the HNSW graph, resolving the new `memory` parameter
@@ -1700,19 +1778,22 @@ impl From<StrictModeConfig> for StrictModeConfigOutput {
     }
 }
 
+/// `ef_construct` of [`IndexingEffort::Medium`], the default effort.
 pub const DEFAULT_HNSW_EF_CONSTRUCT: usize = 100;
 
 impl Default for HnswConfig {
     fn default() -> Self {
         HnswConfig {
             m: 16,
-            ef_construct: DEFAULT_HNSW_EF_CONSTRUCT,
+            ef_construct: None,
             full_scan_threshold: DEFAULT_FULL_SCAN_THRESHOLD,
             max_indexing_threads: 0,
             on_disk: Some(false),
             memory: None,
             payload_m: None,
             inline_storage: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
         }
     }
 }
@@ -3635,6 +3716,22 @@ impl<T: Copy + PartialOrd> Range<T> {
     }
 }
 
+impl<T: Clone> Range<T> {
+    pub fn from_bounds(range: impl RangeBounds<T>) -> Self {
+        let (gte, gt) = match range.start_bound().cloned() {
+            Bound::Included(start) => (Some(start), None),
+            Bound::Excluded(start) => (None, Some(start)),
+            Bound::Unbounded => (None, None),
+        };
+        let (lte, lt) = match range.end_bound().cloned() {
+            Bound::Included(end) => (Some(end), None),
+            Bound::Excluded(end) => (None, Some(end)),
+            Bound::Unbounded => (None, None),
+        };
+        Range { lt, gt, gte, lte }
+    }
+}
+
 /// Values count filter request
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Copy, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -3735,6 +3832,14 @@ impl Hash for GeoRadius {
 
 impl CheckGeoPoint for GeoRadius {
     fn check_point(&self, point: &GeoPoint) -> bool {
+        // Cheap reject: the great-circle distance is at least the distance along the
+        // meridian. The margin keeps float rounding from rejecting a point on the edge.
+        let lat_distance =
+            (point.lat.0 - self.center.lat.0).abs().to_radians() * Haversine.radius();
+        if lat_distance * (1.0 - 1e-9) >= self.radius.0 {
+            return false;
+        }
+
         let query_center = Point::from(self.center);
         Haversine.distance(query_center, Point::from(*point)) < self.radius.0
     }
@@ -3748,10 +3853,23 @@ pub struct GeoPolygonShadow {
 
 pub struct PolygonWrapper {
     pub polygon: Polygon,
+    /// Bounding rectangle of the polygon, to reject most points without walking its rings.
+    bounding_rect: Option<Rect>,
 }
 
 impl CheckGeoPoint for PolygonWrapper {
     fn check_point(&self, point: &GeoPoint) -> bool {
+        if let Some(rect) = &self.bounding_rect {
+            let (min, max) = (rect.min(), rect.max());
+            let in_rect = min.x <= point.lon.0
+                && point.lon.0 <= max.x
+                && min.y <= point.lat.0
+                && point.lat.0 <= max.y;
+            if !in_rect {
+                return false;
+            }
+        }
+
         let point_new = Point::new(point.lon.0, point.lat.0);
         self.polygon.contains(&point_new)
     }
@@ -3794,8 +3912,28 @@ impl GeoPolygon {
         Ok(())
     }
 
-    // convert GeoPolygon to Geo crate Polygon class for checking point intersection
+    /// Convert to a [`PolygonWrapper`] for checking many points: also computes the bounding
+    /// rectangle, to reject points outside it cheaply.
     pub fn convert(&self) -> PolygonWrapper {
+        let polygon = self.to_geo_polygon();
+        let bounding_rect = polygon.bounding_rect();
+        PolygonWrapper {
+            polygon,
+            bounding_rect,
+        }
+    }
+
+    /// Convert to a [`PolygonWrapper`] for checking a single point: computing the bounding
+    /// rectangle would cost as much as the check it saves.
+    pub fn convert_unbounded(&self) -> PolygonWrapper {
+        PolygonWrapper {
+            polygon: self.to_geo_polygon(),
+            bounding_rect: None,
+        }
+    }
+
+    // convert GeoPolygon to Geo crate Polygon class for checking point intersection
+    fn to_geo_polygon(&self) -> Polygon {
         let exterior_line: LineString = LineString(
             self.exterior
                 .points
@@ -3825,9 +3963,7 @@ impl GeoPolygon {
                 .map(LineString)
                 .collect(),
         };
-        PolygonWrapper {
-            polygon: Polygon::new(exterior_line, interior_lines),
-        }
+        Polygon::new(exterior_line, interior_lines)
     }
 }
 
@@ -5051,8 +5187,23 @@ mod tests {
     use serde_json;
     use validator::Validate;
 
-    use super::test_utils::build_polygon_with_interiors;
+    use super::test_utils::{build_polygon, build_polygon_with_interiors};
     use super::*;
+
+    #[test]
+    fn test_range_from_bounds() {
+        let range = |lt, gt, gte, lte| Range { lt, gt, gte, lte };
+        assert_eq!(
+            Range::from_bounds(1..2),
+            range(Some(2), None, Some(1), None)
+        );
+        assert_eq!(Range::from_bounds(..=2), range(None, None, None, Some(2)));
+        let after_1 = (Bound::Excluded(1), Bound::Unbounded);
+        assert_eq!(
+            Range::from_bounds(after_1),
+            range(None, Some(1), None, None)
+        );
+    }
 
     #[test]
     fn test_memory_legacy_mapping() {
@@ -5129,6 +5280,65 @@ mod tests {
             ..legacy
         };
         assert!(legacy.mismatch_requires_rebuild(&cached));
+    }
+
+    #[test]
+    fn test_ef_construct_follows_effort_unless_set() {
+        let with = |ef_construct, indexing_effort| HnswConfig {
+            ef_construct,
+            indexing_effort,
+            ..HnswConfig::default()
+        };
+
+        // Unset: derived from the effort
+        assert_eq!(with(None, None).ef_construct(), 100);
+        assert_eq!(with(None, Some(IndexingEffort::Low)).ef_construct(), 64);
+        assert_eq!(with(None, Some(IndexingEffort::High)).ef_construct(), 200);
+        assert_eq!(with(None, Some(IndexingEffort::XHigh)).ef_construct(), 400);
+        // Set explicitly: wins over the effort
+        assert_eq!(
+            with(Some(150), Some(IndexingEffort::High)).ef_construct(),
+            150
+        );
+
+        // Segments persist the resolved value, which matches an unset config of the same effort
+        let high = with(None, Some(IndexingEffort::High));
+        assert_eq!(high.with_resolved_ef_construct().ef_construct, Some(200));
+        assert!(
+            !high
+                .with_resolved_ef_construct()
+                .mismatch_requires_rebuild(&high)
+        );
+
+        // A segment built before the effort was raised is rebuilt, unless `ef_construct` was set
+        let medium_segment = with(None, None).with_resolved_ef_construct();
+        assert!(medium_segment.mismatch_requires_rebuild(&high));
+        let explicit_segment = with(Some(100), None).with_resolved_ef_construct();
+        let explicit_high = with(Some(100), Some(IndexingEffort::High));
+        assert!(medium_segment.mismatch_requires_rebuild(&explicit_high)); // effort changed
+        let explicit_high_segment = explicit_high.with_resolved_ef_construct();
+        assert!(!explicit_high_segment.mismatch_requires_rebuild(&explicit_high));
+        assert_eq!(
+            explicit_segment.ef_construct(),
+            explicit_high.ef_construct()
+        );
+
+        // Configs persisted without `ef_construct` read as unset, and resolve from the effort
+        let read: HnswConfig = serde_json::from_str(
+            r#"{"m": 16, "full_scan_threshold_kb": 10000, "indexing_effort": "high"}"#,
+        )
+        .unwrap();
+        assert_eq!(read.ef_construct, None);
+        assert_eq!(read.ef_construct(), 200);
+        assert_eq!(read.full_scan_threshold, 10000);
+
+        // The REST name of `XHigh` is `xhigh`
+        let read: HnswConfig = serde_json::from_str(
+            r#"{"m": 16, "full_scan_threshold_kb": 10000, "indexing_effort": "xhigh"}"#,
+        )
+        .unwrap();
+        assert_eq!(read.indexing_effort, Some(IndexingEffort::XHigh));
+        assert_eq!(read.ef_construct(), 400);
     }
 
     #[test]
@@ -5586,6 +5796,56 @@ mod tests {
 
         let outside_result = radius.check_point(&GeoPoint::new_unchecked(1.5, 1.5));
         assert!(!outside_result);
+    }
+
+    /// The cheap rejects never change the outcome, also on the edge of the
+    /// radius or of the polygon's bounding rectangle.
+    #[test]
+    fn test_geo_cheap_reject_matches_exact_check() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt as _, SeedableRng as _};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..200 {
+            let center = GeoPoint::new_unchecked(
+                rng.random_range(-180.0..180.0),
+                rng.random_range(-89.0..89.0),
+            );
+            let radius = GeoRadius {
+                center,
+                radius: OrderedFloat(rng.random_range(1.0..5_000_000.0)),
+            };
+            // Due north or south at about the radius, where the meridian distance is the
+            // whole distance.
+            let edge = radius.radius.0 / Haversine.radius();
+            for _ in 0..200 {
+                let sign = [-1.0, 1.0][rng.random_range(0..2)];
+                let offset = edge.to_degrees() * (1.0 + rng.random_range(-1e-6..1e-6));
+                let lat = (center.lat.0 + sign * offset).clamp(-90.0, 90.0);
+                let point = GeoPoint::new_unchecked(center.lon.0, lat);
+                let exact =
+                    Haversine.distance(Point::from(center), Point::from(point)) < radius.radius.0;
+                assert_eq!(radius.check_point(&point), exact, "{radius:?} {point:?}");
+            }
+        }
+
+        let polygon = build_polygon(vec![
+            (0.0, 0.0),
+            (10.0, 2.0),
+            (8.0, 9.0),
+            (3.0, 10.0),
+            (-2.0, 4.0),
+            (0.0, 0.0),
+        ])
+        .convert();
+        for _ in 0..10_000 {
+            // On and around the bounding rectangle [-2, 10] x [0, 10].
+            let lon = [-2.0, 10.0, rng.random_range(-3.0..11.0)][rng.random_range(0..3)];
+            let lat = [0.0, 10.0, rng.random_range(-1.0..11.0)][rng.random_range(0..3)];
+            let point = GeoPoint::new_unchecked(lon, lat);
+            let exact = polygon.polygon.contains(&Point::new(lon, lat));
+            assert_eq!(polygon.check_point(&point), exact, "{point:?}");
+        }
     }
 
     #[test]

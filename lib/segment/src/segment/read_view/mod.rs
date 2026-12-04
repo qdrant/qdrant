@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 use ahash::{AHashMap, AHashSet};
 use common::types::DeferredBehavior;
+#[cfg(test)]
+pub(crate) use facet::{FacetPlan, default_sample_target};
 use uuid::Uuid;
 
 use crate::common::operation_error::OperationResult;
@@ -75,6 +77,11 @@ where
     TPS: PayloadStorageRead,
     TVD: VectorDataRead,
 {
+    #[cfg(feature = "testing")]
+    pub fn payload_index(&self) -> &'s TPI {
+        self.payload_index
+    }
+
     pub fn point_version(&self, point_id: PointIdType) -> Option<SeqNumberType> {
         // Feeds version-dedup (paired with `point_is_deferred`), which must see
         // the latest version — including a deferred head that out-versions the

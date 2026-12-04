@@ -96,6 +96,12 @@ pub struct SearchParams {
     /// payload fields. Rarely needed on mobile.
     #[uniffi(default = false)]
     pub indexed_only: bool,
+    /// Sparse vectors only. Keep only the provided number of dimensions from the query.
+    /// Dimensions are selected by largest absolute weight. Must be at least 1. This parameter
+    /// enables approximate sparse search (Qdrant's default is exact): use with caution.
+    /// `None` searches with the full query.
+    #[uniffi(default = None)]
+    pub max_sparse_dims: Option<u64>,
 }
 
 impl From<SearchParams> for SegmentSearchParams {
@@ -104,6 +110,7 @@ impl From<SearchParams> for SegmentSearchParams {
             hnsw_ef,
             exact,
             indexed_only,
+            max_sparse_dims,
         } = p;
         SegmentSearchParams {
             hnsw_ef: hnsw_ef.map(crate::error::clamp_usize),
@@ -112,6 +119,7 @@ impl From<SearchParams> for SegmentSearchParams {
             indexed_only,
             acorn: None,
             idf: None,
+            max_sparse_dims: max_sparse_dims.map(crate::error::clamp_usize),
         }
     }
 }
@@ -544,7 +552,13 @@ pub enum Fusion {
         weights: Option<Vec<f32>>,
     },
     /// Distribution-based Score Fusion.
-    Dbsf,
+    Dbsf {
+        /// Per-prefetch weights, aligned with `QueryRequest.prefetches`.
+        /// Each branch's normalized scores are multiplied by its weight before
+        /// summing; `None`/`null` weighs all branches equally.
+        #[uniffi(default = None)]
+        weights: Option<Vec<f32>>,
+    },
 }
 
 impl TryFrom<Fusion> for FusionInternal {
@@ -566,7 +580,19 @@ impl TryFrom<Fusion> for FusionInternal {
                         .map(|ws| ws.into_iter().map(ordered_float::OrderedFloat).collect()),
                 }
             }
-            Fusion::Dbsf => FusionInternal::Dbsf,
+            Fusion::Dbsf { weights } => {
+                if let Some(weights) = &weights
+                    && let Some(pos) = weights.iter().position(|w| !w.is_finite())
+                {
+                    return Err(crate::error::EdgeError::invalid_argument(format!(
+                        "DBSF weight at index {pos} must be finite"
+                    )));
+                }
+                FusionInternal::Dbsf {
+                    weights: weights
+                        .map(|ws| ws.into_iter().map(ordered_float::OrderedFloat).collect()),
+                }
+            }
         })
     }
 }
@@ -878,8 +904,8 @@ fn assert_every_scoring_query_is_mapped(q: shard::query::ScoringQuery) {
         shard::query::ScoringQuery::Fusion(f) => match f {
             // [`Fusion::Rrf`], including `weights`
             FusionInternal::Rrf { .. } => {}
-            // [`Fusion::Dbsf`]
-            FusionInternal::Dbsf => {}
+            // [`Fusion::Dbsf`], including `weights`
+            FusionInternal::Dbsf { .. } => {}
         },
         // [`ScoringQuery::OrderBy`]
         shard::query::ScoringQuery::OrderBy(o) => {

@@ -16,6 +16,9 @@ from .peer_proxy import PeerProxy
 
 
 WAIT_TIME_SEC = 30
+# Elections wait 4-8 s, longer than a loaded CI runner stalls a peer. Consensus operations take
+# ~2 ticks, so only for tests that don't wait for elections.
+LONGER_ELECTION_TIMEOUT_ENV = {"QDRANT__CLUSTER__CONSENSUS__TICK_PERIOD_MS": "200"}
 RETRY_INTERVAL_SEC = 0.2
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
@@ -862,9 +865,9 @@ def wait_for_uniform_collection_existence(collection_name: str, peer_api_uris: [
 
 
 def wait_for_collection_shard_transfers_count(peer_api_uri: str, collection_name: str,
-                                              expected_shard_transfer_count: int, headers={}):
+                                              expected_shard_transfer_count: int, headers={}, **kwargs):
     try:
-        wait_for(check_collection_shard_transfers_count, peer_api_uri, collection_name, expected_shard_transfer_count, headers=headers)
+        wait_for(check_collection_shard_transfers_count, peer_api_uri, collection_name, expected_shard_transfer_count, headers=headers, **kwargs)
     except Exception as e:
         print_collection_cluster_info(peer_api_uri, collection_name, headers=headers)
         raise e

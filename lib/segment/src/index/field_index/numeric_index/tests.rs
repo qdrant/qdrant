@@ -404,6 +404,41 @@ fn test_numeric_index_load_from_disk(#[case] index_type: IndexType) {
     );
 }
 
+/// Loading a pinned index reads every point's values from `point_to_values.bin`.
+/// A read that fails must fail the load, not produce an index without those points.
+#[test]
+fn test_pinned_numeric_index_load_fails_on_unreadable_values() {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::RamMmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    // Keep the header but cut off the per-point ranges and values, so every
+    // per-point read runs past the end of the file.
+    let point_to_values = temp_dir.path().join("point_to_values.bin");
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(&point_to_values)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+
+    let result = NumericIndex::<FloatPayloadType, FloatPayloadType>::new_immutable(
+        temp_dir.path(),
+        Memory::Pinned,
+        &empty_deleted(),
+    );
+    assert!(
+        result.is_err(),
+        "a pinned index must not load when its values can't be read",
+    );
+}
+
 #[rstest]
 #[case(IndexType::MutableGridstore)]
 #[case(IndexType::Mmap)]

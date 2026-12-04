@@ -13,7 +13,7 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::index::payload_config::StorageType;
-use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, GeoPoint, PayloadKeyType};
 
 /// Dispatcher impl: forwards every [`GeoIndexRead`] method to the active
@@ -58,6 +58,18 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
             ReadOnlyGeoIndex::Appendable(index) => GeoIndexRead::values_of_hash(index, hash),
             ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::values_of_hash(index, hash),
             ReadOnlyGeoIndex::OnDisk(index) => GeoIndexRead::values_of_hash(index, hash),
+        }
+    }
+
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyGeoIndex::Appendable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::Immutable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::OnDisk(index) => index.counts_of_hashes_batch(hashes, f),
         }
     }
 
@@ -222,7 +234,7 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        read_ops::filter_into(self, condition, sink)
     }
 
     fn estimate_cardinality(

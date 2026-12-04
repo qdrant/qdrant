@@ -799,6 +799,161 @@
         }
       }
     },
+    "/cluster/settings/shared_indexing": {
+      "get": {
+        "tags": [
+          "Distributed"
+        ],
+        "summary": "Get shared indexing switch",
+        "description": "Get whether new index builds may go to the shared indexing service. The switch is the same on every peer;\n`configured` tells whether the peer serving this request has a usable indexing service configured.\n",
+        "operationId": "get_shared_indexing",
+        "responses": {
+          "default": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "usage": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Usage"
+                        },
+                        {
+                          "nullable": true
+                        }
+                      ]
+                    },
+                    "time": {
+                      "type": "number",
+                      "format": "float",
+                      "description": "Time spent to process this request",
+                      "example": 0.002
+                    },
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    },
+                    "result": {
+                      "$ref": "#/components/schemas/SharedIndexingStatus"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Distributed"
+        ],
+        "summary": "Enable or disable shared indexing",
+        "description": "Let new index builds go to the shared indexing service, or keep them local, on every peer of the cluster.\nThe switch is propagated through consensus and persisted, so it survives restarts.\nOnly the switch can be changed: the indexing service and its parameters come from the configuration,\nand the request fails if it is not configured on the peer serving it.\nIndex builds already running on the shared indexing service are not affected.\n",
+        "operationId": "update_shared_indexing",
+        "requestBody": {
+          "description": "Shared indexing switch",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSharedIndexing"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "wait",
+            "in": "query",
+            "description": "If true, wait until the switch is confirmed by consensus on this peer.\nIf false - the request returns as soon as the change is proposed.\n",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "usage": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Usage"
+                        },
+                        {
+                          "nullable": true
+                        }
+                      ]
+                    },
+                    "time": {
+                      "type": "number",
+                      "format": "float",
+                      "description": "Time spent to process this request",
+                      "example": 0.002
+                    },
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    },
+                    "result": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/cluster/recover": {
       "post": {
         "tags": [
@@ -6882,7 +7037,7 @@
             "nullable": true
           },
           "ef_construct": {
-            "description": "Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build the index.",
+            "description": "Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build the index. If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium`, 200 for `high`, 400 for `xhigh`.",
             "type": "integer",
             "format": "uint",
             "minimum": 4,
@@ -6930,6 +7085,28 @@
             "description": "Store copies of original and quantized vectors within the HNSW index file. Default: false. Enabling this option will trade the search speed for disk usage by reducing amount of random seeks during the search. Requires quantized vectors to be enabled. Multi-vectors are not supported.",
             "type": "boolean",
             "nullable": true
+          },
+          "indexing_algorithm": {
+            "description": "Algorithm that builds the graph. Default: `auto`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IndexingAlgorithm"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "indexing_effort": {
+            "description": "How much work the graph build may spend on quality. Sets the parameters of graphs built by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IndexingEffort"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -6940,6 +7117,24 @@
           "cold",
           "cached",
           "pinned"
+        ]
+      },
+      "IndexingAlgorithm": {
+        "description": "Algorithm that builds the HNSW graph. Searches work the same way on graphs built by any of them.\n\n* `auto` - Pick per segment: PiPNN for the main graph of large segments with vectors it supports, HNSW otherwise. Default.\n\n* `hnsw` - Insert the points one by one into the graph. `ef_construct` controls the quality.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "hnsw"
+        ]
+      },
+      "IndexingEffort": {
+        "description": "How much work the graph build may spend on quality. Higher efforts take longer to build and give more accurate searches.\n\nSets the parameters of graphs built by PiPNN, and the default `ef_construct` of graphs built by HNSW. An `ef_construct` set explicitly takes precedence.",
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
         ]
       },
       "QuantizationConfig": {
@@ -7334,7 +7529,6 @@
         "description": "Config of HNSW index",
         "type": "object",
         "required": [
-          "ef_construct",
           "full_scan_threshold",
           "m"
         ],
@@ -7346,10 +7540,11 @@
             "minimum": 0
           },
           "ef_construct": {
-            "description": "Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build index.",
+            "description": "Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build index. If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium`, 200 for `high`, 400 for `xhigh`.",
             "type": "integer",
             "format": "uint",
-            "minimum": 4
+            "minimum": 4,
+            "nullable": true
           },
           "full_scan_threshold": {
             "description": "Minimal size threshold (in KiloBytes) below which full-scan is preferred over HNSW search. This measures the total size of vectors being queried against. When the maximum estimated amount of points that a condition satisfies is smaller than `full_scan_threshold_kb`, the query planner will use full-scan search instead of HNSW index traversal for better performance. Note: 1Kb = 1 vector of size 256",
@@ -7392,6 +7587,28 @@
             "description": "Store copies of original and quantized vectors within the HNSW index file. Default: false. Enabling this option will trade the search speed for disk usage by reducing amount of random seeks during the search. Requires quantized vectors to be enabled. Multi-vectors are not supported.",
             "type": "boolean",
             "nullable": true
+          },
+          "indexing_algorithm": {
+            "description": "Algorithm that builds the graph. Default: `auto`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IndexingAlgorithm"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "indexing_effort": {
+            "description": "How much work the graph build may spend on quality. Sets the parameters of graphs built by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IndexingEffort"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -12057,11 +12274,6 @@
             "default": true,
             "type": "boolean"
           },
-          "persist_proxy_segments": {
-            "description": "Persist proxy segment changes on disk. Prevents pinning the WAL while proxy segments are open. Replays the persisted changes on startup to guarantee data consistency. Required for serverless deployments where storage and compute is separated.",
-            "default": false,
-            "type": "boolean"
-          },
           "combined_vector_storage": {
             "description": "When `hnsw_config.inline_storage` enabled, use the `GraphInline` vector storage (aka inline-storage without standalone vector storage) for new segments.\n\nExisting `GraphInline` segments are always readable, regardless of this flag.",
             "default": true,
@@ -12073,12 +12285,12 @@
             "type": "boolean"
           },
           "pipnn_graph_building": {
-            "description": "Build the main HNSW graph of large segments with PiPNN instead of inserting point by point. When disabled, PiPNN is *never* used and graphs are built with HNSW. When enabled, PiPNN is used where it applies: segments that are large enough, have no older graph to build from, and whose vectors support it. Only changes how graphs are built: the resulting graph has the same format either way.\n\nDisabled by default: PiPNN ignores `ef_construct`, so with it the graph quality of large segments can only be tuned through `m`.",
+            "description": "Build the main HNSW graph of large segments with PiPNN instead of inserting point by point. When disabled, PiPNN is *never* used and graphs are built with HNSW, whatever the `indexing_algorithm` of the HNSW config. When enabled, the `auto` algorithm uses PiPNN where it applies: segments that are large enough, have no older graph to build from, and whose vectors support it. Only changes how graphs are built: the resulting graph has the same format either way.\n\nDisabled by default.",
             "default": false,
             "type": "boolean"
           },
           "serverless_compatible": {
-            "description": "Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`], [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`], [`Self::compact_logstore_tracker`], [`Self::persist_proxy_segments`] and [`Self::versioned_deletes`].\n\nNote that this will only be applied when passed into [`init_feature_flags`].",
+            "description": "Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`], [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`], [`Self::compact_logstore_tracker`] and [`Self::versioned_deletes`].\n\nNote that this will only be applied when passed into [`init_feature_flags`].",
             "default": false,
             "type": "boolean"
           }
@@ -15254,6 +15466,9 @@
             "$ref": "#/components/schemas/RrfQuery"
           },
           {
+            "$ref": "#/components/schemas/DbsfQuery"
+          },
+          {
             "$ref": "#/components/schemas/FormulaQuery"
           },
           {
@@ -15500,6 +15715,32 @@
           },
           "weights": {
             "description": "Weights for each prefetch source. Higher weight gives more influence on the final ranking. If not specified, all prefetches are weighted equally. The number of weights should match the number of prefetches.",
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "nullable": true
+          }
+        }
+      },
+      "DbsfQuery": {
+        "type": "object",
+        "required": [
+          "dbsf"
+        ],
+        "properties": {
+          "dbsf": {
+            "$ref": "#/components/schemas/Dbsf"
+          }
+        }
+      },
+      "Dbsf": {
+        "description": "Parameters for Distribution-Based Score Fusion",
+        "type": "object",
+        "properties": {
+          "weights": {
+            "description": "Weights for each prefetch source. Normalized scores of each prefetch are multiplied by its weight before being summed. Higher weight gives more influence on the final ranking. If not specified, all prefetches are weighted equally. The number of weights should match the number of prefetches. Weights must be non-negative.",
             "type": "array",
             "items": {
               "type": "number",
@@ -16108,7 +16349,7 @@
             "nullable": true
           },
           "exact": {
-            "description": "Search without approximation. If set to true, search may run long but with exact results.",
+            "description": "Search without approximation. If set to true, search may run long but with exact results. Cannot be used together with `max_sparse_dims`.",
             "default": false,
             "type": "boolean"
           },
@@ -16149,6 +16390,13 @@
                 "nullable": true
               }
             ]
+          },
+          "max_sparse_dims": {
+            "description": "Only applicable to sparse vectors. Keep only the provided number of dimensions from the query. Dimensions are selected by largest absolute weight. This parameter enables approximate sparse search (Qdrant's default is exact): use with caution. Cannot be used together with `exact`.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 1,
+            "nullable": true
           }
         }
       },
@@ -16265,8 +16513,27 @@
             "items": {
               "$ref": "#/components/schemas/QueryRequest"
             }
+          },
+          "on_error": {
+            "description": "What to do if one of the queries in the batch fails. Default: `fail_batch`",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BatchErrorMode"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
+      },
+      "BatchErrorMode": {
+        "description": "Defines how an error in one of the queries of a batch affects the whole batch\n\n* `fail_batch` - default, an error in any query fails the whole batch request * `fail_query` - an error caused by a query itself (e.g. a referenced point is not found) fails only that query. Its result is returned with empty `points` and the `error` field set, other queries are executed normally. Errors not related to a specific query (e.g. timeout, unavailable shards, strict mode) still fail the whole batch.",
+        "type": "string",
+        "enum": [
+          "fail_batch",
+          "fail_query"
+        ]
       },
       "QueryResponse": {
         "type": "object",
@@ -16279,8 +16546,57 @@
             "items": {
               "$ref": "#/components/schemas/ScoredPoint"
             }
+          },
+          "error": {
+            "description": "Error of this query, if it failed. Only set in batch responses requested with `on_error: fail_query`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueryBatchError"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
+      },
+      "QueryBatchError": {
+        "description": "Error of a single query in a batch",
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/QueryBatchErrorCode"
+          },
+          "message": {
+            "description": "Human-readable description of the error",
+            "type": "string"
+          },
+          "point_id": {
+            "description": "ID of the point which was not found, if `code` is `point_not_found`",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExtendedPointId"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          }
+        }
+      },
+      "QueryBatchErrorCode": {
+        "description": "Category of an error of a single query in a batch\n\n* `point_not_found` - a point referenced by the query (e.g. as a recommend example) does not exist * `not_found` - some other object referenced by the query does not exist * `bad_request` - the query is invalid * `other` - any other error",
+        "type": "string",
+        "enum": [
+          "point_not_found",
+          "not_found",
+          "bad_request",
+          "other"
+        ]
       },
       "QueryGroupsRequest": {
         "type": "object",
@@ -17436,6 +17752,38 @@
             "format": "uint8",
             "minimum": 0,
             "nullable": true
+          }
+        }
+      },
+      "SetSharedIndexing": {
+        "description": "Body of `PUT /cluster/settings/shared_indexing`. Only the switch: the indexing service and its parameters are configured in the settings, and unknown fields are rejected rather than silently ignored.",
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "description": "Let new index builds go to the shared indexing service, or keep them local. Builds already running on the service are not affected.",
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SharedIndexingStatus": {
+        "description": "Response of `GET /cluster/settings/shared_indexing`.",
+        "type": "object",
+        "required": [
+          "configured",
+          "enabled"
+        ],
+        "properties": {
+          "configured": {
+            "description": "Whether a shared indexing service is configured and usable on the peer serving the request. If not, the switch has no effect there.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "Whether new index builds on the peer serving the request go to the shared indexing service: the switch set through the API, or `indexing_service.enabled_by_default` until it is set. Always `false` if the service is not configured on this peer.",
+            "type": "boolean"
           }
         }
       }

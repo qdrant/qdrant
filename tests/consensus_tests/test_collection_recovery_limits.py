@@ -117,7 +117,8 @@ def test_collection_recovery_user_requests_above_limit(tmp_path: pathlib.Path):
 
     assert_project_root()
 
-    peer_urls, peer_dirs, bootstrap_url = start_cluster(tmp_path, N_PEERS)
+    env = LONGER_ELECTION_TIMEOUT_ENV
+    peer_urls, peer_dirs, bootstrap_url = start_cluster(tmp_path, N_PEERS, extra_env=env)
 
     create_collection(peer_urls[0], shard_number=N_SHARDS, replication_factor=N_SHARDS)
     wait_collection_exists_and_active_on_all_peers(collection_name="test_collection", peer_api_uris=peer_urls)
@@ -140,7 +141,7 @@ def test_collection_recovery_user_requests_above_limit(tmp_path: pathlib.Path):
 
     # Create an extra peer to allow moving some replicas
     peer_dirs.append(make_peer_folder(tmp_path, N_PEERS + 1))
-    peer_urls.append(start_peer(peer_dirs[-1], f"peer_{N_PEERS + 1}.log", bootstrap_url))
+    peer_urls.append(start_peer(peer_dirs[-1], f"peer_{N_PEERS + 1}.log", bootstrap_url, extra_env=env))
     wait_for_peer_online(peer_urls[-1])
 
     # Replicate all shards to our new peer
@@ -158,7 +159,7 @@ def test_collection_recovery_user_requests_above_limit(tmp_path: pathlib.Path):
         assert_http_ok(r)
 
     # Restart the peer, wait unil it is up
-    peer_url = start_peer(killed_peer_dir, "peer_0_restarted.log", bootstrap_url, port=restart_port)
+    peer_url = start_peer(killed_peer_dir, "peer_0_restarted.log", bootstrap_url, port=restart_port, extra_env=env)
     # Use a longer timeout: with 3 concurrent user-requested snapshot transfers running, the
     # leader can fall behind on heartbeats and trigger raft elections. The recovery transfer's
     # `RecoveryToPartial` proposal can be dropped during the leader election, and the retry

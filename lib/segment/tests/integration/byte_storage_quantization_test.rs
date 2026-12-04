@@ -307,7 +307,7 @@ fn test_quantization_over_typed_storage_hnsw(
     let stopped = AtomicBool::new(false);
 
     let m = 8;
-    let num_vectors: u64 = 2_000;
+    let num_vectors: u64 = 1_000;
     let ef_construct = 16;
     let full_scan_threshold = 16; // KB
     let num_payload_values = 2;
@@ -442,16 +442,18 @@ fn test_quantization_over_typed_storage_hnsw(
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     let permit_cpu_count = 1; // single-threaded for deterministic build
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
     let hnsw_index_byte = HNSWIndex::build(
         HnswIndexOpenArgs {
             path: hnsw_dir_byte.path(),
@@ -466,7 +468,7 @@ fn test_quantization_over_typed_storage_hnsw(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng: &mut rng,

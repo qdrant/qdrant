@@ -8,13 +8,17 @@ use segment::data_types::modifier::Modifier;
 use segment::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
 use segment::segment_constructor::cache_after_build::CacheAfterBuild;
 use segment::types::{
-    Distance, HnswConfig, Indexes, Memory, MultiVectorConfig, PayloadStorageType,
-    QuantizationConfig, SegmentConfig, SparseVectorDataConfig, SparseVectorStorageType,
-    VectorDataConfig, VectorNameBuf, VectorStorageDatatype, VectorStorageType,
+    Distance, HnswConfig, Indexes, Memory, MultiVectorConfig, PayloadFieldSchema, PayloadKeyType,
+    PayloadStorageType, QuantizationConfig, SegmentConfig, SparseVectorDataConfig,
+    SparseVectorStorageType, VectorDataConfig, VectorNameBuf, VectorStorageDatatype,
+    VectorStorageType,
 };
 
 pub const TEMP_SEGMENTS_PATH: &str = "temp_segments";
-pub const DEFAULT_MAX_SEGMENT_PER_CPU_KB: usize = 256_000;
+/// 30% above the former 256 MB: the merge optimizer won't merge a segment that
+/// would be more than 70% of the result, so segments stop growing at about 70%
+/// of the cap. With this margin they end near the former default.
+pub const DEFAULT_MAX_SEGMENT_PER_CPU_KB: usize = 332_800;
 pub const DEFAULT_INDEXING_THRESHOLD_KB: usize = 10_000;
 pub const DEFAULT_DELETED_THRESHOLD: f64 = 0.2;
 pub const DEFAULT_VACUUM_MIN_VECTOR_NUMBER: usize = 1000;
@@ -49,7 +53,9 @@ impl DenseVectorOptimizerConfig {
     /// Config for an indexed segment.
     pub fn indexed(&self) -> VectorDataConfig {
         self.vector_data_config(
-            Indexes::Hnsw(self.hnsw_config),
+            // Persisted with the segment: always with a value, so that versions where
+            // `ef_construct` is required can read the segment
+            Indexes::Hnsw(self.hnsw_config.with_resolved_ef_construct()),
             self.quantization_config.clone(),
         )
     }
@@ -153,6 +159,8 @@ pub struct SegmentOptimizerConfig {
     /// Live read of the collection's vector names, when wired in via
     /// [`SegmentOptimizerConfig::with_live_vector_names`]. `None` if no live source is available.
     pub live_vector_names: Option<LiveVectorNamesProvider>,
+    /// Payload indexes an optimized segment gets instead of its sources' union, when set.
+    pub payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
     /// See [`CacheAfterBuild`].
     pub cache_after_build: CacheAfterBuild,
 }

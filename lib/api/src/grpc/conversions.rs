@@ -32,6 +32,12 @@ use sparse::common::sparse_vector::validate_sparse_vector_impl;
 use tonic::Status;
 use uuid::Uuid;
 
+mod graph_indexing;
+
+pub use self::graph_indexing::{
+    convert_indexing_algorithm_from_proto_lossy, convert_indexing_algorithm_to_proto,
+    convert_indexing_effort_from_proto_lossy, convert_indexing_effort_to_proto,
+};
 use super::qdrant::{
     BinaryQuantization, BoolIndexParams, CompressionRatio, DatetimeIndexParams, DatetimeRange,
     Direction, FacetHit, FacetHitInternal, FacetValue, FacetValueInternal, FieldType,
@@ -1107,6 +1113,7 @@ impl TryFrom<SearchParams> for segment::types::SearchParams {
             indexed_only,
             acorn,
             idf,
+            max_sparse_dims,
         } = params;
         Ok(Self {
             hnsw_ef: hnsw_ef.map(|x| x as usize),
@@ -1115,6 +1122,7 @@ impl TryFrom<SearchParams> for segment::types::SearchParams {
             indexed_only: indexed_only.unwrap_or(false),
             acorn: acorn.map(segment::types::AcornSearchParams::from),
             idf: idf.map(segment::types::IdfParams::try_from).transpose()?,
+            max_sparse_dims: max_sparse_dims.map(|a| a as usize),
         })
     }
 }
@@ -1128,6 +1136,7 @@ impl From<segment::types::SearchParams> for SearchParams {
             indexed_only,
             acorn,
             idf,
+            max_sparse_dims,
         } = params;
         Self {
             hnsw_ef: hnsw_ef.map(|x| x as u64),
@@ -1136,6 +1145,7 @@ impl From<segment::types::SearchParams> for SearchParams {
             indexed_only: Some(indexed_only),
             acorn: acorn.map(AcornSearchParams::from),
             idf: idf.map(IdfParams::from),
+            max_sparse_dims: max_sparse_dims.map(|a| a as u64),
         }
     }
 }
@@ -2619,16 +2629,20 @@ impl From<HnswConfigDiff> for segment::types::HnswConfig {
             memory,
             payload_m,
             inline_storage,
+            indexing_algorithm,
+            indexing_effort,
         } = hnsw_config;
         Self {
             m: m.unwrap_or_default() as usize,
-            ef_construct: ef_construct.unwrap_or_default() as usize,
+            ef_construct: ef_construct.map(|v| v as usize),
             full_scan_threshold: full_scan_threshold.unwrap_or_default() as usize,
             max_indexing_threads: max_indexing_threads.unwrap_or_default() as usize,
             on_disk,
             memory: convert_memory_from_proto_lossy(memory),
             payload_m: payload_m.map(|x| x as usize),
             inline_storage,
+            indexing_algorithm: convert_indexing_algorithm_from_proto_lossy(indexing_algorithm),
+            indexing_effort: convert_indexing_effort_from_proto_lossy(indexing_effort),
         }
     }
 }
@@ -3650,6 +3664,7 @@ impl From<HardwareUsage> for HardwareData {
             HwMetric::VectorIoWrite => m(vector_io_write),
             HwMetric::RemoteIoCachedRead => m(remote_io_cached_read),
             HwMetric::RemoteIoNonCachedRead => m(remote_io_non_cached_read),
+            HwMetric::RemoteIoRounds => 0,
         })
     }
 }
@@ -3988,6 +4003,62 @@ fn datatype_to_grpc(dt: VectorStorageDatatype) -> grpc::Datatype {
         VectorStorageDatatype::Turbo4 => grpc::Datatype::Turbo4,
         VectorStorageDatatype::Turbo8 => grpc::Datatype::Turbo8,
         VectorStorageDatatype::Turbo16 => grpc::Datatype::Turbo16,
+    }
+}
+
+impl From<rest::BatchErrorMode> for crate::grpc::BatchErrorMode {
+    fn from(value: rest::BatchErrorMode) -> Self {
+        match value {
+            rest::BatchErrorMode::FailBatch => crate::grpc::BatchErrorMode::FailBatch,
+            rest::BatchErrorMode::FailQuery => crate::grpc::BatchErrorMode::FailQuery,
+        }
+    }
+}
+
+impl From<crate::grpc::BatchErrorMode> for rest::BatchErrorMode {
+    fn from(value: crate::grpc::BatchErrorMode) -> Self {
+        match value {
+            crate::grpc::BatchErrorMode::FailBatch => rest::BatchErrorMode::FailBatch,
+            crate::grpc::BatchErrorMode::FailQuery => rest::BatchErrorMode::FailQuery,
+        }
+    }
+}
+
+impl TryFrom<i32> for rest::BatchErrorMode {
+    type Error = Status;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        let mode = crate::grpc::BatchErrorMode::try_from(value)
+            .map_err(|_| Status::invalid_argument(format!("Unknown BatchErrorMode: {value}")))?;
+        Ok(Self::from(mode))
+    }
+}
+
+impl From<rest::QueryBatchErrorCode> for crate::grpc::QueryBatchErrorCode {
+    fn from(value: rest::QueryBatchErrorCode) -> Self {
+        match value {
+            rest::QueryBatchErrorCode::PointNotFound => {
+                crate::grpc::QueryBatchErrorCode::PointNotFound
+            }
+            rest::QueryBatchErrorCode::NotFound => crate::grpc::QueryBatchErrorCode::NotFound,
+            rest::QueryBatchErrorCode::BadRequest => crate::grpc::QueryBatchErrorCode::BadRequest,
+            rest::QueryBatchErrorCode::Other => crate::grpc::QueryBatchErrorCode::Other,
+        }
+    }
+}
+
+impl From<rest::QueryBatchError> for crate::grpc::QueryBatchError {
+    fn from(value: rest::QueryBatchError) -> Self {
+        let rest::QueryBatchError {
+            code,
+            message,
+            point_id,
+        } = value;
+        crate::grpc::QueryBatchError {
+            code: i32::from(crate::grpc::QueryBatchErrorCode::from(code)),
+            message,
+            point_id: point_id.map(PointId::from),
+        }
     }
 }
 

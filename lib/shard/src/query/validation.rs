@@ -1,3 +1,4 @@
+use ordered_float::OrderedFloat;
 use segment::common::operation_error::{OperationError, OperationResult};
 
 use super::planned_query::{MergePlan, RescoreStages, Source};
@@ -76,23 +77,63 @@ fn validate_query(query: &ScoringQuery, sources: &[Source]) -> OperationResult<(
 
 fn validate_fusion(fusion: &FusionInternal, num_sources: usize) -> OperationResult<()> {
     match fusion {
-        FusionInternal::Rrf {
-            k: _,
-            weights: Some(weights),
-        } => {
-            if weights.len() != num_sources {
-                return Err(OperationError::validation_error(format!(
-                    "RRF weights length ({}) does not match number of prefetches ({})",
-                    weights.len(),
-                    num_sources
-                )));
-            }
-            Ok(())
+        FusionInternal::Rrf { k: _, weights } => {
+            let Some(weights) = weights.as_deref() else {
+                return Ok(());
+            };
+            validate_weights_len("RRF", weights, num_sources)?;
+            // Negative RRF weights are allowed: they demote the points of a prefetch
+            validate_weights_finite("RRF", weights)
         }
-        FusionInternal::Rrf {
-            k: _,
-            weights: None,
-        } => Ok(()),
-        FusionInternal::Dbsf => Ok(()),
+        FusionInternal::Dbsf { weights } => {
+            let Some(weights) = weights.as_deref() else {
+                return Ok(());
+            };
+            validate_weights_len("DBSF", weights, num_sources)?;
+            validate_weights_finite("DBSF", weights)?;
+            validate_weights_non_negative("DBSF", weights)
+        }
     }
+}
+
+/// Checks that there is exactly one weight per prefetch.
+fn validate_weights_len(
+    method: &str,
+    weights: &[OrderedFloat<f32>],
+    num_sources: usize,
+) -> OperationResult<()> {
+    if weights.len() != num_sources {
+        return Err(OperationError::validation_error(format!(
+            "{method} weights length ({}) does not match number of prefetches ({num_sources})",
+            weights.len(),
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that every weight is a finite number (not NaN or infinite).
+fn validate_weights_finite(method: &str, weights: &[OrderedFloat<f32>]) -> OperationResult<()> {
+    if let Some((pos, weight)) = weights.iter().enumerate().find(|(_, w)| !w.is_finite()) {
+        return Err(OperationError::validation_error(format!(
+            "{method} weight at index {pos} must be a finite number, got {weight}",
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that no weight is negative.
+fn validate_weights_non_negative(
+    method: &str,
+    weights: &[OrderedFloat<f32>],
+) -> OperationResult<()> {
+    if let Some((pos, weight)) = weights
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.into_inner() < 0.0)
+    {
+        return Err(OperationError::validation_error(format!(
+            "{method} weight at index {pos} must be non-negative, got {weight}",
+        )));
+    }
+    Ok(())
 }
