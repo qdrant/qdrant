@@ -291,8 +291,7 @@ struct GeohashBoundingBox {
     #[cfg_attr(not(test), expect(dead_code))]
     south_east: GeoHash, // field is not involved in the calculations, but is kept for symmetry
     north_east: GeoHash,
-    /// The rectangle wraps around the antimeridian, so it covers the longitudes
-    /// outside the short interval between `north_west` and `north_east`.
+    /// West edge is east of the east edge: the box wraps around the antimeridian.
     crosses_antimeridian: bool,
 }
 
@@ -315,18 +314,14 @@ impl GeohashBoundingBox {
         let mut from_row: GeoHash = self.north_west.truncate(precision);
         let mut to_row: GeoHash = self.north_east.truncate(precision);
 
+        // Both edges of a wrapping box in one cell: each row spans the whole globe.
+        if self.crosses_antimeridian && precision > 0 && from_row == to_row {
+            return None;
+        }
+
         let to_column = self.south_west.truncate(precision);
 
         loop {
-            // When the rectangle crosses the antimeridian and both row endpoints
-            // truncate to the same geohash at this precision, the covered
-            // longitudes wrap all the way around the globe. A single cell does
-            // not cover them, so report that this precision needs too many
-            // regions and let the caller fall back to a coarser one.
-            if self.crosses_antimeridian && precision > 0 && from_row == to_row {
-                return None;
-            }
-
             let mut current = from_row;
             loop {
                 seen.push(current);
