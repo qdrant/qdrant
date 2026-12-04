@@ -434,12 +434,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
+        Range::from_bounds(..2.6),
         vec![1, 2, 3, 4, 5, 6, 7],
     );
 
@@ -478,16 +473,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
         vec![3, 4, 6, 7, 8, 9],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
-        vec![3, 4, 6, 7],
-    );
+    test_cond(index.inner(), Range::from_bounds(..2.6), vec![3, 4, 6, 7]);
 
     test_cond(
         index.inner(),
@@ -551,12 +537,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
+        Range::from_bounds(..2.6),
         vec![1, 2, 3, 4, 5, 6, 7],
     );
 
@@ -606,16 +587,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
         vec![3, 4, 6, 7, 8, 9],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
-        vec![3, 4, 6, 7],
-    );
+    test_cond(index.inner(), Range::from_bounds(..2.6), vec![3, 4, 6, 7]);
 
     test_cond(
         index.inner(),
@@ -884,10 +856,7 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `lt: 1.5` ⇒ `< 1.5` ⇒ integer 1 must match, integer 2 must NOT.
     assert_eq!(
-        run(Range {
-            lt: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(..1.5)),
         vec![0],
         "lt: 1.5 must include integer 1 and exclude 2",
     );
