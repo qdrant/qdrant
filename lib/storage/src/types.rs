@@ -72,11 +72,11 @@ pub struct PerformanceConfig {
     /// Points written while a shard snapshot is taken go into a temporary segment. If it holds
     /// at most this many points when the snapshot is done, they are moved into an existing
     /// appendable segment and the temporary segment is removed. Otherwise it is kept as a regular
-    /// segment. `0` always keeps it.
+    /// segment. `0` always keeps it. Unset uses the default of 1000.
     ///
     /// The shard blocks reads and writes while the points are moved, so keep this small.
-    #[serde(default)]
-    pub temp_segment_absorb_max_points: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_segment_absorb_max_points: Option<usize>,
 }
 
 const fn default_io_shard_transfers_limit() -> Option<usize> {
