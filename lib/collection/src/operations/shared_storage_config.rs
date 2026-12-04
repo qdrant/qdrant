@@ -15,6 +15,10 @@ use crate::shards::transfer::ShardTransferMethod;
 const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_UPDATE_QUEUE_SIZE: usize = 200;
 const DEFAULT_UPDATE_QUEUE_SIZE_LISTENER: usize = DEFAULT_UPDATE_QUEUE_SIZE;
+/// Default for [`SharedStorageConfig::temp_segment_absorb_max_points`]. Covers the writes that a
+/// snapshot under moderate write load collects, while keeping the move short, since updates are
+/// blocked while it runs.
+const DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS: usize = 1000;
 /// Maximum number of operations which are stored in RAM in update worker queue.
 /// If there are more pending operations, operation data
 /// will be read from WAL when processing the operation.
@@ -43,7 +47,8 @@ pub struct SharedStorageConfig {
     pub load_concurrency_config: LoadConcurrencyConfig,
     pub search_thread_count: usize,
     /// Moves a temporary segment's points into an existing appendable segment, if it holds at
-    /// most this many. `0` always keeps the temporary segment.
+    /// most this many. `0` always keeps the temporary segment. Defaults to
+    /// [`DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS`].
     pub temp_segment_absorb_max_points: usize,
 }
 
@@ -65,7 +70,7 @@ impl Default for SharedStorageConfig {
             hnsw_global_config: HnswGlobalConfig::default(),
             load_concurrency_config: LoadConcurrencyConfig::default(),
             search_thread_count: common::defaults::search_thread_count(common::cpu::get_num_cpus()),
-            temp_segment_absorb_max_points: 0,
+            temp_segment_absorb_max_points: DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS,
         }
     }
 }
@@ -88,7 +93,7 @@ impl SharedStorageConfig {
         hnsw_global_config: HnswGlobalConfig,
         load_concurrency_config: LoadConcurrencyConfig,
         search_thread_count: usize,
-        temp_segment_absorb_max_points: usize,
+        temp_segment_absorb_max_points: Option<usize>,
     ) -> Self {
         let update_queue_size = update_queue_size.unwrap_or(match node_type {
             NodeType::Normal => DEFAULT_UPDATE_QUEUE_SIZE,
@@ -110,7 +115,8 @@ impl SharedStorageConfig {
             hnsw_global_config,
             load_concurrency_config,
             search_thread_count,
-            temp_segment_absorb_max_points,
+            temp_segment_absorb_max_points: temp_segment_absorb_max_points
+                .unwrap_or(DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS),
         }
     }
 }
