@@ -193,7 +193,7 @@ storage:
     # unless that would take the appendable segment to the indexing threshold.
     # Otherwise it is kept as a regular segment. 0 always keeps it.
     # The shard blocks reads and writes while the points are moved, so keep this small.
-    #temp_segment_absorb_max_points: 1000
+    #temp_segment_absorb_max_points: 512
 
   optimizers:
     # The minimal fraction of deleted vectors in a segment, required to perform segment optimization
