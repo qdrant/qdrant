@@ -18,7 +18,8 @@ impl Scenario {
         scn.config = Arc::new(
             DiskCacheConfig::new(remote_dir, local_dir)
                 .unwrap()
-                .with_mirror_mode(MirrorMode::Persistent),
+                .with_mirror_mode(MirrorMode::Persistent)
+                .unwrap(),
         );
         scn
     }
@@ -134,6 +135,30 @@ fn second_live_instance_gets_its_own_mirror() {
     drop(first);
     let third = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     assert_eq!(third.local_path, stable);
+}
+
+#[test]
+fn second_persistent_config_on_the_dir_keeps_its_own_mirrors() {
+    let _scope = ambient::test_guard();
+    let mut scn = Scenario::persistent(BLOCK_SIZE * 2);
+    let stable = scn.local_path_base();
+
+    let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&first, 0);
+
+    let remote_dir = scn.remote_path.parent().unwrap().to_path_buf();
+    let local_dir = scn.config.local_dir().to_path_buf();
+    scn.config = Arc::new(
+        DiskCacheConfig::new(remote_dir, local_dir)
+            .unwrap()
+            .with_mirror_mode(MirrorMode::Persistent)
+            .unwrap(),
+    );
+    let second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&second, 0);
+
+    assert_eq!(read_block(&first, 0), scn.data[..BLOCK_SIZE]);
+    assert_ne!(second.local_path, stable);
 }
 
 #[test]
