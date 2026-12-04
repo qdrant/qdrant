@@ -444,6 +444,7 @@ impl TableOfContent {
                     shards,
                     transfers,
                     shards_key_mapping,
+                    resharding,
                     ..
                 } = collection.state().await;
                 let all_peers: HashSet<_> = self
@@ -478,6 +479,7 @@ impl TableOfContent {
                     destination_replicas,
                     &transfers,
                     &shards_key_mapping,
+                    resharding.as_ref().map(|resharding| resharding.direction),
                 )?;
 
                 let on_finish = {
