@@ -9,7 +9,9 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::{self, Hash, Hasher};
 use std::mem;
 use std::num::NonZeroU32;
-use std::ops::{Bound, Deref, RangeBounds};
+use std::ops::Deref;
+#[cfg(any(test, feature = "testing"))]
+use std::ops::{Bound, RangeBounds};
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -3694,6 +3696,19 @@ pub struct Range<T> {
 }
 
 impl<T: Copy> Range<T> {
+    /// Construct [Range<T>] from Rust built-in range literal.
+    ///
+    /// Possible combinations:
+    /// `  ..      ` `  gte..      `
+    /// `  ..lt    ` `  gte..lt    `
+    /// `  ..=lte  ` `  gte..=lte  `
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_bounds<B: RangeBounds<T>>(range: B) -> Self {
+        let (gte, gt) = extract_bound(range.start_bound());
+        let (lte, lt) = extract_bound(range.end_bound());
+        Range { lt, gt, gte, lte }
+    }
+
     /// Convert range to a range of another type
     pub fn map<U, F: Fn(T) -> U>(&self, f: F) -> Range<U> {
         let Self { lt, gt, gte, lte } = self;
@@ -3706,6 +3721,14 @@ impl<T: Copy> Range<T> {
     }
 }
 
+impl Range<OrderedFloat<FloatPayloadType>> {
+    /// Construct [Range<OrderedFloat<f64>>] from Rust built-in range literal over `f64`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_bounds_float(range: impl RangeBounds<FloatPayloadType>) -> Self {
+        Range::from_bounds(range).map(OrderedFloat)
+    }
+}
+
 impl<T: Copy + PartialOrd> Range<T> {
     pub fn check_range(&self, number: T) -> bool {
         let Self { lt, gt, gte, lte } = self;
@@ -3713,22 +3736,6 @@ impl<T: Copy + PartialOrd> Range<T> {
             && gt.is_none_or(|x| number > x)
             && lte.is_none_or(|x| number <= x)
             && gte.is_none_or(|x| number >= x)
-    }
-}
-
-impl<T: Clone> Range<T> {
-    pub fn from_bounds(range: impl RangeBounds<T>) -> Self {
-        let (gte, gt) = match range.start_bound().cloned() {
-            Bound::Included(start) => (Some(start), None),
-            Bound::Excluded(start) => (None, Some(start)),
-            Bound::Unbounded => (None, None),
-        };
-        let (lte, lt) = match range.end_bound().cloned() {
-            Bound::Included(end) => (Some(end), None),
-            Bound::Excluded(end) => (None, Some(end)),
-            Bound::Unbounded => (None, None),
-        };
-        Range { lt, gt, gte, lte }
     }
 }
 
@@ -3747,6 +3754,14 @@ pub struct ValuesCount {
 }
 
 impl ValuesCount {
+    /// Similar to [Range::from_bounds].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_bounds(range: impl RangeBounds<usize>) -> Self {
+        let (gte, gt) = extract_bound(range.start_bound());
+        let (lte, lt) = extract_bound(range.end_bound());
+        ValuesCount { lt, gt, gte, lte }
+    }
+
     pub fn check_count(&self, count: usize) -> bool {
         let Self { lt, gt, gte, lte } = self;
         lt.is_none_or(|x| count < x)
@@ -3766,15 +3781,12 @@ impl ValuesCount {
     }
 }
 
-#[cfg(test)]
-impl From<std::ops::Range<usize>> for ValuesCount {
-    fn from(range: std::ops::Range<usize>) -> Self {
-        Self {
-            gte: Some(range.start),
-            lt: Some(range.end),
-            gt: None,
-            lte: None,
-        }
+#[cfg(any(test, feature = "testing"))]
+fn extract_bound<T: Copy>(bound: Bound<&T>) -> (Option<T>, Option<T>) {
+    match bound {
+        Bound::Included(&start) => (Some(start), None),
+        Bound::Excluded(&start) => (None, Some(start)),
+        Bound::Unbounded => (None, None),
     }
 }
 
