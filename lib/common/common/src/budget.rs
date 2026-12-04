@@ -341,8 +341,16 @@ impl ResourcePermit {
         self.on_manual_release = Some(Box::new(on_release));
     }
 
-    /// Merge the other resource permit into this one
+    /// Merge the other resource permit into this one. Neither may have lent CPUs, see
+    /// [`Self::lend_cpu`].
     pub fn merge(&mut self, mut other: Self) {
+        // Lent CPUs are not merged: `full_cpus` would count more than was ever acquired
+        debug_assert_eq!(
+            (self.lent_cpus, other.lent_cpus),
+            (0, 0),
+            "merging a permit that has lent CPUs",
+        );
+
         self.num_cpus += other.num_cpus;
         self.num_io += other.num_io;
 
