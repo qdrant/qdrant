@@ -831,12 +831,7 @@ fn test_integer_index_types(test_segments: &TestSegments) -> Result<()> {
 fn test_cardinality_estimation(test_segments: &TestSegments) -> Result<()> {
     let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(INT_KEY),
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(OrderedFloat(50.)),
-            lte: Some(OrderedFloat(100.)),
-        },
+        Range::from_bounds_float(50.0..=100.0),
     )));
 
     let estimation = test_segments

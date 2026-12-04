@@ -475,16 +475,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     // Remove some points
     index.remove_point(1).unwrap();
@@ -535,16 +526,7 @@ fn test_numeric_index(#[case] index_type: IndexType) {
         vec![3, 4, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 }
 
 #[rstest]
@@ -620,16 +602,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     // Remove some points
     index.remove_point(1).unwrap();
@@ -691,16 +664,7 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
         vec![3, 4, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     assert_eq!(index.inner().get_points_count(), 6);
 }
@@ -896,12 +860,7 @@ fn test_remove_reopen() {
 
     // Range query covering all four original values returns only the live
     // ones; deleted points must be filtered out by the immutable index.
-    let range = Range {
-        lt: None,
-        gt: None,
-        gte: Some(OrderedFloat(0.0)),
-        lte: Some(OrderedFloat(100.0)),
-    };
+    let range = Range::from_bounds_float(0.0..=100.0);
     let mut hits: Vec<_> = index
         .inner()
         .filter(&FieldCondition::new_range(JsonPath::new("unused"), range))
@@ -1039,24 +998,14 @@ fn test_block_index_fallback_equivalence() {
         let b: FloatPayloadType = rng.random_range(-10.0..110.0);
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let (lo, hi) = (OrderedFloat(lo), OrderedFloat(hi));
-        queries.push(Range {
-            lt: None,
-            gt: None,
-            gte: Some(lo),
-            lte: Some(hi),
-        });
+        queries.push(Range::from_bounds(lo..=hi));
         queries.push(Range {
             lt: Some(hi),
             gt: Some(lo),
             gte: None,
             lte: None,
         });
-        queries.push(Range {
-            lt: None,
-            gt: None,
-            gte: Some(lo),
-            lte: Some(lo),
-        });
+        queries.push(Range::from_bounds(lo..=lo));
     }
 
     let deleted = empty_deleted();

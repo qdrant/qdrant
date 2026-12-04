@@ -5624,12 +5624,7 @@ mod tests {
         let dt_gte = DateTimePayloadType::from_str("2024-01-01T00:00:00Z").unwrap();
         let dt_lte = DateTimePayloadType::from_str("2024-12-31T23:59:59Z").unwrap();
 
-        let range = RangeInterface::DateTime(Range {
-            lt: None,
-            gt: None,
-            gte: Some(dt_gte),
-            lte: Some(dt_lte),
-        });
+        let range = RangeInterface::DateTime(Range::from_bounds(dt_gte..=dt_lte));
 
         // serde_cbor uses non-human-readable format
         let binary = serde_cbor::to_vec(&range).expect("serialize");

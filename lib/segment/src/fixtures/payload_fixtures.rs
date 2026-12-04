@@ -3,7 +3,6 @@ use std::ops::{Range, RangeInclusive};
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
 use itertools::Itertools;
-use ordered_float::OrderedFloat;
 use rand::distr::{Alphanumeric, SampleString};
 use rand::seq::IndexedRandom;
 use rand::{Rng, RngExt};
@@ -217,12 +216,9 @@ pub fn random_simple_condition<R: Rng + ?Sized>(rnd_gen: &mut R) -> Condition {
     } else {
         Condition::Field(FieldCondition::new_range(
             INT_KEY.parse().unwrap(),
-            RangeCondition {
-                lt: None,
-                gt: None,
-                gte: Some(OrderedFloat(rnd_gen.random_range(INT_RANGE) as f64)),
-                lte: Some(OrderedFloat(rnd_gen.random_range(INT_RANGE) as f64)),
-            },
+            RangeCondition::from_bounds_float(
+                rnd_gen.random_range(INT_RANGE) as f64..=rnd_gen.random_range(INT_RANGE) as f64,
+            ),
         ))
     }
 }

@@ -186,12 +186,7 @@ impl ElementCondition {
             ElementCondition::PriceRange { gte, lte } => {
                 Condition::Field(FieldCondition::new_range(
                     price(),
-                    Range {
-                        lt: None,
-                        gt: None,
-                        gte: Some((*gte as f64).into()),
-                        lte: Some((*lte as f64).into()),
-                    },
+                    Range::from_bounds_float(*gte as f64..=*lte as f64),
                 ))
             }
             ElementCondition::ShopEq(shop_eq) => Condition::Field(FieldCondition::new_match(
