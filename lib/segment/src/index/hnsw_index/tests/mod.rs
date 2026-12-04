@@ -3,6 +3,7 @@ mod test_graph_connectivity;
 mod test_heal_payload_links;
 mod test_pipnn_build;
 mod test_pipnn_duplicates;
+mod test_turbo8_graph_building;
 
 use common::ambient;
 use common::types::PointOffsetType;
