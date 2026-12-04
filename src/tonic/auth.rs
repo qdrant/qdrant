@@ -87,8 +87,8 @@ where
     }
 
     // Remote indexing: the indexer has no API key. The service checks the one-time task
-    // token itself, and serves only the data of that task. No `Auth` is attached, so no other
-    // handler can be reached this way.
+    // token itself, before decoding the request, and serves only the data of that task. No
+    // `Auth` is attached, so no other handler can be reached this way.
     if scope == AuthScope::Internal && path.starts_with(INDEXING_TASK_SERVICE_PATH) {
         return Ok(req);
     }

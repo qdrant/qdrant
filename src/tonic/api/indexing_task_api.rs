@@ -3,6 +3,7 @@
 //! Authorization is the one-time task token in the `x-qdrant-indexing-token` header, checked
 //! here, so it holds whether or not the internal port has an auth layer. The auth layer lets
 //! these paths through without an API key, which the indexer does not have.
+//! [`token_interceptor`] checks the token before a request is decoded.
 
 use std::pin::Pin;
 use std::time::Duration;
@@ -54,6 +55,16 @@ fn token<T>(request: &Request<T>) -> Result<TaskToken, Status> {
         .and_then(|value| value.to_str().ok())
         .and_then(TaskToken::from_hex)
         .ok_or_else(|| Status::permission_denied("invalid or revoked indexing task token"))
+}
+
+/// Refuse a request without a valid task token before its message is decoded. The service
+/// has no message size limit, so otherwise any caller could make core decompress and decode
+/// a message of any size.
+pub fn token_interceptor(request: Request<()>) -> Result<Request<()>, Status> {
+    REMOTE_INDEXING_TASKS
+        .check_token(&token(&request)?)
+        .map_err(status)?;
+    Ok(request)
 }
 
 fn status(err: RemoteTaskError) -> Status {
