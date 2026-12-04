@@ -791,7 +791,9 @@ mod tests {
     fn expired_tombstone_is_denied() {
         let registry = TaskRegistry::default();
         let fresh = TaskToken::random();
-        let expired = TaskToken::random();
+        // One expired token per call: denying it also removes it, which would hide the other
+        let expired_check = TaskToken::random();
+        let expired_heartbeat = TaskToken::random();
         let now = Instant::now();
         let Some(expired_at) = now.checked_sub(TOMBSTONE_TTL + Duration::from_secs(1)) else {
             return; // Monotonic clock too close to its origin to backdate
@@ -799,7 +801,8 @@ mod tests {
         {
             let mut tombstones = registry.tombstones.lock();
             tombstones.insert(fresh, (now, Tombstone::Cancelled));
-            tombstones.insert(expired, (expired_at, Tombstone::Cancelled));
+            tombstones.insert(expired_check, (expired_at, Tombstone::Cancelled));
+            tombstones.insert(expired_heartbeat, (expired_at, Tombstone::Cancelled));
         }
 
         // A recently cancelled task still passes and gets CANCEL
@@ -811,14 +814,16 @@ mod tests {
 
         // Past the TTL it is denied, even though no other task was revoked since
         assert!(matches!(
-            registry.check_token(&expired),
+            registry.check_token(&expired_check),
             Err(RemoteTaskError::PermissionDenied)
         ));
         assert!(matches!(
-            registry.heartbeat(&expired, TaskProgress::default()),
+            registry.heartbeat(&expired_heartbeat, TaskProgress::default()),
             Err(RemoteTaskError::PermissionDenied)
         ));
-        assert!(!registry.tombstones.lock().contains_key(&expired));
+        let tombstones = registry.tombstones.lock();
+        assert!(!tombstones.contains_key(&expired_check));
+        assert!(!tombstones.contains_key(&expired_heartbeat));
     }
 
     #[test]
