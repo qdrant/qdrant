@@ -8,11 +8,17 @@ use crate::index::PayloadIndexRead;
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexRead, PrimaryCondition, ResolvedHasId,
 };
+use crate::index::query_estimator::{
+    combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
+    invert_estimation,
+};
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
-use crate::types::{Condition, FieldCondition, Filter, IsEmptyCondition, IsNullCondition};
+use crate::types::{
+    Condition, FieldCondition, Filter, IsEmptyCondition, IsNullCondition, MinShould,
+};
 use crate::vector_storage::VectorStorageRead;
 
 impl<'a, P, I, V, F> StructPayloadIndexReadView<'a, P, I, V, F>
@@ -206,5 +212,206 @@ where
                 .estimation()
                 .with_primary_clause(PrimaryCondition::Points(resolved.clone())),
         })
+    }
+}
+
+impl<'a, P, I, V, F> StructPayloadIndexReadView<'a, P, I, V, F>
+where
+    P: PayloadStorageRead,
+    I: IdTrackerRead,
+    V: VectorStorageRead,
+    F: FieldIndexRead,
+{
+    /// `true` if `nested_path` has a per-element index whose element map covers the array.
+    fn nested_index_for(&self, nested_path: &JsonPath) -> Option<&F> {
+        self.field_indexes.values().flatten().find(|index| {
+            index
+                .nested_array_key()
+                .is_some_and(|key| key.array_key().eq(nested_path))
+        })
+    }
+
+    /// Estimate a nested filter over the elements of `nested_path` from the per-element
+    /// indexes of its fields. Returns `None` when some condition isn't covered by them.
+    pub(super) fn estimate_nested_element_cardinality(
+        &self,
+        filter: &Filter,
+        nested_path: &JsonPath,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        // A single condition already converts its own element estimate to points. Element
+        // space only matters when several conditions must be intersected on the same element.
+        if element_field_conditions_count(filter) < 2 {
+            return Ok(None);
+        }
+        let Some(index) = self.nested_index_for(nested_path) else {
+            return Ok(None);
+        };
+        let Some(element_count) = index.nested_element_count() else {
+            return Ok(None);
+        };
+        let Some(estimation) = self.estimate_element_filter(filter, nested_path, element_count)?
+        else {
+            return Ok(None);
+        };
+        index.element_estimation_to_points(estimation)
+    }
+
+    /// Like [`estimate_filter`](crate::index::query_estimator::estimate_filter), but
+    /// estimates in element space.
+    /// Returns `None` if any condition is not served by a per-element index.
+    fn estimate_element_filter(
+        &self,
+        filter: &Filter,
+        nested_path: &JsonPath,
+        total: usize,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        // An empty `should` matches no element, while `combine_should_estimations` would
+        // skip it and let the other clauses select elements.
+        if filter.should.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Some(CardinalityEstimation::exact(0)));
+        }
+
+        let estimate =
+            |condition: &Condition| self.estimate_element_condition(condition, nested_path, total);
+        let mut filter_estimations = Vec::new();
+
+        if let Some(conditions) = filter.must.as_deref().filter(|c| !c.is_empty()) {
+            let Some(estimations) = collect_element_estimations(conditions, &estimate)? else {
+                return Ok(None);
+            };
+            filter_estimations.push(combine_must_estimations(&estimations, total));
+        }
+        if let Some(conditions) = filter.should.as_deref().filter(|c| !c.is_empty()) {
+            let Some(estimations) = collect_element_estimations(conditions, &estimate)? else {
+                return Ok(None);
+            };
+            filter_estimations.push(combine_should_estimations(&estimations, total));
+        }
+        if let Some(MinShould {
+            conditions,
+            min_count,
+        }) = &filter.min_should
+        {
+            let Some(estimations) = collect_element_estimations(conditions, &estimate)? else {
+                return Ok(None);
+            };
+            filter_estimations.push(combine_min_should_estimations(
+                &estimations,
+                *min_count,
+                total,
+            ));
+        }
+        if let Some(conditions) = filter.must_not.as_deref().filter(|c| !c.is_empty()) {
+            let Some(estimations) = collect_element_estimations(conditions, &estimate)? else {
+                return Ok(None);
+            };
+            let estimations: Vec<_> = estimations
+                .iter()
+                .map(|estimation| invert_estimation(estimation, total))
+                .collect();
+            filter_estimations.push(combine_must_estimations(&estimations, total));
+        }
+
+        Ok(Some(combine_must_estimations(&filter_estimations, total)))
+    }
+
+    fn estimate_element_condition(
+        &self,
+        condition: &Condition,
+        nested_path: &JsonPath,
+        total: usize,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        match condition {
+            Condition::Filter(filter) => self.estimate_element_filter(filter, nested_path, total),
+            // Deeper nesting has no per-element index of its own.
+            Condition::Nested(_) => Ok(None),
+            Condition::Field(field_condition) => {
+                self.estimate_element_field_condition(field_condition, nested_path)
+            }
+            Condition::IsEmpty(IsEmptyCondition { is_empty }) => {
+                let condition = FieldCondition::new_is_empty(is_empty.key.clone(), true);
+                self.estimate_element_field_condition(&condition, nested_path)
+            }
+            Condition::IsNull(IsNullCondition { is_null }) => {
+                let condition = FieldCondition::new_is_null(is_null.key.clone(), true);
+                self.estimate_element_field_condition(&condition, nested_path)
+            }
+            // These never match an element, like in `element_conditions`.
+            Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_) => Ok(Some(CardinalityEstimation::exact(0))),
+        }
+    }
+
+    fn estimate_element_field_condition(
+        &self,
+        condition: &FieldCondition,
+        nested_path: &JsonPath,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        let full_path = JsonPath::extend_or_new(Some(nested_path), &condition.key);
+        let Some(indexes) = self.field_indexes.get(&full_path) else {
+            return Ok(None);
+        };
+        let full_path_condition = FieldCondition {
+            key: full_path,
+            ..condition.clone()
+        };
+        for index in indexes {
+            if let Some(estimation) = index.estimate_element_cardinality(&full_path_condition)? {
+                return Ok(Some(estimation));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn collect_element_estimations<F>(
+    conditions: &[Condition],
+    estimate: &F,
+) -> OperationResult<Option<Vec<CardinalityEstimation>>>
+where
+    F: Fn(&Condition) -> OperationResult<Option<CardinalityEstimation>>,
+{
+    let mut estimations = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        let Some(estimation) = estimate(condition)? else {
+            return Ok(None);
+        };
+        estimations.push(estimation);
+    }
+    Ok(Some(estimations))
+}
+
+/// Number of field conditions in `filter` that a per-element index can estimate.
+fn element_field_conditions_count(filter: &Filter) -> usize {
+    let count = |conditions: Option<&Vec<Condition>>| {
+        conditions.map_or(0, |conditions| {
+            conditions.iter().map(element_condition_count).sum()
+        })
+    };
+    count(filter.must.as_ref())
+        + count(filter.should.as_ref())
+        + filter.min_should.as_ref().map_or(0, |min_should| {
+            min_should
+                .conditions
+                .iter()
+                .map(element_condition_count)
+                .sum()
+        })
+        + count(filter.must_not.as_ref())
+}
+
+fn element_condition_count(condition: &Condition) -> usize {
+    match condition {
+        Condition::Field(_) | Condition::IsEmpty(_) | Condition::IsNull(_) => 1,
+        Condition::Filter(filter) => element_field_conditions_count(filter),
+        Condition::Nested(_)
+        | Condition::HasId(_)
+        | Condition::HasVector(_)
+        | Condition::Slice(_)
+        | Condition::CustomIdChecker(_)
+        | Condition::ResolvedPoints(_) => 0,
     }
 }

@@ -8,6 +8,7 @@ use crate::common::operation_error::OperationResult;
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
 use crate::index::query_optimization::point_sink::PointSink;
+use crate::json_path::JsonPath;
 use crate::types::{FieldCondition, PayloadKeyType};
 
 /// Read-only operations available on every payload field index.
@@ -56,6 +57,34 @@ pub trait PayloadFieldIndexRead {
         &self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<CardinalityEstimation>>;
+
+    /// Estimate `condition` over the elements of this per-element index, before translating
+    /// element offsets to points. Returns `None` for indexes that are not per-element.
+    fn estimate_element_cardinality(
+        &self,
+        _condition: &FieldCondition,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        Ok(None)
+    }
+
+    /// The array key of this per-element index, if it is one.
+    fn nested_array_key(&self) -> Option<&JsonPath> {
+        None
+    }
+
+    /// Number of elements in the array of this per-element index, if it is one.
+    fn nested_element_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Convert an estimation over the elements of this per-element index to an estimation
+    /// over points. Returns `None` for indexes that are not per-element.
+    fn element_estimation_to_points(
+        &self,
+        _estimation: CardinalityEstimation,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        Ok(None)
+    }
 
     /// Iterate conditions for payload blocks with minimum size of `threshold`
     /// Required for building HNSW index

@@ -445,6 +445,30 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
         ))
     }
 
+    fn estimate_element_cardinality(
+        &self,
+        condition: &FieldCondition,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        self.inner.estimate_cardinality(condition)
+    }
+
+    fn nested_array_key(&self) -> Option<&JsonPath> {
+        Some(&self.array_key)
+    }
+
+    fn nested_element_count(&self) -> Option<usize> {
+        Some(self.element_map.elements_count())
+    }
+
+    fn element_estimation_to_points(
+        &self,
+        estimation: CardinalityEstimation,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        Ok(Some(
+            self.to_points_estimation(estimation, &self.element_map)?,
+        ))
+    }
+
     fn for_each_payload_block(
         &self,
         threshold: usize,
