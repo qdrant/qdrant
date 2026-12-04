@@ -376,7 +376,9 @@ impl<Fs: UniversalReadFsAsync> CachedReadFs for CachedFs<Fs> {
                 return;
             };
 
-            open_extra = open_extra.with_known_len(info.size);
+            open_extra = open_extra
+                .with_known_len(info.size)
+                .with_known_etag(info.etag.clone());
         }
 
         // Clone the fs handle so that the future can own it.
@@ -554,12 +556,14 @@ impl<Fs: UniversalReadFs> UniversalReadFs for CachedFs<Fs> {
         }
 
         // The path was never scheduled for prefetch. If a snapshot was taken it
-        // still carries the file's size, so thread it into the open as a known
-        // length — this lets the backend skip a remote `len`/HEAD round-trip
+        // still carries the file's size and etag, so thread them into the open as a known
+        // length and etag — this lets the backend skip a remote `len`/HEAD round-trip
         // (e.g. `DiskCacheFs` opens straight into `State::Ready`). Without a
         // snapshot this is a plain cache-bypass open.
         let extra = match self.file_info(path) {
-            Some(info) => extra.with_known_len(info.size),
+            Some(info) => extra
+                .with_known_len(info.size)
+                .with_known_etag(info.etag.clone()),
             None => extra,
         };
         self.fs.open(path, options, extra)
