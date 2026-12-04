@@ -36,6 +36,7 @@ use storage::rbac::{Access, Auth};
 use tokio::runtime::Handle;
 use tokio::signal;
 use tonic::codec::CompressionEncoding;
+use tonic::codegen::InterceptedService;
 use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
@@ -363,14 +364,15 @@ pub fn init_internal(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
                 )
-                .add_service(
+                .add_service(InterceptedService::new(
                     IndexingTaskServer::new(
                         crate::tonic::api::indexing_task_api::IndexingTaskService,
                     )
                     .send_compressed(CompressionEncoding::Gzip)
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
-                )
+                    crate::tonic::api::indexing_task_api::token_interceptor,
+                ))
                 .add_service(
                     RaftServer::new(raft_service)
                         .send_compressed(CompressionEncoding::Gzip)
