@@ -624,6 +624,7 @@ fn test_read_operations() -> Result<()> {
         test_cardinality_estimation,
         test_struct_payload_index,
         test_struct_payload_geo_boundingbox_index,
+        test_struct_payload_geo_boundingbox_antimeridian,
         test_struct_payload_geo_radius_index,
         test_struct_payload_geo_polygon_index,
         test_any_matcher_cardinality_estimation,
@@ -1137,6 +1138,29 @@ fn test_struct_payload_geo_boundingbox_index(test_segments: &TestSegments) -> Re
     ));
 
     let query_filter = Filter::new_must(condition);
+
+    validate_geo_filter(test_segments, query_filter).context(here!())
+}
+
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11925>.
+fn test_struct_payload_geo_boundingbox_antimeridian(test_segments: &TestSegments) -> Result<()> {
+    let geo_bbox = GeoBoundingBox {
+        top_left: GeoPoint::new_unchecked(-0.1585271095280234, -72.68231617923877),
+        bottom_right: GeoPoint::new_unchecked(-33.90022915278294, -78.55463156518043),
+    };
+    let query_filter = Filter::new_must(Condition::Field(FieldCondition::new_geo_bounding_box(
+        JsonPath::new(GEO_KEY),
+        geo_bbox,
+    )));
+
+    let _scope = ambient::test_guard();
+    let is_stopped = AtomicBool::new(false);
+    let plain_index = test_segments.plain_segment.payload_index.borrow();
+    ensure!(
+        !plain_index
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))?
+            .is_empty()
+    );
 
     validate_geo_filter(test_segments, query_filter).context(here!())
 }
