@@ -7,6 +7,7 @@ use common::types::PointOffsetType;
 use criterion::{Criterion, criterion_group, criterion_main};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
+use segment::vector_storage::sparse::SparseStorageDatatype;
 use segment::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use segment::vector_storage::sparse::volatile_sparse_vector_storage::VolatileSparseVectorStorage;
 use segment::vector_storage::{VectorStorage, VectorStorageRead};
@@ -49,7 +50,8 @@ fn sparse_vector_storage_benchmark(c: &mut Criterion) {
 
     let storage_dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
     let mut mmap_sparse_vector_storage =
-        MmapSparseVectorStorage::open_or_create(storage_dir.path()).unwrap();
+        MmapSparseVectorStorage::open_or_create(storage_dir.path(), SparseStorageDatatype::Float32)
+            .unwrap();
 
     group.bench_function("insert-mmap-compression", |b| {
         b.iter(|| {

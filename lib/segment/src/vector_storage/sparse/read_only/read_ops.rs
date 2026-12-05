@@ -11,6 +11,7 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::named_vectors::CowVector;
 use crate::types::{Distance, VectorStorageDatatype};
 use crate::vector_storage::sparse::SPARSE_VECTOR_DISTANCE;
+use crate::vector_storage::sparse::sparse_blobs::with_sparse_blobs;
 use crate::vector_storage::{SparseVectorStorageRead, VectorStorageRead};
 
 impl<S: UniversalRead> SparseVectorStorageRead for ReadOnlySparseVectorStorage<S> {
@@ -23,10 +24,11 @@ impl<S: UniversalRead> SparseVectorStorageRead for ReadOnlySparseVectorStorage<S
         &self,
         key: PointOffsetType,
     ) -> OperationResult<Option<SparseVector>> {
-        self.storage
-            .get_value::<P>(key, HwMetric::VectorIoRead)?
-            .map(SparseVector::try_from)
-            .transpose()
+        with_sparse_blobs!(&self.storage, s => {
+            s.get_value::<P>(key, HwMetric::VectorIoRead)?
+                .map(SparseVector::try_from)
+                .transpose()
+        })
     }
 
     fn for_each_in_sparse_batch<F>(
@@ -39,16 +41,17 @@ impl<S: UniversalRead> SparseVectorStorageRead for ReadOnlySparseVectorStorage<S
     {
         let point_offsets = keys.iter().copied().enumerate();
 
-        let callback = |value_idx, _, sparse_vector| {
-            if let Some(sparse_vector) = sparse_vector {
-                callback(value_idx, SparseVector::try_from(sparse_vector)?);
-            }
+        with_sparse_blobs!(&self.storage, s => {
+            let callback = |value_idx, _, sparse_vector| {
+                if let Some(sparse_vector) = sparse_vector {
+                    callback(value_idx, SparseVector::try_from(sparse_vector)?);
+                }
 
-            Ok(())
-        };
+                Ok(())
+            };
 
-        self.storage
-            .read_values::<Random, _, _>(point_offsets, callback, None)
+            s.read_values::<Random, _, _>(point_offsets, callback, None)
+        })
     }
 }
 
@@ -62,7 +65,7 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlySparseVectorStorage<S> {
     }
 
     fn datatype(&self) -> VectorStorageDatatype {
-        VectorStorageDatatype::Float32
+        VectorStorageDatatype::from(self.storage.datatype())
     }
 
     fn is_cold(&self) -> bool {
@@ -83,25 +86,28 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlySparseVectorStorage<S> {
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
     ) -> OperationResult<()> {
-        let callback = |user_data, point_offset, sparse_vector| -> OperationResult<()> {
-            let Some(sparse_vector) = sparse_vector else {
-                return Ok(());
+        with_sparse_blobs!(&self.storage, s => {
+            let callback = |user_data, point_offset, sparse_vector| -> OperationResult<()> {
+                let Some(sparse_vector) = sparse_vector else {
+                    return Ok(());
+                };
+
+                let sparse_vector = SparseVector::try_from(sparse_vector)?;
+                callback(user_data, point_offset, CowVector::from(sparse_vector));
+                Ok(())
             };
 
-            let sparse_vector = SparseVector::try_from(sparse_vector)?;
-            callback(user_data, point_offset, CowVector::from(sparse_vector));
-            Ok(())
-        };
-
-        self.storage
-            .read_values::<P, _, _>(keys.into_iter(), callback, None)
+            s.read_values::<P, _, _>(keys.into_iter(), callback, None)
+        })
     }
 
     fn get_vector_opt<P: AccessPattern>(&self, key: PointOffsetType) -> Option<CowVector<'_>> {
-        match self.storage.get_value::<P>(key, HwMetric::VectorIoRead) {
-            Ok(Some(stored)) => SparseVector::try_from(stored).ok().map(CowVector::from),
-            _ => None,
-        }
+        with_sparse_blobs!(&self.storage, s => {
+            match s.get_value::<P>(key, HwMetric::VectorIoRead) {
+                Ok(Some(stored)) => SparseVector::try_from(stored).ok().map(CowVector::from),
+                _ => None,
+            }
+        })
     }
 
     fn is_deleted_vector(&self, key: PointOffsetType) -> bool {
@@ -123,18 +129,20 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlySparseVectorStorage<S> {
     ) -> OperationResult<()> {
         // Same batched pass as `read_vectors`, re-serializing the stored form
         // instead of decoding it into a `SparseVector`.
-        self.storage.read_values::<P, _, _>(
-            keys.into_iter(),
-            move |user_data, point_offset, stored| {
-                let Some(stored) = stored else {
-                    return Ok(());
-                };
+        with_sparse_blobs!(&self.storage, s => {
+            s.read_values::<P, _, _>(
+                keys.into_iter(),
+                |user_data, point_offset, stored| {
+                    let Some(stored) = stored else {
+                        return Ok(());
+                    };
 
-                // TODO(uio): allow gridstore to return plain bytes.
-                callback(user_data, point_offset, Blob::to_bytes(&stored));
-                Ok(())
-            },
-            None,
-        )
+                    // TODO(uio): allow gridstore to return plain bytes.
+                    callback(user_data, point_offset, Blob::to_bytes(&stored));
+                    Ok(())
+                },
+                None,
+            )
+        })
     }
 }

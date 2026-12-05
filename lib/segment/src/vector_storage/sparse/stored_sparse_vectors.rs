@@ -37,12 +37,12 @@ impl StoredSparseVector {
 
     /// Convert indices into a byte array
     /// Use bitpacking and delta-encoding for additional compression
-    fn serialize_indices(indices: &[DimId64]) -> Vec<u8> {
+    pub(super) fn serialize_indices(indices: &[DimId64]) -> Vec<u8> {
         delta_pack(indices)
     }
 
     /// Recover indices from a byte array
-    fn deserialize_indices(data: &[u8]) -> Vec<DimId64> {
+    pub(super) fn deserialize_indices(data: &[u8]) -> Vec<DimId64> {
         delta_unpack(data)
     }
 }
@@ -93,4 +93,28 @@ impl Blob for StoredSparseVector {
             BlobstoreError::decode_error(format!("Failed to deserialize sparse vector: {err}"))
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The float32 form is what every existing segment holds, and what raw
+    /// bytes of a float32 storage carry: its bytes must never change.
+    #[test]
+    fn float32_bytes_are_unchanged() {
+        let vector = SparseVector {
+            indices: vec![9, 1, 5],
+            values: vec![3.0, 1.0, 2.0],
+        };
+        let bytes = StoredSparseVector::from(&vector).to_bytes();
+        assert_eq!(bytes, GOLDEN);
+    }
+
+    /// Delta-packed indices `[1, 5, 9]`, then the values `[1.0, 2.0, 3.0]` as
+    /// little-endian f32, each with a u64 length prefix.
+    const GOLDEN: &[u8] = &[
+        4, 0, 0, 0, 0, 0, 0, 0, 64, 0, 1, 1, // indices
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, // values
+    ];
 }
