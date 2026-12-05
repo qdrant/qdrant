@@ -8,6 +8,7 @@ mod byte_storage_quantization_test;
 mod disbalanced_vectors_test;
 mod exact_search_test;
 mod fail_recovery_test;
+mod filtered_recall_after_deletes_test;
 mod filtering_context_check;
 mod filtrable_hnsw_test;
 mod fixtures;
