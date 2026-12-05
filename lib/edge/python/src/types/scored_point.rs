@@ -62,6 +62,7 @@ impl PyScoredPoint {
             shard_key: _, // not relevant for Qdrant Edge
             order_value: _,
             location: _,
+            prefetch_scores: _, // not exposed in Qdrant Edge yet
         } = self.0;
     }
 }

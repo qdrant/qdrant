@@ -185,6 +185,7 @@ impl Collection {
             params: None,
             with_vector: WithVector::Selector(vec![using.clone()]), // retrieve the vector
             with_payload: Default::default(),
+            with_prefetch_scores: false,
         };
 
         let mut sampled_points = self
@@ -241,6 +242,7 @@ impl Collection {
                 with_vector: WithVector::Bool(false),
                 with_payload: WithPayloadInterface::Bool(false),
                 lookup_from: None,
+                with_prefetch_scores: false,
             };
 
             queries.push((query_request, shard_selection.clone()));
@@ -301,6 +303,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch_scores: None,
         }
     }
 

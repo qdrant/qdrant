@@ -126,6 +126,7 @@ pub async fn convert_query_points_from_grpc(
         shard_key_selector: _,
         lookup_from,
         timeout: _,
+        with_prefetch_scores,
     } = query;
 
     let mut batch = BatchAccumGrpc::new();
@@ -174,6 +175,8 @@ pub async fn convert_query_points_from_grpc(
                 .transpose()?
                 .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PAYLOAD),
             lookup_from: lookup_from.map(LookupLocation::try_from).transpose()?,
+            with_prefetch_scores: with_prefetch_scores
+                .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH_SCORES),
         },
         usage.unwrap_or_default().into(),
     ))

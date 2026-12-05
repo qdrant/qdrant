@@ -235,6 +235,7 @@ mod tests {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores: false,
         };
         let batch = vec![request; MAX_LOGGED_ARRAY_LEN + 100];
 

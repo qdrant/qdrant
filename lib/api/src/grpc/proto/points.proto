@@ -1201,6 +1201,8 @@ message QueryPoints {
   optional LookupLocation lookup_from = 14;
   // If set, overrides global timeout setting for this request. Unit is seconds.
   optional uint64 timeout = 15;
+  // Return the score of each point in every prefetch of the request. Default is false.
+  optional bool with_prefetch_scores = 16;
 }
 
 // Defines how an error in one of the queries of a batch affects the whole batch
@@ -1495,7 +1497,26 @@ message ScoredPoint {
   optional ShardKey shard_key = 7;
   // Order by value
   optional OrderValue order_value = 8;
+  // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
+  // Element `i` belongs to the prefetch `i` of the request.
+  repeated PrefetchResult prefetch_scores = 9;
 }
+
+// Result of a point in a single prefetch of a query.
+// If `kind` is unset, the point did not come out of this prefetch.
+message PrefetchResult {
+  oneof kind {
+    // The point came out of this prefetch with this score, before it was rescored by the parent query.
+    float score = 1;
+    // The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+    PrefetchResultUnscored unscored = 3;
+  }
+  // Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+  repeated PrefetchResult prefetch = 2;
+}
+
+// Marks a point that came out of a prefetch without a score.
+message PrefetchResultUnscored {}
 
 message GroupId {
   oneof kind {

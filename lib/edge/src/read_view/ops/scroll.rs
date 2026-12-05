@@ -107,6 +107,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 shard_key: record.shard_key,
                 order_value: record.order_value,
                 location: None,
+                prefetch_scores: None,
             })
             .collect();
 

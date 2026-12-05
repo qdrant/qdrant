@@ -426,6 +426,27 @@ pub struct ScoredPoint {
     /// Where the segment that scored this point holds it, if a search of
     /// this process found it there.
     pub location: Option<ScoredPointLocation>,
+    /// Results of this point in each prefetch of the query, if requested with `with_prefetch_scores`.
+    ///
+    /// Mirrors the request's prefetch tree: element `i` belongs to prefetch `i`.
+    pub prefetch_scores: Option<PrefetchResults>,
+}
+
+/// Results of a point in each prefetch of one level of a query.
+///
+/// Element `i` belongs to prefetch `i` of the request at the same level.
+/// `None` means that the point did not come out of that prefetch.
+pub type PrefetchResults = Vec<Option<PrefetchResult>>;
+
+/// Result of a point in a single prefetch of a query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefetchResult {
+    /// Score the point had in this prefetch's own result.
+    /// `None` if the prefetch does not produce a score (scroll, order-by, sample).
+    pub score: Option<ScoreType>,
+    /// Results of this prefetch's inner prefetches, in request order.
+    /// `None` if this prefetch has no inner prefetches.
+    pub prefetch: Option<PrefetchResults>,
 }
 
 /// Where a segment holds a point its search returned: valid only in the

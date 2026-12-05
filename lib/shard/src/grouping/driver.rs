@@ -234,6 +234,7 @@ mod tests {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores: false,
         }
     }
 
@@ -258,6 +259,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch_scores: None,
         }
     }
 
