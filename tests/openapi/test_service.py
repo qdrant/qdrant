@@ -88,6 +88,31 @@ def test_metrics_with_per_collection(collection_name):
     assert found_per_collection, "Per-collection label not found when per_collection=true"
 
 
+@pytest.mark.parametrize("per_collection", [False, True])
+def test_metrics_count_other_successful_routes(collection_name, per_collection):
+    endpoints = ["/collections/{collection_name}/exists", "/collections/{collection_name}"]
+    for endpoint in endpoints:
+        response = request_with_validation(
+            api=endpoint, method="GET", path_params={"collection_name": collection_name},
+        )
+        assert response.status_code == 200
+
+    metrics = request_with_validation(
+        api="/metrics", method="GET", query_params={"per_collection": "true"} if per_collection else {},
+    )
+    metrics.raise_for_status()
+    for endpoint in endpoints:
+        samples = [line for line in metrics.text.splitlines() if f'endpoint="{endpoint}"' in line]
+        counters = [line for line in samples if line.startswith("rest_responses_total{")
+                    and 'method="GET"' in line and 'status="200"' in line]
+        if per_collection:
+            counters = [line for line in counters if f'collection="{collection_name}"' in line]
+        else:
+            counters = [line for line in counters if 'collection=' not in line]
+        assert any(float(line.split()[-1]) >= 1 for line in counters), f"Missing counter for GET {endpoint}"
+        assert not any("duration_seconds" in line for line in samples)
+
+
 def test_telemetry():
     response = request_with_validation(
         api='/telemetry',

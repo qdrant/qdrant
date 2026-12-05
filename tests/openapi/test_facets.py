@@ -164,6 +164,36 @@ def test_basic_facet(collection_name):
     }
 
 
+@pytest.mark.parametrize("per_collection", [False, True])
+def test_facet_metrics(collection_name, per_collection):
+    endpoint = "/collections/{collection_name}/facet"
+    response = request_with_validation(
+        api=endpoint,
+        method="POST",
+        path_params={"collection_name": collection_name},
+        body={"key": "city"},
+    )
+    assert response.status_code == 200
+
+    metrics = request_with_validation(
+        api="/metrics",
+        method="GET",
+        query_params={"per_collection": "true"} if per_collection else {},
+    )
+    metrics.raise_for_status()
+
+    for metric in ("rest_responses_total", "rest_responses_duration_seconds_count"):
+        assert any(
+            line.startswith(f"{metric}{{")
+            and f'endpoint="{endpoint}"' in line
+            and 'method="POST"' in line
+            and 'status="200"' in line
+            and (f'collection="{collection_name}"' in line if per_collection else 'collection=' not in line)
+            and float(line.split()[-1]) >= 1
+            for line in metrics.text.splitlines()
+        ), f"Missing populated {metric} for {endpoint} (per_collection={per_collection})"
+
+
 def test_integer_facet(collection_name):
     response = request_with_validation(
         api="/collections/{collection_name}/facet",
