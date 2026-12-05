@@ -62,6 +62,7 @@ fn storage_config() -> StorageConfig {
             async_scorer: None,
             io_uring: None,
             load_concurrency: Default::default(),
+            temp_segment_absorb_max_points: None,
         },
         hnsw_global_config: Default::default(),
         mmap_advice: mmap::Advice::Random,
