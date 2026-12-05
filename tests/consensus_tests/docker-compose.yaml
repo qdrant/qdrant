@@ -28,7 +28,8 @@ services:
     ports:
       - "6433:6333"
       - "6434:6334"
-    command: bash -c "sleep 5 && ./qdrant --bootstrap 'http://qdrant_node_1:6335' --uri 'http://qdrant_node_follower:6335'"
+    command: ./qdrant --bootstrap 'http://qdrant_node_1:6335' --uri 'http://qdrant_node_follower:6335'
+    restart: on-failure
 #    deploy:
 #      resources:
 #        limits:
@@ -46,7 +47,8 @@ services:
     ports:
       - "6533:6333"
       - "6534:6334"
-    command: bash -c "sleep 6 && ./qdrant --bootstrap 'http://qdrant_node_1:6335' --uri 'http://qdrant_node_follower_2:6335'"
+    command: ./qdrant --bootstrap 'http://qdrant_node_1:6335' --uri 'http://qdrant_node_follower_2:6335'
+    restart: on-failure
 #    deploy:
 #      resources:
 #        limits:
