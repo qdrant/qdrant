@@ -488,7 +488,7 @@ where
             ))
         })?;
         let filter_context = filter
-            .map(|filter| self.payload_index.filter_context(filter))
+            .map(|filter| self.payload_index.filter_context_for_serial_checks(filter))
             .transpose()?;
         let (cutoff, deleted, shadowed) = self.id_tracker.point_mappings().visible_scan_masks();
         let deleted = context.deleted_points().unwrap_or(deleted);
