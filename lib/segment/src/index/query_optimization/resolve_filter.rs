@@ -20,8 +20,9 @@ use super::resolved_points::{ResolvedPoints, contains_resolved_points};
 use crate::common::check_stopped;
 use crate::common::operation_error::OperationResult;
 use crate::index::PayloadIndexRead;
-use crate::index::field_index::CardinalityEstimation;
-use crate::types::{Condition, Filter};
+use crate::index::field_index::{CardinalityEstimation, PrimaryCondition, ResolvedHasId};
+use crate::types::{Condition, Filter, HasIdCondition};
+use crate::utils::maybe_arc::MaybeArc;
 
 /// `filter` resolved to the visible points of the segment of `payload_index`.
 ///
@@ -86,4 +87,182 @@ pub fn resolve_for_query_vectors(
         Uuid::nil(),
     )
     .map(Some)
+}
+
+/// `filter` with each `must` [`HasIdCondition`] that `cardinality` has already resolved,
+/// as one of its primary clauses, replaced by the offsets it resolved to. `None` if there is
+/// no such condition.
+///
+/// Converting a `has_id` into a checker resolves its ids through the id tracker, once to
+/// estimate it and once more for the checker, on top of the resolution the estimation of the
+/// whole filter already made. With the offsets in their place the conversion reads nothing.
+/// The replacement estimates as the `has_id` did, `exact` in its resolved count, so the
+/// conditions of the filter keep their order.
+///
+/// Like [`resolve_for_query_vectors`], the result must not leave the search call.
+pub fn substitute_resolved_has_ids(
+    filter: &Filter,
+    cardinality: &CardinalityEstimation,
+    context: PointSetContext,
+) -> Option<Filter> {
+    let must = filter.must.as_ref()?;
+    let resolved_offsets = |has_id: &HasIdCondition| {
+        cardinality
+            .primary_clauses
+            .iter()
+            .find_map(|primary| match primary {
+                PrimaryCondition::Ids(resolved)
+                    if same_ids(&resolved.point_ids, &has_id.has_id) =>
+                {
+                    Some(resolved)
+                }
+                PrimaryCondition::Ids(_)
+                | PrimaryCondition::Condition(_)
+                | PrimaryCondition::HasVector(_)
+                | PrimaryCondition::Points(_) => None,
+            })
+    };
+    let mut substituted = false;
+    let must = must
+        .iter()
+        .map(|condition| match condition {
+            Condition::HasId(has_id) => match resolved_offsets(has_id) {
+                Some(ResolvedHasId {
+                    resolved_point_offsets,
+                    ..
+                }) => {
+                    substituted = true;
+                    let count = resolved_point_offsets.len();
+                    let points = PointSet::from_points(
+                        resolved_point_offsets.iter().copied(),
+                        count,
+                        context,
+                    );
+                    Condition::ResolvedPoints(ResolvedPoints::new(
+                        Uuid::nil(),
+                        points,
+                        &CardinalityEstimation::exact(count),
+                    ))
+                }
+                None => condition.clone(),
+            },
+            Condition::Field(_)
+            | Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::Nested(_)
+            | Condition::Filter(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_) => condition.clone(),
+        })
+        .collect();
+    substituted.then(|| Filter {
+        must: Some(must),
+        ..filter.clone()
+    })
+}
+
+/// Whether two id sets are the same, by pointer when both are shared, as the estimation's
+/// is a clone of the condition's.
+fn same_ids<T: PartialEq>(a: &MaybeArc<T>, b: &MaybeArc<T>) -> bool {
+    match (a, b) {
+        (MaybeArc::Arc(a), MaybeArc::Arc(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+        _ => **a == **b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json_path::JsonPath;
+    use crate::types::{FieldCondition, Match, PointIdType};
+
+    fn has_id(ids: impl IntoIterator<Item = u64>) -> HasIdCondition {
+        ids.into_iter().map(PointIdType::NumId).collect()
+    }
+
+    /// The estimation of a filter whose primary clause is `has_id`, resolved to `offsets`.
+    fn resolved(has_id: &HasIdCondition, offsets: Vec<u32>) -> CardinalityEstimation {
+        let count = offsets.len();
+        CardinalityEstimation {
+            primary_clauses: vec![PrimaryCondition::Ids(ResolvedHasId {
+                point_ids: has_id.has_id.clone(),
+                resolved_point_offsets: offsets,
+            })],
+            min: count,
+            exp: count,
+            max: count,
+        }
+    }
+
+    fn field() -> Condition {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("color"),
+            Match::new_value(crate::types::ValueVariants::String("red".to_string())),
+        ))
+    }
+
+    fn context() -> PointSetContext {
+        PointSetContext::by_density(5000)
+    }
+
+    #[test]
+    fn test_substitutes_resolved_has_id() {
+        // Small sets are not shared, large ones are: both are recognized.
+        for ids in [vec![10, 50, 90], (0..2000).collect()] {
+            let condition = has_id(ids.iter().copied());
+            // Distinct offsets within the segment, in the hash order of the ids.
+            let offsets: Vec<u32> = condition
+                .has_id
+                .iter()
+                .map(|id| match id {
+                    PointIdType::NumId(id) => *id as u32 * 2 + 1,
+                    PointIdType::Uuid(_) => unreachable!(),
+                })
+                .collect();
+            let mut expected = offsets.clone();
+            expected.sort_unstable();
+            let estimation = resolved(&condition, offsets);
+            let filter = Filter {
+                must: Some(vec![field(), Condition::HasId(condition)]),
+                must_not: Some(vec![field()]),
+                ..Default::default()
+            };
+
+            let substituted = substitute_resolved_has_ids(&filter, &estimation, context()).unwrap();
+
+            let must = substituted.must.as_ref().unwrap();
+            assert_eq!(must[0], field());
+            let Condition::ResolvedPoints(points) = &must[1] else {
+                panic!("has_id not substituted: {:?}", must[1]);
+            };
+            assert_eq!(points.points().iter().collect::<Vec<_>>(), expected);
+            // Estimated as the `has_id`, so the conditions keep their order.
+            let estimation = points.estimation();
+            assert_eq!(
+                (estimation.min, estimation.exp, estimation.max),
+                (expected.len(), expected.len(), expected.len()),
+            );
+            assert_eq!(substituted.must_not, filter.must_not);
+        }
+    }
+
+    #[test]
+    fn test_keeps_unresolved_has_id() {
+        let condition = has_id([1, 2, 3]);
+        // The estimation resolved other ids.
+        let estimation = resolved(&has_id([4, 5]), vec![0, 1]);
+        let filter = Filter::new_must(Condition::HasId(condition.clone()));
+        assert!(substitute_resolved_has_ids(&filter, &estimation, context()).is_none());
+
+        // Not resolved at all.
+        let filter = Filter::new_must(field());
+        assert!(substitute_resolved_has_ids(&filter, &estimation, context()).is_none());
+
+        // Only `must` conditions produce the points of a search.
+        let estimation = resolved(&condition, vec![0, 1, 2]);
+        let filter = Filter::new_must_not(Condition::HasId(condition));
+        assert!(substitute_resolved_has_ids(&filter, &estimation, context()).is_none());
+    }
 }

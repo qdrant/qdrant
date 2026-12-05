@@ -14,19 +14,23 @@ use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
 use rstest::rstest;
+use segment::data_types::query_context::QueryContext;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_vector};
-use segment::entry::entry_point::SegmentEntry;
+use segment::entry::entry_point::{ReadSegmentEntry as _, SegmentEntry};
 use segment::fixtures::payload_fixtures::{random_int_payload, random_vector};
 use segment::fixtures::query_fixtures::QueryVariant;
+use segment::id_tracker::IdTrackerRead as _;
 use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
 use segment::index::{PayloadIndex, PayloadIndexRead, VectorIndexRead};
 use segment::json_path::JsonPath;
 use segment::payload_json;
 use segment::segment_constructor::VectorIndexBuildArgs;
+use segment::segment_constructor::segment_builder::SegmentBuilder;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::types::{
-    AcornSearchParams, Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig,
-    PayloadSchemaType, Range, SearchParams, SeqNumberType,
+    AcornSearchParams, Condition, Distance, FieldCondition, Filter, HasIdCondition, HnswConfig,
+    HnswGlobalConfig, Indexes, Memory, PayloadSchemaType, Range, SearchParams, SeqNumberType,
+    WithPayload, WithVector,
 };
 use tempfile::Builder;
 
@@ -515,4 +519,216 @@ fn acorn_searches_are_counted_separately() {
         (2, 3),
         "discover's two graph passes are one search"
     );
+}
+
+/// A graph search with a `has_id` filter checks its ids through the offsets the search's own
+/// estimation resolved, instead of resolving them again. It must find the same points as the
+/// same ids checked the usual way, which a `has_id` inside a nested filter still is.
+#[rstest]
+#[case::small_id_set(300)]
+#[case::shared_id_set(1_500)]
+fn test_hnsw_search_has_id_resolved_once(#[case] id_count: usize) {
+    let stopped = AtomicBool::new(false);
+
+    let dim = 8;
+    let num_vectors: u64 = 3_000;
+    let distance = Distance::Cosine;
+
+    let mut rng = StdRng::seed_from_u64(42);
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
+
+    let _scope = ambient::test_guard();
+    let mut segment = build_simple_segment(dir.path(), dim, distance).unwrap();
+    for n in 0..num_vectors {
+        let vector = random_vector(&mut rng, dim);
+        segment
+            .upsert_point(n as SeqNumberType, n.into(), only_default_vector(&vector))
+            .unwrap();
+    }
+
+    let hnsw_config = HnswConfig {
+        memory: None,
+        m: 8,
+        ef_construct: Some(16),
+        full_scan_threshold: 1, // KB: every filter below takes the graph
+        max_indexing_threads: 1,
+        on_disk: Some(false),
+        payload_m: None,
+        inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
+    };
+    let hnsw_index = HNSWIndex::build(
+        HnswIndexOpenArgs {
+            path: hnsw_dir.path(),
+            id_tracker: segment.id_tracker.clone(),
+            vector_storage: segment.vector_data[DEFAULT_VECTOR_NAME]
+                .vector_storage
+                .clone(),
+            quantized_vectors: segment.vector_data[DEFAULT_VECTOR_NAME]
+                .quantized_vectors
+                .clone(),
+            payload_index: segment.payload_index.clone(),
+            hnsw_config,
+        },
+        VectorIndexBuildArgs {
+            permit: Arc::new(ResourcePermit::dummy(1)),
+            old_indices: &[],
+            gpu_device: None,
+            rng: &mut rng,
+            stopped: &stopped,
+            hnsw_global_config: &HnswGlobalConfig::default(),
+            feature_flags: FeatureFlags::default(),
+            inline_vectors: false,
+            progress: ProgressTracker::new_for_test(),
+        },
+    )
+    .unwrap();
+
+    // Some ids are not in the segment, and resolve to nothing.
+    let ids: HasIdCondition = (0..id_count)
+        .map(|_| rng.random_range(0..num_vectors + 100).into())
+        .collect();
+    let ids_set: std::collections::HashSet<_> = ids.has_id.iter().copied().collect();
+    let direct = Filter::new_must(Condition::HasId(ids.clone()));
+    let nested = Filter::new_must(Condition::Filter(Filter::new_must(Condition::HasId(ids))));
+
+    let params = SearchParams {
+        hnsw_ef: Some(32),
+        ..Default::default()
+    };
+    let search = |vectors: &[&QueryVector], filter: &Filter| {
+        hnsw_index
+            .search(
+                vectors,
+                Some(filter),
+                10,
+                Some(&params),
+                &Default::default(),
+            )
+            .unwrap()
+    };
+    for _ in 0..20 {
+        let query: QueryVector = random_vector(&mut rng, dim).into();
+        let other: QueryVector = random_vector(&mut rng, dim).into();
+        // One query vector, and two, which may resolve the whole filter instead
+        for vectors in [vec![&query], vec![&query, &other]] {
+            let found = search(&vectors, &direct);
+            assert_eq!(found, search(&vectors, &nested));
+            for point in found.iter().flatten() {
+                let external = segment.id_tracker.borrow().external_id(point.idx).unwrap();
+                assert!(
+                    ids_set.contains(&external),
+                    "{external} is not in the filter"
+                );
+            }
+            assert!(found.iter().all(|points| !points.is_empty()));
+        }
+    }
+    assert!(
+        hnsw_index
+            .get_telemetry_data(TelemetryDetail::default())
+            .filtered_large_cardinality
+            .count
+            > 0
+    );
+}
+
+/// As [`test_hnsw_search_has_id_resolved_once`], on segments built for search, whose id
+/// trackers resolve ids their own ways: compressed in RAM, or read from disk.
+#[rstest]
+#[case::immutable_tracker(Memory::Pinned, 300)]
+#[case::immutable_tracker_shared_ids(Memory::Pinned, 1_500)]
+#[case::disk_tracker(Memory::Cached, 300)]
+#[case::disk_tracker_shared_ids(Memory::Cached, 1_500)]
+fn test_built_segment_search_has_id_resolved_once(
+    #[case] id_tracker_memory: Memory,
+    #[case] id_count: usize,
+) {
+    let dim = 8;
+    let num_vectors: u64 = 3_000;
+    let mut rng = StdRng::seed_from_u64(42);
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
+
+    let _scope = ambient::test_guard();
+    let mut plain = build_simple_segment(dir.path(), dim, Distance::Cosine).unwrap();
+    for n in 0..num_vectors {
+        let vector = random_vector(&mut rng, dim);
+        plain
+            .upsert_point(n as SeqNumberType, n.into(), only_default_vector(&vector))
+            .unwrap();
+    }
+
+    let mut config = plain.segment_config.clone();
+    config.id_tracker_memory = Some(id_tracker_memory);
+    for vector_config in config.vector_data.values_mut() {
+        vector_config.index = Indexes::Hnsw(HnswConfig {
+            memory: None,
+            m: 8,
+            ef_construct: Some(16),
+            full_scan_threshold: 1, // KB: every filter below takes the graph
+            max_indexing_threads: 1,
+            on_disk: None,
+            payload_m: None,
+            inline_storage: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
+        });
+    }
+    let mut builder = SegmentBuilder::new(
+        temp_dir.path(),
+        &config,
+        &HnswGlobalConfig::default(),
+        FeatureFlags::default(),
+    )
+    .unwrap();
+    builder.update(&[&plain], &AtomicBool::new(false)).unwrap();
+    let segment = builder.build_for_test(dir.path());
+
+    let ids: HasIdCondition = (0..id_count)
+        .map(|_| rng.random_range(0..num_vectors + 100).into())
+        .collect();
+    let ids_set: std::collections::HashSet<_> = ids.has_id.iter().copied().collect();
+    let direct = Filter::new_must(Condition::HasId(ids.clone()));
+    let nested = Filter::new_must(Condition::Filter(Filter::new_must(Condition::HasId(ids))));
+
+    let params = SearchParams {
+        hnsw_ef: Some(32),
+        ..Default::default()
+    };
+    let query_context = QueryContext::default();
+    let search = |vectors: &[&QueryVector], filter: &Filter| {
+        segment
+            .search_batch(
+                DEFAULT_VECTOR_NAME,
+                vectors,
+                &WithPayload::default(),
+                &WithVector::Bool(false),
+                Some(filter),
+                10,
+                Some(&params),
+                &query_context.get_segment_query_context(),
+            )
+            .unwrap()
+    };
+    for _ in 0..20 {
+        let query: QueryVector = random_vector(&mut rng, dim).into();
+        let other: QueryVector = random_vector(&mut rng, dim).into();
+        for vectors in [vec![&query], vec![&query, &other]] {
+            let found = search(&vectors, &direct);
+            assert_eq!(found, search(&vectors, &nested));
+            for point in found.iter().flatten() {
+                assert!(
+                    ids_set.contains(&point.id),
+                    "{} is not in the filter",
+                    point.id
+                );
+            }
+            assert!(found.iter().all(|points| !points.is_empty()));
+        }
+    }
 }
