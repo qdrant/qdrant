@@ -32,6 +32,7 @@ impl From<api::rest::WithLookupInterface> for WithLookup {
                 collection_name,
                 with_payload: Some(true.into()),
                 with_vectors: Some(false.into()),
+                shard_key: None,
             },
             api::rest::WithLookupInterface::WithLookup(with_lookup) => {
                 WithLookup::from(with_lookup)
@@ -46,12 +47,14 @@ impl From<api::rest::WithLookup> for WithLookup {
             collection_name,
             with_payload,
             with_vectors,
+            shard_key,
         } = with_lookup;
 
         WithLookup {
             collection_name,
             with_payload,
             with_vectors,
+            shard_key,
         }
     }
 }
