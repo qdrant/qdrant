@@ -87,6 +87,24 @@ impl<
             })
     }
 
+    #[inline]
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        debug_assert_eq!(ids.len(), scores.len());
+
+        self.hw.cpu(ids.len());
+        self.hw.vector_io_read(ids.len());
+
+        self.vector_storage
+            .for_each_dense_chunk(ids, |offset, vectors| {
+                let scores = &mut scores[offset..offset + vectors.len()];
+                TMetric::similarity_batch(&self.query, vectors, scores);
+            })
+    }
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
         self.hw.cpu(1);
         let v1 = self.vector_storage.get_dense::<Random>(point_a);
