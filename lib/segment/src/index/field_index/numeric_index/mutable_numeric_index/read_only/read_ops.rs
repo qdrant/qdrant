@@ -36,12 +36,15 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
-        self.in_memory_index.get_values(idx)
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
+        Ok(self.in_memory_index.get_values(idx))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        self.in_memory_index.values_count(idx)
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        Ok(self.in_memory_index.values_count(idx))
     }
 
     fn total_unique_values_count(&self) -> OperationResult<usize> {
@@ -60,10 +63,12 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         Ok(self
             .in_memory_index
-            .orderable_values_range(start_bound, end_bound))
+            .orderable_values_range(start_bound, end_bound)
+            .map(Ok))
     }
 
     fn get_histogram(&self) -> &Histogram<T> {

@@ -1,15 +1,16 @@
 use std::borrow::Cow;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
-use common::universal_io::{ReadRange, UniversalRead, UserData};
+use common::universal_io::{BLOCK_SIZE_BYTES, ReadRange, UniversalRead, UserData};
 use itertools::Either;
 
 use super::super::Encodable;
 use super::super::numeric_index_read::NumericIndexRead;
 use super::OnDiskNumericIndex;
+use super::lazy_range::LazyRange;
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
@@ -46,26 +47,22 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         )
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
-        if self.storage.deleted.is_active(idx) {
-            Some(Box::new(
-                self.storage
-                    .point_to_values
-                    .values_iter(idx)
-                    .ok()??
-                    .map(|v| *v),
-            ))
-        } else {
-            None
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
+        if !self.storage.deleted.is_active(idx) {
+            return Ok(None);
         }
+        let values = self.storage.point_to_values.values_iter(idx)?;
+        Ok(values.map(|values| Box::new(values.map(|v| *v)) as Box<dyn Iterator<Item = T>>))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        if self.storage.deleted.is_active(idx) {
-            self.storage.point_to_values.get_values_count(idx).ok()?
-        } else {
-            None
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        if !self.storage.deleted.is_active(idx) {
+            return Ok(None);
         }
+        self.storage.point_to_values.get_values_count(idx)
     }
 
     /// Returns the number of key-value pairs in the index.
@@ -85,14 +82,17 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
             .measure_hw(HwMetric::PayloadIndexIoRead, size_of::<Point<T>>()))
     }
 
+    /// Reads the range lazily from either end, so that an order_by with a
+    /// limit reads about as many pairs as it yields.
     fn orderable_values_range(
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
-        Ok(self
-            .values_range_iterator(start_bound, end_bound)?
-            .map(|Point { val, idx, .. }| (val, idx)))
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
+        let positions = self.range_positions(&start_bound, &end_bound)?;
+        Ok(LazyRange::new(self, start_bound, end_bound, positions)
+            .map(|point| point.map(|Point { val, idx, .. }| (val, idx))))
     }
 
     /// Cheap `O(log n)` boundary search over the on-disk sorted pairs.
@@ -233,19 +233,9 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
     ) -> OperationResult<impl DoubleEndedIterator<Item = Point<T>> + '_> {
-        let (start_pos, end_pos) = self.values_range_bounds(start_bound, end_bound)?;
-        let count = end_pos - start_pos;
-
-        let iter = if count > 0 {
-            match self.storage.pairs.read(
-                ReadRange::new((start_pos * size_of::<Point<T>>()) as u64, count as u64),
-                Random,
-            )? {
-                Cow::Borrowed(slice) => Either::Left(slice.iter().copied()),
-                Cow::Owned(vec) => Either::Right(vec.into_iter()),
-            }
-        } else {
-            Either::Right(Vec::new().into_iter())
+        let iter = match self.read_pairs_in_range(start_bound, end_bound)? {
+            Cow::Borrowed(slice) => Either::Left(slice.iter().copied()),
+            Cow::Owned(vec) => Either::Right(vec.into_iter()),
         };
 
         let deleted = &self.storage.deleted;
@@ -253,7 +243,92 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         Ok(iter.filter(move |point| deleted.is_active(point.idx)))
     }
 
+    /// Reads the pairs within the given bounds.
+    ///
+    /// With a block index this is one request: see [`Self::range_positions`].
+    /// The bounds are then located in RAM.
+    fn read_pairs_in_range(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+    ) -> OperationResult<Cow<'_, [Point<T>]>> {
+        let positions = self.range_positions(&start_bound, &end_bound)?;
+        let pairs = self.read_pairs(positions)?;
+        let start = match &start_bound {
+            Bound::Included(bound) => pairs.partition_point(|pair| pair < bound),
+            Bound::Excluded(bound) => pairs.partition_point(|pair| pair <= bound),
+            Bound::Unbounded => 0,
+        };
+        let end = match &end_bound {
+            Bound::Included(bound) => pairs.partition_point(|pair| pair <= bound),
+            Bound::Excluded(bound) => pairs.partition_point(|pair| pair < bound),
+            Bound::Unbounded => pairs.len(),
+        };
+        Ok(subslice(pairs, start..end.max(start)))
+    }
+
+    /// Positions holding every pair within the given bounds.
+    ///
+    /// With a block index, the blocks holding both bounds are known without any
+    /// read, and the positions span from the first to the last of them: pairs
+    /// outside the bounds at both edges are included. Without one, each bound
+    /// is searched in storage and the positions are exact.
+    pub(super) fn range_positions(
+        &self,
+        start_bound: &Bound<Point<T>>,
+        end_bound: &Bound<Point<T>>,
+    ) -> OperationResult<Range<usize>> {
+        let Some(block_index) = &self.storage.pairs_block_index else {
+            let (start, end) = self.values_range_bounds(*start_bound, *end_bound)?;
+            return Ok(start..end);
+        };
+        let start = match start_bound {
+            Bound::Included(bound) | Bound::Excluded(bound) => {
+                block_index.find_block(|elem| elem.cmp(bound)).start
+            }
+            Bound::Unbounded => 0,
+        };
+        let end = match end_bound {
+            Bound::Included(bound) | Bound::Excluded(bound) => {
+                block_index.find_block(|elem| elem.cmp(bound)).end
+            }
+            Bound::Unbounded => self.storage.pairs.len()? as usize,
+        };
+        Ok(start..end.max(start))
+    }
+
+    /// Number of pairs in one block of storage.
+    pub(super) fn pairs_per_block() -> usize {
+        std::cmp::max(BLOCK_SIZE_BYTES / size_of::<Point<T>>(), 1)
+    }
+
+    /// Reads the pairs at positions `range`.
+    pub(super) fn read_pairs(&self, range: Range<usize>) -> OperationResult<Cow<'_, [Point<T>]>> {
+        if range.is_empty() {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        Ok(self.storage.pairs.read(
+            ReadRange::new(
+                (range.start * size_of::<Point<T>>()) as u64,
+                range.len() as u64,
+            ),
+            Random,
+        )?)
+    }
+
     pub fn is_cold(&self) -> bool {
         self.cold
+    }
+}
+
+/// The part of `items` at positions `range`, without copying borrowed data.
+fn subslice<T: Clone>(items: Cow<'_, [T]>, range: Range<usize>) -> Cow<'_, [T]> {
+    match items {
+        Cow::Borrowed(slice) => Cow::Borrowed(&slice[range]),
+        Cow::Owned(mut vec) => {
+            vec.truncate(range.end);
+            vec.drain(..range.start);
+            Cow::Owned(vec)
+        }
     }
 }

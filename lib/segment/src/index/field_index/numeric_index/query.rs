@@ -433,7 +433,7 @@ impl NumericIndexValue for UuidIntType {
 pub(super) fn stream_range<'a, T, I>(
     index: &'a I,
     range: &RangeInterface,
-) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + 'a>
+) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + 'a>
 where
     T: Encodable + Numericable + StoredValue + Send + Sync + Default,
     I: NumericIndexRead<T>,

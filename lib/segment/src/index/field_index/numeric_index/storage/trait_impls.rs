@@ -110,7 +110,8 @@ where
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         query::stream_range(self, range)
     }
 }

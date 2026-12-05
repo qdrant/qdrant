@@ -43,7 +43,7 @@ where
 
         let start_from = order_by.start_from();
 
-        let values_ids_iterator = self
+        let points_values = self
             .payload_index
             .iter_filtered_points(
                 condition,
@@ -51,39 +51,46 @@ where
                 is_stopped,
                 deferred_behavior,
             )?
-            .flat_map(|internal_id| {
-                // Repeat a point for as many values as it has.
-                numeric_index
-                    .get_ordering_values(internal_id)
-                    // But only those which start from `start_from`.
-                    .filter(|value| match order_by.direction() {
-                        Direction::Asc => value >= &start_from,
-                        Direction::Desc => value <= &start_from,
-                    })
-                    .map(move |ordering_value| (ordering_value, internal_id))
-            })
-            .filter_map(|(value, internal_id)| {
-                self.id_tracker
-                    .external_id(internal_id)
-                    .map(|external_id| (value, external_id))
+            .map(|internal_id| {
+                let values = numeric_index.get_ordering_values(internal_id)?;
+                Ok((internal_id, values))
             });
 
-        Ok(match order_by.direction() {
-            Direction::Asc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| *value);
-                page
-            }
-            Direction::Desc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| Reverse(*value));
-                page
+        points_values.process_results(|points_values| {
+            let values_ids_iterator = points_values
+                .flat_map(|(internal_id, values)| {
+                    // Repeat a point for as many values as it has.
+                    values
+                        // But only those which start from `start_from`.
+                        .filter(|value| match order_by.direction() {
+                            Direction::Asc => value >= &start_from,
+                            Direction::Desc => value <= &start_from,
+                        })
+                        .map(move |ordering_value| (ordering_value, internal_id))
+                })
+                .filter_map(|(value, internal_id)| {
+                    self.id_tracker
+                        .external_id(internal_id)
+                        .map(|external_id| (value, external_id))
+                });
+
+            match order_by.direction() {
+                Direction::Asc => {
+                    let mut page = match limit {
+                        Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
+                        None => values_ids_iterator.collect(),
+                    };
+                    page.sort_unstable_by_key(|(value, _)| *value);
+                    page
+                }
+                Direction::Desc => {
+                    let mut page = match limit {
+                        Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
+                        None => values_ids_iterator.collect(),
+                    };
+                    page.sort_unstable_by_key(|(value, _)| Reverse(*value));
+                    page
+                }
             }
         })
     }
@@ -107,9 +114,14 @@ where
             .stream_range(&order_by.as_range())?
             // We can't early-stop the iterator for deferred points because the items are sorted
             // lexicographically by type `(T, internalID)`.
-            .filter(|&(_, internal_id)| {
-                deferred_behavior.with_deferred_points()
-                    || internal_id < self.deferred_internal_id().unwrap_or(PointOffsetType::MAX)
+            .filter(|item| match item {
+                Ok((_, internal_id)) => {
+                    deferred_behavior.with_deferred_points()
+                        || *internal_id
+                            < self.deferred_internal_id().unwrap_or(PointOffsetType::MAX)
+                }
+                // Keep errors, so that they are reported
+                Err(_) => true,
             });
 
         let directed_range_iter = match order_by.direction() {
@@ -118,13 +130,19 @@ where
         };
 
         let filtered_iter = match filter {
-            None => Either::Left(directed_range_iter.map(Ok)),
+            None => Either::Left(directed_range_iter),
             Some(filter) => {
                 let filter_context = self.payload_index.filter_context(filter)?;
 
                 Either::Right(
                     directed_range_iter
-                        .try_filter(move |(_, internal_id)| filter_context.check(*internal_id)),
+                        .map(move |item| {
+                            let (value, internal_id) = item?;
+                            Ok(filter_context
+                                .check(internal_id)?
+                                .then_some((value, internal_id)))
+                        })
+                        .filter_map(Result::transpose),
                 )
             }
         };

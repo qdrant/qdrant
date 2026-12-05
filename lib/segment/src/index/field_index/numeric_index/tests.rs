@@ -33,7 +33,7 @@ fn empty_deleted() -> BitVec {
 }
 
 /// Deletion bitslice with specific points marked as deleted.
-fn deleted_with(points: &[PointOffsetType]) -> BitVec {
+pub(super) fn deleted_with(points: &[PointOffsetType]) -> BitVec {
     let mut v = empty_deleted();
     for &p in points {
         v.set(p as usize, true);
@@ -42,7 +42,7 @@ fn deleted_with(points: &[PointOffsetType]) -> BitVec {
 }
 
 #[derive(Clone, Copy)]
-enum IndexType {
+pub(super) enum IndexType {
     MutableGridstore,
     Mmap,
     RamMmap,
@@ -98,7 +98,7 @@ fn get_index_builder(index_type: IndexType) -> (TempDir, IndexBuilder) {
     (temp_dir, builder)
 }
 
-fn open_index_from_disk(
+pub(super) fn open_index_from_disk(
     temp_dir: &Path,
     index_type: IndexType,
     deleted: &BitSlice,
@@ -116,7 +116,7 @@ fn open_index_from_disk(
     }
 }
 
-fn random_index(
+pub(super) fn random_index(
     num_points: usize,
     values_per_point: usize,
     index_type: IndexType,
@@ -182,14 +182,14 @@ fn test_set_empty_payload() {
 
     let point_id = 42;
 
-    let values_count = index.inner().get_values(point_id).unwrap().count();
+    let values_count = index.inner().get_values(point_id).unwrap().unwrap().count();
 
     assert_ne!(values_count, 0);
 
     let payload = serde_json::json!(null);
     index.add_point(point_id, &[&payload]).unwrap();
 
-    let values_count = index.inner().get_values(point_id).unwrap().count();
+    let values_count = index.inner().get_values(point_id).unwrap().unwrap().count();
 
     assert_eq!(values_count, 0);
 }
@@ -437,6 +437,36 @@ fn test_pinned_numeric_index_load_fails_on_unreadable_values() {
         result.is_err(),
         "a pinned index must not load when its values can't be read",
     );
+}
+
+/// Per-point reads of an on-disk index happen at query time. A read that
+/// fails must surface as an error, not as a point without values.
+#[test]
+fn test_on_disk_numeric_index_reports_unreadable_values() {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::Mmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    // Keep the header but cut off the per-point ranges and values, so every
+    // per-point read runs past the end of the file.
+    let point_to_values = temp_dir.path().join("point_to_values.bin");
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(&point_to_values)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+
+    let index = open_index_from_disk(temp_dir.path(), IndexType::Mmap, &empty_deleted());
+    assert!(index.get_values(0).is_err());
+    assert!(index.values_count(0).is_err());
+    assert!(index.values_is_empty(0).is_err());
 }
 
 #[rstest]
@@ -971,10 +1001,10 @@ fn test_remove_reopen() {
 
     // Per-point queries: deleted points report no values; live points still
     // see their original value.
-    assert_eq!(index.values_count(0), 1);
-    assert_eq!(index.values_count(1), 0);
-    assert_eq!(index.values_count(2), 1);
-    assert_eq!(index.values_count(3), 0);
+    assert_eq!(index.values_count(0).unwrap(), 1);
+    assert_eq!(index.values_count(1).unwrap(), 0);
+    assert_eq!(index.values_count(2).unwrap(), 1);
+    assert_eq!(index.values_count(3).unwrap(), 0);
 }
 
 /// Regression test for #9049: fractional `f64` range bounds were truncated
@@ -1081,6 +1111,12 @@ fn test_block_index_fallback_equivalence() {
 
     // 3000 points x 2 values = 6000 pairs, several 16KiB blocks.
     let (temp_dir, index) = random_index(3000, 2, IndexType::Mmap);
+    // Stored values, so that some bounds fall exactly on a pair, including
+    // pairs at the edges of a block.
+    let stored_values = (0..3000)
+        .step_by(97)
+        .flat_map(|idx| index.get_values(idx).unwrap().into_iter().flatten())
+        .collect_vec();
     drop(index);
 
     let block_index_path = temp_dir
@@ -1115,6 +1151,31 @@ fn test_block_index_fallback_equivalence() {
             gte: Some(lo),
             lte: Some(lo),
         });
+        // One-sided ranges
+        queries.push(Range {
+            lt: None,
+            gt: Some(lo),
+            gte: None,
+            lte: None,
+        });
+        queries.push(Range {
+            lt: None,
+            gt: None,
+            gte: None,
+            lte: Some(hi),
+        });
+    }
+    for &value in &stored_values {
+        let value = OrderedFloat(value);
+        for (lt, gt, gte, lte) in [
+            (None, None, Some(value), Some(value)),
+            (Some(value), None, None, None),
+            (None, Some(value), None, None),
+            (None, None, Some(value), None),
+            (None, None, None, Some(value)),
+        ] {
+            queries.push(Range { lt, gt, gte, lte });
+        }
     }
 
     let deleted = empty_deleted();
