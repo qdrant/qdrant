@@ -379,7 +379,28 @@ impl Collection {
                             .flatten()
                             .map(|w| w.into_inner())
                             .collect::<Vec<_>>();
-                        score_fusion(intermediates, ScoreFusion::dbsf_weighted(weights))
+                        let collection_params = self.collection_config.read().await.params.clone();
+                        let source_orders: Vec<Order> = request
+                            .prefetches
+                            .iter()
+                            .map(|prefetch| {
+                                shard_query::query_result_order(
+                                    prefetch.query.as_ref(),
+                                    &collection_params,
+                                )
+                                .ok()
+                                .flatten()
+                                .unwrap_or(Order::LargeBetter)
+                            })
+                            .collect();
+                        score_fusion(
+                            intermediates,
+                            ScoreFusion {
+                                weights,
+                                source_orders,
+                                ..ScoreFusion::dbsf()
+                            },
+                        )
                     }
                 };
                 if let Some(&score_threshold) = score_threshold.as_ref() {
