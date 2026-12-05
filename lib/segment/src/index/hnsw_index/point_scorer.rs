@@ -569,16 +569,12 @@ impl<'a> BatchFilteredSearcher<'a> {
                 break;
             }
 
+            let chunk = &chunk[..chunk_size];
             // Switching the loops improves batching performance, but slightly degrades single-query performance.
             for BatchSearch { raw_scorer, top_k } in &mut self.scorer_batch {
-                raw_scorer.score_points(&chunk[..chunk_size], &mut scores_buffer[..chunk_size])?;
+                raw_scorer.score_points(chunk, &mut scores_buffer[..chunk_size])?;
 
-                for i in 0..chunk_size {
-                    top_k.push(ScoredPointOffset {
-                        idx: chunk[i],
-                        score: scores_buffer[i],
-                    });
-                }
+                filter_and_push_all(chunk_size, chunk, &scores_buffer, top_k);
             }
         }
 
@@ -609,14 +605,121 @@ fn score_chunk(
     }
     for BatchSearch { raw_scorer, top_k } in scorer_batch {
         raw_scorer.score_points(chunk, &mut scores_buffer[..chunk.len()])?;
-        for i in 0..chunk.len() {
-            top_k.push(ScoredPointOffset {
-                idx: chunk[i],
-                score: scores_buffer[i],
-            });
-        }
+        filter_and_push_all(chunk.len(), chunk, scores_buffer, top_k);
     }
     Ok(())
+}
+
+/// Filters with a simd bitmask to avoid redundant calculations
+fn filter_and_push_all(
+    chunk_len: usize,
+    chunk: &[PointOffsetType],
+    scores_buffer: &[ScoreType; VECTOR_READ_BATCH_SIZE],
+    top_k: &mut TopK,
+) {
+    let mut i = 0;
+    // if the threshold is equal the NEG_INFINITY than top_k is not filled
+    while top_k.threshold() == ScoreType::NEG_INFINITY && i < chunk_len {
+        top_k.push(ScoredPointOffset {
+            idx: chunk[i],
+            score: scores_buffer[i],
+        });
+        i += 1;
+    }
+
+    if i == chunk_len {
+        return;
+    }
+
+    if top_k.threshold() != ScoreType::NEG_INFINITY {
+        if let Ok(scores) = <&[ScoreType; 64]>::try_from(&scores_buffer[..chunk_len]) {
+            let mut bitmask = create_simd_bitmask_64(scores, top_k.threshold());
+            while bitmask != 0 {
+                let j = bitmask.trailing_zeros() as usize;
+                if j >= i {
+                    top_k.push(ScoredPointOffset {
+                        idx: chunk[j],
+                        score: scores[j],
+                    });
+                }
+                bitmask &= bitmask - 1;
+            }
+            return;
+        }
+    }
+
+    for i in i..chunk_len {
+        top_k.push(ScoredPointOffset {
+            idx: chunk[i],
+            score: scores_buffer[i],
+        });
+    }
+}
+
+#[inline]
+fn create_simd_bitmask_64(scores: &[ScoreType; 64], threshold: f32) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { create_simd_bitmask_64_avx2(scores, threshold) };
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { create_simd_bitmask_64_neon(scores, threshold) };
+    }
+
+    #[allow(unreachable_code)]
+    return create_simd_bitmask_64_scalar(scores, threshold);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn create_simd_bitmask_64_avx2(scores: &[ScoreType; 64], threshold: f32) -> u64 {
+    use core::arch::x86_64::*;
+    let threshold_vec = _mm256_set1_ps(threshold);
+    let mut mask = 0u64;
+
+    for block in 0..8 {
+        let vals = _mm256_loadu_ps(scores.as_ptr().add(block * 8));
+        let temp = _mm256_cmp_ps(vals, threshold_vec, _CMP_GE_OQ);
+        // cast to u32 first to prevent expansion in the beginning i32 -> u64
+        let m8 = _mm256_movemask_ps(temp) as u32 as u64;
+
+        mask |= m8 << (block * 8);
+    }
+    mask
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn create_simd_bitmask_64_neon(scores: &[ScoreType; 64], threshold: f32) -> u64 {
+    use core::arch::aarch64::*;
+
+    let threshold_vec = vdupq_n_f32(threshold);
+    let weights = vld1q_u32([1, 2, 4, 8].as_ptr());
+    let mut mask: u64 = 0;
+
+    for block in 0..16 {
+        let vals = vld1q_f32(scores.as_ptr().add(block * 4));
+        let cmp = vcgeq_f32(vals, threshold_vec);
+        let weighted = vandq_u32(cmp, weights);
+        let m4 = vaddvq_u32(weighted) as u64;
+
+        mask |= m4 << (block * 4);
+    }
+
+    mask
+}
+
+fn create_simd_bitmask_64_scalar(scores: &[ScoreType; 64], threshold: f32) -> u64 {
+    let mut mask = 0u64;
+    for i in 0..64 {
+        if scores[i] >= threshold {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -887,6 +990,79 @@ mod tests {
                     "{vectors:?}, {distance:?}, point {point}, id {id}: {score} != {internal}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn simd_bitmask_64_matches_scalar() {
+        let mut rng = StdRng::seed_from_u64(123);
+        let mut scores = [0.0f32; VECTOR_READ_BATCH_SIZE];
+        for s in &mut scores {
+            *s = rng.random_range(-10.0..10.0);
+        }
+        // Inject boundary values: ties, +/-inf, NaN, signed zero.
+        scores[0] = 0.0;
+        scores[7] = -0.0;
+        scores[8] = 1.5;
+        scores[15] = ScoreType::NEG_INFINITY;
+        scores[31] = ScoreType::INFINITY;
+        scores[63] = ScoreType::NAN;
+
+        for threshold in [
+            ScoreType::NEG_INFINITY,
+            -10.0,
+            0.0,
+            1.5,
+            10.0,
+            ScoreType::INFINITY,
+        ] {
+            assert_eq!(
+                create_simd_bitmask_64(&scores, threshold),
+                create_simd_bitmask_64_scalar(&scores, threshold),
+                "bitmask mismatch at threshold {threshold}",
+            );
+        }
+    }
+
+    #[test]
+    fn filter_and_push_all_matches_scalar_push() {
+        let mut rng = StdRng::seed_from_u64(456);
+        let chunk_lens = [64, 64, 17, 64, 0, 1, 63, 64, 9];
+
+        for k in [1, 5, 16, 31, 32, 48, 64, 100] {
+            let mut top_k = TopK::new(k);
+            let mut reference = TopK::new(k);
+            let mut next_id: PointOffsetType = 0;
+
+            for &chunk_len in &chunk_lens {
+                let mut chunk = [0 as PointOffsetType; VECTOR_READ_BATCH_SIZE];
+                let mut scores_buffer = [0.0f32; VECTOR_READ_BATCH_SIZE];
+                for i in 0..chunk_len {
+                    chunk[i] = next_id;
+                    next_id += 1;
+                    scores_buffer[i] = match i % 29 {
+                        0 => ScoreType::NAN,
+                        1 => ScoreType::NEG_INFINITY,
+                        // Integer scores force frequent ties at the threshold.
+                        _ => rng.random_range(-20..20) as f32,
+                    };
+                }
+
+                filter_and_push_all(chunk_len, &chunk[..chunk_len], &scores_buffer, &mut top_k);
+                for i in 0..chunk_len {
+                    reference.push(ScoredPointOffset {
+                        idx: chunk[i],
+                        score: scores_buffer[i],
+                    });
+                }
+                assert_eq!(
+                    top_k.threshold(),
+                    reference.threshold(),
+                    "threshold mismatch for k={k}, chunk_len={chunk_len}",
+                );
+            }
+
+            assert_eq!(top_k.into_vec(), reference.into_vec(), "k={k}");
         }
     }
 }
