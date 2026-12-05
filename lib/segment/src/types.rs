@@ -122,6 +122,48 @@ impl<'de> Deserialize<'de> for DateTimePayloadType {
     }
 }
 
+fn valid_numeric_timezone_offset(offset: &[u8]) -> bool {
+    if !matches!(offset.first(), Some(b'+' | b'-')) {
+        return false;
+    }
+
+    match offset.len() {
+        // +HHMM
+        5 => offset[1..].iter().all(u8::is_ascii_digit),
+        // +HH:MM
+        6 => {
+            offset[1..3].iter().all(u8::is_ascii_digit)
+                && offset[3] == b':'
+                && offset[4..6].iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+fn valid_minute_precision_timezone(s: &str) -> bool {
+    const MINUTE_PRECISION_LEN: usize = 16; // Length of YYYY-MM-DDTHH:MM before the timezone
+
+    let Some(offset) = s.as_bytes().get(MINUTE_PRECISION_LEN..) else {
+        return false;
+    };
+
+    offset == b"Z" || valid_numeric_timezone_offset(offset)
+}
+
+/// Parse minute-precision timezone-aware datetimes with a strict offset shape.
+///
+/// `%#z` accepts `Z` and numeric offsets, but it also accepts missing offset minutes,
+/// so validate the suffix before delegating to chrono.
+fn parse_minute_precision_timezone(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if !valid_minute_precision_timezone(s) {
+        return None;
+    }
+
+    chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M%#z")
+        .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M%#z"))
+        .ok()
+}
+
 impl FromStr for DateTimePayloadType {
     type Err = chrono::ParseError;
 
@@ -138,6 +180,14 @@ impl FromStr for DateTimePayloadType {
             .map(|dt| chrono::DateTime::<chrono::Utc>::from(dt).into())
         {
             return Ok(datetime);
+        }
+
+        // - YYYY-MM-DD'T'HH:MMZ
+        // - YYYY-MM-DD HH:MMZ
+        // - YYYY-MM-DD'T'HH:MM+HHMM or +HH:MM
+        // - YYYY-MM-DD HH:MM+HHMM or +HH:MM
+        if let Some(datetime) = parse_minute_precision_timezone(s) {
+            return Ok(chrono::DateTime::<chrono::Utc>::from(datetime).into());
         }
 
         // Attempt to parse the input string in the specified formats:
@@ -5527,6 +5577,32 @@ mod tests {
 
         // Having or not the Z at the end of the string both mean UTC time
         assert_eq!(datetime.timestamp(), datetime_no_z.timestamp());
+    }
+
+    #[rstest]
+    #[case::t_sep_z("2015-02-01T06:00Z", "2015-02-01T06:00:00Z")]
+    #[case::space_sep_z("2015-02-01 06:00Z", "2015-02-01T06:00:00Z")]
+    #[case::t_sep_positive_offset("2015-02-01T06:00+02:00", "2015-02-01T04:00:00Z")]
+    #[case::t_sep_compact_positive_offset("2015-02-01T06:00+0200", "2015-02-01T04:00:00Z")]
+    #[case::space_sep_negative_offset("2015-02-01 06:00-0230", "2015-02-01T08:30:00Z")]
+    fn test_minute_precision_timezone_aware_datetimes(#[case] input: &str, #[case] expected: &str) {
+        let datetime = DateTimePayloadType::from_str(input).unwrap();
+        let expected = DateTimePayloadType::from_str(expected).unwrap();
+        assert_eq!(datetime, expected);
+    }
+
+    #[rstest]
+    #[case::missing_minutes("2015-02-01T06Z")]
+    #[case::fractional_minutes("2015-02-01T06:00.5Z")]
+    #[case::truncated_offset("2015-02-01T06:00+")]
+    #[case::missing_offset_minutes("2015-02-01T06:00+02")]
+    #[case::truncated_offset_minutes("2015-02-01T06:00+02:")]
+    #[case::truncated_offset_minute("2015-02-01T06:00+02:0")]
+    #[case::overlong_offset("2015-02-01T06:00+02:000")]
+    #[case::lowercase_z("2015-02-01T06:00z")]
+    #[case::trailing_characters("2015-02-01T06:00Zjunk")]
+    fn test_malformed_minute_precision_timezone_aware_datetimes(#[case] input: &str) {
+        assert!(DateTimePayloadType::from_str(input).is_err());
     }
 
     /// Sub-microsecond digits must be truncated on parse, so that range filters give the same
