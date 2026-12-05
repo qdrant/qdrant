@@ -99,6 +99,24 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
             .unbatched_get_values_count(value)?)
     }
 
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        mut f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        let requests = values.map(|value| {
+            // See comment in `get_count_for_value`.
+            HwMetric::PayloadIndexIoRead.bump(READ_ENTRY_OVERHEAD);
+            ((), value)
+        });
+        self.storage
+            .value_to_points
+            .for_each_values_count_in_iter(requests, |(), count| {
+                f(count);
+                OperationResult::Ok(())
+            })
+    }
+
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         Ok(match self.storage.value_to_points.unbatched_get(value)? {
             Some(values) => {
