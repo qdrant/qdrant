@@ -77,8 +77,8 @@ pub trait PayloadFieldIndexRead {
         None
     }
 
-    /// Convert an estimation over the elements of this per-element index to an estimation
-    /// over points. Returns `None` for indexes that are not per-element.
+    /// Convert a whole-filter estimation over the nested array to an estimation over
+    /// points using array-wide bounds. Returns `None` for indexes that are not per-element.
     fn element_estimation_to_points(
         &self,
         _estimation: CardinalityEstimation,

@@ -1140,6 +1140,81 @@ fn nested_and_on_same_element_uses_element_estimation_for_small_limit() {
     });
 }
 
+#[test]
+fn whole_nested_filter_estimation_uses_array_bounds() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new()
+        .prefix("nested_estimation")
+        .tempdir()
+        .unwrap();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    let num_points = 20u64;
+
+    // Each indexed field covers at most half the points, but the two fields together
+    // cover the entire array. The unrelated index has no values at all.
+    for id in 0..num_points {
+        let offer = if id.is_multiple_of(2) {
+            json!({"left": "a"})
+        } else {
+            json!({"right": "y"})
+        };
+        segment
+            .upsert_point(id + 1, id.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload = serde_json::from_value(json!({"offers": [offer]})).unwrap();
+        segment
+            .set_full_payload(id + 1, id.into(), &payload)
+            .unwrap();
+    }
+    for (op_num, field) in ["offers[].left", "offers[].right", "offers[].unrelated"]
+        .into_iter()
+        .enumerate()
+    {
+        segment
+            .create_field_index(
+                num_points + op_num as u64 + 1,
+                &JsonPath::from_str(field).unwrap(),
+                Some(&schema(PayloadSchemaType::Keyword, true, None)),
+            )
+            .unwrap();
+    }
+
+    for (clause, left_value, right_value) in
+        [("should", "a", "y"), ("must_not", "missing", "missing")]
+    {
+        let filter: Filter = serde_json::from_value(json!({
+            "must": [{"nested": {
+                "key": "offers",
+                "filter": {(clause): [
+                    {"key": "left", "match": {"value": left_value}},
+                    {"key": "right", "match": {"value": right_value}},
+                ]},
+            }}]
+        }))
+        .unwrap();
+
+        let matches = segment
+            .read_filtered(
+                None,
+                None,
+                Some(&filter),
+                &AtomicBool::new(false),
+                DeferredBehavior::WithDeferred,
+            )
+            .unwrap();
+        assert_eq!(matches.len(), num_points as usize, "{clause}");
+
+        segment.with_view(|view| {
+            let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
+            assert_eq!(estimation.max, matches.len(), "{clause}: {estimation:?}");
+            assert!(
+                estimation.exp > matches.len() / 2,
+                "{clause}: {estimation:?}"
+            );
+        });
+    }
+}
+
 /// Directories of the element maps of the per-element indexes of `field`.
 fn element_map_dirs(segment: &Segment, field: &str) -> Vec<std::path::PathBuf> {
     let field = JsonPath::from_str(field).unwrap();
