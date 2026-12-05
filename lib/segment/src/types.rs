@@ -426,10 +426,10 @@ pub struct ScoredPoint {
     /// Where the segment that scored this point holds it, if a search of
     /// this process found it there.
     pub location: Option<ScoredPointLocation>,
-    /// Results of this point in each prefetch of the query, if requested with `with_prefetch`.
+    /// Results of this point in each prefetch of the query, if requested with `with_prefetch_scores`.
     ///
     /// Mirrors the request's prefetch tree: element `i` belongs to prefetch `i`.
-    pub prefetch: Option<PrefetchResults>,
+    pub prefetch_scores: Option<PrefetchResults>,
 }
 
 /// Results of a point in each prefetch of one level of a query.

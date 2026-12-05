@@ -107,7 +107,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             with_payload,
             with_vector,
             // Edge doesn't expose prefetch results yet
-            with_prefetch: _,
+            with_prefetch_scores: _,
         } = root_plan;
 
         let mut results =

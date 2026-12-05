@@ -52,7 +52,7 @@ pub struct ShardQueryRequest {
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
     /// Return the results of each point in every prefetch of the request
-    pub with_prefetch: bool,
+    pub with_prefetch_scores: bool,
 }
 
 impl ShardQueryRequest {
@@ -260,7 +260,7 @@ impl From<CoreSearchRequest> for ShardQueryRequest {
             params,
             with_vector: with_vector.unwrap_or_default(),
             with_payload: with_payload.unwrap_or_default(),
-            with_prefetch: false,
+            with_prefetch_scores: false,
         }
     }
 }

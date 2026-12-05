@@ -479,11 +479,11 @@ pub struct ScoredPoint {
     /// Order-by value
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<segment::data_types::order_by::OrderValue>,
-    /// Results of the point in each prefetch of the request, returned if `with_prefetch` is true.
+    /// Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is true.
     /// Element `i` belongs to the prefetch `i` of the request.
     /// `null` if the point did not come out of that prefetch.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+    pub prefetch_scores: Option<Vec<Option<PrefetchResult>>>,
 }
 
 /// Result of a point in a single prefetch of a query
@@ -664,8 +664,8 @@ pub struct QueryRequestInternal {
     pub lookup_from: Option<LookupLocation>,
 
     /// Return the score of each point in every prefetch of the request. Default is false.
-    /// The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.
-    pub with_prefetch: Option<bool>,
+    /// The scores are returned in the `prefetch_scores` field of each point, in the same shape as the request's `prefetch`.
+    pub with_prefetch_scores: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]

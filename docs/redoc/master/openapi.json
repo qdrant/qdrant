@@ -8920,8 +8920,8 @@
               }
             ]
           },
-          "prefetch": {
-            "description": "Results of the point in each prefetch of the request, returned if `with_prefetch` is true. Element `i` belongs to the prefetch `i` of the request. `null` if the point did not come out of that prefetch.",
+          "prefetch_scores": {
+            "description": "Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is true. Element `i` belongs to the prefetch `i` of the request. `null` if the point did not come out of that prefetch.",
             "type": "array",
             "items": {
               "anyOf": [
@@ -15195,8 +15195,8 @@
               }
             ]
           },
-          "with_prefetch": {
-            "description": "Return the score of each point in every prefetch of the request. Default is false. The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.",
+          "with_prefetch_scores": {
+            "description": "Return the score of each point in every prefetch of the request. Default is false. The scores are returned in the `prefetch_scores` field of each point, in the same shape as the request's `prefetch`.",
             "type": "boolean",
             "nullable": true
           }

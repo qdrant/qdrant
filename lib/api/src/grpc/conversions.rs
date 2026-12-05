@@ -1292,7 +1292,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             shard_key,
             order_value,
             location: _,
-            prefetch,
+            prefetch_scores,
         } = point;
         Self {
             id: Some(PointId::from(id)),
@@ -1302,7 +1302,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::from),
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
-            prefetch: prefetch_results_to_grpc(prefetch),
+            prefetch_scores: prefetch_results_to_grpc(prefetch_scores),
         }
     }
 }
@@ -1397,7 +1397,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vector,
             shard_key,
             order_value,
-            prefetch,
+            prefetch_scores,
         } = point;
         Ok(Self {
             id: Some(PointId::from(id)),
@@ -1407,7 +1407,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::try_from).transpose()?,
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
-            prefetch: rest_prefetch_results_to_grpc(prefetch),
+            prefetch_scores: rest_prefetch_results_to_grpc(prefetch_scores),
         })
     }
 }

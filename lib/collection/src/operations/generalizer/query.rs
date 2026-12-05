@@ -31,7 +31,7 @@ impl Generalizer for ShardQueryRequest {
             params,
             with_vector,
             with_payload,
-            with_prefetch,
+            with_prefetch_scores,
         } = self;
 
         ShardQueryRequest {
@@ -44,7 +44,7 @@ impl Generalizer for ShardQueryRequest {
             params: params.clone(),
             with_vector: with_vector.clone(),
             with_payload: with_payload.clone(),
-            with_prefetch: *with_prefetch,
+            with_prefetch_scores: *with_prefetch_scores,
         }
     }
 }

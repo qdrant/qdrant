@@ -9616,7 +9616,7 @@ pub struct QueryPoints {
     pub timeout: ::core::option::Option<u64>,
     /// Return the score of each point in every prefetch of the request. Default is false.
     #[prost(bool, optional, tag = "16")]
-    pub with_prefetch: ::core::option::Option<bool>,
+    pub with_prefetch_scores: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -10118,10 +10118,10 @@ pub struct ScoredPoint {
     /// Order by value
     #[prost(message, optional, tag = "8")]
     pub order_value: ::core::option::Option<OrderValue>,
-    /// Results of the point in each prefetch of the request, set if `with_prefetch` is true.
+    /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
     /// Element `i` belongs to the prefetch `i` of the request.
     #[prost(message, repeated, tag = "9")]
-    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
+    pub prefetch_scores: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
 /// Result of a point in a single prefetch of a query.
 /// If `kind` is unset, the point did not come out of this prefetch.
@@ -14261,7 +14261,7 @@ pub struct QueryShardPoints {
     #[prost(message, optional, tag = "10")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
     #[prost(bool, optional, tag = "11")]
-    pub with_prefetch: ::core::option::Option<bool>,
+    pub with_prefetch_scores: ::core::option::Option<bool>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {

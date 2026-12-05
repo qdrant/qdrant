@@ -179,7 +179,7 @@ fn batch_search_bench(c: &mut Criterion) {
                             with_payload: WithPayloadInterface::Bool(true),
                             with_vector: WithVector::Bool(false),
                             score_threshold: None,
-                            with_prefetch: false,
+                            with_prefetch_scores: false,
                         };
                         searches.push(search_query);
                     }
@@ -283,7 +283,7 @@ fn batch_rrf_query_bench(c: &mut Criterion) {
                             with_payload: WithPayloadInterface::Bool(true),
                             with_vector: WithVector::Bool(false),
                             score_threshold: None,
-                            with_prefetch: false,
+                            with_prefetch_scores: false,
                         };
                         searches.push(search_query);
                     }
@@ -342,7 +342,7 @@ fn batch_rescore_bench(c: &mut Criterion) {
                             with_payload: WithPayloadInterface::Bool(true),
                             with_vector: WithVector::Bool(false),
                             score_threshold: None,
-                            with_prefetch: false,
+                            with_prefetch_scores: false,
                         };
                         searches.push(search_query);
                     }

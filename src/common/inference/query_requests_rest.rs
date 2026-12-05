@@ -115,7 +115,7 @@ pub async fn convert_query_request_from_rest(
         with_vector,
         with_payload,
         lookup_from,
-        with_prefetch,
+        with_prefetch_scores,
     } = request;
 
     let prefetch = prefetch
@@ -144,7 +144,8 @@ pub async fn convert_query_request_from_rest(
         with_vector: with_vector.unwrap_or(CollectionQueryRequest::DEFAULT_WITH_VECTOR),
         with_payload: with_payload.unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PAYLOAD),
         lookup_from,
-        with_prefetch: with_prefetch.unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH),
+        with_prefetch_scores: with_prefetch_scores
+            .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH_SCORES),
     };
     Ok(CollectionQueryRequestWithUsage {
         request: collection_query_request,

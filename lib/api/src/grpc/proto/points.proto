@@ -1202,7 +1202,7 @@ message QueryPoints {
   // If set, overrides global timeout setting for this request. Unit is seconds.
   optional uint64 timeout = 15;
   // Return the score of each point in every prefetch of the request. Default is false.
-  optional bool with_prefetch = 16;
+  optional bool with_prefetch_scores = 16;
 }
 
 // Defines how an error in one of the queries of a batch affects the whole batch
@@ -1497,9 +1497,9 @@ message ScoredPoint {
   optional ShardKey shard_key = 7;
   // Order by value
   optional OrderValue order_value = 8;
-  // Results of the point in each prefetch of the request, set if `with_prefetch` is true.
+  // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
   // Element `i` belongs to the prefetch `i` of the request.
-  repeated PrefetchResult prefetch = 9;
+  repeated PrefetchResult prefetch_scores = 9;
 }
 
 // Result of a point in a single prefetch of a query.

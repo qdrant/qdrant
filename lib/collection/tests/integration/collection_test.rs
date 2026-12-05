@@ -1027,7 +1027,7 @@ async fn test_random_sample_huge_limit_does_not_abort() {
         params: None,
         with_vector: false.into(),
         with_payload: false.into(),
-        with_prefetch: false,
+        with_prefetch_scores: false,
     };
 
     let result = collection
@@ -1081,7 +1081,7 @@ async fn test_mmr_pagination_applies_offset_after_rescoring() {
         params: None,
         with_vector: false.into(),
         with_payload: false.into(),
-        with_prefetch: false,
+        with_prefetch_scores: false,
     };
 
     let full = collection
@@ -1179,7 +1179,7 @@ async fn test_query_batch_error_mode_with_shards(shard_number: u32) {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         lookup_from: None,
-        with_prefetch: false,
+        with_prefetch_scores: false,
     };
     let by_vector =
         |vector: Vec<f32>| nearest(VectorInputInternal::Vector(VectorInternal::from(vector)));

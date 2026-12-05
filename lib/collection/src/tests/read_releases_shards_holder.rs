@@ -233,7 +233,7 @@ async fn read(collection: &Collection, op: ReadOp) -> CollectionResult<()> {
                 with_payload: WithPayloadInterface::Bool(false),
                 with_vector: WithVector::Bool(false),
                 score_threshold: None,
-                with_prefetch: false,
+                with_prefetch_scores: false,
             };
             collection
                 .query(request, None, None, shard_selection, None)

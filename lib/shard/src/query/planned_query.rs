@@ -39,7 +39,7 @@ pub struct RootPlan {
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
     /// Attach the results of each prefetch to the returned points
-    pub with_prefetch: bool,
+    pub with_prefetch_scores: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -156,7 +156,7 @@ impl PlannedQuery {
             with_vector,
             with_payload,
             params,
-            with_prefetch,
+            with_prefetch_scores,
         } = request;
 
         // Adjust limit so that we have enough results when we cut off the offset at a higher level.
@@ -202,7 +202,7 @@ impl PlannedQuery {
         };
 
         // Prefetch results only exist for queries with prefetches
-        root_plan.with_prefetch = with_prefetch && has_prefetches;
+        root_plan.with_prefetch_scores = with_prefetch_scores && has_prefetches;
 
         self.root_plans.push(root_plan);
 
@@ -277,7 +277,7 @@ impl PlannedQuery {
             merge_plan,
             with_vector,
             with_payload,
-            with_prefetch: false,
+            with_prefetch_scores: false,
         })
     }
 
@@ -364,7 +364,7 @@ impl PlannedQuery {
             merge_plan,
             with_vector,
             with_payload,
-            with_prefetch: false,
+            with_prefetch_scores: false,
         })
     }
 

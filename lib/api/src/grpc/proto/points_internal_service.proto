@@ -467,7 +467,7 @@ message QueryShardPoints {
   uint64 offset = 8;
   WithPayloadSelector with_payload = 9;
   WithVectorsSelector with_vectors = 10;
-  optional bool with_prefetch = 11;
+  optional bool with_prefetch_scores = 11;
 }
 
 message QueryBatchPointsInternal {

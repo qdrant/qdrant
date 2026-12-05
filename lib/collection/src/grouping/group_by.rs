@@ -245,7 +245,7 @@ impl From<CollectionQueryGroupsRequest> for GroupRequest {
             with_vector,
             with_payload,
             lookup_from,
-            with_prefetch: false,
+            with_prefetch_scores: false,
         };
 
         GroupRequest {
@@ -370,7 +370,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
-            prefetch: None,
+            prefetch_scores: None,
         }
     }
 

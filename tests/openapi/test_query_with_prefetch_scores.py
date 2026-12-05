@@ -34,7 +34,7 @@ INNER = {"query": [0.2, 0.1, 0.9, 0.1], "limit": 5}
 OTHER = {"query": [0.9, 0.1, 0.1, 0.1], "limit": 3}
 
 
-def test_query_with_prefetch_fusion(collection_name):
+def test_query_with_prefetch_scores_fusion(collection_name):
     request = {
         "prefetch": [
             {**FULL, "prefetch": INNER},  # prefetch[0], single object inner prefetch
@@ -42,7 +42,7 @@ def test_query_with_prefetch_fusion(collection_name):
         ],
         "query": {"fusion": "dbsf"},
         "limit": 10,
-        "with_prefetch": True,
+        "with_prefetch_scores": True,
     }
     points = query(collection_name, request)
     assert len(points) > 0
@@ -60,7 +60,7 @@ def test_query_with_prefetch_fusion(collection_name):
     other_scores = scores(collection_name, OTHER)
 
     for point in points:
-        prefetch = point["prefetch"]
+        prefetch = point["prefetch_scores"]
         assert len(prefetch) == 2
 
         full = prefetch[0]
@@ -84,12 +84,12 @@ def test_query_with_prefetch_fusion(collection_name):
         assert full is not None or other is not None
 
 
-def test_query_with_prefetch_rescore(collection_name):
+def test_query_with_prefetch_scores_rescore(collection_name):
     request = {
         "prefetch": [FULL, OTHER],
         "query": [0.5, 0.5, 0.5, 0.5],
         "limit": 10,
-        "with_prefetch": True,
+        "with_prefetch_scores": True,
         "with_payload": True,
     }
     points = query(collection_name, request)
@@ -100,7 +100,7 @@ def test_query_with_prefetch_rescore(collection_name):
 
     for point in points:
         assert "payload" in point
-        full, other = point["prefetch"]
+        full, other = point["prefetch_scores"]
         assert (full is None) == (point["id"] not in full_scores)
         assert (other is None) == (point["id"] not in other_scores)
         if full is not None:
@@ -109,7 +109,7 @@ def test_query_with_prefetch_rescore(collection_name):
             assert isclose(other["score"], other_scores[point["id"]], abs_tol=1e-5)
 
 
-def test_query_with_prefetch_unscored(collection_name):
+def test_query_with_prefetch_scores_unscored(collection_name):
     request = {
         "prefetch": [
             FULL,
@@ -117,43 +117,43 @@ def test_query_with_prefetch_unscored(collection_name):
         ],
         "query": {"fusion": "rrf"},
         "limit": 100,
-        "with_prefetch": True,
+        "with_prefetch_scores": True,
     }
     points = query(collection_name, request)
     assert len(points) > 0
     for point in points:
         # every point is in the sample, which has no score
-        assert point["prefetch"][1] == {"score": None}
+        assert point["prefetch_scores"][1] == {"score": None}
 
 
-def test_query_without_prefetch_results(collection_name):
+def test_query_without_prefetch_scores(collection_name):
     # Disabled by default
     points = query(
         collection_name,
         {"prefetch": [FULL, OTHER], "query": {"fusion": "rrf"}, "limit": 10},
     )
     assert len(points) > 0
-    assert all("prefetch" not in p for p in points)
+    assert all("prefetch_scores" not in p for p in points)
 
     # No prefetches
-    points = query(collection_name, {"query": FULL["query"], "with_prefetch": True})
+    points = query(collection_name, {"query": FULL["query"], "with_prefetch_scores": True})
     assert len(points) > 0
-    assert all("prefetch" not in p for p in points)
+    assert all("prefetch_scores" not in p for p in points)
 
 
-def test_query_batch_with_prefetch(collection_name):
+def test_query_batch_with_prefetch_scores(collection_name):
     response = request_with_validation(
         api="/collections/{collection_name}/points/query/batch",
         method="POST",
         path_params={"collection_name": collection_name},
         body={
             "searches": [
-                {"prefetch": [FULL, OTHER], "query": {"fusion": "rrf"}, "with_prefetch": True},
+                {"prefetch": [FULL, OTHER], "query": {"fusion": "rrf"}, "with_prefetch_scores": True},
                 {"prefetch": [FULL, OTHER], "query": {"fusion": "rrf"}},
             ]
         },
     )
     assert response.ok, response.text
     with_results, without_results = response.json()["result"]
-    assert all(len(p["prefetch"]) == 2 for p in with_results["points"])
-    assert all("prefetch" not in p for p in without_results["points"])
+    assert all(len(p["prefetch_scores"]) == 2 for p in with_results["points"])
+    assert all("prefetch_scores" not in p for p in without_results["points"])

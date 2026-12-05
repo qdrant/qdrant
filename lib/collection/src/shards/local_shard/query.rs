@@ -172,7 +172,7 @@ impl LocalShard {
             merge_plan,
             with_payload,
             with_vector,
-            with_prefetch,
+            with_prefetch_scores,
         } = root_plan;
 
         // resolve merging plan
@@ -183,7 +183,7 @@ impl LocalShard {
                 search_runtime_handle,
                 timeout,
                 0,
-                with_prefetch,
+                with_prefetch_scores,
             )
             .await?;
 
@@ -199,7 +199,7 @@ impl LocalShard {
         search_runtime_handle: &'a AdaptiveSearchHandle,
         timeout: Duration,
         depth: usize,
-        with_prefetch: bool,
+        with_prefetch_scores: bool,
     ) -> BoxFuture<'a, CollectionResult<Vec<Vec<ScoredPoint>>>> {
         async move {
             let MergePlan {
@@ -211,7 +211,7 @@ impl LocalShard {
             let max_len = plan_sources.len();
             let mut sources = Vec::with_capacity(max_len);
 
-            let sources_score: Vec<SourceScore> = if with_prefetch {
+            let sources_score: Vec<SourceScore> = if with_prefetch_scores {
                 plan_sources.iter().map(Source::source_score).collect()
             } else {
                 Vec::new()
@@ -237,7 +237,7 @@ impl LocalShard {
                                 search_runtime_handle,
                                 timeout,
                                 depth + 1,
-                                with_prefetch,
+                                with_prefetch_scores,
                             )
                             .await?
                             .into_iter();
@@ -257,7 +257,7 @@ impl LocalShard {
 
                 let rescored = if let Some(rescore_params) = shard_level {
                     // Record the results of the points in each source before rescoring them
-                    let prefetch_results = with_prefetch
+                    let prefetch_results = with_prefetch_scores
                         .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
 
                     let mut rescored = self

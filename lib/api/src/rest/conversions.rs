@@ -86,7 +86,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             shard_key,
             order_value,
             location: _,
-            prefetch,
+            prefetch_scores,
         } = value;
         ScoredPoint {
             id,
@@ -96,7 +96,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             vector: vector.map(VectorStructOutput::from),
             shard_key,
             order_value,
-            prefetch: super::schema::prefetch_results_from_internal(prefetch),
+            prefetch_scores: super::schema::prefetch_results_from_internal(prefetch_scores),
         }
     }
 }
