@@ -20,7 +20,7 @@ use crate::segment_constructor::{
 use crate::types::{
     SeqNumberType, SparseVectorDataConfig, VectorDataConfig, VectorName, VectorStorageType,
 };
-use crate::vector_storage::dense::empty_dense_vector_storage::new_empty_dense_vector_storage;
+use crate::vector_storage::dense::empty_dense_vector_storage::new_empty_dense_vector_storage_for_config;
 use crate::vector_storage::sparse::empty_sparse_vector_storage::new_empty_sparse_vector_storage;
 
 impl Segment {
@@ -97,14 +97,7 @@ impl Segment {
             open_vector_storage(&config_for_open, &storage_path, &index_path)?
         } else {
             // Immutable segment: create empty placeholder
-            new_empty_dense_vector_storage(
-                config.size,
-                config.distance,
-                config.datatype.unwrap_or_default(),
-                config.is_cold(),
-                config.multivector_config,
-                num_points,
-            )
+            new_empty_dense_vector_storage_for_config(config, num_points)
         };
 
         // Fill storage with deleted entries for all existing points so that

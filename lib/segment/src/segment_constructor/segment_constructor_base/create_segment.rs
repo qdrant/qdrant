@@ -30,7 +30,9 @@ use crate::segment::{Segment, VectorData};
 use crate::types::{
     SegmentConfig, SegmentType, SeqNumberType, SparseVectorDataConfig, VectorDataConfig, VectorName,
 };
+use crate::vector_storage::dense::empty_dense_vector_storage::new_empty_dense_vector_storage_for_config;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
+use crate::vector_storage::sparse::empty_sparse_vector_storage::new_empty_sparse_vector_storage;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 /// Assemble a [`Segment`] from its on-disk components at `segment_path`.
@@ -90,11 +92,20 @@ pub(super) fn create_segment(
         let vector_index_path = get_vector_index_path(segment_path, vector_name);
 
         let started = Instant::now();
-        let vector_storage = sp(open_vector_storage(
-            vector_config,
-            &vector_storage_path,
-            &vector_index_path,
-        )?);
+        let vector_storage =
+            if is_placeholder_dense_storage(load_mode, config, vector_config, &vector_storage_path)
+            {
+                sp(new_empty_dense_vector_storage_for_config(
+                    vector_config,
+                    id_tracker.borrow().total_point_count(),
+                ))
+            } else {
+                sp(open_vector_storage(
+                    vector_config,
+                    &vector_storage_path,
+                    &vector_index_path,
+                )?)
+            };
         log_load_timing(
             segment_path,
             &format!("vector_storage dense '{vector_name}'"),
@@ -108,10 +119,17 @@ pub(super) fn create_segment(
         let vector_storage_path = get_vector_storage_path(segment_path, vector_name);
 
         let started = Instant::now();
-        let vector_storage = sp(create_sparse_vector_storage(
-            &vector_storage_path,
-            &sparse_config.storage_type,
-        )?);
+        let vector_storage =
+            if is_placeholder_sparse_storage(load_mode, config, &vector_storage_path) {
+                sp(new_empty_sparse_vector_storage(
+                    id_tracker.borrow().total_point_count(),
+                ))
+            } else {
+                sp(create_sparse_vector_storage(
+                    &vector_storage_path,
+                    &sparse_config.storage_type,
+                )?)
+            };
         log_load_timing(
             segment_path,
             &format!("vector_storage sparse '{vector_name}'"),
@@ -188,6 +206,44 @@ pub(super) fn create_segment(
         error_status: None,
         pending_changes_logs: Default::default(),
     })
+}
+
+/// Whether a dense vector of a non-appendable segment is an empty placeholder.
+///
+/// A named vector created on an immutable segment (see
+/// `Segment::create_vector_name`) has no data and no files: it lives in memory
+/// as an `EmptyDense` storage, while the persisted config describes an
+/// appendable storage with a plain index. Opening that config as a real storage
+/// would materialize it on disk and in RAM with one zeroed slot per point.
+///
+/// A real storage of an existing immutable segment always has its directory, so
+/// a missing directory together with an appendable config identifies the
+/// placeholder. Only applies when loading: a segment being built has no
+/// directories yet.
+fn is_placeholder_dense_storage(
+    load_mode: IndexLoadMode,
+    segment_config: &SegmentConfig,
+    vector_config: &VectorDataConfig,
+    vector_storage_path: &Path,
+) -> bool {
+    load_mode == IndexLoadMode::LoadExisting
+        && !segment_config.is_appendable()
+        && vector_config.is_appendable()
+        && !vector_storage_path.exists()
+}
+
+/// Whether a sparse vector of a non-appendable segment is an empty placeholder.
+///
+/// See [`is_placeholder_dense_storage`]: a sparse vector created on an
+/// immutable segment is kept as an `EmptySparse` storage with no files.
+fn is_placeholder_sparse_storage(
+    load_mode: IndexLoadMode,
+    segment_config: &SegmentConfig,
+    vector_storage_path: &Path,
+) -> bool {
+    load_mode == IndexLoadMode::LoadExisting
+        && !segment_config.is_appendable()
+        && !vector_storage_path.exists()
 }
 
 /// Open one dense vector's quantized vectors and vector index into a [`VectorData`].
