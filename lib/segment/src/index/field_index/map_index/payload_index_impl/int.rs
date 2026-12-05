@@ -191,10 +191,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
                 }
             }
             AnyVariants::Integers(integers) => {
-                let estimations = integers
-                    .iter()
-                    .map(|integer| index.match_cardinality(integer))
-                    .collect::<OperationResult<Vec<_>>>()?;
+                let mut estimations = Vec::with_capacity(integers.len());
+                index.count_for_values_batch(integers.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {

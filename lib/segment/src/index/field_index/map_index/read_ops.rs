@@ -51,6 +51,13 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
     fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>>;
 
+    /// Batched counterpart of [`Self::get_count_for_value`].
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()>;
+
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>>;
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()>;
@@ -154,12 +161,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         // `excluded` is a set, so every value is counted at most once.
         let mut total_excluded_value_count = 0usize;
         let mut excluded_unique_values_count = 0usize;
-        for val in excluded {
-            if let Some(count) = self.get_count_for_value(val.borrow())? {
+        self.count_for_values_batch(excluded.iter().map(Borrow::borrow), |count| {
+            if let Some(count) = count {
                 excluded_unique_values_count += 1;
                 total_excluded_value_count += count;
             }
-        }
+        })?;
 
         debug_assert!(total_excluded_value_count <= self.get_values_count());
         debug_assert!(excluded_unique_values_count <= self.get_unique_values_count());
@@ -277,6 +284,22 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     }
 }
 
+/// Default implementation for [`MapIndexRead::count_for_values_batch`].
+pub(super) fn default_count_for_values_batch<'a, 'v, N, T>(
+    index: &T,
+    values: impl Iterator<Item = &'v N>,
+    mut f: impl FnMut(Option<usize>),
+) -> OperationResult<()>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    T: MapIndexRead<'a, N>,
+{
+    for value in values {
+        f(index.get_count_for_value(value)?);
+    }
+    Ok(())
+}
+
 impl<'a, N: MapIndexKey + ?Sized + 'a> MapIndexRead<'a, N> for MapIndex<N>
 where
     Vec<<N as MapIndexKey>::Owned>: Blob + Send + Sync,
@@ -352,6 +375,18 @@ where
             MapIndex::Mutable(index) => index.get_count_for_value(value),
             MapIndex::Immutable(index) => index.get_count_for_value(value),
             MapIndex::OnDisk(index) => index.get_count_for_value(value),
+        }
+    }
+
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        match self {
+            MapIndex::Mutable(index) => index.count_for_values_batch(values, f),
+            MapIndex::Immutable(index) => index.count_for_values_batch(values, f),
+            MapIndex::OnDisk(index) => index.count_for_values_batch(values, f),
         }
     }
 
