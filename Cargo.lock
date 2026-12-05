@@ -7358,6 +7358,8 @@ dependencies = [
  "rand 0.10.4",
  "rand_distr",
  "rayon",
+ "regex",
+ "regex-syntax",
  "roaring",
  "rstest",
  "schemars",
