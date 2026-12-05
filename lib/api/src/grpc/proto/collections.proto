@@ -1127,6 +1127,9 @@ message LocalShardInfo {
   ReplicaState state = 3;
   // User-defined shard key
   optional ShardKey shard_key = 4;
+  // Id of the history of updates of this replica (UUID). Replicas with the same lineage id
+  // have applied the same sequence of operations.
+  optional string lineage_id = 5;
 }
 
 message RemoteShardInfo {

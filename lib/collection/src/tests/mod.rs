@@ -12,6 +12,7 @@ mod query_prefetch_offset_limit;
 mod read_releases_shards_holder;
 mod segment_manifest;
 mod sha_256_test;
+mod shard_lineage;
 mod shard_query;
 mod shard_telemetry;
 mod snapshot_test;

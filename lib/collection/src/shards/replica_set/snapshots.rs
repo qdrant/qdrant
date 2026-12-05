@@ -6,6 +6,7 @@ use common::save_on_disk::SaveOnDisk;
 use common::tar_ext;
 use fs_err::tokio as tokio_fs;
 use segment::types::SnapshotFormat;
+use shard::lineage::ShardLineage;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use shard::snapshots::snapshot_utils::{SnapshotMergePlan, SnapshotUtils};
 
@@ -361,6 +362,17 @@ impl ShardReplicaSet {
                 // Remove shard data but not configuration files
                 LocalShard::clear(&self.shard_path).await?;
                 LocalShard::move_data(replica_path, &self.shard_path).await?;
+            }
+
+            match recovery_type {
+                // A full snapshot copies segments, with their versions, and the WAL. From now on
+                // this replica and the one the snapshot came from number their updates separately,
+                // so the same segment versions start to mean different data: start a new lineage.
+                RecoveryType::Full => {
+                    ShardLineage::create(&self.shard_path)?;
+                }
+                // The shard keeps its lineage, see `SnapshotUtils::partial_snapshot_merge_plan`
+                RecoveryType::Partial => {}
             }
 
             let new_local = LocalShard::load(

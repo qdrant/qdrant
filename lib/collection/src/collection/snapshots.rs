@@ -11,6 +11,7 @@ use fs_err::File;
 use segment::types::SnapshotFormat;
 use segment::utils::fs::move_all;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
+use shard::lineage::ShardLineage;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 
@@ -267,6 +268,12 @@ impl Collection {
                         this_peer_id,
                         is_distributed,
                     )?,
+                }
+
+                // The restored shard has the same segments and versions as the one the snapshot
+                // came from, but will number its updates separately: start a new lineage
+                if LocalShard::check_data(&shard_path) {
+                    ShardLineage::create(&shard_path)?;
                 }
             } else {
                 return Err(CollectionError::service_error(format!(

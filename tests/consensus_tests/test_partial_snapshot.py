@@ -169,7 +169,21 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     assert recovery_ts == 0
 
     # Ensure that both replicas are in sync (because of collection snapshot) and new partial snapshots are empty
-    resp = create_partial_snapshot(write_peer, shard = 0, manifest = get_snapshot_manifest(read_peer))
+    read_manifest = get_snapshot_manifest(read_peer)
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
+    assert resp.status_code == 304
+
+    # The manifest format before lineage ids (a bare map of segments) is still accepted, and the
+    # lineage id can be passed as a query parameter instead
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
+    assert resp.status_code == 304
+
+    resp = create_partial_snapshot(
+        write_peer,
+        shard = 0,
+        manifest = read_manifest["segments"],
+        params = { "lineage_id": read_manifest["lineage_id"] },
+    )
     assert resp.status_code == 304
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
@@ -328,10 +342,11 @@ def try_recover_partial_snapshot_from(peer_url: str, recover_peer_url: str, shar
 
     return resp
 
-def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any):
+def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any, params = None):
     resp = requests.post(
         f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/create",
         json = manifest,
+        params = params,
     )
 
     return resp
@@ -362,10 +377,13 @@ def assert_files_consistency(write_peer: str, read_peer: str):
     assert discard_file_versions(get_snapshot_manifest(write_peer)) == discard_file_versions(get_snapshot_manifest(read_peer))
 
 def discard_file_versions(snapshot_manifest: Any):
-    for _, segment_manifest in snapshot_manifest.items():
+    # Lineage ids differ between the replicas: compare segments only
+    segments = snapshot_manifest['segments']
+
+    for _, segment_manifest in segments.items():
         segment_manifest['files'] = set(segment_manifest.pop('file_versions').keys())
 
-    return snapshot_manifest
+    return segments
 
 def assert_point_consistency(write_peer: str, read_peer: str):
     assert scroll_points(write_peer) == scroll_points(read_peer)

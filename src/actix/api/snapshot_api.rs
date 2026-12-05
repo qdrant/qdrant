@@ -24,6 +24,7 @@ use reqwest::Url;
 use schemars::JsonSchema;
 use segment::common::BYTES_IN_MB;
 use serde::{Deserialize, Serialize};
+use shard::lineage::LineageId;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::{StorageError, StorageResult};
@@ -644,10 +645,20 @@ async fn delete_shard_snapshot(
     helpers::time_or_accept(future, query.wait.unwrap_or(true)).await
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct PartialSnapshotCreateParam {
+    /// Lineage id of the manifest sent in the body.
+    ///
+    /// Older versions accept only a manifest without a lineage id (a bare map of segments), and
+    /// ignore query parameters, so a peer that may be older sends the id here instead.
+    lineage_id: Option<LineageId>,
+}
+
 #[post("/collections/{collection_name}/shards/{shard}/snapshot/partial/create")]
 async fn create_partial_snapshot(
     dispatcher: web::Data<Dispatcher>,
     path: valid::Path<CollectionShardPath>,
+    query: web::Query<PartialSnapshotCreateParam>,
     manifest: web::Json<SnapshotManifest>,
     ActixAuth(auth): ActixAuth,
 ) -> Result<SnapshotStream, HttpError> {
@@ -655,7 +666,20 @@ async fn create_partial_snapshot(
         collection_name: collection,
         shard,
     } = path.into_inner();
-    let manifest = manifest.into_inner();
+    let PartialSnapshotCreateParam { lineage_id } = query.into_inner();
+    let mut manifest = manifest.into_inner();
+
+    match (manifest.lineage_id(), lineage_id) {
+        (Some(in_manifest), Some(in_query)) if in_manifest != in_query => {
+            return Err(StorageError::bad_request(format!(
+                "lineage id in the manifest ({in_manifest}) \
+                 doesn't match the lineage_id parameter ({in_query})",
+            ))
+            .into());
+        }
+        (None, Some(in_query)) => manifest.set_lineage_id(Some(in_query)),
+        (Some(_), Some(_)) | (Some(_), None) | (None, None) => {}
+    }
 
     // nothing to verify.
     let pass = new_unchecked_verification_pass();
@@ -859,9 +883,16 @@ async fn recover_partial_snapshot_from(
                 partial_snapshot_temp_path.as_ref(),
             );
 
+            // The write replica may run an older version, which accepts only a bare map of
+            // segments and ignores unknown query parameters: send the lineage id separately
+            let create_snapshot_url = match snapshot_manifest.lineage_id() {
+                Some(lineage_id) => format!("{create_snapshot_url}?lineage_id={lineage_id}"),
+                None => create_snapshot_url,
+            };
+
             let response = http_client
                 .post(create_snapshot_url)
-                .json(&snapshot_manifest)
+                .json(snapshot_manifest.segments())
                 .send()
                 .await?
                 .error_for_status()?;

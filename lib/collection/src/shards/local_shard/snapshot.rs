@@ -38,7 +38,9 @@ impl LocalShard {
             cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().snapshot_manifest())
         };
 
-        Ok(task.await??)
+        let mut manifest = task.await??;
+        manifest.set_lineage_id(Some(self.lineage().id));
+        Ok(manifest)
     }
 
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {

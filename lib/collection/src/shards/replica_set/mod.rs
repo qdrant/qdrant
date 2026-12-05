@@ -26,6 +26,7 @@ use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
 use segment::types::{ExtendedPointId, Filter, SeqNumberType, ShardKey, StrictModeConfig};
 use serde::{Deserialize, Serialize};
+use shard::lineage::LineageId;
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
 };
@@ -460,6 +461,15 @@ impl ShardReplicaSet {
 
     pub async fn has_local_shard(&self) -> bool {
         self.local.read().await.is_some()
+    }
+
+    /// Lineage id of the local shard, if this peer has one with local data.
+    ///
+    /// `None` without a local shard, or for a dummy shard.
+    pub async fn local_lineage_id(&self) -> Option<LineageId> {
+        let local = self.local.read().await;
+        let local_shard = local.as_ref()?.local_shard()?;
+        Some(local_shard.lineage().id)
     }
 
     /// Checks if the shard exists locally and not a proxy.

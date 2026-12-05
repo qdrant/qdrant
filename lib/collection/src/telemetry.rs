@@ -230,6 +230,42 @@ mod tests {
     use super::*;
     use crate::operations::cluster_ops::ReshardingDirection;
 
+    /// The lineage id survives the internal gRPC telemetry used by `/cluster/telemetry`
+    #[test]
+    fn test_local_shard_telemetry_lineage_id_grpc_roundtrip() {
+        use api::grpc::qdrant as grpc;
+        use shard::lineage::LineageId;
+
+        use crate::shards::telemetry::LocalShardTelemetry;
+
+        let lineage_id = LineageId::random();
+        let telemetry = LocalShardTelemetry {
+            lineage_id: Some(lineage_id),
+            ..Default::default()
+        };
+
+        let grpc_telemetry = grpc::LocalShardTelemetry::from(telemetry);
+        assert_eq!(grpc_telemetry.lineage_id, Some(lineage_id.to_string()));
+
+        let parsed = LocalShardTelemetry::try_from(grpc_telemetry).unwrap();
+        assert_eq!(parsed.lineage_id, Some(lineage_id));
+
+        // An older peer doesn't send the field
+        let parsed =
+            LocalShardTelemetry::try_from(grpc::LocalShardTelemetry::from(LocalShardTelemetry {
+                lineage_id: None,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(parsed.lineage_id, None);
+
+        let invalid = grpc::LocalShardTelemetry {
+            lineage_id: Some("not a uuid".to_string()),
+            ..Default::default()
+        };
+        assert!(LocalShardTelemetry::try_from(invalid).is_err());
+    }
+
     #[test]
     fn test_resharding_telemetry_serialization() {
         for (stage, expected_stage) in [
@@ -314,8 +350,11 @@ mod tests {
 
 // Internal telemetry service conversions
 mod internal_conversions {
+    use std::str::FromStr as _;
+
     use api::grpc::conversions::{convert_shard_key_from_grpc_opt, convert_shard_key_to_grpc};
     use api::grpc::qdrant as grpc;
+    use shard::lineage::LineageId;
     use tonic::Status;
 
     use super::*;
@@ -660,6 +699,7 @@ mod internal_conversions {
                 async_scorer: _,  // not included in grpc
                 indexed_only_excluded_vectors,
                 update_queue: _, // not included in grpc
+                lineage_id,
             } = value;
 
             grpc::LocalShardTelemetry {
@@ -680,6 +720,7 @@ mod internal_conversions {
                     .flatten()
                     .map(|(k, v)| (k, v as u64))
                     .collect(),
+                lineage_id: lineage_id.map(|lineage_id| lineage_id.to_string()),
             }
         }
     }
@@ -796,7 +837,15 @@ mod internal_conversions {
                 num_vectors,
                 num_vectors_by_name,
                 indexed_only_excluded_vectors,
+                lineage_id,
             } = value;
+
+            let lineage_id = lineage_id
+                .map(|lineage_id| LineageId::from_str(&lineage_id))
+                .transpose()
+                .map_err(|err| {
+                    Status::invalid_argument(format!("failed to parse lineage id: {err}"))
+                })?;
 
             Ok(LocalShardTelemetry {
                 variant_name: None,
@@ -830,6 +879,7 @@ mod internal_conversions {
                     },
                 ),
                 update_queue: None, // Not included in grpc
+                lineage_id,
             })
         }
     }

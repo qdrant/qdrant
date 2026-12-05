@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use segment::types::ShardKey;
 use serde::Serialize;
 use shard::PeerId;
+use shard::lineage::LineageId;
 use storage::content_manager::errors::{StorageError, StorageResult};
 use storage::rbac::Access;
 use storage::types::{ConsensusThreadStatus, StateRole};
@@ -102,6 +103,11 @@ pub struct DistributedReplicaTelemetry {
     /// Partial snapshot telemetry
     #[serde(skip_serializing_if = "Option::is_none")]
     partial_snapshot: Option<PartialSnapshotTelemetry>,
+
+    /// Id of the history of updates of this replica. Replicas with the same lineage id have
+    /// applied the same sequence of operations, so they can be synced with partial snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lineage_id: Option<LineageId>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -385,6 +391,7 @@ fn aggregate_shards(
                         (!partial_snapshot.is_empty()).then_some(partial_snapshot)
                     }),
                     shard_cleaning_status,
+                    lineage_id: local_shard.lineage_id,
                 }
             } else {
                 // Minimal info for remote/unresponsive replica
@@ -400,6 +407,7 @@ fn aggregate_shards(
                     num_vectors_by_name: None,
                     shard_cleaning_status: None,
                     partial_snapshot: None,
+                    lineage_id: None,
                 }
             };
 

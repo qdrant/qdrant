@@ -592,11 +592,13 @@ impl Collection {
                     .unwrap_or_default();
 
                 let points_count = count_result.map(|x| x.count).unwrap_or(0);
+                let lineage_id = replica_set.local_lineage_id().await;
                 local_shards.push(LocalShardInfo {
                     shard_id,
                     points_count,
                     state,
                     shard_key: shard_to_key.get(&shard_id).cloned(),
+                    lineage_id,
                 })
             }
             for (peer_id, state) in replica_set.peers() {

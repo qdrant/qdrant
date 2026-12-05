@@ -6,6 +6,7 @@ use segment::common::operation_time_statistics::OperationDurationStatistics;
 use segment::telemetry::SegmentTelemetry;
 use segment::types::ShardKey;
 use serde::Serialize;
+use shard::lineage::LineageId;
 
 use crate::collection_manager::optimizers::TrackerTelemetry;
 use crate::operations::types::{OptimizersStatus, ShardStatus, ShardUpdateQueueInfo};
@@ -75,6 +76,11 @@ pub struct LocalShardTelemetry {
     /// Update queue status
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_queue: Option<ShardUpdateQueueInfo>,
+    /// Id of the history of updates of this shard. Replicas with the same lineage id have
+    /// applied the same sequence of operations, so they can be synced with partial snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[anonymize(false)]
+    pub lineage_id: Option<LineageId>,
 }
 
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize, Default)]
