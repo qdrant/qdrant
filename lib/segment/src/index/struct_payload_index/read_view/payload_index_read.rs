@@ -65,6 +65,10 @@ where
         query: &Filter,
         nested_path: &JsonPath,
     ) -> OperationResult<CardinalityEstimation> {
+        if let Some(estimation) = self.estimate_nested_element_cardinality(query, nested_path)? {
+            return Ok(estimation);
+        }
+
         let available_points = self.available_point_count();
         let estimator = |condition: &Condition| {
             self.condition_cardinality(condition, Some(nested_path), DeferredBehavior::VisibleOnly)
