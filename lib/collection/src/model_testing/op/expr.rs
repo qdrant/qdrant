@@ -1,10 +1,14 @@
 //! Generated boolean filters over the indexed payload fields, with an evaluator of their own.
 //!
 //! The other filter ops each probe one condition. Here a filter is a small tree: leaves are
-//! conditions on `num`, `f`, `b`, `d`, `g`, `tag`, `url` and `e`, and the nodes are the four
-//! clauses of a `Filter`. The model evaluates the tree on the payload JSON without going through
-//! the engine's condition checker, so index, payload fallback and the checker are all on the
-//! tested side.
+//! conditions on `num`, `f`, `b`, `d`, `g`, `tag`, `url` and `e` (match, any, except, ranges,
+//! geo box, is_empty, is_null), and the nodes are the four clauses of a `Filter`. The model
+//! evaluates the tree on the payload JSON without going through the engine's condition checker,
+//! so index, payload fallback and the checker are all on the tested side.
+//!
+//! `except` follows the index semantics settled in #11817 / #11750: a value matches only if it
+//! has the list's type and is not in the list. Values of another type (e.g. an object written
+//! onto `num` by a keyed `set_payload`) do not match.
 //!
 //! Bounds are drawn from the pools the payload values come from (`generators::FLOATS` and the
 //! like), or halfway between two of them,
@@ -48,6 +52,8 @@ pub(in super::super) enum Leaf {
         lt: Option<i64>,
     },
     NumAny(Vec<i64>),
+    /// Integer `match: {except: [...]}` on `num`. See module docs for the type rule.
+    NumExcept(Vec<i64>),
     /// `gte <= f < lt`
     FloatRange {
         gte: Option<f64>,
@@ -61,6 +67,8 @@ pub(in super::super) enum Leaf {
     },
     TagEq(&'static str),
     TagAny(Vec<&'static str>),
+    /// Keyword `match: {except: [...]}` on `tag`. Same type rule as [`Leaf::NumExcept`].
+    TagExcept(Vec<&'static str>),
     UrlPrefix(&'static str),
     /// Corners sit on `.05` offsets, between the `.1` grid the points are snapped to.
     GeoBox {
@@ -200,7 +208,7 @@ fn in_range<T: PartialOrd>(value: T, gte: Option<T>, lt: Option<T>) -> bool {
 
 impl Leaf {
     fn random(rng: &mut impl Rng) -> Self {
-        match rng.random_range(0..12) {
+        match rng.random_range(0..14) {
             0 => Leaf::NumEq(rng.random_range(0..100)),
             1 => {
                 // A window of the 0..100 domain, sometimes open on one side.
@@ -222,7 +230,8 @@ impl Leaf {
                 }
             }
             2 => Leaf::NumAny(Self::random_nums(rng)),
-            3 => {
+            3 => Leaf::NumExcept(Self::random_nums(rng)),
+            4 => {
                 let a = *FLOAT_BOUNDS.choose(rng).unwrap();
                 let b = *FLOAT_BOUNDS.choose(rng).unwrap();
                 Leaf::FloatRange {
@@ -230,8 +239,8 @@ impl Leaf {
                     lt: rng.random_bool(0.8).then_some(a.max(b)),
                 }
             }
-            4 => Leaf::BoolEq(rng.random_bool(0.5)),
-            5 => {
+            5 => Leaf::BoolEq(rng.random_bool(0.5)),
+            6 => {
                 let a = rng.random_range(0..DATETIMES.len());
                 let b = rng.random_range(0..DATETIMES.len());
                 Leaf::DatetimeRange {
@@ -239,13 +248,17 @@ impl Leaf {
                     lt: rng.random_bool(0.8).then_some(DATETIMES[a.max(b)]),
                 }
             }
-            6 => Leaf::TagEq(TAGS.choose(rng).unwrap()),
-            7 => {
+            7 => Leaf::TagEq(TAGS.choose(rng).unwrap()),
+            8 => {
                 let count = rng.random_range(1..=2);
                 Leaf::TagAny(TAGS.sample(rng, count).copied().collect())
             }
-            8 => Leaf::UrlPrefix(random_url_prefix_probe(rng)),
             9 => {
+                let count = rng.random_range(1..=2);
+                Leaf::TagExcept(TAGS.sample(rng, count).copied().collect())
+            }
+            10 => Leaf::UrlPrefix(random_url_prefix_probe(rng)),
+            11 => {
                 // The points live in lat 40..50, lon -10..10.
                 let lat_a = f64::from(rng.random_range(38..52));
                 let lat_b = f64::from(rng.random_range(38..52));
@@ -258,7 +271,7 @@ impl Leaf {
                     lon_hi: lon_a.max(lon_b) + 1.05,
                 }
             }
-            10 => Leaf::IsEmpty(random_emptiness_key(rng)),
+            12 => Leaf::IsEmpty(random_emptiness_key(rng)),
             _ => Leaf::IsNull(random_emptiness_key(rng)),
         }
     }
@@ -282,6 +295,10 @@ impl Leaf {
                     any: AnyVariants::Integers(nums.iter().copied().collect()),
                 }),
             ),
+            Leaf::NumExcept(nums) => field(
+                "num",
+                Match::new_except(AnyVariants::Integers(nums.iter().copied().collect())),
+            ),
             Leaf::FloatRange { gte, lt } => float_range("f", *gte, *lt),
             Leaf::BoolEq(value) => field("b", Match::from(*value)),
             Leaf::DatetimeRange { gte, lt } => {
@@ -301,6 +318,12 @@ impl Leaf {
                 Match::Any(MatchAny {
                     any: AnyVariants::Strings(tags.iter().map(|tag| (*tag).to_string()).collect()),
                 }),
+            ),
+            Leaf::TagExcept(tags) => field(
+                "tag",
+                Match::new_except(AnyVariants::Strings(
+                    tags.iter().map(|tag| (*tag).to_string()).collect(),
+                )),
             ),
             Leaf::UrlPrefix(prefix) => field("url", Match::new_prefix(prefix)),
             Leaf::GeoBox {
@@ -332,6 +355,10 @@ impl Leaf {
             Leaf::NumAny(nums) => values(payload, "num")
                 .iter()
                 .any(|v| v.as_i64().is_some_and(|v| nums.contains(&v))),
+            // Index semantics (#11817): only same-type values not in the list match.
+            Leaf::NumExcept(nums) => values(payload, "num")
+                .iter()
+                .any(|v| v.as_i64().is_some_and(|n| !nums.contains(&n))),
             Leaf::FloatRange { gte, lt } => values(payload, "f")
                 .iter()
                 .any(|v| v.as_f64().is_some_and(|v| in_range(v, *gte, *lt))),
@@ -355,6 +382,9 @@ impl Leaf {
             Leaf::TagAny(tags) => values(payload, "tag")
                 .iter()
                 .any(|v| v.as_str().is_some_and(|v| tags.contains(&v))),
+            Leaf::TagExcept(tags) => values(payload, "tag")
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !tags.contains(&s))),
             Leaf::UrlPrefix(prefix) => values(payload, "url")
                 .iter()
                 .any(|v| v.as_str().is_some_and(|v| v.starts_with(prefix))),
