@@ -29,6 +29,7 @@ use parking_lot::{Mutex, RwLock};
 use segment::data_types::load_profile::LoadProfile;
 use segment::index::UniversalReadExt;
 use segment::types::SeqNumberType;
+use uuid::Uuid;
 
 use crate::EdgeConfig;
 pub use crate::read_only::enumerate::{
@@ -132,5 +133,10 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// Number of segments currently open in the follower.
     pub fn segments_count(&self) -> usize {
         self.segments.read().len()
+    }
+
+    /// The open segments, each under `segments/<uuid>`.
+    pub fn segment_uuids(&self) -> Vec<Uuid> {
+        self.segments.read().uuids()
     }
 }

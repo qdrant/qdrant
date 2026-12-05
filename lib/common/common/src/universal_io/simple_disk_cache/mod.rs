@@ -4,6 +4,7 @@ mod file;
 mod fs;
 
 mod local_state;
+mod meta;
 pub mod pipeline;
 mod placeholder;
 #[cfg(test)]
@@ -11,10 +12,11 @@ mod tests;
 
 use std::ops::Range;
 
-pub use config::DiskCacheConfig;
+pub use config::{DiskCacheConfig, MirrorMode};
 pub use file::DiskCache;
 pub use fs::{DiskCacheFs, DiskCacheFsContext};
 
+use self::local_state::LocalState;
 use crate::mmap::AdviceSetting;
 use crate::universal_io::{
     OpenOptions, Populate, UniversalReadAsync, UniversalReadFs, UniversalReadFsAsync,
@@ -92,4 +94,27 @@ fn block_aligned_fetch(byte_range: Range<u64>, file_len: u64) -> Option<(Range<u
     }
 
     Some((blocks_range, blocks_byte_range))
+}
+
+/// [`block_aligned_fetch`], narrowed to the span of blocks `local` still lacks.
+fn missing_fetch(
+    local: Option<&LocalState>,
+    byte_range: Range<u64>,
+    file_len: u64,
+) -> Option<(Range<u32>, Range<u64>)> {
+    let fetch = block_aligned_fetch(byte_range, file_len)?;
+    let Some(local) = local else {
+        return Some(fetch);
+    };
+    let (blocks_range, _) = fetch;
+    let fetched = local.fetched.lock();
+    let first = blocks_range
+        .clone()
+        .find(|block| !fetched.contains(*block))?;
+    let last = blocks_range.rev().find(|block| !fetched.contains(*block))?;
+    let block_size = BLOCK_SIZE as u64;
+    block_aligned_fetch(
+        u64::from(first) * block_size..(u64::from(last) + 1) * block_size,
+        file_len,
+    )
 }

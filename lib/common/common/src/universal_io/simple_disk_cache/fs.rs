@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::config::DiskCacheConfig;
-use super::file::{DiskCache, State};
+use super::config::{DiskCacheConfig, MirrorMode};
+use super::file::{DiskCache, KeptMirror, State};
 use super::pipeline::REMOTE_READ_ALIGNMENT;
-use super::{DiskCacheRemote, block_aligned_fetch};
+use super::{DiskCacheRemote, meta, missing_fetch};
 use crate::generic_consts::Sequential;
 use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
@@ -122,6 +122,51 @@ impl<R: UniversalRead> DiskCacheFs<R> {
     }
 }
 
+/// Where an open mirrors its file, and what a previous instance left there.
+pub(super) struct PreparedMirror {
+    pub local_path: PathBuf,
+    pub kept: Option<KeptMirror>,
+    /// The blocks of a [`MirrorMode::Persistent`] mirror whose meta matches the
+    /// remote's etag and length.
+    pub reused: Option<LocalState>,
+}
+
+impl<R: UniversalRead> DiskCacheFs<R> {
+    pub(super) fn prepare_mirror<E: OpenExtra>(
+        &self,
+        path: &Path,
+        extra: &DiskCacheFsOpenExtra<E>,
+        options: OpenOptions,
+    ) -> UioResult<PreparedMirror> {
+        let stable_path = self.config.local_path_for(path)?;
+        let claim = match self.config.mirror_mode() {
+            MirrorMode::PerOpen => None,
+            // A second live instance falls back to its own mirror.
+            MirrorMode::Persistent => self.config.claim(stable_path.clone()),
+        };
+        let Some(claim) = claim else {
+            return Ok(PreparedMirror {
+                local_path: unique_local_path(stable_path),
+                kept: None,
+                reused: None,
+            });
+        };
+
+        let reused = match (meta::take(&stable_path), extra.known_len, &extra.known_etag) {
+            (Some(meta), Some(len), Some(etag)) if meta.len == len && meta.etag == *etag => {
+                LocalState::reuse(&stable_path, len, meta.fetched, options)?
+            }
+            (Some(_) | None, Some(_) | None, Some(_) | None) => None,
+        };
+
+        Ok(PreparedMirror {
+            local_path: stable_path,
+            kept: Some(KeptMirror::new(claim, extra.known_etag.clone())),
+            reused,
+        })
+    }
+}
+
 // Deliberately no `UniversalWriteFs` impl: the disk cache is strictly
 // read-only, at the filesystem level as much as at the file level (see the
 // `assert_not_impl_any!` on `DiskCache`). Mutations — creating, removing and
@@ -188,8 +233,12 @@ where
             });
         }
 
+        let PreparedMirror {
+            local_path,
+            kept,
+            reused,
+        } = self.prepare_mirror(path.as_ref(), &extra, options)?;
         let remote_extra = extra.remote_extra.with_prevent_caching(true);
-        let local_path = unique_local_path(self.config.local_path_for(path.as_ref())?);
 
         let populate = if crate::low_memory::low_memory_mode().skip_populate() {
             Populate::No
@@ -203,7 +252,10 @@ where
             (Some(len), Populate::Auto | Populate::No) => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
 
-                let local = LocalState::new(&local_path, len, options)?;
+                let local = match reused {
+                    Some(local) => local,
+                    None => LocalState::new(&local_path, len, options)?,
+                };
 
                 State::ready(remote, local)
             }
@@ -211,12 +263,20 @@ where
             (None | Some(_), Populate::Blocking | Populate::PreferBackground) => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
 
-                let mut pipeline = OwnedPipeline::new(remote)?;
+                match reused {
+                    Some(local) if local.fully_populated.load(Ordering::Acquire) => {
+                        State::ready(remote, local)
+                    }
+                    // A partial mirror is refetched whole, like a fresh one.
+                    Some(_) | None => {
+                        let mut pipeline = OwnedPipeline::new(remote)?;
 
-                // FIXME: check `can_schedule` in a loop first
-                pipeline.schedule_whole((), 0)?;
+                        // FIXME: check `can_schedule` in a loop first
+                        pipeline.schedule_whole((), 0)?;
 
-                State::OpenPrefill { pipeline }
+                        State::OpenPrefill { pipeline }
+                    }
+                }
             }
             // Special case of no known length and empty range. Don't initialize.
             (None, Populate::Partial(range)) if range.into_byte_range::<u8>().is_empty() => {
@@ -234,26 +294,32 @@ where
 
                 let requested_byte_range = range.into_byte_range::<u8>();
 
-                if let Some((blocks_range, byte_range)) =
-                    block_aligned_fetch(requested_byte_range.clone(), file_len)
-                {
-                    let mut pipeline = OwnedPipeline::new(remote)?;
+                match (
+                    missing_fetch(reused.as_ref(), requested_byte_range, file_len),
+                    reused,
+                ) {
+                    (Some((blocks_range, byte_range)), local) => {
+                        let mut pipeline = OwnedPipeline::new(remote)?;
 
-                    // FIXME: check `can_schedule` in a loop first
-                    pipeline.schedule::<Sequential>(
-                        blocks_range,
-                        byte_range,
-                        REMOTE_READ_ALIGNMENT,
-                    )?;
+                        // FIXME: check `can_schedule` in a loop first
+                        pipeline.schedule::<Sequential>(
+                            blocks_range,
+                            byte_range,
+                            REMOTE_READ_ALIGNMENT,
+                        )?;
 
-                    State::PartialPrefill {
-                        pipeline,
-                        len: file_len,
+                        State::PartialPrefill {
+                            pipeline,
+                            len: file_len,
+                            local,
+                        }
                     }
-                } else {
+                    (None, Some(local)) => State::ready(remote, local),
                     // empty byte range, just initialize with length.
-                    let local = LocalState::new(&local_path, file_len, options)?;
-                    State::ready(remote, local)
+                    (None, None) => {
+                        let local = LocalState::new(&local_path, file_len, options)?;
+                        State::ready(remote, local)
+                    }
                 }
             }
         };
@@ -266,6 +332,7 @@ where
             options,
             state,
             extra.known_etag,
+            kept,
         );
 
         if matches!(populate, Populate::Blocking) {

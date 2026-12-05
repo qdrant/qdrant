@@ -10,9 +10,10 @@ use bytes::Bytes;
 use common::ambient;
 use common::generic_consts::Sequential;
 use common::universal_io::{
-    ChunkSink, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, ListedFile, MmapFs,
-    OpenExtra as _, OpenOptions, OwnedPipeline, Populate, ReadRange, UioResult, UniversalIoError,
-    UniversalKind, UniversalRead, UniversalReadFs, UniversalReadFsAsync,
+    CachedFs, CachedReadFs as _, ChunkSink, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
+    ListedFile, MirrorMode, MmapFs, OpenExtra as _, OpenOptions, OwnedPipeline, Populate,
+    ReadRange, UioResult, UniversalIoError, UniversalKind, UniversalRead, UniversalReadFs,
+    UniversalReadFsAsync,
 };
 use futures::stream::{BoxStream, StreamExt};
 
@@ -81,7 +82,12 @@ impl AsyncRead for CountingSource {
         &self,
         _dir: &Path,
     ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
-        std::future::ready(Ok(vec![]))
+        std::future::ready(Ok(vec![ListedFile {
+            path: PathBuf::from("bucket/data.bin"),
+            size: self.data.len() as u64,
+            last_modified: None,
+            etag: Some("v1".to_string()),
+        }]))
     }
 
     fn prefix_list_files(
@@ -410,6 +416,49 @@ fn disk_cache_failed_async_prefill_removes_the_mirror() {
         .prefix_list_files(&tmp.path().join("data.bin"))
         .unwrap();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn cached_fs_reopen_reads_a_persistent_mirror() {
+    let _scope = ambient::test_guard();
+    let tmp = tempfile::Builder::new()
+        .prefix("uio_whole_read")
+        .tempdir()
+        .unwrap();
+    let source = CountingSource::new(DATA);
+    let counters = source.counters.clone();
+    let config = DiskCacheConfig::new(PathBuf::from("bucket"), tmp.path().to_path_buf())
+        .unwrap()
+        .with_mirror_mode(MirrorMode::Persistent)
+        .unwrap();
+    let fs = DiskCacheFs::<BlobFile<CountingSource>>::from_context(DiskCacheFsContext {
+        config: Arc::new(config),
+        remote: source.config(),
+    })
+    .unwrap();
+
+    let open_and_read = || {
+        let mut cached = CachedFs::new(fs.clone(), Path::new("bucket")).unwrap();
+        cached.cache_file_info().unwrap();
+        let options = OpenOptions {
+            writeable: false,
+            populate: Populate::No,
+            ..OpenOptions::new_for_test()
+        };
+        let file = cached
+            .open(Path::new("bucket/data.bin"), options, Default::default())
+            .unwrap();
+        file.read::<_, u8>(ReadRange::new(0, DATA.len() as u64), Sequential)
+            .unwrap()
+            .to_vec()
+    };
+    let remote_reads =
+        || counters.range.load(Ordering::Relaxed) + counters.whole.load(Ordering::Relaxed);
+
+    assert_eq!(open_and_read(), DATA);
+    let first = remote_reads();
+    assert_eq!(open_and_read(), DATA);
+    assert_eq!(remote_reads(), first);
 }
 
 #[derive(Default)]
