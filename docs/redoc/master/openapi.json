@@ -10149,7 +10149,7 @@
             "description": "Number of closed WAL segments to retain",
             "type": "integer",
             "format": "uint",
-            "minimum": 0,
+            "minimum": 1,
             "nullable": true
           }
         }
