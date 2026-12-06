@@ -14,7 +14,8 @@ use crate::vector_storage::graph_vectors::GraphVectors;
 use crate::vector_storage::multi_dense::read_only::ReadOnlyChunkedMultiDenseVectorStorage;
 use crate::vector_storage::quantized::quantized_storage::QuantizedStorage;
 use crate::vector_storage::raw_scorer::{
-    raw_copy_internal_scorer, raw_turbo_internal_scorer, raw_turbo_multi_internal_scorer,
+    raw_copy_internal_scorer, raw_dense_internal_scorer, raw_multi_internal_scorer,
+    raw_turbo_internal_scorer, raw_turbo_multi_internal_scorer,
 };
 use crate::vector_storage::sparse::read_only::ReadOnlySparseVectorStorage;
 use crate::vector_storage::turbo::multi_turbo::read_only::ReadOnlyChunkedMultiTurboVectorStorage;
@@ -122,6 +123,36 @@ impl<S: UniversalRead> RawScorerBuilder for VectorStorageReadEnum<S> {
         point_id: PointOffsetType,
     ) -> OperationResult<Box<dyn RawScorer + 'a>> {
         match self {
+            VectorStorageReadEnum::Dense(s) => raw_dense_internal_scorer(point_id, s.as_ref()),
+            VectorStorageReadEnum::DenseByte(s) => raw_dense_internal_scorer(point_id, s.as_ref()),
+            VectorStorageReadEnum::DenseHalf(s) => raw_dense_internal_scorer(point_id, s.as_ref()),
+            VectorStorageReadEnum::DenseGraphInline(s) => {
+                raw_dense_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::DenseGraphInlineByte(s) => {
+                raw_dense_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::DenseGraphInlineHalf(s) => {
+                raw_dense_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::DenseChunked(s) => {
+                raw_dense_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::DenseChunkedByte(s) => {
+                raw_dense_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::DenseChunkedHalf(s) => {
+                raw_dense_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::MultiDenseChunked(s) => {
+                raw_multi_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::MultiDenseChunkedByte(s) => {
+                raw_multi_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::MultiDenseChunkedHalf(s) => {
+                raw_multi_internal_scorer(point_id, s.as_ref())
+            }
             VectorStorageReadEnum::DenseTurbo(s) => raw_turbo_internal_scorer(point_id, s.as_ref()),
             VectorStorageReadEnum::DenseTurboGraphInline(s) => {
                 raw_turbo_internal_scorer(point_id, s.as_ref())
@@ -132,19 +163,7 @@ impl<S: UniversalRead> RawScorerBuilder for VectorStorageReadEnum<S> {
             VectorStorageReadEnum::MultiDenseTurbo(s) => {
                 raw_turbo_multi_internal_scorer(point_id, s.as_ref())
             }
-            VectorStorageReadEnum::Dense(_)
-            | VectorStorageReadEnum::DenseByte(_)
-            | VectorStorageReadEnum::DenseHalf(_)
-            | VectorStorageReadEnum::DenseGraphInline(_)
-            | VectorStorageReadEnum::DenseGraphInlineByte(_)
-            | VectorStorageReadEnum::DenseGraphInlineHalf(_)
-            | VectorStorageReadEnum::DenseChunked(_)
-            | VectorStorageReadEnum::DenseChunkedByte(_)
-            | VectorStorageReadEnum::DenseChunkedHalf(_)
-            | VectorStorageReadEnum::MultiDenseChunked(_)
-            | VectorStorageReadEnum::MultiDenseChunkedByte(_)
-            | VectorStorageReadEnum::MultiDenseChunkedHalf(_)
-            | VectorStorageReadEnum::Sparse(_) => raw_copy_internal_scorer(point_id, self),
+            VectorStorageReadEnum::Sparse(_) => raw_copy_internal_scorer(point_id, self),
         }
     }
 }
@@ -944,5 +963,144 @@ mod tests {
             );
         }
         assert_score_point_reports_a_failed_read(&ro, multis[5].clone().into());
+    }
+
+    /// `build_raw_internal_scorer` must borrow stored lanes directly without re-running
+    /// `CosineMetric::preprocess` on both mutable and read-only dense and multi-dense `Float16`
+    /// storages.
+    #[test]
+    fn build_raw_internal_scorer_matches_score_internal() {
+        use crate::vector_storage::VectorStorageEnum;
+        use crate::vector_storage::dense::appendable_dense_vector_storage::open_appendable_memmap_vector_storage_half;
+        use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::open_appendable_memmap_multi_vector_storage;
+
+        let _scope = ambient::test_guard();
+        let a = 0.50023f32;
+        let b = (1.0f32 - 3.0 * a * a).sqrt();
+        // Stores in f16 as `[0.5, 0.5, 0.5, 2045/4096]`; re-normalizing shifts lane 3 to
+        // `2046/4096`.
+        let v0 = vec![a, a, a, b];
+        let v1 = vec![0.0, 0.0, 0.0, 1.0];
+        let expected_score = 2045.0 / 4096.0;
+
+        // Dense Float16 + Cosine (mutable + read-only reopen)
+        let dense_dir = Builder::new()
+            .prefix("internal_dense_f16")
+            .tempdir()
+            .unwrap();
+        {
+            let mut storage = open_appendable_memmap_vector_storage_half(
+                dense_dir.path(),
+                4,
+                Distance::Cosine,
+                AdviceSetting::Global,
+                false,
+            )
+            .unwrap();
+            assert!(matches!(
+                storage,
+                VectorStorageEnum::DenseAppendableMemmapHalf(_)
+            ));
+            storage.insert_vector(0, VectorRef::from(&v0)).unwrap();
+            storage.insert_vector(1, VectorRef::from(&v1)).unwrap();
+
+            let scorer = storage.build_raw_internal_scorer(0).unwrap();
+            let point_score = scorer.score_point(1).unwrap();
+            let internal_score = scorer.score_internal(0, 1);
+            assert_eq!(point_score, internal_score);
+            assert_eq!(point_score, expected_score);
+
+            storage.flusher()().unwrap();
+        }
+
+        let dense_config = VectorDataConfig {
+            size: 4,
+            distance: Distance::Cosine,
+            storage_type: VectorStorageType::ChunkedMmap,
+            index: Indexes::Plain {},
+            quantization_config: None,
+            multivector_config: None,
+            datatype: Some(VectorStorageDatatype::Float16),
+        };
+        let dense_ro = VectorStorageReadEnum::<MmapFile>::open(
+            &MmapFs,
+            &dense_config,
+            dense_dir.path(),
+            dense_dir.path(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            dense_ro,
+            VectorStorageReadEnum::DenseChunkedHalf(_)
+        ));
+        let dense_ro_scorer = dense_ro.build_raw_internal_scorer(0).unwrap();
+        let point_score = dense_ro_scorer.score_point(1).unwrap();
+        let internal_score = dense_ro_scorer.score_internal(0, 1);
+        assert_eq!(point_score, internal_score);
+        assert_eq!(point_score, expected_score);
+
+        // Multi-dense MaxSim Float16 + Cosine (mutable + read-only reopen)
+        let multi_dir = Builder::new()
+            .prefix("internal_multi_f16")
+            .tempdir()
+            .unwrap();
+        let m0 = MultiDenseVectorInternal::try_from(vec![v0, vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        let m1 = MultiDenseVectorInternal::try_from(vec![v1]).unwrap();
+        {
+            let mut storage = open_appendable_memmap_multi_vector_storage(
+                VectorStorageDatatype::Float16,
+                multi_dir.path(),
+                4,
+                Distance::Cosine,
+                MultiVectorConfig::default(),
+                AdviceSetting::Global,
+                false,
+            )
+            .unwrap();
+            assert!(matches!(
+                storage,
+                VectorStorageEnum::MultiDenseAppendableMemmapHalf(_)
+            ));
+            storage.insert_vector(0, VectorRef::from(&m0)).unwrap();
+            storage.insert_vector(1, VectorRef::from(&m1)).unwrap();
+
+            let scorer = storage.build_raw_internal_scorer(0).unwrap();
+            let point_score = scorer.score_point(1).unwrap();
+            let internal_score = scorer.score_internal(0, 1);
+            assert_eq!(point_score, internal_score);
+            assert_eq!(point_score, expected_score);
+
+            storage.flusher()().unwrap();
+        }
+
+        let multi_config = VectorDataConfig {
+            size: 4,
+            distance: Distance::Cosine,
+            storage_type: VectorStorageType::ChunkedMmap,
+            index: Indexes::Plain {},
+            quantization_config: None,
+            multivector_config: Some(MultiVectorConfig::default()),
+            datatype: Some(VectorStorageDatatype::Float16),
+        };
+        let multi_ro = VectorStorageReadEnum::<MmapFile>::open(
+            &MmapFs,
+            &multi_config,
+            multi_dir.path(),
+            multi_dir.path(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            multi_ro,
+            VectorStorageReadEnum::MultiDenseChunkedHalf(_)
+        ));
+        let multi_ro_scorer = multi_ro.build_raw_internal_scorer(0).unwrap();
+        let point_score = multi_ro_scorer.score_point(1).unwrap();
+        let internal_score = multi_ro_scorer.score_internal(0, 1);
+        assert_eq!(point_score, internal_score);
+        assert_eq!(point_score, expected_score);
     }
 }
