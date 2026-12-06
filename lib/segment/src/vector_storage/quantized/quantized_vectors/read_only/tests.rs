@@ -22,7 +22,6 @@ use crate::types::{
     BinaryQuantizationConfig, Distance, Memory, MultiVectorConfig, ProductQuantizationConfig,
     QuantizationConfig, ScalarQuantizationConfig, TurboQuantQuantizationConfig, VectorDataConfig,
 };
-use crate::vector_storage::VectorStorageEnum;
 use crate::vector_storage::dense::dense_vector_storage::open_dense_vector_storage;
 use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
 use crate::vector_storage::multi_dense::volatile_multi_dense_vector_storage::new_volatile_multi_dense_vector_storage;
@@ -30,6 +29,7 @@ use crate::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
 };
 use crate::vector_storage::vector_storage_base::{VectorStorage, VectorStorageRead};
+use crate::vector_storage::{InternalScoreEquivalence, VectorStorageEnum};
 
 const DIMS: usize = 32;
 const NUM_POINTS: usize = 300;
@@ -106,19 +106,20 @@ fn turbo_config(always_ram: bool) -> QuantizationConfig {
 /// The read-only [`ReadOnlyQuantizedVectors`] opened over the same on-disk data must
 /// produce bit-identical scores to the read-write [`QuantizedVectors`].
 #[rstest]
-#[case::scalar_mmap(scalar_config(false), QuantizedVectorsStorageType::Immutable)]
-#[case::scalar_ram(scalar_config(true), QuantizedVectorsStorageType::Immutable)]
-#[case::binary_mmap(binary_config(false), QuantizedVectorsStorageType::Immutable)]
-#[case::binary_ram(binary_config(true), QuantizedVectorsStorageType::Immutable)]
-#[case::binary_chunked(binary_config(false), QuantizedVectorsStorageType::Mutable)]
-#[case::product_mmap(product_config(false), QuantizedVectorsStorageType::Immutable)]
-#[case::product_ram(product_config(true), QuantizedVectorsStorageType::Immutable)]
-#[case::turbo_mmap(turbo_config(false), QuantizedVectorsStorageType::Immutable)]
-#[case::turbo_ram(turbo_config(true), QuantizedVectorsStorageType::Immutable)]
-#[case::turbo_chunked(turbo_config(false), QuantizedVectorsStorageType::Mutable)]
+#[case::scalar_mmap(scalar_config(false), QuantizedVectorsStorageType::Immutable, true)]
+#[case::scalar_ram(scalar_config(true), QuantizedVectorsStorageType::Immutable, true)]
+#[case::binary_mmap(binary_config(false), QuantizedVectorsStorageType::Immutable, true)]
+#[case::binary_ram(binary_config(true), QuantizedVectorsStorageType::Immutable, true)]
+#[case::binary_chunked(binary_config(false), QuantizedVectorsStorageType::Mutable, true)]
+#[case::product_mmap(product_config(false), QuantizedVectorsStorageType::Immutable, false)]
+#[case::product_ram(product_config(true), QuantizedVectorsStorageType::Immutable, false)]
+#[case::turbo_mmap(turbo_config(false), QuantizedVectorsStorageType::Immutable, true)]
+#[case::turbo_ram(turbo_config(true), QuantizedVectorsStorageType::Immutable, true)]
+#[case::turbo_chunked(turbo_config(false), QuantizedVectorsStorageType::Mutable, true)]
 fn read_only_matches_read_write(
     #[case] config: QuantizationConfig,
     #[case] storage_type: QuantizedVectorsStorageType,
+    #[case] expect_equivalent: bool,
 ) {
     let dir = tempfile::Builder::new().prefix("src").tempdir().unwrap();
     let quant_dir = tempfile::Builder::new().prefix("quant").tempdir().unwrap();
@@ -171,7 +172,7 @@ fn read_only_matches_read_write(
             );
         }
 
-        assert_internal_scorer_eq(&rw, &ro, &sample);
+        assert_internal_scorer_eq(&rw, &ro, &sample, expect_equivalent);
     }
 }
 
@@ -228,11 +229,14 @@ fn score_point_reports_a_failed_read(
 /// must not materialize the data in RAM, and scores must stay bit-identical
 /// to the read-write pinned storage.
 #[rstest]
-#[case::scalar_ram(scalar_config(true))]
-#[case::binary_ram(binary_config(true))]
-#[case::product_ram(product_config(true))]
-#[case::turbo_ram(turbo_config(true))]
-fn cold_override_demotes_pinned_to_mmap(#[case] config: QuantizationConfig) {
+#[case::scalar_ram(scalar_config(true), true)]
+#[case::binary_ram(binary_config(true), true)]
+#[case::product_ram(product_config(true), false)]
+#[case::turbo_ram(turbo_config(true), true)]
+fn cold_override_demotes_pinned_to_mmap(
+    #[case] config: QuantizationConfig,
+    #[case] expect_equivalent: bool,
+) {
     let dir = tempfile::Builder::new().prefix("src").tempdir().unwrap();
     let quant_dir = tempfile::Builder::new().prefix("quant").tempdir().unwrap();
     let mut rng = StdRng::seed_from_u64(SEED);
@@ -286,7 +290,7 @@ fn cold_override_demotes_pinned_to_mmap(#[case] config: QuantizationConfig) {
             );
         }
 
-        assert_internal_scorer_eq(&rw, &ro, &sample);
+        assert_internal_scorer_eq(&rw, &ro, &sample, expect_equivalent);
     }
 }
 
@@ -365,6 +369,8 @@ fn read_only_matches_read_write_multivector(
             );
         }
     }
+
+    assert_internal_scorer_eq(&rw, &ro, &sample, true);
 }
 
 /// A read past the stored multi-vectors stands in for a failed object-storage
@@ -602,23 +608,56 @@ fn assert_internal_scorer_eq(
     rw: &QuantizedVectors,
     ro: &ReadOnlyQuantizedVectors<MmapFile>,
     sample: &[PointOffsetType],
+    expect_equivalent: bool,
 ) {
     let pivot = sample[0];
     let rw_internal = rw.raw_internal_scorer(pivot);
     let ro_internal = ro.raw_internal_scorer(pivot);
 
-    match (rw_internal, ro_internal) {
-        (Ok(rw_scorer), Ok(ro_scorer)) => {
-            for &id in sample {
-                assert_eq!(
-                    rw_scorer.score_point(id),
-                    ro_scorer.score_point(id),
-                    "raw_internal_scorer score mismatch at point {id}",
-                );
-            }
+    if expect_equivalent {
+        let (Ok(rw_scorer), Ok(ro_scorer)) = (rw_internal, ro_internal) else {
+            panic!("expected both RW and RO internal scorers to be supported");
+        };
+        assert_eq!(
+            rw_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Equivalent,
+        );
+        assert_eq!(
+            ro_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Equivalent,
+        );
+
+        let mut rw_batch = vec![0.0; sample.len()];
+        let mut ro_batch = vec![0.0; sample.len()];
+        rw_scorer.score_points(sample, &mut rw_batch).unwrap();
+        ro_scorer.score_points(sample, &mut ro_batch).unwrap();
+
+        for (&id, (&rw_score, &ro_score)) in sample.iter().zip(rw_batch.iter().zip(&ro_batch)) {
+            assert_eq!(
+                rw_score, ro_score,
+                "raw_internal_scorer batch score mismatch at point {id}",
+            );
+            assert_eq!(
+                rw_scorer.score_point(id),
+                ro_scorer.score_point(id),
+                "raw_internal_scorer score mismatch at point {id}",
+            );
+            let rw_pair = rw_scorer.score_internal(pivot, id);
+            let ro_pair = ro_scorer.score_internal(pivot, id);
+            assert!(
+                rw_score == rw_pair,
+                "RW batch score_points != score_internal at pivot {pivot}, id {id}: {rw_score} != {rw_pair}",
+            );
+            assert!(
+                ro_score == ro_pair,
+                "RO batch score_points != score_internal at pivot {pivot}, id {id}: {ro_score} != {ro_pair}",
+            );
         }
-        (Err(_), Err(_)) => {}
-        _ => panic!("read-only and read-write internal scorer support diverged"),
+    } else {
+        assert!(
+            matches!((rw_internal, ro_internal), (Err(_), Err(_))),
+            "expected both RW and RO internal scorers to be unsupported",
+        );
     }
 }
 

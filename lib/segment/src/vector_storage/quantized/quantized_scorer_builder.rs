@@ -21,7 +21,9 @@ use crate::vector_storage::query::{
     ContextQuery, DiscoverQuery, NaiveFeedbackQuery, RecoBestScoreQuery, RecoQuery,
     RecoSumScoresQuery, TransformInto,
 };
-use crate::vector_storage::{RawScorer, RawScorerImpl, raw_scorer_from_query_scorer};
+use crate::vector_storage::{
+    InternalScoreEquivalence, RawScorer, RawScorerImpl, raw_scorer_from_query_scorer,
+};
 
 /// Per-variant scorer dispatch for a quantized storage enum.
 ///
@@ -60,7 +62,15 @@ where
     TEncodedVectors: EncodedVectors,
 {
     let query_scorer = QuantizedQueryScorer::new_internal(point_id, quantized_data)?;
-    Ok(Box::new(RawScorerImpl { query_scorer }))
+    let internal_score_equivalence = if TEncodedVectors::INTERNAL_SCORER_MATCHES_PAIR_SCORE {
+        InternalScoreEquivalence::Equivalent
+    } else {
+        InternalScoreEquivalence::Divergent
+    };
+    Ok(Box::new(RawScorerImpl {
+        query_scorer,
+        internal_score_equivalence,
+    }))
 }
 
 /// Build an internal (point-to-point) raw scorer over a multi-vector encoded storage.
@@ -77,7 +87,16 @@ where
     OffsetStorage: MultivectorOffsetsStorage + 'a,
 {
     let query_scorer = QuantizedMultiQueryScorer::new_internal(point_id, quantized_data)?;
-    Ok(Box::new(RawScorerImpl { query_scorer }))
+    let internal_score_equivalence =
+        if <QuantizedMultivectorStorage<QuantizedStorage, OffsetStorage> as EncodedVectors>::INTERNAL_SCORER_MATCHES_PAIR_SCORE {
+            InternalScoreEquivalence::Equivalent
+        } else {
+            InternalScoreEquivalence::Divergent
+        };
+    Ok(Box::new(RawScorerImpl {
+        query_scorer,
+        internal_score_equivalence,
+    }))
 }
 
 /// Build a query raw scorer over a quantized storage enum.

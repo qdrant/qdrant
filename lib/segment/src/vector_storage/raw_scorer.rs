@@ -37,6 +37,16 @@ use crate::vector_storage::query_scorer::turbo_query_scorer::TurboQueryScorer;
 use crate::vector_storage::sparse::volatile_sparse_vector_storage::VolatileSparseVectorStorage;
 use crate::vector_storage::{TurboMultiScoring, TurboScoring};
 
+/// Contract on whether a [`RawScorer`]'s forward by-ID scoring (`score_point` and batched
+/// `score_points`) matches `score_internal(point_id, other)` under `OrderedFloat` equality
+/// (`score == score_internal`, allowing opposite signs of zero) for every valid candidate
+/// `other`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InternalScoreEquivalence {
+    Equivalent,
+    Divergent,
+}
+
 pub trait RawScorer {
     fn score_points(
         &self,
@@ -63,10 +73,18 @@ pub trait RawScorer {
 
     /// Return [`QueryScorerBytes`] if the underlying scorer supports it
     fn scorer_bytes(&self) -> Option<&dyn QueryScorerBytes>;
+
+    /// Whether forward by-ID scoring (`score_point` / `score_points`) is certified equivalent to
+    /// `score_internal(point_id, other)` under `OrderedFloat` equality (allowing opposite signs
+    /// of zero). Defaults conservatively to [`InternalScoreEquivalence::Divergent`].
+    fn internal_score_equivalence(&self) -> InternalScoreEquivalence {
+        InternalScoreEquivalence::Divergent
+    }
 }
 
 pub struct RawScorerImpl<TQueryScorer: QueryScorer> {
     pub query_scorer: TQueryScorer,
+    pub internal_score_equivalence: InternalScoreEquivalence,
 }
 
 pub fn new_raw_scorer<'a>(
@@ -145,9 +163,9 @@ pub trait RawScorerBuilder {
     ) -> OperationResult<Box<dyn RawScorer + 'a>>;
 
     /// Scorer of the stored vector of `point_id` against the others, as
-    /// [`RawScorer::score_internal`] scores two stored vectors, for building an index. The Turbo
-    /// datatypes score their codes symmetrically; the others score a copy of the vector as a
-    /// query.
+    /// [`RawScorer::score_internal`] scores two stored vectors, for building an index. Dense,
+    /// multivector, and Turbo storages score their stored lanes/codes directly without
+    /// re-preprocessing; sparse storages score a copy of the vector as a query.
     fn build_raw_internal_scorer<'a>(
         &'a self,
         point_id: PointOffsetType,
@@ -167,6 +185,46 @@ impl RawScorerBuilder for VectorStorageEnum {
         point_id: PointOffsetType,
     ) -> OperationResult<Box<dyn RawScorer + 'a>> {
         match self {
+            VectorStorageEnum::DenseVolatile(vs) => raw_dense_internal_scorer(point_id, vs),
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileByte(vs) => raw_dense_internal_scorer(point_id, vs),
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileHalf(vs) => raw_dense_internal_scorer(point_id, vs),
+            VectorStorageEnum::DenseMemmap(vs) => raw_dense_internal_scorer(point_id, vs.as_ref()),
+            VectorStorageEnum::DenseMemmapByte(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseMemmapHalf(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseGraphInline(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseGraphInlineByte(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseGraphInlineHalf(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUring(vs) => raw_dense_internal_scorer(point_id, vs.as_ref()),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUringByte(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUringHalf(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseAppendableMemmap(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseAppendableMemmapByte(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseAppendableMemmapHalf(vs) => {
+                raw_dense_internal_scorer(point_id, vs.as_ref())
+            }
             VectorStorageEnum::DenseTurboMemmap(vs) => {
                 raw_turbo_internal_scorer(point_id, vs.as_ref())
             }
@@ -180,39 +238,108 @@ impl RawScorerBuilder for VectorStorageEnum {
             VectorStorageEnum::DenseTurboAppendableMemmap(vs) => {
                 raw_turbo_internal_scorer(point_id, vs.as_ref())
             }
+            VectorStorageEnum::MultiDenseVolatile(vs) => raw_multi_internal_scorer(point_id, vs),
+            #[cfg(test)]
+            VectorStorageEnum::MultiDenseVolatileByte(vs) => {
+                raw_multi_internal_scorer(point_id, vs)
+            }
+            #[cfg(test)]
+            VectorStorageEnum::MultiDenseVolatileHalf(vs) => {
+                raw_multi_internal_scorer(point_id, vs)
+            }
+            VectorStorageEnum::MultiDenseAppendableMemmap(vs) => {
+                raw_multi_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::MultiDenseAppendableMemmapByte(vs) => {
+                raw_multi_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::MultiDenseAppendableMemmapHalf(vs) => {
+                raw_multi_internal_scorer(point_id, vs.as_ref())
+            }
             VectorStorageEnum::MultiDenseTurbo(vs) => {
                 raw_turbo_multi_internal_scorer(point_id, vs.as_ref())
             }
-            VectorStorageEnum::DenseVolatile(_)
-            | VectorStorageEnum::DenseMemmap(_)
-            | VectorStorageEnum::DenseMemmapByte(_)
-            | VectorStorageEnum::DenseMemmapHalf(_)
-            | VectorStorageEnum::DenseGraphInline(_)
-            | VectorStorageEnum::DenseGraphInlineByte(_)
-            | VectorStorageEnum::DenseGraphInlineHalf(_)
-            | VectorStorageEnum::DenseAppendableMemmap(_)
-            | VectorStorageEnum::DenseAppendableMemmapByte(_)
-            | VectorStorageEnum::DenseAppendableMemmapHalf(_)
-            | VectorStorageEnum::SparseVolatile(_)
-            | VectorStorageEnum::SparseMmap(_)
-            | VectorStorageEnum::MultiDenseVolatile(_)
-            | VectorStorageEnum::MultiDenseAppendableMemmap(_)
-            | VectorStorageEnum::MultiDenseAppendableMemmapByte(_)
-            | VectorStorageEnum::MultiDenseAppendableMemmapHalf(_)
-            | VectorStorageEnum::EmptyDense(_)
-            | VectorStorageEnum::EmptySparse(_) => raw_copy_internal_scorer(point_id, self),
-            #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUring(_)
-            | VectorStorageEnum::DenseUringByte(_)
-            | VectorStorageEnum::DenseUringHalf(_) => raw_copy_internal_scorer(point_id, self),
-            #[cfg(test)]
-            VectorStorageEnum::DenseVolatileByte(_)
-            | VectorStorageEnum::DenseVolatileHalf(_)
-            | VectorStorageEnum::MultiDenseVolatileByte(_)
-            | VectorStorageEnum::MultiDenseVolatileHalf(_) => {
-                raw_copy_internal_scorer(point_id, self)
+            VectorStorageEnum::EmptyDense(vs) => {
+                if vs.multi_vector_config().is_some() {
+                    raw_multi_internal_scorer::<VectorElementType, _>(point_id, vs)
+                } else {
+                    raw_dense_internal_scorer(point_id, vs)
+                }
             }
+            VectorStorageEnum::SparseVolatile(_)
+            | VectorStorageEnum::SparseMmap(_)
+            | VectorStorageEnum::EmptySparse(_) => raw_copy_internal_scorer(point_id, self),
         }
+    }
+}
+
+/// [`RawScorerBuilder::build_raw_internal_scorer`] of a dense vector storage.
+pub(crate) fn raw_dense_internal_scorer<
+    'a,
+    TElement: PrimitiveVectorElement,
+    TVectorStorage: DenseVectorStorageRead<TElement>,
+>(
+    point_id: PointOffsetType,
+    vector_storage: &'a TVectorStorage,
+) -> OperationResult<Box<dyn RawScorer + 'a>>
+where
+    CosineMetric: Metric<TElement>,
+    EuclidMetric: Metric<TElement>,
+    DotProductMetric: Metric<TElement>,
+    ManhattanMetric: Metric<TElement>,
+{
+    match vector_storage.distance() {
+        Distance::Cosine => internal_raw_scorer_from_query_scorer(
+            MetricQueryScorer::<_, CosineMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+        Distance::Euclid => internal_raw_scorer_from_query_scorer(
+            MetricQueryScorer::<_, EuclidMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+        Distance::Dot => internal_raw_scorer_from_query_scorer(
+            MetricQueryScorer::<_, DotProductMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+        Distance::Manhattan => internal_raw_scorer_from_query_scorer(
+            MetricQueryScorer::<_, ManhattanMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+    }
+}
+
+/// [`RawScorerBuilder::build_raw_internal_scorer`] of a multivector dense storage.
+pub(crate) fn raw_multi_internal_scorer<
+    'a,
+    TElement: PrimitiveVectorElement,
+    TVectorStorage: MultiVectorStorageRead<TElement>,
+>(
+    point_id: PointOffsetType,
+    vector_storage: &'a TVectorStorage,
+) -> OperationResult<Box<dyn RawScorer + 'a>>
+where
+    CosineMetric: Metric<TElement>,
+    EuclidMetric: Metric<TElement>,
+    DotProductMetric: Metric<TElement>,
+    ManhattanMetric: Metric<TElement>,
+{
+    match vector_storage.distance() {
+        Distance::Cosine => internal_raw_scorer_from_query_scorer(
+            MultiMetricQueryScorer::<_, CosineMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+        Distance::Euclid => internal_raw_scorer_from_query_scorer(
+            MultiMetricQueryScorer::<_, EuclidMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+        Distance::Dot => internal_raw_scorer_from_query_scorer(
+            MultiMetricQueryScorer::<_, DotProductMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
+        Distance::Manhattan => internal_raw_scorer_from_query_scorer(
+            MultiMetricQueryScorer::<_, ManhattanMetric, _>::stored(point_id, vector_storage),
+            InternalScoreEquivalence::Equivalent,
+        ),
     }
 }
 
@@ -233,7 +360,10 @@ pub(crate) fn raw_turbo_internal_scorer<'a, TStorage: TurboScoring>(
     point_id: PointOffsetType,
     vector_storage: &'a TStorage,
 ) -> OperationResult<Box<dyn RawScorer + 'a>> {
-    raw_scorer_from_query_scorer(TurboQueryScorer::stored(point_id, vector_storage))
+    internal_raw_scorer_from_query_scorer(
+        TurboQueryScorer::stored(point_id, vector_storage),
+        InternalScoreEquivalence::Equivalent,
+    )
 }
 
 /// [`RawScorerBuilder::build_raw_internal_scorer`] of a multivector Turbo datatype storage.
@@ -241,7 +371,10 @@ pub(crate) fn raw_turbo_multi_internal_scorer<'a, TStorage: TurboMultiScoring>(
     point_id: PointOffsetType,
     vector_storage: &'a TStorage,
 ) -> OperationResult<Box<dyn RawScorer + 'a>> {
-    raw_scorer_from_query_scorer(TurboMultiQueryScorer::stored(point_id, vector_storage))
+    internal_raw_scorer_from_query_scorer(
+        TurboMultiQueryScorer::stored(point_id, vector_storage),
+        InternalScoreEquivalence::Equivalent,
+    )
 }
 
 pub static DEFAULT_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -491,7 +624,24 @@ pub fn raw_turbo_multi_scorer_impl<'a, TStorage: TurboMultiScoring>(
 pub fn raw_scorer_from_query_scorer<'a>(
     query_scorer: impl QueryScorer + 'a,
 ) -> OperationResult<Box<dyn RawScorer + 'a>> {
-    Ok(Box::new(RawScorerImpl { query_scorer }))
+    Ok(Box::new(RawScorerImpl {
+        query_scorer,
+        internal_score_equivalence: InternalScoreEquivalence::Divergent,
+    }))
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches raw_scorer_from_query_scorer and RawScorerBuilder"
+)]
+pub(crate) fn internal_raw_scorer_from_query_scorer<'a>(
+    query_scorer: impl QueryScorer + 'a,
+    internal_score_equivalence: InternalScoreEquivalence,
+) -> OperationResult<Box<dyn RawScorer + 'a>> {
+    Ok(Box::new(RawScorerImpl {
+        query_scorer,
+        internal_score_equivalence,
+    }))
 }
 
 pub fn raw_multi_scorer_impl<
@@ -597,6 +747,10 @@ impl<TQueryScorer: QueryScorer> RawScorer for RawScorerImpl<TQueryScorer> {
 
     fn scorer_bytes(&self) -> Option<&dyn QueryScorerBytes> {
         QueryScorerBytesImpl::new(&self.query_scorer).map(|s| s as _)
+    }
+
+    fn internal_score_equivalence(&self) -> InternalScoreEquivalence {
+        self.internal_score_equivalence
     }
 }
 

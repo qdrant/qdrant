@@ -950,6 +950,7 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage> EncodedVectors
     for EncodedVectorsBin<TBitsStoreType, TStorage>
 {
     type EncodedQuery = EncodedQueryBQ<TBitsStoreType>;
+    const INTERNAL_SCORER_MATCHES_PAIR_SCORE: bool = true;
 
     fn is_in_ram_or_mmap() -> bool {
         TStorage::is_in_ram_or_mmap()
