@@ -1,8 +1,10 @@
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::iter::Copied;
 use std::num::NonZeroU32;
 
 use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
+use ordered_float::OrderedFloat;
 
 use crate::common::vector_utils::TrySetCapacityExact as _;
 
@@ -64,6 +66,15 @@ impl LinksContainer {
     pub fn fill_from(&mut self, points: impl Iterator<Item = PointOffsetType>) {
         self.links.clear();
         self.links.extend(points);
+        self.processed_by_heuristic = 0;
+    }
+
+    /// Clear the cached heuristic-processed prefix count.
+    ///
+    /// Call after [`Self::fill_from_sorted_with_heuristic`] when the candidate scores used to
+    /// order the forward fill can differ from the `score` function passed to later
+    /// [`Self::connect_with_heuristic`] calls (for example, PQ ADC search vs SDC internal scoring).
+    pub fn invalidate_heuristic_cache(&mut self) {
         self.processed_by_heuristic = 0;
     }
 
@@ -157,16 +168,16 @@ impl LinksContainer {
                 idx: new_point_id,
                 score: score(target_point_id, new_point_id),
             });
-            candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+            candidates.sort_unstable_by(|a, b| b.cmp(a));
             self.fill_from_sorted_with_heuristic(candidates.into_iter(), level_m, score);
         }
     }
 
     /// Append one point to the container. If the container is full, run the heuristic.
     ///
-    /// The result is exactly the same as [`Self::connect_with_heuristic_simple`],
-    /// but this implementation cuts some corners given that some of the links
-    /// are already processed by the heuristic.
+    /// Matches [`Self::connect_with_heuristic_simple`] for distinct scores, and deterministically
+    /// keeps already-processed links ahead of newly arriving points on exact score ties, while
+    /// reusing the heuristic-processed prefix to avoid redundant distance evaluations.
     pub fn connect_with_heuristic(
         &mut self,
         new_point_id: PointOffsetType,
@@ -192,7 +203,7 @@ impl LinksContainer {
                 idx: link,
                 score: Cell::new(None),
                 order: if order < self.processed_by_heuristic as usize {
-                    NonZeroU32::new(order as u32)
+                    NonZeroU32::new(order as u32 + 1)
                 } else {
                     None
                 },
@@ -203,15 +214,9 @@ impl LinksContainer {
             score: Cell::new(None),
             order: None,
         });
-        items.0.sort_unstable_by(|a, b| {
-            if let (Some(a_order), Some(b_order)) = (a.order, b.order) {
-                // Both items processed by the heuristic, compare their order
-                // to avoid recomputing the score.
-                return a_order.cmp(&b_order);
-            }
-            b.cached_score(target_point_id, &mut score)
-                .total_cmp(&a.cached_score(target_point_id, &mut score))
-        });
+        items
+            .0
+            .sort_unstable_by(|a, b| cmp_items(a, b, target_point_id, &mut score));
 
         self.links.clear();
 
@@ -281,6 +286,23 @@ impl Item {
             score
         }
     }
+}
+
+#[inline]
+fn cmp_items(
+    a: &Item,
+    b: &Item,
+    target_point_id: PointOffsetType,
+    score: &mut impl FnMut(PointOffsetType, PointOffsetType) -> ScoreType,
+) -> Ordering {
+    if let (Some(a_order), Some(b_order)) = (a.order, b.order) {
+        // Both items processed by the heuristic, compare their order
+        // to avoid recomputing the score.
+        return a_order.cmp(&b_order);
+    }
+    OrderedFloat(b.cached_score(target_point_id, &mut *score))
+        .cmp(&OrderedFloat(a.cached_score(target_point_id, &mut *score)))
+        .then_with(|| a.order.is_none().cmp(&b.order.is_none()))
 }
 
 #[cfg(test)]
@@ -484,8 +506,14 @@ mod tests {
         const NUM_VECTORS: usize = 20;
         const DIM: usize = 128;
         const M: usize = 5;
+        const TARGET_TRIALS: usize = 1_000;
+        const MAX_ATTEMPTS: usize = 2_000;
 
-        for _ in 0..1000 {
+        let mut accepted = 0;
+        for _ in 0..MAX_ATTEMPTS {
+            if accepted == TARGET_TRIALS {
+                break;
+            }
             let vector_holder =
                 TestRawScorerProducer::new(DIM, Distance::Euclid, NUM_VECTORS, false, &mut rng);
             let _scope = ambient::test_guard();
@@ -496,6 +524,15 @@ mod tests {
 
             let query_idx = candidate_indices.pop().unwrap();
             let score = |a: u32, b: u32| scorer.score_internal(a, b);
+            if !candidate_indices
+                .iter()
+                .map(|&idx| OrderedFloat(score(query_idx, idx)))
+                .all_unique()
+            {
+                continue;
+            }
+            accepted += 1;
+
             let scored_offfset = |idx: u32| ScoredPointOffset {
                 idx,
                 score: score(query_idx, idx),
@@ -508,7 +545,7 @@ mod tests {
                     .copied()
                     .map(scored_offfset)
                     .take(5)
-                    .sorted_by(|a, b| b.score.total_cmp(&a.score)),
+                    .sorted_by(|a, b| b.cmp(a)),
                 M,
                 score,
             );
@@ -520,7 +557,7 @@ mod tests {
                     .copied()
                     .map(scored_offfset)
                     .take(5)
-                    .sorted_by(|a, b| b.score.total_cmp(&a.score)),
+                    .sorted_by(|a, b| b.cmp(a)),
                 M,
                 score,
             );
@@ -537,5 +574,289 @@ mod tests {
                 assert_eq!(container.links, reference_container.links);
             }
         }
+        assert_eq!(
+            accepted, TARGET_TRIALS,
+            "expected {TARGET_TRIALS} distinct-score trials within {MAX_ATTEMPTS} attempts, accepted {accepted}",
+        );
+    }
+
+    #[test]
+    fn test_connect_with_heuristic_caches_first_link() {
+        const M: usize = 32;
+        const TARGET: PointOffsetType = 0;
+
+        let make_filled = || {
+            let mut container = LinksContainer::with_capacity(M);
+            let candidates = (1..=M as PointOffsetType).map(|id| ScoredPointOffset {
+                idx: id,
+                score: -(id as ScoreType),
+            });
+            container.fill_from_sorted_with_heuristic(candidates, M, |_, _| -1000.0);
+            container
+        };
+
+        // Case 1: worse-than-last candidate must perform zero pairwise evaluations
+        // (proves index 0 is cached, not treated as unprocessed).
+        {
+            let mut container = make_filled();
+            let mut reference = make_filled();
+            let mut items = ItemsBuffer::default();
+            let mut pairwise_evals = 0usize;
+
+            let base_score = |a: PointOffsetType, b: PointOffsetType| -> ScoreType {
+                if a == TARGET {
+                    -(b as ScoreType)
+                } else if b == TARGET {
+                    -(a as ScoreType)
+                } else {
+                    -1000.0
+                }
+            };
+            let mut counting_score = |a: PointOffsetType, b: PointOffsetType| -> ScoreType {
+                if a != TARGET && b != TARGET {
+                    pairwise_evals += 1;
+                }
+                base_score(a, b)
+            };
+
+            container.connect_with_heuristic(33, TARGET, M, &mut counting_score, &mut items);
+            reference.connect_with_heuristic_simple(33, TARGET, M, base_score);
+            assert_eq!(pairwise_evals, 0);
+            assert_eq!(container.links(), reference.links());
+        }
+
+        // Case 2: mid-list candidate pruned by `links[0]` must perform exactly one
+        // pairwise evaluation (against `links[0]`) and skip all processed-vs-processed pairs.
+        {
+            let mut container = make_filled();
+            let mut reference = make_filled();
+            let mut items = ItemsBuffer::default();
+            let mut pairwise_evals = 0usize;
+
+            let base_score = |a: PointOffsetType, b: PointOffsetType| -> ScoreType {
+                if a == TARGET {
+                    if b == 33 { -16.5 } else { -(b as ScoreType) }
+                } else if b == TARGET {
+                    if a == 33 { -16.5 } else { -(a as ScoreType) }
+                } else if (a == 33 && b == 1) || (a == 1 && b == 33) {
+                    -0.1
+                } else {
+                    -1000.0
+                }
+            };
+            let mut counting_score = |a: PointOffsetType, b: PointOffsetType| -> ScoreType {
+                if a != TARGET && b != TARGET {
+                    pairwise_evals += 1;
+                }
+                base_score(a, b)
+            };
+
+            container.connect_with_heuristic(33, TARGET, M, &mut counting_score, &mut items);
+            reference.connect_with_heuristic_simple(33, TARGET, M, base_score);
+            assert_eq!(pairwise_evals, 1);
+            assert_eq!(container.links(), reference.links());
+        }
+    }
+
+    #[test]
+    fn test_connect_with_heuristic_tied_scores_preserve_order() {
+        const TARGET: PointOffsetType = 0;
+
+        // 1. Direct comparator total-preorder assertion (`cmp_items`).
+        let a = Item {
+            idx: 1,
+            score: Cell::new(None),
+            order: NonZeroU32::new(1),
+        };
+        let b = Item {
+            idx: 2,
+            score: Cell::new(None),
+            order: NonZeroU32::new(2),
+        };
+        let x = Item {
+            idx: 5,
+            score: Cell::new(None),
+            order: None,
+        };
+        let mut tie_score = |_t: PointOffsetType, _id: PointOffsetType| -1.0;
+        assert_eq!(cmp_items(&a, &b, TARGET, &mut tie_score), Ordering::Less);
+        assert_eq!(cmp_items(&a, &x, TARGET, &mut tie_score), Ordering::Less);
+        assert_eq!(cmp_items(&b, &x, TARGET, &mut tie_score), Ordering::Less);
+        assert_eq!(cmp_items(&x, &a, TARGET, &mut tie_score), Ordering::Greater);
+        assert_eq!(cmp_items(&x, &b, TARGET, &mut tie_score), Ordering::Greater);
+
+        // 2. End-to-end tie-pruning regression under asymmetric pairwise scores.
+        {
+            const M: usize = 4;
+            let mut pairwise_evals = 0usize;
+            let raw_score = |a: PointOffsetType, b: PointOffsetType| -> ScoreType {
+                match (a, b) {
+                    (TARGET, 1 | 2 | 5) => -1.0,
+                    (TARGET, 3) => -3.0,
+                    (TARGET, 4) => -4.0,
+                    (2, 1) => -2.0,
+                    (1, 2) => -0.5,
+                    (5, 1) => -1.0,
+                    (5, 2) => -2.0,
+                    _ => -1000.0,
+                }
+            };
+
+            let mut container = LinksContainer::with_capacity(M);
+            let initial = [
+                ScoredPointOffset {
+                    idx: 1,
+                    score: -1.0,
+                },
+                ScoredPointOffset {
+                    idx: 2,
+                    score: -1.0,
+                },
+                ScoredPointOffset {
+                    idx: 3,
+                    score: -3.0,
+                },
+                ScoredPointOffset {
+                    idx: 4,
+                    score: -4.0,
+                },
+            ];
+            container.fill_from_sorted_with_heuristic(initial.into_iter(), M, raw_score);
+            assert_eq!(container.links(), &[1, 2, 3, 4]);
+
+            let mut items = ItemsBuffer::default();
+            container.connect_with_heuristic(
+                5,
+                TARGET,
+                M,
+                |p, q| {
+                    if p != TARGET && q != TARGET {
+                        pairwise_evals += 1;
+                    }
+                    raw_score(p, q)
+                },
+                &mut items,
+            );
+            assert_eq!(container.links(), &[1, 2, 3, 4]);
+            assert_eq!(pairwise_evals, 1);
+        }
+
+        // 3. Mixed signed-zero `-0.0` / `+0.0` regression.
+        {
+            const M: usize = 2;
+            let mut pairwise_evals = 0usize;
+            let raw_score = |a: PointOffsetType, b: PointOffsetType| -> ScoreType {
+                match (a, b) {
+                    (TARGET, 1) => -0.0,
+                    (TARGET, 2) => -1.0,
+                    (TARGET, 3) => 0.0,
+                    (2, 1) | (1, 2) => -2.0,
+                    (3, 1) | (1, 3) => -0.0,
+                    (3, 2) | (2, 3) => -2.0,
+                    _ => -1000.0,
+                }
+            };
+
+            let mut container = LinksContainer::with_capacity(M);
+            let initial = [
+                ScoredPointOffset {
+                    idx: 1,
+                    score: -0.0,
+                },
+                ScoredPointOffset {
+                    idx: 2,
+                    score: -1.0,
+                },
+            ];
+            container.fill_from_sorted_with_heuristic(initial.into_iter(), M, raw_score);
+            assert_eq!(container.links(), &[1, 2]);
+
+            let mut items = ItemsBuffer::default();
+            container.connect_with_heuristic(
+                3,
+                TARGET,
+                M,
+                |p, q| {
+                    if p != TARGET && q != TARGET {
+                        pairwise_evals += 1;
+                    }
+                    raw_score(p, q)
+                },
+                &mut items,
+            );
+            assert_eq!(container.links(), &[1, 2]);
+            assert_eq!(pairwise_evals, 1);
+        }
+    }
+
+    #[test]
+    fn test_connect_with_heuristic_after_forward_scorer_mismatch() {
+        const M: usize = 2;
+        const TARGET: PointOffsetType = 0;
+
+        // Cycle-free 5-point geometry:
+        // 0 (T) = (1.25, -0.5) snapping to centroid (0, 0)
+        // 1 (A) = (1, 1), 2 (B) = (3, 0), 3 (X) = (0, -4), 4 (Y) = (0, 10)
+        let target_raw = [1.25f32, -0.5f32];
+        let centroids = [
+            [0.0f32, 0.0f32],
+            [1.0f32, 1.0f32],
+            [3.0f32, 0.0f32],
+            [0.0f32, -4.0f32],
+            [0.0f32, 10.0f32],
+        ];
+        let neg_sq_l2 = |u: [f32; 2], v: [f32; 2]| -> ScoreType {
+            let dx = u[0] - v[0];
+            let dy = u[1] - v[1];
+            -(dx * dx + dy * dy)
+        };
+        let adc = |id: PointOffsetType| neg_sq_l2(target_raw, centroids[id as usize]);
+        let sdc = |a: PointOffsetType, b: PointOffsetType| {
+            neg_sq_l2(centroids[a as usize], centroids[b as usize])
+        };
+
+        // Forward fill with ADC scores keeps [A, B] because SDC(B, A) = -5.0 < ADC(T, B) = -3.3125.
+        let mut container = LinksContainer::with_capacity(M);
+        let forward_candidates = [
+            ScoredPointOffset {
+                idx: 1,
+                score: adc(1),
+            },
+            ScoredPointOffset {
+                idx: 2,
+                score: adc(2),
+            },
+        ];
+        container.fill_from_sorted_with_heuristic(forward_candidates.into_iter(), M, sdc);
+        assert_eq!(container.links(), &[1, 2]);
+
+        // Invalidate stale ADC prefix before SDC backlink passes.
+        container.invalidate_heuristic_cache();
+
+        let mut reference = LinksContainer::with_capacity(M);
+        reference.fill_from([1, 2].into_iter());
+
+        let mut items = ItemsBuffer::default();
+        container.connect_with_heuristic(3, TARGET, M, sdc, &mut items);
+        reference.connect_with_heuristic_simple(3, TARGET, M, sdc);
+        assert_eq!(container.links(), &[1, 3]);
+        assert_eq!(container.links(), reference.links());
+
+        // Subsequent worse point Y (`SDC = -100.0`) reuses the valid SDC prefix with 0 pairwise evals.
+        let mut pairwise_evals = 0usize;
+        container.connect_with_heuristic(
+            4,
+            TARGET,
+            M,
+            |a, b| {
+                if a != TARGET && b != TARGET {
+                    pairwise_evals += 1;
+                }
+                sdc(a, b)
+            },
+            &mut items,
+        );
+        assert_eq!(container.links(), &[1, 3]);
+        assert_eq!(pairwise_evals, 0);
     }
 }
