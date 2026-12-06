@@ -970,9 +970,9 @@ mod tests {
     /// storages.
     #[test]
     fn build_raw_internal_scorer_matches_score_internal() {
-        use crate::vector_storage::VectorStorageEnum;
         use crate::vector_storage::dense::appendable_dense_vector_storage::open_appendable_memmap_vector_storage_half;
         use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::open_appendable_memmap_multi_vector_storage;
+        use crate::vector_storage::{InternalScoreEquivalence, VectorStorageEnum};
 
         let _scope = ambient::test_guard();
         let a = 0.50023f32;
@@ -1005,6 +1005,10 @@ mod tests {
             storage.insert_vector(1, VectorRef::from(&v1)).unwrap();
 
             let scorer = storage.build_raw_internal_scorer(0).unwrap();
+            assert_eq!(
+                scorer.internal_score_equivalence(),
+                InternalScoreEquivalence::Equivalent,
+            );
             let point_score = scorer.score_point(1).unwrap();
             let internal_score = scorer.score_internal(0, 1);
             assert_eq!(point_score, internal_score);
@@ -1036,6 +1040,10 @@ mod tests {
             VectorStorageReadEnum::DenseChunkedHalf(_)
         ));
         let dense_ro_scorer = dense_ro.build_raw_internal_scorer(0).unwrap();
+        assert_eq!(
+            dense_ro_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Equivalent,
+        );
         let point_score = dense_ro_scorer.score_point(1).unwrap();
         let internal_score = dense_ro_scorer.score_internal(0, 1);
         assert_eq!(point_score, internal_score);
@@ -1067,6 +1075,10 @@ mod tests {
             storage.insert_vector(1, VectorRef::from(&m1)).unwrap();
 
             let scorer = storage.build_raw_internal_scorer(0).unwrap();
+            assert_eq!(
+                scorer.internal_score_equivalence(),
+                InternalScoreEquivalence::Equivalent,
+            );
             let point_score = scorer.score_point(1).unwrap();
             let internal_score = scorer.score_internal(0, 1);
             assert_eq!(point_score, internal_score);
@@ -1098,6 +1110,10 @@ mod tests {
             VectorStorageReadEnum::MultiDenseChunkedHalf(_)
         ));
         let multi_ro_scorer = multi_ro.build_raw_internal_scorer(0).unwrap();
+        assert_eq!(
+            multi_ro_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Equivalent,
+        );
         let point_score = multi_ro_scorer.score_point(1).unwrap();
         let internal_score = multi_ro_scorer.score_internal(0, 1);
         assert_eq!(point_score, internal_score);
