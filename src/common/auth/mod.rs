@@ -94,16 +94,11 @@ impl AuthKeys {
     fn get_jwt_parser(service_config: &ServiceConfig) -> (Option<JwtParser>, Option<JwtParser>) {
         if service_config.jwt_rbac.unwrap_or_default() {
             (
-                service_config
-                    .api_key
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .map(|secret| JwtParser::new(secret)),
+                service_config.api_key.as_deref().and_then(JwtParser::new),
                 service_config
                     .alt_api_key
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .map(|secret| JwtParser::new(secret)),
+                    .as_deref()
+                    .and_then(JwtParser::new),
             )
         } else {
             (None, None)

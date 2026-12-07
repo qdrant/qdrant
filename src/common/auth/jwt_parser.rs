@@ -14,8 +14,9 @@ pub struct JwtParser {
 impl JwtParser {
     const ALGORITHM: Algorithm = Algorithm::HS256;
 
-    pub fn new(secret: &str) -> Self {
-        let key = DecodingKey::from_secret(secret.as_bytes());
+    /// Returns None if the secret is empty, as it can't be used as an HMAC key.
+    pub fn new(secret: &str) -> Option<Self> {
+        let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
         let mut validation = Validation::new(Self::ALGORITHM);
 
         // Qdrant server is the only audience
@@ -27,7 +28,7 @@ impl JwtParser {
         // All claims are optional
         validation.required_spec_claims = Default::default();
 
-        JwtParser { key, validation }
+        Some(JwtParser { key, validation })
     }
 
     /// Decode the token and return the claims, this already validates the `exp` claim with some leeway.
@@ -66,7 +67,7 @@ mod tests {
     pub fn create_token(claims: &Claims) -> String {
         use jsonwebtoken::{EncodingKey, Header, encode};
 
-        let key = EncodingKey::from_secret("secret".as_ref());
+        let key = EncodingKey::from_secret("secret".as_ref()).unwrap();
         let header = Header::new(JwtParser::ALGORITHM);
         encode(&header, claims, &key).unwrap()
     }
@@ -92,7 +93,7 @@ mod tests {
         let token = create_token(&claims);
 
         let secret = "secret";
-        let parser = JwtParser::new(secret);
+        let parser = JwtParser::new(secret).unwrap();
         let decoded_claims = parser.decode(&token).unwrap().unwrap();
 
         assert_eq!(claims, decoded_claims);
@@ -123,7 +124,7 @@ mod tests {
         let token = create_token(&claims);
 
         let secret = "secret";
-        let parser = JwtParser::new(secret);
+        let parser = JwtParser::new(secret).unwrap();
         assert!(parser.decode(&token).unwrap().is_err()); // Validation should fail due to PayloadConstraint
     }
 
@@ -146,7 +147,7 @@ mod tests {
         let token = create_token(&claims);
 
         let secret = "secret";
-        let parser = JwtParser::new(secret);
+        let parser = JwtParser::new(secret).unwrap();
         assert_matches!(parser.decode(&token), Some(Err(AuthError::Forbidden(_))));
 
         // Remove the exp claim and it should work
@@ -171,7 +172,7 @@ mod tests {
         let token = create_token(&claims);
 
         let secret = "secret";
-        let parser = JwtParser::new(secret);
+        let parser = JwtParser::new(secret).unwrap();
 
         assert_matches!(parser.decode(&token), Some(Ok(_)));
     }
@@ -188,10 +189,15 @@ mod tests {
         let token = create_token(&claims);
 
         assert_matches!(
-            JwtParser::new("wrong-secret").decode(&token),
+            JwtParser::new("wrong-secret").unwrap().decode(&token),
             Some(Err(AuthError::Forbidden(_))),
         );
 
-        assert!(JwtParser::new("secret").decode("foo.bar.baz").is_none());
+        assert!(
+            JwtParser::new("secret")
+                .unwrap()
+                .decode("foo.bar.baz")
+                .is_none()
+        );
     }
 }
