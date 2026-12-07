@@ -12,9 +12,9 @@
 // column positions within the job's columns, best first, ties to the lower position, NaN never,
 // NO_PICK in the slots left over.
 //
-// With PIPNN_PRUNE defined, a launch prunes a batch of points instead: the gather copies their
-// candidates into the slab, point after point, and the prune kernel picks each point's links.
-// Its parameters differ, and it has no jobs.
+// With PIPNN_PRUNE defined, a launch prunes a batch of points instead: the prune kernel reads
+// each point's candidates from the vector buffers and picks its links. Its parameters differ,
+// and it has no jobs.
 //
 // Defines: WORKGROUP, PADDED_DIM, STAGE_FLOATS, ROWS_PER_BUFFER, NO_PICK, one of METRIC_DOT /
 // METRIC_COSINE_INV_NORMS / METRIC_EUCLID, SCORE_OFFSET, and the binding of every buffer
@@ -35,8 +35,8 @@ vec4 unpack_piece(uvec2 piece) {
 #ifdef PIPNN_PRUNE
 
 layout(set = 0, binding = BINDING_PARAMS) readonly restrict buffer Params {
-    // Rows the gather copies into the slab: the candidates of the batch's points
-    uint slabRows;
+    // Candidates of the batch's points
+    uint candidates;
     // Points of the batch
     uint points;
     // Most links per point

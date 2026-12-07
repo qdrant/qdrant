@@ -1,5 +1,5 @@
-//! The kernels of the GPU prune: the gather (`pipnn_gather.comp`) and the prune
-//! (`pipnn_prune.comp`), compiled per slot count for the layout of the resident vectors.
+//! The kernel of the GPU prune (`pipnn_prune.comp`), compiled per slot count for the layout of
+//! the resident vectors.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,7 +15,7 @@ pub(crate) const MAX_PRUNE_SLOTS: usize = 128;
 /// Storage buffers of the prune kernels besides the vector buffers, which follow at
 /// `PRUNE_BINDINGS + b`. At most OTHER_STORAGE_BINDINGS (const assert), so the binding check
 /// of `GpuBuildVectors::new` covers it.
-pub(crate) const PRUNE_BINDINGS: usize = 8;
+pub(crate) const PRUNE_BINDINGS: usize = 6;
 const _: () = assert!(PRUNE_BINDINGS <= OTHER_STORAGE_BINDINGS);
 
 /// Candidate slots per row and column of the grid: the slots are a multiple of it.
@@ -53,17 +53,13 @@ pub(crate) fn prune_fits_device(device: &gpu::Device, slots: usize) -> bool {
 pub(super) enum PruneBinding {
     /// One f32 per stored vector, of `GpuBuildVectors`.
     Values,
-    /// The candidate ids of the batch, point after point: the point id of each slab row.
-    SlabIds,
-    /// The candidates' vectors, one padded row per slab row.
-    Slab,
-    /// The value of each slab row.
-    SlabValues,
-    /// Slab rows, points, `level_m`, 0.
+    /// The candidate ids of the batch, point after point.
+    Candidates,
+    /// Candidates, points, `level_m`, 0.
     Params,
-    /// `points + 1` entries: where each point's candidates start in the slab, then the end.
+    /// `points + 1` entries: where each point's candidates start, then the end.
     Firsts,
-    /// The reservoir score of each slab row.
+    /// The reservoir score of each candidate.
     Scores,
     /// `level_m` positions per point.
     Links,
@@ -73,9 +69,7 @@ impl PruneBinding {
     /// Every binding, in binding order.
     pub const ALL: [PruneBinding; PRUNE_BINDINGS] = [
         PruneBinding::Values,
-        PruneBinding::SlabIds,
-        PruneBinding::Slab,
-        PruneBinding::SlabValues,
+        PruneBinding::Candidates,
         PruneBinding::Params,
         PruneBinding::Firsts,
         PruneBinding::Scores,
@@ -90,9 +84,7 @@ impl PruneBinding {
     fn define(self) -> &'static str {
         match self {
             PruneBinding::Values => "BINDING_VALUES",
-            PruneBinding::SlabIds => "BINDING_SLAB_IDS",
-            PruneBinding::Slab => "BINDING_SLAB",
-            PruneBinding::SlabValues => "BINDING_SLAB_VALUES",
+            PruneBinding::Candidates => "BINDING_CANDIDATES",
             PruneBinding::Params => "BINDING_PARAMS",
             PruneBinding::Firsts => "BINDING_FIRSTS",
             PruneBinding::Scores => "BINDING_SCORES",
@@ -101,17 +93,16 @@ impl PruneBinding {
     }
 }
 
-/// The two pipelines of the prune at one slot count.
+/// The pipeline of the prune at one slot count.
 pub(crate) struct PruneKernels {
-    gather_pipeline: Arc<gpu::Pipeline>,
     prune_pipeline: Arc<gpu::Pipeline>,
-    /// Every binding of the two, the vector buffers included.
+    /// Every binding, the vector buffers included.
     layout: Arc<gpu::DescriptorSetLayout>,
     slots: usize,
 }
 
 impl PruneKernels {
-    /// Compiles the gather (the shared gather shader with this layout's bindings) and the prune kernel.
+    /// Compiles the prune kernel.
     /// Err if `slots` isn't a multiple of 16 in 16..=MAX_PRUNE_SLOTS or the device doesn't fit it.
     pub fn new(vectors: &GpuBuildVectors, slots: usize) -> OperationResult<Self> {
         if prune_slots(slots) != Some(slots) {
@@ -141,22 +132,18 @@ impl PruneKernels {
         for binding in PruneBinding::ALL {
             parameters.define(binding.define(), binding.index());
         }
-        let pipeline =
-            |code: &str, name: &str| compile_pipeline(device, &layout, &parameters, code, name);
-        let gather_pipeline = pipeline(
-            include_str!("../shaders/pipnn_gather.comp"),
-            "pipnn_gather.comp",
-        )?;
-        let prune_pipeline = pipeline(
+        let prune_pipeline = compile_pipeline(
+            device,
+            &layout,
+            &parameters,
             include_str!("../shaders/pipnn_prune.comp"),
             "pipnn_prune.comp",
         )?;
         log::debug!(
-            "GPU PiPNN: prune kernels for {slots} slots compiled in {:?}",
+            "GPU PiPNN: prune kernel for {slots} slots compiled in {:?}",
             timer.elapsed(),
         );
         Ok(Self {
-            gather_pipeline,
             prune_pipeline,
             layout,
             slots,
@@ -165,10 +152,6 @@ impl PruneKernels {
 
     pub fn slots(&self) -> usize {
         self.slots
-    }
-
-    pub(super) fn gather_pipeline(&self) -> &Arc<gpu::Pipeline> {
-        &self.gather_pipeline
     }
 
     pub(super) fn prune_pipeline(&self) -> &Arc<gpu::Pipeline> {

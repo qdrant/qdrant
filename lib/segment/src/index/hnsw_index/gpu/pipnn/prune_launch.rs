@@ -2,15 +2,14 @@
 //!
 //! The launcher's buffers hold `batch_points` points of `max_candidates` candidates, allocated
 //! once. A batch is uploaded in its own submission (`lib/gpu` has no transfer-to-compute
-//! barrier); one compute submission then gathers the candidates' vectors into the slab, prunes
-//! each point, and copies the picked positions into a host-visible buffer. The host checks each
+//! barrier); one compute submission then prunes each point, reading its candidates' vectors
+//! from the vector buffers, and copies the picked positions into a host-visible buffer. The host checks each
 //! position and maps it to the id it uploaded. Nothing here touches rayon.
 
 use std::sync::Arc;
 
 use common::types::PointOffsetType;
 
-use super::kernels::WORKGROUP;
 use super::launch::Dispatch;
 use super::layout::{HostMirror, MIN_BUFFER_BYTES, word};
 use super::prune_kernels::{PRUNE_BINDINGS, PruneBinding, PruneKernels};
@@ -20,19 +19,24 @@ use crate::index::hnsw_index::gpu::GPU_TIMEOUT;
 use crate::index::hnsw_index::pipnn::prune_backend::PruneBatch;
 use crate::vector_storage::matrix_scorer::NO_PICK;
 
-/// Words of the prune's parameters: slab rows, points, `level_m`, 0. As `Params` in
+/// Words of the prune's parameters: candidates, points, `level_m`, 0. As `Params` in
 /// `pipnn_common.comp` with `PIPNN_PRUNE`.
 const PARAMS_WORDS: usize = 4;
+
+/// Most candidate slots of a batch. The device would take more, but the host builds a batch at
+/// about 16 B per candidate (see `pipnn::prune`), and the build's progress and its stop flag
+/// advance per batch: 256 MiB and 262,144 points of 64 candidates.
+const MAX_BATCH_CANDIDATES: usize = 1 << 24;
 
 /// Where a prune buffer has a host-visible twin of its size.
 fn host_mirror(binding: PruneBinding) -> HostMirror {
     match binding {
-        PruneBinding::SlabIds
+        PruneBinding::Candidates
         | PruneBinding::Params
         | PruneBinding::Firsts
         | PruneBinding::Scores => HostMirror::Upload,
         PruneBinding::Links => HostMirror::Download,
-        PruneBinding::Values | PruneBinding::Slab | PruneBinding::SlabValues => HostMirror::None,
+        PruneBinding::Values => HostMirror::None,
     }
 }
 
@@ -48,7 +52,6 @@ fn with_host_mirror(binding: PruneBinding, bytes: u64) -> u64 {
 /// their sum with the host-visible twins ≤ budget_bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PruneCapacity {
-    row_bytes: usize,
     max_buffer_bytes: u64,
     budget_bytes: u64,
     max_candidates: usize,
@@ -58,14 +61,12 @@ pub(crate) struct PruneCapacity {
 impl PruneCapacity {
     #[must_use]
     pub fn new(
-        row_bytes: usize,
         max_buffer_bytes: u64,
         budget_bytes: u64,
         max_candidates: usize,
         level_m: usize,
     ) -> Self {
         Self {
-            row_bytes,
             max_buffer_bytes,
             budget_bytes,
             max_candidates,
@@ -73,12 +74,10 @@ impl PruneCapacity {
         }
     }
 
-    /// The capacity of a launch on `vectors`: their rows, their largest buffer, their working
-    /// budget.
+    /// The capacity of a launch on `vectors`: their largest buffer, their working budget.
     #[must_use]
     pub fn of(vectors: &GpuBuildVectors, max_candidates: usize, level_m: usize) -> Self {
         Self::new(
-            vectors.row_bytes(),
             vectors.max_buffer_bytes(),
             vectors.working_budget_bytes(),
             max_candidates,
@@ -91,13 +90,10 @@ impl PruneCapacity {
     fn buffer_bytes(&self, binding: PruneBinding, points: usize) -> Option<u64> {
         let word = size_of::<u32>() as u64;
         let points = points as u64;
-        let slab_rows = points.saturating_mul(self.max_candidates as u64);
+        let candidates = points.saturating_mul(self.max_candidates as u64);
         let bytes = match binding {
             PruneBinding::Values => return None,
-            PruneBinding::SlabIds | PruneBinding::SlabValues | PruneBinding::Scores => {
-                slab_rows.saturating_mul(word)
-            }
-            PruneBinding::Slab => slab_rows.saturating_mul(self.row_bytes as u64),
+            PruneBinding::Candidates | PruneBinding::Scores => candidates.saturating_mul(word),
             PruneBinding::Params => PARAMS_WORDS as u64 * word,
             PruneBinding::Firsts => points.saturating_add(1).saturating_mul(word),
             PruneBinding::Links => points
@@ -108,10 +104,10 @@ impl PruneCapacity {
     }
 
     /// (largest launch buffer, all launch buffers with their host twins) in bytes for `points`
-    /// points of `max_candidates` candidates: slab rows × row_bytes; slab ids, slab values,
-    /// scores 4 B per slot; firsts 4 B per point + 4; links 4 B × level_m per point; params
-    /// 16 B; each at least MIN_BUFFER_BYTES; host twins of slab ids, scores, firsts, params
-    /// (upload) and links (download).
+    /// points of `max_candidates` candidates: candidate ids and scores 4 B per slot; firsts 4 B
+    /// per point + 4; links 4 B × level_m per point; params 16 B; each at least
+    /// MIN_BUFFER_BYTES; host twins of the candidates, scores, firsts, params (upload) and
+    /// links (download).
     #[must_use]
     pub fn bytes(&self, points: usize) -> (u64, u64) {
         PruneBinding::ALL
@@ -130,22 +126,23 @@ impl PruneCapacity {
         largest <= self.max_buffer_bytes && total <= self.budget_bytes
     }
 
-    /// Most points whose buffers fit: largest ≤ max_buffer_bytes, all ≤ budget. 0 if one doesn't.
-    /// A binary search up to `max_buffer_bytes / (max_candidates × row_bytes)` (the slab's bound).
+    /// Most points whose buffers fit: largest ≤ max_buffer_bytes, all ≤ budget, and at most
+    /// MAX_BATCH_CANDIDATES candidate slots. 0 if one point doesn't fit. A binary search up to
+    /// the bound of the candidates' buffers.
     #[must_use]
     pub fn max_points(&self) -> usize {
         if !self.fits(1) {
             return 0;
         }
-        // The slab's bound, or the starts' (4 B per point) without candidates. Every buffer
-        // grows with the points, so the points that fit are a prefix: the most are in
-        // `fitting..=above`.
-        let per_point = (self.max_candidates as u64)
-            .saturating_mul(self.row_bytes as u64)
-            .max(size_of::<u32>() as u64);
+        // The bound of the candidates' buffers (4 B per slot), or the starts' (4 B per point)
+        // without candidates. Every buffer grows with the points, so the points that fit are a
+        // prefix: the most are in `fitting..=above`.
+        let per_point = (self.max_candidates.max(1) as u64).saturating_mul(size_of::<u32>() as u64);
+        let most = usize::try_from(self.max_buffer_bytes / per_point).unwrap_or(usize::MAX);
         let (mut fitting, mut above) = (
             1,
-            usize::try_from(self.max_buffer_bytes / per_point).unwrap_or(usize::MAX),
+            most.min(MAX_BATCH_CANDIDATES / self.max_candidates.max(1))
+                .max(1),
         );
         while fitting < above {
             let middle = fitting + (above - fitting).div_ceil(2);
@@ -274,8 +271,8 @@ impl PruneLauncher {
         })
     }
 
-    /// Prunes one batch: upload in its own submission, then gather → barrier → prune →
-    /// barrier → copy the links to the host twin, one submission, `wait_finish(GPU_TIMEOUT)`.
+    /// Prunes one batch: upload in its own submission, then prune → barrier → copy the links
+    /// to the host twin, one submission, `wait_finish(GPU_TIMEOUT)`.
     /// A batch without points gives empty picks without a launch. Err without running for
     /// more than `batch_points` points, a point with more than `max_candidates` candidates,
     /// another `level_m`, a candidate id ≥ `vectors.count()`, or an offset beyond 32 bits; Err
@@ -299,7 +296,6 @@ impl PruneLauncher {
         self.buffers.prune(
             &mut self.context,
             &self.kernels,
-            batch.ids().len() * self.vectors.row_pieces(),
             points,
             points * self.level_m,
             dispatch,
@@ -448,7 +444,7 @@ impl PruneBuffers {
         batch: &PruneBatch,
         data: &PruneData,
     ) -> OperationResult<()> {
-        self.upload_words(context, PruneBinding::SlabIds, batch.ids())?;
+        self.upload_words(context, PruneBinding::Candidates, batch.ids())?;
         self.upload_words(context, PruneBinding::Scores, batch.scores())?;
         self.upload_words(context, PruneBinding::Firsts, &data.firsts)?;
         self.upload_words(context, PruneBinding::Params, &data.params)?;
@@ -479,24 +475,17 @@ impl PruneBuffers {
         Ok(())
     }
 
-    /// Gathers the `slab_pieces` pieces of the candidates, prunes `points` points, and copies
-    /// their `positions` into the host twin of the links, in one submission.
+    /// Prunes `points` points and copies their `positions` into the host twin of the links, in
+    /// one submission.
     fn prune(
         &self,
         context: &mut gpu::Context,
         kernels: &PruneKernels,
-        slab_pieces: usize,
         points: usize,
         positions: usize,
         dispatch: Dispatch,
     ) -> OperationResult<()> {
         let set = std::slice::from_ref(&self.descriptor_set);
-        context.bind_pipeline(kernels.gather_pipeline().clone(), set)?;
-        dispatch.groups(context, slab_pieces.div_ceil(WORKGROUP))?;
-        context.barrier_buffers(&[
-            self.device(PruneBinding::Slab).clone(),
-            self.device(PruneBinding::SlabValues).clone(),
-        ])?;
         context.bind_pipeline(kernels.prune_pipeline().clone(), set)?;
         dispatch.groups(context, points)?;
         let links = self.device(PruneBinding::Links);
@@ -538,26 +527,25 @@ mod tests {
 
     #[test]
     fn capacity_fits_its_limits() {
-        // (row bytes, max buffer bytes, budget bytes, max candidates, level_m), and the points
-        // where the case is pinned
+        // (max buffer bytes, budget bytes, max candidates, level_m), and the points where the
+        // case is pinned
         let cases = [
             (
-                PruneCapacity::new(6_144, 4_294_967_295, 15_000_000_000, 64, 32),
-                None,
+                PruneCapacity::new(4_294_967_295, 15_000_000_000, 64, 32),
+                Some(MAX_BATCH_CANDIDATES / 64),
             ),
-            (PruneCapacity::new(64, 1 << 20, 1 << 20, 40, 4), None),
+            (PruneCapacity::new(1 << 20, 1 << 20, 40, 4), None),
             (
-                PruneCapacity::new(6_144, 100 * 6_144 + 1, u64::MAX, 64, 32),
+                PruneCapacity::new(2 * 64 * 4 - 1, u64::MAX, 64, 32),
                 Some(1),
             ),
-            (PruneCapacity::new(6_144, 1 << 32, 100, 64, 32), Some(0)),
+            (PruneCapacity::new(1 << 32, 100, 64, 32), Some(0)),
         ];
         for (capacity, pinned) in cases {
             let PruneCapacity {
-                row_bytes: _,
                 max_buffer_bytes,
                 budget_bytes,
-                max_candidates: _,
+                max_candidates,
                 level_m: _,
             } = capacity;
             let points = capacity.max_points();
@@ -568,7 +556,9 @@ mod tests {
             }
             let (largest, total) = capacity.bytes(points + 1);
             assert!(
-                largest > max_buffer_bytes || total > budget_bytes,
+                largest > max_buffer_bytes
+                    || total > budget_bytes
+                    || (points + 1) * max_candidates > MAX_BATCH_CANDIDATES,
                 "{capacity:?}: {} points fit too",
                 points + 1,
             );
@@ -749,12 +739,9 @@ mod tests {
         let batch_points = PruneCapacity::of(&vectors, max_candidates, level_m)
             .max_points()
             .min(150);
-        if max_buffer_rows.is_some() {
-            assert_eq!(batch_points, 1);
-        }
         let mut launcher =
             PruneLauncher::new(vectors, kernels, batch_points, max_candidates, level_m).unwrap();
-        // Batches of more than 7 points, and every gather, dispatch in two dimensions
+        // Batches of more than 7 points dispatch in two dimensions
         launcher.set_max_dispatch_width(7);
 
         let lists = candidate_lists(&rows, &values, form, max_candidates, scores, &mut rng);

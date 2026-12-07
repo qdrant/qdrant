@@ -3,7 +3,7 @@
 //! Two parts share the vectors, the counters, and the failure flag ([`GpuStats`]):
 //! - the matrix scorer ([`GpuMatrix`]), which scores partitioning and the leaf k-NN;
 //! - the final prune ([`prune::GpuPrune`]), which prunes the levels it takes in batches, each
-//!   point's candidates gathered from the vectors and scored pair by pair with the scorer's score
+//!   point's candidates read from the vectors and scored pair by pair with the scorer's score
 //!   form, then cut down by the HNSW heuristic.
 //!
 //! After any GPU error of either, every later phase, batch, and level runs on the CPU.
