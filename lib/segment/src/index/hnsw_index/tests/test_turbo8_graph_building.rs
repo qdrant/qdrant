@@ -101,7 +101,7 @@ fn build_with(
                 hnsw_config,
             },
             VectorIndexBuildArgs {
-                permit: Arc::new(ResourcePermit::dummy(threads as u32)),
+                permit: &mut ResourcePermit::dummy(threads as u32),
                 old_indices,
                 gpu_device: None,
                 rng: &mut rng,
