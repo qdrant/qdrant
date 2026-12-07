@@ -649,6 +649,31 @@ impl Validate for super::qdrant::points_selector::PointsSelectorOneOf {
     }
 }
 
+impl Validate for super::qdrant::points_update_operation::Operation {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        use grpc::points_update_operation::Operation;
+        match self {
+            Operation::Upsert(op) => validate_optional(&op.update_filter),
+            Operation::DeleteDeprecated(selector) => selector.validate(),
+            Operation::SetPayload(op) => validate_optional(&op.points_selector),
+            Operation::OverwritePayload(op) => validate_optional(&op.points_selector),
+            Operation::DeletePayload(op) => validate_optional(&op.points_selector),
+            Operation::UpdateVectors(op) => validate_optional(&op.update_filter),
+            Operation::DeleteVectors(op) => validate_optional(&op.points_selector),
+            Operation::DeletePoints(op) => validate_optional(&op.points),
+            Operation::ClearPayload(op) => validate_optional(&op.points),
+            Operation::ClearPayloadDeprecated(selector) => selector.validate(),
+        }
+    }
+}
+
+fn validate_optional<T: Validate>(value: &Option<T>) -> Result<(), ValidationErrors> {
+    match value {
+        Some(value) => value.validate(),
+        None => Ok(()),
+    }
+}
+
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
@@ -666,10 +691,12 @@ mod tests {
     use validator::Validate;
 
     use crate::grpc::qdrant::{
-        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, FieldCondition, GeoBoundingBox, GeoLineString, GeoPoint,
-        GeoPolygon, GeoRadius, PayloadIndexParams, SearchParams, SearchPoints, TextIndexParams,
-        UpdateCollection, create_vector_name_request, payload_index_params, vector,
+        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DeletePoints,
+        DenseVector, DenseVectorCreationConfig, FieldCondition, Filter, GeoBoundingBox,
+        GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, PayloadIndexParams,
+        PointsSelector, PointsUpdateOperation, SearchParams, SearchPoints, TextIndexParams,
+        UpdateBatchPoints, UpdateCollection, create_vector_name_request, payload_index_params,
+        points_selector, points_update_operation, vector,
     };
 
     #[test]
@@ -1103,6 +1130,162 @@ mod tests {
             },
         ] {
             assert!(params.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_delete_points_rejects_empty_min_should_filter() {
+        // The delete request must validate its point selector and descend into
+        // the filter; an empty `min_should` with `min_count == 0` matches every
+        // point and would otherwise delete the whole collection (see #11860).
+        fn selector(min_count: u64) -> Option<PointsSelector> {
+            let filter = Filter {
+                min_should: Some(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                ..Default::default()
+            };
+            Some(PointsSelector {
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(filter)),
+            })
+        }
+
+        let invalid = DeletePoints {
+            collection_name: "test".into(),
+            points: selector(0),
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let valid = DeletePoints {
+            collection_name: "test".into(),
+            points: selector(1),
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn test_update_batch_rejects_empty_min_should_filter() {
+        // Batch delete and clear-payload operations carry the same point
+        // selector; the batch request must descend into each operation so an
+        // empty `min_should` cannot wipe the collection (see #11860).
+        fn selector(min_count: u64) -> Option<PointsSelector> {
+            let filter = Filter {
+                min_should: Some(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                ..Default::default()
+            };
+            Some(PointsSelector {
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(filter)),
+            })
+        }
+
+        fn batch(
+            operation: fn(Option<PointsSelector>) -> points_update_operation::Operation,
+            points: Option<PointsSelector>,
+        ) -> UpdateBatchPoints {
+            UpdateBatchPoints {
+                collection_name: "test".into(),
+                operations: vec![PointsUpdateOperation {
+                    operation: Some(operation(points)),
+                }],
+                ..Default::default()
+            }
+        }
+
+        let delete = |points: Option<PointsSelector>| {
+            points_update_operation::Operation::DeletePoints(
+                points_update_operation::DeletePoints {
+                    points,
+                    ..Default::default()
+                },
+            )
+        };
+        let clear_payload = |points: Option<PointsSelector>| {
+            points_update_operation::Operation::ClearPayload(
+                points_update_operation::ClearPayload {
+                    points,
+                    ..Default::default()
+                },
+            )
+        };
+
+        assert!(batch(delete, selector(0)).validate().is_err());
+        assert!(batch(delete, selector(1)).validate().is_ok());
+        assert!(batch(clear_payload, selector(0)).validate().is_err());
+        assert!(batch(clear_payload, selector(1)).validate().is_ok());
+    }
+
+    #[test]
+    fn test_update_batch_validates_every_operation_selector() {
+        // Every batch operation that carries a selector or filter must descend
+        // into it, not just delete and clear-payload, so a batch request cannot
+        // bypass the rules the single-operation endpoints enforce.
+        fn filter(min_count: u64) -> Option<Filter> {
+            Some(Filter {
+                min_should: Some(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                ..Default::default()
+            })
+        }
+
+        fn selector(min_count: u64) -> Option<PointsSelector> {
+            Some(PointsSelector {
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(
+                    filter(min_count).unwrap(),
+                )),
+            })
+        }
+
+        fn operations(min_count: u64) -> Vec<points_update_operation::Operation> {
+            use points_update_operation as op;
+            vec![
+                op::Operation::Upsert(op::PointStructList {
+                    update_filter: filter(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::SetPayload(op::SetPayload {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::OverwritePayload(op::OverwritePayload {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::DeletePayload(op::DeletePayload {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::UpdateVectors(op::UpdateVectors {
+                    update_filter: filter(min_count),
+                    ..Default::default()
+                }),
+                op::Operation::DeleteVectors(op::DeleteVectors {
+                    points_selector: selector(min_count),
+                    ..Default::default()
+                }),
+            ]
+        }
+
+        let batch = |operation: points_update_operation::Operation| UpdateBatchPoints {
+            collection_name: "test".into(),
+            operations: vec![PointsUpdateOperation {
+                operation: Some(operation),
+            }],
+            ..Default::default()
+        };
+
+        for operation in operations(0) {
+            assert!(batch(operation).validate().is_err());
+        }
+        for operation in operations(1) {
+            assert!(batch(operation).validate().is_ok());
         }
     }
 }
