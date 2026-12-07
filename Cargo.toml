@@ -148,6 +148,7 @@ tracing-log = { version = "0.2", default-features = false, features = [
 ] }
 tracing-tracy = { version = "0.12.0", features = ["ondemand"], optional = true }
 actix-web-extras = "0.1.0"
+tokio-stream = "0.1.19"
 
 # Only usable with `--cfg tokio_unstable`, see `src/tracing/mod.rs`
 [target.'cfg(tokio_unstable)'.dependencies]
