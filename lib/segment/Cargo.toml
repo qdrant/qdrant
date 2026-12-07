@@ -149,6 +149,10 @@ name = "turbo_full_scan"
 harness = false
 
 [[bench]]
+name = "sq8_full_scan"
+harness = false
+
+[[bench]]
 name = "read_vectors"
 harness = false
 
