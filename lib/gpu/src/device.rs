@@ -81,6 +81,13 @@ pub struct Device {
 
     /// Does the device support half precision floats.
     has_half_precision: bool,
+
+    /// Is `VK_KHR_cooperative_matrix` enabled: matrix products on the device's matrix hardware.
+    has_cooperative_matrix: bool,
+
+    /// Whether the cooperative matrices include the product of two 16 x 16 matrices of half
+    /// floats accumulated in f32, per subgroup.
+    has_cooperative_matrix_f16: bool,
 }
 
 // GPU execution queue.
@@ -135,6 +142,18 @@ impl Device {
             }
         };
 
+        let lists_cooperative_matrix = {
+            let available = unsafe {
+                instance
+                    .vk_instance()
+                    .enumerate_device_extension_properties(vk_physical_device.vk_physical_device)?
+            };
+            available.iter().any(|extension| {
+                let name = unsafe { std::ffi::CStr::from_ptr(extension.extension_name.as_ptr()) };
+                name == ash::khr::cooperative_matrix::NAME
+            })
+        };
+
         let vk_queue_families = unsafe {
             instance
                 .vk_instance()
@@ -166,10 +185,16 @@ impl Device {
             vk::PhysicalDeviceVulkan12Features::default();
         let mut enabled_physical_device_features_1_3 =
             vk::PhysicalDeviceVulkan13Features::default();
+        let mut enabled_cooperative_matrix_features =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut enabled_physical_devices_features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut enabled_physical_device_features_1_1)
             .push_next(&mut enabled_physical_device_features_1_2)
             .push_next(&mut enabled_physical_device_features_1_3);
+        if lists_cooperative_matrix {
+            enabled_physical_devices_features = enabled_physical_devices_features
+                .push_next(&mut enabled_cooperative_matrix_features);
+        }
         unsafe {
             instance.vk_instance().get_physical_device_features2(
                 vk_physical_device.vk_physical_device,
@@ -204,6 +229,44 @@ impl Device {
             .shader_int8(true)
             .shader_float16(has_half_precision)
             .storage_buffer8_bit_access(true);
+
+        // Cooperative matrices are optional, and their float matrices need half precision.
+        // Their shaders declare the Vulkan memory model. With it enabled, the atomics of the
+        // other shaders, of device scope, need its device scope too.
+        let has_cooperative_matrix = lists_cooperative_matrix
+            && has_half_precision
+            && enabled_physical_device_features_1_2.vulkan_memory_model == vk::TRUE
+            && enabled_physical_device_features_1_2.vulkan_memory_model_device_scope == vk::TRUE
+            && enabled_cooperative_matrix_features.cooperative_matrix == vk::TRUE;
+        physical_device_features_1_2 = physical_device_features_1_2
+            .vulkan_memory_model(has_cooperative_matrix)
+            .vulkan_memory_model_device_scope(has_cooperative_matrix);
+        let has_cooperative_matrix_f16 = has_cooperative_matrix && {
+            let loader = ash::khr::cooperative_matrix::Instance::new(
+                instance.entry(),
+                instance.vk_instance(),
+            );
+            let properties = unsafe {
+                loader.get_physical_device_cooperative_matrix_properties(
+                    vk_physical_device.vk_physical_device,
+                )?
+            };
+            properties.iter().any(|shape| {
+                shape.m_size == 16
+                    && shape.n_size == 16
+                    && shape.k_size == 16
+                    && shape.a_type == vk::ComponentTypeKHR::FLOAT16
+                    && shape.b_type == vk::ComponentTypeKHR::FLOAT16
+                    && shape.c_type == vk::ComponentTypeKHR::FLOAT32
+                    && shape.result_type == vk::ComponentTypeKHR::FLOAT32
+                    && shape.scope == vk::ScopeKHR::SUBGROUP
+            })
+        };
+        let mut cooperative_matrix_features =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        if has_cooperative_matrix {
+            extensions_cstr.push(CString::from(ash::khr::cooperative_matrix::NAME));
+        }
 
         // From Vulkan 1.3 we need subgroup size control if it's dynamic.
         let mut physical_device_features_1_3 = vk::PhysicalDeviceVulkan13Features::default();
@@ -305,7 +368,7 @@ impl Device {
             .map(|raw_name| raw_name.as_ptr())
             .collect();
 
-        let device_create_info = vk::DeviceCreateInfo::default()
+        let mut device_create_info = vk::DeviceCreateInfo::default()
             .flags(vk::DeviceCreateFlags::empty())
             .queue_create_infos(&queue_create_infos)
             .enabled_extension_names(&extension_names_raw)
@@ -313,6 +376,9 @@ impl Device {
             .push_next(&mut physical_device_features_1_1)
             .push_next(&mut physical_device_features_1_2)
             .push_next(&mut physical_device_features_1_3);
+        if has_cooperative_matrix {
+            device_create_info = device_create_info.push_next(&mut cooperative_matrix_features);
+        }
 
         let vk_device_result = unsafe {
             instance.vk_instance().create_device(
@@ -404,6 +470,8 @@ impl Device {
             max_compute_workgroup_subgroups,
             name: vk_physical_device.name.clone(),
             has_half_precision,
+            has_cooperative_matrix,
+            has_cooperative_matrix_f16,
         }))
     }
 
@@ -516,6 +584,18 @@ impl Device {
 
     pub fn has_half_precision(&self) -> bool {
         self.has_half_precision
+    }
+
+    /// Whether shaders can use `GL_KHR_cooperative_matrix`. The supported matrix shapes and
+    /// element types still have to be queried.
+    pub fn has_cooperative_matrix(&self) -> bool {
+        self.has_cooperative_matrix
+    }
+
+    /// Whether a subgroup multiplies two 16 x 16 cooperative matrices of half floats into an
+    /// f32 one: the shape NVIDIA and AMD matrix hardware share.
+    pub fn has_cooperative_matrix_f16(&self) -> bool {
+        self.has_cooperative_matrix_f16
     }
 
     pub fn compute_queue(&self) -> &Queue {

@@ -97,6 +97,8 @@ pub(super) struct LaunchCounts {
     pub tiles: usize,
     /// `k` per (row, column tile) of each job.
     pub partial_slots: usize,
+    /// Rows the slab is allocated past `slab_rows`, see `Tile::slab_pad_rows`.
+    pub slab_pad_rows: usize,
 }
 
 impl LaunchCounts {
@@ -116,6 +118,7 @@ impl LaunchCounts {
 
     fn add(&mut self, shape: JobShape, tile: Tile, k: usize) {
         let JobShape { rows, cols, kind } = shape;
+        self.slab_pad_rows = self.slab_pad_rows.max(tile.slab_pad_rows());
         let slab_cols = match kind {
             JobKind::Rows => 0,
             JobKind::Other => cols,
@@ -143,7 +146,10 @@ impl LaunchCounts {
         let bytes = match binding {
             Binding::Values => return None,
             Binding::SlabIds | Binding::SlabValues => times(self.slab_rows, word),
-            Binding::Slab => times(self.slab_rows, row_bytes as u64),
+            Binding::Slab => times(
+                self.slab_rows.saturating_add(self.slab_pad_rows),
+                row_bytes as u64,
+            ),
             Binding::Jobs => times(self.jobs, JOB_WORDS as u64 * word)
                 .saturating_add(times(self.result_rows, word)),
             Binding::Tiles => times(self.tiles, TILE_WORDS as u64 * word),

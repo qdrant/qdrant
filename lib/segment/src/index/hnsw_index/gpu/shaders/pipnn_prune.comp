@@ -28,7 +28,7 @@
 #error "the candidate slots must be a multiple of 16, at most MAX_SLOTS (an 8 x 8 block per invocation)"
 #endif
 #if PADDED_DIM % STAGE_FLOATS != 0 || STAGE_FLOATS % 4 != 0 || 256 % STAGE_FLOATS != 0
-#error "rows must be padded to whole stages of whole vec4"
+#error "rows must be padded to whole stages of whole pieces"
 #endif
 // SHARED_WORDS comes from `prune_shared_words`: the stage or the pair scores, which alias,
 // whichever is larger.
@@ -39,7 +39,7 @@
 layout(local_size_x = WORKGROUP) in;
 
 layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
-    vec4 data[];
+    uvec2 data[];
 } slab;
 
 layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
@@ -62,14 +62,14 @@ layout(set = 0, binding = BINDING_LINKS) writeonly restrict buffer Links {
 } links;
 
 const uint BK = STAGE_FLOATS;
-// vec4 per row and stage
+// pieces per row and stage
 const uint BV = BK / 4;
 const uint SLICE = 256;
 // Rows and columns of each invocation's block
 const uint MR = SLOTS / 16;
 // Row stride of the stage (transposed, a row of BK floats per slot)
 const uint SA = SLOTS + 4;
-// vec4 loads per invocation per stage
+// piece loads per invocation per stage
 const uint IA = (SLOTS * BV + WORKGROUP - 1) / WORKGROUP;
 // 32-bit words: the stage, then the pair scores as their bits, `SLOTS` per row
 shared uint sm[SHARED_WORDS];
@@ -84,14 +84,14 @@ void main() {
     uint n = firsts.data[p + 1] - first;
     uint tid = gl_LocalInvocationIndex, tx = tid % 16, ty = tid / 16;
 
-    // The slab vec4 this invocation loads per stage: piece idx % BV of candidate idx / BV
+    // The slab piece this invocation loads per stage: piece idx % BV of candidate idx / BV
     uint abase[IA];
     bool aok[IA];
     [[unroll]] for (uint it = 0; it < IA; it++) {
         uint idx = tid + it * WORKGROUP;
         uint r = idx / BV;
         aok[it] = idx < SLOTS * BV && r < n;
-        abase[it] = aok[it] ? (first + r) * ROW_VEC4S + idx % BV : 0;
+        abase[it] = aok[it] ? (first + r) * ROW_PIECES + idx % BV : 0;
     }
 
     precise float acc[MR][MR];
@@ -102,7 +102,7 @@ void main() {
         [[unroll]] for (uint it = 0; it < IA; it++) {
             uint idx = tid + it * WORKGROUP;
             if (idx < SLOTS * BV) {
-                uvec4 a = floatBitsToUint(aok[it] ? slab.data[abase[it] + k0 / 4] : vec4(0.0));
+                uvec4 a = floatBitsToUint(aok[it] ? unpack_piece(slab.data[abase[it] + k0 / 4]) : vec4(0.0));
                 uint lr = idx / BV, lq = idx % BV;
                 sm[(lq * 4 + 0) * SA + lr] = a.x; sm[(lq * 4 + 1) * SA + lr] = a.y;
                 sm[(lq * 4 + 2) * SA + lr] = a.z; sm[(lq * 4 + 3) * SA + lr] = a.w;

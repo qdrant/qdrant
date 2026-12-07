@@ -23,8 +23,14 @@
 
 #extension GL_EXT_control_flow_attributes : enable
 
-// vec4 per slab or vector row
-const uint ROW_VEC4S = PADDED_DIM / 4;
+// Vectors are rows of PADDED_DIM half floats, in the vector buffers and in the slab. A piece is
+// four of them, 8 bytes, read as a uvec2.
+const uint ROW_PIECES = PADDED_DIM / 4;
+
+// The four floats of a piece. Exact: every half float is a float.
+vec4 unpack_piece(uvec2 piece) {
+    return vec4(unpackHalf2x16(piece.x), unpackHalf2x16(piece.y));
+}
 
 #ifdef PIPNN_PRUNE
 

@@ -1,0 +1,155 @@
+#version 460
+// Tile on the device's matrix hardware: one workgroup per tile of a launch, TR rows by TC
+// columns of one job, read from the slab as half floats. The subgroups of the workgroup
+// (SUBGROUP invocations each) split the tile into a grid of GRID_ROWS x GRID_COLS parts; each
+// multiplies its part as 16 x 16 cooperative matrices, 16 half floats of every row and column
+// at a time, accumulated in f32, and stores the dot products in shared memory. The scan then
+// runs as in `pipnn_tile.comp`: the dot products are combined into scores (`combine`), and
+// WORKGROUP / TR invocations per row, each a share of the tile's columns, keep the top-k,
+// merged at the end into the partial list of (row, column tile).
+//
+// The order of the additions is the hardware's, so the scores can differ from the CPU's in
+// their last bits.
+//
+// A part reads whole 16 x 16 blocks, so up to TR - 1 rows and TC - 1 columns past the job's
+// last: the rows of the next job, or the padding the slab ends with (`SLAB_PAD_ROWS`). Their
+// dot products land in cells no row scans.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "pipnn_common.comp"
+
+#if GRID_ROWS * GRID_COLS * SUBGROUP != WORKGROUP
+#error "the parts of the grid are the subgroups of the workgroup"
+#endif
+#if TR % (GRID_ROWS * 16) != 0 || TC % (GRID_COLS * 16) != 0 || PADDED_DIM % 16 != 0
+#error "the tile does not divide into parts of whole 16 x 16 matrices"
+#endif
+#if WORKGROUP % TR != 0 || TC % (WORKGROUP / TR) != 0 || TC > WORKGROUP || KTOP > TC
+#error "the tile does not divide into the scan"
+#endif
+// SHARED_WORDS comes from `Multiply::shared_words`: the dot products, the values of the
+// columns, and the columns of the lists of the final merge.
+#if TR * TC + TC + TR * KTOP > SHARED_WORDS
+#error "SHARED_WORDS is below what the tile kernel uses"
+#endif
+
+layout(local_size_x = WORKGROUP) in;
+
+layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
+    float16_t data[];
+} slab;
+
+layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
+    float data[];
+} slabValues;
+
+// (job, row tile, column tile, 0)
+layout(set = 0, binding = BINDING_TILES) readonly restrict buffer Tiles {
+    uvec4 data[];
+} tiles;
+
+layout(set = 0, binding = BINDING_PARTIAL_SCORES) writeonly restrict buffer PartialScores {
+    float data[];
+} partialScores;
+
+layout(set = 0, binding = BINDING_PARTIAL_COLS) writeonly restrict buffer PartialCols {
+    uint data[];
+} partialCols;
+
+// Rows, columns, and depth of a cooperative matrix
+const uint LM = 16;
+// Rows and columns of a part, and its matrices
+const uint SR = TR / GRID_ROWS, SC = TC / GRID_COLS;
+const uint CR = SR / LM, CC = SC / LM;
+// Invocations per row in the scan, and the columns each scans
+const uint PARTS = WORKGROUP / TR;
+const uint SCOLS = TC / PARTS;
+
+// The dot products of the tile, then the scores of the lists of the final merge
+shared float dots[TR * TC];
+shared float colValues[TC];
+shared uint listCols[TR * KTOP];
+
+void main() {
+    uint tileIndex = group_index();
+    // The same for the whole workgroup, so no invocation misses a barrier
+    if (tileIndex >= params.tileCount) {
+        return;
+    }
+    uvec4 t = tiles.data[tileIndex];
+    uint rt = t.y, ct = t.z;
+    Job job = load_job(t.x);
+    uint n = job.rows, L = job.cols;
+    uint T = (L + TC - 1) / TC;
+    uint tid = gl_LocalInvocationIndex;
+
+    // This subgroup's part of the tile
+    uint partRow = (gl_SubgroupID / GRID_COLS) * SR, partCol = (gl_SubgroupID % GRID_COLS) * SC;
+    uint rowAt = (job.slabRow + rt * TR + partRow) * PADDED_DIM;
+    uint colAt = (job.slabCol + ct * TC + partCol) * PADDED_DIM;
+    coopmat<float, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator> acc[CR][CC];
+    [[unroll]] for (uint i = 0; i < CR; i++)
+        [[unroll]] for (uint j = 0; j < CC; j++)
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < PADDED_DIM; k += LM) {
+        coopmat<float16_t, gl_ScopeSubgroup, LM, LM, gl_MatrixUseA> a[CR];
+        [[unroll]] for (uint i = 0; i < CR; i++)
+            coopMatLoad(a[i], slab.data, rowAt + i * LM * PADDED_DIM + k, PADDED_DIM, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0; j < CC; j++) {
+            // A column of the matrix is 16 half floats of one slab row
+            coopmat<float16_t, gl_ScopeSubgroup, LM, LM, gl_MatrixUseB> b;
+            coopMatLoad(b, slab.data, colAt + j * LM * PADDED_DIM + k, PADDED_DIM, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < CR; i++)
+                acc[i][j] = coopMatMulAdd(a[i], b, acc[i][j]);
+        }
+    }
+    [[unroll]] for (uint i = 0; i < CR; i++)
+        [[unroll]] for (uint j = 0; j < CC; j++)
+            coopMatStore(acc[i][j], dots, (partRow + i * LM) * TC + partCol + j * LM, TC, gl_CooperativeMatrixLayoutRowMajor);
+    if (tid < TC) {
+        uint c = ct * TC + tid;
+        colValues[tid] = c < L ? slabValues.data[job.slabCol + c] : 0.0;
+    }
+    barrier();
+
+    uint srow = tid % TR, part = tid / TR;
+    uint row = rt * TR + srow;
+    TOPK_INIT(bs, bc)
+    if (row < n) {
+        float va = slabValues.data[job.slabRow + row];
+        uint c0 = part * SCOLS;
+        for (uint c = c0; c < c0 + SCOLS; c++) {
+            uint col = ct * TC + c;
+            if (col >= L) break;
+            float s = combine(dots[srow * TC + c], va, colValues[c]);
+            if (is_nan_bits(floatBitsToUint(s)) || (job.skipSelf != 0 && col == row)) continue;
+            TOPK_INSERT(bs, bc, s, col)
+        }
+    }
+    barrier();
+    // Parts 1.. hand their lists to part 0 through shared memory, one part at a time
+    for (uint p = 1; p < PARTS; p++) {
+        if (part == p)
+            [[unroll]] for (uint q = 0; q < KTOP; q++) {
+                dots[srow * KTOP + q] = bs[q];
+                listCols[srow * KTOP + q] = bc[q];
+            }
+        barrier();
+        if (part == 0)
+            [[unroll]] for (uint q = 0; q < KTOP; q++) {
+                uint c = listCols[srow * KTOP + q];
+                if (c != NO_PICK) TOPK_INSERT(bs, bc, dots[srow * KTOP + q], c)
+            }
+        barrier();
+    }
+    if (part == 0 && row < n) {
+        uint o = job.partialFirst + (row * T + ct) * KTOP;
+        [[unroll]] for (uint q = 0; q < KTOP; q++) {
+            partialScores.data[o + q] = bs[q];
+            partialCols.data[o + q] = bc[q];
+        }
+    }
+}

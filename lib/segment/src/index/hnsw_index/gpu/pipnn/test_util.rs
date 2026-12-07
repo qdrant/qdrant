@@ -51,6 +51,12 @@ impl IntegerData {
     }
 }
 
+/// `value` as the GPU stores it, rounded to a half float: test vectors made of such values are
+/// the same on both sides, so that the CPU is a reference of the kernels.
+pub(crate) fn stored(value: f32) -> f32 {
+    half::f16::from_f32(value).to_f32()
+}
+
 /// The f32 dot product of two rows, the reference of the kernels on integer data.
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     std::iter::zip(a, b).map(|(x, y)| x * y).sum()
@@ -143,7 +149,7 @@ pub(crate) fn test_device() -> Arc<gpu::Device> {
 }
 
 /// A reader over rows in memory.
-struct RowsReader<'a>(&'a [Vec<f32>]);
+pub(crate) struct RowsReader<'a>(pub &'a [Vec<f32>]);
 
 impl F32VectorReader for RowsReader<'_> {
     fn dim(&self) -> usize {
@@ -235,8 +241,11 @@ pub(crate) fn download_row(vectors: &GpuBuildVectors, id: usize) -> (Vec<f32>, f
     context.run().unwrap();
     context.wait_finish(GPU_TIMEOUT).unwrap();
     let row = rows_out
-        .download_vec::<f32>(0, vectors.padded_dim())
-        .unwrap();
+        .download_vec::<u16>(0, vectors.padded_dim())
+        .unwrap()
+        .into_iter()
+        .map(|bits| half::f16::from_bits(bits).to_f32())
+        .collect();
     let value = value_out.download_vec::<f32>(0, 1).unwrap()[0];
     (row, value)
 }

@@ -17,7 +17,7 @@
 #error "the tile does not divide into the grid"
 #endif
 #if PADDED_DIM % STAGE_FLOATS != 0 || STAGE_FLOATS % 4 != 0 || 256 % STAGE_FLOATS != 0
-#error "rows must be padded to whole stages of whole vec4"
+#error "rows must be padded to whole stages of whole pieces"
 #endif
 // SHARED_WORDS comes from `Tile::shared_words`: the stage, the score tile, or the lists of
 // the final merge, whichever is largest.
@@ -28,7 +28,7 @@
 layout(local_size_x = WORKGROUP) in;
 
 layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
-    vec4 data[];
+    uvec2 data[];
 } slab;
 
 layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
@@ -49,7 +49,7 @@ layout(set = 0, binding = BINDING_PARTIAL_COLS) writeonly restrict buffer Partia
 } partialCols;
 
 const uint BK = STAGE_FLOATS;
-// vec4 per row and stage
+// pieces per row and stage
 const uint BV = BK / 4;
 const uint SLICE = 256;
 const uint MR = TR / 16, NC = TC / 16;
@@ -58,7 +58,7 @@ const uint SA = TR + 4, SB = TC + 4, SS = TC + 1;
 // Invocations per row in the scan, and the columns each scans
 const uint PARTS = WORKGROUP / TR;
 const uint SCOLS = TC / PARTS;
-// vec4 loads per invocation per stage
+// piece loads per invocation per stage
 const uint IA = (TR * BV + WORKGROUP - 1) / WORKGROUP;
 const uint IB = (TC * BV + WORKGROUP - 1) / WORKGROUP;
 // 32-bit words: floats as their bits (`floatBitsToUint`, which keeps them), so that the column
@@ -78,14 +78,14 @@ void main() {
     uint T = (L + TC - 1) / TC;
     uint tid = gl_LocalInvocationIndex, tx = tid % 16, ty = tid / 16;
 
-    // The slab vec4 this invocation loads per stage: piece idx % BV of row (column) idx / BV
+    // The slab piece this invocation loads per stage: piece idx % BV of row (column) idx / BV
     uint abase[IA];
     bool aok[IA];
     [[unroll]] for (uint it = 0; it < IA; it++) {
         uint idx = tid + it * WORKGROUP;
         uint r = rt * TR + idx / BV;
         aok[it] = idx < TR * BV && r < n;
-        abase[it] = aok[it] ? (job.slabRow + r) * ROW_VEC4S + idx % BV : 0;
+        abase[it] = aok[it] ? (job.slabRow + r) * ROW_PIECES + idx % BV : 0;
     }
     uint bbase[IB];
     bool bok[IB];
@@ -93,7 +93,7 @@ void main() {
         uint idx = tid + it * WORKGROUP;
         uint c = ct * TC + idx / BV;
         bok[it] = idx < TC * BV && c < L;
-        bbase[it] = bok[it] ? (job.slabCol + c) * ROW_VEC4S + idx % BV : 0;
+        bbase[it] = bok[it] ? (job.slabCol + c) * ROW_PIECES + idx % BV : 0;
     }
 
     precise float acc[MR][NC];
@@ -104,7 +104,7 @@ void main() {
         [[unroll]] for (uint it = 0; it < IA; it++) {
             uint idx = tid + it * WORKGROUP;
             if (idx < TR * BV) {
-                uvec4 a = floatBitsToUint(aok[it] ? slab.data[abase[it] + k0 / 4] : vec4(0.0));
+                uvec4 a = floatBitsToUint(aok[it] ? unpack_piece(slab.data[abase[it] + k0 / 4]) : vec4(0.0));
                 uint lr = idx / BV, lq = idx % BV;
                 sm[(lq * 4 + 0) * SA + lr] = a.x; sm[(lq * 4 + 1) * SA + lr] = a.y;
                 sm[(lq * 4 + 2) * SA + lr] = a.z; sm[(lq * 4 + 3) * SA + lr] = a.w;
@@ -113,7 +113,7 @@ void main() {
         [[unroll]] for (uint it = 0; it < IB; it++) {
             uint idx = tid + it * WORKGROUP;
             if (idx < TC * BV) {
-                uvec4 b = floatBitsToUint(bok[it] ? slab.data[bbase[it] + k0 / 4] : vec4(0.0));
+                uvec4 b = floatBitsToUint(bok[it] ? unpack_piece(slab.data[bbase[it] + k0 / 4]) : vec4(0.0));
                 uint lc = idx / BV, lq = idx % BV;
                 uint o = BK * SA;
                 sm[o + (lq * 4 + 0) * SB + lc] = b.x; sm[o + (lq * 4 + 1) * SB + lc] = b.y;

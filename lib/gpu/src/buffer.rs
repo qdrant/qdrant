@@ -86,7 +86,10 @@ impl Buffer {
             BufferType::Uniform => MemoryLocation::GpuOnly,
             BufferType::Storage => MemoryLocation::GpuOnly,
             // Transfer buffers will be visible to both CPU and GPU.
-            BufferType::CpuToGpu => MemoryLocation::CpuToGpu,
+            // Host memory, as for `GpuToCpu`: the allocator's `CpuToGpu` prefers host-visible
+            // device memory, which NVIDIA has, and writes into it cross the bus at about
+            // 1 GB/s measured on an RTX 5080, against 17 GB/s into host memory.
+            BufferType::CpuToGpu => MemoryLocation::GpuToCpu,
             BufferType::GpuToCpu => MemoryLocation::GpuToCpu,
         };
 
@@ -193,6 +196,15 @@ impl Buffer {
         let mut result = vec![T::new_zeroed(); len];
         result.as_mut_bytes().copy_from_slice(&buffer_slice);
         Ok(result)
+    }
+
+    /// Reads `range` of the buffer in place: `f` gets the bytes as they are mapped, without a
+    /// copy. The buffer is locked while `f` runs.
+    pub fn read<R>(&self, range: Range<usize>, f: impl FnOnce(&[u8]) -> R) -> GpuResult<R> {
+        if self.buffer_type != BufferType::GpuToCpu {
+            return Err(GpuError::Other(DOWNLOAD_NOT_ALLOWED_ERROR.to_string()));
+        }
+        Ok(f(&self.view(range)?))
     }
 
     /// Upload a value from the RAM to the buffer.

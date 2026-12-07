@@ -1,4 +1,8 @@
-//! Every vector of a build, uploaded once to VRAM as zero-padded f32 rows, plus a per-vector value.
+//! Every vector of a build, uploaded once to VRAM as zero-padded rows of half floats, plus a
+//! per-vector value.
+//!
+//! Always half floats, whatever the source stores: half the bytes to upload and to gather, and the
+//! element type of the devices' matrix hardware. The scores are those of the rounded vectors.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -7,6 +11,7 @@ use std::time::Instant;
 use common::ambient;
 use common::reason::reason;
 use common::types::PointOffsetType;
+use half::slice::{HalfBitsSliceExt as _, HalfFloatSliceExt as _};
 use rayon::prelude::*;
 use zerocopy::IntoBytes as _;
 
@@ -62,6 +67,8 @@ enum UploadFailure {
     Operation(OperationError),
     /// A GPU error: `GpuBuildVectors::new` falls back to the CPU.
     Gpu(gpu::GpuError),
+    /// A finite value beyond the half floats: `GpuBuildVectors::new` falls back to the CPU.
+    OutOfRange,
 }
 
 impl From<OperationError> for UploadFailure {
@@ -203,9 +210,13 @@ impl GpuBuildVectors {
                 log::warn!("GPU PiPNN: uploading the vectors failed: {error:?}");
                 return Ok(None);
             }
+            Err(UploadFailure::OutOfRange) => {
+                log::warn!("GPU PiPNN: a vector has values beyond the range of half floats");
+                return Ok(None);
+            }
         }
         log::debug!(
-            "GPU PiPNN: uploaded {count} vectors of {dim} floats, {vectors_bytes} bytes in {} \
+            "GPU PiPNN: uploaded {count} vectors of {dim} half floats, {vectors_bytes} bytes in {} \
              buffers, in {:?}",
             this.buffers.len(),
             timer.elapsed(),
@@ -329,16 +340,26 @@ impl GpuBuildVectors {
             let ids: Vec<PointOffsetType> = (first + start..first + start + task_rows)
                 .map(|id| id as PointOffsetType)
                 .collect();
-            let mut block = vec![0.0f32; task_rows * self.padded_dim];
+            let mut block = vec![0u16; task_rows * self.padded_dim];
             let mut values = vec![0.0f32; task_rows];
+            // The vector as the GPU scores it: rounded to half floats.
+            let mut rounded = vec![0.0f32; dim];
             let mut wrong_dim = false;
+            let mut out_of_range = false;
             // A row the reader skips would stay zero
             let mut delivered = 0;
             reader.for_each_in_batch(&ids, &mut |i, vector, _| {
                 delivered += 1;
                 if vector.len() == dim {
-                    block[i * self.padded_dim..][..dim].copy_from_slice(vector);
-                    values[i] = self.form.vector_value(vector);
+                    let halves: &mut [half::f16] =
+                        block[i * self.padded_dim..][..dim].reinterpret_cast_mut();
+                    halves.convert_from_f32_slice(vector);
+                    halves.convert_to_f32_slice(&mut rounded);
+                    out_of_range |= rounded
+                        .iter()
+                        .zip(vector)
+                        .any(|(rounded, value)| rounded.is_infinite() && value.is_finite());
+                    values[i] = self.form.vector_value(&rounded);
                 } else {
                     wrong_dim = true;
                 }
@@ -347,6 +368,9 @@ impl GpuBuildVectors {
                 return Err(UploadFailure::Operation(OperationError::service_error(
                     "a vector's length differs from the reader's dim",
                 )));
+            }
+            if out_of_range {
+                return Err(UploadFailure::OutOfRange);
             }
             if delivered != task_rows {
                 return Err(UploadFailure::Operation(OperationError::service_error(
@@ -377,13 +401,18 @@ impl GpuBuildVectors {
     }
 
     pub fn row_bytes(&self) -> usize {
-        self.padded_dim * size_of::<f32>()
+        self.padded_dim * size_of::<half::f16>()
     }
 
-    /// The bytes of a row of `dim` floats, zero-padded to a multiple of `STAGE_FLOATS`.
+    /// Pieces of four half floats per row, as the kernels read them.
+    pub fn row_pieces(&self) -> usize {
+        self.padded_dim / 4
+    }
+
+    /// The bytes of a row of `dim` half floats, zero-padded to a multiple of `STAGE_FLOATS`.
     #[must_use]
     pub fn row_bytes_of_dim(dim: usize) -> usize {
-        dim.next_multiple_of(STAGE_FLOATS) * size_of::<f32>()
+        dim.next_multiple_of(STAGE_FLOATS) * size_of::<half::f16>()
     }
 
     pub fn rows_per_buffer(&self) -> usize {
@@ -421,7 +450,7 @@ mod tests {
     use super::*;
     use crate::data_types::vectors::VectorRef;
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        download_row, test_device, unlimited, vectors_from_rows,
+        download_row, stored, test_device, unlimited, vectors_from_rows,
     };
     use crate::index::hnsw_index::pipnn::vectors::F32Metric;
     use crate::types::{Distance, QuantizationConfig, ScalarQuantizationConfig};
@@ -522,10 +551,12 @@ mod tests {
             .for_each_in_batch(&ids, &mut |i, vector, _| expected[i] = vector.to_vec())
             .unwrap();
         for (id, want) in expected.iter().enumerate() {
+            // Rounded to half floats, and the value is that of the rounded vector.
+            let want: Vec<f32> = want.iter().map(|&x| stored(x)).collect();
             let (row, value) = download_row(&vectors, id);
             assert_eq!(&row[..dim], want.as_slice(), "row {id}");
             assert!(row[dim..].iter().all(|&x| x == 0.0), "padding of row {id}");
-            assert_eq!(value, form.vector_value(want), "value {id}");
+            assert_eq!(value, form.vector_value(&want), "value {id}");
         }
     }
 
@@ -538,7 +569,7 @@ mod tests {
             metric: F32Metric::Euclid,
             offset: 0.0,
         };
-        let row_bytes = 32 * size_of::<f32>();
+        let row_bytes = 32 * size_of::<half::f16>();
         let limits = VramLimits {
             max_buffer_bytes: 3 * row_bytes as u64 + 1,
             ..unlimited()
@@ -555,12 +586,39 @@ mod tests {
         }
     }
 
+    /// A finite value that no half float holds leaves the build to the CPU; an infinite or NaN
+    /// one is stored as it is.
+    #[test]
+    fn values_beyond_half_floats_give_none() {
+        let form = F32ScoreForm {
+            metric: F32Metric::Dot,
+            offset: 0.0,
+        };
+        let upload = |value: f32| {
+            let rows = vec![vec![1.0, value, 3.0]; 4];
+            GpuBuildVectors::from_reader(
+                &crate::index::hnsw_index::gpu::pipnn::test_util::RowsReader(&rows),
+                form,
+                test_device(),
+                unlimited(),
+                0,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        assert!(upload(65504.0).is_some());
+        assert!(upload(1e5).is_none());
+        assert!(upload(-1e5).is_none());
+        assert!(upload(f32::INFINITY).is_some());
+        assert!(upload(f32::NAN).is_some());
+    }
+
     #[test]
     fn too_little_vram_gives_none() {
         let storage = storage_of(&Kind::F32Euclid, 37);
         let source = IndexBuildVectors::Original(&storage);
         let stopped = AtomicBool::new(false);
-        let padded_row_bytes = 48 * size_of::<f32>();
+        let padded_row_bytes = 48 * size_of::<half::f16>();
         let needed = POINTS as u64 * (padded_row_bytes as u64 + 4) + 1000;
         let new = |limits: VramLimits| {
             GpuBuildVectors::new(source, test_device(), limits, 1000, &stopped).unwrap()

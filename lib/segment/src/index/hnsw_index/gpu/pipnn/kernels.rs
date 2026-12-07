@@ -18,25 +18,114 @@ pub(crate) const MAX_GPU_K: usize = 16;
 /// Invocations per workgroup of every kernel (the prototype's layout).
 pub(crate) const WORKGROUP: usize = 256;
 
+/// The tile of the tile kernel: its size, and how the kernel multiplies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tile {
+    size: TileSize,
+    multiply: Multiply,
+}
+
 /// Tile sizes in rows × columns, largest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tile {
+pub(crate) enum TileSize {
     Rows128Cols64,
     Rows64Cols64,
 }
 
-impl Tile {
-    const LARGEST_FIRST: [Tile; 2] = [Tile::Rows128Cols64, Tile::Rows64Cols64];
+/// How the tile kernel multiplies a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Multiply {
+    /// Fused multiply-adds per invocation, on floats staged through shared memory
+    /// (`pipnn_tile.comp`): every device, and the CPU's order of additions.
+    Staged,
+    /// Cooperative matrices of half floats accumulated in f32, on the device's matrix hardware
+    /// (`pipnn_tile_coop.comp`).
+    Cooperative(Grid),
+}
 
-    /// The first tile whose shared memory fits maxComputeSharedMemorySize; None if none fits or
-    /// the device allows fewer than WORKGROUP invocations (maxComputeWorkGroupInvocations,
-    /// maxComputeWorkGroupSize[0], and where `lib/gpu` requires a subgroup size,
-    /// maxComputeWorkgroupSubgroups subgroups of it).
+/// How the subgroups of a workgroup split a tile: `rows × cols` parts, a subgroup each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Grid {
+    rows: usize,
+    cols: usize,
+    subgroup: usize,
+}
+
+impl TileSize {
+    const LARGEST_FIRST: [TileSize; 2] = [TileSize::Rows128Cols64, TileSize::Rows64Cols64];
+
+    fn rows(self) -> usize {
+        match self {
+            TileSize::Rows128Cols64 => 128,
+            TileSize::Rows64Cols64 => 64,
+        }
+    }
+
+    fn cols(self) -> usize {
+        match self {
+            TileSize::Rows128Cols64 | TileSize::Rows64Cols64 => 64,
+        }
+    }
+
+    /// The parts the subgroups of `subgroup` invocations split a tile of this size into for
+    /// the cooperative kernel; `None` if they don't split it into whole 16 × 16 matrices.
+    /// Parts near 32 × 32, the fastest measured on one NVIDIA card (64 × 32 with four
+    /// subgroups: larger parts were slower there).
+    fn grid(self, subgroup: usize) -> Option<Grid> {
+        if subgroup == 0 || !WORKGROUP.is_multiple_of(subgroup) {
+            return None;
+        }
+        let (rows, cols) = match (self, WORKGROUP / subgroup) {
+            (TileSize::Rows128Cols64, 8) => (4, 2),
+            (TileSize::Rows128Cols64, 4) | (TileSize::Rows64Cols64, 4) => (2, 2),
+            (TileSize::Rows64Cols64, 8) => (2, 4),
+            (TileSize::Rows128Cols64 | TileSize::Rows64Cols64, _) => return None,
+        };
+        Some(Grid {
+            rows,
+            cols,
+            subgroup,
+        })
+    }
+}
+
+impl Tile {
+    /// The largest tile the device multiplies on its matrix hardware (16 × 16 cooperative
+    /// matrices of half floats into f32), otherwise the largest it multiplies staged. `None`
+    /// if no tile's shared memory fits maxComputeSharedMemorySize or the device allows fewer
+    /// than WORKGROUP invocations (maxComputeWorkGroupInvocations, maxComputeWorkGroupSize[0],
+    /// and where `lib/gpu` requires a subgroup size, maxComputeWorkgroupSubgroups subgroups of
+    /// it).
     #[must_use]
     pub fn for_device(device: &gpu::Device) -> Option<Tile> {
-        Self::LARGEST_FIRST
+        let fitting = |tile: &Tile| tile.fits_device(device, MAX_GPU_K);
+        let cooperative = TileSize::LARGEST_FIRST
             .into_iter()
+            .filter(|_| device.has_cooperative_matrix_f16())
+            .filter_map(|size| {
+                let multiply = Multiply::Cooperative(size.grid(device.subgroup_size())?);
+                Some(Tile { size, multiply })
+            })
+            .find(fitting);
+        cooperative.or_else(|| Self::staged_for_device(device))
+    }
+
+    /// The largest tile the device multiplies staged, see [`Self::for_device`].
+    #[must_use]
+    pub fn staged_for_device(device: &gpu::Device) -> Option<Tile> {
+        TileSize::LARGEST_FIRST
+            .into_iter()
+            .map(Tile::staged)
             .find(|tile| tile.fits_device(device, MAX_GPU_K))
+    }
+
+    /// A tile of `size` multiplied staged.
+    #[must_use]
+    pub fn staged(size: TileSize) -> Tile {
+        Tile {
+            size,
+            multiply: Multiply::Staged,
+        }
     }
 
     /// Whether the device runs the kernels of this tile at `k` within its limits.
@@ -46,28 +135,44 @@ impl Tile {
     }
 
     pub fn rows(self) -> usize {
-        match self {
-            Tile::Rows128Cols64 => 128,
-            Tile::Rows64Cols64 => 64,
-        }
+        self.size.rows()
     }
 
     pub fn cols(self) -> usize {
-        match self {
-            Tile::Rows128Cols64 | Tile::Rows64Cols64 => 64,
+        self.size.cols()
+    }
+
+    pub fn multiply(self) -> Multiply {
+        self.multiply
+    }
+
+    /// Rows the slab is allocated past its last. The cooperative kernel reads whole blocks of
+    /// 16 rows, so up to a tile's rows or columns past the last job's
+    /// (`pipnn_tile_coop.comp`); the staged one reads none.
+    pub fn slab_pad_rows(self) -> usize {
+        match self.multiply {
+            Multiply::Staged => 0,
+            Multiply::Cooperative(_) => self.rows().max(self.cols()),
         }
     }
 
-    /// 32-bit words of shared memory the tile kernel declares at `k`: its stage (a block of
-    /// `STAGE_FLOATS` floats of every row and column, row strides padded by 4), its score tile
-    /// (rows of `cols + 1`), or the lists of its final merge (scores and columns), whichever is
-    /// largest. `pipnn_tile.comp` checks its use against it.
+    /// 32-bit words of shared memory the tile kernel declares at `k`, which the kernel checks
+    /// its use against. Staged: its stage (a block of `STAGE_FLOATS` floats of every row and
+    /// column, row strides padded by 4), its score tile (rows of `cols + 1`), or the lists of
+    /// its final merge (scores and columns), whichever is largest. Cooperative: the dot
+    /// products of the tile, the values of its columns, and the columns of the lists of its
+    /// final merge.
     pub(super) fn shared_words(self, k: usize) -> usize {
         let (rows, cols) = (self.rows(), self.cols());
-        let stage = STAGE_FLOATS * (rows + 4) + STAGE_FLOATS * (cols + 4);
-        let scores = rows * (cols + 1);
-        let merge = 2 * rows * k;
-        stage.max(scores).max(merge)
+        match self.multiply {
+            Multiply::Staged => {
+                let stage = STAGE_FLOATS * (rows + 4) + STAGE_FLOATS * (cols + 4);
+                let scores = rows * (cols + 1);
+                let merge = 2 * rows * k;
+                stage.max(scores).max(merge)
+            }
+            Multiply::Cooperative(_) => rows * cols + cols + rows * k,
+        }
     }
 }
 
@@ -191,10 +296,16 @@ impl Kernels {
             include_str!("../shaders/pipnn_gather.comp"),
             "pipnn_gather.comp",
         )?;
-        let tile_pipeline = pipeline(
-            include_str!("../shaders/pipnn_tile.comp"),
-            "pipnn_tile.comp",
-        )?;
+        let tile_pipeline = match tile.multiply() {
+            Multiply::Staged => pipeline(
+                include_str!("../shaders/pipnn_tile.comp"),
+                "pipnn_tile.comp",
+            )?,
+            Multiply::Cooperative(_) => pipeline(
+                include_str!("../shaders/pipnn_tile_coop.comp"),
+                "pipnn_tile_coop.comp",
+            )?,
+        };
         let merge_pipeline = pipeline(
             include_str!("../shaders/pipnn_merge.comp"),
             "pipnn_merge.comp",
@@ -319,6 +430,19 @@ impl KernelParameters {
             .define("KTOP", k)
             .define("SHARED_WORDS", tile.shared_words(k))
             .define("JOB_WORDS", JOB_WORDS);
+        match tile.multiply() {
+            Multiply::Staged => {}
+            Multiply::Cooperative(Grid {
+                rows,
+                cols,
+                subgroup,
+            }) => {
+                parameters
+                    .define("GRID_ROWS", rows)
+                    .define("GRID_COLS", cols)
+                    .define("SUBGROUP", subgroup);
+            }
+        }
         for binding in Binding::ALL {
             parameters.define(binding.define(), binding.index());
         }
@@ -352,7 +476,7 @@ fn vector_buffers_glsl(first_binding: usize, buffers: usize) -> String {
             let binding = first_binding + b;
             format!(
                 "layout(set = 0, binding = {binding}) readonly restrict buffer Vectors{b} {{ \
-                 vec4 data[]; }} vectors{b};\n"
+                 uvec2 data[]; }} vectors{b};\n"
             )
         })
         .collect();
@@ -361,7 +485,7 @@ fn vector_buffers_glsl(first_binding: usize, buffers: usize) -> String {
         .map(|b| format!("    if (which == {b}u) return vectors{b}.data[index];\n"))
         .collect();
     format!(
-        "{blocks}vec4 read_vector(uint which, uint index) {{\n{chain}    \
+        "{blocks}uvec2 read_vector(uint which, uint index) {{\n{chain}    \
          return vectors{last}.data[index];\n}}\n"
     )
 }

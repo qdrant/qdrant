@@ -299,7 +299,7 @@ impl PruneLauncher {
         self.buffers.prune(
             &mut self.context,
             &self.kernels,
-            batch.ids().len() * (self.vectors.row_bytes() / size_of::<[f32; 4]>()),
+            batch.ids().len() * self.vectors.row_pieces(),
             points,
             points * self.level_m,
             dispatch,
@@ -479,20 +479,20 @@ impl PruneBuffers {
         Ok(())
     }
 
-    /// Gathers the `slab_vec4s` vec4 of the candidates, prunes `points` points, and copies
+    /// Gathers the `slab_pieces` pieces of the candidates, prunes `points` points, and copies
     /// their `positions` into the host twin of the links, in one submission.
     fn prune(
         &self,
         context: &mut gpu::Context,
         kernels: &PruneKernels,
-        slab_vec4s: usize,
+        slab_pieces: usize,
         points: usize,
         positions: usize,
         dispatch: Dispatch,
     ) -> OperationResult<()> {
         let set = std::slice::from_ref(&self.descriptor_set);
         context.bind_pipeline(kernels.gather_pipeline().clone(), set)?;
-        dispatch.groups(context, slab_vec4s.div_ceil(WORKGROUP))?;
+        dispatch.groups(context, slab_pieces.div_ceil(WORKGROUP))?;
         context.barrier_buffers(&[
             self.device(PruneBinding::Slab).clone(),
             self.device(PruneBinding::SlabValues).clone(),
