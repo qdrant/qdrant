@@ -13,7 +13,7 @@ use super::vectors::{GpuBuildVectors, VramLimits};
 use crate::common::operation_error::OperationResult;
 use crate::index::hnsw_index::gpu::GPU_TIMEOUT;
 use crate::index::hnsw_index::pipnn::vectors::{
-    BitCodeReader, F32Metric, F32ScoreForm, F32VectorReader,
+    BitCodeReader, ByteCodeReader, ByteCodeScore, F32Metric, F32ScoreForm, F32VectorReader,
 };
 
 /// Stored rows of the prune tests.
@@ -31,6 +31,8 @@ pub(crate) enum IntegerData {
     PlusMinusOne,
     /// ±1 uploaded as binary codes, as binary quantization is. No row has a NaN.
     SignBits,
+    /// 0..=127 uploaded as scalar codes, as scalar quantization is. No row has a NaN.
+    CodeBytes,
     /// 0..=15, standing in for u8.
     ZeroToFifteen,
     /// −3..=3: few distinct vectors at a small dim, so exact duplicates and ties.
@@ -39,7 +41,7 @@ pub(crate) enum IntegerData {
 
 impl IntegerData {
     /// `PRUNE_ROWS` rows of `dim` components; `NAN_ROW` has a NaN in component 0, except as
-    /// binary codes, which have none.
+    /// codes, which have none.
     pub fn prune_rows(self, dim: usize, rng: &mut StdRng) -> Vec<Vec<f32>> {
         let mut rows: Vec<Vec<f32>> = (0..PRUNE_ROWS)
             .map(|_| {
@@ -48,6 +50,7 @@ impl IntegerData {
                         IntegerData::PlusMinusOne | IntegerData::SignBits => {
                             (rng.random_range(0..2) * 2 - 1) as f32
                         }
+                        IntegerData::CodeBytes => rng.random_range(0..=127) as f32,
                         IntegerData::ZeroToFifteen => rng.random_range(0..=15) as f32,
                         IntegerData::MinusThreeToThree => rng.random_range(-3..=3) as f32,
                     })
@@ -56,7 +59,7 @@ impl IntegerData {
             .collect();
         match self.test_rows() {
             TestRows::Halves => rows[NAN_ROW as usize][0] = f32::NAN,
-            TestRows::Bits => {}
+            TestRows::Bits | TestRows::Bytes => {}
         }
         rows
     }
@@ -64,6 +67,7 @@ impl IntegerData {
     pub fn test_rows(self) -> TestRows {
         match self {
             IntegerData::SignBits => TestRows::Bits,
+            IntegerData::CodeBytes => TestRows::Bytes,
             IntegerData::PlusMinusOne
             | IntegerData::ZeroToFifteen
             | IntegerData::MinusThreeToThree => TestRows::Halves,
@@ -230,6 +234,61 @@ impl BitCodeReader for SignRowsReader<'_> {
     }
 }
 
+/// Rows of 0..=255 as scalar codes that score as `form` scores the rows: a byte per component,
+/// zero-padded to 16 as scalar quantization pads, with the offsets and the score constants
+/// that make `multiplier * dot + (offset_a - shift) + offset_b` the form's score.
+pub(crate) struct ByteRowsReader<'a> {
+    pub rows: &'a [Vec<f32>],
+    pub form: F32ScoreForm,
+}
+
+impl ByteCodeReader for ByteRowsReader<'_> {
+    fn dim(&self) -> usize {
+        self.rows[0].len().next_multiple_of(16)
+    }
+
+    fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn score(&self) -> ByteCodeScore {
+        match self.form.metric {
+            F32Metric::Dot => ByteCodeScore {
+                multiplier: 1.0,
+                shift: -self.form.offset,
+            },
+            F32Metric::Euclid => ByteCodeScore {
+                multiplier: 2.0,
+                shift: 0.0,
+            },
+            F32Metric::CosineInvNorms => panic!("scalar codes have no product of values"),
+        }
+    }
+
+    fn for_each_in_batch(
+        &self,
+        ids: &[PointOffsetType],
+        f: &mut dyn FnMut(usize, &[u8], f32),
+    ) -> OperationResult<()> {
+        // In reverse, as a reader may deliver in any order
+        for (i, &id) in ids.iter().enumerate().rev() {
+            let row = &self.rows[id as usize];
+            let mut code = vec![0u8; self.dim()];
+            for (byte, &value) in std::iter::zip(&mut code, row) {
+                assert!(value == f32::from(value as u8), "a byte row holds 0..=255");
+                *byte = value as u8;
+            }
+            let offset = match self.form.metric {
+                F32Metric::Dot => 0.0,
+                F32Metric::Euclid => -self.form.vector_value(row),
+                F32Metric::CosineInvNorms => panic!("scalar codes have no product of values"),
+            };
+            f(i, &code, offset);
+        }
+        Ok(())
+    }
+}
+
 /// How the rows of a test are uploaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TestRows {
@@ -237,6 +296,8 @@ pub(crate) enum TestRows {
     Halves,
     /// Rows of ±1 as binary codes, see [`SignRowsReader`].
     Bits,
+    /// Rows of 0..=255 as scalar codes, see [`ByteRowsReader`].
+    Bytes,
 }
 
 /// The rows uploaded by the code of `GpuBuildVectors::new`.
@@ -255,10 +316,15 @@ pub(crate) fn vectors_from_test_rows(
     form: F32ScoreForm,
     limits: VramLimits,
 ) -> GpuBuildVectors {
-    let (halves, signs) = (RowsReader(rows), SignRowsReader(rows));
+    let (halves, signs, bytes) = (
+        RowsReader(rows),
+        SignRowsReader(rows),
+        ByteRowsReader { rows, form },
+    );
     let reader = match kind {
         TestRows::Halves => RowReader::Halves(&halves),
         TestRows::Bits => RowReader::Bits(&signs),
+        TestRows::Bytes => RowReader::Bytes(&bytes),
     };
     GpuBuildVectors::from_rows(
         reader,
@@ -280,8 +346,20 @@ pub(crate) fn unlimited() -> VramLimits {
     }
 }
 
-/// The padded row of vector `id` and its value.
+/// The padded row of vector `id` as half floats, and its value.
 pub(crate) fn download_row(vectors: &GpuBuildVectors, id: usize) -> (Vec<f32>, f32) {
+    let (bytes, value) = download_row_bytes(vectors, id);
+    let row = bytes
+        .as_chunks::<{ size_of::<u16>() }>()
+        .0
+        .iter()
+        .map(|&bits| half::f16::from_bits(u16::from_ne_bytes(bits)).to_f32())
+        .collect();
+    (row, value)
+}
+
+/// The bytes of the padded row of vector `id`, and its value.
+pub(crate) fn download_row_bytes(vectors: &GpuBuildVectors, id: usize) -> (Vec<u8>, f32) {
     let device = vectors.device().clone();
     let row_bytes = vectors.row_bytes();
     let buffer = id / vectors.rows_per_buffer();
@@ -321,12 +399,7 @@ pub(crate) fn download_row(vectors: &GpuBuildVectors, id: usize) -> (Vec<f32>, f
         .unwrap();
     context.run().unwrap();
     context.wait_finish(GPU_TIMEOUT).unwrap();
-    let row = rows_out
-        .download_vec::<u16>(0, vectors.format().elements())
-        .unwrap()
-        .into_iter()
-        .map(|bits| half::f16::from_bits(bits).to_f32())
-        .collect();
+    let row = rows_out.download_vec::<u8>(0, row_bytes).unwrap();
     let value = value_out.download_vec::<f32>(0, 1).unwrap()[0];
     (row, value)
 }

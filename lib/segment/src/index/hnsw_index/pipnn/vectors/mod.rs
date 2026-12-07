@@ -7,6 +7,8 @@
 
 #[cfg(feature = "gpu")]
 mod bit_codes;
+#[cfg(feature = "gpu")]
+mod byte_codes;
 mod original;
 mod pair_scorer;
 mod quantized;
@@ -17,6 +19,8 @@ pub(crate) mod test_fixture;
 
 #[cfg(feature = "gpu")]
 pub use bit_codes::BitCodeReader;
+#[cfg(feature = "gpu")]
+pub use byte_codes::{ByteCodeReader, ByteCodeScore};
 use common::types::PointOffsetType;
 use quantization::DuplicateKey;
 #[cfg(feature = "gpu")]
@@ -75,6 +79,17 @@ impl<'a> IndexBuildVectors<'a> {
         match self {
             Self::Original(_) => None,
             Self::Quantized(quantized) => bit_codes::bit_code_reader(quantized),
+        }
+    }
+
+    /// Reads the vectors as scalar codes. `None` unless they are scalar quantization, whose
+    /// score is made of the dot product of the bytes of two codes (but for Manhattan, which
+    /// has no [`F32ScoreForm`] either).
+    #[cfg(feature = "gpu")]
+    pub fn byte_code_reader(self) -> Option<Box<dyn ByteCodeReader + 'a>> {
+        match self {
+            Self::Original(_) => None,
+            Self::Quantized(quantized) => byte_codes::byte_code_reader(quantized),
         }
     }
 }

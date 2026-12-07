@@ -39,8 +39,9 @@ pub(crate) enum Multiply {
     /// Fused multiply-adds per invocation, on floats staged through shared memory
     /// (`pipnn_tile.comp`): every device, and the CPU's order of additions.
     Staged,
-    /// Cooperative matrices of half floats accumulated in f32, on the device's matrix hardware
-    /// (`pipnn_tile_coop.comp`).
+    /// Cooperative matrices on the device's matrix hardware (`pipnn_tile_coop.comp`): of half
+    /// floats accumulated in f32, or of the bytes of scalar codes accumulated in 32-bit
+    /// integers, exactly.
     Cooperative(Grid),
 }
 
@@ -91,9 +92,10 @@ impl TileSize {
 }
 
 impl Tile {
-    /// The largest tile the device multiplies on its matrix hardware (16 × 16 cooperative
-    /// matrices of half floats into f32) for rows of half floats, otherwise the largest it
-    /// multiplies staged: there is no matrix hardware for counting bits. `None`
+    /// The largest tile the device multiplies on its matrix hardware (cooperative matrices of
+    /// half floats into f32 for rows of half floats, of bytes into 32-bit integers for rows
+    /// of scalar codes), otherwise the largest it multiplies staged: there is no matrix
+    /// hardware for counting bits. `None`
     /// if no tile's shared memory fits maxComputeSharedMemorySize or the device allows fewer
     /// than WORKGROUP invocations (maxComputeWorkGroupInvocations, maxComputeWorkGroupSize[0],
     /// and where `lib/gpu` requires a subgroup size, maxComputeWorkgroupSubgroups subgroups of
@@ -101,8 +103,9 @@ impl Tile {
     #[must_use]
     pub fn for_device(device: &gpu::Device, format: RowFormat) -> Option<Tile> {
         let fitting = |tile: &Tile| tile.fits_device(device, MAX_GPU_K);
-        let halves = match format {
-            RowFormat::Halves { dim: _ } => true,
+        let matrix_hardware = match format {
+            RowFormat::Halves { dim: _ } => device.has_cooperative_matrix_f16(),
+            RowFormat::Bytes { dim: _, score: _ } => device.has_cooperative_matrix_u8(),
             RowFormat::Bits {
                 bits: _,
                 code_bytes: _,
@@ -110,7 +113,7 @@ impl Tile {
         };
         let cooperative = TileSize::LARGEST_FIRST
             .into_iter()
-            .filter(|_| halves && device.has_cooperative_matrix_f16())
+            .filter(|_| matrix_hardware)
             .filter_map(|size| {
                 let multiply = Multiply::Cooperative(size.grid(device.subgroup_size())?);
                 Some(Tile { size, multiply })
@@ -388,8 +391,9 @@ pub(super) struct KernelParameters {
 
 impl KernelParameters {
     /// What every PiPNN kernel shares: the defines WORKGROUP, PADDED_DIM, STAGE_FLOATS,
-    /// ROWS_PER_BUFFER, NO_PICK, SCORE_OFFSET, the metric, and for rows of binary codes
-    /// ELEM_BITS and CODE_BITS; the includes `pipnn_common.comp`,
+    /// ROWS_PER_BUFFER, NO_PICK, SCORE_OFFSET, the metric, for rows of binary codes
+    /// ELEM_BITS and CODE_BITS, and for rows of scalar codes ELEM_BYTES, CODE_MULTIPLIER and
+    /// CODE_SHIFT; the includes `pipnn_common.comp`,
     /// and `pipnn_vectors.comp` with the vector buffers bound from `first_vector_binding` on.
     pub(super) fn shared(
         vectors: &GpuBuildVectors,
@@ -435,6 +439,14 @@ impl KernelParameters {
                 code_bytes: _,
             } => {
                 parameters.define("ELEM_BITS", 1).define("CODE_BITS", bits);
+            }
+            RowFormat::Bytes { dim: _, score } => {
+                // The exact bits of both
+                let bits = |value: f32| format!("uintBitsToFloat({:#010x}u)", value.to_bits());
+                parameters
+                    .define("ELEM_BYTES", 1)
+                    .define("CODE_MULTIPLIER", bits(score.multiplier))
+                    .define("CODE_SHIFT", bits(score.shift));
             }
         }
         Ok(parameters)

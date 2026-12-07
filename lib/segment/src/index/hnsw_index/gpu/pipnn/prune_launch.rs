@@ -521,8 +521,8 @@ mod tests {
     };
     use crate::index::hnsw_index::gpu::pipnn::rows::RowReader;
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        CandidateScores, IntegerData, PRUNE_POINTS, SignRowsReader, TestRows, candidate_lists, dot,
-        unlimited, vectors_from_test_rows,
+        ByteRowsReader, CandidateScores, IntegerData, PRUNE_POINTS, SignRowsReader, TestRows,
+        candidate_lists, dot, unlimited, vectors_from_test_rows,
     };
     use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VramLimits};
     use crate::index::hnsw_index::pipnn::prune_backend::{PruneBatch, heuristic_links};
@@ -651,6 +651,25 @@ mod tests {
         CandidateScores::Real,
         Some(500)
     )]
+    #[case::scalar_codes(
+        F32Metric::Dot,
+        IntegerData::CodeBytes,
+        37,
+        64,
+        32,
+        CandidateScores::Real,
+        None
+    )]
+    // More than one stage of words, over 4 vector buffers
+    #[case::scalar_codes_split_buffers(
+        F32Metric::Euclid,
+        IntegerData::CodeBytes,
+        300,
+        48,
+        16,
+        CandidateScores::Real,
+        Some(500)
+    )]
     #[case::cosine_u8_like(
         F32Metric::CosineInvNorms,
         IntegerData::ZeroToFifteen,
@@ -745,6 +764,10 @@ mod tests {
         let row_bytes = match data.test_rows() {
             TestRows::Halves => GpuBuildVectors::row_bytes_of_dim(dim),
             TestRows::Bits => RowReader::Bits(&SignRowsReader(&rows)).format().row_bytes(),
+            TestRows::Bytes => {
+                let reader = ByteRowsReader { rows: &rows, form };
+                RowReader::Bytes(&reader).format().row_bytes()
+            }
         };
         let limits = match max_buffer_rows {
             Some(buffer_rows) => VramLimits {

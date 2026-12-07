@@ -1,6 +1,6 @@
 //! Every vector of a build, uploaded once to VRAM as zero-padded rows, plus a per-vector value.
 //!
-//! The rows are binary codes where the source has them, otherwise half floats, see
+//! The rows are binary or scalar codes where the source has them, otherwise half floats, see
 //! [`RowFormat`].
 
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use crate::common::operation_error::{
 use crate::index::hnsw_index::gpu::gpu_vector_storage::UPLOAD_CHUNK_SIZE;
 use crate::index::hnsw_index::gpu::{GPU_TIMEOUT, get_gpu_builds_per_device};
 use crate::index::hnsw_index::pipnn::vectors::{
-    BitCodeReader, F32ScoreForm, F32VectorReader, IndexBuildVectors,
+    BitCodeReader, ByteCodeReader, F32ScoreForm, F32VectorReader, IndexBuildVectors,
 };
 
 /// Elements per stage of the tile kernel: rows are zero-padded to a multiple of it.
@@ -121,6 +121,10 @@ impl GpuBuildVectors {
         };
         if let Some(reader) = source.bit_code_reader() {
             let rows = RowReader::Bits(&*reader);
+            return Self::from_rows(rows, form, device, limits, reserve_bytes, stopped);
+        }
+        if let Some(reader) = source.byte_code_reader() {
+            let rows = RowReader::Bytes(&*reader);
             return Self::from_rows(rows, form, device, limits, reserve_bytes, stopped);
         }
         let Some(reader) = source.f32_reader() else {
@@ -343,6 +347,11 @@ impl GpuBuildVectors {
                     rows_staging.upload(block.as_slice(), at)?;
                     values
                 }
+                RowReader::Bytes(reader) => {
+                    let (block, values) = self.byte_rows(reader, &ids)?;
+                    rows_staging.upload(block.as_slice(), at)?;
+                    values
+                }
             };
             values_staging.upload(values.as_bytes(), start * size_of::<f32>())?;
             Ok(())
@@ -422,6 +431,38 @@ impl GpuBuildVectors {
         Ok((block, vec![0.0f32; ids.len()]))
     }
 
+    /// The rows of `ids` as scalar codes, and their values: the offsets the codes are stored
+    /// with.
+    fn byte_rows(
+        &self,
+        reader: &dyn ByteCodeReader,
+        ids: &[PointOffsetType],
+    ) -> Result<(Vec<u8>, Vec<f32>), UploadFailure> {
+        let dim = reader.dim();
+        let row_bytes = self.row_bytes();
+        let mut block = vec![0u8; ids.len() * row_bytes];
+        let mut values = vec![0.0f32; ids.len()];
+        let mut wrong_size = false;
+        // A row the reader skips would stay zero
+        let mut delivered = 0;
+        reader.for_each_in_batch(ids, &mut |i, code, offset| {
+            delivered += 1;
+            if code.len() == dim && dim <= row_bytes {
+                block[i * row_bytes..][..dim].copy_from_slice(code);
+                values[i] = offset;
+            } else {
+                wrong_size = true;
+            }
+        })?;
+        if wrong_size {
+            return Err(UploadFailure::Operation(OperationError::service_error(
+                "a code's size differs from the reader's",
+            )));
+        }
+        Self::check_delivered(delivered, ids.len())?;
+        Ok((block, values))
+    }
+
     fn check_delivered(delivered: usize, rows: usize) -> Result<(), UploadFailure> {
         if delivered == rows {
             Ok(())
@@ -473,7 +514,8 @@ impl GpuBuildVectors {
         &self.buffers
     }
 
-    /// One f32 per vector (0.0 for Dot).
+    /// One f32 per vector: what its score form takes (0.0 for Dot), or for scalar codes the
+    /// offset of the code.
     pub fn values(&self) -> &Arc<gpu::Buffer> {
         &self.values
     }
@@ -500,7 +542,7 @@ mod tests {
     use super::*;
     use crate::data_types::vectors::VectorRef;
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        download_row, stored, test_device, unlimited, vectors_from_rows,
+        download_row, download_row_bytes, stored, test_device, unlimited, vectors_from_rows,
     };
     use crate::index::hnsw_index::pipnn::vectors::F32Metric;
     use crate::types::{Distance, QuantizationConfig, ScalarQuantizationConfig};
@@ -555,28 +597,9 @@ mod tests {
     #[rstest]
     #[case::f32_euclid(Kind::F32Euclid, 37)]
     #[case::u8_cosine(Kind::U8Cosine, 1)]
-    #[case::sq_dot(Kind::ScalarDot, 100)]
     fn uploads_rows_as_the_reader_reads_them(#[case] kind: Kind, #[case] stored_dim: usize) {
         let storage = storage_of(&kind, stored_dim);
-        let dir = tempfile::tempdir().unwrap();
-        let quantized = match kind {
-            Kind::ScalarDot => Some(
-                QuantizedVectors::create(
-                    &storage,
-                    &scalar_config(),
-                    QuantizedVectorsStorageType::Immutable,
-                    dir.path(),
-                    1,
-                    &AtomicBool::new(false),
-                )
-                .unwrap(),
-            ),
-            Kind::F32Euclid | Kind::U8Cosine => None,
-        };
-        let source = match &quantized {
-            Some(quantized) => IndexBuildVectors::Quantized(quantized),
-            None => IndexBuildVectors::Original(&storage),
-        };
+        let source = IndexBuildVectors::Original(&storage);
 
         let vectors = GpuBuildVectors::new(
             source,
@@ -590,9 +613,8 @@ mod tests {
         assert_eq!(vectors.count(), POINTS);
 
         let reader = source.f32_reader().unwrap();
-        // The scalar quantizer's vectors are longer than the stored ones.
         let dim = reader.dim();
-        assert!(dim >= stored_dim);
+        assert_eq!(dim, stored_dim);
         assert_eq!(
             vectors.format().elements(),
             dim.next_multiple_of(STAGE_FLOATS)
@@ -610,6 +632,61 @@ mod tests {
             assert_eq!(&row[..dim], want.as_slice(), "row {id}");
             assert!(row[dim..].iter().all(|&x| x == 0.0), "padding of row {id}");
             assert_eq!(value, form.vector_value(&want), "value {id}");
+        }
+    }
+
+    /// Scalar quantization is uploaded as its codes, padding included, with the offset of
+    /// each code as its value.
+    #[test]
+    fn uploads_scalar_codes_as_they_are_stored() {
+        let stored_dim = 100;
+        let storage = storage_of(&Kind::ScalarDot, stored_dim);
+        let dir = tempfile::tempdir().unwrap();
+        let quantized = QuantizedVectors::create(
+            &storage,
+            &scalar_config(),
+            QuantizedVectorsStorageType::Immutable,
+            dir.path(),
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let source = IndexBuildVectors::Quantized(&quantized);
+
+        let vectors = GpuBuildVectors::new(
+            source,
+            test_device(),
+            unlimited(),
+            0,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .expect("the vectors fit");
+        assert_eq!(vectors.count(), POINTS);
+
+        let reader = source.byte_code_reader().unwrap();
+        // The quantizer pads its codes
+        let dim = reader.dim();
+        assert!(dim >= stored_dim);
+        assert_eq!(
+            vectors.format(),
+            RowFormat::Bytes {
+                dim,
+                score: reader.score(),
+            },
+        );
+        let ids: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();
+        let mut expected = vec![(Vec::new(), 0.0); POINTS];
+        reader
+            .for_each_in_batch(&ids, &mut |i, code, offset| {
+                expected[i] = (code.to_vec(), offset);
+            })
+            .unwrap();
+        for (id, (code, offset)) in expected.iter().enumerate() {
+            let (row, value) = download_row_bytes(&vectors, id);
+            assert_eq!(&row[..dim], code.as_slice(), "row {id}");
+            assert!(row[dim..].iter().all(|&x| x == 0), "padding of row {id}");
+            assert_eq!(value, *offset, "value {id}");
         }
     }
 

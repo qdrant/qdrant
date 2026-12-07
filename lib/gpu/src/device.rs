@@ -88,6 +88,10 @@ pub struct Device {
     /// Whether the cooperative matrices include the product of two 16 x 16 matrices of half
     /// floats accumulated in f32, per subgroup.
     has_cooperative_matrix_f16: bool,
+
+    /// Whether the cooperative matrices include the product of a 16 x 32 matrix of bytes by
+    /// a 32 x 16 one into a 16 x 16 one of 32-bit unsigned integers, within a subgroup.
+    has_cooperative_matrix_u8: bool,
 }
 
 // GPU execution queue.
@@ -241,27 +245,46 @@ impl Device {
         physical_device_features_1_2 = physical_device_features_1_2
             .vulkan_memory_model(has_cooperative_matrix)
             .vulkan_memory_model_device_scope(has_cooperative_matrix);
-        let has_cooperative_matrix_f16 = has_cooperative_matrix && {
+        let (has_cooperative_matrix_f16, has_cooperative_matrix_u8) = if has_cooperative_matrix {
             let loader = ash::khr::cooperative_matrix::Instance::new(
                 instance.entry(),
                 instance.vk_instance(),
             );
-            let properties = unsafe {
+            let shapes = unsafe {
                 loader.get_physical_device_cooperative_matrix_properties(
                     vk_physical_device.vk_physical_device,
                 )?
             };
-            properties.iter().any(|shape| {
-                shape.m_size == 16
-                    && shape.n_size == 16
-                    && shape.k_size == 16
-                    && shape.a_type == vk::ComponentTypeKHR::FLOAT16
-                    && shape.b_type == vk::ComponentTypeKHR::FLOAT16
-                    && shape.c_type == vk::ComponentTypeKHR::FLOAT32
-                    && shape.result_type == vk::ComponentTypeKHR::FLOAT32
-                    && shape.scope == vk::ScopeKHR::SUBGROUP
-            })
+            // A subgroup's product of a 16 x k matrix of `operand` by a k x 16 one into a
+            // 16 x 16 matrix of `result`.
+            let has_product = |k_size, operand, result| {
+                shapes.iter().any(|shape| {
+                    shape.m_size == 16
+                        && shape.n_size == 16
+                        && shape.k_size == k_size
+                        && shape.a_type == operand
+                        && shape.b_type == operand
+                        && shape.c_type == result
+                        && shape.result_type == result
+                        && shape.scope == vk::ScopeKHR::SUBGROUP
+                })
+            };
+            (
+                has_product(
+                    16,
+                    vk::ComponentTypeKHR::FLOAT16,
+                    vk::ComponentTypeKHR::FLOAT32,
+                ),
+                has_product(
+                    32,
+                    vk::ComponentTypeKHR::UINT8,
+                    vk::ComponentTypeKHR::UINT32,
+                ),
+            )
+        } else {
+            (false, false)
         };
+
         let mut cooperative_matrix_features =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         if has_cooperative_matrix {
@@ -472,6 +495,7 @@ impl Device {
             has_half_precision,
             has_cooperative_matrix,
             has_cooperative_matrix_f16,
+            has_cooperative_matrix_u8,
         }))
     }
 
@@ -596,6 +620,12 @@ impl Device {
     /// f32 one: the shape NVIDIA and AMD matrix hardware share.
     pub fn has_cooperative_matrix_f16(&self) -> bool {
         self.has_cooperative_matrix_f16
+    }
+
+    /// Whether a subgroup multiplies a 16 x 32 cooperative matrix of bytes by a 32 x 16 one
+    /// into a 16 x 16 one of 32-bit unsigned integers, exactly.
+    pub fn has_cooperative_matrix_u8(&self) -> bool {
+        self.has_cooperative_matrix_u8
     }
 
     pub fn compute_queue(&self) -> &Queue {

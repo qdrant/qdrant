@@ -3,13 +3,15 @@
 // columns of one job, read from the slab as half floats. The subgroups of the workgroup
 // (SUBGROUP invocations each) split the tile into a grid of GRID_ROWS x GRID_COLS parts; each
 // multiplies its part as 16 x 16 cooperative matrices, 16 half floats of every row and column
-// at a time, accumulated in f32, and stores the dot products in shared memory. The scan then
+// at a time, accumulated in f32, and stores the dot products in shared memory. With
+// ELEM_BYTES the rows are scalar codes, read as bytes, 32 of every row and column at a time,
+// accumulated in 32-bit unsigned integers: exact, see pipnn_common.comp. The scan then
 // runs as in `pipnn_tile.comp`: the dot products are combined into scores (`combine`), and
 // WORKGROUP / TR invocations per row, each a share of the tile's columns, keep the top-k,
 // merged at the end into the partial list of (row, column tile).
 //
-// The order of the additions is the hardware's, so the scores can differ from the CPU's in
-// their last bits.
+// The order of the additions of floats is the hardware's, so their scores can differ from the
+// CPU's in their last bits.
 //
 // A part reads whole 16 x 16 blocks, so up to TR - 1 rows and TC - 1 columns past the job's
 // last: the rows of the next job, or the padding the slab ends with (`SLAB_PAD_ROWS`). Their
@@ -24,8 +26,22 @@
 #if GRID_ROWS * GRID_COLS * SUBGROUP != WORKGROUP
 #error "the parts of the grid are the subgroups of the workgroup"
 #endif
-#if TR % (GRID_ROWS * 16) != 0 || TC % (GRID_COLS * 16) != 0 || PADDED_DIM % 16 != 0
-#error "the tile does not divide into parts of whole 16 x 16 matrices"
+#ifdef ELEM_BITS
+#error "no matrix product counts bits"
+#endif
+// The element of a row, the accumulator of its products, and how many elements a product
+// takes of every row and column: its depth.
+#ifdef ELEM_BYTES
+#define COOP_ELEM uint8_t
+#define COOP_ACC uint
+#define COOP_DEPTH 32
+#else
+#define COOP_ELEM float16_t
+#define COOP_ACC float
+#define COOP_DEPTH 16
+#endif
+#if TR % (GRID_ROWS * 16) != 0 || TC % (GRID_COLS * 16) != 0 || PADDED_DIM % COOP_DEPTH != 0
+#error "the tile does not divide into parts of whole matrices"
 #endif
 #if WORKGROUP % TR != 0 || TC % (WORKGROUP / TR) != 0 || TC > WORKGROUP || KTOP > TC
 #error "the tile does not divide into the scan"
@@ -39,7 +55,7 @@
 layout(local_size_x = WORKGROUP) in;
 
 layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
-    float16_t data[];
+    COOP_ELEM data[];
 } slab;
 
 layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
@@ -59,8 +75,8 @@ layout(set = 0, binding = BINDING_PARTIAL_COLS) writeonly restrict buffer Partia
     uint data[];
 } partialCols;
 
-// Rows, columns, and depth of a cooperative matrix
-const uint LM = 16;
+// Rows and columns of a product, and its depth
+const uint LM = 16, LK = COOP_DEPTH;
 // Rows and columns of a part, and its matrices
 const uint SR = TR / GRID_ROWS, SC = TC / GRID_COLS;
 const uint CR = SR / LM, CC = SC / LM;
@@ -68,8 +84,16 @@ const uint CR = SR / LM, CC = SC / LM;
 const uint PARTS = WORKGROUP / TR;
 const uint SCOLS = TC / PARTS;
 
-// The dot products of the tile, then the scores of the lists of the final merge
-shared float dots[TR * TC];
+// The dot products of the tile, then the scores of the lists of the final merge (as their
+// bits, where the dot products are integers)
+shared COOP_ACC dots[TR * TC];
+#ifdef ELEM_BYTES
+#define LIST_SCORE_PUT(score) floatBitsToUint(score)
+#define LIST_SCORE_GET(word) uintBitsToFloat(word)
+#else
+#define LIST_SCORE_PUT(score) (score)
+#define LIST_SCORE_GET(word) (word)
+#endif
 shared float colValues[TC];
 shared uint listCols[TR * KTOP];
 
@@ -90,17 +114,17 @@ void main() {
     uint partRow = (gl_SubgroupID / GRID_COLS) * SR, partCol = (gl_SubgroupID % GRID_COLS) * SC;
     uint rowAt = (job.slabRow + rt * TR + partRow) * PADDED_DIM;
     uint colAt = (job.slabCol + ct * TC + partCol) * PADDED_DIM;
-    coopmat<float, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator> acc[CR][CC];
+    coopmat<COOP_ACC, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator> acc[CR][CC];
     [[unroll]] for (uint i = 0; i < CR; i++)
         [[unroll]] for (uint j = 0; j < CC; j++)
-            acc[i][j] = coopmat<float, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator>(0.0);
-    for (uint k = 0; k < PADDED_DIM; k += LM) {
-        coopmat<float16_t, gl_ScopeSubgroup, LM, LM, gl_MatrixUseA> a[CR];
+            acc[i][j] = coopmat<COOP_ACC, gl_ScopeSubgroup, LM, LM, gl_MatrixUseAccumulator>(COOP_ACC(0));
+    for (uint k = 0; k < PADDED_DIM; k += LK) {
+        coopmat<COOP_ELEM, gl_ScopeSubgroup, LM, LK, gl_MatrixUseA> a[CR];
         [[unroll]] for (uint i = 0; i < CR; i++)
             coopMatLoad(a[i], slab.data, rowAt + i * LM * PADDED_DIM + k, PADDED_DIM, gl_CooperativeMatrixLayoutRowMajor);
         [[unroll]] for (uint j = 0; j < CC; j++) {
-            // A column of the matrix is 16 half floats of one slab row
-            coopmat<float16_t, gl_ScopeSubgroup, LM, LM, gl_MatrixUseB> b;
+            // A column of the matrix is LK elements of one slab row
+            coopmat<COOP_ELEM, gl_ScopeSubgroup, LK, LM, gl_MatrixUseB> b;
             coopMatLoad(b, slab.data, colAt + j * LM * PADDED_DIM + k, PADDED_DIM, gl_CooperativeMatrixLayoutColumnMajor);
             [[unroll]] for (uint i = 0; i < CR; i++)
                 acc[i][j] = coopMatMulAdd(a[i], b, acc[i][j]);
@@ -124,7 +148,7 @@ void main() {
         for (uint c = c0; c < c0 + SCOLS; c++) {
             uint col = ct * TC + c;
             if (col >= L) break;
-            float s = combine(dots[srow * TC + c], va, colValues[c]);
+            float s = combine(float(dots[srow * TC + c]), va, colValues[c]);
             if (is_nan_bits(floatBitsToUint(s)) || (job.skipSelf != 0 && col == row)) continue;
             TOPK_INSERT(bs, bc, s, col)
         }
@@ -134,14 +158,14 @@ void main() {
     for (uint p = 1; p < PARTS; p++) {
         if (part == p)
             [[unroll]] for (uint q = 0; q < KTOP; q++) {
-                dots[srow * KTOP + q] = bs[q];
+                dots[srow * KTOP + q] = LIST_SCORE_PUT(bs[q]);
                 listCols[srow * KTOP + q] = bc[q];
             }
         barrier();
         if (part == 0)
             [[unroll]] for (uint q = 0; q < KTOP; q++) {
                 uint c = listCols[srow * KTOP + q];
-                if (c != NO_PICK) TOPK_INSERT(bs, bc, dots[srow * KTOP + q], c)
+                if (c != NO_PICK) TOPK_INSERT(bs, bc, LIST_SCORE_GET(dots[srow * KTOP + q]), c)
             }
         barrier();
     }

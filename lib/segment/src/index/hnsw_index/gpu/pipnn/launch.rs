@@ -515,6 +515,9 @@ mod tests {
         PlusMinusOne,
         /// ±1 uploaded as binary codes, as binary quantization is.
         SignBits,
+        /// 0..=127 uploaded as scalar codes, as scalar quantization is: integer dot
+        /// products, exact in f32 at the dims of the tests.
+        CodeBytes,
         /// Small non-negative integers, standing in for u8: exact dot products, and the
         /// same two products with the inverse norms on both sides, so exact scores.
         SmallIntegers,
@@ -531,6 +534,7 @@ mod tests {
                             Data::PlusMinusOne | Data::SignBits => {
                                 (rng.random_range(0..2) * 2 - 1) as f32
                             }
+                            Data::CodeBytes => rng.random_range(0..=127) as f32,
                             Data::SmallIntegers => rng.random_range(0..=15) as f32,
                             Data::Normal => stored(rng.sample(StandardNormal)),
                         })
@@ -543,7 +547,7 @@ mod tests {
         /// only scores within the tolerance.
         fn exact(self) -> bool {
             match self {
-                Data::PlusMinusOne | Data::SignBits | Data::SmallIntegers => true,
+                Data::PlusMinusOne | Data::SignBits | Data::CodeBytes | Data::SmallIntegers => true,
                 Data::Normal => false,
             }
         }
@@ -551,6 +555,7 @@ mod tests {
         fn test_rows(self) -> TestRows {
             match self {
                 Data::SignBits => TestRows::Bits,
+                Data::CodeBytes => TestRows::Bytes,
                 Data::PlusMinusOne | Data::SmallIntegers | Data::Normal => TestRows::Halves,
             }
         }
@@ -698,12 +703,12 @@ mod tests {
                     |c| score(rows, &values, form, row, cols[c as usize]),
                     |score| tolerance(form, values[row as usize], max_col_value, score),
                 );
-                // The matrix hardware adds in its own order, and not always exactly.
-                let staged = match launcher.kernels.tile().multiply() {
-                    Multiply::Staged => true,
-                    Multiply::Cooperative(_) => false,
+                // The matrix hardware adds floats in its own order, and not always exactly.
+                let exact_sums = match (launcher.kernels.tile().multiply(), data.test_rows()) {
+                    (Multiply::Staged, _) | (Multiply::Cooperative(_), TestRows::Bytes) => true,
+                    (Multiply::Cooperative(_), TestRows::Halves | TestRows::Bits) => false,
                 };
-                if data.exact() && staged {
+                if data.exact() && exact_sums {
                     assert_eq!(got_row, want_row, "job {j}, row {r}");
                 }
             }
@@ -766,6 +771,17 @@ mod tests {
     #[case::bits_300(F32Metric::Dot, Data::SignBits, 300, 1, TestTile::Device)]
     #[case::bits_1100(F32Metric::Dot, Data::SignBits, 1100, 10, TestTile::Device)]
     #[case::bits_600_small_tile(F32Metric::Dot, Data::SignBits, 600, 4, TestTile::Small)]
+    #[case::bytes_1(F32Metric::Dot, Data::CodeBytes, 1, 10, TestTile::Device)]
+    #[case::bytes_37(F32Metric::Dot, Data::CodeBytes, 37, 16, TestTile::Device)]
+    #[case::bytes_300(F32Metric::Dot, Data::CodeBytes, 300, 1, TestTile::Device)]
+    #[case::bytes_euclid_300(F32Metric::Euclid, Data::CodeBytes, 300, 10, TestTile::Device)]
+    #[case::bytes_euclid_100_small_tile(
+        F32Metric::Euclid,
+        Data::CodeBytes,
+        100,
+        4,
+        TestTile::Small
+    )]
     fn launch_matches_brute_force(
         #[case] metric: F32Metric,
         #[case] data: Data,

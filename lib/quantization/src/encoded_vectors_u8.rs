@@ -728,6 +728,16 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         (f32::from_ne_bytes(*offset), &code[..actual_dim])
     }
 
+    /// The stored offset of an encoded vector and its codes, padding included: what
+    /// [`EncodedVectors::score_internal`] combines the dot product of two codes with.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data` is shorter than an encoded vector.
+    pub fn offset_and_code<'d>(&self, data: &'d [u8]) -> (f32, &'d [u8]) {
+        Self::parse_vec_data(data, self.metadata.actual_dim())
+    }
+
     pub fn get_quantized_vector(&self, i: PointOffsetType) -> Cow<'_, [u8]> {
         self.encoded_vectors.get_vector_data(i)
     }

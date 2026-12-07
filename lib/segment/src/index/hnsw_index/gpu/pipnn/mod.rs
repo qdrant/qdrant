@@ -138,7 +138,7 @@ mod tests {
     use super::rows::RowFormat;
     use super::test_util::{test_device, unlimited};
     use super::{GpuScorer, new_gpu_matrix_scorer};
-    use crate::index::hnsw_index::pipnn::vectors::test_fixture::{Fixture, POINTS, binary};
+    use crate::index::hnsw_index::pipnn::vectors::test_fixture::{Fixture, POINTS, binary, scalar};
     use crate::types::{BinaryQuantizationEncoding, Distance};
     use crate::vector_storage::matrix_scorer::{MatrixCols, MatrixJob, MatrixScorer};
 
@@ -179,13 +179,34 @@ mod tests {
         #[values(Distance::Dot, Distance::Euclid, Distance::Manhattan)] distance: Distance,
     ) {
         let fixture = Fixture::new(&binary(encoding), distance, false);
-        let source = fixture.source();
-        let format = RowFormat::of(source).unwrap();
+        let format = RowFormat::of(fixture.source()).unwrap();
         assert!(
             matches!(format, RowFormat::Bits { .. }),
             "uploaded as {format:?}",
         );
+        assert_picks_of_the_cpu(&fixture);
+    }
 
+    /// Scalar quantization is uploaded as its codes, and the kernels multiply their bytes in
+    /// integers and combine the offsets as the CPU does: the same picks with the same scores,
+    /// ties included.
+    #[rstest]
+    fn scalar_codes_match_the_cpu(
+        #[values(Distance::Dot, Distance::Cosine, Distance::Euclid)] distance: Distance,
+    ) {
+        let fixture = Fixture::new(&scalar(), distance, false);
+        let format = RowFormat::of(fixture.source()).unwrap();
+        assert!(
+            matches!(format, RowFormat::Bytes { .. }),
+            "uploaded as {format:?}",
+        );
+        assert_picks_of_the_cpu(&fixture);
+    }
+
+    /// The GPU scorer of the fixture's vectors picks what their CPU scorer picks, with the
+    /// same scores.
+    fn assert_picks_of_the_cpu(fixture: &Fixture) {
+        let source = fixture.source();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
@@ -205,7 +226,7 @@ mod tests {
             stats,
         }) = gpu
         else {
-            panic!("the binary codes have a GPU scorer");
+            panic!("the codes have a GPU scorer");
         };
 
         let all: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();

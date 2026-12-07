@@ -18,22 +18,35 @@
 //
 // Defines: WORKGROUP, PADDED_DIM, STAGE_FLOATS, ROWS_PER_BUFFER, NO_PICK, one of METRIC_DOT /
 // METRIC_COSINE_INV_NORMS / METRIC_EUCLID, SCORE_OFFSET, ELEM_BITS and CODE_BITS for rows of
-// code bits (see below), and the binding of every buffer
+// code bits, ELEM_BYTES, CODE_MULTIPLIER and CODE_SHIFT for rows of code bytes (see below),
+// and the binding of every buffer
 // (BINDING_*); TR, TC, KTOP, SHARED_WORDS, JOB_WORDS for the scoring kernels; PIPNN_PRUNE,
 // SLOTS, SHARED_WORDS for the prune.
 
 #extension GL_EXT_control_flow_attributes : enable
 
 // Vectors are rows of PADDED_DIM elements, in the vector buffers and in the slab, read in
-// pieces of 8 bytes, a uvec2 each. The elements are half floats, four to a piece, or with
-// ELEM_BITS 32-bit words of code bits, two to a piece. The kernels stage a row STAGE_FLOATS
-// elements at a time, an element per 32-bit word of shared memory.
+// pieces of 8 bytes, a uvec2 each. The elements are half floats, four to a piece, with
+// ELEM_BITS 32-bit words of code bits, two to a piece, or with ELEM_BYTES code bytes, eight
+// to a piece. The kernels stage a row STAGE_FLOATS elements at a time, an element per 32-bit
+// word of shared memory.
 //
 // With ELEM_BITS the rows are binary codes of CODE_BITS bits, zero-padded, and the "dot
 // product" of two rows is that of their bits as signs, +1 for a set bit and -1 for a clear
 // one: CODE_BITS - 2 * (differing bits), exact in a float below 2^24 bits.
-#ifdef ELEM_BITS
+//
+// With ELEM_BYTES the rows are scalar codes, a byte per dimension, zero-padded. The kernels
+// stage the bytes as floats and multiply them as they multiply floats, but add the slices of
+// a dot product as integers, so it is exact below 2^16 dimensions and rounded to a float
+// once. `combine` makes the score of it with the offsets of the two codes as their values,
+// whatever the metric.
+#if defined(ELEM_BITS) && defined(ELEM_BYTES)
+#error "rows are code bits or code bytes"
+#endif
+#if defined(ELEM_BITS)
 const uint PIECE_ELEMS = 2;
+#elif defined(ELEM_BYTES)
+const uint PIECE_ELEMS = 8;
 #else
 const uint PIECE_ELEMS = 4;
 #endif
@@ -44,14 +57,34 @@ vec4 unpack_piece(uvec2 piece) {
     return vec4(unpackHalf2x16(piece.x), unpackHalf2x16(piece.y));
 }
 
+// The four bytes of a word as floats.
+vec4 unpack_bytes(uint word) {
+    return vec4((uvec4(word) >> uvec4(0, 8, 16, 24)) & 0xffu);
+}
+
 // Stages the elements of `piece` (zeros unless `ok`) into the shared words `sm`: element e of
 // the piece at `sm[base + (lq * PIECE_ELEMS + e) * stride + lr]`, floats as their bits.
-#ifdef ELEM_BITS
+#if defined(ELEM_BITS)
 #define STAGE_PIECE(base, stride, lq, lr, ok, piece)                      \
     {                                                                     \
         uvec2 stage_w = (ok) ? (piece) : uvec2(0);                        \
         sm[(base) + ((lq) * 2 + 0) * (stride) + (lr)] = stage_w.x;        \
         sm[(base) + ((lq) * 2 + 1) * (stride) + (lr)] = stage_w.y;        \
+    }
+#elif defined(ELEM_BYTES)
+#define STAGE_PIECE(base, stride, lq, lr, ok, piece)                                   \
+    {                                                                                  \
+        uvec2 stage_p = (ok) ? (piece) : uvec2(0);                                     \
+        uvec4 stage_lo = floatBitsToUint(unpack_bytes(stage_p.x));                     \
+        uvec4 stage_hi = floatBitsToUint(unpack_bytes(stage_p.y));                     \
+        sm[(base) + ((lq) * 8 + 0) * (stride) + (lr)] = stage_lo.x;                    \
+        sm[(base) + ((lq) * 8 + 1) * (stride) + (lr)] = stage_lo.y;                    \
+        sm[(base) + ((lq) * 8 + 2) * (stride) + (lr)] = stage_lo.z;                    \
+        sm[(base) + ((lq) * 8 + 3) * (stride) + (lr)] = stage_lo.w;                    \
+        sm[(base) + ((lq) * 8 + 4) * (stride) + (lr)] = stage_hi.x;                    \
+        sm[(base) + ((lq) * 8 + 5) * (stride) + (lr)] = stage_hi.y;                    \
+        sm[(base) + ((lq) * 8 + 6) * (stride) + (lr)] = stage_hi.z;                    \
+        sm[(base) + ((lq) * 8 + 7) * (stride) + (lr)] = stage_hi.w;                    \
     }
 #else
 #define STAGE_PIECE(base, stride, lq, lr, ok, piece)                                   \
@@ -138,7 +171,10 @@ bool is_nan_bits(uint score) {
 // The pair score of a dot product, as the CPU combines it (`F32ScoreForm::score`), in its
 // operation order.
 float combine(float dot, float value_a, float value_b) {
-#if defined(METRIC_DOT)
+#if defined(ELEM_BYTES)
+    // `EncodedVectorsU8::score_internal`
+    precise float score = CODE_MULTIPLIER * dot + (value_a - CODE_SHIFT) + value_b;
+#elif defined(METRIC_DOT)
     precise float score = dot + SCORE_OFFSET;
 #elif defined(METRIC_COSINE_INV_NORMS)
     precise float score = dot * value_a * value_b;
