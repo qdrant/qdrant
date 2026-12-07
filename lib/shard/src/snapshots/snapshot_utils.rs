@@ -111,8 +111,7 @@ impl SnapshotUtils {
             newest_clocks_path: from_newest_clocks_path,
             oldest_clocks_path: from_oldest_clocks_path,
             applied_seq_path: from_applied_seq_path,
-            // The recovery writes the shard's generations itself, from the snapshot's list
-            generations_path: _,
+            generations_path: from_generations_path,
         } = get_shard_data_files(snapshot_path);
 
         let ShardDataFiles {
@@ -122,7 +121,7 @@ impl SnapshotUtils {
             newest_clocks_path: to_newest_clocks_path,
             oldest_clocks_path: to_oldest_clocks_path,
             applied_seq_path: to_applied_seq_path,
-            generations_path: _,
+            generations_path: to_generations_path,
         } = get_shard_data_files(shard_path);
 
         merge_directories.push((from_segments_path, to_segments_path));
@@ -138,6 +137,15 @@ impl SnapshotUtils {
 
         if from_applied_seq_path.exists() {
             move_files.push((from_applied_seq_path, to_applied_seq_path));
+        }
+
+        // The recovered shard's generations, written when the snapshot was restored, see
+        // `SnapshotGenerations::restore`. Without them, from an older version, the shard must not
+        // keep its own: it starts a new generation when it's loaded.
+        if from_generations_path.exists() {
+            move_files.push((from_generations_path, to_generations_path));
+        } else if to_generations_path.exists() {
+            delete_files.push(to_generations_path);
         }
 
         SnapshotMergePlan {
@@ -166,6 +174,7 @@ mod tests {
     use segment::data_types::manifest::{FileVersion, SegmentManifest};
 
     use super::*;
+    use crate::files::generations_path;
 
     /// Merging a partial snapshot removes the local journal of a Gridstore tracker, as opening
     /// would replay it onto the tracker the snapshot replaces
@@ -199,5 +208,48 @@ mod tests {
             &manifest,
         );
         assert_eq!(plan.delete_files, [storage_dir.join("tracker_journal.dat")]);
+    }
+
+    /// The recovered shard takes the generations restored into the snapshot, or none if the
+    /// snapshot has none. It never keeps its own.
+    #[test]
+    fn test_partial_snapshot_merge_plan_replaces_generations() {
+        let shard_dir = tempfile::Builder::new().tempdir().unwrap();
+        let snapshot_dir = tempfile::Builder::new().tempdir().unwrap();
+        let manifest = SnapshotManifest::default();
+
+        let shard_generations = generations_path(shard_dir.path());
+        let snapshot_generations = generations_path(snapshot_dir.path());
+        fs::write(&shard_generations, "[]").unwrap();
+
+        let plan = SnapshotUtils::partial_snapshot_merge_plan(
+            shard_dir.path(),
+            &manifest,
+            snapshot_dir.path(),
+            &manifest,
+        );
+        assert_eq!(plan.delete_files, std::slice::from_ref(&shard_generations));
+        assert!(plan.move_files.is_empty());
+
+        // A shard without generations, such as an Edge shard, has nothing to delete
+        let edge_dir = tempfile::Builder::new().tempdir().unwrap();
+        let plan = SnapshotUtils::partial_snapshot_merge_plan(
+            edge_dir.path(),
+            &manifest,
+            snapshot_dir.path(),
+            &manifest,
+        );
+        assert!(plan.delete_files.is_empty());
+
+        fs::write(&snapshot_generations, "[]").unwrap();
+
+        let plan = SnapshotUtils::partial_snapshot_merge_plan(
+            shard_dir.path(),
+            &manifest,
+            snapshot_dir.path(),
+            &manifest,
+        );
+        assert!(plan.delete_files.is_empty());
+        assert_eq!(plan.move_files, [(snapshot_generations, shard_generations)]);
     }
 }

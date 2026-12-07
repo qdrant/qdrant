@@ -12,6 +12,9 @@ pub const OLDEST_CLOCKS_PATH: &str = "oldest_clocks.json";
 pub const APPLIED_SEQ_FILE: &str = "applied_seq.json";
 /// Generation history of the shard, see [`crate::generations::ShardGenerations`].
 pub const GENERATIONS_FILE: &str = "generations.json";
+/// Generations stored in a shard snapshot, see
+/// [`crate::generations::snapshot::SnapshotGenerations`]. Not part of the shard data.
+pub const SNAPSHOT_GENERATIONS_FILE: &str = "snapshot_generations.json";
 
 /// Shard represents all files, associated with a shard data (excluding configs)
 /// Useful to not forget some files, while making operations on shard data
@@ -61,6 +64,11 @@ pub fn applied_seq_path(shard_path: &Path) -> PathBuf {
 #[inline]
 pub fn generations_path(shard_path: &Path) -> PathBuf {
     shard_path.join(GENERATIONS_FILE)
+}
+
+#[inline]
+pub fn snapshot_generations_path(shard_path: &Path) -> PathBuf {
+    shard_path.join(SNAPSHOT_GENERATIONS_FILE)
 }
 
 #[inline]

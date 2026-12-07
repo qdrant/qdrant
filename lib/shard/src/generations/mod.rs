@@ -11,7 +11,7 @@
 //!
 //! - A new, empty shard starts with one generation at version 0.
 //! - Any snapshot recovery copies the source's list and adds a new generation, starting at the
-//!   recovered version, see [`ShardGenerations::recovered`].
+//!   recovered version, see [`ShardGenerations::recovered`] and [`snapshot`].
 //! - Restarts and transfers that apply updates through the shard's own WAL don't change the list.
 //!
 //! So the updates of each generation happen on one replica only.
@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::files::generations_path;
 
+pub mod snapshot;
 #[cfg(test)]
 mod tests;
 

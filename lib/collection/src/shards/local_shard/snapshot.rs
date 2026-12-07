@@ -13,6 +13,7 @@ use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
 use segment::types::{SegmentConfig, SeqNumberType, SnapshotFormat};
 use shard::files::{APPLIED_SEQ_FILE, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
+use shard::generations::snapshot::SnapshotGenerations;
 use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
@@ -44,6 +45,7 @@ impl LocalShard {
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {
         log::info!("Restoring shard snapshot {}", snapshot_path.display());
         SnapshotUtils::restore_unpacked_snapshot(snapshot_path)?;
+        SnapshotGenerations::restore(snapshot_path)?;
         Ok(())
     }
 
@@ -64,6 +66,7 @@ impl LocalShard {
         let payload_index_schema = self.payload_index_schema.clone();
 
         let shard_path = self.path.clone();
+        let generations = self.generations.clone();
 
         let segments_path = Self::segments_path(&self.path);
         let (segment_config, deferred_internal_id) = {
@@ -162,7 +165,7 @@ impl LocalShard {
                     })?;
                 }
 
-                snapshot_all_segments(
+                let snapshot_version = snapshot_all_segments(
                     segments.clone(),
                     &segments_path,
                     Some(segment_config),
@@ -174,6 +177,25 @@ impl LocalShard {
                     manifest.as_ref(),
                     Some(&applied_seq_handler),
                 )?;
+
+                // The generations are judged against the snapshotted segments, so that the
+                // recovered shard's new generation starts where its data does
+                let snapshot_generations = SnapshotGenerations::new(&generations, snapshot_version);
+                let snapshot_generations_json =
+                    serde_json::to_vec(&snapshot_generations).map_err(|err| {
+                        CollectionError::service_error(format!(
+                            "failed to serialize shard generations into JSON: {err}"
+                        ))
+                    })?;
+                tar.blocking_append_data(
+                    &snapshot_generations_json,
+                    SnapshotGenerations::file_name(),
+                )
+                .map_err(|err| {
+                    CollectionError::service_error(format!(
+                        "failed to archive shard generations: {err}"
+                    ))
+                })?;
 
                 // Staging delay: widen the window between snapshotting the segments and archiving
                 // the clocks for WAL-less snapshots. The WAL lock is not held yet, so concurrent
@@ -352,6 +374,8 @@ impl LocalShard {
 /// temporary segment, which will source the configuration from it.
 ///
 /// Shortcuts at the first failing segment snapshot.
+///
+/// Returns the highest version among the snapshotted segments, or 0 without segments.
 #[expect(clippy::too_many_arguments)]
 pub fn snapshot_all_segments(
     segments: LockedSegmentHolder,
@@ -364,7 +388,7 @@ pub fn snapshot_all_segments(
     format: SnapshotFormat,
     manifest: Option<&SnapshotManifest>,
     applied_seq_handler: Option<&AppliedSeqHandler>,
-) -> OperationResult<()> {
+) -> OperationResult<SeqNumberType> {
     // Snapshotting may take long-running read locks on segments blocking incoming writes, do
     // this through proxied segments to allow writes to continue.
 
@@ -372,6 +396,8 @@ pub fn snapshot_all_segments(
     // flush inside must not claim an operation that is still being applied to it. Read here
     // rather than at flush time: too low only costs a re-flush on the next pass.
     let applied_up_to = applied_seq_handler.map(AppliedSeqHandler::applied_op_num);
+
+    let mut max_version = 0;
 
     proxy_all_segments_and_apply(
         segments,
@@ -382,6 +408,7 @@ pub fn snapshot_all_segments(
         deferred_internal_id,
         |segment| {
             let read_segment = segment.read();
+            max_version = max_version.max(read_segment.version());
             let request_segment_manifest = if let Some(manifest) = manifest {
                 let segment_id = read_segment.segment_id()?;
                 Some(
@@ -397,7 +424,9 @@ pub fn snapshot_all_segments(
             read_segment.take_snapshot(temp_dir, tar, format, segment_manifest_ref)?;
             Ok(())
         },
-    )
+    )?;
+
+    Ok(max_version)
 }
 
 /// Temporarily proxify all segments and apply function `f` to it.

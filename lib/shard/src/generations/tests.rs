@@ -286,3 +286,60 @@ fn test_json_format() {
     let parsed: ShardGenerations = serde_json::from_value(json).unwrap();
     assert_eq!(parsed, generations);
 }
+
+mod snapshot {
+    use super::*;
+    use crate::files::snapshot_generations_path;
+    use crate::generations::snapshot::SnapshotGenerations;
+
+    #[test]
+    fn test_snapshot_generations_are_visible() {
+        let generations = list(&[(A, 0), (B, 100)]);
+
+        let snapshot = SnapshotGenerations::new(&generations, 130);
+        assert_eq!(snapshot.version, 130);
+        assert_eq!(snapshot.generations, generations);
+
+        // Taken before the shard's first update after its recovery
+        let snapshot = SnapshotGenerations::new(&generations, 100);
+        assert_eq!(snapshot.generations, list(&[(A, 0)]));
+    }
+
+    #[test]
+    fn test_restore() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let snapshot = SnapshotGenerations::new(&list(&[(A, 0), (B, 100)]), 130);
+        common::fs::atomic_save_json(&snapshot_generations_path(dir.path()), &snapshot).unwrap();
+
+        SnapshotGenerations::restore(dir.path()).unwrap();
+
+        assert!(!snapshot_generations_path(dir.path()).exists());
+        let restored: ShardGenerations =
+            common::fs::read_json(&generations_path(dir.path())).unwrap();
+        let (last, previous) = restored.generations().split_last().unwrap();
+        assert_eq!(previous, list(&[(A, 0), (B, 100)]).generations());
+        assert_eq!(last.start, 130);
+        assert!(
+            ![A, B]
+                .map(|id| GenerationId(Uuid::from_u128(id)))
+                .contains(&last.id)
+        );
+    }
+
+    #[test]
+    fn test_restore_never_keeps_shard_generations_of_snapshot() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        list(&[(A, 0)]).save(dir.path()).unwrap();
+
+        // Without snapshot generations, from an older version
+        SnapshotGenerations::restore(dir.path()).unwrap();
+        assert!(!generations_path(dir.path()).exists());
+
+        // With snapshot generations that can't be read
+        list(&[(A, 0)]).save(dir.path()).unwrap();
+        fs::write(snapshot_generations_path(dir.path()), "not json").unwrap();
+        SnapshotGenerations::restore(dir.path()).unwrap();
+        assert!(!generations_path(dir.path()).exists());
+        assert!(!snapshot_generations_path(dir.path()).exists());
+    }
+}

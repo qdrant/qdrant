@@ -9,6 +9,9 @@ use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
 use rstest::rstest;
 use segment::types::Distance;
+use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
+use shard::generations::snapshot::SnapshotGenerations;
+use shard::generations::{Generation, ShardGenerations};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -430,6 +433,238 @@ async fn test_restored_shard_makes_deferred_points_visible_without_writes() {
     );
 
     target_replica_set.stop_gracefully().await;
+}
+
+/// Every recovery copies the source's generations and adds one of its own, starting at the
+/// snapshot's version. Updates through the shard's own WAL keep the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_recovery_adds_generation() {
+    let _scope = ambient::async_test_guard();
+
+    let source_dir = Builder::new()
+        .prefix("generations-source")
+        .tempdir()
+        .unwrap();
+    let source = new_shard_replica_set(&source_dir, TEST_SOURCE_SHARD_ID).await;
+    let source_generations = local_generations(&source).await;
+    for id in 0..10 {
+        upsert_point(&source, id).await;
+    }
+    // Updates keep the list
+    assert_eq!(local_generations(&source).await, source_generations);
+
+    // Full snapshot of the source
+    let (_snapshot_dir, snapshot_path) = take_snapshot(&source, None).await;
+    let snapshot_generations = read_snapshot_generations(&snapshot_path);
+    assert!(snapshot_generations.version > 0);
+    assert_eq!(snapshot_generations.generations, source_generations);
+
+    let target_dir = Builder::new()
+        .prefix("generations-target")
+        .tempdir()
+        .unwrap();
+    let target = new_shard_replica_set(&target_dir, TEST_TARGET_SHARD_ID).await;
+    let target_built = local_generations(&target).await;
+    recover(&target, &target_dir, &snapshot_path, RecoveryType::Full).await;
+
+    let target_generations = local_generations(&target).await;
+    assert_recovered_from(&target_generations, &snapshot_generations);
+    assert!(!contains_id(
+        &target_built,
+        target_generations.last().unwrap()
+    ));
+
+    // Partial snapshot of the source, after more updates, recovered by the target
+    for id in 10..20 {
+        upsert_point(&source, id).await;
+    }
+    let target_manifest = local_manifest(&target).await;
+    let (_partial_dir, partial_path) = take_snapshot(&source, Some(target_manifest)).await;
+    let partial_generations = read_snapshot_generations(&partial_path);
+    assert!(partial_generations.version > snapshot_generations.version);
+    assert_eq!(partial_generations.generations, source_generations);
+
+    recover(&target, &target_dir, &partial_path, RecoveryType::Partial).await;
+    let partial_recovered = local_generations(&target).await;
+    assert_recovered_from(&partial_recovered, &partial_generations);
+    assert!(!contains_id(
+        &target_generations,
+        partial_recovered.last().unwrap()
+    ));
+    assert_eq!(count_points(&target).await, 20);
+
+    // A snapshot of the target, which has no updates of its own: its empty generation is left
+    // out, so a shard recovered from it doesn't write under the target's id
+    let (_chain_dir, chain_path) = take_snapshot(&target, None).await;
+    let chain_generations = read_snapshot_generations(&chain_path);
+    assert_eq!(chain_generations.generations, source_generations);
+
+    let chain_dir = Builder::new()
+        .prefix("generations-chain")
+        .tempdir()
+        .unwrap();
+    let chain = new_shard_replica_set(&chain_dir, TEST_TARGET_SHARD_ID).await;
+    recover(&chain, &chain_dir, &chain_path, RecoveryType::Full).await;
+    let chain_recovered = local_generations(&chain).await;
+    assert_recovered_from(&chain_recovered, &chain_generations);
+    assert!(!contains_id(
+        &partial_recovered,
+        chain_recovered.last().unwrap()
+    ));
+
+    source.stop_gracefully().await;
+    target.stop_gracefully().await;
+    chain.stop_gracefully().await;
+}
+
+/// A snapshot without generations, from an older version, starts a fresh list, in both full and
+/// partial recovery.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_recovery_without_generations_starts_fresh() {
+    let _scope = ambient::async_test_guard();
+
+    let source_dir = Builder::new()
+        .prefix("generations-source")
+        .tempdir()
+        .unwrap();
+    let source = new_shard_replica_set(&source_dir, TEST_SOURCE_SHARD_ID).await;
+    for id in 0..10 {
+        upsert_point(&source, id).await;
+    }
+    let source_generations = local_generations(&source).await;
+
+    let target_dir = Builder::new()
+        .prefix("generations-target")
+        .tempdir()
+        .unwrap();
+    let target = new_shard_replica_set(&target_dir, TEST_TARGET_SHARD_ID).await;
+
+    for recovery_type in [RecoveryType::Full, RecoveryType::Partial] {
+        let before = local_generations(&target).await;
+
+        let manifest = match recovery_type {
+            RecoveryType::Full => None,
+            RecoveryType::Partial => Some(local_manifest(&target).await),
+        };
+        let (_snapshot_dir, snapshot_path) = take_snapshot(&source, manifest).await;
+        let version = read_snapshot_generations(&snapshot_path).version;
+        fs_err::remove_file(snapshot_path.join(SNAPSHOT_GENERATIONS_FILE)).unwrap();
+
+        recover(&target, &target_dir, &snapshot_path, recovery_type).await;
+
+        let recovered = local_generations(&target).await;
+        assert_eq!(recovered.generations().len(), 1, "{recovery_type:?}");
+        let generation = recovered.last().unwrap();
+        assert_eq!(generation.start, version, "{recovery_type:?}");
+        assert!(
+            !contains_id(&source_generations, generation),
+            "{recovery_type:?}"
+        );
+        assert!(!contains_id(&before, generation), "{recovery_type:?}");
+    }
+
+    source.stop_gracefully().await;
+    target.stop_gracefully().await;
+}
+
+/// Takes a snapshot of the local shard of `replica_set`, partial if `manifest` is given, and
+/// unpacks it.
+///
+/// Returns the temp dir - which the caller must keep alive - and the unpacked snapshot path.
+async fn take_snapshot(
+    replica_set: &ShardReplicaSet,
+    manifest: Option<SnapshotManifest>,
+) -> (TempDir, std::path::PathBuf) {
+    let dir = Builder::new()
+        .prefix("generations-snapshot")
+        .tempdir()
+        .unwrap();
+    let temp_path = dir.path().join("temp");
+    let tar_path = dir.path().join("snapshot.tar");
+    let unpacked_path = dir.path().join("unpacked");
+    fs_err::create_dir_all(&temp_path).unwrap();
+
+    let tar = tar_ext::BuilderExt::new_seekable_owned(fs_err::File::create(&tar_path).unwrap());
+    replica_set
+        .create_snapshot(
+            &temp_path,
+            tar.clone(),
+            SnapshotFormat::Regular,
+            manifest,
+            false,
+            true,
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    tar.finish().await.unwrap();
+
+    common::tar_unpack::tar_unpack_file(&tar_path, &unpacked_path).unwrap();
+
+    (dir, unpacked_path)
+}
+
+/// Reads the generations of an unpacked snapshot, before it's restored.
+fn read_snapshot_generations(snapshot_path: &Path) -> SnapshotGenerations {
+    assert!(
+        !generations_path(snapshot_path).exists(),
+        "a snapshot carries no shard generations file",
+    );
+    common::fs::read_json(&snapshot_path.join(SNAPSHOT_GENERATIONS_FILE))
+        .expect("snapshot must have generations")
+}
+
+/// Recovers `replica_set` from an unpacked snapshot, the way snapshot recovery does.
+async fn recover(
+    replica_set: &ShardReplicaSet,
+    collection_dir: &TempDir,
+    snapshot_path: &Path,
+    recovery_type: RecoveryType,
+) {
+    ShardReplicaSet::restore_snapshot(snapshot_path, TEST_PEER_ID, false).unwrap();
+
+    let restored = replica_set
+        .restore_local_replica_from(
+            snapshot_path,
+            recovery_type,
+            collection_dir.path(),
+            cancel::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(restored, "the shard snapshot should have been restored");
+}
+
+/// `recovered` is the list of a shard recovered from a snapshot with `snapshot` generations.
+fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &SnapshotGenerations) {
+    let (last, previous) = recovered.generations().split_last().unwrap();
+    assert_eq!(previous, snapshot.generations.generations());
+    assert_eq!(last.start, snapshot.version);
+    assert!(!contains_id(&snapshot.generations, last));
+}
+
+fn contains_id(generations: &ShardGenerations, generation: &Generation) -> bool {
+    generations
+        .generations()
+        .iter()
+        .any(|other| other.id == generation.id)
+}
+
+async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.generations().clone(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
+}
+
+async fn local_manifest(replica_set: &ShardReplicaSet) -> SnapshotManifest {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.snapshot_manifest().await.unwrap(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
 }
 
 /// Build a valid unpacked shard snapshot to recover from.
