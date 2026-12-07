@@ -39,7 +39,11 @@ impl LocalShard {
             cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().snapshot_manifest())
         };
 
-        Ok(task.await??)
+        let mut manifest = task.await??;
+        // Judged against the manifest's own versions, so they describe exactly these files
+        let generations = self.generations.visible(manifest.max_version());
+        manifest.set_generations(Some(generations));
+        Ok(manifest)
     }
 
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {

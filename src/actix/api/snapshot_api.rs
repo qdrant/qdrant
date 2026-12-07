@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use ::common::ambient::AmbientFutureExt;
@@ -24,6 +25,7 @@ use reqwest::Url;
 use schemars::JsonSchema;
 use segment::common::BYTES_IN_MB;
 use serde::{Deserialize, Serialize};
+use shard::generations::ShardGenerations;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::{StorageError, StorageResult};
@@ -644,10 +646,20 @@ async fn delete_shard_snapshot(
     helpers::time_or_accept(future, query.wait.unwrap_or(true)).await
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct PartialSnapshotCreateParam {
+    /// Generations of the manifest sent in the body, in the text form of [`ShardGenerations`].
+    ///
+    /// Older versions accept only a manifest without generations (a bare map of segments), and
+    /// ignore query parameters, so a peer that may be older sends the generations here instead.
+    generations: Option<String>,
+}
+
 #[post("/collections/{collection_name}/shards/{shard}/snapshot/partial/create")]
 async fn create_partial_snapshot(
     dispatcher: web::Data<Dispatcher>,
     path: valid::Path<CollectionShardPath>,
+    query: web::Query<PartialSnapshotCreateParam>,
     manifest: web::Json<SnapshotManifest>,
     ActixAuth(auth): ActixAuth,
 ) -> Result<SnapshotStream, HttpError> {
@@ -655,7 +667,27 @@ async fn create_partial_snapshot(
         collection_name: collection,
         shard,
     } = path.into_inner();
-    let manifest = manifest.into_inner();
+    let PartialSnapshotCreateParam { generations } = query.into_inner();
+    let mut manifest = manifest.into_inner();
+
+    let generations = generations
+        .map(|generations| ShardGenerations::from_str(&generations))
+        .transpose()
+        .map_err(|err| StorageError::bad_request(err.to_string()))?;
+
+    match (manifest.generations(), generations) {
+        (Some(in_manifest), Some(in_query)) => {
+            if in_manifest != &in_query {
+                return Err(StorageError::bad_request(format!(
+                    "generations in the manifest ({in_manifest}) \
+                     don't match the generations parameter ({in_query})",
+                ))
+                .into());
+            }
+        }
+        (None, Some(in_query)) => manifest.set_generations(Some(in_query)),
+        (Some(_), None) | (None, None) => {}
+    }
 
     // nothing to verify.
     let pass = new_unchecked_verification_pass();
@@ -859,9 +891,19 @@ async fn recover_partial_snapshot_from(
                 partial_snapshot_temp_path.as_ref(),
             );
 
+            // The write replica may run an older version, which accepts only a bare map of
+            // segments and ignores unknown query parameters: send the generations separately
+            let create_snapshot_url = match snapshot_manifest.generations() {
+                Some(generations) => format!(
+                    "{create_snapshot_url}?generations={}",
+                    urlencoding::encode(&generations.to_string()),
+                ),
+                None => create_snapshot_url,
+            };
+
             let response = http_client
                 .post(create_snapshot_url)
-                .json(&snapshot_manifest)
+                .json(snapshot_manifest.segments())
                 .send()
                 .await?
                 .error_for_status()?;

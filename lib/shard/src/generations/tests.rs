@@ -343,3 +343,67 @@ mod snapshot {
         assert!(!snapshot_generations_path(dir.path()).exists());
     }
 }
+
+#[test]
+fn test_parse_rejects_impossible_lists() {
+    let too_many: Vec<_> = (0..=MAX_GENERATIONS as u128)
+        .map(|i| json!({ "id": Uuid::from_u128(i), "start": i }))
+        .collect();
+    assert!(serde_json::from_value::<ShardGenerations>(json!(too_many)).is_err());
+
+    let decreasing = json!([
+        { "id": Uuid::from_u128(A), "start": 10 },
+        { "id": Uuid::from_u128(B), "start": 5 },
+    ]);
+    assert!(serde_json::from_value::<ShardGenerations>(decreasing).is_err());
+}
+
+mod text {
+    use std::str::FromStr;
+
+    use super::*;
+
+    #[test]
+    fn test_roundtrip() {
+        for generations in [
+            list(&[]),
+            list(&[(A, 0)]),
+            list(&[(A, 0), (B, 100), (C, 100)]),
+        ] {
+            let text = generations.to_string();
+            assert_eq!(
+                ShardGenerations::from_str(&text).unwrap(),
+                generations,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_format() {
+        assert_eq!(list(&[]).to_string(), "");
+        assert_eq!(
+            list(&[(A, 0), (B, 100)]).to_string(),
+            "00000000-0000-0000-0000-00000000000a:0,00000000-0000-0000-0000-00000000000b:100",
+        );
+    }
+
+    #[test]
+    fn test_parse_rejects_invalid() {
+        let id = Uuid::from_u128(A);
+        for text in [
+            ",".to_string(),
+            format!("{id}"),
+            format!("{id}:"),
+            format!("{id}:-1"),
+            "not-a-uuid:0".to_string(),
+            format!("{id}:0,"),
+            // Decreasing starts
+            format!("{id}:10,{}:5", Uuid::from_u128(B)),
+            // Too many
+            vec![format!("{id}:0"); MAX_GENERATIONS + 1].join(","),
+        ] {
+            assert!(ShardGenerations::from_str(&text).is_err(), "{text}");
+        }
+    }
+}

@@ -27,6 +27,9 @@ use crate::files::generations_path;
 pub mod snapshot;
 #[cfg(test)]
 mod tests;
+mod text;
+
+pub use text::ParseGenerationsError;
 
 /// The most generations a shard keeps. Older ones are dropped.
 ///
@@ -64,12 +67,41 @@ pub struct Generation {
 
 /// Generations of a local shard, oldest first.
 ///
-/// Starts are non-decreasing. A list can be empty only after [`Self::visible`] dropped its only
-/// generation.
+/// Starts are non-decreasing, and there are at most [`MAX_GENERATIONS`]. A list can be empty only
+/// after [`Self::visible`] dropped its only generation.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "Vec<Generation>", into = "Vec<Generation>")]
 pub struct ShardGenerations {
     generations: Vec<Generation>,
+}
+
+/// Checks that a list, for example from a peer, is one a shard could have.
+impl TryFrom<Vec<Generation>> for ShardGenerations {
+    type Error = String;
+
+    fn try_from(generations: Vec<Generation>) -> Result<Self, Self::Error> {
+        if generations.len() > MAX_GENERATIONS {
+            return Err(format!(
+                "{} generations, at most {MAX_GENERATIONS} expected",
+                generations.len(),
+            ));
+        }
+
+        if generations
+            .windows(2)
+            .any(|pair| pair[0].start > pair[1].start)
+        {
+            return Err("generation starts must not decrease".to_string());
+        }
+
+        Ok(Self { generations })
+    }
+}
+
+impl From<ShardGenerations> for Vec<Generation> {
+    fn from(generations: ShardGenerations) -> Self {
+        generations.generations
+    }
 }
 
 /// How a reader syncs from a source with a partial snapshot, see [`ShardGenerations::sync_kind`].

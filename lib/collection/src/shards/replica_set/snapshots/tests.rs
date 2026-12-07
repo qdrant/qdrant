@@ -474,11 +474,17 @@ async fn test_snapshot_recovery_adds_generation() {
         target_generations.last().unwrap()
     ));
 
+    // The manifests carry the visible generations: the target's own is empty, so both replicas
+    // show the same history
+    let source_manifest = local_manifest(&source).await;
+    assert_eq!(source_manifest.generations(), Some(&source_generations));
+    let target_manifest = local_manifest(&target).await;
+    assert_eq!(target_manifest.generations(), Some(&source_generations));
+
     // Partial snapshot of the source, after more updates, recovered by the target
     for id in 10..20 {
         upsert_point(&source, id).await;
     }
-    let target_manifest = local_manifest(&target).await;
     let (_partial_dir, partial_path) = take_snapshot(&source, Some(target_manifest)).await;
     let partial_generations = read_snapshot_generations(&partial_path);
     assert!(partial_generations.version > snapshot_generations.version);

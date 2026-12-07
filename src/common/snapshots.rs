@@ -86,7 +86,8 @@ pub async fn stream_shard_snapshot(
         // exactly the same, but resulting partial snapshot will still be "empty", but:
         // - it should *not* happen in practice currently
         // - we intentionally use exact equality as the most "conservative" comparison, just in case
-        if old_manifest == &current_manifest {
+        // Generations are ignored for now: equal segments are still treated as up to date.
+        if old_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
     }

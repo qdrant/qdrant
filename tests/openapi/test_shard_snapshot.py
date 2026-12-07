@@ -78,9 +78,13 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
         headers=qdrant_host_headers(),
     )
     assert response.ok
+    manifest = response.json()['result']
+    # The manifest of a local shard carries its visible generations
+    assert len(manifest['generations']) == 1
+    assert manifest['generations'][0]['start'] == 0
     vector_file_versions = [
         version
-        for segment in response.json()['result'].values()
+        for segment in manifest['segments'].values()
         for path, version in segment['file_versions'].items()
         if path.startswith('vector_storage/') and version is not None
     ]

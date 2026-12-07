@@ -168,9 +168,47 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
     assert recovery_ts == 0
 
+    # The read peer was recovered from a collection snapshot of the write peer, and applied no
+    # updates of its own since: it shares the write peer's visible generations
+    read_manifest = get_snapshot_manifest(read_peer)
+    write_manifest = get_snapshot_manifest(write_peer)
+    assert len(read_manifest["generations"]) == 1
+    assert read_manifest["generations"] == write_manifest["generations"]
+
     # Ensure that both replicas are in sync (because of collection snapshot) and new partial snapshots are empty
-    resp = create_partial_snapshot(write_peer, shard = 0, manifest = get_snapshot_manifest(read_peer))
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
     assert resp.status_code == 304
+
+    # The manifest format before generations (a bare map of segments) is still accepted, and the
+    # generations can be passed as a query parameter instead
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
+    assert resp.status_code == 304
+
+    generations_param = generations_to_text(read_manifest["generations"])
+    resp = create_partial_snapshot(
+        write_peer,
+        shard = 0,
+        manifest = read_manifest["segments"],
+        params = { "generations": generations_param },
+    )
+    assert resp.status_code == 304
+
+    # Generations in the manifest and in the parameter must agree
+    resp = create_partial_snapshot(
+        write_peer,
+        shard = 0,
+        manifest = read_manifest,
+        params = { "generations": "" },
+    )
+    assert resp.status_code == 400
+
+    resp = create_partial_snapshot(
+        write_peer,
+        shard = 0,
+        manifest = read_manifest["segments"],
+        params = { "generations": "not-a-generation" },
+    )
+    assert resp.status_code == 400
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered
@@ -328,13 +366,18 @@ def try_recover_partial_snapshot_from(peer_url: str, recover_peer_url: str, shar
 
     return resp
 
-def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any):
+def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any, params = None):
     resp = requests.post(
         f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/create",
         json = manifest,
+        params = params,
     )
 
     return resp
+
+def generations_to_text(generations: list) -> str:
+    """Text form of a generations list, as the `generations` query parameter takes it"""
+    return ",".join(f"{generation['id']}:{generation['start']}" for generation in generations)
 
 def get_snapshot_manifest(peer_url: str, shard = 0):
     resp = requests.get(f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/manifest")
@@ -362,10 +405,13 @@ def assert_files_consistency(write_peer: str, read_peer: str):
     assert discard_file_versions(get_snapshot_manifest(write_peer)) == discard_file_versions(get_snapshot_manifest(read_peer))
 
 def discard_file_versions(snapshot_manifest: Any):
-    for _, segment_manifest in snapshot_manifest.items():
+    # Generations may differ between the replicas: compare segments only
+    segments = snapshot_manifest['segments']
+
+    for _, segment_manifest in segments.items():
         segment_manifest['files'] = set(segment_manifest.pop('file_versions').keys())
 
-    return snapshot_manifest
+    return segments
 
 def assert_point_consistency(write_peer: str, read_peer: str):
     assert scroll_points(write_peer) == scroll_points(read_peer)
