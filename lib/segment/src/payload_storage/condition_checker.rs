@@ -487,12 +487,7 @@ mod tests {
         };
         assert!(!gt_two_countries_query.check(&countries));
 
-        let gte_two_countries_query = ValuesCount {
-            lt: None,
-            gt: None,
-            gte: Some(2),
-            lte: None,
-        };
+        let gte_two_countries_query = ValuesCount::from_bounds(2..);
         assert!(gte_two_countries_query.check(&countries));
     }
 
@@ -524,12 +519,7 @@ mod tests {
         // 0 < 1 -> a missing field matches
         assert!(lt_one.check_empty());
 
-        let gte_zero = field_condition(ValuesCount {
-            lt: None,
-            gt: None,
-            gte: Some(0),
-            lte: None,
-        });
+        let gte_zero = field_condition(ValuesCount::from_bounds(0..));
         // 0 >= 0 -> a missing field matches
         assert!(gte_zero.check_empty());
 
@@ -542,12 +532,7 @@ mod tests {
         // 0 <= 0 -> a missing field matches
         assert!(lte_zero.check_empty());
 
-        let gte_one = field_condition(ValuesCount {
-            lt: None,
-            gt: None,
-            gte: Some(1),
-            lte: None,
-        });
+        let gte_one = field_condition(ValuesCount::from_bounds(1..));
         // 0 >= 1 is false -> a missing field does not match
         assert!(!gte_one.check_empty());
     }

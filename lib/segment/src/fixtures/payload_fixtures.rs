@@ -168,12 +168,7 @@ pub fn random_uncommon_condition<R: Rng + ?Sized>(rnd_gen: &mut R) -> Condition 
     match switch {
         0 => Condition::Field(FieldCondition::new_values_count(
             STR_KEY.parse().unwrap(),
-            ValuesCount {
-                lt: None,
-                gt: None,
-                gte: Some(3),
-                lte: None,
-            },
+            ValuesCount::from_bounds(3..),
         )),
         1 => Condition::Field(FieldCondition::new_values_count(
             STR_KEY.parse().unwrap(),

@@ -474,12 +474,7 @@ mod tests {
         let many_value_count_condition =
             Filter::new_must(Condition::Field(FieldCondition::new_values_count(
                 JsonPath::new("rating"),
-                ValuesCount {
-                    lt: None,
-                    gt: None,
-                    gte: Some(10),
-                    lte: None,
-                },
+                ValuesCount::from_bounds(10..),
             )));
         assert!(!payload_checker.check(0, &many_value_count_condition));
 
