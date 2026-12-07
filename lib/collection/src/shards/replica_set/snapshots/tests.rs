@@ -6,12 +6,12 @@ use std::time::Duration;
 use common::ambient::{self, AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
-use common::types::DeferredBehavior;
+use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use rstest::rstest;
 use segment::types::Distance;
 use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
 use shard::generations::snapshot::SnapshotGenerations;
-use shard::generations::{Generation, ShardGenerations};
+use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -481,6 +481,14 @@ async fn test_snapshot_recovery_adds_generation() {
     let target_manifest = local_manifest(&target).await;
     assert_eq!(target_manifest.generations(), Some(&source_generations));
 
+    // So do cluster info and telemetry, with the version they are judged against
+    let reported = ShardGenerationsInfo {
+        version: snapshot_generations.version,
+        generations: source_generations.clone(),
+    };
+    assert_eq!(reported_generations(&source).await, reported);
+    assert_eq!(reported_generations(&target).await, reported);
+
     // Partial snapshot of the source, after more updates, recovered by the target
     for id in 10..20 {
         upsert_point(&source, id).await;
@@ -663,6 +671,25 @@ async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
         Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
         None => panic!("expected a local shard, got none"),
     }
+}
+
+/// Generations of the local shard of `replica_set`, checking that cluster info and telemetry agree.
+async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardGenerationsInfo {
+    let info = replica_set
+        .local_generations_info(Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    let telemetry = replica_set
+        .get_telemetry_data(
+            TelemetryDetail::new(DetailsLevel::Level0, false),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(telemetry.local.unwrap().generations, Some(info.clone()));
+
+    info
 }
 
 async fn local_manifest(replica_set: &ShardReplicaSet) -> SnapshotManifest {

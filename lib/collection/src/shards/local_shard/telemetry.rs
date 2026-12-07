@@ -90,6 +90,10 @@ impl LocalShard {
             .get_size_stats(timeout.saturating_sub(start.elapsed()))
             .await?;
 
+        let generations = self
+            .generations_info(timeout.saturating_sub(start.elapsed()))
+            .await?;
+
         Ok(LocalShardTelemetry {
             variant_name: None,
             status: None,
@@ -114,6 +118,7 @@ impl LocalShard {
             indexed_only_excluded_vectors: (!index_only_excluded_vectors.is_empty())
                 .then_some(index_only_excluded_vectors),
             update_queue: Some(self.local_update_queue_info().await),
+            generations: Some(generations),
         })
     }
 

@@ -407,3 +407,70 @@ mod text {
         }
     }
 }
+
+#[test]
+fn test_info_drops_empty_generation() {
+    let generations = list(&[(A, 0), (R, 100)]);
+
+    // The shard hasn't applied an update since its recovery at 100
+    let info = ShardGenerationsInfo::new(&generations, 100);
+    assert_eq!(info.version, 100);
+    assert_eq!(info.generations, list(&[(A, 0)]));
+
+    let info = ShardGenerationsInfo::new(&generations, 120);
+    assert_eq!(info.version, 120);
+    assert_eq!(info.generations, generations);
+}
+
+#[test]
+fn test_info_json_format() {
+    let info = ShardGenerationsInfo::new(&list(&[(A, 0), (B, 100)]), 120);
+    assert_eq!(
+        serde_json::to_value(&info).unwrap(),
+        json!({
+            "version": 120,
+            "generations": [
+                { "id": Uuid::from_u128(A), "start": 0 },
+                { "id": Uuid::from_u128(B), "start": 100 },
+            ],
+        }),
+    );
+}
+
+#[cfg(feature = "api")]
+mod grpc {
+    use api::grpc::qdrant as grpc;
+
+    use super::*;
+
+    #[test]
+    fn test_roundtrip() {
+        for info in [
+            ShardGenerationsInfo::new(&list(&[(A, 0)]), 0),
+            ShardGenerationsInfo::new(&list(&[(A, 0), (B, 100), (C, 100)]), 130),
+        ] {
+            let grpc_info = grpc::ShardGenerationsInfo::from(info.clone());
+            assert_eq!(ShardGenerationsInfo::try_from(grpc_info).unwrap(), info);
+        }
+    }
+
+    #[test]
+    fn test_rejects_invalid() {
+        let generation = |id: String, start| grpc::ShardGeneration { id, start };
+        let id = Uuid::from_u128(A).to_string();
+
+        for generations in [
+            vec![generation("not a uuid".to_string(), 0)],
+            // Decreasing starts
+            vec![generation(id.clone(), 10), generation(id.clone(), 5)],
+            // Too many
+            vec![generation(id, 0); MAX_GENERATIONS + 1],
+        ] {
+            let info = grpc::ShardGenerationsInfo {
+                version: 10,
+                generations,
+            };
+            assert!(ShardGenerationsInfo::try_from(info).is_err());
+        }
+    }
+}

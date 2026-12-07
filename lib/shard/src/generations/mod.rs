@@ -18,17 +18,22 @@
 
 use std::path::Path;
 
+use schemars::JsonSchema;
 use segment::types::SeqNumberType;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::files::generations_path;
 
+#[cfg(feature = "api")]
+mod grpc;
+mod info;
 pub mod snapshot;
 #[cfg(test)]
 mod tests;
 mod text;
 
+pub use info::ShardGenerationsInfo;
 pub use text::ParseGenerationsError;
 
 /// The most generations a shard keeps. Older ones are dropped.
@@ -38,7 +43,7 @@ pub use text::ParseGenerationsError;
 pub const MAX_GENERATIONS: usize = 16;
 
 /// Identifies one generation: the updates applied by one replica after one recovery.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct GenerationId(Uuid);
 
@@ -58,8 +63,9 @@ impl From<Uuid> for GenerationId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Generation {
+    /// Random id of the generation
     pub id: GenerationId,
     /// Version the generation starts at. It covers the versions above it.
     pub start: SeqNumberType,

@@ -9,6 +9,7 @@ pub(super) mod scroll;
 pub(super) mod search;
 pub(super) mod shard_ops;
 
+mod generations;
 mod snapshot;
 mod telemetry;
 pub(super) mod updaters;

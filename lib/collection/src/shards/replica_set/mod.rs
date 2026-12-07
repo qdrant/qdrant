@@ -26,6 +26,7 @@ use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
 use segment::types::{ExtendedPointId, Filter, SeqNumberType, ShardKey, StrictModeConfig};
 use serde::{Deserialize, Serialize};
+use shard::generations::ShardGenerationsInfo;
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
 };
@@ -460,6 +461,24 @@ impl ShardReplicaSet {
 
     pub async fn has_local_shard(&self) -> bool {
         self.local.read().await.is_some()
+    }
+
+    /// Generations of the local shard, if this peer has one with local data.
+    ///
+    /// `None` without a local shard, for a dummy shard, or if they can't be read.
+    pub async fn local_generations_info(&self, timeout: Duration) -> Option<ShardGenerationsInfo> {
+        let local = self.local.read().await;
+        let local_shard = local.as_ref()?.local_shard()?;
+        match local_shard.generations_info(timeout).await {
+            Ok(info) => Some(info),
+            Err(err) => {
+                log::warn!(
+                    "Failed to read generations of local shard {}: {err}",
+                    self.shard_id,
+                );
+                None
+            }
+        }
     }
 
     /// Checks if the shard exists locally and not a proxy.
