@@ -595,7 +595,7 @@ async fn take_snapshot(
         .create_snapshot(
             &temp_path,
             tar.clone(),
-            SnapshotFormat::Regular,
+            SnapshotFormat::Streamable,
             manifest,
             false,
             true,
