@@ -8,7 +8,8 @@
 //!   filter that accepts 90% of the points.
 //!
 //! Each runs with batches of 1, 8 and 64 queries. Throughput is reported per
-//! scored query-point pair, so batch sizes are directly comparable. Before
+//! scored query-point pair (for `filtered`, only points that pass the filter),
+//! so batch sizes are directly comparable. Before
 //! timing, every batch result is checked against independent single-query
 //! scans, so a batched scoring change that alters results fails here.
 
@@ -25,7 +26,7 @@ use rand::distr::StandardUniform;
 use rand::rngs::SmallRng;
 use rand::{Rng, RngExt, SeedableRng};
 use segment::common::operation_error::OperationError;
-use segment::data_types::vectors::{DenseVector, QueryVector};
+use segment::data_types::vectors::{DenseVector, QueryVector, VectorRef};
 use segment::index::ConditionCheckerEnum;
 use segment::index::hnsw_index::point_scorer::BatchFilteredSearcher;
 use segment::index::query_optimization::optimized_filter::OptimizedFilter;
@@ -39,7 +40,7 @@ use tempfile::TempDir;
 
 const DIM: usize = 512;
 const DISTANCE: Distance = Distance::Dot;
-const VECTORS: usize = 1_000_000;
+const VECTORS: PointOffsetType = 1_000_000;
 const BATCHES: &[usize] = &[1, 8, 64];
 const TOP: usize = 10;
 const FILTER_PERCENT: PointOffsetType = 90;
@@ -52,6 +53,18 @@ enum Scan {
 }
 
 impl Scan {
+    /// Points the scan scores for each query out of `vectors` points.
+    fn scored_points(self, vectors: PointOffsetType) -> u64 {
+        let vectors = u64::from(vectors);
+        match self {
+            Scan::Visible => vectors,
+            Scan::Filtered => {
+                let accepted = u64::from(FILTER_PERCENT);
+                vectors / 100 * accepted + (vectors % 100).min(accepted)
+            }
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Scan::Visible => "visible",
@@ -87,7 +100,7 @@ fn random_unit_vector(rng: &mut impl Rng, dim: usize) -> DenseVector {
 }
 
 struct Dataset {
-    vectors: usize,
+    vectors: PointOffsetType,
     dense: VectorStorageEnum,
     quantized: QuantizedVectors,
     queries: Vec<QueryVector>,
@@ -95,15 +108,15 @@ struct Dataset {
     _dir: TempDir,
 }
 
-fn build_dataset(vectors: usize) -> Dataset {
+fn build_dataset(vectors: PointOffsetType) -> Dataset {
     let mut rng = SmallRng::seed_from_u64(SEED);
     let _scope = ambient::test_guard();
 
     let mut dense = new_volatile_dense_vector_storage(DIM, DISTANCE);
-    for i in 0..vectors as PointOffsetType {
+    for i in 0..vectors {
         let vector = random_unit_vector(&mut rng, DIM);
         dense
-            .insert_vector(i, vector.as_slice().into())
+            .insert_vector(i, VectorRef::from(&vector))
             .expect("dense vector inserted");
     }
 
@@ -134,7 +147,7 @@ fn build_dataset(vectors: usize) -> Dataset {
         dense,
         quantized,
         queries,
-        point_deleted: BitVec::repeat(false, vectors),
+        point_deleted: BitVec::repeat(false, vectors as usize),
         _dir: dir,
     }
 }
@@ -167,9 +180,7 @@ fn full_scan(
             let empty = BitVec::new();
             searcher.peek_top_visible(None, &empty, &empty, &DEFAULT_STOPPED)
         }
-        Scan::Filtered => {
-            searcher.peek_top_iter(0..dataset.vectors as PointOffsetType, &DEFAULT_STOPPED)
-        }
+        Scan::Filtered => searcher.peek_top_iter(0..dataset.vectors, &DEFAULT_STOPPED),
     }
     .expect("scan completed")
 }
@@ -201,12 +212,12 @@ fn check_batch_matches_single(dataset: &Dataset, scan: Scan, queries: &[&QueryVe
 
 /// Points to index: `SQ8_SCAN_POINTS=100000` overrides [`VECTORS`], so the
 /// fixture can be rebuilt quickly while iterating on the scan path.
-fn vectors() -> usize {
+fn vectors() -> PointOffsetType {
     match std::env::var("SQ8_SCAN_POINTS") {
         Ok(points) => points
             .trim()
             .parse()
-            .expect("SQ8_SCAN_POINTS: number of points is an integer"),
+            .expect("SQ8_SCAN_POINTS: number of points fits in a point offset (u32)"),
         Err(_) => VECTORS,
     }
 }
@@ -219,7 +230,9 @@ fn benchmark(c: &mut Criterion) {
         for &batch in BATCHES {
             let queries: Vec<&QueryVector> = dataset.queries.iter().take(batch).collect();
             check_batch_matches_single(&dataset, scan, &queries);
-            group.throughput(Throughput::Elements((dataset.vectors * batch) as u64));
+            group.throughput(Throughput::Elements(
+                scan.scored_points(dataset.vectors) * batch as u64,
+            ));
             group.bench_with_input(BenchmarkId::new(scan.name(), batch), &batch, |b, _| {
                 b.iter(|| black_box(full_scan(&dataset, scan, &queries)));
             });
