@@ -35,9 +35,9 @@ use storage::dispatcher::Dispatcher;
 use storage::rbac::{Access, Auth};
 use tokio::runtime::Handle;
 use tokio::signal;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::InterceptedService;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
@@ -230,7 +230,7 @@ pub fn init(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
             )
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+            .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
                 wait_stop_signal("gRPC service").await;
             })
             .await
@@ -388,9 +388,12 @@ pub fn init_internal(
                         .accept_compressed(CompressionEncoding::Gzip)
                         .max_decoding_message_size(usize::MAX),
                 )
-                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                    wait_stop_signal("internal gRPC").await;
-                })
+                .serve_with_incoming_shutdown(
+                    TcpIncoming::from(listener).with_keepalive(Some(keepalive_interval)),
+                    async {
+                        wait_stop_signal("internal gRPC").await;
+                    },
+                )
                 .await
                 .map_err(helpers::tonic_error_to_io_error)
         })
