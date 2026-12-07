@@ -403,7 +403,7 @@ where
                     segment: self.segment_uuid,
                     offset: idx,
                 }),
-                prefetch_scores: None,
+                prefetch: None,
             });
         }
 

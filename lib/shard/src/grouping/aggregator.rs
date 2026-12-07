@@ -236,7 +236,7 @@ mod unit_tests {
             shard_key: None,
             order_value: None,
             location: None,
-            prefetch_scores: None,
+            prefetch: None,
         }
     }
 
@@ -250,7 +250,7 @@ mod unit_tests {
             shard_key: None,
             order_value: None,
             location: None,
-            prefetch_scores: None,
+            prefetch: None,
         }
     }
 

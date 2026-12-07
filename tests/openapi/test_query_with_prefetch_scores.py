@@ -60,7 +60,7 @@ def test_query_with_prefetch_scores_fusion(collection_name):
     other_scores = scores(collection_name, OTHER)
 
     for point in points:
-        prefetch = point["prefetch_scores"]
+        prefetch = point["prefetch"]
         assert len(prefetch) == 2
 
         full = prefetch[0]
@@ -100,7 +100,7 @@ def test_query_with_prefetch_scores_rescore(collection_name):
 
     for point in points:
         assert "payload" in point
-        full, other = point["prefetch_scores"]
+        full, other = point["prefetch"]
         assert (full is None) == (point["id"] not in full_scores)
         assert (other is None) == (point["id"] not in other_scores)
         if full is not None:
@@ -123,7 +123,7 @@ def test_query_with_prefetch_scores_unscored(collection_name):
     assert len(points) > 0
     for point in points:
         # every point is in the sample, which has no score
-        assert point["prefetch_scores"][1] == {"score": None}
+        assert point["prefetch"][1] == {"score": None}
 
 
 def test_query_without_prefetch_scores(collection_name):
@@ -133,12 +133,12 @@ def test_query_without_prefetch_scores(collection_name):
         {"prefetch": [FULL, OTHER], "query": {"fusion": "rrf"}, "limit": 10},
     )
     assert len(points) > 0
-    assert all("prefetch_scores" not in p for p in points)
+    assert all("prefetch" not in p for p in points)
 
     # No prefetches
     points = query(collection_name, {"query": FULL["query"], "with_prefetch_scores": True})
     assert len(points) > 0
-    assert all("prefetch_scores" not in p for p in points)
+    assert all("prefetch" not in p for p in points)
 
 
 def test_query_batch_with_prefetch_scores(collection_name):
@@ -155,5 +155,5 @@ def test_query_batch_with_prefetch_scores(collection_name):
     )
     assert response.ok, response.text
     with_results, without_results = response.json()["result"]
-    assert all(len(p["prefetch_scores"]) == 2 for p in with_results["points"])
-    assert all("prefetch_scores" not in p for p in without_results["points"])
+    assert all(len(p["prefetch"]) == 2 for p in with_results["points"])
+    assert all("prefetch" not in p for p in without_results["points"])

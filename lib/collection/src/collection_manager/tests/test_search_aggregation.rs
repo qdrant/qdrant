@@ -13,7 +13,7 @@ fn score_point(id: usize, score: ScoreType, version: SeqNumberType) -> ScoredPoi
         shard_key: None,
         order_value: None,
         location: None,
-        prefetch_scores: None,
+        prefetch: None,
     }
 }
 

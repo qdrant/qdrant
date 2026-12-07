@@ -1499,7 +1499,7 @@ message ScoredPoint {
   optional OrderValue order_value = 8;
   // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
   // Element `i` belongs to the prefetch `i` of the request.
-  repeated PrefetchResult prefetch_scores = 9;
+  repeated PrefetchResult prefetch = 9;
 }
 
 // Result of a point in a single prefetch of a query.

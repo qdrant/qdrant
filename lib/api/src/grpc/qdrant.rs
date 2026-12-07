@@ -10121,7 +10121,7 @@ pub struct ScoredPoint {
     /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
     /// Element `i` belongs to the prefetch `i` of the request.
     #[prost(message, repeated, tag = "9")]
-    pub prefetch_scores: ::prost::alloc::vec::Vec<PrefetchResult>,
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
 /// Result of a point in a single prefetch of a query.
 /// If `kind` is unset, the point did not come out of this prefetch.

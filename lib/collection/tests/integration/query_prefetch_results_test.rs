@@ -197,7 +197,7 @@ fn check_points(points: &[ScoredPoint], shard_number: u32, root: RootLevel, with
             panic!("unexpected id")
         };
         let results = point
-            .prefetch_scores
+            .prefetch
             .as_ref()
             .expect("point must have prefetch results");
         assert_eq!(results.len(), if with_sample { 3 } else { 2 });
@@ -271,12 +271,7 @@ async fn test_query_with_prefetch_results() {
             points.len(),
             points
                 .iter()
-                .filter(|p| p
-                    .prefetch_scores
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .any(Option::is_some))
+                .filter(|p| p.prefetch.as_ref().unwrap().iter().any(Option::is_some))
                 .count()
         );
 
@@ -301,11 +296,11 @@ async fn test_query_with_prefetch_results() {
         // Disabled by default
         let points = query(&collection, request(rrf, prefetches(true), false)).await;
         assert!(!points.is_empty());
-        assert!(points.iter().all(|p| p.prefetch_scores.is_none()));
+        assert!(points.iter().all(|p| p.prefetch.is_none()));
 
         // No prefetches, no prefetch results
         let points = query(&collection, request(nearest(ROOT), vec![], true)).await;
         assert!(!points.is_empty());
-        assert!(points.iter().all(|p| p.prefetch_scores.is_none()));
+        assert!(points.iter().all(|p| p.prefetch.is_none()));
     }
 }

@@ -429,7 +429,7 @@ pub struct ScoredPoint {
     /// Results of this point in each prefetch of the query, if requested with `with_prefetch_scores`.
     ///
     /// Mirrors the request's prefetch tree: element `i` belongs to prefetch `i`.
-    pub prefetch_scores: Option<PrefetchResults>,
+    pub prefetch: Option<PrefetchResults>,
 }
 
 /// Results of a point in each prefetch of one level of a query.

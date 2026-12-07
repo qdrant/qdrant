@@ -68,7 +68,7 @@ impl PrefetchResultsCollector {
                     };
                     let result = PrefetchResult {
                         score,
-                        prefetch: mem::take(&mut point.prefetch_scores),
+                        prefetch: mem::take(&mut point.prefetch),
                     };
                     // Order-by may return the same point several times, keep the first (best) one
                     table.entry(point.id).or_insert(result);
@@ -91,7 +91,7 @@ impl PrefetchResultsCollector {
     /// Attach the recorded results to the points produced by rescoring the sources.
     pub fn attach(&self, points: &mut [ScoredPoint]) {
         for point in points {
-            point.prefetch_scores = Some(self.results_for(point.id));
+            point.prefetch = Some(self.results_for(point.id));
         }
     }
 }
@@ -112,7 +112,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
-            prefetch_scores: prefetch,
+            prefetch,
         }
     }
 
@@ -138,18 +138,13 @@ mod tests {
         );
 
         // inner results are moved out of the sources
-        assert!(
-            sources
-                .iter()
-                .flatten()
-                .all(|p| p.prefetch_scores.is_none())
-        );
+        assert!(sources.iter().flatten().all(|p| p.prefetch.is_none()));
 
         let mut rescored = vec![point(1, 1.0, None), point(3, 0.5, None)];
         collector.attach(&mut rescored);
 
         assert_eq!(
-            rescored[0].prefetch_scores,
+            rescored[0].prefetch,
             Some(vec![
                 Some(PrefetchResult {
                     score: Some(0.55),
@@ -163,7 +158,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            rescored[1].prefetch_scores,
+            rescored[1].prefetch,
             Some(vec![
                 None,
                 Some(PrefetchResult {

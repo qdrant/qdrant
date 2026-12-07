@@ -549,7 +549,7 @@ mod test {
             shard_key: None,
             order_value: None,
             location: None,
-            prefetch_scores: None,
+            prefetch: None,
         }
     }
 
