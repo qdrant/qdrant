@@ -510,12 +510,7 @@ mod tests {
             is_null: None,
         };
 
-        let lt_one = field_condition(ValuesCount {
-            lt: Some(1),
-            gt: None,
-            gte: None,
-            lte: None,
-        });
+        let lt_one = field_condition(ValuesCount::from_bounds(..1));
         // 0 < 1 -> a missing field matches
         assert!(lt_one.check_empty());
 
