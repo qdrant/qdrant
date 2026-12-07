@@ -172,12 +172,7 @@ pub fn random_uncommon_condition<R: Rng + ?Sized>(rnd_gen: &mut R) -> Condition 
         )),
         1 => Condition::Field(FieldCondition::new_values_count(
             STR_KEY.parse().unwrap(),
-            ValuesCount {
-                lt: None,
-                gt: None,
-                gte: None,
-                lte: Some(2),
-            },
+            ValuesCount::from_bounds(..=2),
         )),
         2 => Condition::HasId(HasIdCondition {
             has_id: (0..rnd_gen.random_range(10..50))

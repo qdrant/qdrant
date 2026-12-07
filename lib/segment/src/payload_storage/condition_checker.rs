@@ -518,12 +518,7 @@ mod tests {
         // 0 >= 0 -> a missing field matches
         assert!(gte_zero.check_empty());
 
-        let lte_zero = field_condition(ValuesCount {
-            lt: None,
-            gt: None,
-            gte: None,
-            lte: Some(0),
-        });
+        let lte_zero = field_condition(ValuesCount::from_bounds(..=0));
         // 0 <= 0 -> a missing field matches
         assert!(lte_zero.check_empty());
 
