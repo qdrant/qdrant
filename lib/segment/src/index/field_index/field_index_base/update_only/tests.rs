@@ -196,7 +196,7 @@ fn geo_index_round_trip() {
 
     let index = MutableGeoIndex::open(storage, false).unwrap().unwrap();
 
-    let stored = index.get_values(0).unwrap().collect::<Vec<_>>();
+    let stored = index.get_values(0).unwrap().unwrap().collect::<Vec<_>>();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].lon, 13.4);
     assert_eq!(stored[0].lat, 52.5);

@@ -62,13 +62,16 @@ impl<S: UniversalRead> GeoIndexRead for ImmutableGeoIndex<S> {
         )
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
-        ImmutableGeoIndex::values_count(self, idx)
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        Ok(ImmutableGeoIndex::values_count(self, idx))
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
-        ImmutableGeoIndex::get_values(self, idx)
-            .map(|iter| Box::new(iter.copied()) as Box<dyn Iterator<Item = GeoPoint> + '_>)
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
+        Ok(ImmutableGeoIndex::get_values(self, idx)
+            .map(|iter| Box::new(iter.copied()) as Box<dyn Iterator<Item = GeoPoint> + '_>))
     }
 
     fn iterator(

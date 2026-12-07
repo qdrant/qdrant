@@ -277,17 +277,22 @@ impl GeoIndexRead for InMemoryGeoIndex {
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
-        self.point_to_values
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        Ok(self
+            .point_to_values
             .get(idx as usize)
             .map(Vec::len)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
-        self.point_to_values
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
+        Ok(self
+            .point_to_values
             .get(idx as usize)
-            .map(|v| Box::new(v.iter().copied()) as Box<dyn Iterator<Item = GeoPoint> + '_>)
+            .map(|v| Box::new(v.iter().copied()) as Box<dyn Iterator<Item = GeoPoint> + '_>))
     }
 
     fn iterator(
