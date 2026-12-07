@@ -63,7 +63,8 @@ impl FileObservations {
     /// - [`Observe::Record`] records it at `current_version`, which is returned.
     /// - [`Observe::Lookup`] returns `None`.
     ///
-    /// Also returns `None` if the file's metadata can't be read, e.g. because it doesn't exist.
+    /// Also returns `None` if the file's metadata can't be read, e.g. because it doesn't exist,
+    /// and always on Windows.
     pub fn version(
         &self,
         key: &Path,
@@ -71,6 +72,13 @@ impl FileObservations {
         current_version: SeqNumberType,
         observe: Observe,
     ) -> Option<SeqNumberType> {
+        // Windows doesn't update a file's modification time on writes through a memory-mapped
+        // view, and storages write through mmap, so a changed file can keep its size and
+        // modification time
+        if cfg!(windows) {
+            return None;
+        }
+
         self.version_at(key, path, current_version, observe, SystemTime::now())
     }
 
@@ -130,7 +138,8 @@ impl FileObservations {
     }
 }
 
-#[cfg(test)]
+// Observations are disabled on Windows, see `FileObservations::version`
+#[cfg(all(test, not(windows)))]
 mod tests {
     use std::io::Write as _;
 
