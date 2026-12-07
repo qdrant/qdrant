@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use common::ambient;
 use ordered_float::OrderedFloat;
 use rstest::rstest;
+use segment::common::operation_error::OperationError;
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, VectorInternal, VectorStructInternal,
 };
@@ -153,7 +154,7 @@ fn test_mmr_less_than_two_points() {
     let distance = Distance::Cosine;
 
     let mmr = MmrInternal {
-        vector: vec![1.0, 0.0].into(), // TODO: MMR vector dimension does not match point vector dimension!?
+        vector: vec![1.0, 0.0, 0.0].into(),
         using: VectorNameBuf::from(""),
         lambda: OrderedFloat(0.5),
         candidates_limit: 100,
@@ -364,5 +365,87 @@ fn test_mmr_multi_vector() {
         );
         let multi_scored_points = multi_result.unwrap();
         assert_eq!(multi_scored_points.len(), 3);
+    }
+}
+
+/// A query vector with another dimension than the stored vectors must be rejected, not scored.
+#[rstest]
+#[case::longer(32)]
+#[case::shorter(1)]
+fn test_mmr_wrong_query_dim(#[case] query_dim: usize) {
+    let points = vec![
+        create_scored_point_with_vector(1.into(), vec![1.0, 0.0, 0.0, 0.0], None),
+        create_scored_point_with_vector(2.into(), vec![0.0, 1.0, 0.0, 0.0], None),
+        create_scored_point_with_vector(3.into(), vec![0.0, 0.0, 1.0, 0.0], None),
+    ];
+
+    let mmr = MmrInternal {
+        vector: vec![1.0; query_dim].into(),
+        using: VectorNameBuf::from(""),
+        lambda: OrderedFloat(0.5),
+        candidates_limit: 100,
+    };
+
+    for distance in Distance::iter() {
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(points.clone(), mmr.clone(), distance, None, 3)
+        });
+
+        assert!(
+            matches!(
+                result,
+                Err(OperationError::WrongVectorDimension {
+                    expected_dim: 4,
+                    received_dim,
+                }) if received_dim == query_dim,
+            ),
+            "expected dimension error for distance {distance:?}, got {result:?}",
+        );
+    }
+}
+
+/// A query vector with another dimension than the stored multivectors must be rejected, not scored.
+#[rstest]
+#[case::dense(vec![1.0; 32].into())]
+#[case::multi(MultiDenseVectorInternal::new(vec![1.0; 64], 32).into())]
+fn test_mmr_multi_vector_wrong_query_dim(#[case] query: VectorInternal) {
+    let multi_vector_config = MultiVectorConfig {
+        comparator: MultiVectorComparator::MaxSim,
+    };
+
+    let points = vec![
+        create_scored_point_with_multi_vector(1.into(), vec![vec![1.0, 0.0], vec![0.0, 1.0]], None),
+        create_scored_point_with_multi_vector(2.into(), vec![vec![0.0, 1.0], vec![1.0, 0.0]], None),
+        create_scored_point_with_multi_vector(3.into(), vec![vec![1.0, 1.0], vec![0.0, 0.0]], None),
+    ];
+
+    let mmr = MmrInternal {
+        vector: query,
+        using: VectorNameBuf::from(""),
+        lambda: OrderedFloat(0.5),
+        candidates_limit: 100,
+    };
+
+    for distance in Distance::iter() {
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(
+                points.clone(),
+                mmr.clone(),
+                distance,
+                Some(multi_vector_config),
+                3,
+            )
+        });
+
+        assert!(
+            matches!(
+                result,
+                Err(OperationError::WrongVectorDimension {
+                    expected_dim: 2,
+                    received_dim: 32,
+                }),
+            ),
+            "expected dimension error for distance {distance:?}, got {result:?}",
+        );
     }
 }
