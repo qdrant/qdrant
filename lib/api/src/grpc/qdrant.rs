@@ -9240,11 +9240,13 @@ pub mod expression {
     }
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GeoDistance {
     /// The origin geo point to measure from
     #[prost(message, optional, tag = "1")]
+    #[validate(nested)]
     pub origin: ::core::option::Option<GeoPoint>,
     /// Payload field with the destination geo point. If the field holds several geo points, the distance to the nearest one is used
     #[prost(string, tag = "2")]
