@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use ordered_float::OrderedFloat;
 use rand::distr::Distribution;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
@@ -127,10 +126,7 @@ fn build_facet_segment(path: &Path) -> Segment {
 fn range_condition(fraction: f64) -> Condition {
     Condition::Field(FieldCondition::new_range(
         JsonPath::new(RAND_KEY),
-        Range {
-            lt: Some(OrderedFloat(fraction)),
-            ..Default::default()
-        },
+        Range::from_bounds_float(..fraction),
     ))
 }
 

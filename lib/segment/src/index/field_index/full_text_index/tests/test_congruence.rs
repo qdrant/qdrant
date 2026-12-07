@@ -361,7 +361,7 @@ fn test_congruence(
             if !deleted {
                 let field_condition = FieldCondition::new_values_count(
                     JsonPath::new(FIELD_NAME),
-                    ValuesCount::from(0..10),
+                    ValuesCount::from_bounds(0..10),
                 );
                 let cardinality_a =
                     index_a.estimate_query_cardinality(&parsed_query_a, &field_condition);
@@ -421,7 +421,7 @@ fn test_congruence(
                 if !deleted {
                     let field_condition = FieldCondition::new_values_count(
                         JsonPath::new(FIELD_NAME),
-                        ValuesCount::from(0..10),
+                        ValuesCount::from_bounds(0..10),
                     );
                     assert_eq!(
                         index_a.estimate_query_cardinality(&parsed_query_a, &field_condition),

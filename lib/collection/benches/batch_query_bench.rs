@@ -18,7 +18,6 @@ use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use criterion::{Criterion, criterion_group, criterion_main};
-use ordered_float::OrderedFloat;
 use rand::rngs::SmallRng;
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::vectors::{VectorStructInternal, only_default_vector};
@@ -138,15 +137,7 @@ fn some_filters() -> Vec<Option<Filter>> {
             FieldCondition::new_match("a".parse().unwrap(), 3.into()),
         ))),
         Some(Filter::new_must(Condition::Field(
-            FieldCondition::new_range(
-                "a".parse().unwrap(),
-                Range {
-                    lt: None,
-                    gt: Some(OrderedFloat(-1.)),
-                    gte: None,
-                    lte: Some(OrderedFloat(100.0)),
-                },
-            ),
+            FieldCondition::new_range("a".parse().unwrap(), Range::from_bounds_float(-1.0..=100.0)),
         ))),
     ]
 }

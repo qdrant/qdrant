@@ -290,10 +290,7 @@ fn test_hnsw_resolved_filter_plans_like_original() {
                     Condition::Field(FieldCondition::new_match(JsonPath::new("cat"), 0.into())),
                     Condition::Field(FieldCondition::new_range(
                         JsonPath::new("val"),
-                        Range {
-                            lt: Some(f64::from(max_val).into()),
-                            ..Default::default()
-                        },
+                        Range::from_bounds_float(..f64::from(max_val)),
                     )),
                 ]),
                 should: None,

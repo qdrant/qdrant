@@ -15,7 +15,6 @@ use std::sync::atomic::AtomicBool;
 use common::ambient;
 use common::flags::FeatureFlags;
 use common::types::DeferredBehavior;
-use ordered_float::OrderedFloat;
 use serde_json::json;
 use tempfile::Builder;
 
@@ -263,12 +262,7 @@ fn indexed_queries() -> Vec<IndexedQuery> {
             label: "float_field in [3.0, 7.5] (numeric range)",
             filter: must(FieldCondition::new_range(
                 JsonPath::new("float_field"),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat(3.0)),
-                    lte: Some(OrderedFloat(7.5)),
-                },
+                Range::from_bounds_float(3.0..=7.5),
             )),
             matches: |i| {
                 let v = (i as f64) * 1.5;
@@ -312,12 +306,10 @@ fn indexed_queries() -> Vec<IndexedQuery> {
             label: "dt_field in [00:05, 00:10] (datetime range)",
             filter: must(FieldCondition::new_datetime_range(
                 JsonPath::new("dt_field"),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(DateTimePayloadType::from_str("2026-01-01T00:00:05Z").unwrap()),
-                    lte: Some(DateTimePayloadType::from_str("2026-01-01T00:00:10Z").unwrap()),
-                },
+                Range::from_bounds(
+                    DateTimePayloadType::from_str("2026-01-01T00:00:05Z").unwrap()
+                        ..=DateTimePayloadType::from_str("2026-01-01T00:00:10Z").unwrap(),
+                ),
             )),
             matches: |i| (5..=10).contains(&(i % 60)),
         },

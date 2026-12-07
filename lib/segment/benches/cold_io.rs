@@ -82,7 +82,7 @@ fn must(condition: FieldCondition) -> Filter {
 }
 
 fn num(range: impl RangeBounds<f64>) -> FieldCondition {
-    let range = Range::from_bounds(range).map(OrderedFloat);
+    let range = Range::from_bounds_float(range);
     FieldCondition::new_range(JsonPath::new("num"), range)
 }
 

@@ -14,7 +14,6 @@ use common::ambient;
 use common::budget::{ResourceBudget, ResourcePermit};
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
-use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::common::operation_error::{OperationError, OperationResult};
@@ -245,12 +244,7 @@ fn accuracy(segment: &Segment, index: &HNSWIndex, rng: &mut StdRng) -> (usize, u
         let left = rng.random_range(0..90);
         let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
             JsonPath::new(INT_KEY),
-            Range {
-                lt: None,
-                gt: None,
-                gte: Some(OrderedFloat(f64::from(left))),
-                lte: Some(OrderedFloat(f64::from(left + 4))),
-            },
+            Range::from_bounds_float(f64::from(left)..=f64::from(left + 4)),
         )));
         let exact = plain
             .search(&[&query], Some(&filter), 5, None, &Default::default())

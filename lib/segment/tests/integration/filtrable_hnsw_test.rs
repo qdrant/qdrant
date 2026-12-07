@@ -186,12 +186,7 @@ fn test_filterable_hnsw() {
 
             let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
                 JsonPath::new(int_key),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat(f64::from(left_range))),
-                    lte: Some(OrderedFloat(f64::from(right_range))),
-                },
+                Range::from_bounds_float(f64::from(left_range)..=f64::from(right_range)),
             )));
 
             let filter_query = Some(&filter);
@@ -433,12 +428,7 @@ fn acorn_searches_are_counted_separately() {
     let query = random_query(&QueryVariant::Nearest, &mut rng, dim);
     let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(int_key),
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(OrderedFloat(0.0)),
-            lte: Some(OrderedFloat(f64::from(matching_points - 1))),
-        },
+        Range::from_bounds_float(0.0..=f64::from(matching_points - 1)),
     )));
 
     let search = |vectors: &[&QueryVector], acorn: Option<AcornSearchParams>| {
