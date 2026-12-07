@@ -224,7 +224,7 @@ impl PayloadStorage for PayloadStorageEnum {
         }
     }
 
-    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>> {
+    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<()> {
         match self {
             #[cfg(feature = "testing")]
             PayloadStorageEnum::InMemory(s) => s.clear(point_id),

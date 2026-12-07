@@ -420,8 +420,7 @@ fn test_delete_single_payload() {
     );
 
     // delete payload
-    let deleted = storage.delete_value(0).unwrap();
-    assert_eq!(deleted, stored_payload);
+    assert!(storage.delete_value(0).unwrap());
     assert_eq!(storage.as_gridstore().pages.read().num_pages(), 1);
 
     // get payload again
@@ -663,7 +662,8 @@ fn test_behave_like_hashmap(
                 let old1 = storage.delete_value(point_offset).unwrap();
                 let old2 = model_hashmap.remove(&point_offset);
                 assert_eq!(
-                    old1, old2,
+                    old1,
+                    old2.is_some(),
                     "same deletion failed for point_offset: {point_offset} with {old1:?} vs {old2:?}",
                 );
             }
@@ -849,8 +849,7 @@ fn test_handle_huge_payload() {
 
     {
         // delete payload
-        let deleted = storage.delete_value(0).unwrap();
-        assert!(deleted.is_some());
+        assert!(storage.delete_value(0).unwrap());
         assert_eq!(storage.as_gridstore().pages.read().num_pages(), 2);
 
         assert!(storage.get_value::<Random>(0, READ).unwrap().is_none());
