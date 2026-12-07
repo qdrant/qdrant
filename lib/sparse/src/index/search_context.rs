@@ -167,23 +167,34 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
             );
         }
 
-        for (local_index, &score) in self.scores.iter().enumerate() {
+        // Scan the scores in blocks. Once the top is full, most blocks hold no score above the
+        // threshold, and a branch-free (vectorizable) reduction tells so for the whole block,
+        // instead of one comparison and branch per slot.
+        const SCAN_BLOCK: usize = 64;
+        let mut threshold = self.top_results.threshold();
+        for (block_index, block) in self.scores.chunks(SCAN_BLOCK).enumerate() {
             // Publish only the non-zero scores above the current min to beat.
-            // A non-negative threshold already rules out zero scores; testing
-            // `score != 0.0` on every slot would be a badly predicted branch.
-            if score > self.top_results.threshold()
-                && (self.top_results.threshold() >= 0.0 || score != 0.0)
-            {
-                let real_id = batch_start_id + local_index as PointOffsetType;
-                // do not score if filter condition is not satisfied
-                if !filter_condition(real_id) {
-                    continue;
+            let any_candidate = block.iter().fold(false, |acc, &score| {
+                acc | ((score != 0.0) & (score > threshold))
+            });
+            if !any_candidate {
+                continue;
+            }
+            for (index_in_block, &score) in block.iter().enumerate() {
+                if score != 0.0 && score > threshold {
+                    let local_index = block_index * SCAN_BLOCK + index_in_block;
+                    let real_id = batch_start_id + local_index as PointOffsetType;
+                    // do not score if filter condition is not satisfied
+                    if !filter_condition(real_id) {
+                        continue;
+                    }
+                    let score_point_offset = ScoredPointOffset {
+                        score,
+                        idx: real_id,
+                    };
+                    self.top_results.push(score_point_offset);
+                    threshold = self.top_results.threshold();
                 }
-                let score_point_offset = ScoredPointOffset {
-                    score,
-                    idx: real_id,
-                };
-                self.top_results.push(score_point_offset);
             }
         }
     }
