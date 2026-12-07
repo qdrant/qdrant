@@ -254,20 +254,34 @@ where
     /// Return the number of values for `key` without reading the values themselves.
     pub fn unbatched_get_values_count(&self, key: &K) -> UioResult<Option<usize>> {
         let mut result: Option<usize> = None;
+        self.for_each_values_count_in_iter(std::iter::once(((), key)), |(), count| {
+            result = count;
+            UioResult::Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Read the number of values of each of `keys`, without the values themselves.
+    pub fn for_each_values_count_in_iter<U, I, F, E>(&self, keys: I, mut f: F) -> Result<(), E>
+    where
+        U: UserData,
+        I: IntoIterator<Item = (U, &'key K)>,
+        F: FnMut(U, Option<usize>) -> Result<(), E>,
+        E: From<UniversalIoError>,
+    {
         self.for_each_sparse(
             MaybeIncompleteEntryKind::KeyAndValuesLen,
-            std::iter::once(((), Request::Key(key))),
-            |(), entry| {
-                if let Some(e) = entry {
-                    let values_len = e
-                        .values_len()
-                        .expect("KeyAndValuesLen entry should have values len");
-                    result = Some(values_len as usize);
-                }
-                UioResult::Ok(())
+            keys.into_iter()
+                .map(|(user_data, key)| (user_data, Request::Key(key))),
+            |user_data, entry| {
+                let count = entry.map(|e| {
+                    e.values_len()
+                        .expect("KeyAndValuesLen entry should have values len")
+                        as usize
+                });
+                f(user_data, count)
             },
-        )?;
-        Ok(result)
+        )
     }
 }
 

@@ -31,8 +31,11 @@ pub(crate) enum Unpacking {
     /// for the unpacked values, but no repeated unpacking: for tiles that read their operands
     /// fast enough for unpacking to show.
     #[cfg_attr(
-        not(target_arch = "x86_64"),
-        expect(dead_code, reason = "only produced by the x86_64 VNNI kernel")
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        expect(
+            dead_code,
+            reason = "only produced by the x86_64 VNNI and the aarch64 `sdot` kernels"
+        )
     )]
     Whole,
 }

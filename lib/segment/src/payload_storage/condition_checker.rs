@@ -396,8 +396,9 @@ impl ValueChecker for GeoPolygon {
                 let lat_op = obj.get("lat").and_then(|x| x.as_f64());
 
                 if let (Some(lon), Some(lat)) = (lon_op, lat_op) {
+                    // Converted for every value: skip the bounding rectangle
                     return self
-                        .convert()
+                        .convert_unbounded()
                         .check_point(&GeoPoint::new_unchecked(lon, lat));
                 }
                 false
@@ -486,12 +487,7 @@ mod tests {
         };
         assert!(!gt_two_countries_query.check(&countries));
 
-        let gte_two_countries_query = ValuesCount {
-            lt: None,
-            gt: None,
-            gte: Some(2),
-            lte: None,
-        };
+        let gte_two_countries_query = ValuesCount::from_bounds(2..);
         assert!(gte_two_countries_query.check(&countries));
     }
 
@@ -514,39 +510,19 @@ mod tests {
             is_null: None,
         };
 
-        let lt_one = field_condition(ValuesCount {
-            lt: Some(1),
-            gt: None,
-            gte: None,
-            lte: None,
-        });
+        let lt_one = field_condition(ValuesCount::from_bounds(..1));
         // 0 < 1 -> a missing field matches
         assert!(lt_one.check_empty());
 
-        let gte_zero = field_condition(ValuesCount {
-            lt: None,
-            gt: None,
-            gte: Some(0),
-            lte: None,
-        });
+        let gte_zero = field_condition(ValuesCount::from_bounds(0..));
         // 0 >= 0 -> a missing field matches
         assert!(gte_zero.check_empty());
 
-        let lte_zero = field_condition(ValuesCount {
-            lt: None,
-            gt: None,
-            gte: None,
-            lte: Some(0),
-        });
+        let lte_zero = field_condition(ValuesCount::from_bounds(..=0));
         // 0 <= 0 -> a missing field matches
         assert!(lte_zero.check_empty());
 
-        let gte_one = field_condition(ValuesCount {
-            lt: None,
-            gt: None,
-            gte: Some(1),
-            lte: None,
-        });
+        let gte_one = field_condition(ValuesCount::from_bounds(1..));
         // 0 >= 1 is false -> a missing field does not match
         assert!(!gte_one.check_empty());
     }

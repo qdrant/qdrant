@@ -23,14 +23,9 @@ where
     S: UniversalRead,
 {
     /// Open and load immutable numeric index from mmap storage.
-    ///
-    /// NOTE: returns `Self` (infallible) while sibling
-    /// `ImmutableMapIndex::open_mmap` / `ImmutableGeoIndex::open_mmap` /
-    /// `ImmutableFullTextIndex::open_mmap` return `OperationResult<Self>`.
-    /// Numeric's body has no fallible reads to propagate (`from_mmap` is
-    /// infallible; `clear_cache` errors are warn-and-continue, matching the
-    /// other variants).
-    pub(in super::super) fn load_from_on_disk(index: OnDiskNumericIndex<T, S>) -> Self {
+    pub(in super::super) fn load_from_on_disk(
+        index: OnDiskNumericIndex<T, S>,
+    ) -> OperationResult<Self> {
         // Load in-memory index from mmap storage
         let InMemoryNumericIndex {
             map,
@@ -38,7 +33,7 @@ where
             points_count,
             max_values_per_point,
             point_to_values,
-        } = InMemoryNumericIndex::from_on_disk(&index);
+        } = InMemoryNumericIndex::from_on_disk(&index)?;
 
         // Index is now loaded into memory, clear cache of backing storage
         if let Err(err) = index.clear_cache() {
@@ -55,7 +50,7 @@ where
             cached_ram_usage_bytes: 0,
         };
         result.cached_ram_usage_bytes = result.compute_ram_usage_bytes();
-        result
+        Ok(result)
     }
 
     #[inline]

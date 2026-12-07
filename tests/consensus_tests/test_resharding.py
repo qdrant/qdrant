@@ -16,7 +16,7 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
     """
 
     # Bootstrap resharding cluster
-    peer_uris, _ = bootstrap_resharding(tmp_path)
+    peer_uris, _ = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
 
     # Check that we can't (re)apply unexpected resharding state transitions
     try_requests(peer_uris[0], 400, [
@@ -473,10 +473,11 @@ def bootstrap_resharding(
     tmp_path: pathlib.Path,
     collection: str = COLLECTION_NAME,
     peer_idx: int | None = None,
+    extra_env: dict | None = None,
     **kwargs,
 ):
     # Bootstrap cluster
-    peer_uris, peer_ids = bootstrap_cluster(tmp_path, collection, **kwargs)
+    peer_uris, peer_ids = bootstrap_cluster(tmp_path, collection, extra_env=extra_env, **kwargs)
 
     wait_for_all_peers_versions(peer_uris)
 
@@ -506,6 +507,7 @@ def bootstrap_cluster(
     shard_keys: list[str] | str | None = None,
     upsert_points: int = 0,
     peers: int = 3,
+    extra_env: dict | None = None,
     **kwargs,
 ) -> tuple[list[str], list[int]]:
     assert_project_root()
@@ -513,6 +515,7 @@ def bootstrap_cluster(
     # Prevent optimizers messing with point counts
     env = {
         "QDRANT__STORAGE__OPTIMIZERS__INDEXING_THRESHOLD_KB": "0",
+        **(extra_env or {}),
     }
 
     # Start cluster

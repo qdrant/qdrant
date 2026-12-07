@@ -186,12 +186,7 @@ impl ElementCondition {
             ElementCondition::PriceRange { gte, lte } => {
                 Condition::Field(FieldCondition::new_range(
                     price(),
-                    Range {
-                        lt: None,
-                        gt: None,
-                        gte: Some((*gte as f64).into()),
-                        lte: Some((*lte as f64).into()),
-                    },
+                    Range::from_bounds_float(*gte as f64..=*lte as f64),
                 ))
             }
             ElementCondition::ShopEq(shop_eq) => Condition::Field(FieldCondition::new_match(
@@ -204,17 +199,9 @@ impl ElementCondition {
             ElementCondition::ShopIsNull => Condition::IsNull(IsNullCondition {
                 is_null: PayloadField { key: shop() },
             }),
-            ElementCondition::ShopValuesCount { gte, lte } => {
-                Condition::Field(FieldCondition::new_values_count(
-                    shop(),
-                    ValuesCount {
-                        lt: None,
-                        gt: None,
-                        gte: Some(*gte),
-                        lte: Some(*lte),
-                    },
-                ))
-            }
+            ElementCondition::ShopValuesCount { gte, lte } => Condition::Field(
+                FieldCondition::new_values_count(shop(), ValuesCount::from_bounds(*gte..=*lte)),
+            ),
             ElementCondition::Filter(filter) => Condition::Filter(filter.filter()),
         }
     }

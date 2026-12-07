@@ -20,6 +20,7 @@ pub mod dispatcher;
 pub mod issues_subscribers;
 pub mod quota;
 pub mod rbac;
+pub mod shared_indexing;
 pub mod types;
 
 pub mod serialize_peer_addresses {

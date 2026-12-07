@@ -338,10 +338,10 @@ fn read_only_segment_with_load_profile_matches_mutable(#[case] inline_storage: b
         LoadProfile::for_retrieve(),
         // Scroll filtered on "kw": vector components and the "num" index are
         // demoted, the "kw" index and payload storage keep their placement.
-        LoadProfile::for_scroll(Some(&keyword_filter("red")), None, true),
+        LoadProfile::for_scroll(Some(&keyword_filter("red")), None),
         // Search on the default vector: payload storage and both payload
         // indexes are demoted, the vector components keep their placement.
-        LoadProfile::for_search(DEFAULT_VECTOR_NAME, None, false),
+        LoadProfile::for_search(DEFAULT_VECTOR_NAME, None),
     ];
     for profile in &profiles {
         let read_only = ReadOnlySegment::<MmapFile>::open(
@@ -773,6 +773,14 @@ fn vanished_segment_classifies_not_found() {
         .expect_err("live_reload over a removed directory must fail");
     assert!(err.is_not_found(), "expected not-found, got: {err}");
     assert_eq!(read_only.available_point_count(), points_before);
+
+    // Config reload of the same vanished segment: the shard-level live_reload runs it on every
+    // survivor before the point delta, so it must classify too. Its first read is the version
+    // file, whose absence used to surface as a service error (nightly edge model testing).
+    let Err(err) = read_only.config_reload_diff(&MmapFs) else {
+        panic!("config reload over a removed directory must fail");
+    };
+    assert!(err.is_not_found(), "expected not-found, got: {err}");
 }
 
 /// A load profile that never scores a vector defers its HNSW graph load: the
@@ -797,7 +805,7 @@ fn deferred_index_reads_nothing_at_open() {
     fs_err::remove_dir_all(get_vector_index_path(&segment_path, DEFAULT_VECTOR_NAME)).unwrap();
 
     let filter = keyword_filter("red");
-    let profile = LoadProfile::for_scroll(Some(&filter), None, true);
+    let profile = LoadProfile::for_scroll(Some(&filter), None);
     let read_only = ReadOnlySegment::<MmapFile>::open(
         &MmapFs,
         &segment_path,
@@ -851,7 +859,7 @@ fn deferred_index_opens_on_first_search() {
     let eager = ReadOnlySegment::<MmapFile>::open(&MmapFs, &segment_path, segment_uuid, None, None)
         .expect("eager open");
 
-    let profile = LoadProfile::for_scroll(None, None, true);
+    let profile = LoadProfile::for_scroll(None, None);
     let deferred = ReadOnlySegment::<MmapFile>::open(
         &MmapFs,
         &segment_path,
@@ -1475,12 +1483,7 @@ enum PartialStop {
 fn num_range_filter(lt: i64) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new("num"),
-        Range {
-            lt: Some(OrderedFloat(lt as f64)),
-            gt: None,
-            gte: None,
-            lte: None,
-        },
+        Range::from_bounds_float(..lt as f64),
     )))
 }
 

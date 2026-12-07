@@ -7,6 +7,9 @@ use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::condition_checker::ConditionCheckerDynCold;
+#[cfg(feature = "testing")]
+use crate::index::condition_checker::TestBitOfId;
 use crate::index::field_index::bool_index::{
     BoolConditionChecker, ImmutableBoolIndex, MutableBoolIndex, ReadOnlyBoolIndex,
 };
@@ -46,6 +49,7 @@ type MapRoCC<'a, S, T> = MapConditionChecker<'a, T, ReadOnlyMapIndex<T, S>>;
 pub enum ConditionCheckerEnum<'a> {
     Constant(ConstantConditionChecker<OperationError>),
     Dyn(Box<dyn ConditionChecker<Error = OperationError> + 'a>),
+    DynCold(ConditionCheckerDynCold<'a>),
     Filter(OptimizedFilter<'a>),
     Ids(IdsConditionChecker),
     /// Read for this filter, or resolved once and shared by several searches, see
@@ -108,6 +112,7 @@ impl ConditionCheckerEnum<'_> {
     pub fn reads_cold_index(&self) -> bool {
         match self {
             Self::Filter(c) => c.reads_cold_index(),
+            Self::DynCold(_) => true,
             Self::Constant(_) | Self::Dyn(_) | Self::Ids(_) | Self::Points(_) => false,
             #[cfg(feature = "testing")]
             Self::Plain(_) | Self::TestBitOfId(_) => false,
@@ -147,6 +152,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
     ) -> OperationResult<usize> {
         match self {
             Self::Dyn(c) => default_check_batched(ids, select, rest, |id| c.check(id)),
+            Self::DynCold(c) => c.check_batched(ids, select, rest),
             Self::Constant(c) => c.check_batched(ids, select, rest),
             Self::Filter(c) => c.check_batched(ids, select, rest),
             Self::Ids(c) => c.check_batched(ids, select, rest),
@@ -188,6 +194,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
         match self {
             Self::Constant(c) => c.check(point_id),
             Self::Dyn(c) => c.check(point_id),
+            Self::DynCold(c) => c.check(point_id),
             Self::Filter(c) => c.check(point_id),
             Self::Ids(c) => c.check(point_id),
             Self::Points(c) => c.check(point_id),
@@ -228,6 +235,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
         match self {
             Self::Constant(c) => c.check_infallible(point_id),
             Self::Dyn(c) => c.check_infallible(point_id),
+            Self::DynCold(c) => c.check_infallible(point_id),
             Self::Filter(c) => c.check_infallible(point_id),
             Self::Ids(c) => c.check_infallible(point_id),
             Self::Points(c) => c.check_infallible(point_id),
@@ -262,40 +270,5 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
             Self::MapStrRoMmap(c) => c.check_infallible(point_id),
             Self::MapUuidRoMmap(c) => c.check_infallible(point_id),
         }
-    }
-}
-
-/// Point matches when its ID has specified bit set.
-#[cfg(feature = "testing")]
-pub struct TestBitOfId(pub u32);
-
-#[cfg(feature = "testing")]
-impl ConditionChecker for TestBitOfId {
-    type Error = OperationError;
-
-    fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
-        Ok(point_id >> self.0 & 1 == 1)
-    }
-
-    fn check_batched<K: CheckItem>(
-        &self,
-        ids: &mut [K],
-        select: Select,
-        rest: Rest,
-    ) -> OperationResult<usize> {
-        let (mut left, mut right): (Vec<K>, Vec<K>) = ids
-            .iter()
-            .copied()
-            .partition(|item| (item.point_id() >> self.0 & 1 == 1) == select.is_match());
-        left.reverse();
-        right.reverse();
-        if rest == Rest::Discard
-            && let Some(&poison) = left.first().or(right.first())
-        {
-            right.fill(poison);
-        }
-        ids[..left.len()].copy_from_slice(&left);
-        ids[left.len()..].copy_from_slice(&right);
-        Ok(left.len())
     }
 }

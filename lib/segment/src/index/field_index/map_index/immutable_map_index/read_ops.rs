@@ -1,11 +1,12 @@
-use std::borrow::{Borrow as _, Cow};
+use std::borrow::{Borrow, Cow};
 use std::iter;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
+use itertools::Itertools as _;
 
-use super::super::read_ops::MapIndexRead;
+use super::super::read_ops::{MapIndexRead, default_count_for_values_batch};
 use super::super::{IdIter, MapIndexKey};
 use super::{ContainerSegment, ImmutableMapIndex};
 use crate::common::operation_error::OperationResult;
@@ -61,18 +62,43 @@ where
         self.value_to_points.len()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
-        self.value_to_points
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
+        Ok(self
+            .value_to_points
             .get(value)
-            .map(|entry| entry.count as usize)
+            .map(|entry| entry.count as usize))
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
-        if let Some(entry) = self.value_to_points.get(value) {
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        default_count_for_values_batch(self, values, f)
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
+        Ok(if let Some(entry) = self.value_to_points.get(value) {
             Box::new(self.get_entry_iterator(entry))
         } else {
             Box::new(iter::empty::<PointOffsetType>())
-        }
+        })
+    }
+
+    fn iter_for_values<V: Borrow<N> + 'a>(
+        &'a self,
+        values: impl Iterator<Item = V> + 'a,
+    ) -> OperationResult<IdIter<'a>> {
+        Ok(Box::new(
+            values
+                .flat_map(move |value| {
+                    self.value_to_points
+                        .get(value.borrow())
+                        .into_iter()
+                        .flat_map(|entry| self.get_entry_iterator(entry))
+                })
+                .unique(),
+        ))
     }
 
     fn for_each_value(&self, mut f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()> {

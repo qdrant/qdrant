@@ -96,7 +96,7 @@ where
         };
 
         let index = if memory.is_heap() {
-            Self::Immutable(ImmutableNumericIndex::load_from_on_disk(mmap_index))
+            Self::Immutable(ImmutableNumericIndex::load_from_on_disk(mmap_index)?)
         } else {
             Self::OnDisk(mmap_index)
         };

@@ -14,8 +14,8 @@ pub enum Kernel {
     /// element types. Needs AVX-512F, AVX-512 VNNI, AVX2, and FMA.
     #[cfg(target_arch = "x86_64")]
     Avx512Vnni,
-    /// Needs NEON. The u8 kernel also needs the dot product instructions (`dotprod`), and is
-    /// the fallback on CPUs without them.
+    /// Needs NEON. The u8 and code kernels also need the dot product instructions (`dotprod`);
+    /// on CPUs without them, those types take the fallback.
     #[cfg(target_arch = "aarch64")]
     Neon,
 }

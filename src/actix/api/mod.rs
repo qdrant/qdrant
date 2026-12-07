@@ -23,6 +23,7 @@ pub mod routing_token;
 pub mod search_api;
 pub mod service_api;
 pub mod shards_api;
+pub mod shared_indexing_api;
 pub mod snapshot_api;
 pub mod update_api;
 pub mod vector_name_api;

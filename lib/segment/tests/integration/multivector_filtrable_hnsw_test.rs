@@ -3,7 +3,6 @@
 #![allow(deprecated)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
@@ -11,7 +10,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use common::types::TelemetryDetail;
-use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
 use rstest::rstest;
@@ -136,16 +134,18 @@ fn test_multi_filterable_hnsw(
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     let permit_cpu_count = 1; // single-threaded for deterministic build
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
 
     let vector_storage = &segment.vector_data[DEFAULT_VECTOR_NAME].vector_storage;
     let quantized_vectors = &segment.vector_data[DEFAULT_VECTOR_NAME].quantized_vectors;
@@ -159,7 +159,7 @@ fn test_multi_filterable_hnsw(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng: &mut rng,
@@ -191,12 +191,7 @@ fn test_multi_filterable_hnsw(
 
             let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
                 JsonPath::new(int_key),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat(f64::from(left_range))),
-                    lte: Some(OrderedFloat(f64::from(right_range))),
-                },
+                Range::from_bounds_float(f64::from(left_range)..=f64::from(right_range)),
             )));
 
             let filter_query = Some(&filter);

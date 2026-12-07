@@ -7,8 +7,9 @@
 //! folded with their coordinates' `D'` into the i8 values `score_symmetric` multiplies (see
 //! [`query4bit::fold_codes`]) and scored as 8-bit codes. The scores are exact, except for 16
 //! bits, decoded to f32 and summed by the f32 kernels, about 1e-7 of the inputs' magnitude
-//! off, as no integer kernel was faster. On aarch64, which has no code tile, the Normal 2, 4,
-//! and 8 bits and the folded TQ+ values are decoded to f32 as well, see [`CODES_IN_F32`].
+//! off, as no integer kernel was faster. On aarch64 CPUs without the dot product instructions,
+//! which have no code tile, the Normal 2, 4, and 8 bits and the folded TQ+ values are decoded
+//! to f32 as well, see [`codes_in_f32`].
 
 use std::marker::PhantomData;
 
@@ -21,21 +22,29 @@ use pairwise::{
 use crate::DistanceType;
 use crate::encoded_storage::EncodedStorage;
 use crate::turboquant::TQBits;
+use crate::turboquant::angular::AngularCorrection;
 use crate::turboquant::quantization::{
     SymmetricCorrection, SymmetricValues, TurboQuantizer, symmetric_score,
 };
 use crate::turboquant::simd::{query1bit, query2bit, query4bit};
 
 /// Whether [`TurboMatrixOperands::new`] decodes the Normal 2, 4, and 8 bits and the folded TQ+
-/// 2 and 4 bits to f32 for the f32 kernels instead of keeping them as codes: on aarch64, where
-/// the code types have only the scalar kernel, far slower than NEON scoring per pair.
+/// 2 and 4 bits to f32 for the f32 kernels instead of keeping them as codes: on aarch64 CPUs
+/// without the dot product instructions (`dotprod`, optional before Armv8.4), where the code
+/// types have only the scalar kernel, far slower than NEON scoring per pair. The others score
+/// the codes with `sdot`.
 ///
 /// The products are integers of at most 128², so the f32 sums are exact as long as they stay
 /// within 2²⁴: always for up to 1024 positions. Beyond, they can round, about 1e-7 of the
 /// inputs' magnitude (at most 1536 · 128² ≈ 2.5e7 at dim 1536), though sums of real vectors
 /// stay far lower.
 #[doc(hidden)]
-pub const CODES_IN_F32: bool = cfg!(target_arch = "aarch64");
+pub fn codes_in_f32() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return !std::arch::is_aarch64_feature_detected!("dotprod");
+    #[cfg(not(target_arch = "aarch64"))]
+    return false;
+}
 
 /// Encoded TurboQuant vectors by point, read in batches.
 pub trait TurboSource: Sync {
@@ -70,7 +79,7 @@ pub struct TurboOperands<'a, S, E: KernelElem> {
     source: S,
     /// Elements per vector.
     depth: usize,
-    combine: TurboCombine,
+    combine: TurboCombine<'a>,
     param: E::Param<'a>,
     decode: Decode,
     _elem: PhantomData<fn() -> E>,
@@ -79,17 +88,19 @@ pub struct TurboOperands<'a, S, E: KernelElem> {
 /// Combines as [`TurboQuantizer::score_symmetric`], negated if `invert`: the inner product
 /// becomes the centroid dot as `centroid_dot` says, then the score as `symmetric_score` says.
 #[derive(Clone, Copy, Debug)]
-pub struct TurboCombine {
-    centroid_dot: CentroidDot,
+pub struct TurboCombine<'a> {
+    centroid_dot: CentroidDot<'a>,
     l2: bool,
     invert: bool,
 }
 
 /// How the kernels' inner product of two vectors becomes their centroid dot, by width.
 #[derive(Clone, Copy, Debug)]
-enum CentroidDot {
+enum CentroidDot<'a> {
     /// 1 and 1.5 bits
     Signs(Signs),
+    /// TQ+ 1 and 1.5 bits for Euclid
+    AngularSigns(AngularSigns<'a>),
     /// Normal 2 bits
     Codebook2(Codebook2),
     /// Normal 4 bits
@@ -100,11 +111,12 @@ enum CentroidDot {
     Corrected(SymmetricCorrection),
 }
 
-impl CombineDispatch for TurboCombine {
+impl CombineDispatch for TurboCombine<'_> {
     #[inline(always)]
     fn dispatch<F: CombineFn>(self, f: F) -> F::Output {
         match self.centroid_dot {
             CentroidDot::Signs(step) => f.call(self.with(step)),
+            CentroidDot::AngularSigns(step) => f.call(self.with(step)),
             CentroidDot::Codebook2(step) => f.call(self.with(step)),
             CentroidDot::Codebook4(step) => f.call(self.with(step)),
             CentroidDot::Grid(step) => f.call(self.with(step)),
@@ -113,7 +125,7 @@ impl CombineDispatch for TurboCombine {
     }
 }
 
-impl TurboCombine {
+impl TurboCombine<'_> {
     #[inline(always)]
     fn with<D: ToCentroidDot>(self, centroid_dot: D) -> FixedTurboCombine<D> {
         FixedTurboCombine {
@@ -162,6 +174,25 @@ impl ToCentroidDot for Signs {
     #[inline(always)]
     fn to_centroid_dot(self, dot: f32, _: &SymmetricValues, _: &SymmetricValues) -> f32 {
         query1bit::differing_to_score(self.bits, dot)
+    }
+}
+
+/// The number of differing sign bits, as the rescaled dot that TQ+ scores Euclid with.
+#[derive(Clone, Copy, Debug)]
+struct AngularSigns<'a> {
+    angular: &'a AngularCorrection,
+}
+
+impl ToCentroidDot for AngularSigns<'_> {
+    #[inline(always)]
+    fn to_centroid_dot(
+        self,
+        dot: f32,
+        values_a: &SymmetricValues,
+        values_b: &SymmetricValues,
+    ) -> f32 {
+        self.angular
+            .rescaled_dot_of_differing(dot, values_a, values_b)
     }
 }
 
@@ -236,7 +267,7 @@ enum Decode {
     Codebook { bits: u32, codebook: [f32; 16] },
     /// TQ+ codes of 2 or 4 bits folded by `fold` with the Q15 `factors` of their positions,
     /// the i8 values that `score_symmetric` multiplies: as 8-bit codes, or as f32 if
-    /// [`CODES_IN_F32`].
+    /// [`codes_in_f32`].
     Folded { fold: Fold, factors: Vec<i16> },
 }
 
@@ -247,13 +278,13 @@ type Fold = fn(&[u8], &[i16], &mut [u8], u8);
 pub enum TurboMatrixOperands<'a, S> {
     /// 1 and 1.5 bits: the stored sign bits.
     Bits(TurboOperands<'a, S, Bits>),
-    /// 2 bits, Normal, unless [`CODES_IN_F32`].
+    /// 2 bits, Normal, unless [`codes_in_f32`].
     Codes2(TurboOperands<'a, S, Codes2>),
-    /// 4 bits, Normal, unless [`CODES_IN_F32`].
+    /// 4 bits, Normal, unless [`codes_in_f32`].
     Codes4(TurboOperands<'a, S, Codes4>),
-    /// 8 bits and the folded TQ+ 2 and 4 bits, unless [`CODES_IN_F32`].
+    /// 8 bits and the folded TQ+ 2 and 4 bits, unless [`codes_in_f32`].
     Codes8(TurboOperands<'a, S, Codes8>),
-    /// 16 bits, and with [`CODES_IN_F32`] the Normal 2, 4, and 8 bits and the folded TQ+ 2
+    /// 16 bits, and with [`codes_in_f32`] the Normal 2, 4, and 8 bits and the folded TQ+ 2
     /// and 4 bits: decoded to f32, see the module.
     F32(TurboOperands<'a, S, f32>),
 }
@@ -262,11 +293,12 @@ impl<'a, S: TurboSource> TurboMatrixOperands<'a, S> {
     /// Operands that score as `score_symmetric`, negated if `invert`. `None` for L1, which
     /// has no matrix form.
     pub fn new(quantizer: &'a TurboQuantizer, source: S, invert: bool) -> Option<Self> {
-        Self::new_with(quantizer, source, invert, CODES_IN_F32)
+        Self::new_with(quantizer, source, invert, codes_in_f32())
     }
 
     /// [`Self::new`], with the Normal 2, 4, and 8 bits decoded to f32 if `codes_in_f32`: to
-    /// test and benchmark the aarch64 operands elsewhere.
+    /// test and benchmark the operands of aarch64 CPUs without the dot product instructions
+    /// elsewhere.
     #[doc(hidden)]
     pub fn new_with(
         quantizer: &'a TurboQuantizer,
@@ -286,16 +318,22 @@ impl<'a, S: TurboSource> TurboMatrixOperands<'a, S> {
             invert,
         };
         let operands = match quantizer.bits {
-            // TQ+ doesn't weight 1-bit codes either
-            TQBits::Bits1 | TQBits::Bits1_5 => Self::Bits(TurboOperands::new(
-                quantizer,
-                source,
-                data_bytes,
-                combine(CentroidDot::Signs(Signs {
-                    bits: (data_bytes * 8) as f32,
-                })),
-                (),
-            )),
+            // TQ+ doesn't weight 1-bit codes either, and corrects their sign score for Euclid
+            TQBits::Bits1 | TQBits::Bits1_5 => {
+                let centroid_dot = match &quantizer.angular {
+                    Some(angular) => CentroidDot::AngularSigns(AngularSigns { angular }),
+                    None => CentroidDot::Signs(Signs {
+                        bits: (data_bytes * 8) as f32,
+                    }),
+                };
+                Self::Bits(TurboOperands::new(
+                    quantizer,
+                    source,
+                    data_bytes,
+                    combine(centroid_dot),
+                    (),
+                ))
+            }
             TQBits::Bits2 => Self::codebook(
                 quantizer,
                 source,
@@ -346,9 +384,9 @@ impl<'a, S: TurboSource> TurboMatrixOperands<'a, S> {
     fn codebook<E>(
         quantizer: &'a TurboQuantizer,
         source: S,
-        combine: impl Fn(CentroidDot) -> TurboCombine,
+        combine: impl Fn(CentroidDot<'a>) -> TurboCombine<'a>,
         values: &[i8],
-        centroid_dot: CentroidDot,
+        centroid_dot: CentroidDot<'a>,
         fold: Fold,
         codes_in_f32: bool,
         stored: impl FnOnce(TurboOperands<'a, S, E>) -> Self,
@@ -399,7 +437,7 @@ impl<'a, S: TurboSource> TurboMatrixOperands<'a, S> {
     fn decoded(
         quantizer: &'a TurboQuantizer,
         source: S,
-        combine: TurboCombine,
+        combine: TurboCombine<'a>,
         decode: Decode,
     ) -> Self {
         let mut operands = TurboOperands::new(quantizer, source, quantizer.padded_dim, combine, ());
@@ -441,7 +479,7 @@ impl<'a, S: TurboSource, E: KernelElem> TurboOperands<'a, S, E> {
         quantizer: &'a TurboQuantizer,
         source: S,
         depth: usize,
-        combine: TurboCombine,
+        combine: TurboCombine<'a>,
         param: E::Param<'a>,
     ) -> Self {
         Self {
@@ -472,9 +510,9 @@ impl<'a, S: TurboSource, E: KernelElem> TurboOperands<'a, S, E> {
     }
 }
 
-impl<S: TurboSource> MatrixOperands for TurboOperands<'_, S, Bits> {
+impl<'a, S: TurboSource> MatrixOperands for TurboOperands<'a, S, Bits> {
     type Elem = Bits;
-    type Combine = TurboCombine;
+    type Combine = TurboCombine<'a>;
     type Error = S::Error;
 
     /// Bytes per vector.
@@ -482,7 +520,7 @@ impl<S: TurboSource> MatrixOperands for TurboOperands<'_, S, Bits> {
         self.depth
     }
 
-    fn combine(&self) -> TurboCombine {
+    fn combine(&self) -> TurboCombine<'a> {
         self.combine
     }
 
@@ -502,16 +540,16 @@ impl<S: TurboSource> MatrixOperands for TurboOperands<'_, S, Bits> {
     }
 }
 
-impl<S: TurboSource> MatrixOperands for TurboOperands<'_, S, f32> {
+impl<'a, S: TurboSource> MatrixOperands for TurboOperands<'a, S, f32> {
     type Elem = f32;
-    type Combine = TurboCombine;
+    type Combine = TurboCombine<'a>;
     type Error = S::Error;
 
     fn depth(&self) -> usize {
         self.depth
     }
 
-    fn combine(&self) -> TurboCombine {
+    fn combine(&self) -> TurboCombine<'a> {
         self.combine
     }
 
@@ -571,7 +609,8 @@ fn codebook_values<const BITS: usize>(codes: &[u8], codebook: &[f32; 16], out: &
     } else {
         0
     };
-    // No NEON decode yet: one code at a time, which took 11% of a leaf's time at dim 1536 on x86
+    // No NEON decode, as only aarch64 CPUs without the dot product instructions get here: one
+    // code at a time, which took 11% of a leaf's time at dim 1536 on x86
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
     codebook_values_scalar::<BITS>(done, codes, codebook, out);
@@ -657,9 +696,9 @@ unsafe fn codebook_values_avx2<const BITS: usize>(
 /// [`FoldedCodes`] writes them.
 macro_rules! code_operands {
     ($elem:ident, $what:literal) => {
-        impl<S: TurboSource> MatrixOperands for TurboOperands<'_, S, $elem> {
+        impl<'a, S: TurboSource> MatrixOperands for TurboOperands<'a, S, $elem> {
             type Elem = $elem;
-            type Combine = TurboCombine;
+            type Combine = TurboCombine<'a>;
             type Error = S::Error;
 
             #[doc = $what]
@@ -667,7 +706,7 @@ macro_rules! code_operands {
                 self.depth
             }
 
-            fn combine(&self) -> TurboCombine {
+            fn combine(&self) -> TurboCombine<'a> {
                 self.combine
             }
 

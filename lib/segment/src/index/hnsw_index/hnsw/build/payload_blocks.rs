@@ -22,6 +22,7 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 /// The payload blocks of one indexed field.
 pub(super) struct FieldBlocks<'a> {
+    pub field: &'a PayloadKeyType,
     /// Progress of the field, started by the caller. The builder counts the points it links.
     pub progress: ProgressTracker,
     /// Which blocks to skip, besides those too large to build.

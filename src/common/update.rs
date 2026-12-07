@@ -316,6 +316,28 @@ pub struct CreateFieldIndex {
     pub field_schema: Option<PayloadFieldSchema>,
 }
 
+/// Check that no payload in an upsert is nested deeper than new payloads may be.
+fn check_new_payloads_depth(operation: &PointInsertOperations) -> Result<(), StorageError> {
+    let check = |payload: &segment::types::Payload| {
+        JsonPath::check_new_payload_depth(None, &payload.0)
+            .map_err(|err| StorageError::from(CollectionError::from(err)))
+    };
+    match operation {
+        PointInsertOperations::PointsBatch(batch) => batch
+            .batch
+            .payloads
+            .iter()
+            .flatten()
+            .flatten()
+            .try_for_each(check),
+        PointInsertOperations::PointsList(list) => list
+            .points
+            .iter()
+            .filter_map(|point| point.payload.as_ref())
+            .try_for_each(check),
+    }
+}
+
 pub async fn do_upsert_points(
     toc_provider: impl CheckedTocProvider,
     collection_name: String,
@@ -334,6 +356,9 @@ pub async fn do_upsert_points(
     operation
         .validate()
         .map_err(|err| StorageError::bad_input(err.to_string()))?;
+
+    // Reject before the operation is written to the WAL
+    check_new_payloads_depth(&operation)?;
 
     let toc = toc_provider
         .check_strict_mode(
@@ -612,6 +637,10 @@ pub async fn do_set_payload(
         key,
     } = operation;
 
+    // Reject before the operation is written to the WAL
+    JsonPath::check_new_payload_depth(key.as_ref(), &payload.0)
+        .map_err(|err| StorageError::from(CollectionError::from(err)))?;
+
     let operation =
         CollectionUpdateOperations::PayloadOperation(PayloadOps::SetPayload(SetPayloadOp {
             payload,
@@ -656,6 +685,10 @@ pub async fn do_overwrite_payload(
         shard_key,
         key: _,
     } = operation;
+
+    // Reject before the operation is written to the WAL
+    JsonPath::check_new_payload_depth(None, &payload.0)
+        .map_err(|err| StorageError::from(CollectionError::from(err)))?;
 
     let operation =
         CollectionUpdateOperations::PayloadOperation(PayloadOps::OverwritePayload(SetPayloadOp {
@@ -902,6 +935,43 @@ pub async fn do_create_index(
 ) -> Result<UpdateResult, StorageError> {
     // TODO: Is this cancel safe!?
 
+    // An index that already exists with an identical schema needs no consensus round:
+    // applications "ensure" their indexes by calling create on every write, and such a
+    // no-op must not fail, or load consensus, when the cluster can't commit anything.
+    // So this goes before the strict mode and quota checks too.
+    //
+    // The index operation is still sent to all replicas, without consensus: it is a no-op
+    // on segments that already have the index, but it builds the index where it is
+    // missing and makes `wait` cover the build, like the consensus path below does.
+    if let Some(field_schema) = &operation.field_schema {
+        let field_schema = field_schema.clone().normalized();
+        if payload_index_exists(
+            &dispatcher,
+            &collection_name,
+            &operation.field_name,
+            &field_schema,
+            &auth,
+        )
+        .await?
+        {
+            let toc = dispatcher
+                .toc(&auth, &new_unchecked_verification_pass())
+                .clone();
+            // The index operation below reaches every peer, so refuse `nested` while a peer
+            // too old to build it per element is present, as the consensus path does
+            check_nested(&toc, &operation.field_name, &field_schema)?;
+            return do_create_index_internal(
+                toc,
+                collection_name,
+                operation.field_name,
+                Some(field_schema),
+                internal_params,
+                params,
+            )
+            .await;
+        }
+    }
+
     // Check strict mode before submitting consensus operation
     let pass = check_strict_mode(
         &operation,
@@ -958,6 +1028,31 @@ pub async fn do_create_index(
         params,
     )
     .await
+}
+
+/// Whether this node's applied collection state already has an index on `field_name`
+/// with exactly `field_schema` (normalized).
+///
+/// Requires the same access as the `CreatePayloadIndex` consensus operation, see
+/// `check_collection_meta_operation`. The answer is as fresh as this node's consensus
+/// state, like any other read of the collection config.
+async fn payload_index_exists(
+    dispatcher: &Dispatcher,
+    collection_name: &str,
+    field_name: &JsonPath,
+    field_schema: &PayloadFieldSchema,
+    auth: &Auth,
+) -> Result<bool, StorageError> {
+    let collection_pass = auth.check_collection_access(
+        collection_name,
+        AccessRequirements::new().write().extras(),
+        "create_payload_index",
+    )?;
+    let collection = dispatcher
+        .toc(auth, &new_unchecked_verification_pass())
+        .get_collection(&collection_pass)
+        .await?;
+    Ok(collection.payload_key_index_schema(field_name).as_ref() == Some(field_schema))
 }
 
 /// Refuse a per-element index that `field_name` can't have, or that some peer would not
@@ -1077,11 +1172,16 @@ pub async fn do_create_vector_name(
     params: UpdateParams,
     auth: Auth,
 ) -> Result<UpdateResult, StorageError> {
+    let consensus_op = CreateNamedVector {
+        collection_name: collection_name.clone(),
+        vector_name: vector_name.clone(),
+        config: config.clone(),
+    };
+
     // Validate the vector name once at the single chokepoint that both REST and
-    // gRPC entrypoints land in (REST also runs the same check via `VectorNamePath`).
-    common::validation::validate_vector_name(&vector_name).map_err(|err| {
-        StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
-    })?;
+    // gRPC entrypoints land in (REST also runs the format check via `VectorNamePath`).
+    // This also rejects an empty sparse vector name, like collection creation does.
+    consensus_op.validate_vector_name()?;
 
     // Reject before consensus submission — this operation allocates storage for
     // the new vector across every existing point, and once proposed it reaches
@@ -1100,12 +1200,6 @@ pub async fn do_create_vector_name(
     )
     .await?;
     shard::quota::global().check_update()?;
-
-    let consensus_op = CreateNamedVector {
-        collection_name: collection_name.clone(),
-        vector_name: vector_name.clone(),
-        config: config.clone(),
-    };
 
     let toc = dispatcher.toc(&auth, &pass).clone();
 

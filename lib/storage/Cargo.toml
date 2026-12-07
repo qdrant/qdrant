@@ -58,7 +58,7 @@ serde_cbor = { workspace = true }
 common = { path = "../common/common" }
 cancel = { path = "../common/cancel" }
 issues = { path = "../common/issues" }
-segment = { path = "../segment", default-features = false }
+segment = { path = "../segment", default-features = false, features = ["remote-indexing"] }
 collection = { path = "../collection" }
 shard = { path = "../shard" }
 api = { path = "../api" }

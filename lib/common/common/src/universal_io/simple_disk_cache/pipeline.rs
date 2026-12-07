@@ -6,6 +6,7 @@ use std::sync::Arc;
 use slab::Slab;
 
 use super::placeholder::{Placeholder, PlaceholderGuard, PlaceholderResult, WaitResult};
+use crate::ambient::hw::HwMetric;
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Random, Sequential};
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
@@ -48,6 +49,8 @@ where
     range: Range<u64>,
     is_sequential: bool,
     placeholder: Arc<Placeholder>,
+    /// Shares a fetch this pipeline has in flight, so its leader's round.
+    follower: bool,
 }
 
 /// Outcome of [`pick_source`]: either the requested range is already available
@@ -171,6 +174,10 @@ where
     pending: VecDeque<ScheduledRead<'file, R, U>>,
     /// Resolved reads, ready to be returned by `wait`.
     results: VecDeque<(U, &'file [u8])>,
+    /// [`HwMetric::RemoteIoRounds`]: misses of the current round not yet returned.
+    in_round: usize,
+    /// Misses scheduled since the current round started.
+    next_round: usize,
 }
 
 impl<'file, R, U> DiskCachePipeline<'file, R, U>
@@ -189,6 +196,26 @@ where
             let _ = remote_pipeline.set(remote);
         }
         Ok(remote_pipeline.get_mut().expect("just initialized"))
+    }
+
+    /// Return a miss; the first return after a round is used up starts the
+    /// next one.
+    ///
+    /// # Safety
+    /// As [`read_local`].
+    unsafe fn finish(&mut self, read: ScheduledRead<'file, R, U>) -> UioResult<(U, ACow<'file>)>
+    where
+        R: DiskCacheRemote,
+    {
+        if !read.follower {
+            if self.in_round == 0 {
+                HwMetric::RemoteIoRounds.bump(1);
+                self.in_round = std::mem::take(&mut self.next_round);
+            }
+            self.in_round -= 1;
+        }
+        let slice = unsafe { read_local::<R>(read.file, read.range, read.is_sequential)? };
+        Ok((read.user_data, ACow::Borrowed(slice)))
     }
 
     /// Number of remote fetches currently in flight.
@@ -247,6 +274,8 @@ where
                 self.in_flight.clear();
                 self.pending.clear();
                 self.remote_pipeline.take();
+                self.in_round = 0;
+                self.next_round = 0;
                 return Err(err);
             }
         };
@@ -263,7 +292,7 @@ where
     fn handle_timed_out_wait(
         &mut self,
         read: ScheduledRead<'file, R, U>,
-    ) -> UioResult<Option<(U, &'file [u8])>>
+    ) -> UioResult<Option<(U, ACow<'file>)>>
     where
         R: DiskCacheRemote,
     {
@@ -274,8 +303,7 @@ where
         // confirm it isn't available locally
         let blocks_range = to_block_range(read.range.clone());
         if state.local.contains(blocks_range) {
-            let slice = unsafe { read_local::<R>(read.file, read.range, read.is_sequential)? };
-            return Ok(Some((read.user_data, slice)));
+            return unsafe { self.finish(read) }.map(Some);
         }
 
         // fetch independently on this pipeline
@@ -305,6 +333,8 @@ where
             in_flight: Slab::new(),
             pending: VecDeque::new(),
             results: VecDeque::new(),
+            in_round: 0,
+            next_round: 0,
         })
     }
 
@@ -342,6 +372,7 @@ where
                     .find(|(_, inflight)| inflight.covers(file, &blocks_range))
                     .map(|(_, inflight)| inflight.guard.placeholder().clone());
 
+                let follower = self_placeholder.is_some();
                 let placeholder = if let Some(placeholder) = self_placeholder {
                     placeholder
                 } else {
@@ -368,7 +399,9 @@ where
                     range,
                     is_sequential: P::IS_SEQUENTIAL,
                     placeholder,
+                    follower,
                 });
+                self.next_round += usize::from(!follower);
             }
         }
         Ok(())
@@ -406,8 +439,7 @@ where
                 .position(|read| read.placeholder.is_completed())
             {
                 let read = self.pending.remove(idx).expect("idx exists");
-                let slice = unsafe { read_local::<R>(read.file, read.range, read.is_sequential)? };
-                return Ok(Some((read.user_data, ACow::Borrowed(slice))));
+                return unsafe { self.finish(read) }.map(Some);
             }
 
             // Drive remote fetches this pipeline is leading
@@ -419,18 +451,14 @@ where
             // Wait for a piggybacking read to complete or promote to leader
             if let Some(read) = self.pending.pop_front() {
                 match read.placeholder.wait() {
-                    WaitResult::Completed => {
-                        let slice =
-                            unsafe { read_local::<R>(read.file, read.range, read.is_sequential)? };
-                        return Ok(Some((read.user_data, ACow::Borrowed(slice))));
-                    }
+                    WaitResult::Completed => return unsafe { self.finish(read) }.map(Some),
                     WaitResult::Promoted(guard) => {
                         self.schedule_remote_fetch(read.file, guard, read.is_sequential)?;
                         self.pending.push_front(read);
                     }
                     WaitResult::TimedOut => {
-                        if let Some((user_data, slice)) = self.handle_timed_out_wait(read)? {
-                            return Ok(Some((user_data, ACow::Borrowed(slice))));
+                        if let Some(done) = self.handle_timed_out_wait(read)? {
+                            return Ok(Some(done));
                         }
                     }
                 }

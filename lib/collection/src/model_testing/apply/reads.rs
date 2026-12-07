@@ -24,7 +24,7 @@ use shard::scroll::ScrollRequestInternal;
 use shard::segment_holder::SegmentId;
 
 use super::super::op::{
-    FusionKind, ModelFilter, NamedVectors, Prefetch, QUERY_TEXT_ALL, ScrollFilter,
+    FilterExpr, FusionKind, ModelFilter, NamedVectors, Prefetch, QUERY_TEXT_ALL, ScrollFilter,
     canonical_sparse, dense_diff, dense_matches, has_num, is_empty_filter, is_empty_matches,
     is_null_filter, is_null_matches, match_has_id_filter, match_has_vector_filter,
     match_num_and_slice_filter, match_num_filter, match_slice_filter, match_tag_filter,
@@ -719,7 +719,7 @@ pub(super) async fn apply_query_fusion(
             k: DEFAULT_RRF_K,
             weights: None,
         },
-        FusionKind::Dbsf => FusionInternal::Dbsf,
+        FusionKind::Dbsf => FusionInternal::Dbsf { weights: None },
     };
     let returned = collection
         .query(
@@ -1949,6 +1949,84 @@ fn check_scores_by_definition(
             doc.len,
             point.score,
             shard_docs.len(),
+        );
+    }
+}
+
+/// Nearest search restricted by a generated boolean filter. Every result has the vector and
+/// matches the filter in the model, and an exact scan returns exactly `limit` of the candidates
+/// (or all of them). Scores are not compared, like in `Search`.
+pub(super) async fn apply_search_by_expr(
+    collection: &Collection,
+    model: &Model,
+    vector_name: &str,
+    query: &VectorValue,
+    limit: usize,
+    exact: bool,
+    expr: &FilterExpr,
+) {
+    let ctx = format!("search_by_expr(name={vector_name}, exact={exact}, limit={limit}, {expr:?})");
+    let named_query = NamedQuery::new(nearest_internal_query(query), vector_name);
+    let results: Vec<PointIdType> = collection
+        .search(
+            CoreSearchRequest {
+                query: QueryEnum::Nearest(named_query),
+                filter: Some(expr.filter()),
+                params: Some(SearchParams {
+                    exact,
+                    ..Default::default()
+                }),
+                limit,
+                offset: 0,
+                with_payload: None,
+                with_vector: None,
+                score_threshold: None,
+            },
+            None,
+            None,
+            &ShardSelectorInternal::All,
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap_or_else(|e| panic!("{ctx} failed: {e:?}"))
+        .iter()
+        .map(|r| r.id)
+        .collect();
+
+    let candidates: AHashSet<PointIdType> = model
+        .iter()
+        .filter(|(_, entry)| entry.vectors.contains_key(vector_name))
+        .filter(|(_, entry)| expr.matches(&entry.payload))
+        .map(|(id, _)| *id)
+        .collect();
+    let returned: AHashSet<PointIdType> = results.iter().copied().collect();
+    assert_eq!(
+        returned.len(),
+        results.len(),
+        "{ctx}: an id is returned twice"
+    );
+    let mut extra: Vec<_> = returned.difference(&candidates).copied().collect();
+    extra.sort();
+    assert!(
+        extra.is_empty(),
+        "{ctx}: returned ids that do not match in the model: {extra:?}",
+    );
+    let expected_len = limit.min(candidates.len());
+    if nearest_is_strict(exact, query) {
+        let mut missing: Vec<_> = candidates.difference(&returned).copied().collect();
+        missing.sort();
+        assert_eq!(
+            results.len(),
+            expected_len,
+            "{ctx}: {} candidates in the model, not returned: {missing:?}",
+            candidates.len(),
+        );
+    } else {
+        assert!(
+            results.len() <= expected_len,
+            "{ctx}: returned {} points, expected at most {expected_len}",
+            results.len(),
         );
     }
 }

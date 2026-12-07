@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
@@ -12,7 +11,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::{ProgressTracker, ProgressTree, new_progress_tracker};
 use common::types::ScoredPointOffset;
-use ordered_float::OrderedFloat;
 use parking_lot::Mutex;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -61,7 +59,7 @@ fn build_hnsw_with_progress(
     progress: ProgressTracker,
 ) -> HNSWIndex {
     let permit_cpu_count = get_num_indexing_threads(hnsw_config.max_indexing_threads);
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
     let mut build_rng = StdRng::seed_from_u64(100);
 
     let vector_storage = &segment.vector_data[DEFAULT_VECTOR_NAME].vector_storage;
@@ -77,7 +75,7 @@ fn build_hnsw_with_progress(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device,
             rng: &mut build_rng,
@@ -184,13 +182,15 @@ fn test_gpu_filterable_hnsw() {
 
     let hnsw_config = HnswConfig {
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold,
         max_indexing_threads: 2,
         on_disk: Some(false),
         memory: None,
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     // Pre-generate queries
@@ -205,12 +205,7 @@ fn test_gpu_filterable_hnsw() {
             let right_range = left_range + range_size;
             let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
                 JsonPath::new(int_key),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat::from(f64::from(left_range))),
-                    lte: Some(OrderedFloat::from(f64::from(right_range))),
-                },
+                Range::from_bounds_float(f64::from(left_range)..=f64::from(right_range)),
             )));
             (query, filter)
         })
@@ -366,13 +361,15 @@ fn test_gpu_before_pipnn() {
     let int_key = "int";
     let hnsw_config = HnswConfig {
         m: 8,
-        ef_construct: 16,
+        ef_construct: Some(16),
         full_scan_threshold: 32, // KB
         max_indexing_threads: 2,
         on_disk: Some(false),
         memory: None,
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     let gpu_instance = gpu::GPU_TEST_INSTANCE.clone();

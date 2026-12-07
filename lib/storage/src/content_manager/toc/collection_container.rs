@@ -11,6 +11,7 @@ use collection::shards::shard::PeerId;
 use common::fs::safe_delete_in_tmp;
 
 use super::TableOfContent;
+use super::temp_directories::DELETED_SUBDIR_NAME;
 use crate::content_manager::alias_mapping::AliasMapping;
 use crate::content_manager::collection_meta_ops::*;
 use crate::content_manager::collections_ops::Checker as _;
@@ -20,6 +21,7 @@ use crate::content_manager::consensus_state_machine::{Action, NodeContext};
 use crate::content_manager::errors::StorageError;
 use crate::content_manager::{CollectionContainer, consensus_manager};
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 
 impl CollectionContainer for TableOfContent {
     fn apply_action(&self, action: Action) -> Result<(), StorageError> {
@@ -106,6 +108,14 @@ impl CollectionContainer for TableOfContent {
 
     fn set_quota_config(&self, config: QuotaConfig) -> Result<(), StorageError> {
         Ok(self.quota_manager().set_config(config)?)
+    }
+
+    fn shared_indexing_config(&self) -> Option<SharedIndexingConfig> {
+        self.shared_indexing().config()
+    }
+
+    fn set_shared_indexing_config(&self, config: SharedIndexingConfig) -> Result<(), StorageError> {
+        self.shared_indexing().set_config(config)
     }
 
     fn sync_local_state(&self) -> Result<(), StorageError> {
@@ -311,7 +321,7 @@ impl TableOfContent {
                         drop(existing_collection);
 
                         let path = self.get_collection_path(id);
-                        let deleted_dir = self.storage_config.storage_path.join(".deleted");
+                        let deleted_dir = self.storage_config.storage_path.join(DELETED_SUBDIR_NAME);
 
                         let to_delete =
                             safe_delete_in_tmp(&path, &deleted_dir).map_err(|cleanup_error| {

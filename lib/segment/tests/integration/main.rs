@@ -23,6 +23,8 @@ mod multivector_hnsw_test;
 mod multivector_quantization_test;
 mod nested_filtering_test;
 mod payload_index_test;
+#[cfg(feature = "remote-indexing")]
+mod remote_indexing_test;
 mod scroll_filtering_test;
 mod segment_builder_test;
 mod segment_on_disk_snapshot;
@@ -36,3 +38,4 @@ mod tenant_graph_test;
 mod text_bm25_test;
 mod text_statistics_test;
 mod unindexed_text_match_test;
+mod vector_datatypes_test;

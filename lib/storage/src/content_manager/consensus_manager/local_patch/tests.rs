@@ -26,6 +26,7 @@ use crate::content_manager::consensus_state_machine::tests::{
 use crate::content_manager::consensus_state_machine::{Action, NodeContext};
 use crate::content_manager::errors::StorageError;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 
 const COLLECTION: &str = "books";
 const OTHER_PEER_ID: PeerId = PEER_ID + 1;
@@ -102,6 +103,30 @@ fn quota_config_is_set_only_if_changed() {
     );
     assert_eq!(container.quota_config_updates.load(Ordering::Relaxed), 1);
     assert_eq!(*container.quota_config.lock(), quota_config);
+}
+
+/// A switch that was never set through the API is not persisted by a patch: the peer keeps
+/// following its own `enabled_by_default`
+#[test]
+fn shared_indexing_is_set_only_if_changed() {
+    let dir = tempdir();
+    let container = Arc::new(container());
+    let manager = manager(container.clone(), dir.path());
+
+    patch(
+        &manager,
+        json!({ "cluster_metadata": { "owner": "support" } }),
+        PatchMode::Apply,
+    );
+    assert_eq!(*container.shared_indexing.lock(), None);
+
+    let disabled = SharedIndexingConfig { enabled: false };
+    patch(
+        &manager,
+        json!({ "shared_indexing": disabled }),
+        PatchMode::Apply,
+    );
+    assert_eq!(*container.shared_indexing.lock(), Some(disabled));
 }
 
 #[test]
@@ -208,6 +233,7 @@ fn container() -> Container {
         collections: Mutex::new(HashMap::from([(COLLECTION.to_string(), collection)])),
         aliases: Mutex::new(AliasMapping::default()),
         quota_config: Mutex::new(QuotaConfig::default()),
+        shared_indexing: Mutex::new(None),
         quota_config_updates: AtomicUsize::new(0),
         fail_set_quota_config: AtomicBool::new(false),
     }
@@ -218,6 +244,7 @@ struct Container {
     collections: Mutex<HashMap<CollectionId, State>>,
     aliases: Mutex<AliasMapping>,
     quota_config: Mutex<QuotaConfig>,
+    shared_indexing: Mutex<Option<SharedIndexingConfig>>,
     quota_config_updates: AtomicUsize,
     fail_set_quota_config: AtomicBool,
 }
@@ -253,6 +280,15 @@ impl CollectionContainer for Container {
 
         self.quota_config_updates.fetch_add(1, Ordering::Relaxed);
         *self.quota_config.lock() = config;
+        Ok(())
+    }
+
+    fn shared_indexing_config(&self) -> Option<SharedIndexingConfig> {
+        *self.shared_indexing.lock()
+    }
+
+    fn set_shared_indexing_config(&self, config: SharedIndexingConfig) -> Result<(), StorageError> {
+        *self.shared_indexing.lock() = Some(config);
         Ok(())
     }
 

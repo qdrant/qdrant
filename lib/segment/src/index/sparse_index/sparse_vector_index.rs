@@ -261,6 +261,8 @@ impl<TInvertedIndex: InvertedIndex> SparseVectorIndex<TInvertedIndex> {
             });
         }
 
+        // Restoring a snapshot validates a persisted index that is loaded here, or removes it to be
+        // rebuilt below. Keep the load conditions in sync with `validate_restored_segment`
         let stored_version = TInvertedIndex::Version::load_universal(&MmapFs, path)?;
         if stored_version == Some(TInvertedIndex::Version::current()) {
             let config = SparseIndexConfig::load(&SparseIndexConfig::get_config_path(path))?;

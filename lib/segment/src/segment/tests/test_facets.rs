@@ -29,7 +29,6 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use common::types::DeferredBehavior;
-use ordered_float::OrderedFloat;
 use tempfile::{Builder, TempDir};
 
 use crate::data_types::facets::{FacetParams, FacetValue};
@@ -127,10 +126,7 @@ fn build_segment_tags(n: usize, tags_per_point: usize) -> (TempDir, Segment) {
 fn seq_below(n: usize) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(SEQ_KEY),
-        Range {
-            lt: Some(OrderedFloat(n as f64)),
-            ..Default::default()
-        },
+        Range::from_bounds_float(..n as f64),
     )))
 }
 

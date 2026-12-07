@@ -217,7 +217,7 @@ fn transpose4x4(r: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
 /// `dst`.
 #[target_feature(enable = "neon")]
 #[inline]
-unsafe fn transpose8x8(src: *const u32, ss: usize, dst: *mut u32, ds: usize) {
+pub(super) unsafe fn transpose8x8(src: *const u32, ss: usize, dst: *mut u32, ds: usize) {
     // SAFETY: reads and writes only the 8 x 8 cells, which the caller guarantees valid
     unsafe {
         for i in (0..8).step_by(4) {

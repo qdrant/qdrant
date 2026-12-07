@@ -75,12 +75,14 @@ fn segment_config(optimized: bool) -> SegmentConfig {
         Indexes::Hnsw(HnswConfig {
             memory: None,
             m: 8,
-            ef_construct: 32,
+            ef_construct: Some(32),
             full_scan_threshold: 1,
             max_indexing_threads: 4,
             on_disk: Some(false),
             payload_m: None,
             inline_storage: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
         })
     } else {
         Indexes::Plain {}
@@ -256,12 +258,7 @@ fn filters() -> [(&'static str, Filter); 4] {
     )));
     let range = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new("num"),
-        Range {
-            lt: Some(300.0.into()),
-            gt: None,
-            gte: None,
-            lte: None,
-        },
+        Range::from_bounds_float(..300.0),
     )));
     let nested = Filter::new_must(Condition::Nested(NestedCondition::new(Nested {
         key: JsonPath::new("items"),
