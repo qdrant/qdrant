@@ -894,3 +894,37 @@ fn test_unseen_token_estimation_is_primary() {
         assert_eq!(matched, 0, "{condition:?}");
     }
 }
+
+/// An object store opens a file without checking that it exists. An index
+/// without the length sidecar must still open over one when nothing
+/// preopened it, as on a config reload.
+#[test]
+fn test_cold_open_without_doc_len_sidecar() {
+    use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
+    use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
+
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("cold_no_doc_len").tempdir().unwrap();
+    drop(two_document_mmap_index(
+        temp_dir.path().to_path_buf(),
+        false,
+    ));
+
+    let cold = ColdFs::new(temp_dir.path());
+    let config = TextIndexParams {
+        tokenizer: TokenizerType::Whitespace,
+        lowercase: Some(true),
+        phrase_matching: Some(false),
+        ..TextIndexParams::default()
+    };
+    let index = ReadOnlyFullTextIndex::<ColdFile>::open_immutable(
+        &cold.fs,
+        temp_dir.path().to_path_buf(),
+        config,
+        Memory::Cold,
+        &BitVec::new(),
+    )
+    .unwrap()
+    .expect("the index is on disk");
+    assert_eq!(index.document_count(), 2);
+}

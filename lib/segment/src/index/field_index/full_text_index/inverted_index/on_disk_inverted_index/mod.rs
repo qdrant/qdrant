@@ -993,7 +993,10 @@ pub(super) fn read_doc_len_codes<S: UniversalRead>(
     let Some(file) = OneshotFile::open(fs, &sidecar_path).ok_not_found()? else {
         return Ok(None);
     };
-    let bytes = file.read_whole::<u8>()?;
+    // An object store opens lazily: a missing sidecar only surfaces at the read.
+    let Some(bytes) = file.read_whole::<u8>().ok_not_found()? else {
+        return Ok(None);
+    };
     match doc_len_sidecar::read_codes(&bytes, total_count) {
         Ok(codes) => Ok(Some(codes)),
         Err(reason) => {
