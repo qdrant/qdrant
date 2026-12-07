@@ -39,6 +39,7 @@ unsafe impl Plain for f32 {}
 unsafe impl Plain for i32 {}
 unsafe impl Plain for u16 {}
 unsafe impl Plain for i16 {}
+unsafe impl Plain for i8 {}
 unsafe impl Plain for u8 {}
 unsafe impl Plain for Bits {}
 unsafe impl Plain for Codes2 {}

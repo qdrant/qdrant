@@ -4,6 +4,7 @@ mod consensus;
 mod greeting;
 mod issues_setup;
 mod migrations;
+mod remote_indexing;
 mod settings;
 mod snapshots;
 mod startup;
@@ -53,9 +54,11 @@ use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_reporting::TelemetryReporter;
 use crate::greeting::welcome;
 use crate::migrations::single_to_cluster::handle_existing_collections;
-use crate::settings::Settings;
+use crate::settings::{ResourceLimitsConfig, Settings};
 use crate::snapshots::{recover_full_snapshot, recover_snapshots};
-use crate::startup::{remove_started_file_indicator, touch_started_file_indicator};
+use crate::startup::{
+    raise_open_files_limit, remove_started_file_indicator, touch_started_file_indicator,
+};
 
 #[cfg(jemalloc)]
 #[global_allocator]
@@ -131,7 +134,7 @@ struct Args {
     /// If it doesn't have - it'll remove other peers from voters promote
     ///             the current peer to the leader and the single member of the cluster.
     ///             It'll also compact consensus WAL to force snapshot
-    #[arg(long, action, default_value_t = false)]
+    #[arg(long, action, default_value_t = false, env = "QDRANT_REINIT")]
     reinit: bool,
 }
 
@@ -408,9 +411,22 @@ fn main() -> anyhow::Result<()> {
 
     setup_panic_hook(reporting_enabled, reporting_id.to_string());
 
+    if let Some(delay_sec) = settings.startup_delay_sec.filter(|&sec| sec > 0) {
+        log::warn!("Delaying startup by {delay_sec} seconds (startup_delay_sec)");
+        std::thread::sleep(Duration::from_secs(delay_sec));
+    }
+
     //
     // Runtime tuning knobs
     //
+
+    if settings
+        .resource_limits
+        .as_ref()
+        .is_some_and(ResourceLimitsConfig::raise_open_files_limit)
+    {
+        raise_open_files_limit();
+    }
 
     set_global(settings.storage.mmap_advice);
 
@@ -470,6 +486,12 @@ fn main() -> anyhow::Result<()> {
 
     // Validate as soon as possible, but we must initialize logging first
     settings.validate_and_warn();
+
+    //
+    // Remote indexing
+    //
+
+    remote_indexing::init_remote_indexing(&settings);
 
     //
     // Storage directory & filesystem compatibility
@@ -606,7 +628,7 @@ fn main() -> anyhow::Result<()> {
             TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
 
-        telemetry_collector = Arc::new(tokio::sync::Mutex::new(telemetry));
+        telemetry_collector = Arc::new(telemetry);
 
         // `raft` crate uses `slog` crate so it is needed to use `slog_stdlog::StdLog` to forward
         // logs from it to `log` crate
@@ -692,7 +714,7 @@ fn main() -> anyhow::Result<()> {
             TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
 
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
-        telemetry_collector = Arc::new(tokio::sync::Mutex::new(telemetry));
+        telemetry_collector = Arc::new(telemetry);
         health_checker = None;
     };
 

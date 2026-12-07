@@ -13,8 +13,10 @@ workspace = true
 
 [features]
 default = []
-testing = ["common/testing", "sparse/testing", "gpu/testing", "quantization/testing", "dep:exhaustive"]
+testing = ["common/testing", "sparse/testing", "gpu/testing", "quantization/testing", "io_bridge/testing", "dep:exhaustive"]
 gpu = ["gpu/gpu"]
+# Build HNSW graphs on a remote indexing service. Off for Edge.
+remote-indexing = []
 
 [build-dependencies]
 cc = { workspace = true }
@@ -244,4 +246,8 @@ harness = false
 
 [[bench]]
 name = "tokenizers"
+harness = false
+
+[[bench]]
+name = "cold_io"
 harness = false

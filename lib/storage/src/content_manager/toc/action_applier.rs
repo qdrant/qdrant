@@ -508,7 +508,8 @@ impl TableOfContent {
             | Action::RemovePeer { .. }
             | Action::SetPeerMetadata { .. }
             | Action::SetClusterMetadataKey { .. }
-            | Action::SetQuotaConfig { .. } => Err(StorageError::service_error(format!(
+            | Action::SetQuotaConfig { .. }
+            | Action::SetSharedIndexing { .. } => Err(StorageError::service_error(format!(
                 "Action applier does not support {action:?}"
             ))),
 

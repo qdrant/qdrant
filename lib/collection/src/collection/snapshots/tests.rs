@@ -216,14 +216,11 @@ async fn snapshot_rejects_concurrent_resharding_cleanup() {
     let err = match result {
         Err(err) => err,
         Ok(snapshot) => {
-            let unpacked = tempfile::tempdir().unwrap();
-            tar_unpack_file(&snapshots_dir.path().join(snapshot.name), unpacked.path()).unwrap();
-            assert!(!shard_path(unpacked.path(), 1).exists());
-            // Restore just the topology that was archived so a late shard count cannot
-            // hide whether the archive actually contains the point.
-            config.save(unpacked.path()).unwrap();
-            let (_dir, recovered) =
-                load_snapshot(SnapshotData::Unpacked(unpacked), snapshots_dir.path()).await;
+            // Upstream captures the original shard count with the original shard list.
+            // Restore the actual published archive without rewriting its metadata.
+            let data =
+                SnapshotData::new_packed_persistent(snapshots_dir.path().join(snapshot.name));
+            let (_dir, recovered) = load_snapshot(data, snapshots_dir.path()).await;
             assert_eq!(
                 point_ids(&recovered, 0).await,
                 vec![id],

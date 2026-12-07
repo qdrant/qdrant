@@ -8,7 +8,7 @@ use common::ambient;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
 use quantization::turboquant::TQBits;
-use quantization::turboquant::matrix::CODES_IN_F32;
+use quantization::turboquant::matrix::codes_in_f32;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{RngExt as _, SeedableRng as _};
@@ -115,9 +115,14 @@ impl Fixture {
     /// The best `K` columns of each row by brute force, as `(column position, score)`.
     fn expected(&self, rows: &[PointOffsetType], cols: MatrixCols) -> Vec<Vec<(u32, f32)>> {
         let deleted = BitVec::repeat(false, POINTS);
-        let scorer =
-            FilteredScorer::new_internal(0, &self.storage, self.quantized.as_ref(), None, &deleted)
-                .unwrap();
+        let scorer = FilteredScorer::new_internal(
+            0,
+            &self.storage,
+            self.quantized.as_ref(),
+            None,
+            self.storage.not_deleted_checker(&deleted),
+        )
+        .unwrap();
         let col_ids = match cols {
             MatrixCols::Rows => rows,
             MatrixCols::Other(cols) => cols,
@@ -159,7 +164,7 @@ impl Fixture {
     }
 
     /// [`Self::check`] with TurboQuant operands that decode the Normal 2, 4, and 8 bits to f32,
-    /// as on aarch64.
+    /// as on aarch64 without the dot product instructions.
     #[expect(clippy::wildcard_enum_match_arm, reason = "test code")]
     fn check_codes_in_f32(&self, tolerance: Tolerance) {
         let scorer = match (&self.storage, &self.quantized) {
@@ -334,17 +339,18 @@ fn turbo_quantization_weighted(
     Fixture::new(Element::F32, distance, Some(turbo(bits))).check(Tolerance::Input(2e-6));
 }
 
-/// The integer operands, or on aarch64 their codes decoded to f32, which round once the sums
-/// pass 2²⁴, see `CODES_IN_F32`.
+/// The integer operands, or on aarch64 without the dot product instructions their codes decoded
+/// to f32, which round once the sums pass 2²⁴, see `codes_in_f32`.
 fn codes_tolerance() -> Tolerance {
-    if CODES_IN_F32 {
+    if codes_in_f32() {
         Tolerance::Input(2e-6)
     } else {
         Tolerance::Exact
     }
 }
 
-/// Integer sums of grid values, in the same order of operations: exact, except on aarch64.
+/// Integer sums of grid values, in the same order of operations: exact, except on aarch64
+/// without the dot product instructions.
 #[rstest]
 fn turbo_quantization_eight_bits(
     #[values(Distance::Dot, Distance::Cosine, Distance::Euclid)] distance: Distance,
@@ -354,7 +360,8 @@ fn turbo_quantization_eight_bits(
     Fixture::new(Element::F32, distance, Some(config)).check(codes_tolerance());
 }
 
-/// The aarch64 operands of [`turbo_quantization_eight_bits`] on every platform.
+/// The operands of [`turbo_quantization_eight_bits`] on aarch64 without the dot product
+/// instructions, on every platform.
 #[rstest]
 fn turbo_quantization_eight_bits_in_f32(
     #[values(Distance::Dot, Distance::Cosine, Distance::Euclid)] distance: Distance,
@@ -364,7 +371,7 @@ fn turbo_quantization_eight_bits_in_f32(
     Fixture::new(Element::F32, distance, Some(config)).check_codes_in_f32(Tolerance::Input(2e-6));
 }
 
-/// As TurboQuant quantization: exact, except on aarch64.
+/// As TurboQuant quantization: exact, except on aarch64 without the dot product instructions.
 #[rstest]
 fn turbo_storage(
     #[values(TQBits::Bits4, TQBits::Bits8)] bits: TQBits,
@@ -374,7 +381,8 @@ fn turbo_storage(
     Fixture::new(Element::Turbo(bits), distance, None).check(codes_tolerance());
 }
 
-/// The aarch64 operands of [`turbo_storage`] on every platform.
+/// The operands of [`turbo_storage`] on aarch64 without the dot product instructions, on every
+/// platform.
 #[rstest]
 fn turbo_storage_in_f32(
     #[values(TQBits::Bits4, TQBits::Bits8)] bits: TQBits,

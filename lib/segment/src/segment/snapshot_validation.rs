@@ -1,0 +1,117 @@
+//! Validation of segments restored from an untrusted snapshot.
+//!
+//! Load and search trust some on-disk structures to be well-formed. We build those ourselves,
+//! but a snapshot may contain anything, so we check them before a restored segment can be loaded.
+
+use std::path::Path;
+
+use common::ambient;
+use common::reason::reason;
+use common::storage_version::StorageVersion;
+use common::universal_io::{MmapFile, MmapFs};
+use fs_err as fs;
+use half::f16;
+use sparse::common::types::{QuantizedU8, Weight};
+use sparse::index::inverted_index::InvertedIndex;
+use sparse::index::inverted_index::inverted_index_compressed_mmap::InvertedIndexCompressedMmap;
+
+use super::{Segment, SegmentVersion};
+use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::sparse_index::sparse_index_config::SparseIndexConfig;
+use crate::segment_constructor::get_vector_index_path;
+use crate::types::{VectorName, VectorStorageDatatype};
+
+/// Validate a segment restored from a snapshot, before it is loaded.
+pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<()> {
+    let _scope = ambient::unmeasured_guard(reason("Validating a segment restored from a snapshot"));
+
+    // Legacy segment states predate sparse vectors, see `load_segment`
+    if let Some(version) = SegmentVersion::load_universal(&MmapFs, segment_path)?
+        && version.major == 0
+        && version.minor <= 5
+    {
+        return Ok(());
+    }
+
+    let state = Segment::load_state(segment_path)?;
+    for (vector_name, sparse_config) in &state.config.sparse_vector_data {
+        let index_path = get_vector_index_path(segment_path, vector_name);
+        validate_sparse_vector_index(vector_name, &sparse_config.index, &index_path)?;
+    }
+
+    Ok(())
+}
+
+/// Validate the posting lists of a persisted sparse vector index. Remove an invalid index, so
+/// loading the segment rebuilds it from the vector storage. Read-only segments can't rebuild it,
+/// and fail to load instead.
+///
+/// Validates exactly what is loaded, see `open_or_create_sparse_vector_index`,
+/// `SparseVectorIndex::plan` and, for read-only segments, `VectorIndexReadEnum::open_sparse`.
+fn validate_sparse_vector_index(
+    vector_name: &VectorName,
+    config: &SparseIndexConfig,
+    path: &Path,
+) -> OperationResult<()> {
+    if !config.index_type.is_persisted() {
+        // Built from the vector storage on load
+        return Ok(());
+    }
+
+    // Both persisted index types use the same file format
+    let result = match config.datatype.unwrap_or_default() {
+        VectorStorageDatatype::Float32 => validate_compressed_index::<f32>(config, path),
+        VectorStorageDatatype::Float16 => validate_compressed_index::<f16>(config, path),
+        VectorStorageDatatype::Uint8 => validate_compressed_index::<QuantizedU8>(config, path),
+        // Never loaded, rebuilding doesn't help
+        VectorStorageDatatype::Turbo4
+        | VectorStorageDatatype::Turbo8
+        | VectorStorageDatatype::Turbo16 => {
+            return Err(OperationError::validation_error(format!(
+                "Sparse vector index {vector_name:?} does not support turbo datatypes",
+            )));
+        }
+    };
+
+    if let Err(err) = result {
+        log::warn!(
+            "Sparse vector index {vector_name:?} from snapshot is invalid, removing it to rebuild on load: {err}",
+        );
+        fs::remove_dir_all(path)?;
+    }
+
+    Ok(())
+}
+
+fn validate_compressed_index<W: Weight>(
+    config: &SparseIndexConfig,
+    path: &Path,
+) -> OperationResult<()> {
+    type Index<W> = InvertedIndexCompressedMmap<W, MmapFile>;
+
+    // An index with another version is not loaded, but rebuilt or rejected
+    let version = <Index<W> as InvertedIndex>::Version::load_universal(&MmapFs, path)?;
+    if version != Some(<Index<W> as InvertedIndex>::Version::current()) {
+        return Ok(());
+    }
+
+    // Read-only segments take the datatype from the stored index config instead, so it must match
+    // to validate the same layout they load
+    let stored_config = SparseIndexConfig::load(&SparseIndexConfig::get_config_path(path))?;
+    if stored_config.datatype.unwrap_or_default() != config.datatype.unwrap_or_default() {
+        return Err(OperationError::validation_error(
+            "datatype of the stored sparse index config does not match the segment config",
+        ));
+    }
+
+    let index = Index::<W>::open_ro(&MmapFs, path)?;
+    index.validate()?;
+
+    // Unpacking and validating pulled the whole index into the page cache, drop it again if the
+    // index is meant to stay on disk
+    if config.memory_placement().is_cold() {
+        index.clear_cache()?;
+    }
+
+    Ok(())
+}

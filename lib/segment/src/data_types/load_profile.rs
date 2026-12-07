@@ -128,6 +128,23 @@ impl LoadProfile {
         };
     }
 
+    /// Stop warming components the caller knows load cold anyway. Dropping every payload
+    /// field also parks the payload storage. Meant for comparing profiles: opening with the
+    /// result defers dropped vectors' HNSW graphs to first use.
+    pub fn retain_warm(
+        &mut self,
+        mut keep_vector: impl FnMut(&VectorName) -> bool,
+        mut keep_payload_field: impl FnMut(&JsonPath) -> bool,
+    ) {
+        let Self {
+            warm_vectors,
+            warm_payload_fields,
+            deferred_points_threshold_kb: _,
+        } = self;
+        warm_vectors.retain(|name| keep_vector(name));
+        warm_payload_fields.retain(|field| keep_payload_field(field));
+    }
+
     /// Internal id from which points of a segment with `config` are deferred, or `None` to
     /// show every point. See [`segment_deferred_internal_id`].
     pub fn deferred_internal_id(&self, config: &SegmentConfig) -> Option<PointOffsetType> {
@@ -309,7 +326,6 @@ mod tests {
         assert_eq!(profile.payload_storage_placement(), None);
     }
 
-    /// 🤖 A filter without payload conditions shares the profile of no filter at all.
     #[test]
     fn filter_without_payload_conditions_parks_payload_storage_cold() {
         let unfiltered = LoadProfile::for_search("dense", None);
@@ -329,7 +345,6 @@ mod tests {
         assert_eq!(profile.payload_storage_placement(), None);
     }
 
-    /// 🤖 Ordering by a field and filtering on it share one profile.
     #[test]
     fn order_by_key_warms_like_a_filter_key() {
         let by_price = Filter::new_must(match_condition("price", "1"));

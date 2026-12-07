@@ -64,7 +64,7 @@ impl PayloadFieldIndexRead for MapIndex<IntPayloadType> {
         &self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<CardinalityEstimation>> {
-        Ok(estimate_cardinality_impl(self, condition))
+        estimate_cardinality_impl(self, condition)
     }
 
     fn for_each_payload_block(
@@ -111,7 +111,7 @@ where
         &self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<CardinalityEstimation>> {
-        Ok(estimate_cardinality_impl(self, condition))
+        estimate_cardinality_impl(self, condition)
     }
 
     fn for_each_payload_block(
@@ -141,7 +141,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
     let result: Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>> = match &condition.r#match {
         Some(Match::Value(MatchValue { value })) => match value {
             ValueVariants::String(_) => None,
-            ValueVariants::Integer(integer) => Some(Box::new(index.get_iterator(integer))),
+            ValueVariants::Integer(integer) => Some(index.get_iterator(integer)?),
             ValueVariants::Bool(_) => None,
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
@@ -167,12 +167,12 @@ fn filter_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
 fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
     index: &'a T,
     condition: &FieldCondition,
-) -> Option<CardinalityEstimation> {
-    match &condition.r#match {
+) -> OperationResult<Option<CardinalityEstimation>> {
+    Ok(match &condition.r#match {
         Some(Match::Value(MatchValue { value })) => match value {
             ValueVariants::String(_) => None,
             ValueVariants::Integer(integer) => {
-                let mut estimation = index.match_cardinality(integer);
+                let mut estimation = index.match_cardinality(integer)?;
                 estimation
                     .primary_clauses
                     .push(PrimaryCondition::Condition(Box::new(condition.clone())));
@@ -191,10 +191,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
                 }
             }
             AnyVariants::Integers(integers) => {
-                let estimations = integers
-                    .iter()
-                    .map(|integer| index.match_cardinality(integer))
-                    .collect::<Vec<_>>();
+                let mut estimations = Vec::with_capacity(integers.len());
+                index.count_for_values_batch(integers.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
@@ -209,10 +209,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
         },
         Some(Match::Except(MatchExcept { except })) => match except {
             AnyVariants::Strings(_) => None,
-            AnyVariants::Integers(integers) => Some(index.except_cardinality(integers)),
+            AnyVariants::Integers(integers) => Some(index.except_cardinality(integers)?),
         },
         _ => None,
-    }
+    })
 }
 
 fn for_each_payload_block_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
@@ -222,7 +222,7 @@ fn for_each_payload_block_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
     f: &mut dyn FnMut(PayloadBlockCondition) -> OperationResult<()>,
 ) -> OperationResult<()> {
     index.for_each_value(|value| {
-        let count = index.get_count_for_value(value).unwrap_or(0);
+        let count = index.get_count_for_value(value)?.unwrap_or(0);
         if count >= threshold {
             f(PayloadBlockCondition {
                 condition: FieldCondition::new_match(key.clone(), (*value).into()),

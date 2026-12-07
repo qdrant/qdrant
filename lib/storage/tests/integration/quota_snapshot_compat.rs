@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use storage::content_manager::consensus_manager::{CollectionsSnapshot, SnapshotData};
 use storage::quota::QuotaConfig;
+use storage::shared_indexing::SharedIndexingConfig;
 use storage::types::{PeerAddressById, PeerMetadataById};
 
 /// `SnapshotData` as an older peer defines it — no `quota_config` field.
@@ -33,6 +34,7 @@ fn quota_config_is_optional_in_both_directions() {
     let bytes = serde_cbor::to_vec(&legacy).unwrap();
     let new: SnapshotData = bytes.as_slice().try_into().unwrap();
     assert_eq!(new.quota_config, None);
+    assert_eq!(new.shared_indexing, None);
 
     // ... and one carrying a quota still parses on a peer that predates it
     let new = SnapshotData {
@@ -46,6 +48,7 @@ fn quota_config_is_optional_in_both_directions() {
             max_disk_usage_percent: Some(95),
             ..Default::default()
         }),
+        shared_indexing: Some(SharedIndexingConfig { enabled: false }),
     };
     let bytes = serde_cbor::to_vec(&new).unwrap();
     serde_cbor::from_slice::<LegacySnapshotData>(&bytes)

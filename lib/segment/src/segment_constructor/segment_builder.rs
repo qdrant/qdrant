@@ -211,6 +211,11 @@ impl SegmentBuilder {
         self.indexed_fields.insert(field, schema);
     }
 
+    /// Replaces the indexes gathered from the source segments.
+    pub fn set_indexed_fields(&mut self, fields: HashMap<PayloadKeyType, PayloadFieldSchema>) {
+        self.indexed_fields = fields;
+    }
+
     /// Get ordering value from the payload index
     ///
     /// Ordering value is used to sort points to keep points with the same payload together
@@ -351,8 +356,14 @@ impl SegmentBuilder {
             }
         }
 
-        if !self.defragment_keys.is_empty() {
-            points_to_insert.sort_unstable_by_key(|i| i.ordering);
+        // Copy points in the source segments' storage order, with or without defrag ordering.
+        //
+        // Reading in storage order makes sequential reads more efficient, and
+        // also helps keep points that were inserted together closer.
+        if self.defragment_keys.is_empty() {
+            points_to_insert.sort_unstable_by_key(|i| (i.internal_id, i.segment_index));
+        } else {
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.internal_id, i.segment_index));
         }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
@@ -733,8 +744,8 @@ impl SegmentBuilder {
             #[cfg(not(feature = "gpu"))]
             let gpu_device = None;
 
-            // Arc permit to share it with each vector store
-            let permit = Arc::new(permit);
+            // Each vector index gets the permit in turn
+            let mut permit = permit;
             check_process_stopped(stopped)?;
 
             progress_vector_index.start();
@@ -757,7 +768,7 @@ impl SegmentBuilder {
                         quantized_vectors: quantized_vectors.clone(),
                     },
                     VectorIndexBuildArgs {
-                        permit: permit.clone(),
+                        permit: &mut permit,
                         old_indices: &old_indices.remove(vector_name).unwrap(),
                         gpu_device: gpu_device.as_ref(),
                         stopped,
@@ -855,11 +866,6 @@ impl SegmentBuilder {
             }
 
             // We're done with CPU-intensive tasks, release CPU permit
-            debug_assert_eq!(
-                Arc::strong_count(&permit),
-                1,
-                "Must release CPU permit Arc everywhere",
-            );
             drop(permit);
 
             // Finalize the newly created segment by saving config and version

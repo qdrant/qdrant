@@ -22,8 +22,8 @@ use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::data_types::facets::{FacetParams, FacetValue};
 use segment::data_types::index::{
-    FloatIndexParams, FloatIndexType, IntegerIndexParams, IntegerIndexType, KeywordIndexParams,
-    KeywordIndexType, TextIndexParams, TextIndexType,
+    FloatIndexParams, FloatIndexType, GeoIndexParams, GeoIndexType, IntegerIndexParams,
+    IntegerIndexType, KeywordIndexParams, KeywordIndexType, TextIndexParams, TextIndexType,
 };
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use segment::entry::entry_point::{
@@ -36,7 +36,9 @@ use segment::fixtures::payload_fixtures::{
     generate_diverse_payload, random_filter, random_nested_filter, random_vector,
 };
 use segment::id_tracker::IdTrackerRead;
-use segment::index::field_index::{FieldIndex, PayloadFieldIndexRead, PrimaryCondition};
+use segment::index::field_index::{
+    FieldIndex, FieldIndexRead, PayloadFieldIndexRead, PrimaryCondition,
+};
 use segment::index::struct_payload_index::{IndexLoadMode, StorageType, StructPayloadIndex};
 use segment::index::{PayloadIndex, PayloadIndexRead};
 use segment::json_path::JsonPath;
@@ -52,7 +54,7 @@ use segment::types::PayloadSchemaType::{Integer, Keyword};
 use segment::types::{
     AnyVariants, Condition, Distance, FieldCondition, Filter, GeoBoundingBox, GeoLineString,
     GeoPoint, GeoPolygon, GeoRadius, HnswConfig, HnswGlobalConfig, Indexes, IsEmptyCondition,
-    Match, MinShould, Payload, PayloadField, PayloadFieldSchema, PayloadSchemaParams,
+    Match, Memory, MinShould, Payload, PayloadField, PayloadFieldSchema, PayloadSchemaParams,
     PayloadSchemaType, Range, SegmentConfig, ValueVariants, VectorDataConfig, VectorStorageType,
     WithPayload,
 };
@@ -388,6 +390,17 @@ impl TestSegments {
         segment
             .create_field_index(
                 opnum,
+                &JsonPath::new(GEO_KEY),
+                Some(&FieldParams(PayloadSchemaParams::Geo(GeoIndexParams {
+                    r#type: GeoIndexType::Geo,
+                    memory: Some(Memory::Cold),
+                    ..Default::default()
+                }))),
+            )
+            .unwrap();
+        segment
+            .create_field_index(
+                opnum,
                 &JsonPath::new(TEXT_KEY),
                 Some(&FieldParams(PayloadSchemaParams::Text(TextIndexParams {
                     r#type: TextIndexType::Text,
@@ -569,6 +582,31 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
         }
     }
 
+    // Cold geo primary clause of a draining read, served by `filter_into`.
+    let _scope = ambient::test_guard();
+    let mmap_payload_index = test_segments.mmap_segment.payload_index.borrow();
+    ensure!(
+        mmap_payload_index.field_indexes[&JsonPath::new(GEO_KEY)]
+            .iter()
+            .any(|index| index.is_cold())
+    );
+    let is_stopped = AtomicBool::new(false);
+    let matched_ids = |segment: &Segment| {
+        let offsets = segment
+            .payload_index
+            .borrow()
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))
+            .unwrap();
+        let id_tracker = segment.id_tracker.borrow();
+        let mut ids = offsets
+            .into_iter()
+            .map(|offset| id_tracker.external_id(offset).unwrap())
+            .collect_vec();
+        ids.sort_unstable();
+        ids
+    };
+    ensure!(matched_ids(&test_segments.mmap_segment) == matched_ids(&test_segments.plain_segment));
+
     Ok(())
 }
 
@@ -586,6 +624,7 @@ fn test_read_operations() -> Result<()> {
         test_cardinality_estimation,
         test_struct_payload_index,
         test_struct_payload_geo_boundingbox_index,
+        test_struct_payload_geo_boundingbox_antimeridian,
         test_struct_payload_geo_radius_index,
         test_struct_payload_geo_polygon_index,
         test_any_matcher_cardinality_estimation,
@@ -1094,11 +1133,34 @@ fn test_struct_payload_geo_boundingbox_index(test_segments: &TestSegments) -> Re
     };
 
     let condition = Condition::Field(FieldCondition::new_geo_bounding_box(
-        JsonPath::new("geo_key"),
+        JsonPath::new(GEO_KEY),
         geo_bbox,
     ));
 
     let query_filter = Filter::new_must(condition);
+
+    validate_geo_filter(test_segments, query_filter).context(here!())
+}
+
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11925>.
+fn test_struct_payload_geo_boundingbox_antimeridian(test_segments: &TestSegments) -> Result<()> {
+    let geo_bbox = GeoBoundingBox {
+        top_left: GeoPoint::new_unchecked(-0.1585271095280234, -72.68231617923877),
+        bottom_right: GeoPoint::new_unchecked(-33.90022915278294, -78.55463156518043),
+    };
+    let query_filter = Filter::new_must(Condition::Field(FieldCondition::new_geo_bounding_box(
+        JsonPath::new(GEO_KEY),
+        geo_bbox,
+    )));
+
+    let _scope = ambient::test_guard();
+    let is_stopped = AtomicBool::new(false);
+    let plain_index = test_segments.plain_segment.payload_index.borrow();
+    ensure!(
+        !plain_index
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))?
+            .is_empty()
+    );
 
     validate_geo_filter(test_segments, query_filter).context(here!())
 }
@@ -1113,7 +1175,7 @@ fn test_struct_payload_geo_radius_index(test_segments: &TestSegments) -> Result<
     };
 
     let condition = Condition::Field(FieldCondition::new_geo_radius(
-        JsonPath::new("geo_key"),
+        JsonPath::new(GEO_KEY),
         geo_radius,
     ));
 
@@ -1155,7 +1217,7 @@ fn test_struct_payload_geo_polygon_index(test_segments: &TestSegments) -> Result
     };
 
     let condition = Condition::Field(FieldCondition::new_geo_polygon(
-        JsonPath::new("geo_key"),
+        JsonPath::new(GEO_KEY),
         geo_polygon,
     ));
 

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::iter;
 use std::path::PathBuf;
 
@@ -169,7 +168,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRead>(
 ) -> OperationResult<Option<IdIter<'a>>> {
     let result: Option<IdIter<'a>> = match &condition.r#match {
         Some(Match::Value(MatchValue { value })) => match value {
-            ValueVariants::String(keyword) => Some(Box::new(index.get_iterator(keyword.as_str()))),
+            ValueVariants::String(keyword) => Some(index.get_iterator(keyword.as_str())?),
             ValueVariants::Integer(_) => None,
             ValueVariants::Bool(_) => None,
         },
@@ -222,7 +221,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
     let estimation = match &condition.r#match {
         Some(Match::Value(MatchValue { value })) => match value {
             ValueVariants::String(keyword) => {
-                let mut estimation = index.match_cardinality(keyword.as_str());
+                let mut estimation = index.match_cardinality(keyword.as_str())?;
                 estimation
                     .primary_clauses
                     .push(PrimaryCondition::Condition(Box::new(condition.clone())));
@@ -233,10 +232,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
             AnyVariants::Strings(keywords) => {
-                let estimations = keywords
-                    .iter()
-                    .map(|keyword| index.match_cardinality(keyword.as_str()))
-                    .collect::<Vec<_>>();
+                let mut estimations = Vec::with_capacity(keywords.len());
+                index.count_for_values_batch(keywords.iter().map(String::as_str), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
@@ -259,7 +258,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
             }
         },
         Some(Match::Except(MatchExcept { except })) => match except {
-            AnyVariants::Strings(keywords) => Some(index.except_cardinality(keywords)),
+            AnyVariants::Strings(keywords) => Some(index.except_cardinality(keywords)?),
             AnyVariants::Integers(_) => None,
         },
         Some(Match::Prefix(MatchPrefix { prefix })) => index.prefix_stats(prefix)?.map(|stats| {
@@ -333,7 +332,7 @@ fn for_each_payload_block_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixR
     for_each_prefix_payload_block(index, threshold, &key, f)?;
 
     index.for_each_value(|value| {
-        let count = index.get_count_for_value(value).unwrap_or(0);
+        let count = index.get_count_for_value(value)?.unwrap_or(0);
         if count > threshold {
             f(PayloadBlockCondition {
                 condition: FieldCondition::new_match(key.clone(), value.to_string().into()),
@@ -400,37 +399,22 @@ fn heavy_prefix_blocks(entries: &[(EcoString, usize)], threshold: usize) -> Vec<
     }
 
     let lcp_len = |a: &str, b: &str| {
-        a.as_bytes()
-            .iter()
-            .zip(b.as_bytes())
-            .take_while(|(x, y)| x == y)
-            .count()
+        let common_bytes = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+        // Open intervals only for complete UTF-8 prefixes so their postings
+        // totals describe the same keys as the emitted condition.
+        a.floor_char_boundary(common_bytes)
     };
 
-    // The byte-level LCP may end mid-codepoint; round down to a char boundary
-    // to emit a valid prefix string. Rounding can collapse a node onto its
-    // ancestor, so keep the larger count per emitted prefix.
-    let mut heavy: HashMap<String, usize> = HashMap::new();
+    let mut blocks = Vec::new();
     // Returns whether the interval's subtree now contains an emitted block,
     // i.e. whether its ancestors must be suppressed.
     let mut close = |last_key: &str, node: &OpenInterval| -> bool {
-        if node.keys < 2 || node.postings <= threshold {
+        if node.lcp == 0 || node.keys < 2 || node.postings <= threshold {
             return false;
         }
-        if node.covered {
-            return true;
+        if !node.covered {
+            blocks.push((last_key[..node.lcp].to_string(), node.postings));
         }
-        let mut boundary = node.lcp;
-        while boundary > 0 && !last_key.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        if boundary == 0 {
-            // Heavy but unrepresentable at this depth; let an ancestor with
-            // a valid boundary produce the block instead.
-            return false;
-        }
-        let entry = heavy.entry(last_key[..boundary].to_string()).or_default();
-        *entry = (*entry).max(node.postings);
         true
     };
 
@@ -516,7 +500,6 @@ fn heavy_prefix_blocks(entries: &[(EcoString, usize)], threshold: usize) -> Vec<
         carry_postings = node.postings;
     }
 
-    let mut blocks: Vec<(String, usize)> = heavy.into_iter().collect();
     blocks.sort_unstable_by(|(prefix_a, count_a), (prefix_b, count_b)| {
         count_b.cmp(count_a).then_with(|| prefix_a.cmp(prefix_b))
     });

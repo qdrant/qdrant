@@ -328,6 +328,7 @@ impl EdgeConfig {
             dense_vectors,
             sparse_vectors,
             live_vector_names: None,
+            payload_schema: None,
             // The serverless indexer reads the built segment to meter and upload it, then deletes
             // it. Evicting its cache would only make both reads go to disk.
             cache_after_build: if cfg!(feature = "serverless") {
@@ -338,7 +339,7 @@ impl EdgeConfig {
         }
     }
 
-    fn dense_vector_optimizer_config(
+    pub(super) fn dense_vector_optimizer_config(
         &self,
         params: &EdgeVectorParams,
     ) -> DenseVectorOptimizerConfig {

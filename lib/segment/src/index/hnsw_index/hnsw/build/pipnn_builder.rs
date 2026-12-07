@@ -11,12 +11,12 @@ use super::context::MainGraphProgress;
 use super::graph_builder::GraphBuilderMethod;
 use super::local_builder::LocalBuilder;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
-use crate::id_tracker::IdTrackerRead;
+use crate::index::hnsw_index::graph_algorithm::{MainGraphAlgorithm, PipnnSettings};
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::FINISH_MAIN_GRAPH_LOG_MESSAGE;
 use crate::index::hnsw_index::pipnn::vectors::IndexBuildVectors;
 use crate::index::hnsw_index::pipnn::{self, PipnnParams};
-use crate::vector_storage::VectorStorageRead as _;
+use crate::types::{IndexingAlgorithm, IndexingEffort};
 use crate::vector_storage::matrix_scorer::MatrixScorer;
 
 /// Fewest points for a PiPNN main graph. At 5,000 points PiPNN built slower than HNSW, and
@@ -30,9 +30,22 @@ thread_local! {
     static MIN_POINTS_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// The main graph algorithm of a build started on this thread, also sent to a remote indexer:
+/// HNSW if the HNSW config asks for [`IndexingAlgorithm::Hnsw`] or PiPNN is switched off,
+/// otherwise PiPNN with the settings of `effort`.
+pub(super) fn main_graph_algorithm(
+    algorithm: IndexingAlgorithm,
+    effort: IndexingEffort,
+) -> MainGraphAlgorithm {
+    match algorithm {
+        IndexingAlgorithm::Auto if enabled() => MainGraphAlgorithm::Pipnn(effort.pipnn_settings()),
+        IndexingAlgorithm::Auto | IndexingAlgorithm::Hnsw => MainGraphAlgorithm::Hnsw,
+    }
+}
+
 /// Whether PiPNN may build on this thread: the `pipnn_graph_building` feature flag, or
 /// always within [`with_pipnn_min_points`].
-pub(super) fn enabled() -> bool {
+fn enabled() -> bool {
     #[cfg(feature = "testing")]
     if MIN_POINTS_OVERRIDE.get().is_some() {
         return true;
@@ -76,6 +89,7 @@ pub(super) struct PipnnBuilder<'a> {
     source: IndexBuildVectors<'a>,
     /// Scores `source`.
     scorer: MatrixScorer<'a>,
+    settings: PipnnSettings,
 }
 
 impl<'a> PipnnBuilder<'a> {
@@ -84,7 +98,10 @@ impl<'a> PipnnBuilder<'a> {
     /// Otherwise `local` comes back.
     ///
     /// Boxed: `LocalBuilder` is large enough to trip `clippy::result_large_err`.
-    pub fn new(local: LocalBuilder<'a>) -> Result<Self, Box<LocalBuilder<'a>>> {
+    pub fn new(
+        local: LocalBuilder<'a>,
+        settings: PipnnSettings,
+    ) -> Result<Self, Box<LocalBuilder<'a>>> {
         // No main graph (`m == 0`): blocks are HNSW either way
         if !local.ctx.has_main_graph() {
             return Err(Box::new(local));
@@ -106,6 +123,7 @@ impl<'a> PipnnBuilder<'a> {
             local,
             source,
             scorer,
+            settings,
         })
     }
 }
@@ -127,16 +145,14 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
         drop(migrate);
 
         // The first draw after the levels, which `LocalBuilder::new` drew from the same rng
-        let params = PipnnParams::new(self.local.rng.random());
+        let params = PipnnParams::new(self.settings.clone(), self.local.rng.random());
 
         let timer = Instant::now();
         // Parts of the builder, so that the build does not borrow the rng, which is not `Sync`
         let local = &self.local;
         let (ctx, points, graph) = (&local.ctx, &local.points, &local.graph);
-        let not_deleted = ctx
-            .vector_storage
-            .not_deleted_checker(ctx.id_tracker.deleted_point_bitslice());
-        let links = local.pool.install(|| {
+        let not_deleted = ctx.not_deleted();
+        let links = local.pool.get()?.install(|| {
             pipnn::build_links(
                 self.source,
                 &not_deleted,
@@ -174,7 +190,7 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
     ) -> OperationResult<()> {
         let block = Block::new(&self.local.ctx, points);
         let local_ids = (0..points.len() as PointOffsetType).collect::<Vec<_>>();
-        block.insert(&local_ids, self.local.pool, counter)?;
+        block.insert(&local_ids, self.local.pool.get()?, counter)?;
         block.merge_into(&mut self.local.graph);
         Ok(())
     }
@@ -184,7 +200,7 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
     }
 
     fn seeds_payload_blocks(&self) -> bool {
-        // Never picked with an old index
+        // Never heals: picked without an old index, or when the old one covers too few points
         false
     }
 }

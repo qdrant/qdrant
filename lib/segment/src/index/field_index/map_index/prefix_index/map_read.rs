@@ -156,10 +156,10 @@ impl<S: UniversalRead> StrMapIndexPrefixRead for ImmutableMapIndex<str, S> {
             .map(|key| {
                 // Live count; `None` means every posting of the key has been
                 // deleted since load.
-                let count = self.get_count_for_value(key.as_str()).unwrap_or(0);
-                (key.clone(), count)
+                let count = self.get_count_for_value(key.as_str())?.unwrap_or(0);
+                Ok((key.clone(), count))
             })
-            .collect();
+            .collect::<OperationResult<_>>()?;
         Ok(Some(keys))
     }
 
@@ -174,7 +174,7 @@ impl<S: UniversalRead> StrMapIndexPrefixRead for ImmutableMapIndex<str, S> {
             .take_while(|key| key.starts_with(prefix))
         {
             stats.keys += 1;
-            stats.postings += self.get_count_for_value(key.as_str()).unwrap_or(0);
+            stats.postings += self.get_count_for_value(key.as_str())?.unwrap_or(0);
         }
         Ok(Some(stats))
     }

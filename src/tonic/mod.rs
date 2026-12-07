@@ -18,6 +18,7 @@ use ::api::grpc::grpc_health_v1::{
 };
 use ::api::grpc::qdrant::collections_internal_server::CollectionsInternalServer;
 use ::api::grpc::qdrant::collections_server::CollectionsServer;
+use ::api::grpc::qdrant::indexing_task_server::IndexingTaskServer;
 use ::api::grpc::qdrant::points_internal_server::PointsInternalServer;
 use ::api::grpc::qdrant::points_server::PointsServer;
 use ::api::grpc::qdrant::qdrant_internal_server::QdrantInternalServer;
@@ -35,6 +36,7 @@ use storage::rbac::{Access, Auth};
 use tokio::runtime::Handle;
 use tokio::signal;
 use tonic::codec::CompressionEncoding;
+use tonic::codegen::InterceptedService;
 use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
@@ -249,7 +251,7 @@ fn reflection_service() -> tonic_reflection::server::Builder<'static> {
 pub fn init_internal(
     toc: Arc<TableOfContent>,
     consensus_state: ConsensusStateRef,
-    telemetry_collector: Arc<tokio::sync::Mutex<TelemetryCollector>>,
+    telemetry_collector: Arc<TelemetryCollector>,
     tonic_telemetry_collector: Arc<parking_lot::Mutex<TonicTelemetryCollector>>,
     settings: Settings,
     host: String,
@@ -362,6 +364,15 @@ pub fn init_internal(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
                 )
+                .add_service(InterceptedService::new(
+                    IndexingTaskServer::new(
+                        crate::tonic::api::indexing_task_api::IndexingTaskService,
+                    )
+                    .send_compressed(CompressionEncoding::Gzip)
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .max_decoding_message_size(usize::MAX),
+                    crate::tonic::api::indexing_task_api::token_interceptor,
+                ))
                 .add_service(
                     RaftServer::new(raft_service)
                         .send_compressed(CompressionEncoding::Gzip)

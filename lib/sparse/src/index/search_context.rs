@@ -158,8 +158,10 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
                 |scores, id, weight| {
                     let element_score = weight * posting.query_weight;
                     let local_id = (id - batch_start_id) as usize;
-                    // SAFETY: `id` is within `batch_start_id..=batch_last_id`
-                    // Thus, `local_id` is within `0..batch_len`.
+                    // SAFETY: posting lists are sorted by id and end at their last id, so `id` is
+                    // within `batch_start_id..=batch_last_id`, and `local_id` within `0..batch_len`.
+                    // Persisted posting lists from a snapshot are untrusted, restoring one
+                    // validates this, see `CompressedPostingListView::validate`.
                     *unsafe { scores.get_unchecked_mut(local_id) } += element_score;
                 },
             );
@@ -194,12 +196,12 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
             PointOffsetType::MAX,
             &mut (),
             |_, id, weight| {
-                // do not score if filter condition is not satisfied
-                if !filter_condition(id) {
-                    return;
-                }
                 let score = weight * posting.query_weight;
-                self.top_results.push(ScoredPointOffset { score, idx: id });
+                // Test the threshold first: it rejects nearly every element, so
+                // the filter only runs for the few that could enter the top.
+                if score > self.top_results.threshold() && filter_condition(id) {
+                    self.top_results.push(ScoredPointOffset { score, idx: id });
+                }
             },
         );
     }
@@ -295,7 +297,7 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
 
             // compute batch range of contiguous ids for the next batch
             let last_batch_id = min(
-                start_batch_id + ADVANCE_BATCH_SIZE as u32,
+                start_batch_id.saturating_add(ADVANCE_BATCH_SIZE as u32),
                 self.max_record_id,
             );
 

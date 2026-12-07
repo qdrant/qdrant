@@ -65,7 +65,8 @@
 //! Level 0 holds every point and reaches the peak, and the order of the levels hardly matters
 //! for it: each level above has about `1/m` of the points of the one below. From the bottom up,
 //! nothing else is held at the peak; top down, the upper levels' links would be. Per point, at
-//! level 0 with `m = 16` (32 links) and the default parameters:
+//! level 0 with `m = 16` (32 links) and the parameters of the `high` effort (leaf k 4,
+//! reservoir factor 2, fanout `[10, 3]`):
 //!
 //! | Buffer | Bytes per point | When |
 //! |---|---|---|
@@ -79,7 +80,9 @@
 //! | Backlinks, sorted | 8 per link | Backlinks, after the reservoirs are freed |
 //!
 //! That's a peak of about 0.9 GB at 1M points, during the leaf k-NN of level 0, on top of the
-//! vectors. A reservoir factor of 4 doubles the reservoirs, to about 1.5 GB.
+//! vectors. The reservoir factor of 3 of the `xhigh` effort adds half of the reservoirs, about
+//! 0.3 GB, and its fanout `[15, 3]` puts each point in about 45 leaves. The fanout `[7, 2]` of
+//! the `medium` effort puts it in about 14.
 
 mod backlinks;
 mod duplicates;
@@ -109,6 +112,7 @@ use self::progress::{BuildProgress, Phase, Share};
 use self::sketches::Sketches;
 use self::vectors::IndexBuildVectors;
 use super::HnswM;
+use super::graph_algorithm::PipnnSettings;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::vector_storage::NotDeletedChecker;
 use crate::vector_storage::matrix_scorer::MatrixScorer;
@@ -133,26 +137,22 @@ pub(super) struct PipnnParams {
     pub seed: u64,
 }
 
-/// Default [`PipnnParams::leaf_k`]. The paper's default is 2, and it finds that "3 or 4 would
-/// also suffice" (appendix A.3).
-const DEFAULT_LEAF_K: usize = 4;
-
-/// Default [`PipnnParams::reservoir_factor`]: reservoirs of twice the degree limit. The paper found
-/// reservoirs of 64 to 192 slots for a degree of 64 about equally good with a final prune
-/// (appendix A.5).
-const DEFAULT_RESERVOIR_FACTOR: usize = 2;
-
 impl PipnnParams {
-    /// Leaf k [`DEFAULT_LEAF_K`], reservoirs of [`DEFAULT_RESERVOIR_FACTOR`] times the degree
-    /// limit, the default partitioning, and `seed`.
+    /// The leaf k, reservoir factor and fanout of `settings`, the rest of the partitioning at
+    /// its defaults, and `seed`.
     ///
     /// Not `Default`: a fixed seed would build the same graph on every build of the same points,
     /// where HNSW draws a new one. So whoever builds the parameters has to pass a seed.
-    pub fn new(seed: u64) -> Self {
+    pub fn new(settings: PipnnSettings, seed: u64) -> Self {
+        let PipnnSettings {
+            leaf_k,
+            reservoir_factor,
+            fanout,
+        } = settings;
         Self {
-            partition: PartitionParams::default(),
-            leaf_k: DEFAULT_LEAF_K,
-            reservoir_factor: DEFAULT_RESERVOIR_FACTOR,
+            partition: PartitionParams::with_fanout(fanout),
+            leaf_k,
+            reservoir_factor,
             seed,
         }
     }
@@ -681,8 +681,20 @@ mod orchestration_tests {
                 fanout: vec![10, 3],
                 max_depth: 16,
             },
-            ..PipnnParams::new(1)
+            ..PipnnParams::new(PipnnSettings::default(), 1)
         }
+    }
+
+    #[test]
+    fn settings_set_the_fanout_of_the_partitioning() {
+        let settings = PipnnSettings {
+            fanout: vec![5],
+            ..PipnnSettings::default()
+        };
+        assert_eq!(PipnnParams::new(settings, 1).partition.fanout, vec![5]);
+        // The defaults are those the partitioning had before the fanout was a setting
+        let default = PipnnParams::new(PipnnSettings::default(), 1);
+        assert_eq!(default.partition.fanout, vec![10, 3]);
     }
 
     struct Fixture {
