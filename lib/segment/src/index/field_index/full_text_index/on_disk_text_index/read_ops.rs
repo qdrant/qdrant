@@ -31,11 +31,11 @@ impl<S: UniversalRead> FullTextIndexRead for OnDiskFullTextIndex<S> {
         self.inverted_index.document_count()
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         self.inverted_index.values_count(point_id)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         self.inverted_index.values_is_empty(point_id)
     }
 

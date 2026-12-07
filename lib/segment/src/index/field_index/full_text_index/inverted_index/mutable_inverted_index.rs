@@ -433,13 +433,13 @@ impl InvertedIndex for MutableInvertedIndex {
         Ok(matched)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
-        self.get_tokens(point_id).is_none_or(|x| x.is_empty())
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.get_tokens(point_id).is_none_or(|x| x.is_empty()))
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         // Maybe we want number of documents in the future?
-        self.get_tokens(point_id).map(|x| x.len()).unwrap_or(0)
+        Ok(self.get_tokens(point_id).map(|x| x.len()).unwrap_or(0))
     }
 
     fn points_count(&self) -> usize {
