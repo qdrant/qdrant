@@ -11,7 +11,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::{ProgressTracker, ProgressTree, new_progress_tracker};
 use common::types::ScoredPointOffset;
-use ordered_float::OrderedFloat;
 use parking_lot::Mutex;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -206,12 +205,7 @@ fn test_gpu_filterable_hnsw() {
             let right_range = left_range + range_size;
             let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
                 JsonPath::new(int_key),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat::from(f64::from(left_range))),
-                    lte: Some(OrderedFloat::from(f64::from(right_range))),
-                },
+                Range::from_bounds_float(f64::from(left_range)..=f64::from(right_range)),
             )));
             (query, filter)
         })
