@@ -1,0 +1,288 @@
+use fs_err as fs;
+use serde_json::json;
+
+use super::*;
+
+fn generation(id: u128, start: SeqNumberType) -> Generation {
+    Generation {
+        id: GenerationId(Uuid::from_u128(id)),
+        start,
+    }
+}
+
+fn list(generations: &[(u128, SeqNumberType)]) -> ShardGenerations {
+    ShardGenerations {
+        generations: generations
+            .iter()
+            .map(|&(id, start)| generation(id, start))
+            .collect(),
+    }
+}
+
+const A: u128 = 0xa;
+const B: u128 = 0xb;
+const C: u128 = 0xc;
+const R: u128 = 0xf;
+const W: u128 = 0xe;
+
+#[test]
+fn test_new_shard() {
+    let generations = ShardGenerations::new_shard();
+    assert_eq!(generations.generations().len(), 1);
+    assert_eq!(generations.generations()[0].start, 0);
+
+    // A new shard gets a new id
+    assert_ne!(generations, ShardGenerations::new_shard());
+}
+
+#[test]
+fn test_visible() {
+    // The last generation has versions: keep it
+    assert_eq!(
+        list(&[(A, 0), (B, 100)]).visible(130),
+        list(&[(A, 0), (B, 100)])
+    );
+
+    // The last generation is empty: drop it
+    assert_eq!(list(&[(A, 0), (B, 100)]).visible(100), list(&[(A, 0)]));
+
+    // Only the last generation is dropped
+    assert_eq!(
+        list(&[(A, 0), (B, 100), (C, 100)]).visible(100),
+        list(&[(A, 0), (B, 100)])
+    );
+
+    // A new shard without updates has no visible generation
+    assert_eq!(list(&[(A, 0)]).visible(0), list(&[]));
+    assert_eq!(list(&[(A, 0)]).visible(1), list(&[(A, 0)]));
+
+    assert_eq!(list(&[]).visible(10), list(&[]));
+}
+
+#[test]
+fn test_recovered() {
+    let recovered = ShardGenerations::recovered(Some(&list(&[(A, 0), (B, 100)])), 130);
+    assert_eq!(
+        &recovered.generations()[..2],
+        list(&[(A, 0), (B, 100)]).generations()
+    );
+    assert_eq!(recovered.generations().len(), 3);
+    assert_eq!(recovered.generations()[2].start, 130);
+
+    // Each recovery gets a new id
+    let again = ShardGenerations::recovered(Some(&list(&[(A, 0), (B, 100)])), 130);
+    assert_ne!(recovered.last().unwrap().id, again.last().unwrap().id);
+}
+
+#[test]
+fn test_recovered_drops_empty_source_generation() {
+    // The source recovered at 100 and has no updates of its own yet. The recovered shard must not
+    // write under the source's id.
+    let recovered = ShardGenerations::recovered(Some(&list(&[(A, 0), (B, 100)])), 100);
+    assert_eq!(recovered.generations().len(), 2);
+    assert_eq!(recovered.generations()[0], generation(A, 0));
+    assert_ne!(
+        recovered.generations()[1].id,
+        GenerationId(Uuid::from_u128(B))
+    );
+    assert_eq!(recovered.generations()[1].start, 100);
+}
+
+#[test]
+fn test_recovered_without_source_list() {
+    let recovered = ShardGenerations::recovered(None, 42);
+    assert_eq!(recovered.generations().len(), 1);
+    assert_eq!(recovered.generations()[0].start, 42);
+}
+
+#[test]
+fn test_recovered_keeps_last_generations() {
+    let source = ShardGenerations {
+        generations: (0..MAX_GENERATIONS as u128)
+            .map(|i| generation(i, i as SeqNumberType * 10))
+            .collect(),
+    };
+
+    let version = MAX_GENERATIONS as SeqNumberType * 10;
+    let recovered = ShardGenerations::recovered(Some(&source), version);
+
+    assert_eq!(recovered.generations().len(), MAX_GENERATIONS);
+    assert_eq!(
+        &recovered.generations()[..MAX_GENERATIONS - 1],
+        &source.generations()[1..]
+    );
+    assert_eq!(recovered.last().unwrap().start, version);
+}
+
+/// W2 is created from a full snapshot of W1 at version 100, and both then apply updates up to 130.
+#[test]
+fn test_sync_kind_example() {
+    let w1 = list(&[(A, 0)]);
+    let w2 = list(&[(A, 0), (W, 100)]);
+
+    // A reader that synced from W1 up to 120
+    let reader = list(&[(A, 0), (R, 120)]);
+
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 120, &w1, 130),
+        SyncKind::Forward { fork_point: 120 },
+    );
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 120, &w2, 130),
+        SyncKind::Rewind { fork_point: 100 },
+    );
+
+    // A reader that synced from W1 only up to 90 is still before the fork
+    let reader = list(&[(A, 0), (R, 90)]);
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 90, &w2, 130),
+        SyncKind::Forward { fork_point: 90 },
+    );
+}
+
+#[test]
+fn test_sync_kind_follows_the_same_writer() {
+    let w2 = list(&[(A, 0), (W, 100)]);
+
+    // A reader that synced from W2 up to 120
+    let reader = list(&[(A, 0), (W, 100), (R, 120)]);
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 120, &w2, 130),
+        SyncKind::Forward { fork_point: 120 },
+    );
+
+    // and switches back to W1
+    let w1 = list(&[(A, 0)]);
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 120, &w1, 130),
+        SyncKind::Rewind { fork_point: 100 },
+    );
+}
+
+#[test]
+fn test_sync_kind_reader_with_own_updates() {
+    // The reader applied updates of its own after syncing up to 120
+    let reader = list(&[(A, 0), (R, 120)]);
+    let w1 = list(&[(A, 0)]);
+
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 125, &w1, 130),
+        SyncKind::Rewind { fork_point: 120 },
+    );
+}
+
+#[test]
+fn test_sync_kind_reader_ahead_of_source() {
+    // The source lost updates the reader already has, for example after a restore
+    let reader = list(&[(A, 0), (R, 120)]);
+    let source = list(&[(A, 0)]);
+
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 120, &source, 110),
+        SyncKind::Rewind { fork_point: 110 },
+    );
+}
+
+#[test]
+fn test_sync_kind_full() {
+    let reader = list(&[(A, 0), (R, 120)]);
+    let source = list(&[(B, 0)]);
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 120, &source, 130),
+        SyncKind::Full,
+    );
+
+    // A new reader shares nothing
+    assert_eq!(
+        ShardGenerations::sync_kind(&list(&[(R, 0)]), 0, &source, 130),
+        SyncKind::Full,
+    );
+
+    // The source's empty last generation doesn't count as shared history
+    let source = list(&[(B, 0), (C, 130)]);
+    let reader = list(&[(C, 130), (R, 130)]);
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 135, &source, 130),
+        SyncKind::Full,
+    );
+}
+
+#[test]
+fn test_fork_point_with_dropped_generations() {
+    // The reader's list lost its oldest generations, the shared one is still there
+    let source = list(&[(A, 0), (B, 10), (C, 20)]);
+    let reader = list(&[(B, 10), (C, 20), (R, 50)]);
+
+    assert_eq!(
+        ShardGenerations::fork_point(&reader, 50, &source, 60),
+        Some(50)
+    );
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 50, &source, 60),
+        SyncKind::Forward { fork_point: 50 },
+    );
+}
+
+#[test]
+fn test_fork_point_uses_latest_shared_generation() {
+    let source = list(&[(A, 0), (B, 10), (W, 40)]);
+    let reader = list(&[(A, 0), (B, 10), (C, 30)]);
+
+    // B is the latest shared generation. It ends at 30 on the reader and at 40 on the source.
+    assert_eq!(
+        ShardGenerations::fork_point(&reader, 35, &source, 50),
+        Some(30)
+    );
+}
+
+#[test]
+fn test_load_or_start() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+
+    let started = ShardGenerations::load_or_start(dir.path(), 42).unwrap();
+    assert_eq!(started.generations().len(), 1);
+    assert_eq!(started.generations()[0].start, 42);
+    assert!(generations_path(dir.path()).exists());
+
+    // Loads the saved generations, ignoring the version
+    let loaded = ShardGenerations::load_or_start(dir.path(), 100).unwrap();
+    assert_eq!(loaded, started);
+
+    let recovered = ShardGenerations::recovered(Some(&loaded), 100);
+    recovered.save(dir.path()).unwrap();
+    let loaded = ShardGenerations::load_or_start(dir.path(), 100).unwrap();
+    assert_eq!(loaded, recovered);
+}
+
+#[test]
+fn test_load_or_start_replaces_unreadable() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+
+    for content in ["not json", "[]"] {
+        fs::write(generations_path(dir.path()), content).unwrap();
+
+        let generations = ShardGenerations::load_or_start(dir.path(), 7).unwrap();
+        assert_eq!(generations.generations().len(), 1);
+        assert_eq!(generations.generations()[0].start, 7);
+
+        let loaded = ShardGenerations::load_or_start(dir.path(), 8).unwrap();
+        assert_eq!(loaded, generations);
+    }
+}
+
+#[test]
+fn test_json_format() {
+    let generations = list(&[(A, 0), (B, 100)]);
+    let json = serde_json::to_value(&generations).unwrap();
+
+    assert_eq!(
+        json,
+        json!([
+            { "id": "00000000-0000-0000-0000-00000000000a", "start": 0 },
+            { "id": "00000000-0000-0000-0000-00000000000b", "start": 100 },
+        ]),
+    );
+
+    let parsed: ShardGenerations = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, generations);
+}
