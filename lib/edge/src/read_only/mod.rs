@@ -135,7 +135,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         self.segments.read().len()
     }
 
-    /// The open segments, each under `segments/<uuid>`.
+    /// The open segments; the built-in enumerators place each under `segments/<uuid>`.
     pub fn segment_uuids(&self) -> Vec<Uuid> {
         self.segments.read().uuids()
     }

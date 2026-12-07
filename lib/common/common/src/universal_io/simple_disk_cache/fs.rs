@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,7 +153,21 @@ impl<R: UniversalRead> DiskCacheFs<R> {
             });
         };
 
-        let reused = match (meta::take(&stable_path), extra.known_len, &extra.known_etag) {
+        let meta = match meta::take(&stable_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                log::warn!(
+                    "Cannot invalidate the meta of {}: {err}",
+                    stable_path.display()
+                );
+                return Ok(PreparedMirror {
+                    local_path: unique_local_path(stable_path),
+                    kept: None,
+                    reused: None,
+                });
+            }
+        };
+        let reused = match (meta, extra.known_len, &extra.known_etag) {
             (Some(meta), Some(len), Some(etag)) if meta.len == len && meta.etag == *etag => {
                 LocalState::reuse(&stable_path, len, meta.fetched, options)?
             }
@@ -164,6 +179,37 @@ impl<R: UniversalRead> DiskCacheFs<R> {
             kept: Some(KeptMirror::new(claim, extra.known_etag.clone())),
             reused,
         })
+    }
+}
+
+/// Schedule the blocks of `byte_range` that `reused` lacks; a fresh mirror lacks them all.
+fn prefill_missing<R: DiskCacheRemote>(
+    remote: R,
+    reused: Option<LocalState>,
+    byte_range: Range<u64>,
+    file_len: u64,
+    local_path: &Path,
+    options: OpenOptions,
+) -> UioResult<State<R>> {
+    match (missing_fetch(reused.as_ref(), byte_range, file_len), reused) {
+        (Some((blocks_range, byte_range)), local) => {
+            let mut pipeline = OwnedPipeline::new(remote)?;
+
+            // FIXME: check `can_schedule` in a loop first
+            pipeline.schedule::<Sequential>(blocks_range, byte_range, REMOTE_READ_ALIGNMENT)?;
+
+            Ok(State::PartialPrefill {
+                pipeline,
+                len: file_len,
+                local,
+            })
+        }
+        (None, Some(local)) => Ok(State::ready(remote, local)),
+        // empty byte range, just initialize with length.
+        (None, None) => {
+            let local = LocalState::new(local_path, file_len, options)?;
+            Ok(State::ready(remote, local))
+        }
     }
 }
 
@@ -259,24 +305,20 @@ where
 
                 State::ready(remote, local)
             }
+            // A reused mirror fetches only the blocks it lacks.
+            (Some(len), Populate::Blocking | Populate::PreferBackground) if reused.is_some() => {
+                let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
+                prefill_missing(remote, reused, 0..len, len, &local_path, options)?
+            }
             // Even if we know length, we don't need it to do `schedule_whole`.
             (None | Some(_), Populate::Blocking | Populate::PreferBackground) => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
+                let mut pipeline = OwnedPipeline::new(remote)?;
 
-                match reused {
-                    Some(local) if local.fully_populated.load(Ordering::Acquire) => {
-                        State::ready(remote, local)
-                    }
-                    // A partial mirror is refetched whole, like a fresh one.
-                    Some(_) | None => {
-                        let mut pipeline = OwnedPipeline::new(remote)?;
+                // FIXME: check `can_schedule` in a loop first
+                pipeline.schedule_whole((), 0)?;
 
-                        // FIXME: check `can_schedule` in a loop first
-                        pipeline.schedule_whole((), 0)?;
-
-                        State::OpenPrefill { pipeline }
-                    }
-                }
+                State::OpenPrefill { pipeline }
             }
             // Special case of no known length and empty range. Don't initialize.
             (None, Populate::Partial(range)) if range.into_byte_range::<u8>().is_empty() => {
@@ -293,34 +335,14 @@ where
                 };
 
                 let requested_byte_range = range.into_byte_range::<u8>();
-
-                match (
-                    missing_fetch(reused.as_ref(), requested_byte_range, file_len),
+                prefill_missing(
+                    remote,
                     reused,
-                ) {
-                    (Some((blocks_range, byte_range)), local) => {
-                        let mut pipeline = OwnedPipeline::new(remote)?;
-
-                        // FIXME: check `can_schedule` in a loop first
-                        pipeline.schedule::<Sequential>(
-                            blocks_range,
-                            byte_range,
-                            REMOTE_READ_ALIGNMENT,
-                        )?;
-
-                        State::PartialPrefill {
-                            pipeline,
-                            len: file_len,
-                            local,
-                        }
-                    }
-                    (None, Some(local)) => State::ready(remote, local),
-                    // empty byte range, just initialize with length.
-                    (None, None) => {
-                        let local = LocalState::new(&local_path, file_len, options)?;
-                        State::ready(remote, local)
-                    }
-                }
+                    requested_byte_range,
+                    file_len,
+                    &local_path,
+                    options,
+                )?
             }
         };
 

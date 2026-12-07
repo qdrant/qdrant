@@ -175,3 +175,56 @@ fn mirror_is_removed_when_the_etag_moved_while_open() {
     assert!(!stable.exists());
     assert!(!meta::meta_path(&stable).exists());
 }
+
+#[test]
+fn whole_prefill_keeps_the_blocks_of_a_partial_mirror() {
+    let _scope = ambient::test_guard();
+    for path in [OpenPath::Sync, OpenPath::Async] {
+        for populate in [Populate::Blocking, Populate::PreferBackground] {
+            let mut scn = Scenario::persistent(BLOCK_SIZE * 3);
+            let original_block = scn.data[..BLOCK_SIZE].to_vec();
+
+            let first = scn.open_kept(Populate::No, "v1", path);
+            read_block(&first, 0);
+            drop(first);
+
+            scn.rewrite_remote();
+            let second = scn.open_kept(populate, "v1", path);
+            assert_eq!(read_block(&second, 0), original_block);
+            assert_eq!(read_block(&second, 2), scn.data[2 * BLOCK_SIZE..]);
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_meta_leaves_the_stable_mirror_alone() {
+    let _scope = ambient::test_guard();
+    let scn = Scenario::persistent(BLOCK_SIZE * 2);
+    let stable = scn.local_path_base();
+
+    let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&first, 0);
+    drop(first);
+    let meta_path = meta::meta_path(&stable);
+    fs::remove_file(&meta_path).unwrap();
+    fs::create_dir(&meta_path).unwrap();
+
+    let second = scn.open_kept(Populate::Blocking, "v1", OpenPath::Sync);
+    assert_ne!(second.local_path, stable);
+    assert_eq!(
+        fs::read(&stable).unwrap()[..BLOCK_SIZE],
+        scn.data[..BLOCK_SIZE]
+    );
+}
+
+#[test]
+fn selecting_persistent_again_keeps_the_dir_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = DiskCacheConfig::new(dir.path().to_path_buf(), dir.path().to_path_buf())
+        .unwrap()
+        .with_mirror_mode(MirrorMode::Persistent)
+        .unwrap()
+        .with_mirror_mode(MirrorMode::Persistent)
+        .unwrap();
+    assert_eq!(config.mirror_mode(), MirrorMode::Persistent);
+}

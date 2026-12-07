@@ -6,7 +6,6 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 use tempfile::TempPath;
 
@@ -60,9 +59,17 @@ where
             },
             Populate::PreferBackground | Populate::Blocking => {
                 let remote = self.open_remote(&path, remote_extra.clone())?;
-                let local = if let Some(local) =
-                    reused.filter(|local| local.fully_populated.load(Ordering::Acquire))
-                {
+                let local = if let (Some(local), Some(len)) = (reused, extra.known_len) {
+                    // A reused mirror fetches only the blocks it lacks.
+                    if let Some((block_range, fetch_range)) =
+                        missing_fetch(Some(&local), 0..len, len)
+                    {
+                        let content = remote
+                            .read_bytes_async(fetch_range, Sequential, REMOTE_READ_ALIGNMENT)
+                            .await?;
+                        // SAFETY: `content` is the remote content of `block_range`, clamped to EOF.
+                        unsafe { local.write_mmap_bytes(&content, block_range) };
+                    }
                     local
                 } else if extra.known_len == Some(0) {
                     LocalState::new(&local_path, 0, options)?
