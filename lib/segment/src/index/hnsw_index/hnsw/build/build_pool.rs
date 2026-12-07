@@ -104,18 +104,22 @@ impl<'a> BuildPool<'a> {
         }
     }
 
-    /// The budget the build's CPUs come from, to take more CPUs from for work done for the
-    /// build elsewhere. `None` without one: the indexer's own threads, or a permit without a
-    /// budget.
+    /// The budget the build lends its CPUs to while it waits, see [`Self::lend_cpus`], to take
+    /// CPUs back from for work done for the build meanwhile. `None` if the build never lends
+    /// (it keeps its CPUs for that work), or has no budget: the indexer's own threads, or a
+    /// permit without one.
     #[cfg(feature = "remote-indexing")]
-    pub fn budget(&self) -> Option<ResourceBudget> {
+    pub fn lending_budget(&self) -> Option<ResourceBudget> {
         match &self.cpus {
             BuildCpus::Fixed(_) => None,
             BuildCpus::Permit {
                 state,
                 stopped: _,
-                lending: _,
-            } => state.lock().permit.budget().cloned(),
+                lending,
+            } => match lending {
+                CpuLending::Allowed => state.lock().permit.budget().cloned(),
+                CpuLending::Never => None,
+            },
         }
     }
 

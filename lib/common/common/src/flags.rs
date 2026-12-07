@@ -110,8 +110,10 @@ pub struct FeatureFlags {
     /// The copy is written to disk next to the segment, about a quarter of the vectors' size,
     /// and deleted after the build. Searches always score the original vectors. Not used for
     /// Manhattan distance, GPU builds, or builds that heal an old graph. Builds on a remote
-    /// indexer are sent Turbo8 codes instead of the float32 vectors. Only changes how graphs
-    /// are built: the resulting graph has the same format either way.
+    /// indexer write no copy: they send the indexer Turbo8 codes, encoded as it reads them,
+    /// instead of the float32 vectors, and write the copy only if they fall back to building
+    /// locally. Only changes how graphs are built: the resulting graph has the same format
+    /// either way.
     ///
     /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
     /// CPU, but may be slower for fewer dimensions.

@@ -45,6 +45,11 @@ impl RangeEncoder {
         self.code_size
     }
 
+    /// Threads it encodes on at most: the CPUs of the build.
+    pub fn max_threads(&self) -> usize {
+        self.max_threads
+    }
+
     /// The codes of `points` of `storage`, in order, encoded in parallel on `threads` threads,
     /// one per CPU the caller holds for it.
     pub fn encode(

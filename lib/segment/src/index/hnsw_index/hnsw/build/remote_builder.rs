@@ -250,7 +250,7 @@ impl<'a> RemoteBuilder<'a> {
         });
         let upload_cpus = encoder
             .as_ref()
-            .and_then(|_| local.pool.budget())
+            .and_then(|_| local.pool.lending_budget())
             .map(|budget| (budget, num_cpus.saturating_sub(1)));
         self.args.progress.start();
         let counter = self

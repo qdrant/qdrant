@@ -162,8 +162,8 @@ pub struct TaskState {
     /// For [`VectorSource::Storage`]: encodes the vectors of `vector_storage` as served. Taken on
     /// revoke, like `vector_storage`.
     encoder: RwLock<Option<Arc<RangeEncoder>>>,
-    /// For tasks with an encoder: the CPUs taken for encoding while the indexer reads.
-    /// Released on revoke.
+    /// For tasks with an encoder of a build that lent its CPUs: the CPUs taken for encoding
+    /// while the indexer reads. Released once the last vector is served, and on revoke.
     upload_cpus: Option<UploadCpus>,
     /// One flag per point: set if the point is not linked (deleted, or without vector).
     deleted: Arc<BitVec>,
@@ -232,7 +232,8 @@ pub struct NewTask {
     pub quantized_vectors: Option<SharedQuantizedVectors>,
     /// For [`VectorSource::Storage`]: serve the vectors encoded by it, not as stored.
     pub(crate) encoder: Option<Arc<RangeEncoder>>,
-    /// For tasks with an encoder: the CPUs to encode on, taken while the indexer reads.
+    /// For tasks with an encoder of a build that lent its CPUs: the CPUs to encode on, taken
+    /// while the indexer reads. Without it, the encoder uses the CPUs the build holds.
     pub(crate) upload_cpus: Option<UploadCpus>,
 }
 
@@ -403,7 +404,14 @@ impl TaskRegistry {
                 let storage = storage.borrow();
                 match state.encoder.read().as_ref() {
                     Some(encoder) => {
-                        let threads = state.upload_cpus.as_ref().map_or(1, UploadCpus::take);
+                        // The CPU the build keeps prepares the payload blocks until they are
+                        // all streamed, then it encodes too
+                        let build_cpu = usize::from(state.blocks.is_finished());
+                        let threads = match &state.upload_cpus {
+                            Some(upload_cpus) => upload_cpus.take() + build_cpu,
+                            // The build lent nothing: it encodes on the CPUs it holds
+                            None => encoder.max_threads() - 1 + build_cpu,
+                        };
                         let chunk = read_encoded_chunk(
                             &state.deleted,
                             start,
@@ -836,6 +844,37 @@ mod tests {
         }
         assert!(chunks >= 3, "{chunks} chunks");
     }
+    /// An encoded upload holds the CPUs it took from one read to the next, and gives them back
+    /// once the last vector is served, or when the task is revoked midway.
+    #[test]
+    fn upload_cpus_are_held_until_the_last_vector() {
+        let budget = common::budget::ResourceBudget::new(4, 4);
+        let free = |cpus| budget.has_budget_exact(cpus, 0) && !budget.has_budget_exact(cpus + 1, 0);
+        let encoded_task = || {
+            let (mut task, _storage) = new_task(5);
+            task.encoder = Some(Arc::new(RangeEncoder::turbo8(2, Distance::Dot, 4)));
+            task.upload_cpus = Some(UploadCpus::new(budget.clone(), 3));
+            REMOTE_INDEXING_TASKS.register(task)
+        };
+
+        let handle = encoded_task();
+        let token = handle.token();
+        REMOTE_INDEXING_TASKS.read_vectors(&token, 0, 2).unwrap();
+        assert!(free(1), "CPUs not held between reads");
+        let (_, next) = REMOTE_INDEXING_TASKS.read_vectors(&token, 2, 5).unwrap();
+        assert_eq!(next, 5);
+        assert!(free(4), "CPUs not given back after the last vector");
+
+        let handle = encoded_task();
+        REMOTE_INDEXING_TASKS
+            .read_vectors(&handle.token(), 0, 2)
+            .unwrap();
+        assert!(free(1));
+        // Revokes the token
+        drop(handle);
+        assert!(free(4), "CPUs not given back on revoke");
+    }
+
     #[test]
     fn token_lifecycle() {
         let (task, storage) = new_task(5);
