@@ -209,6 +209,13 @@ impl HNSWIndex {
             && old_index.is_none()
             && (ctx.has_main_graph() || !payload_block_fields.is_empty());
         let build_vectors = if prepare_build_vectors {
+            // The remote build of another vector of the segment may have lent the CPUs of the
+            // permit: take them back before encoding on them
+            if !permit.restore_cpu(stopped) {
+                return Err(OperationError::cancelled(
+                    "index build cancelled while waiting for CPU budget",
+                ));
+            }
             BuildVectors::prepare(
                 build_datatype,
                 path,
