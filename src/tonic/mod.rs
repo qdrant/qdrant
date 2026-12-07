@@ -230,9 +230,12 @@ pub fn init(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
             )
-            .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
-                wait_stop_signal("gRPC service").await;
-            })
+            .serve_with_incoming_shutdown(
+                TcpIncoming::from(listener).with_nodelay(Some(true)), // Default of tonic::transport::Server
+                async {
+                    wait_stop_signal("gRPC service").await;
+                },
+            )
             .await
             .map_err(helpers::tonic_error_to_io_error)
     })?;
@@ -389,7 +392,9 @@ pub fn init_internal(
                         .max_decoding_message_size(usize::MAX),
                 )
                 .serve_with_incoming_shutdown(
-                    TcpIncoming::from(listener).with_keepalive(Some(keepalive_interval)),
+                    TcpIncoming::from(listener)
+                        .with_nodelay(Some(true)) // default of tonic::transport::Server
+                        .with_keepalive(Some(keepalive_interval)),
                     async {
                         wait_stop_signal("internal gRPC").await;
                     },
