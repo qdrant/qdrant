@@ -1,0 +1,5 @@
+# Changes to CI workflows, the actions they use, and this file need a review
+# from the qdrant-release team.
+/.github/workflows/ @qdrant/qdrant-release
+/.github/actions/ @qdrant/qdrant-release
+/.github/CODEOWNERS @qdrant/qdrant-release
