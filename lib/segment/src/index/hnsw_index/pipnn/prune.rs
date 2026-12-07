@@ -38,11 +38,12 @@
 //! # Backends
 //!
 //! A [`PruneBackend`] can prune a level in batches instead, see [`prune`]. Each batch is exported
-//! as a [`PruneBatch`] on the current rayon pool, and the backend's links are taken as they come.
-//! Progress is added per batch. The CPU prunes whatever the backend declines, and the rest of
-//! the level after an error of the backend. Host memory while a batch is built: about 16 B per
-//! candidate (its entry in the point's list, then its id and score in the batch) plus 24 B per
-//! point. The backend's batch size bounds it.
+//! as a [`PruneBatch`] on the current rayon pool while the backend prunes the batch before it,
+//! and the backend's links are taken as they come. Progress is added per batch. The CPU prunes
+//! whatever the backend declines, and the rest of the level after an error of the backend. Host
+//! memory while a batch is built: about 16 B per candidate (its entry in the point's list, then
+//! its id and score in the batch) plus 24 B per point, next to the batch the backend holds (8 B
+//! per candidate). The backend's batch size bounds both.
 //!
 //! # Progress
 //!
@@ -113,9 +114,8 @@ pub(super) fn prune(
         );
     };
     let mut links = Vec::with_capacity(points.len());
-    for chunk in points.chunks(pruner.batch_points().max(1)) {
-        check_process_stopped(stopped)?;
-        let batch = PruneBatch::from_lists(
+    let export = |chunk: &[PointOffsetType]| {
+        PruneBatch::from_lists(
             chunk
                 .par_iter()
                 .map(|&point| {
@@ -124,12 +124,25 @@ pub(super) fn prune(
                 })
                 .collect(),
             level_m,
-        );
+        )
+    };
+    let mut chunks = points.chunks(pruner.batch_points().max(1));
+    let mut exported = chunks.next().map(|chunk| (chunk, export(chunk)));
+    while let Some((chunk, batch)) = exported.take() {
+        check_process_stopped(stopped)?;
+        // The next batch is exported while the backend prunes this one, which stays on this
+        // thread: its ambient scope is the caller's
+        let mut next = None;
+        let pruned = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| next = chunks.next().map(|chunk| (chunk, export(chunk))));
+            pruner.prune(&batch)
+        });
         // The backend logs its own errors; a wrong count is one too
-        let failure = match pruner.prune(&batch) {
+        let failure = match pruned {
             Ok(batch_links) if batch_links.len() == chunk.len() => {
                 links.extend(batch_links);
                 progress.add(chunk.len() as u64);
+                exported = next;
                 continue;
             }
             Ok(batch_links) => {

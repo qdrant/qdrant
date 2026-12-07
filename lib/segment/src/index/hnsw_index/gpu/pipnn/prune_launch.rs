@@ -4,11 +4,12 @@
 //! once. A batch is uploaded in its own submission (`lib/gpu` has no transfer-to-compute
 //! barrier); one compute submission then prunes each point, reading its candidates' vectors
 //! from the vector buffers, and copies the picked positions into a host-visible buffer. The host checks each
-//! position and maps it to the id it uploaded. Nothing here touches rayon.
+//! position and maps it to the id it uploaded, on the current rayon pool.
 
 use std::sync::Arc;
 
 use common::types::PointOffsetType;
+use rayon::prelude::*;
 
 use super::launch::Dispatch;
 use super::layout::{HostMirror, MIN_BUFFER_BYTES, word};
@@ -23,10 +24,11 @@ use crate::vector_storage::matrix_scorer::NO_PICK;
 /// `pipnn_common.comp` with `PIPNN_PRUNE`.
 const PARAMS_WORDS: usize = 4;
 
-/// Most candidate slots of a batch. The device would take more, but the host builds a batch at
-/// about 16 B per candidate (see `pipnn::prune`), and the build's progress and its stop flag
-/// advance per batch: 256 MiB and 262,144 points of 64 candidates.
-const MAX_BATCH_CANDIDATES: usize = 1 << 24;
+/// Most candidate slots of a batch: 65,536 points of 64 candidates. The device would take
+/// more, but the host builds the next batch while the device prunes one (see `pipnn::prune`),
+/// so only the first batch of a level is waited for, and the build's progress and its stop
+/// flag advance per batch. A batch costs two submissions, far below what its points do.
+const MAX_BATCH_CANDIDATES: usize = 1 << 22;
 
 /// Where a prune buffer has a host-visible twin of its size.
 fn host_mirror(binding: PruneBinding) -> HostMirror {
@@ -182,6 +184,7 @@ impl PrunePicks {
             )));
         }
         (0..points)
+            .into_par_iter()
             .map(|i| {
                 let (ids, _) = batch.candidates(i);
                 let slots = &self.positions[i * level_m..(i + 1) * level_m];
