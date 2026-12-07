@@ -22,6 +22,7 @@ use uuid::Uuid;
 use super::blocks::{BlockStream, BlocksBatch};
 use super::encoding::RangeEncoder;
 use super::metrics::REMOTE_INDEXING_METRICS;
+use super::upload_cpus::UploadCpus;
 use super::wire::{GraphLimits, RemoteGraphParams, VectorSource, WireGraph};
 use crate::common::operation_error::OperationError;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
@@ -161,6 +162,9 @@ pub struct TaskState {
     /// For [`VectorSource::Storage`]: encodes the vectors of `vector_storage` as served. Taken on
     /// revoke, like `vector_storage`.
     encoder: RwLock<Option<Arc<RangeEncoder>>>,
+    /// For tasks with an encoder: the CPUs taken for encoding while the indexer reads.
+    /// Released on revoke.
+    upload_cpus: Option<UploadCpus>,
     /// One flag per point: set if the point is not linked (deleted, or without vector).
     deleted: Arc<BitVec>,
     inner: Mutex<TaskInner>,
@@ -228,6 +232,8 @@ pub struct NewTask {
     pub quantized_vectors: Option<SharedQuantizedVectors>,
     /// For [`VectorSource::Storage`]: serve the vectors encoded by it, not as stored.
     pub(crate) encoder: Option<Arc<RangeEncoder>>,
+    /// For tasks with an encoder: the CPUs to encode on, taken while the indexer reads.
+    pub(crate) upload_cpus: Option<UploadCpus>,
 }
 
 /// The quantized vectors of a segment under construction, as the vector index holds them.
@@ -245,6 +251,7 @@ impl TaskRegistry {
             deleted,
             quantized_vectors,
             encoder,
+            upload_cpus,
         } = task;
         let task_id = Uuid::new_v4();
         let now = Instant::now();
@@ -256,6 +263,7 @@ impl TaskRegistry {
             vector_storage: RwLock::new(Some(vector_storage)),
             quantized_vectors: RwLock::new(quantized_vectors),
             encoder: RwLock::new(encoder),
+            upload_cpus,
             deleted,
             inner: Mutex::new(TaskInner {
                 status: TaskStatus::Queued,
@@ -296,6 +304,9 @@ impl TaskRegistry {
             state.vector_storage.write().take();
             state.quantized_vectors.write().take();
             state.encoder.write().take();
+            if let Some(upload_cpus) = &state.upload_cpus {
+                upload_cpus.release();
+            }
             let mut tombstones = self.tombstones.lock();
             let now = Instant::now();
             tombstones.retain(|_, (at, _)| now.duration_since(*at) < TOMBSTONE_TTL);
@@ -391,13 +402,23 @@ impl TaskRegistry {
                 };
                 let storage = storage.borrow();
                 match state.encoder.read().as_ref() {
-                    Some(encoder) => read_encoded_chunk(
-                        &state.deleted,
-                        start,
-                        end,
-                        encoder.code_size(),
-                        |points| encoder.encode(&storage, points),
-                    )?,
+                    Some(encoder) => {
+                        let threads = state.upload_cpus.as_ref().map_or(1, UploadCpus::take);
+                        let chunk = read_encoded_chunk(
+                            &state.deleted,
+                            start,
+                            end,
+                            encoder.code_size(),
+                            |points| encoder.encode(&storage, points, threads),
+                        )?;
+                        // The indexer read the last vector: the CPUs go back to the budget
+                        if chunk.1 >= point_count
+                            && let Some(upload_cpus) = &state.upload_cpus
+                        {
+                            upload_cpus.release();
+                        }
+                        chunk
+                    }
                     None => read_chunk(&state.deleted, start, end, |point| {
                         Ok(storage
                             .vector_bytes_opt::<Sequential>(point)?
@@ -789,6 +810,7 @@ mod tests {
             deleted: Arc::new(deleted),
             quantized_vectors: None,
             encoder: None,
+            upload_cpus: None,
         };
         (task, storage)
     }

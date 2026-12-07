@@ -22,18 +22,20 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 pub(crate) struct RangeEncoder {
     quantizer: TurboQuantizer,
     code_size: usize,
-    threads: usize,
+    /// Threads of `pool`: the CPUs of the build.
+    max_threads: usize,
     /// Created on the first range: a task the indexer never reads starts no threads.
     pool: OnceCell<ThreadPool>,
 }
 
 impl RangeEncoder {
-    /// Turbo8 codes of `dim`-dimensional vectors of `distance`, encoded on `threads` threads.
-    pub fn turbo8(dim: usize, distance: Distance, threads: usize) -> Self {
+    /// Turbo8 codes of `dim`-dimensional vectors of `distance`, encoded on up to `max_threads`
+    /// threads.
+    pub fn turbo8(dim: usize, distance: Distance, max_threads: usize) -> Self {
         Self {
             quantizer: build_quantizer(dim, distance, TQBits::Bits8),
             code_size: quantized_vector_size(dim, distance, TQBits::Bits8),
-            threads: threads.max(1),
+            max_threads: max_threads.max(1),
             pool: OnceCell::new(),
         }
     }
@@ -43,29 +45,52 @@ impl RangeEncoder {
         self.code_size
     }
 
-    /// The codes of `points` of `storage`, in order, encoded in parallel.
+    /// The codes of `points` of `storage`, in order, encoded in parallel on `threads` threads,
+    /// one per CPU the caller holds for it.
     pub fn encode(
         &self,
         storage: &VectorStorageEnum,
         points: &[PointOffsetType],
+        threads: usize,
     ) -> OperationResult<Vec<Vec<u8>>> {
         let pool = self
             .pool
-            .get_or_try_init(|| build_thread_pool(self.threads))?;
-        pool.install(|| {
+            .get_or_try_init(|| build_thread_pool(self.max_threads))?;
+        // One part per thread: no more of the pool's threads encode than there are CPUs
+        let part_size = points
+            .len()
+            .div_ceil(threads.clamp(1, self.max_threads))
+            .max(1);
+        let parts: Vec<OperationResult<Vec<Vec<u8>>>> = pool.install(|| {
             points
-                .par_iter()
-                .map_init(
-                    || vec![0.0; self.quantizer.get_padded_dim()],
-                    |buffer, &point| match storage.get_vector::<Sequential>(point).as_vec_ref() {
-                        VectorRef::Dense(dense) => Ok(self.quantizer.quantize(dense, buffer)),
-                        VectorRef::Sparse(_) | VectorRef::MultiDense(_) => Err(
-                            OperationError::service_error("Turbo8 encoding of a non-dense vector"),
-                        ),
-                    },
-                )
+                .par_chunks(part_size)
+                .map(|part| {
+                    let mut buffer = vec![0.0; self.quantizer.get_padded_dim()];
+                    part.iter()
+                        .map(|&point| self.encode_one(storage, point, &mut buffer))
+                        .collect()
+                })
                 .collect()
-        })
+        });
+        let mut codes = Vec::with_capacity(points.len());
+        for part in parts {
+            codes.extend(part?);
+        }
+        Ok(codes)
+    }
+
+    fn encode_one(
+        &self,
+        storage: &VectorStorageEnum,
+        point: PointOffsetType,
+        buffer: &mut [f64],
+    ) -> OperationResult<Vec<u8>> {
+        match storage.get_vector::<Sequential>(point).as_vec_ref() {
+            VectorRef::Dense(dense) => Ok(self.quantizer.quantize(dense, buffer)),
+            VectorRef::Sparse(_) | VectorRef::MultiDense(_) => Err(OperationError::service_error(
+                "Turbo8 encoding of a non-dense vector",
+            )),
+        }
     }
 }
 
@@ -120,7 +145,7 @@ mod tests {
 
         let encoder = RangeEncoder::turbo8(DIM, distance, 2);
         let points: Vec<PointOffsetType> = vec![0, 3, 7, 39];
-        let codes = encoder.encode(&float32, &points).unwrap();
+        let codes = encoder.encode(&float32, &points, 2).unwrap();
         assert_eq!(codes.len(), points.len());
         for (&point, code) in points.iter().zip(&codes) {
             assert_eq!(code.len(), encoder.code_size());

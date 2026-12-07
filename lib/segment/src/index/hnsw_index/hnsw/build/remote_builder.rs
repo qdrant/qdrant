@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use atomic_refcell::AtomicRefCell;
 use bitvec::vec::BitVec;
+use common::budget::ResourceBudget;
 use common::progress_tracker::ProgressTracker;
 use common::types::PointOffsetType;
 
@@ -20,6 +21,7 @@ use crate::index::hnsw_index::remote::metrics::REMOTE_INDEXING_METRICS;
 use crate::index::hnsw_index::remote::registry::{
     NewTask, REMOTE_INDEXING_TASKS, SharedQuantizedVectors, TaskHandle, TaskOutcome, WaitInterrupt,
 };
+use crate::index::hnsw_index::remote::upload_cpus::UploadCpus;
 use crate::index::hnsw_index::remote::wire::{
     BlockPlan, HnswBuildParams, RemoteGraphParams, RemoteIndexParams, RemoteQuantization,
     SUPPORTED_GRAPH_FORMAT_VERSIONS, VECTOR_REPRESENTATION_STORAGE_NATIVE, VectorSource,
@@ -107,6 +109,9 @@ struct Prepared {
     first: Option<Result<TaskHandle, SubmitError>>,
     /// Encodes the vectors as the indexer reads them, for [`RemoteBuildArgs::encoding`].
     encoder: Option<Arc<RangeEncoder>>,
+    /// For `encoder`: where each attempt takes the CPUs to encode on from, and how many,
+    /// besides the one the build keeps while it lends the others.
+    upload_cpus: Option<(ResourceBudget, usize)>,
 }
 
 /// Has an indexing service build the graph (D1, D2). The service decides how: core sends no
@@ -172,8 +177,11 @@ impl<'a> RemoteBuilder<'a> {
         else {
             return Ok(());
         };
-        let stopped = self.cpu().local().ctx.stopped;
-        let Some((vector_storage, quantized_vectors)) = fallback.prepare(stopped)? else {
+        let local = self.cpu().local();
+        let stopped = local.ctx.stopped;
+        // Takes back the CPUs lent while the indexer worked, before encoding on them
+        let threads = local.pool.get()?.current_num_threads();
+        let Some((vector_storage, quantized_vectors)) = fallback.prepare(threads, stopped)? else {
             return Ok(());
         };
         let cpu = self
@@ -232,13 +240,18 @@ impl<'a> RemoteBuilder<'a> {
         }
         let points_to_index = local.points.len();
         // Created only now that the build goes remote
+        let num_cpus = local.pool.full_cpus();
         let encoder = self.args.encoding.map(|encoding| match encoding {
             RemoteEncoding::Turbo8 => Arc::new(RangeEncoder::turbo8(
                 self.args.layout.dim,
                 self.args.layout.distance,
-                local.pool.full_cpus(),
+                num_cpus,
             )),
         });
+        let upload_cpus = encoder
+            .as_ref()
+            .and_then(|_| local.pool.budget())
+            .map(|budget| (budget, num_cpus.saturating_sub(1)));
         self.args.progress.start();
         let counter = self
             .args
@@ -250,6 +263,7 @@ impl<'a> RemoteBuilder<'a> {
             counter,
             first: None,
             encoder,
+            upload_cpus,
         };
         let first = submit_attempt(&self.args, &self.blocks, &prepared, 0);
         if first.is_ok() {
@@ -448,6 +462,10 @@ fn submit_attempt(
         deleted: prepared.deleted.clone(),
         quantized_vectors: args.quantized_vectors.clone(),
         encoder: prepared.encoder.clone(),
+        upload_cpus: prepared
+            .upload_cpus
+            .as_ref()
+            .map(|(budget, wanted)| UploadCpus::new(budget.clone(), *wanted)),
     });
     handle.set_progress_counter(prepared.counter.clone());
     let submission = TaskSubmission {

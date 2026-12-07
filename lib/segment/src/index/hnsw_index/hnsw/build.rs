@@ -252,7 +252,6 @@ impl HNSWIndex {
             permit.full_cpus(),
         );
 
-        let num_cpus = permit.num_cpus as usize;
         // The segment holds its GPU for all of its vector indices, whichever method builds
         // this one
         let lending = match gpu_device {
@@ -286,7 +285,6 @@ impl HNSWIndex {
                     index_path: path,
                     vector_storage: &vector_storage_ref,
                     quantized: quantized_vectors_ref.as_ref(),
-                    max_threads: num_cpus,
                 }),
             },
         )?;

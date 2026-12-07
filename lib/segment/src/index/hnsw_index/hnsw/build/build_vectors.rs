@@ -116,7 +116,6 @@ pub(super) struct FallbackBuildVectors<'a> {
     pub index_path: &'a Path,
     pub vector_storage: &'a VectorStorageEnum,
     pub quantized: Option<&'a QuantizedVectors>,
-    pub max_threads: usize,
 }
 
 #[cfg_attr(
@@ -125,9 +124,11 @@ pub(super) struct FallbackBuildVectors<'a> {
 )]
 impl<'a> FallbackBuildVectors<'a> {
     /// The vector storage and quantized vectors to build from, see [`BuildVectors::select`],
-    /// with the build vectors prepared in `slot`. `None` if the build datatype doesn't apply.
+    /// with the build vectors prepared in `slot` on `max_threads` threads. `None` if the build
+    /// datatype doesn't apply.
     pub fn prepare(
         self,
+        max_threads: usize,
         stopped: &AtomicBool,
     ) -> OperationResult<Option<(&'a VectorStorageEnum, Option<&'a QuantizedVectors>)>> {
         let slot: &'a OnceLock<BuildVectors> = self.slot;
@@ -139,7 +140,7 @@ impl<'a> FallbackBuildVectors<'a> {
                     self.index_path,
                     self.vector_storage,
                     self.quantized,
-                    self.max_threads,
+                    max_threads,
                     stopped,
                 )?
                 else {

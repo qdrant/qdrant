@@ -19,6 +19,7 @@ pub mod loopback;
 pub mod metrics;
 pub mod registry;
 pub mod submit_error;
+pub(crate) mod upload_cpus;
 pub mod wire;
 
 use std::cell::RefCell;
