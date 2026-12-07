@@ -50,12 +50,23 @@ pub trait RoaringFlagsRead {
     }
 
     fn iter_falses(&self) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + '_>> {
-        // potential optimization:
-        //      Create custom iterator which leverages bitmap's iterator for knowing ranges where the flags are false.
-        //      This will help by not checking the bitmap for indices that are already known to be false.
         let len = self.len() as PointOffsetType;
-        let bitmap = self.get_bitmap()?;
-        Ok(Box::new((0..len).filter(move |i| !bitmap.contains(*i))))
+        let trues = self.get_bitmap()?;
+        // Each true ends a gap, which costs a few times more than yielding an id of the complement.
+        // Below one true in eight, walking the gaps is still faster.
+        if trues.len() >= u64::from(len) / 8 {
+            let mut falses = RoaringBitmap::new();
+            falses.insert_range(0..len);
+            falses -= trues;
+            return Ok(Box::new(falses.into_iter()));
+        }
+        let mut gap_start = 0;
+        let gaps = trues.range(..len).chain([len]).flat_map(move |next_true| {
+            let gap = gap_start..next_true;
+            gap_start = next_true.saturating_add(1);
+            gap
+        });
+        Ok(Box::new(gaps))
     }
 
     fn count_trues(&self) -> OperationResult<usize> {
@@ -104,7 +115,6 @@ pub struct RoaringFlags<S: UniversalRead> {
     storage: FlagsStorage<S>,
 
     /// In-memory bitmap of true flags.
-    // Potential optimization: add a secondary bitmap for false values for faster iter_falses implementation.
     bitmap: RoaringBitmap,
 
     /// Total length of the flags, including the trailing ones which have been set to false
@@ -320,6 +330,41 @@ mod tests_mod {
 
             let expected_all: Vec<_> = (0..roaring_flags.len() as PointOffsetType).collect();
             assert_eq!(all_indices, expected_all);
+        }
+    }
+
+    #[test]
+    fn test_iter_falses_matches_bitmap_lookup() {
+        type Pattern = fn(PointOffsetType) -> bool;
+        let patterns: [Pattern; 5] = [
+            |_| false,
+            |_| true,
+            |i| i % 3 == 0,
+            |i| i % 10 == 0,
+            |i| i % 65536 == 0 || i % 65536 == 65535,
+        ];
+        for len in [0, 1, 65535, 65536, 65537, 200_000] {
+            for pattern in patterns {
+                let dir = tempfile::Builder::new()
+                    .prefix("roaring_flags_falses")
+                    .tempdir()
+                    .unwrap();
+                let mut flags = RoaringFlags::<S>::open_or_create(
+                    Fs::default(),
+                    dir.path(),
+                    FlagsMode::Dynamic,
+                    Populate::No,
+                )
+                .unwrap();
+                for i in 0..len {
+                    flags.set(i, pattern(i));
+                }
+                assert_eq!(flags.len(), len as usize);
+
+                let expected: Vec<_> = (0..len).filter(|&i| !pattern(i)).collect();
+                let falses: Vec<_> = flags.iter_falses().unwrap().collect();
+                assert_eq!(falses, expected, "len {len}");
+            }
         }
     }
 
