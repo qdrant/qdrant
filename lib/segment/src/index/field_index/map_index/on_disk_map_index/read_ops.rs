@@ -197,7 +197,8 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
                     // need to make sure that `v` is always sorted which we _can_ enforce when finalizing the index.
                     && deferred_internal_id.is_none_or(|deferred| idx < deferred)
                 })
-                .unique()
+                // Builds add each point once, in ascending order, as `for_counts_per_value` assumes
+                .dedup()
                 .count();
             f(k, count)
         })

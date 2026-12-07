@@ -1110,3 +1110,36 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
     assert_eq!(est_multi.exp, 1);
     assert_eq!(est_multi.max, 1);
 }
+
+#[rstest]
+#[case(Memory::Cold)]
+#[case(Memory::Cached)]
+fn test_on_disk_count_per_value(#[case] memory: Memory) {
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("store_dir").tempdir().unwrap();
+    let mut builder = MapIndex::<IntPayloadType>::builder_immutable(
+        temp_dir.path(),
+        memory,
+        &deleted_with(&[5]),
+        false,
+    );
+    builder.init().unwrap();
+    // Value 1 gets [1, 3, 3, 5], with a repeated point. Value 2 gets [2], value 3 gets [0, 4].
+    for (id, value) in [(0, 3), (1, 1), (2, 2), (3, 1), (3, 1), (4, 3), (5, 1)] {
+        builder.add_point(id, &[&Value::from(value)]).unwrap();
+    }
+    let index = builder.finalize().unwrap();
+    assert!(matches!(index, MapIndex::OnDisk(_)));
+
+    let counts = |deferred_internal_id| {
+        let mut counts = BTreeMap::new();
+        MapIndexRead::for_each_count_per_value(&index, deferred_internal_id, |value, count| {
+            counts.insert(*value, count);
+            Ok(())
+        })
+        .unwrap();
+        counts
+    };
+    assert_eq!(counts(None), BTreeMap::from([(1, 2), (2, 1), (3, 2)]));
+    assert_eq!(counts(Some(3)), BTreeMap::from([(1, 1), (2, 1), (3, 1)]));
+}
