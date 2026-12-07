@@ -7,7 +7,8 @@
 // WORKGROUP = 256 invocations in a 16 x 16 grid score every pair of the candidates with
 // pipnn_tile.comp's dot-product loop (rows = columns = the candidates, each invocation
 // (SLOTS / 16) x (SLOTS / 16) dot products, staged STAGE_FLOATS floats at a time through
-// shared memory, `precise` fused multiply-adds, slices of 256 floats added in order) and
+// shared memory, `precise` fused multiply-adds, slices of 256 floats added in order; with
+// ELEM_BITS the differing bits of words of code bits, see pipnn_common.comp) and
 // combine them into pair scores in shared memory. Invocation 0 then runs the HNSW heuristic as
 // `LinksContainer::fill_from_sorted_with_heuristic` does: candidate c is dropped at the first
 // selected link e where `c.score == e.score ? s(c, e) >= c.score : s(c, e) > c.score`, a NaN
@@ -68,7 +69,7 @@ layout(set = 0, binding = BINDING_LINKS) writeonly restrict buffer Links {
 
 const uint BK = STAGE_FLOATS;
 // pieces per row and stage
-const uint BV = BK / 4;
+const uint BV = BK / PIECE_ELEMS;
 const uint SLICE = 256;
 // Rows and columns of each invocation's block
 const uint MR = SLOTS / 16;
@@ -103,22 +104,36 @@ void main() {
         abase[it] = (id - awhich[it] * ROWS_PER_BUFFER) * ROW_PIECES + idx % BV;
     }
 
+#ifdef ELEM_BITS
+    // Differing bits of each pair
+    uint acc[MR][MR];
+    [[unroll]] for (uint i = 0; i < MR; i++)
+        [[unroll]] for (uint j = 0; j < MR; j++) acc[i][j] = 0u;
+#else
     precise float acc[MR][MR];
     precise float tot[MR][MR];
     [[unroll]] for (uint i = 0; i < MR; i++)
         [[unroll]] for (uint j = 0; j < MR; j++) { acc[i][j] = 0.0; tot[i][j] = 0.0; }
+#endif
     for (uint k0 = 0; k0 < PADDED_DIM; k0 += BK) {
         [[unroll]] for (uint it = 0; it < IA; it++) {
             uint idx = tid + it * WORKGROUP;
             if (idx < SLOTS * BV) {
-                uvec4 a = floatBitsToUint(aok[it] ? unpack_piece(read_vector(awhich[it], abase[it] + k0 / 4)) : vec4(0.0));
-                uint lr = idx / BV, lq = idx % BV;
-                sm[(lq * 4 + 0) * SA + lr] = a.x; sm[(lq * 4 + 1) * SA + lr] = a.y;
-                sm[(lq * 4 + 2) * SA + lr] = a.z; sm[(lq * 4 + 3) * SA + lr] = a.w;
+                STAGE_PIECE(0, SA, idx % BV, idx / BV, aok[it], read_vector(awhich[it], abase[it] + k0 / PIECE_ELEMS))
             }
         }
         barrier();
         // The stage holds both operands: rows ty * MR.., columns tx * MR..
+#ifdef ELEM_BITS
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+            uint ar[MR], br[MR];
+            [[unroll]] for (uint i = 0; i < MR; i++) ar[i] = sm[kk * SA + ty * MR + i];
+            [[unroll]] for (uint j = 0; j < MR; j++) br[j] = sm[kk * SA + tx * MR + j];
+            [[unroll]] for (uint i = 0; i < MR; i++)
+                [[unroll]] for (uint j = 0; j < MR; j++) acc[i][j] += uint(bitCount(ar[i] ^ br[j]));
+        }
+        barrier();
+#else
         [[unroll]] for (uint kk = 0; kk < BK; kk++) {
             float ar[MR], br[MR];
             [[unroll]] for (uint i = 0; i < MR; i++) ar[i] = uintBitsToFloat(sm[kk * SA + ty * MR + i]);
@@ -135,7 +150,14 @@ void main() {
                     acc[i][j] = 0.0;
                 }
         }
+#endif
     }
+#ifdef ELEM_BITS
+    float tot[MR][MR];
+    [[unroll]] for (uint i = 0; i < MR; i++)
+        [[unroll]] for (uint j = 0; j < MR; j++)
+            tot[i][j] = float(CODE_BITS) - 2.0 * float(acc[i][j]);
+#endif
 
     // The pair scores into shared memory (the stage is free after the loop's last barrier):
     // s(candidate r, candidate c) at r * SLOTS + c

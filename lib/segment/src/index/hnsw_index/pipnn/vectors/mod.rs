@@ -5,6 +5,8 @@
 //! gives the vectors as matrix scores ([`IndexBuildVectors::matrix_scorer`]), as f32
 //! ([`IndexBuildVectors::f32_reader`]), and as pair scores ([`IndexBuildVectors::pair_scorer`]).
 
+#[cfg(feature = "gpu")]
+mod bit_codes;
 mod original;
 mod pair_scorer;
 mod quantized;
@@ -13,6 +15,8 @@ mod score_form;
 #[cfg(test)]
 pub(crate) mod test_fixture;
 
+#[cfg(feature = "gpu")]
+pub use bit_codes::BitCodeReader;
 use common::types::PointOffsetType;
 use quantization::DuplicateKey;
 #[cfg(feature = "gpu")]
@@ -61,6 +65,16 @@ impl<'a> IndexBuildVectors<'a> {
         match self {
             Self::Original(storage) => original::f32_reader(storage),
             Self::Quantized(quantized) => quantized::f32_reader(quantized),
+        }
+    }
+
+    /// Reads the vectors as binary codes. `None` unless they are binary quantization, whose
+    /// score counts differing bits.
+    #[cfg(feature = "gpu")]
+    pub fn bit_code_reader(self) -> Option<Box<dyn BitCodeReader + 'a>> {
+        match self {
+            Self::Original(_) => None,
+            Self::Quantized(quantized) => bit_codes::bit_code_reader(quantized),
         }
     }
 }

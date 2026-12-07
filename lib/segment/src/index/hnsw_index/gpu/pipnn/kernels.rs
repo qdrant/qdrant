@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::layout::JOB_WORDS;
+use super::rows::RowFormat;
 use super::vectors::{GpuBuildVectors, OTHER_STORAGE_BINDINGS, STAGE_FLOATS};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::hnsw_index::gpu::shader_builder::{ShaderBuilder, ShaderBuilderParameters};
@@ -91,17 +92,25 @@ impl TileSize {
 
 impl Tile {
     /// The largest tile the device multiplies on its matrix hardware (16 × 16 cooperative
-    /// matrices of half floats into f32), otherwise the largest it multiplies staged. `None`
+    /// matrices of half floats into f32) for rows of half floats, otherwise the largest it
+    /// multiplies staged: there is no matrix hardware for counting bits. `None`
     /// if no tile's shared memory fits maxComputeSharedMemorySize or the device allows fewer
     /// than WORKGROUP invocations (maxComputeWorkGroupInvocations, maxComputeWorkGroupSize[0],
     /// and where `lib/gpu` requires a subgroup size, maxComputeWorkgroupSubgroups subgroups of
     /// it).
     #[must_use]
-    pub fn for_device(device: &gpu::Device) -> Option<Tile> {
+    pub fn for_device(device: &gpu::Device, format: RowFormat) -> Option<Tile> {
         let fitting = |tile: &Tile| tile.fits_device(device, MAX_GPU_K);
+        let halves = match format {
+            RowFormat::Halves { dim: _ } => true,
+            RowFormat::Bits {
+                bits: _,
+                code_bytes: _,
+            } => false,
+        };
         let cooperative = TileSize::LARGEST_FIRST
             .into_iter()
-            .filter(|_| device.has_cooperative_matrix_f16())
+            .filter(|_| halves && device.has_cooperative_matrix_f16())
             .filter_map(|size| {
                 let multiply = Multiply::Cooperative(size.grid(device.subgroup_size())?);
                 Some(Tile { size, multiply })
@@ -379,7 +388,8 @@ pub(super) struct KernelParameters {
 
 impl KernelParameters {
     /// What every PiPNN kernel shares: the defines WORKGROUP, PADDED_DIM, STAGE_FLOATS,
-    /// ROWS_PER_BUFFER, NO_PICK, SCORE_OFFSET, and the metric; the includes `pipnn_common.comp`,
+    /// ROWS_PER_BUFFER, NO_PICK, SCORE_OFFSET, the metric, and for rows of binary codes
+    /// ELEM_BITS and CODE_BITS; the includes `pipnn_common.comp`,
     /// and `pipnn_vectors.comp` with the vector buffers bound from `first_vector_binding` on.
     pub(super) fn shared(
         vectors: &GpuBuildVectors,
@@ -409,7 +419,7 @@ impl KernelParameters {
         };
         parameters
             .define("WORKGROUP", WORKGROUP)
-            .define("PADDED_DIM", vectors.padded_dim())
+            .define("PADDED_DIM", vectors.format().elements())
             .define("STAGE_FLOATS", STAGE_FLOATS)
             .define("ROWS_PER_BUFFER", format!("{rows_per_buffer}u"))
             .define("NO_PICK", format!("{NO_PICK:#010x}u"))
@@ -418,6 +428,15 @@ impl KernelParameters {
                 "SCORE_OFFSET",
                 format!("uintBitsToFloat({:#010x}u)", form.offset.to_bits()),
             );
+        match vectors.format() {
+            RowFormat::Halves { dim: _ } => {}
+            RowFormat::Bits {
+                bits,
+                code_bytes: _,
+            } => {
+                parameters.define("ELEM_BITS", 1).define("CODE_BITS", bits);
+            }
+        }
         Ok(parameters)
     }
 

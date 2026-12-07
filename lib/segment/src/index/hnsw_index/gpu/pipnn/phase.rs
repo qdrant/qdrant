@@ -557,7 +557,8 @@ mod tests {
             )
             .unwrap()
             .expect("the vectors fit");
-            let tile = Tile::for_device(vectors.device()).expect("the test device has a tile");
+            let tile = Tile::for_device(vectors.device(), vectors.format())
+                .expect("the test device has a tile");
             GpuMatrix::new(Arc::new(vectors), tile, self.cpu_scorer())
         }
 
@@ -897,7 +898,11 @@ mod tests {
         let jobs = random_jobs(&mut StdRng::seed_from_u64(6), 60);
         let cpu = cpu_picks(&fixture, &jobs);
         // A working budget a byte short of a launch of the largest leaf
-        let tile = Tile::for_device(&test_device()).expect("the test device has a tile");
+        let tile = Tile::for_device(
+            &test_device(),
+            super::super::rows::RowFormat::Halves { dim: DIM },
+        )
+        .expect("the test device has a tile");
         let row_bytes = GpuBuildVectors::row_bytes_of_dim(DIM);
         let largest_leaf = jobs[LARGEST_ROWS_JOB].rows.len();
         let budget = LaunchCapacity::rows_job_bytes(row_bytes, tile, PHASE_K, largest_leaf) - 1;

@@ -17,20 +17,52 @@
 // and it has no jobs.
 //
 // Defines: WORKGROUP, PADDED_DIM, STAGE_FLOATS, ROWS_PER_BUFFER, NO_PICK, one of METRIC_DOT /
-// METRIC_COSINE_INV_NORMS / METRIC_EUCLID, SCORE_OFFSET, and the binding of every buffer
+// METRIC_COSINE_INV_NORMS / METRIC_EUCLID, SCORE_OFFSET, ELEM_BITS and CODE_BITS for rows of
+// code bits (see below), and the binding of every buffer
 // (BINDING_*); TR, TC, KTOP, SHARED_WORDS, JOB_WORDS for the scoring kernels; PIPNN_PRUNE,
 // SLOTS, SHARED_WORDS for the prune.
 
 #extension GL_EXT_control_flow_attributes : enable
 
-// Vectors are rows of PADDED_DIM half floats, in the vector buffers and in the slab. A piece is
-// four of them, 8 bytes, read as a uvec2.
-const uint ROW_PIECES = PADDED_DIM / 4;
+// Vectors are rows of PADDED_DIM elements, in the vector buffers and in the slab, read in
+// pieces of 8 bytes, a uvec2 each. The elements are half floats, four to a piece, or with
+// ELEM_BITS 32-bit words of code bits, two to a piece. The kernels stage a row STAGE_FLOATS
+// elements at a time, an element per 32-bit word of shared memory.
+//
+// With ELEM_BITS the rows are binary codes of CODE_BITS bits, zero-padded, and the "dot
+// product" of two rows is that of their bits as signs, +1 for a set bit and -1 for a clear
+// one: CODE_BITS - 2 * (differing bits), exact in a float below 2^24 bits.
+#ifdef ELEM_BITS
+const uint PIECE_ELEMS = 2;
+#else
+const uint PIECE_ELEMS = 4;
+#endif
+const uint ROW_PIECES = PADDED_DIM / PIECE_ELEMS;
 
 // The four floats of a piece. Exact: every half float is a float.
 vec4 unpack_piece(uvec2 piece) {
     return vec4(unpackHalf2x16(piece.x), unpackHalf2x16(piece.y));
 }
+
+// Stages the elements of `piece` (zeros unless `ok`) into the shared words `sm`: element e of
+// the piece at `sm[base + (lq * PIECE_ELEMS + e) * stride + lr]`, floats as their bits.
+#ifdef ELEM_BITS
+#define STAGE_PIECE(base, stride, lq, lr, ok, piece)                      \
+    {                                                                     \
+        uvec2 stage_w = (ok) ? (piece) : uvec2(0);                        \
+        sm[(base) + ((lq) * 2 + 0) * (stride) + (lr)] = stage_w.x;        \
+        sm[(base) + ((lq) * 2 + 1) * (stride) + (lr)] = stage_w.y;        \
+    }
+#else
+#define STAGE_PIECE(base, stride, lq, lr, ok, piece)                                   \
+    {                                                                                  \
+        uvec4 stage_w = floatBitsToUint((ok) ? unpack_piece(piece) : vec4(0.0));       \
+        sm[(base) + ((lq) * 4 + 0) * (stride) + (lr)] = stage_w.x;                     \
+        sm[(base) + ((lq) * 4 + 1) * (stride) + (lr)] = stage_w.y;                     \
+        sm[(base) + ((lq) * 4 + 2) * (stride) + (lr)] = stage_w.z;                     \
+        sm[(base) + ((lq) * 4 + 3) * (stride) + (lr)] = stage_w.w;                     \
+    }
+#endif
 
 #ifdef PIPNN_PRUNE
 

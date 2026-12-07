@@ -18,6 +18,7 @@ mod phase;
 pub(crate) mod prune;
 pub(crate) mod prune_kernels;
 pub(crate) mod prune_launch;
+pub(crate) mod rows;
 pub(crate) mod stats;
 pub(crate) mod vectors;
 
@@ -33,6 +34,7 @@ use self::capacity::LaunchCapacity;
 use self::kernels::{MAX_GPU_K, Tile};
 use self::matrix::GpuMatrix;
 use self::prune::GpuPrune;
+use self::rows::RowFormat;
 use self::stats::GpuStats;
 use self::vectors::{GpuBuildVectors, VramLimits};
 use crate::common::operation_error::OperationResult;
@@ -63,20 +65,20 @@ pub(crate) fn new_gpu_matrix_scorer<'a>(
     pool: &ThreadPool,
     stopped: &AtomicBool,
 ) -> OperationResult<Result<GpuScorer<'a>, MatrixScorer<'a>>> {
-    let Some(tile) = Tile::for_device(&device) else {
+    let Some(format) = RowFormat::of(source) else {
+        log::debug!("GPU PiPNN: the vectors have no f32 reader");
+        return Ok(Err(cpu));
+    };
+    let Some(tile) = Tile::for_device(&device, format) else {
         log::warn!(
             "GPU PiPNN: {} lacks the limits of the kernels, the build goes on with the CPU scorer",
             device.name(),
         );
         return Ok(Err(cpu));
     };
-    let Some(dim) = source.f32_reader().map(|reader| reader.dim()) else {
-        log::debug!("GPU PiPNN: the vectors have no f32 reader");
-        return Ok(Err(cpu));
-    };
     // VRAM for a launch of the largest leaf, so that the leaf k-NN has room to run
     let leaf = PartitionParams::with_fanout(Vec::new()).max_leaf_size;
-    let row_bytes = GpuBuildVectors::row_bytes_of_dim(dim);
+    let row_bytes = format.row_bytes();
     let reserve_bytes = LaunchCapacity::rows_job_bytes(row_bytes, tile, MAX_GPU_K, leaf);
 
     let upload = || GpuBuildVectors::new(source, device.clone(), limits, reserve_bytes, stopped);
@@ -122,5 +124,111 @@ fn format_name(source: IndexBuildVectors<'_>) -> String {
                 quantized.config().quantization_config,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use common::types::PointOffsetType;
+    use parking_lot::Mutex;
+    use rstest::rstest;
+
+    use super::rows::RowFormat;
+    use super::test_util::{test_device, unlimited};
+    use super::{GpuScorer, new_gpu_matrix_scorer};
+    use crate::index::hnsw_index::pipnn::vectors::test_fixture::{Fixture, POINTS, binary};
+    use crate::types::{BinaryQuantizationEncoding, Distance};
+    use crate::vector_storage::matrix_scorer::{MatrixCols, MatrixJob, MatrixScorer};
+
+    /// Each job's rows of (column position, score), best first.
+    fn picks(scorer: &MatrixScorer<'_>, jobs: &[MatrixJob<'_>]) -> Vec<Vec<Vec<(u32, f32)>>> {
+        let picks = Mutex::new(vec![Vec::new(); jobs.len()]);
+        scorer
+            .phase(10)
+            .for_each_top_k(
+                jobs.iter().copied().enumerate().map(|(i, job)| (job, i)),
+                &AtomicBool::new(false),
+                |_, _| {},
+                |job, job_picks| {
+                    picks.lock()[job] = (0..job_picks.rows())
+                        .map(|r| {
+                            let (cols, scores) = job_picks.row(r);
+                            std::iter::zip(cols.iter().copied(), scores.iter().copied()).collect()
+                        })
+                        .collect();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        picks.into_inner()
+    }
+
+    /// Binary quantization is uploaded as its codes, and the kernels count their differing
+    /// bits as the CPU does: the same picks with the same scores, ties included, for every
+    /// encoding and distance.
+    #[rstest]
+    fn binary_codes_match_the_cpu(
+        #[values(
+            BinaryQuantizationEncoding::OneBit,
+            BinaryQuantizationEncoding::TwoBits,
+            BinaryQuantizationEncoding::OneAndHalfBits
+        )]
+        encoding: BinaryQuantizationEncoding,
+        #[values(Distance::Dot, Distance::Euclid, Distance::Manhattan)] distance: Distance,
+    ) {
+        let fixture = Fixture::new(&binary(encoding), distance, false);
+        let source = fixture.source();
+        let format = RowFormat::of(source).unwrap();
+        assert!(
+            matches!(format, RowFormat::Bits { .. }),
+            "uploaded as {format:?}",
+        );
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let gpu = new_gpu_matrix_scorer(
+            source,
+            source.matrix_scorer().unwrap(),
+            test_device(),
+            unlimited(),
+            &pool,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let Ok(GpuScorer {
+            scorer,
+            prune: _,
+            stats,
+        }) = gpu
+        else {
+            panic!("the binary codes have a GPU scorer");
+        };
+
+        let all: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();
+        let (rows, cols) = all.split_at(POINTS / 3);
+        let jobs = [
+            MatrixJob {
+                rows: &all,
+                cols: MatrixCols::Rows,
+                k: 10,
+            },
+            MatrixJob {
+                rows,
+                cols: MatrixCols::Other(cols),
+                k: 7,
+            },
+        ];
+        let cpu = source.matrix_scorer().unwrap();
+        let (got, want) = pool.install(|| (picks(&scorer, &jobs), picks(&cpu, &jobs)));
+        assert_eq!(got, want);
+        assert!(
+            stats.launches.load(Ordering::Relaxed) > 0,
+            "scored on the CPU"
+        );
+        assert!(!stats.failed.load(Ordering::Relaxed));
     }
 }

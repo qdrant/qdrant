@@ -495,7 +495,8 @@ mod tests {
     use super::*;
     use crate::index::hnsw_index::gpu::pipnn::kernels::{Kernels, Multiply, Tile, TileSize};
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        assert_rows_match, stored, tolerance, unlimited, vectors_from_rows,
+        TestRows, assert_rows_match, stored, tolerance, unlimited, vectors_from_rows,
+        vectors_from_test_rows,
     };
     use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VramLimits};
     use crate::index::hnsw_index::pipnn::vectors::{F32Metric, F32ScoreForm};
@@ -512,6 +513,8 @@ mod tests {
     enum Data {
         /// ±1, standing in for binary quantization: integer dot products, exact in f32.
         PlusMinusOne,
+        /// ±1 uploaded as binary codes, as binary quantization is.
+        SignBits,
         /// Small non-negative integers, standing in for u8: exact dot products, and the
         /// same two products with the inverse norms on both sides, so exact scores.
         SmallIntegers,
@@ -525,7 +528,9 @@ mod tests {
                 .map(|_| {
                     (0..dim)
                         .map(|_| match self {
-                            Data::PlusMinusOne => (rng.random_range(0..2) * 2 - 1) as f32,
+                            Data::PlusMinusOne | Data::SignBits => {
+                                (rng.random_range(0..2) * 2 - 1) as f32
+                            }
                             Data::SmallIntegers => rng.random_range(0..=15) as f32,
                             Data::Normal => stored(rng.sample(StandardNormal)),
                         })
@@ -538,8 +543,15 @@ mod tests {
         /// only scores within the tolerance.
         fn exact(self) -> bool {
             match self {
-                Data::PlusMinusOne | Data::SmallIntegers => true,
+                Data::PlusMinusOne | Data::SignBits | Data::SmallIntegers => true,
                 Data::Normal => false,
+            }
+        }
+
+        fn test_rows(self) -> TestRows {
+            match self {
+                Data::SignBits => TestRows::Bits,
+                Data::PlusMinusOne | Data::SmallIntegers | Data::Normal => TestRows::Halves,
             }
         }
     }
@@ -623,7 +635,8 @@ mod tests {
     /// Kernels for `tile` and `k`, and a launcher on `vectors`.
     fn launcher(vectors: GpuBuildVectors, tile: TestTile, k: usize) -> Launcher {
         let vectors = Arc::new(vectors);
-        let device_tile = Tile::for_device(vectors.device()).expect("the test device has a tile");
+        let device_tile = Tile::for_device(vectors.device(), vectors.format())
+            .expect("the test device has a tile");
         let tile = match tile {
             TestTile::Device => device_tile,
             TestTile::Staged => {
@@ -747,6 +760,12 @@ mod tests {
         TestTile::Small
     )]
     #[case::euclid_1_small_tile(F32Metric::Euclid, Data::Normal, 1, 4, TestTile::Small)]
+    // Binary codes: less than a word, padding within a word, and more than one stage
+    #[case::bits_1(F32Metric::Dot, Data::SignBits, 1, 10, TestTile::Device)]
+    #[case::bits_37(F32Metric::Dot, Data::SignBits, 37, 16, TestTile::Device)]
+    #[case::bits_300(F32Metric::Dot, Data::SignBits, 300, 1, TestTile::Device)]
+    #[case::bits_1100(F32Metric::Dot, Data::SignBits, 1100, 10, TestTile::Device)]
+    #[case::bits_600_small_tile(F32Metric::Dot, Data::SignBits, 600, 4, TestTile::Small)]
     fn launch_matches_brute_force(
         #[case] metric: F32Metric,
         #[case] data: Data,
@@ -757,7 +776,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(dim as u64 * 100 + k as u64);
         let rows_by_id = data.rows(STORED, dim, &mut rng);
         let form = form(metric);
-        let mut launcher = launcher(vectors_from_rows(&rows_by_id, form, unlimited()), tile, k);
+        let vectors = vectors_from_test_rows(data.test_rows(), &rows_by_id, form, unlimited());
+        let mut launcher = launcher(vectors, tile, k);
 
         let leaves: Vec<Vec<PointOffsetType>> = [1, 2, 63, 64, 65, 130, 1024]
             .into_iter()

@@ -519,9 +519,10 @@ mod tests {
     use crate::index::hnsw_index::gpu::pipnn::prune_kernels::{
         PruneKernels, prune_fits_device, prune_slots,
     };
+    use crate::index::hnsw_index::gpu::pipnn::rows::RowReader;
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        CandidateScores, IntegerData, PRUNE_POINTS, candidate_lists, dot, unlimited,
-        vectors_from_rows,
+        CandidateScores, IntegerData, PRUNE_POINTS, SignRowsReader, TestRows, candidate_lists, dot,
+        unlimited, vectors_from_test_rows,
     };
     use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VramLimits};
     use crate::index::hnsw_index::pipnn::prune_backend::{PruneBatch, heuristic_links};
@@ -631,6 +632,25 @@ mod tests {
         CandidateScores::Real,
         None
     )]
+    #[case::binary_codes(
+        F32Metric::Dot,
+        IntegerData::SignBits,
+        37,
+        64,
+        32,
+        CandidateScores::Real,
+        None
+    )]
+    // More than one stage of words, over 4 vector buffers
+    #[case::binary_codes_split_buffers(
+        F32Metric::Dot,
+        IntegerData::SignBits,
+        1100,
+        48,
+        16,
+        CandidateScores::Real,
+        Some(500)
+    )]
     #[case::cosine_u8_like(
         F32Metric::CosineInvNorms,
         IntegerData::ZeroToFifteen,
@@ -722,14 +742,23 @@ mod tests {
         let rows = data.prune_rows(dim, &mut rng);
         let form = form(metric);
         let values: Vec<f32> = rows.iter().map(|row| form.vector_value(row)).collect();
+        let row_bytes = match data.test_rows() {
+            TestRows::Halves => GpuBuildVectors::row_bytes_of_dim(dim),
+            TestRows::Bits => RowReader::Bits(&SignRowsReader(&rows)).format().row_bytes(),
+        };
         let limits = match max_buffer_rows {
             Some(buffer_rows) => VramLimits {
-                max_buffer_bytes: (buffer_rows * GpuBuildVectors::row_bytes_of_dim(dim)) as u64 + 1,
+                max_buffer_bytes: (buffer_rows * row_bytes) as u64 + 1,
                 ..unlimited()
             },
             None => unlimited(),
         };
-        let vectors = Arc::new(vectors_from_rows(&rows, form, limits));
+        let vectors = Arc::new(vectors_from_test_rows(
+            data.test_rows(),
+            &rows,
+            form,
+            limits,
+        ));
         if let Some(buffer_rows) = max_buffer_rows {
             assert_eq!(vectors.buffers().len(), rows.len().div_ceil(buffer_rows));
         }
