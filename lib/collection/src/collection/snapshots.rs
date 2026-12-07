@@ -84,7 +84,7 @@ impl Collection {
         let tar = BuilderExt::new_seekable_owned(File::create(snapshot_temp_arc_file.path())?);
 
         // Create snapshot of each shard
-        let (shard_number, shard_key_mapping) = {
+        let (shard_number, shard_key_mapping, resharding_up_commit_generation) = {
             let snapshot_temp_temp_dir = tempfile::Builder::new()
                 .prefix(&format!("{snapshot_name}-temp-"))
                 .tempdir_in(global_temp_dir)
@@ -125,8 +125,12 @@ impl Collection {
                 // contain, which makes it impossible to restore.
                 let shard_number = self.collection_config.read().await.params.shard_number;
                 let shard_key_mapping = shards_holder.get_shard_key_to_ids_mapping();
-                (shard_number, shard_key_mapping)
+                let generation = shards_holder.resharding_up_commit_generation();
+                (shard_number, shard_key_mapping, generation)
             };
+
+            #[cfg(test)]
+            tests::pause_after_listing_shards(global_temp_dir).await;
 
             for future in futures {
                 future.await.map_err(|err| {
@@ -168,6 +172,21 @@ impl Collection {
         tar.finish().await.map_err(|err| {
             CollectionError::service_error(format!("failed to create snapshot archive: {err}"))
         })?;
+
+        // Once a scale-up commits its write ring, cleanup can delete points from a
+        // source shard before we archive it. The destination may already have been
+        // archived or may be absent from the snapshot altogether.
+        if self
+            .shards_holder
+            .read()
+            .await
+            .resharding_up_commit_generation()
+            != resharding_up_commit_generation
+        {
+            return Err(CollectionError::service_error(
+                "Collection write hash ring changed during snapshot creation, please retry",
+            ));
+        }
 
         let snapshot_manager = self.get_snapshots_storage_manager()?;
         snapshot_manager
@@ -557,3 +576,6 @@ impl Collection {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;
