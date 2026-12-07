@@ -71,7 +71,7 @@ impl<S: UniversalRead> GeoIndexRead for ImmutableGeoIndex<S> {
             values
                 .into_iter()
                 .flat_map(|top_geo_hash| self.stored_sub_regions(top_geo_hash))
-                .unique(),
+                .unique_with_hasher(ahash::RandomState::new()),
         ))
     }
 

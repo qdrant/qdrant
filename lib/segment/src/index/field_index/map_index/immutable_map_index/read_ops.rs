@@ -89,7 +89,7 @@ where
                         .into_iter()
                         .flat_map(|entry| self.get_entry_iterator(entry))
                 })
-                .unique(),
+                .unique_with_hasher(ahash::RandomState::new()),
         ))
     }
 

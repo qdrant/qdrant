@@ -2,6 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher, Hash};
 
 use blobstore::Blob;
+use common::bitvec::BitVec;
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
@@ -199,16 +200,26 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
     fn except_set<K, A>(
         &'a self,
-        excluded: &'a IndexSet<K, A>,
+        excluded: &IndexSet<K, A>,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>>
     where
         A: BuildHasher,
         K: Borrow<N> + Hash + Eq,
     {
-        let mut points = IndexSet::<PointOffsetType>::new();
+        // Most points usually match, so a bitmap beats a hash set here.
+        let mut seen = BitVec::new();
+        let mut points = Vec::new();
         self.for_each_value(|key| {
             if !excluded.contains(key.borrow()) {
-                points.extend(self.get_iterator(key.borrow())?);
+                for point in self.get_iterator(key.borrow())? {
+                    let idx = point as usize;
+                    if idx >= seen.len() {
+                        seen.resize(idx + 1, false);
+                    }
+                    if !seen.replace(idx, true) {
+                        points.push(point);
+                    }
+                }
             }
             Ok(())
         })?;

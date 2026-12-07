@@ -188,7 +188,7 @@ where
         Ok(Box::new(
             values
                 .flat_map(move |value| self.map.get(value.borrow()).into_iter().flatten())
-                .unique(),
+                .unique_with_hasher(ahash::RandomState::new()),
         ))
     }
 
