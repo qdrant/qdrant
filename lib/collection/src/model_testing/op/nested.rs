@@ -199,17 +199,9 @@ impl ElementCondition {
             ElementCondition::ShopIsNull => Condition::IsNull(IsNullCondition {
                 is_null: PayloadField { key: shop() },
             }),
-            ElementCondition::ShopValuesCount { gte, lte } => {
-                Condition::Field(FieldCondition::new_values_count(
-                    shop(),
-                    ValuesCount {
-                        lt: None,
-                        gt: None,
-                        gte: Some(*gte),
-                        lte: Some(*lte),
-                    },
-                ))
-            }
+            ElementCondition::ShopValuesCount { gte, lte } => Condition::Field(
+                FieldCondition::new_values_count(shop(), ValuesCount::from_bounds(*gte..=*lte)),
+            ),
             ElementCondition::Filter(filter) => Condition::Filter(filter.filter()),
         }
     }
