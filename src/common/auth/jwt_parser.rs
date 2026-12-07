@@ -200,4 +200,9 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn test_empty_secret() {
+        assert!(JwtParser::new("").is_none());
+    }
 }

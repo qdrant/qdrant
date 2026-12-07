@@ -424,6 +424,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_jwt_secret_does_not_affect_other_key() {
+        let mut cfg = config(Some(""), Some("x"), None);
+        cfg.jwt_rbac = Some(true);
+        let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
+        assert!(parser.is_none());
+        assert!(alt_parser.is_some());
+    }
+
+    #[test]
     fn single_char_jwt_secret_is_used() {
         let mut cfg = config(Some("x"), None, None);
         cfg.jwt_rbac = Some(true);
