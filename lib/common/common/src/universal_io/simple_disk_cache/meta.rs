@@ -2,6 +2,7 @@
 //! mirror leaves next to itself on drop, so a later open can trust its blocks.
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
@@ -39,18 +40,26 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Read and remove the meta of `mirror`: once the mirror is open again, its
-/// blocks may change and the meta no longer describes them.
-pub(super) fn take(mirror: &Path) -> Option<MirrorMeta> {
+/// blocks may change and the meta no longer describes them. An error means a
+/// meta may still be there, so the mirror must be left alone.
+pub(super) fn take(mirror: &Path) -> UioResult<Option<MirrorMeta>> {
     let path = meta_path(mirror);
-    let bytes = fs::read(&path).ok()?;
-    let _ = fs::remove_file(&path);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    fs::remove_file(&path)?;
+    Ok(decode(&bytes))
+}
 
+fn decode(bytes: &[u8]) -> Option<MirrorMeta> {
     let MirrorMetaFile {
         version,
         etag,
         len,
         fetched,
-    } = bincode::deserialize(&bytes).ok()?;
+    } = bincode::deserialize(bytes).ok()?;
     if version != META_VERSION {
         return None;
     }

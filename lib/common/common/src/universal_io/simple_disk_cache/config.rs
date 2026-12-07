@@ -64,11 +64,12 @@ impl DiskCacheConfig {
             local_dir,
             mirror_mode: _,
             claims,
-            _dir_lock: _,
+            _dir_lock: held_lock,
         } = self;
-        let dir_lock = match mirror_mode {
-            MirrorMode::PerOpen => None,
-            MirrorMode::Persistent => lock_dir(&local_dir)?,
+        let dir_lock = match (mirror_mode, held_lock) {
+            (MirrorMode::PerOpen, Some(_) | None) => None,
+            (MirrorMode::Persistent, Some(lock)) => Some(lock),
+            (MirrorMode::Persistent, None) => lock_dir(&local_dir)?,
         };
         let mirror_mode = match dir_lock {
             Some(_) => mirror_mode,
