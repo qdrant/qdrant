@@ -4,6 +4,9 @@ name: Build debug tools
 # and uploads them to a GCS bucket via the S3-compatible XML API. These are debug-only
 # tools built between releases; they are intentionally NOT part of the release artifacts.
 #
+# The build and the upload run in separate jobs. The build job runs the branch's code
+# and sees no secrets; only the upload job, which checks out nothing, gets the GCS key.
+#
 # Built for x86_64-unknown-linux-musl so the binaries are statically linked and run on
 # any Linux host (glibc or musl, any distro).
 #
@@ -49,7 +52,6 @@ jobs:
     # Manual runs are limited to the logins listed in the DEBUG_TOOLS_ACTORS repo variable
     if: github.event_name == 'push' || contains(fromJSON(vars.DEBUG_TOOLS_ACTORS || '[]'), github.triggering_actor)
     runs-on: ubuntu-latest
-    environment: dev-publish
     steps:
       - name: Install build dependencies
         run: |
@@ -66,7 +68,7 @@ jobs:
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
       - name: Install cross-compilation tools
-        uses: taiki-e/setup-cross-toolchain-action@be174937b799f896bac421e9f8250f4fff986a3c # v1.43.0
+        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
         with:
           target: x86_64-unknown-linux-musl
       - name: Setup sccache
@@ -96,9 +98,30 @@ jobs:
             cp "target/$TARGET/$PROFILE/$bin" debug-tools/
           done
 
+      - name: Store binaries for the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-tools
+          path: debug-tools/
+          if-no-files-found: error
+          retention-days: 1
+
+  upload-debug-tools:
+    # Holds the GCS key, so it must not run any code from the built branch:
+    # no checkout, only the binaries produced by the build job.
+    needs: build-debug-tools
+    runs-on: ubuntu-latest
+    environment: dev-publish
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debug-tools
+          path: debug-tools/
+
       - name: Upload to GCS
         env:
-          # GCS HMAC interoperability keys (AWS-style), stored as repo secrets.
+          # GCS HMAC interoperability keys (AWS-style), secrets of the dev-publish environment.
           AWS_ACCESS_KEY_ID: ${{ secrets.GCS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GCS_SECRET_ACCESS_KEY }}
           BRANCH: ${{ inputs.branch || github.ref_name }}

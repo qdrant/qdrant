@@ -168,7 +168,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRead>(
 ) -> OperationResult<Option<IdIter<'a>>> {
     let result: Option<IdIter<'a>> = match &condition.r#match {
         Some(Match::Value(MatchValue { value })) => match value {
-            ValueVariants::String(keyword) => Some(Box::new(index.get_iterator(keyword.as_str()))),
+            ValueVariants::String(keyword) => Some(index.get_iterator(keyword.as_str())?),
             ValueVariants::Integer(_) => None,
             ValueVariants::Bool(_) => None,
         },
@@ -221,7 +221,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
     let estimation = match &condition.r#match {
         Some(Match::Value(MatchValue { value })) => match value {
             ValueVariants::String(keyword) => {
-                let mut estimation = index.match_cardinality(keyword.as_str());
+                let mut estimation = index.match_cardinality(keyword.as_str())?;
                 estimation
                     .primary_clauses
                     .push(PrimaryCondition::Condition(Box::new(condition.clone())));
@@ -232,10 +232,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
             AnyVariants::Strings(keywords) => {
-                let estimations = keywords
-                    .iter()
-                    .map(|keyword| index.match_cardinality(keyword.as_str()))
-                    .collect::<Vec<_>>();
+                let mut estimations = Vec::with_capacity(keywords.len());
+                index.count_for_values_batch(keywords.iter().map(String::as_str), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
@@ -258,7 +258,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
             }
         },
         Some(Match::Except(MatchExcept { except })) => match except {
-            AnyVariants::Strings(keywords) => Some(index.except_cardinality(keywords)),
+            AnyVariants::Strings(keywords) => Some(index.except_cardinality(keywords)?),
             AnyVariants::Integers(_) => None,
         },
         Some(Match::Prefix(MatchPrefix { prefix })) => index.prefix_stats(prefix)?.map(|stats| {
@@ -332,7 +332,7 @@ fn for_each_payload_block_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixR
     for_each_prefix_payload_block(index, threshold, &key, f)?;
 
     index.for_each_value(|value| {
-        let count = index.get_count_for_value(value).unwrap_or(0);
+        let count = index.get_count_for_value(value)?.unwrap_or(0);
         if count > threshold {
             f(PayloadBlockCondition {
                 condition: FieldCondition::new_match(key.clone(), value.to_string().into()),

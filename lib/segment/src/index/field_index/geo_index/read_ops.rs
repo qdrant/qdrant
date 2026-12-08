@@ -16,6 +16,7 @@
 //! [`BoolIndexRead`]: super::super::bool_index::BoolIndexRead
 
 use std::cmp::{max, min};
+use std::iter;
 use std::path::PathBuf;
 
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
@@ -31,6 +32,7 @@ use crate::index::field_index::geo_hash::{
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{CheckGeoPoint, FieldCondition, GeoPoint, PayloadKeyType};
 
@@ -51,6 +53,14 @@ pub trait GeoIndexRead {
     fn points_of_hash(&self, hash: GeoHash) -> OperationResult<usize>;
 
     fn values_of_hash(&self, hash: GeoHash) -> OperationResult<usize>;
+
+    /// Batched counterpart of [`Self::points_of_hash`] and [`Self::values_of_hash`].
+    /// `f` gets `(user_data, points, values)`.
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()>;
 
     fn check_values_any(
         &self,
@@ -120,16 +130,17 @@ pub trait GeoIndexRead {
             return Ok(CardinalityEstimation::exact(0));
         };
 
-        let total_points = self.points_of_hash(common_hash)?;
-        let total_values = self.values_of_hash(common_hash)?;
-
-        let (sum, maximum_per_hash) = values
-            .iter()
-            .map(|&region| self.points_of_hash(region))
-            .try_fold((0, 0), |(sum, maximum), count| {
-                let count = count?;
-                OperationResult::Ok((sum + count, max(maximum, count)))
-            })?;
+        let (mut total_points, mut total_values) = (0, 0);
+        let (mut sum, mut maximum_per_hash) = (0, 0);
+        let requests = iter::once((true, common_hash)).chain(values.iter().map(|&h| (false, h)));
+        self.counts_of_hashes_batch(requests, |is_common, points, values_of_hash| {
+            if is_common {
+                (total_points, total_values) = (points, values_of_hash);
+            } else {
+                sum += points;
+                maximum_per_hash = max(maximum_per_hash, points);
+            }
+        })?;
 
         // Assume all selected points have `max_values_per_point` value hits.
         // Therefore number of points can't be less than `total_hits / max_values_per_point`
@@ -193,6 +204,22 @@ pub trait GeoIndexRead {
     }
 }
 
+/// [`GeoIndexRead::counts_of_hashes_batch`] by one lookup per hash, for in-memory variants.
+pub(super) fn default_counts_of_hashes_batch<U: UserData, G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    hashes: impl Iterator<Item = (U, GeoHash)>,
+    mut f: impl FnMut(U, usize, usize),
+) -> OperationResult<()> {
+    for (user_data, hash) in hashes {
+        f(
+            user_data,
+            geo.points_of_hash(hash)?,
+            geo.values_of_hash(hash)?,
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
     geo: &'a G,
     condition: &FieldCondition,
@@ -237,6 +264,50 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
     }
 
     Ok(None)
+}
+
+/// Batched counterpart of [`filter`].
+pub(super) fn filter_into<G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    condition: &FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    if let Some(geo_bounding_box) = &condition.geo_bounding_box {
+        let geo_hashes = rectangle_hashes(geo_bounding_box, GEO_QUERY_MAX_REGION)?;
+        push_matching(geo, geo_hashes, geo_bounding_box, sink)?;
+        return Ok(true);
+    }
+
+    if let Some(geo_radius) = &condition.geo_radius {
+        let geo_hashes = circle_hashes(geo_radius, GEO_QUERY_MAX_REGION)?;
+        push_matching(geo, geo_hashes, geo_radius, sink)?;
+        return Ok(true);
+    }
+
+    if let Some(geo_polygon) = &condition.geo_polygon {
+        let geo_hashes = polygon_hashes(geo_polygon, GEO_QUERY_MAX_REGION)?;
+        push_matching(geo, geo_hashes, &geo_polygon.convert(), sink)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn push_matching<G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    geo_hashes: Vec<GeoHash>,
+    shape: &impl CheckGeoPoint,
+    sink: &mut impl PointSink,
+) -> OperationResult<()> {
+    geo.for_each_matching_value(
+        geo.iterator(geo_hashes)?.map(|point| (point, point)),
+        |value| shape.check_point(value),
+        |point, matched| {
+            if matched {
+                sink.push(point);
+            }
+        },
+    )
 }
 
 pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(

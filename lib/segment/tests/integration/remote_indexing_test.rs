@@ -11,10 +11,9 @@ use std::time::Duration;
 
 use atomic_refcell::AtomicRefCell;
 use common::ambient;
-use common::budget::ResourcePermit;
+use common::budget::{ResourceBudget, ResourcePermit};
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
-use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::common::operation_error::{OperationError, OperationResult};
@@ -141,7 +140,7 @@ fn segment_of(
 
 fn build(
     segment: &Segment,
-    permit: Arc<ResourcePermit>,
+    permit: &mut ResourcePermit,
     stopped: &AtomicBool,
     rng: &mut StdRng,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
@@ -151,7 +150,7 @@ fn build(
 /// Like [`build`], with main graph `m` and `payload_m`.
 fn build_m(
     segment: &Segment,
-    permit: Arc<ResourcePermit>,
+    permit: &mut ResourcePermit,
     stopped: &AtomicBool,
     rng: &mut StdRng,
     m: usize,
@@ -163,7 +162,7 @@ fn build_m(
 /// Like [`build_m`], with the graphs of `old_indices` to heal.
 fn build_healing(
     segment: &Segment,
-    permit: Arc<ResourcePermit>,
+    permit: &mut ResourcePermit,
     stopped: &AtomicBool,
     rng: &mut StdRng,
     m: usize,
@@ -215,7 +214,7 @@ fn build_with(
 ) -> OperationResult<(TempDir, HNSWIndex)> {
     let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
     with_thread_remote_indexer(dyn_indexer, || {
-        build(segment, Arc::new(ResourcePermit::dummy(2)), stopped, rng)
+        build(segment, &mut ResourcePermit::dummy(2), stopped, rng)
     })
 }
 
@@ -245,12 +244,7 @@ fn accuracy(segment: &Segment, index: &HNSWIndex, rng: &mut StdRng) -> (usize, u
         let left = rng.random_range(0..90);
         let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
             JsonPath::new(INT_KEY),
-            Range {
-                lt: None,
-                gt: None,
-                gte: Some(OrderedFloat(f64::from(left))),
-                lte: Some(OrderedFloat(f64::from(left + 4))),
-            },
+            Range::from_bounds_float(f64::from(left)..=f64::from(left + 4)),
         )));
         let exact = plain
             .search(&[&query], Some(&filter), 5, None, &Default::default())
@@ -286,13 +280,8 @@ fn remote_build_matches_local_quality() {
     let (_dir, segment) = segment(&mut rng);
     let stopped = AtomicBool::new(false);
 
-    let (_local_dir, local) = build(
-        &segment,
-        Arc::new(ResourcePermit::dummy(2)),
-        &stopped,
-        &mut rng,
-    )
-    .unwrap();
+    let (_local_dir, local) =
+        build(&segment, &mut ResourcePermit::dummy(2), &stopped, &mut rng).unwrap();
     let local_accuracy = accuracy(&segment, &local, &mut StdRng::seed_from_u64(1));
 
     let indexer = Arc::new(LoopbackIndexer::new(
@@ -323,13 +312,8 @@ fn remote_pipnn_graph_is_accepted() {
     let (_dir, segment) = segment(&mut rng);
     let stopped = AtomicBool::new(false);
 
-    let (_local_dir, local) = build(
-        &segment,
-        Arc::new(ResourcePermit::dummy(2)),
-        &stopped,
-        &mut rng,
-    )
-    .unwrap();
+    let (_local_dir, local) =
+        build(&segment, &mut ResourcePermit::dummy(2), &stopped, &mut rng).unwrap();
     let local_accuracy = accuracy(&segment, &local, &mut StdRng::seed_from_u64(1));
 
     let indexer = Arc::new(
@@ -374,7 +358,7 @@ fn payload_blocks_only_graph_is_built_remotely() {
     let (_hnsw_dir, index) = with_thread_remote_indexer(dyn_indexer, || {
         build_m(
             &segment,
-            Arc::new(ResourcePermit::dummy(2)),
+            &mut ResourcePermit::dummy(2),
             &stopped,
             &mut rng,
             0,
@@ -387,6 +371,71 @@ fn payload_blocks_only_graph_is_built_remotely() {
         vec![RunOutcome::Uploaded]
     );
     let (_hits, filtered_hits) = accuracy(&segment, &index, &mut rng);
+    assert!(filtered_hits >= 450, "{filtered_hits}");
+}
+
+/// `m = 0` with a field whose payload blocks hold more points than its budget: the build gets
+/// a main graph after all, and the task is submitted with it. The indexer builds what it is
+/// sent, so this is decided before the submission.
+#[test]
+fn field_over_budget_is_submitted_with_a_main_graph() {
+    const TAGS_KEY: &str = "tags";
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(11);
+    let (_dir, mut segment) = segment(&mut rng);
+    // 12 of 60 tags per point: about 270 points per tag, and 10.8 times the points of the
+    // segment in all the blocks of the field, above its budget of 8 times
+    for n in (0..NUM_VECTORS).filter(|n| n % 10 != 0) {
+        let tags: Vec<String> = rand::seq::index::sample(&mut rng, 60, 12)
+            .iter()
+            .map(|tag| format!("t{tag}"))
+            .collect();
+        segment
+            .set_payload(
+                2 * NUM_VECTORS + n,
+                n.into(),
+                &payload_json! {TAGS_KEY: tags},
+                &None,
+            )
+            .unwrap();
+    }
+    segment
+        .payload_index
+        .borrow_mut()
+        .set_indexed(&JsonPath::new(TAGS_KEY), PayloadSchemaType::Keyword)
+        .unwrap();
+
+    let stopped = AtomicBool::new(false);
+    let indexer = Arc::new(LoopbackIndexer::new(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::Build],
+    ));
+    let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
+    let (_hnsw_dir, index) = with_thread_remote_indexer(dyn_indexer, || {
+        build_m(
+            &segment,
+            &mut ResourcePermit::dummy(2),
+            &stopped,
+            &mut rng,
+            0,
+            Some(16),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        indexer.wait_outcomes(1, Duration::from_secs(5)),
+        vec![RunOutcome::Uploaded]
+    );
+    let submitted = indexer.submitted_indexes.lock().clone();
+    let main_graphs: Vec<(usize, usize)> = submitted
+        .iter()
+        .map(|index| match index {
+            RemoteIndexParams::Hnsw(hnsw) => (hnsw.m, hnsw.m0),
+        })
+        .collect();
+    assert_eq!(main_graphs, vec![(16, 32)]);
+    let (hits, filtered_hits) = accuracy(&segment, &index, &mut rng);
+    assert!(hits >= 450, "{hits}");
     assert!(filtered_hits >= 450, "{filtered_hits}");
 }
 
@@ -407,7 +456,7 @@ fn submission_counts_payload_indexes() {
         with_thread_remote_indexer(dyn_indexer, || {
             build_m(
                 &segment,
-                Arc::new(ResourcePermit::dummy(2)),
+                &mut ResourcePermit::dummy(2),
                 &stopped,
                 &mut rng,
                 16,
@@ -437,7 +486,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
         segment_of(&mut StdRng::seed_from_u64(44), old_points, None, None);
     let (_old_hnsw_dir, old_index) = build(
         &old_segment,
-        Arc::new(ResourcePermit::dummy(2)),
+        &mut ResourcePermit::dummy(2),
         &stopped,
         &mut StdRng::seed_from_u64(1),
     )
@@ -455,7 +504,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
     let (_hnsw_dir, index) = with_thread_remote_indexer(dyn_indexer, || {
         build_healing(
             &segment,
-            Arc::new(ResourcePermit::dummy(2)),
+            &mut ResourcePermit::dummy(2),
             &stopped,
             &mut StdRng::seed_from_u64(2),
             16,
@@ -606,6 +655,90 @@ fn heartbeats_keep_a_slow_task_alive() {
     );
 }
 
+/// Build with `behaviors` and a permit for all 4 CPUs of a budget. Returns the budget, the
+/// permit as the build left it, and whether 3 CPUs were available at some point of the build.
+fn build_with_budget(
+    config: RemoteIndexingConfig,
+    behaviors: Vec<LoopbackBehavior>,
+) -> (ResourceBudget, ResourcePermit, bool) {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(9);
+    let (_dir, segment) = segment(&mut rng);
+    let stopped = AtomicBool::new(false);
+    let budget = ResourceBudget::new(4, 4);
+    let mut permit = budget.try_acquire(4, 0).unwrap();
+    assert!(!budget.has_budget_exact(1, 0));
+
+    let indexer = Arc::new(LoopbackIndexer::new(config, behaviors));
+    let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
+    let done = AtomicBool::new(false);
+    // The build starts once the watcher runs: it must not miss the whole build
+    let watching = std::sync::Barrier::new(2);
+    let lent = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            watching.wait();
+            let mut lent = false;
+            while !done.load(Ordering::Relaxed) {
+                lent |= budget.has_budget_exact(3, 0);
+                std::thread::yield_now();
+            }
+            lent
+        });
+        watching.wait();
+        let result = with_thread_remote_indexer(dyn_indexer, || {
+            build(&segment, &mut permit, &stopped, &mut rng)
+        });
+        done.store(true, Ordering::Relaxed);
+        result.unwrap();
+        watcher.join().unwrap()
+    });
+    (budget, permit, lent)
+}
+
+/// While the indexer builds, the build keeps one CPU and the budget has the others. A build
+/// that needed no thread of its own keeps it that way: the next vector index of the segment
+/// takes the CPUs back if it builds locally.
+#[test]
+fn cpus_are_lent_while_the_indexer_builds() {
+    let (budget, permit, lent) = build_with_budget(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::Build],
+    );
+    assert!(lent, "CPUs were not lent");
+    assert_eq!((permit.num_cpus, permit.full_cpus()), (1, 4));
+    assert!(budget.has_budget_exact(3, 0));
+    drop(permit);
+    assert!(budget.has_budget_exact(4, 0), "budget accounting broken");
+}
+
+/// The local build after a failed remote one takes the CPUs back.
+#[test]
+fn fallback_takes_the_cpus_back() {
+    // The indexer never fetches the task: core lends the CPUs for the 300ms lease, long enough
+    // for the watcher to see it, then builds locally. An indexer that fails right away would
+    // lend them for a moment only, which a slow runner misses.
+    let (budget, permit, lent) = build_with_budget(
+        config(OnFailure::Local, Duration::from_millis(300)),
+        vec![LoopbackBehavior::Ignore],
+    );
+    assert!(lent, "CPUs were not lent");
+    assert_eq!((permit.num_cpus, permit.full_cpus()), (4, 4));
+    assert!(!budget.has_budget_exact(1, 0));
+    drop(permit);
+    assert!(budget.has_budget_exact(4, 0), "budget accounting broken");
+}
+
+/// A submission that is refused lends nothing: there is nothing to wait for.
+#[test]
+fn refused_submission_keeps_the_cpus() {
+    let (_budget, permit, lent) = build_with_budget(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::RefusePermanently],
+    );
+    assert!(!lent, "CPUs were lent");
+    assert_eq!((permit.num_cpus, permit.full_cpus()), (4, 4));
+}
+
 /// Local and remote build of the same segment: the remote one must be as good, and must
 /// have read `expected_bytes` (within 10%).
 fn check_remote_matches_local(
@@ -618,13 +751,8 @@ fn check_remote_matches_local(
     let (_dir, segment) = segment_with(&mut rng, datatype, quantization);
     let stopped = AtomicBool::new(false);
 
-    let (_local_dir, local) = build(
-        &segment,
-        Arc::new(ResourcePermit::dummy(2)),
-        &stopped,
-        &mut rng,
-    )
-    .unwrap();
+    let (_local_dir, local) =
+        build(&segment, &mut ResourcePermit::dummy(2), &stopped, &mut rng).unwrap();
     let local_accuracy = accuracy(&segment, &local, &mut StdRng::seed_from_u64(1));
 
     let indexer = Arc::new(LoopbackIndexer::new(

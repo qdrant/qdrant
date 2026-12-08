@@ -247,6 +247,7 @@ fn test_int_disk_map_index(#[case] index_type: IndexType) {
     assert!(
         !index
             .except_cardinality(&IndexSet::<IntPayloadType>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -287,6 +288,7 @@ fn test_string_disk_map_index(#[case] index_type: IndexType) {
     assert!(
         !index
             .except_cardinality(&IndexSet::<String>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -305,6 +307,7 @@ fn test_empty_index(#[case] index_type: IndexType) {
     assert!(
         index
             .except_cardinality(&IndexSet::<String>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -412,15 +415,15 @@ fn test_map_index_reload(#[case] index_type: IndexType) {
         );
     }
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&1).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&1).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![0, 3]);
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![0, 4]);
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&3).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&3).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![3, 4]);
 }
@@ -483,7 +486,7 @@ fn test_map_index_reload_short_deleted_bitslice(#[case] index_type: IndexType) {
         "id 4 should be live (beyond bitslice)"
     );
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![3]);
 }
@@ -1071,7 +1074,7 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
 
     // Excluding absent values + 1 present value (10) leaves point 2 (value 20) matching.
     let excluded = IndexSet::from([1i64, 2, 3, 4, 5, 10]);
-    let est = index.except_cardinality(&excluded);
+    let est = index.except_cardinality(&excluded).unwrap();
     assert_eq!(est.min, 1);
     if index_type != IndexType::Mmap {
         assert_eq!(est.max, 1);
@@ -1081,14 +1084,14 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
 
     // Excluding all keys in the segment (10, 20, 30) yields exact 0 across all storage types.
     let excluded_all = IndexSet::from([10i64, 20, 30]);
-    let est_zero = index.except_cardinality(&excluded_all);
+    let est_zero = index.except_cardinality(&excluded_all).unwrap();
     assert!(est_zero.equals_min_exp_max(&CardinalityEstimation::exact(0)));
 
     // Excluding only the live keys (10, 20) while deleted key 30 remains in the index
     // must not panic; MutableGridstore and RamMmap decrement `values_count` on delete so
     // they return exact 0 immediately.
     let excluded_live = IndexSet::from([10i64, 20]);
-    let est_live = index.except_cardinality(&excluded_live);
+    let est_live = index.except_cardinality(&excluded_live).unwrap();
     if index_type != IndexType::Mmap {
         assert!(est_live.equals_min_exp_max(&CardinalityEstimation::exact(0)));
     } else {
@@ -1100,7 +1103,9 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
     let multi_dir = Builder::new().prefix("except_multi_dir").tempdir().unwrap();
     save_map_index::<IntPayloadType>(&multi_data, multi_dir.path(), index_type, |v| (*v).into());
     let multi_index = load_map_index::<IntPayloadType>(&multi_data, multi_dir.path(), index_type);
-    let est_multi = multi_index.except_cardinality(&IndexSet::from([1i64, 2, 10]));
+    let est_multi = multi_index
+        .except_cardinality(&IndexSet::from([1i64, 2, 10]))
+        .unwrap();
     assert_eq!(est_multi.min, 1);
     assert_eq!(est_multi.exp, 1);
     assert_eq!(est_multi.max, 1);

@@ -37,6 +37,7 @@ use tokio_util::task::AbortOnDropHandle;
 use self::partial_snapshot_meta::PartialSnapshotMeta;
 use super::CollectionId;
 use super::local_shard::clock_map::RecoveryPoint;
+use super::local_shard::shard_ops::await_update_result;
 use super::local_shard::{LocalShard, LocalShardOptimizations};
 use super::remote_shard::RemoteShard;
 use super::transfer::ShardTransfer;
@@ -1165,20 +1166,21 @@ impl ShardReplicaSet {
         Ok(())
     }
 
+    /// Deletes from the local or proxy-wrapped shard, never forwards to a remote.
     pub async fn delete_local_points(
         &self,
         filter: Filter,
-        force: bool,
         deferred_behavior: DeferredBehavior,
         wait: WaitUntil,
     ) -> CollectionResult<UpdateResult> {
-        let local_shard_guard = self.local.read().await;
+        let local = self.local.read().await;
 
-        let Some(local_shard) = local_shard_guard.deref() else {
-            return Err(CollectionError::not_found(format!(
-                "local shard {}:{}",
-                self.collection_id, self.shard_id
-            )));
+        let Some(local_shard) = local.as_ref().and_then(Shard::local_shard) else {
+            return Ok(UpdateResult {
+                operation_id: None,
+                status: UpdateStatus::Completed,
+                clock_tag: None,
+            });
         };
 
         let mut next_offset = Some(ExtendedPointId::NumId(0));
@@ -1188,7 +1190,6 @@ impl ShardReplicaSet {
             const BATCH_SIZE: usize = 1000;
 
             let mut points = local_shard
-                .get()
                 .local_scroll_by_id(
                     Some(current_offset),
                     BATCH_SIZE + 1,
@@ -1218,25 +1219,15 @@ impl ShardReplicaSet {
             });
         }
 
-        drop(local_shard_guard);
-
         let op =
             CollectionUpdateOperations::PointOperation(point_ops::PointOperations::DeletePoints {
                 ids,
             });
 
         // TODO(resharding): Assign clock tag to the operation!? 🤔
-        let result = self
-            .update_local(op.into(), wait, None, force)
-            .await?
-            .ok_or_else(|| {
-                CollectionError::bad_request(format!(
-                    "local shard {}:{} does not exist or is unavailable",
-                    self.collection_id, self.shard_id,
-                ))
-            })?;
-
-        Ok(result)
+        let outcome = local_shard.submit_update(op.into(), wait).await?;
+        drop(local);
+        await_update_result(outcome, None).await
     }
 
     fn init_remote_shards(

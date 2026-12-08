@@ -11,6 +11,7 @@ use atomic_refcell::AtomicRefCell;
 use common::progress_tracker::ProgressTracker;
 use log::debug;
 
+use super::block_budget::{block_budget, retain_within_budget};
 use super::block_filter::{BlockSkip, max_block_size};
 use super::graph_builder::GraphBuilder;
 use super::payload_blocks::{BlockLoader, PayloadBlock, field_payload_blocks};
@@ -228,6 +229,10 @@ fn min_average_links(m0: usize, indexed: usize, total: usize) -> usize {
 /// limit depends on the average connectivity of the finished main graph, which is remote, so
 /// this uses a bound that is not below it, see [`min_average_links`]. The indexer applies the
 /// exact limit, and the connectivity check (O1).
+///
+/// Leaves out the blocks over the budget of their field too, like a local build. The indexer
+/// knows nothing of the budget: it links what it is sent. The looser size limit selects the
+/// same blocks as the exact one, see [`retain_within_budget`].
 fn stream_payload_blocks<'f>(
     fields: impl IntoIterator<Item = (&'f PayloadKeyType, &'f PayloadFieldSchema)>,
     payload_index: &StructPayloadIndex,
@@ -249,6 +254,8 @@ fn stream_payload_blocks<'f>(
         has_main_graph,
     );
 
+    let budget = block_budget(total_vector_count, has_main_graph);
+
     let loader = BlockLoader {
         payload_index,
         vector_storage,
@@ -258,7 +265,12 @@ fn stream_payload_blocks<'f>(
     for (index_pos, (field, schema)) in fields.into_iter().enumerate() {
         let skip = BlockSkip::for_field(index_pos, payload_index.is_tenant(field));
         let field_name = field.to_string();
-        for block in field_payload_blocks(field, schema, payload_index, None, config, stopped)? {
+        let mut blocks = field_payload_blocks(field, schema, payload_index, None, config, stopped)?;
+        retain_within_budget(&mut blocks, budget, |cardinality| {
+            cardinality <= max_block_size
+        })
+        .log(&field_name, budget);
+        for block in blocks {
             if block.cardinality > max_block_size {
                 continue;
             }

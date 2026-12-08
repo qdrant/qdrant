@@ -76,6 +76,16 @@ impl AngularCorrection {
         }
     }
 
+    /// `d`, see [`Self::rescaled_dot_of_differing`].
+    pub(crate) fn dim(&self) -> f32 {
+        self.dim
+    }
+
+    /// `cos(π · h / n)` by the number `h` of differing bits, in `0..=d`.
+    pub(crate) fn cos_by_differing(&self) -> &[f32] {
+        &self.cos_by_differing
+    }
+
     /// Heap memory of the table.
     pub(crate) fn heap_size_bytes(&self) -> usize {
         size_of_val::<[f32]>(&self.cos_by_differing)

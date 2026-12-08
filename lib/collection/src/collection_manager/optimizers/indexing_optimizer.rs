@@ -14,6 +14,7 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use common::ambient;
     use exhaustive::Exhaustive;
@@ -1015,51 +1016,12 @@ mod tests {
             quantized: Option<QuantizedTestParams>,
         }
 
-        let mut plain_holders = HashMap::new();
-        let mut optimized_holders = HashMap::new();
-        for params in SettleTestParams::iter_exhaustive(None) {
-            let vector_params = VectorParams {
-                size: NonZeroU64::new(dim as u64).unwrap(),
-                distance: Distance::Dot,
-                hnsw_config: None,
-                quantization_config: None,
-                on_disk: params.vectors_on_disk,
-                memory: params.vectors_memory,
-                datatype: None,
-                multivector_config: None,
-            };
-            let collection_params = CollectionParams {
-                vectors: VectorsConfig::Single(vector_params),
-                ..CollectionParams::empty()
-            };
-            let hnsw_config = HnswConfig {
-                memory: None,
-                m: 16,
-                ef_construct: Some(16),
-                full_scan_threshold: 1,
-                max_indexing_threads: 1,
-                on_disk: params.hnsw_on_disk,
-                payload_m: None,
-                inline_storage: params.hnsw_inline_storage,
-                indexing_algorithm: None,
-                indexing_effort: None,
-            };
-            let quantization_config = params.quantized.map(|quantized| {
-                QuantizationConfig::Binary(BinaryQuantization {
-                    binary: BinaryQuantizationConfig {
-                        always_ram: quantized.always_ram,
-                        memory: quantized.memory,
-                        encoding: Some(BinaryQuantizationEncoding::OneBit),
-                        query_encoding: None,
-                    },
-                })
-            });
-            let segment_config = build_segment_optimizer_config(
-                &collection_params,
-                &hnsw_config,
-                &quantization_config,
-            );
-            let optimizers: Vec<Box<Optimizer>> = vec![
+        // All optimizers for a given config. Built again where needed instead of shared, so the
+        // workers below don't share optimizer state.
+        let make_optimizers = |segment_config: &SegmentOptimizerConfig,
+                               hnsw_config: HnswConfig|
+         -> Vec<Box<Optimizer>> {
+            vec![
                 Box::new(IndexingOptimizer::new(
                     2,
                     thresholds_config,
@@ -1093,20 +1055,132 @@ mod tests {
                     segment_config.clone(),
                     HnswGlobalConfig::default(),
                 )),
-            ];
+            ]
+        };
 
-            let dense_config = &segment_config.dense_vectors[DEFAULT_VECTOR_NAME];
-            let plain_config = segment_config.plain_segment_config();
-            let optimized_config = (
-                &plain_config,
-                dense_config.indexed(),
-                dense_config.memory_placement(),
-            );
+        struct SettleCase {
+            params: SettleTestParams,
+            segment_config: SegmentOptimizerConfig,
+            hnsw_config: HnswConfig,
+            plain_key: String,
+            optimized_key: String,
+        }
+
+        let cases = SettleTestParams::iter_exhaustive(None)
+            .map(|params| {
+                let vector_params = VectorParams {
+                    size: NonZeroU64::new(dim as u64).unwrap(),
+                    distance: Distance::Dot,
+                    hnsw_config: None,
+                    quantization_config: None,
+                    on_disk: params.vectors_on_disk,
+                    memory: params.vectors_memory,
+                    datatype: None,
+                    multivector_config: None,
+                };
+                let collection_params = CollectionParams {
+                    vectors: VectorsConfig::Single(vector_params),
+                    ..CollectionParams::empty()
+                };
+                let hnsw_config = HnswConfig {
+                    memory: None,
+                    m: 16,
+                    ef_construct: Some(16),
+                    full_scan_threshold: 1,
+                    max_indexing_threads: 1,
+                    on_disk: params.hnsw_on_disk,
+                    payload_m: None,
+                    inline_storage: params.hnsw_inline_storage,
+                    indexing_algorithm: None,
+                    indexing_effort: None,
+                };
+                let quantization_config = params.quantized.map(|quantized| {
+                    QuantizationConfig::Binary(BinaryQuantization {
+                        binary: BinaryQuantizationConfig {
+                            always_ram: quantized.always_ram,
+                            memory: quantized.memory,
+                            encoding: Some(BinaryQuantizationEncoding::OneBit),
+                            query_encoding: None,
+                        },
+                    })
+                });
+                let segment_config = build_segment_optimizer_config(
+                    &collection_params,
+                    &hnsw_config,
+                    &quantization_config,
+                );
+
+                let dense_config = &segment_config.dense_vectors[DEFAULT_VECTOR_NAME];
+                let plain_config = segment_config.plain_segment_config();
+                let optimized_config = (
+                    &plain_config,
+                    dense_config.indexed(),
+                    dense_config.memory_placement(),
+                );
+                SettleCase {
+                    params,
+                    plain_key: format!("{plain_config:?}"),
+                    optimized_key: format!("{optimized_config:?}"),
+                    segment_config,
+                    hnsw_config,
+                }
+            })
+            .collect_vec();
+
+        // Round 2 needs one optimized holder per distinct optimized config (468 of the 1404
+        // cases). Building them is nearly all of the test's time, mostly spent waiting on fsync,
+        // so build them in parallel up front. Each is built from the first case with its key.
+        let to_build = cases
+            .iter()
+            .unique_by(|case| case.optimized_key.as_str())
+            .collect_vec();
+        let next = AtomicUsize::new(0);
+        // More workers than cores: they mostly wait on IO (16 is ~2.4x faster than 4 on 4 cores).
+        const NUM_WORKERS: usize = 16;
+        let optimized_holders: HashMap<&str, LockedSegmentHolder> = std::thread::scope(|scope| {
+            let workers = (0..NUM_WORKERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut built = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(case) = to_build.get(i) else {
+                                break built;
+                            };
+                            let optimizers =
+                                make_optimizers(&case.segment_config, case.hnsw_config);
+                            let holder = new_holder(&case.segment_config);
+                            for optimizer in &optimizers {
+                                for batch in optimizer.plan_optimizations_for_test(&holder) {
+                                    optimizer.optimize_for_test(holder.clone(), batch);
+                                }
+                            }
+                            built.push((case.optimized_key.as_str(), holder));
+                        }
+                    })
+                })
+                .collect_vec();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+
+        let mut plain_holders = HashMap::new();
+        for case in &cases {
+            let SettleCase {
+                params,
+                segment_config,
+                hnsw_config,
+                plain_key,
+                optimized_key,
+            } = case;
+            let optimizers = make_optimizers(segment_config, *hnsw_config);
 
             // Round 1
             let plain_holder = plain_holders
-                .entry(format!("{plain_config:?}"))
-                .or_insert_with(|| new_holder(&segment_config));
+                .entry(plain_key.as_str())
+                .or_insert_with(|| new_holder(segment_config));
             let planned_first = planned(&optimizers, plain_holder);
             assert!(
                 !planned_first.is_empty(),
@@ -1114,18 +1188,7 @@ mod tests {
             );
 
             // Round 2
-            let optimized_holder = optimized_holders
-                .entry(format!("{optimized_config:?}"))
-                .or_insert_with(|| {
-                    let holder = new_holder(&segment_config);
-                    for optimizer in &optimizers {
-                        for batch in optimizer.plan_optimizations_for_test(&holder) {
-                            optimizer.optimize_for_test(holder.clone(), batch);
-                        }
-                    }
-                    holder
-                });
-            let planned_second = planned(&optimizers, optimized_holder);
+            let planned_second = planned(&optimizers, &optimized_holders[optimized_key.as_str()]);
             assert!(
                 planned_second.is_empty(),
                 "not settled: {planned_first:?}, then {planned_second:?}: {params:?}"
