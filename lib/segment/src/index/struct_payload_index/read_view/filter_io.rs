@@ -41,6 +41,15 @@ where
         let reads_per_check = cold_fields.len();
 
         let available = self.available_point_count();
+        if reads_per_check == 0 {
+            // No cold reads: planners compare check counts instead, see
+            // `FilterIo::index_is_cheaper`. Skip estimating the primary clauses again.
+            return Ok(FilterIo {
+                prepare_reads: 0,
+                reads_per_check,
+                index_checks: available,
+            });
+        }
         if estimation.primary_clauses.is_empty() {
             // A full scan: every point is checked against the filter
             return Ok(FilterIo {

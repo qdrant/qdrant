@@ -12,6 +12,9 @@ const POSTING_ENTRIES_PER_PAGE: usize = 4096 / size_of::<u32>();
 ///
 /// Reads of indexes held in RAM (cached or pinned) count as free: in RAM a check costs about
 /// the same on every path, so planners compare check counts instead.
+///
+/// With `reads_per_check == 0` IO doesn't decide anything, and the other fields aren't
+/// estimated: no preparation, and every point as checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilterIo {
     /// Disk round trips to produce the candidates of the index path before checking any of
