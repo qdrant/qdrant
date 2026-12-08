@@ -41,13 +41,11 @@ pub struct NaiveFeedbackQuery<T> {
     pub coefficients: NaiveFeedbackCoefficients,
 }
 
-impl<T: Clone> NaiveFeedbackQuery<T> {
+impl<T> NaiveFeedbackQuery<T> {
     pub fn into_query(self) -> FeedbackQuery<T> {
         FeedbackQuery::new(self.target, self.feedback, self.coefficients)
     }
-}
 
-impl<T> NaiveFeedbackQuery<T> {
     pub fn flat_iter(&self) -> impl Iterator<Item = &T> {
         self.feedback
             .iter()
@@ -77,29 +75,6 @@ impl<T, U> TransformInto<NaiveFeedbackQuery<U>, T, U> for NaiveFeedbackQuery<T> 
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Hash)]
-pub struct ContextPair<T> {
-    /// A vector with higher feedback score.
-    pub positive: T,
-    /// A vector with lower feedback score.
-    pub negative: T,
-    /// Partial computation related to this pair.
-    pub partial_computation: OrderedFloat<f32>,
-}
-
-impl<T> ContextPair<T> {
-    pub fn transform<U>(
-        self,
-        f: &dyn Fn(T) -> OperationResult<U>,
-    ) -> OperationResult<ContextPair<U>> {
-        Ok(ContextPair {
-            positive: f(self.positive)?,
-            negative: f(self.negative)?,
-            partial_computation: self.partial_computation,
-        })
-    }
-}
-
 /// Trained coefficients for the formula. Specific to a triplet of dataset-smallmodel-bigmodel.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize)]
 pub struct NaiveFeedbackCoefficients {
@@ -112,37 +87,42 @@ pub struct NaiveFeedbackCoefficients {
 }
 
 impl NaiveFeedbackCoefficients {
-    /// Extracts pairs of points which have more than `margin` in their difference of scores
+    /// Computes the weight of each feedback item in the score.
+    ///
+    /// The formula sums `c * confidence^b * (similarity(higher) - similarity(lower))` over all
+    /// pairs of items with different feedback scores, where `confidence` is the difference of their
+    /// feedback scores. Each pair adds to the weight of its higher item and subtracts the same
+    /// amount from its lower item, so the pairs fold into one weight per item.
+    ///
+    /// Weights and the score use `f64`. The weights add up to zero, so summing the score in `f32`
+    /// loses precision when the similarities are close to each other.
     ///
     /// Assumes scoring order is BiggerIsBetter
-    fn extract_context_pairs<TVector: Clone>(
-        &self,
-        feedback: Vec<FeedbackItem<TVector>>,
-        margin: f32,
-    ) -> Vec<ContextPair<TVector>> {
-        if feedback.len() < 2 {
-            // return early as pairs cannot be formed
-            return Vec::new();
-        }
+    fn feedback_weights<TVector>(&self, feedback: &[FeedbackItem<TVector>]) -> Vec<f64> {
+        let b = f64::from(self.b.0);
+        let c = f64::from(self.c.0);
 
-        let mut feedback_pairs = Vec::new();
-        for permutation in feedback.iter().permutations(2) {
-            let (positive, negative) = (permutation[0], permutation[1]);
-            let confidence = positive.score - negative.score;
+        let mut weights = vec![0.0; feedback.len()];
+        for (i, higher) in feedback.iter().enumerate() {
+            for (j, lower) in feedback.iter().enumerate() {
+                let confidence = f64::from(higher.score.0) - f64::from(lower.score.0);
+                if i == j || confidence <= 0.0 {
+                    continue;
+                }
 
-            if confidence.0 <= margin {
-                continue;
+                let pair_weight = confidence.powf(b) * c;
+                weights[i] += pair_weight;
+                weights[j] -= pair_weight;
             }
-
-            let partial_computation = confidence.powf(self.b.0) * self.c.0;
-            feedback_pairs.push(ContextPair {
-                positive: positive.vector.clone(),
-                negative: negative.vector.clone(),
-                partial_computation: partial_computation.into(),
-            });
         }
-        feedback_pairs
+        weights
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Hash)]
+struct WeightedVector<T> {
+    vector: T,
+    weight: OrderedFloat<f64>,
 }
 
 /// Query for relevance feedback scoring
@@ -151,24 +131,33 @@ pub struct FeedbackQuery<TVector> {
     /// The original query vector.
     target: TVector,
 
-    /// Pairs of results with higher difference in their feedback score.
-    context_pairs: Vec<ContextPair<TVector>>,
+    /// Feedback vectors with their weight in the score, see [`NaiveFeedbackCoefficients::feedback_weights`].
+    weighted_feedback: Vec<WeightedVector<TVector>>,
 
     /// How to handle the feedback
     coefficients: NaiveFeedbackCoefficients,
 }
 
-impl<TVector: Clone> FeedbackQuery<TVector> {
+impl<TVector> FeedbackQuery<TVector> {
     pub fn new(
         target: TVector,
         feedback: Vec<FeedbackItem<TVector>>,
         coefficients: NaiveFeedbackCoefficients,
     ) -> Self {
-        let context_pairs = coefficients.extract_context_pairs(feedback, 0.0);
+        let weights = coefficients.feedback_weights(&feedback);
+        let weighted_feedback = feedback
+            .into_iter()
+            .zip(weights)
+            .filter(|(_, weight)| *weight != 0.0)
+            .map(|(item, weight)| WeightedVector {
+                vector: item.vector,
+                weight: OrderedFloat(weight),
+            })
+            .collect();
 
         Self {
             target,
-            context_pairs,
+            weighted_feedback,
             coefficients,
         }
     }
@@ -178,15 +167,20 @@ impl<T, U> TransformInto<FeedbackQuery<U>, T, U> for FeedbackQuery<T> {
     fn transform(self, f: &dyn Fn(T) -> OperationResult<U>) -> OperationResult<FeedbackQuery<U>> {
         let Self {
             target,
-            context_pairs,
+            weighted_feedback,
             coefficients,
         } = self;
         Ok(FeedbackQuery {
             target: f(target)?,
-            context_pairs: context_pairs
+            weighted_feedback: weighted_feedback
                 .into_iter()
-                .map(|pair| pair.transform(f))
-                .try_collect()?,
+                .map(|WeightedVector { vector, weight }| {
+                    Ok(WeightedVector {
+                        vector: f(vector)?,
+                        weight,
+                    })
+                })
+                .collect::<OperationResult<_>>()?,
             coefficients,
         })
     }
@@ -201,27 +195,22 @@ impl<T> Query<T> for FeedbackQuery<T> {
     /// - `confidence_pair` means the difference in feedback score of the pair,
     /// - `delta_pair` is the difference in similarity score between the target
     ///   and positive/negative vectors e.g. `similarity(positive) - similarity(negative)`
+    ///
+    /// The pairs are folded into one weight per feedback vector, so this computes
+    /// `a * score + sum(weight * similarity(vector))`.
     fn score_by(&self, similarity: impl Fn(&T) -> ScoreType) -> ScoreType {
         let Self {
             target,
-            context_pairs,
+            weighted_feedback,
             coefficients,
         } = self;
 
-        let mut score = coefficients.a.0 * similarity(target);
+        let mut score = f64::from(coefficients.a.0) * f64::from(similarity(target));
 
-        for pair in context_pairs {
-            let ContextPair {
-                positive,
-                negative,
-                partial_computation,
-            } = pair;
-
-            let delta = similarity(positive) - similarity(negative);
-
-            score += partial_computation.0 * delta;
+        for WeightedVector { vector, weight } in weighted_feedback {
+            score += weight.0 * f64::from(similarity(vector));
         }
 
-        score
+        score as ScoreType
     }
 }
