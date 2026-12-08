@@ -8,10 +8,10 @@ use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use rstest::rstest;
-use segment::types::Distance;
+use segment::types::{Distance, WithPayloadInterface, WithVector};
 use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
 use shard::generations::snapshot::SnapshotGenerations;
-use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo};
+use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo, SyncKind};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -581,6 +581,115 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
     target.stop_gracefully().await;
 }
 
+/// The plan's example: W2 is created from a snapshot of W1, and both apply different updates.
+/// A reader that followed W1 past the fork then syncs from W2 with a partial snapshot, and must
+/// end up with W2's data, not a mix of both.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_snapshot_from_diverged_source() {
+    let _scope = ambient::async_test_guard();
+
+    let w1_dir = Builder::new().prefix("generations-w1").tempdir().unwrap();
+    let w1 = new_shard_replica_set(&w1_dir, TEST_SOURCE_SHARD_ID).await;
+    for id in 0..10 {
+        upsert_vector(&w1, id, 1.0).await;
+    }
+
+    // W2 and the reader both start from a full snapshot of W1
+    let (_fork_dir, fork_path) = take_snapshot(&w1, None).await;
+    let fork_point = read_snapshot_generations(&fork_path).version;
+    let (_reader_fork_dir, reader_fork_path) = take_snapshot(&w1, None).await;
+
+    let w2_dir = Builder::new().prefix("generations-w2").tempdir().unwrap();
+    let w2 = new_shard_replica_set(&w2_dir, TEST_SOURCE_SHARD_ID).await;
+    recover(&w2, &w2_dir, &fork_path, RecoveryType::Full).await;
+
+    let reader_dir = Builder::new()
+        .prefix("generations-reader")
+        .tempdir()
+        .unwrap();
+    let reader = new_shard_replica_set(&reader_dir, TEST_TARGET_SHARD_ID).await;
+    recover(&reader, &reader_dir, &reader_fork_path, RecoveryType::Full).await;
+
+    // The writers diverge. W1 applies more updates, so its versions are higher than W2's: a
+    // plain version comparison would take the reader's files from W1 as newer than W2's.
+    for id in 0..3 {
+        upsert_vector(&w2, id, 2.0).await;
+    }
+    for id in 200..203 {
+        upsert_vector(&w2, id, 2.0).await;
+    }
+    for id in 0..5 {
+        upsert_vector(&w1, id, 3.0).await;
+    }
+    for id in 100..110 {
+        upsert_vector(&w1, id, 3.0).await;
+    }
+    assert_ne!(points(&w1).await, points(&w2).await);
+
+    // The reader follows W1 past the fork: forward
+    let manifest = local_manifest(&reader).await;
+    let w1_version = local_manifest(&w1).await.max_version();
+    let w1_generations = local_generations(&w1).await;
+    assert!(matches!(
+        manifest
+            .clone()
+            .for_partial_snapshot(&w1_generations, w1_version)
+            .0,
+        Some(SyncKind::Forward { .. }),
+    ));
+    let (_w1_partial_dir, w1_partial_path) = take_snapshot(&w1, Some(manifest)).await;
+    recover(
+        &reader,
+        &reader_dir,
+        &w1_partial_path,
+        RecoveryType::Partial,
+    )
+    .await;
+    assert_eq!(points(&reader).await, points(&w1).await);
+
+    // Then it switches to W2: the reader is past W2's fork point, so it rewinds to it
+    let manifest = local_manifest(&reader).await;
+    let w2_manifest = local_manifest(&w2).await;
+    assert!(manifest.max_version() > w2_manifest.max_version());
+    let w2_generations = local_generations(&w2).await;
+    let (sync_kind, _) = manifest
+        .clone()
+        .for_partial_snapshot(&w2_generations, w2_manifest.max_version());
+    assert_eq!(sync_kind, Some(SyncKind::Rewind { fork_point }));
+
+    let (_w2_partial_dir, w2_partial_path) = take_snapshot(&w2, Some(manifest)).await;
+    recover(
+        &reader,
+        &reader_dir,
+        &w2_partial_path,
+        RecoveryType::Partial,
+    )
+    .await;
+    assert_eq!(points(&reader).await, points(&w2).await);
+
+    // The reader now shares W2's history, so its next sync from W2 is forward again
+    for id in 300..303 {
+        upsert_vector(&w2, id, 4.0).await;
+    }
+    let manifest = local_manifest(&reader).await;
+    assert_eq!(manifest.generations(), w2_manifest.generations());
+    let w2_version = local_manifest(&w2).await.max_version();
+    assert!(matches!(
+        manifest
+            .clone()
+            .for_partial_snapshot(&w2_generations, w2_version)
+            .0,
+        Some(SyncKind::Forward { .. }),
+    ));
+    let (_next_dir, next_path) = take_snapshot(&w2, Some(manifest)).await;
+    recover(&reader, &reader_dir, &next_path, RecoveryType::Partial).await;
+    assert_eq!(points(&reader).await, points(&w2).await);
+
+    w1.stop_gracefully().await;
+    w2.stop_gracefully().await;
+    reader.stop_gracefully().await;
+}
+
 /// Takes a snapshot of the local shard of `replica_set`, partial if `manifest` is given, and
 /// unpacks it.
 ///
@@ -728,11 +837,20 @@ async fn upsert_point(replica_set: &ShardReplicaSet, id: u64) {
 }
 
 async fn upsert_point_until(replica_set: &ShardReplicaSet, id: u64, wait: WaitUntil) {
+    upsert(replica_set, id, 0.1, wait).await;
+}
+
+/// Upserts a point whose vector starts with `value`, so that its data tells replicas apart.
+async fn upsert_vector(replica_set: &ShardReplicaSet, id: u64, value: f32) {
+    upsert(replica_set, id, value, WaitUntil::Visible).await;
+}
+
+async fn upsert(replica_set: &ShardReplicaSet, id: u64, value: f32, wait: WaitUntil) {
     let operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::UpsertPoints(PointInsertOperationsInternal::PointsList(vec![
             PointStructPersisted {
                 id: id.into(),
-                vector: VectorStructPersisted::Single(vec![0.1, 0.2, 0.3, 0.4]),
+                vector: VectorStructPersisted::Single(vec![value, 0.2, 0.3, 0.4]),
                 payload: None,
             },
         ])),
@@ -744,6 +862,29 @@ async fn upsert_point_until(replica_set: &ShardReplicaSet, id: u64, wait: WaitUn
         .await
         .expect("failed to upsert point")
         .expect("local shard must be present");
+}
+
+/// Ids and vectors of all points of the local shard, ordered by id.
+async fn points(replica_set: &ShardReplicaSet) -> Vec<(String, String)> {
+    let mut points: Vec<_> = replica_set
+        .local_scroll_by_id(
+            None,
+            usize::MAX,
+            &WithPayloadInterface::Bool(false),
+            &WithVector::Bool(true),
+            None,
+            None,
+            None,
+            DeferredBehavior::VisibleOnly,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .expect("failed to scroll points")
+        .into_iter()
+        .map(|record| (record.id.to_string(), format!("{:?}", record.vector)))
+        .collect();
+    points.sort();
+    points
 }
 
 async fn count_points(replica_set: &ShardReplicaSet) -> usize {

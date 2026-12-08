@@ -12,6 +12,7 @@ use segment::types::SeqNumberType;
 use crate::files::segments_path;
 use crate::generations::ShardGenerations;
 
+mod sync;
 mod wire;
 
 /// Segment ids and file versions of a shard, plus the generations they belong to.
