@@ -784,6 +784,12 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
 
     fn encode_int8_query(metadata: &MetadataInt8, query: &[f32]) -> EncodedQueryU8 {
         let dim = query.len();
+        // Scoring reads `actual_dim` elements of the encoded query, which only has as many as the
+        // padded query. Check once per query rather than on every score.
+        assert_eq!(
+            dim, metadata.vector_parameters.dim,
+            "query dimension does not match the scalar quantized vectors",
+        );
         let mut query: Vec<_> = query.iter().map(|&v| metadata.encode_value(v)).collect();
         if !dim.is_multiple_of(ALIGNMENT) {
             for _ in 0..(ALIGNMENT - dim % ALIGNMENT) {
