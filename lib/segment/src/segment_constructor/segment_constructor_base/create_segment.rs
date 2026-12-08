@@ -214,6 +214,7 @@ fn open_dense_vector_data(
             QuantizedVectors::load(
                 quantization_config,
                 &vector_storage.borrow(),
+                vector_config.size,
                 &quantized_data_path,
                 stopped,
             )?
