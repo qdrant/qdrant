@@ -115,9 +115,11 @@ impl StrMapIndexPrefixRead for InMemoryMapIndex<str> {
         let Some(sorted_keys) = &self.sorted_keys else {
             return Ok(None);
         };
+        // Built once, rather than per key as `str::contains` would.
+        let finder = memchr::memmem::Finder::new(substring);
         let keys = sorted_keys
             .iter()
-            .filter(|key| key.contains(substring))
+            .filter(|key| finder.find(key.as_bytes()).is_some())
             .cloned()
             .collect();
         Ok(Some(keys))
@@ -183,9 +185,11 @@ impl<S: UniversalRead> StrMapIndexPrefixRead for ImmutableMapIndex<str, S> {
         let Some(sorted_keys) = &self.sorted_keys else {
             return Ok(None);
         };
+        // Built once, rather than per key as `str::contains` would.
+        let finder = memchr::memmem::Finder::new(substring);
         let keys = sorted_keys
             .iter()
-            .filter(|key| key.contains(substring))
+            .filter(|key| finder.find(key.as_bytes()).is_some())
             .cloned()
             .collect();
         Ok(Some(keys))
