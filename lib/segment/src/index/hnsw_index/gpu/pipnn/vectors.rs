@@ -1,0 +1,603 @@
+//! Every vector of a build, uploaded once to VRAM as zero-padded f32 rows, plus a per-vector value.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use common::ambient;
+use common::reason::reason;
+use common::types::PointOffsetType;
+use rayon::prelude::*;
+use zerocopy::IntoBytes as _;
+
+use crate::common::operation_error::{
+    CancelledError, OperationError, OperationResult, check_process_stopped,
+};
+use crate::index::hnsw_index::gpu::gpu_vector_storage::UPLOAD_CHUNK_SIZE;
+use crate::index::hnsw_index::gpu::{GPU_TIMEOUT, get_gpu_builds_per_device};
+use crate::index::hnsw_index::pipnn::vectors::{F32ScoreForm, F32VectorReader, IndexBuildVectors};
+
+/// Floats per stage of the tile kernel: rows are zero-padded to a multiple of it.
+pub(crate) const STAGE_FLOATS: usize = 16;
+/// Storage buffers the kernels bind besides the vector buffers.
+pub(crate) const OTHER_STORAGE_BINDINGS: usize = 11;
+/// Rows one rayon task reads and converts at a time. Not measured or tuned to a machine: a
+/// round number of rows large enough that a task's own costs (its id list, its block, two writes
+/// into the staging buffers) are small next to reading its rows, and small enough that a chunk
+/// of `UPLOAD_CHUNK_SIZE` bytes splits into tasks for several threads (32,768 / padded dim of
+/// them, rounded up: 22 at 1,536 floats).
+const TASK_ROWS: usize = 512;
+
+/// What a build may take from a device.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VramLimits {
+    /// What this build may hold in VRAM: min(budget / builds per device, available).
+    pub share_bytes: u64,
+    /// Largest single buffer: min(maxStorageBufferRange, maxMemoryAllocationSize).
+    pub max_buffer_bytes: u64,
+    /// min(maxPerStageDescriptorStorageBuffers, maxDescriptorSetStorageBuffers): a kernel's one
+    /// stage and its pipeline layout hold the same bindings.
+    pub max_storage_bindings: usize,
+}
+
+impl VramLimits {
+    #[must_use]
+    pub fn of_device(device: &gpu::Device) -> Self {
+        let memory = device.memory_budget();
+        let builds = get_gpu_builds_per_device().max(1) as u64;
+        Self {
+            share_bytes: (memory.budget_bytes() / builds).min(memory.available_bytes()),
+            max_buffer_bytes: (device.max_buffer_size() as u64)
+                .min(device.max_memory_allocation_size() as u64),
+            max_storage_bindings: device
+                .max_per_stage_descriptor_storage_buffers()
+                .min(device.max_descriptor_set_storage_buffers()),
+        }
+    }
+}
+
+/// Why an upload stopped.
+enum UploadFailure {
+    /// Stopped, or a failed read: `GpuBuildVectors::new` returns it.
+    Operation(OperationError),
+    /// A GPU error: `GpuBuildVectors::new` falls back to the CPU.
+    Gpu(gpu::GpuError),
+}
+
+impl From<OperationError> for UploadFailure {
+    fn from(error: OperationError) -> Self {
+        Self::Operation(error)
+    }
+}
+
+impl From<gpu::GpuError> for UploadFailure {
+    fn from(error: gpu::GpuError) -> Self {
+        Self::Gpu(error)
+    }
+}
+
+impl From<CancelledError> for UploadFailure {
+    fn from(error: CancelledError) -> Self {
+        Self::Operation(OperationError::from(error))
+    }
+}
+
+/// All vectors of a build in VRAM, ids `0..count` indexing the rows directly.
+pub(crate) struct GpuBuildVectors {
+    device: Arc<gpu::Device>,
+    form: F32ScoreForm,
+    count: usize,
+    padded_dim: usize,
+    rows_per_buffer: usize,
+    buffers: Vec<Arc<gpu::Buffer>>,
+    values: Arc<gpu::Buffer>,
+    working_budget_bytes: u64,
+    max_buffer_bytes: u64,
+}
+
+impl GpuBuildVectors {
+    /// `Ok(None)` (logged) without a score form, when vectors + `reserve_bytes` exceed the share,
+    /// when the vector buffers + `OTHER_STORAGE_BINDINGS` exceed `max_storage_bindings`, or when an
+    /// allocation or upload fails. `Err` only when stopped or on a failed read.
+    pub fn new(
+        source: IndexBuildVectors<'_>,
+        device: Arc<gpu::Device>,
+        limits: VramLimits,
+        reserve_bytes: u64,
+        stopped: &AtomicBool,
+    ) -> OperationResult<Option<Self>> {
+        let Some(form) = source.f32_score_form() else {
+            log::debug!("GPU PiPNN: the vectors have no f32 score form");
+            return Ok(None);
+        };
+        let Some(reader) = source.f32_reader() else {
+            log::debug!("GPU PiPNN: the vectors have no f32 reader");
+            return Ok(None);
+        };
+        Self::from_reader(&*reader, form, device, limits, reserve_bytes, stopped)
+    }
+
+    /// [`Self::new`] on an f32 reader and its score form.
+    pub(crate) fn from_reader(
+        reader: &dyn F32VectorReader,
+        form: F32ScoreForm,
+        device: Arc<gpu::Device>,
+        limits: VramLimits,
+        reserve_bytes: u64,
+        stopped: &AtomicBool,
+    ) -> OperationResult<Option<Self>> {
+        check_process_stopped(stopped)?;
+        let timer = Instant::now();
+        let count = reader.count();
+        let dim = reader.dim();
+        if count == 0 || dim == 0 {
+            log::debug!("GPU PiPNN: no vectors to upload (count {count}, dim {dim})");
+            return Ok(None);
+        }
+
+        let padded_dim = dim.next_multiple_of(STAGE_FLOATS);
+        let row_bytes = Self::row_bytes_of_dim(dim);
+        let Some(rows_per_buffer) =
+            usize::try_from(limits.max_buffer_bytes / row_bytes as u64).ok()
+        else {
+            return Ok(None);
+        };
+        let vectors_bytes = (count as u64).checked_mul(row_bytes as u64);
+        let values_bytes = count as u64 * size_of::<f32>() as u64;
+        let Some(vectors_bytes) = vectors_bytes else {
+            log::warn!("GPU PiPNN: the vectors overflow 64 bits");
+            return Ok(None);
+        };
+        if rows_per_buffer == 0 || values_bytes > limits.max_buffer_bytes {
+            log::warn!(
+                "GPU PiPNN: a row of {row_bytes} bytes or the {values_bytes} bytes of values \
+                 exceed the largest buffer of {} bytes",
+                limits.max_buffer_bytes,
+            );
+            return Ok(None);
+        }
+        let needed = vectors_bytes
+            .saturating_add(values_bytes)
+            .saturating_add(reserve_bytes);
+        if needed > limits.share_bytes {
+            log::warn!(
+                "GPU PiPNN: {needed} bytes needed, this build's share of VRAM is {} bytes",
+                limits.share_bytes,
+            );
+            return Ok(None);
+        }
+        let buffers_count = count.div_ceil(rows_per_buffer);
+        if buffers_count.saturating_add(OTHER_STORAGE_BINDINGS) > limits.max_storage_bindings {
+            log::warn!(
+                "GPU PiPNN: {buffers_count} vector buffers and {OTHER_STORAGE_BINDINGS} others \
+                 exceed the {} storage bindings of a shader stage",
+                limits.max_storage_bindings,
+            );
+            return Ok(None);
+        }
+
+        let buffers = match Self::allocate(&device, count, rows_per_buffer, row_bytes) {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                log::warn!("GPU PiPNN: allocating the vectors failed: {error:?}");
+                return Ok(None);
+            }
+        };
+        let (vector_buffers, values) = buffers;
+        let this = Self {
+            device,
+            form,
+            count,
+            padded_dim,
+            rows_per_buffer,
+            buffers: vector_buffers,
+            values,
+            working_budget_bytes: limits.share_bytes - vectors_bytes - values_bytes,
+            max_buffer_bytes: limits.max_buffer_bytes,
+        };
+
+        match this.upload(reader, dim, stopped) {
+            Ok(()) => {}
+            Err(UploadFailure::Operation(error)) => return Err(error),
+            Err(UploadFailure::Gpu(error)) => {
+                log::warn!("GPU PiPNN: uploading the vectors failed: {error:?}");
+                return Ok(None);
+            }
+        }
+        log::debug!(
+            "GPU PiPNN: uploaded {count} vectors of {dim} floats, {vectors_bytes} bytes in {} \
+             buffers, in {:?}",
+            this.buffers.len(),
+            timer.elapsed(),
+        );
+        Ok(Some(this))
+    }
+
+    fn allocate(
+        device: &Arc<gpu::Device>,
+        count: usize,
+        rows_per_buffer: usize,
+        row_bytes: usize,
+    ) -> gpu::GpuResult<(Vec<Arc<gpu::Buffer>>, Arc<gpu::Buffer>)> {
+        let buffers = (0..count.div_ceil(rows_per_buffer))
+            .map(|index| {
+                let rows = rows_per_buffer.min(count - index * rows_per_buffer);
+                gpu::Buffer::new(
+                    device.clone(),
+                    "PiPNN vectors",
+                    gpu::BufferType::Storage,
+                    rows * row_bytes,
+                )
+            })
+            .collect::<gpu::GpuResult<Vec<_>>>()?;
+        let values = gpu::Buffer::new(
+            device.clone(),
+            "PiPNN vector values",
+            gpu::BufferType::Storage,
+            count * size_of::<f32>(),
+        )?;
+        Ok((buffers, values))
+    }
+
+    /// Reads the rows in chunks through a staging buffer into the vector and value buffers.
+    fn upload(
+        &self,
+        reader: &dyn F32VectorReader,
+        dim: usize,
+        stopped: &AtomicBool,
+    ) -> Result<(), UploadFailure> {
+        let row_bytes = self.row_bytes();
+        let chunk_rows = (UPLOAD_CHUNK_SIZE as u64)
+            .min(self.max_buffer_bytes)
+            .div_euclid(row_bytes as u64)
+            .max(1) as usize;
+        let chunk_rows = chunk_rows.min(self.count);
+
+        let rows_staging = gpu::Buffer::new(
+            self.device.clone(),
+            "PiPNN vectors upload staging",
+            gpu::BufferType::CpuToGpu,
+            chunk_rows * row_bytes,
+        )?;
+        let values_staging = gpu::Buffer::new(
+            self.device.clone(),
+            "PiPNN values upload staging",
+            gpu::BufferType::CpuToGpu,
+            chunk_rows * size_of::<f32>(),
+        )?;
+        let mut context = gpu::Context::new(self.device.clone())?;
+
+        for first in (0..self.count).step_by(chunk_rows) {
+            check_process_stopped(stopped)?;
+            let rows = chunk_rows.min(self.count - first);
+            self.fill_staging(
+                reader,
+                dim,
+                first,
+                rows,
+                &rows_staging,
+                &values_staging,
+                stopped,
+            )?;
+
+            // A chunk may straddle the borders of the vector buffers.
+            let mut row = first;
+            while row < first + rows {
+                let buffer = row / self.rows_per_buffer;
+                let end = (first + rows).min((buffer + 1) * self.rows_per_buffer);
+                context.copy_gpu_buffer(
+                    rows_staging.clone(),
+                    self.buffers[buffer].clone(),
+                    (row - first) * row_bytes,
+                    (row - buffer * self.rows_per_buffer) * row_bytes,
+                    (end - row) * row_bytes,
+                )?;
+                row = end;
+            }
+            context.copy_gpu_buffer(
+                values_staging.clone(),
+                self.values.clone(),
+                0,
+                first * size_of::<f32>(),
+                rows * size_of::<f32>(),
+            )?;
+            context.run()?;
+            context.wait_finish(GPU_TIMEOUT)?;
+        }
+        Ok(())
+    }
+
+    /// Reads rows `first..first + rows` in parallel into the staging buffers, each vector at its
+    /// own index whatever order the reader delivers them in.
+    #[expect(clippy::too_many_arguments, reason = "one call site")]
+    fn fill_staging(
+        &self,
+        reader: &dyn F32VectorReader,
+        dim: usize,
+        first: usize,
+        rows: usize,
+        rows_staging: &gpu::Buffer,
+        values_staging: &gpu::Buffer,
+        stopped: &AtomicBool,
+    ) -> Result<(), UploadFailure> {
+        let starts: Vec<usize> = (0..rows).step_by(TASK_ROWS).collect();
+        starts.par_iter().try_for_each(|&start| {
+            check_process_stopped(stopped)?;
+            // The slot is thread-local: each task takes its own.
+            let _scope = ambient::unmeasured_guard(reason("Internal operation"));
+            let task_rows = TASK_ROWS.min(rows - start);
+            let ids: Vec<PointOffsetType> = (first + start..first + start + task_rows)
+                .map(|id| id as PointOffsetType)
+                .collect();
+            let mut block = vec![0.0f32; task_rows * self.padded_dim];
+            let mut values = vec![0.0f32; task_rows];
+            let mut wrong_dim = false;
+            // A row the reader skips would stay zero
+            let mut delivered = 0;
+            reader.for_each_in_batch(&ids, &mut |i, vector, _| {
+                delivered += 1;
+                if vector.len() == dim {
+                    block[i * self.padded_dim..][..dim].copy_from_slice(vector);
+                    values[i] = self.form.vector_value(vector);
+                } else {
+                    wrong_dim = true;
+                }
+            })?;
+            if wrong_dim {
+                return Err(UploadFailure::Operation(OperationError::service_error(
+                    "a vector's length differs from the reader's dim",
+                )));
+            }
+            if delivered != task_rows {
+                return Err(UploadFailure::Operation(OperationError::service_error(
+                    format!("the reader delivered {delivered} vectors of {task_rows}"),
+                )));
+            }
+            rows_staging.upload(block.as_bytes(), start * self.row_bytes())?;
+            values_staging.upload(values.as_bytes(), start * size_of::<f32>())?;
+            Ok(())
+        })
+    }
+
+    pub fn device(&self) -> &Arc<gpu::Device> {
+        &self.device
+    }
+
+    pub fn form(&self) -> F32ScoreForm {
+        self.form
+    }
+
+    /// Stored vectors, deleted included.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn padded_dim(&self) -> usize {
+        self.padded_dim
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.padded_dim * size_of::<f32>()
+    }
+
+    /// The bytes of a row of `dim` floats, zero-padded to a multiple of `STAGE_FLOATS`.
+    #[must_use]
+    pub fn row_bytes_of_dim(dim: usize) -> usize {
+        dim.next_multiple_of(STAGE_FLOATS) * size_of::<f32>()
+    }
+
+    pub fn rows_per_buffer(&self) -> usize {
+        self.rows_per_buffer
+    }
+
+    pub fn buffers(&self) -> &[Arc<gpu::Buffer>] {
+        &self.buffers
+    }
+
+    /// One f32 per vector (0.0 for Dot).
+    pub fn values(&self) -> &Arc<gpu::Buffer> {
+        &self.values
+    }
+
+    /// The share minus the vectors and the values.
+    pub fn working_budget_bytes(&self) -> u64 {
+        self.working_budget_bytes
+    }
+
+    pub fn max_buffer_bytes(&self) -> u64 {
+        self.max_buffer_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
+    use rand_distr::StandardNormal;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::data_types::vectors::VectorRef;
+    use crate::index::hnsw_index::gpu::pipnn::test_util::{
+        download_row, test_device, unlimited, vectors_from_rows,
+    };
+    use crate::index::hnsw_index::pipnn::vectors::F32Metric;
+    use crate::types::{Distance, QuantizationConfig, ScalarQuantizationConfig};
+    use crate::vector_storage::dense::volatile_dense_vector_storage::{
+        new_volatile_dense_byte_vector_storage, new_volatile_dense_vector_storage,
+    };
+    use crate::vector_storage::quantized::quantized_vectors::{
+        QuantizedVectors, QuantizedVectorsStorageType,
+    };
+    use crate::vector_storage::{VectorStorage as _, VectorStorageEnum};
+
+    const POINTS: usize = 1300;
+
+    enum Kind {
+        F32Euclid,
+        U8Cosine,
+        ScalarDot,
+    }
+
+    #[expect(deprecated, reason = "always_ram")]
+    fn scalar_config() -> QuantizationConfig {
+        ScalarQuantizationConfig {
+            r#type: Default::default(),
+            quantile: None,
+            always_ram: None,
+            memory: None,
+        }
+        .into()
+    }
+
+    fn storage_of(kind: &Kind, dim: usize) -> VectorStorageEnum {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut storage = match kind {
+            Kind::F32Euclid => new_volatile_dense_vector_storage(dim, Distance::Euclid),
+            Kind::U8Cosine => new_volatile_dense_byte_vector_storage(dim, Distance::Cosine),
+            Kind::ScalarDot => new_volatile_dense_vector_storage(dim, Distance::Dot),
+        };
+        for id in 0..POINTS {
+            let vector: Vec<f32> = match kind {
+                Kind::U8Cosine => (0..dim).map(|_| rng.random_range(1..=255) as f32).collect(),
+                Kind::F32Euclid | Kind::ScalarDot => {
+                    (0..dim).map(|_| rng.sample(StandardNormal)).collect()
+                }
+            };
+            storage
+                .insert_vector(id as PointOffsetType, VectorRef::from(&vector))
+                .unwrap();
+        }
+        storage
+    }
+
+    #[rstest]
+    #[case::f32_euclid(Kind::F32Euclid, 37)]
+    #[case::u8_cosine(Kind::U8Cosine, 1)]
+    #[case::sq_dot(Kind::ScalarDot, 100)]
+    fn uploads_rows_as_the_reader_reads_them(#[case] kind: Kind, #[case] stored_dim: usize) {
+        let storage = storage_of(&kind, stored_dim);
+        let dir = tempfile::tempdir().unwrap();
+        let quantized = match kind {
+            Kind::ScalarDot => Some(
+                QuantizedVectors::create(
+                    &storage,
+                    &scalar_config(),
+                    QuantizedVectorsStorageType::Immutable,
+                    dir.path(),
+                    1,
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+            ),
+            Kind::F32Euclid | Kind::U8Cosine => None,
+        };
+        let source = match &quantized {
+            Some(quantized) => IndexBuildVectors::Quantized(quantized),
+            None => IndexBuildVectors::Original(&storage),
+        };
+
+        let vectors = GpuBuildVectors::new(
+            source,
+            test_device(),
+            unlimited(),
+            0,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .expect("the vectors fit");
+        assert_eq!(vectors.count(), POINTS);
+
+        let reader = source.f32_reader().unwrap();
+        // The scalar quantizer's vectors are longer than the stored ones.
+        let dim = reader.dim();
+        assert!(dim >= stored_dim);
+        assert_eq!(vectors.padded_dim(), dim.next_multiple_of(STAGE_FLOATS));
+        let form = source.f32_score_form().unwrap();
+        let ids: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();
+        let mut expected = vec![Vec::new(); POINTS];
+        reader
+            .for_each_in_batch(&ids, &mut |i, vector, _| expected[i] = vector.to_vec())
+            .unwrap();
+        for (id, want) in expected.iter().enumerate() {
+            let (row, value) = download_row(&vectors, id);
+            assert_eq!(&row[..dim], want.as_slice(), "row {id}");
+            assert!(row[dim..].iter().all(|&x| x == 0.0), "padding of row {id}");
+            assert_eq!(value, form.vector_value(want), "value {id}");
+        }
+    }
+
+    #[test]
+    fn splits_rows_over_buffers() {
+        let rows: Vec<Vec<f32>> = (0..10)
+            .map(|id| (0..20).map(|j| (id * 100 + j) as f32).collect())
+            .collect();
+        let form = F32ScoreForm {
+            metric: F32Metric::Euclid,
+            offset: 0.0,
+        };
+        let row_bytes = 32 * size_of::<f32>();
+        let limits = VramLimits {
+            max_buffer_bytes: 3 * row_bytes as u64 + 1,
+            ..unlimited()
+        };
+        let vectors = vectors_from_rows(&rows, form, limits);
+        assert_eq!(vectors.rows_per_buffer(), 3);
+        let sizes: Vec<usize> = vectors.buffers().iter().map(|b| b.size()).collect();
+        assert_eq!(sizes, [3, 3, 3, 1].map(|rows| rows * row_bytes));
+        for id in [2, 3, 5, 6, 9] {
+            let (row, value) = download_row(&vectors, id);
+            assert_eq!(&row[..20], rows[id].as_slice());
+            assert!(row[20..].iter().all(|&x| x == 0.0));
+            assert_eq!(value, form.vector_value(&rows[id]));
+        }
+    }
+
+    #[test]
+    fn too_little_vram_gives_none() {
+        let storage = storage_of(&Kind::F32Euclid, 37);
+        let source = IndexBuildVectors::Original(&storage);
+        let stopped = AtomicBool::new(false);
+        let padded_row_bytes = 48 * size_of::<f32>();
+        let needed = POINTS as u64 * (padded_row_bytes as u64 + 4) + 1000;
+        let new = |limits: VramLimits| {
+            GpuBuildVectors::new(source, test_device(), limits, 1000, &stopped).unwrap()
+        };
+
+        let fits = VramLimits {
+            share_bytes: needed,
+            ..unlimited()
+        };
+        let vectors = new(fits).expect("fits exactly");
+        let buffers = vectors.buffers().len();
+
+        let below = VramLimits {
+            share_bytes: needed - 1,
+            ..unlimited()
+        };
+        assert!(new(below).is_none());
+
+        let few_bindings = VramLimits {
+            max_storage_bindings: buffers + OTHER_STORAGE_BINDINGS - 1,
+            ..unlimited()
+        };
+        assert!(new(few_bindings).is_none());
+    }
+
+    #[test]
+    fn stops_during_upload() {
+        let storage = storage_of(&Kind::F32Euclid, 37);
+        let stopped = AtomicBool::new(false);
+        stopped.store(true, Ordering::Relaxed);
+        let result = GpuBuildVectors::new(
+            IndexBuildVectors::Original(&storage),
+            test_device(),
+            unlimited(),
+            0,
+            &stopped,
+        );
+        assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+    }
+}

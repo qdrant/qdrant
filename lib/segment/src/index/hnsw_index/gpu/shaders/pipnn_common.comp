@@ -1,0 +1,148 @@
+#ifndef PIPNN_COMMON_HEADER
+#define PIPNN_COMMON_HEADER
+
+// Shared declarations of the GPU PiPNN kernels (pipnn_gather.comp, pipnn_tile.comp,
+// pipnn_merge.comp, pipnn_prune.comp), compiled by `gpu/pipnn/kernels.rs` and
+// `gpu/pipnn/prune_kernels.rs`.
+//
+// A launch scores a batch of jobs. The gather copies the vectors of the launch into a dense
+// slab: a `Rows` job's points once (they are its rows and its columns), an `Other` job's rows,
+// then its columns. The tile kernel scores tiles of TR rows by TC columns of a job and keeps a
+// partial list per (row, column tile); the merge keeps the KTOP best per row of the launch:
+// column positions within the job's columns, best first, ties to the lower position, NaN never,
+// NO_PICK in the slots left over.
+//
+// With PIPNN_PRUNE defined, a launch prunes a batch of points instead: the gather copies their
+// candidates into the slab, point after point, and the prune kernel picks each point's links.
+// Its parameters differ, and it has no jobs.
+//
+// Defines: WORKGROUP, PADDED_DIM, STAGE_FLOATS, ROWS_PER_BUFFER, NO_PICK, one of METRIC_DOT /
+// METRIC_COSINE_INV_NORMS / METRIC_EUCLID, SCORE_OFFSET, and the binding of every buffer
+// (BINDING_*); TR, TC, KTOP, SHARED_WORDS, JOB_WORDS for the scoring kernels; PIPNN_PRUNE,
+// SLOTS, SHARED_WORDS for the prune.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// vec4 per slab or vector row
+const uint ROW_VEC4S = PADDED_DIM / 4;
+
+#ifdef PIPNN_PRUNE
+
+layout(set = 0, binding = BINDING_PARAMS) readonly restrict buffer Params {
+    // Rows the gather copies into the slab: the candidates of the batch's points
+    uint slabRows;
+    // Points of the batch
+    uint points;
+    // Most links per point
+    uint levelM;
+    uint unused;
+} params;
+
+#else
+
+layout(set = 0, binding = BINDING_PARAMS) readonly restrict buffer Params {
+    // Rows the gather copies into the slab
+    uint slabRows;
+    // Tiles the tile kernel scores
+    uint tileCount;
+    // Rows of the launch's result, the rows of its jobs one job after the other
+    uint resultRows;
+    // Where the job of each result row starts in `jobs`
+    uint rowJobsAt;
+} params;
+
+// JOB_WORDS words per job (see `Job`), then the job of each result row.
+layout(set = 0, binding = BINDING_JOBS) readonly restrict buffer Jobs {
+    uint data[];
+} jobs;
+
+struct Job {
+    // First slab row of the job's rows
+    uint slabRow;
+    uint rows;
+    // First slab row of the job's columns: `slabRow` for a `Rows` job
+    uint slabCol;
+    uint cols;
+    // First slot of the job's partial lists: KTOP per (row, column tile), row after row
+    uint partialFirst;
+    // First result row of the job
+    uint resultFirst;
+    // 1 for a `Rows` job: a row doesn't score its own position
+    uint skipSelf;
+};
+
+Job load_job(uint index) {
+    uint at = index * JOB_WORDS;
+    return Job(
+        jobs.data[at],
+        jobs.data[at + 1],
+        jobs.data[at + 2],
+        jobs.data[at + 3],
+        jobs.data[at + 4],
+        jobs.data[at + 5],
+        jobs.data[at + 6]
+    );
+}
+
+#endif
+
+// The index of this workgroup in a dispatch of one or two dimensions.
+uint group_index() {
+    return gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+}
+
+// Whether the bits of a score are a NaN: by bit pattern, since an implementation may assume
+// that comparisons never see a NaN, and on the bits, which a NaN never has to leave.
+bool is_nan_bits(uint score) {
+    return (score & 0x7fffffffu) > 0x7f800000u;
+}
+
+// The pair score of a dot product, as the CPU combines it (`F32ScoreForm::score`), in its
+// operation order.
+float combine(float dot, float value_a, float value_b) {
+#if defined(METRIC_DOT)
+    precise float score = dot + SCORE_OFFSET;
+#elif defined(METRIC_COSINE_INV_NORMS)
+    precise float score = dot * value_a * value_b;
+#elif defined(METRIC_EUCLID)
+    precise float score = 2.0 * dot - value_a - value_b;
+#else
+#error "no metric defined"
+#endif
+    return score;
+}
+
+// Whether (score, col) goes before (score2, col2): a higher score, or the same score at a lower
+// position. Everything goes before an unused slot, so −inf is admitted while a row isn't full.
+bool better(float score, uint col, float score2, uint col2) {
+    return col2 == NO_PICK || score > score2 || (score == score2 && col < col2);
+}
+
+// A top-k in registers, best first, unused slots at NO_PICK.
+#define TOPK_INIT(bs, bc)                                       \
+    float bs[KTOP];                                             \
+    uint bc[KTOP];                                              \
+    [[unroll]] for (uint topk_q = 0; topk_q < KTOP; topk_q++) { \
+        bs[topk_q] = uintBitsToFloat(0xff800000u);              \
+        bc[topk_q] = NO_PICK;                                   \
+    }
+
+// Inserts a pick that isn't NaN and isn't NO_PICK.
+#define TOPK_INSERT(bs, bc, s_, c_)                                                       \
+    {                                                                                     \
+        float topk_s = (s_);                                                              \
+        uint topk_c = (c_);                                                               \
+        if (better(topk_s, topk_c, bs[KTOP - 1], bc[KTOP - 1])) {                         \
+            bs[KTOP - 1] = topk_s;                                                        \
+            bc[KTOP - 1] = topk_c;                                                        \
+            [[unroll]] for (uint topk_q = KTOP - 1; topk_q > 0; topk_q--) {               \
+                if (bc[topk_q] != NO_PICK                                                 \
+                    && better(bs[topk_q], bc[topk_q], bs[topk_q - 1], bc[topk_q - 1])) {  \
+                    float ts = bs[topk_q]; bs[topk_q] = bs[topk_q - 1]; bs[topk_q - 1] = ts; \
+                    uint tc = bc[topk_q]; bc[topk_q] = bc[topk_q - 1]; bc[topk_q - 1] = tc;  \
+                }                                                                         \
+            }                                                                             \
+        }                                                                                 \
+    }
+
+#endif

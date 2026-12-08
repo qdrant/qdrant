@@ -24,8 +24,9 @@ use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::vector_storage::VectorStorageRead as _;
 
 /// Inserts points in batches on a GPU. What the GPU fails to build is built on the CPU by
-/// `cpu`, which also holds the graph: the old graph is healed if there is one worth healing,
-/// and PiPNN builds the main graph where it applies.
+/// `cpu`, which also holds the graph: by healing the old graph if there is one worth healing,
+/// by HNSW insertion otherwise. Where PiPNN applies, `select` picks PiPNN with the GPU scorer
+/// instead of this builder.
 pub(super) struct GpuBuilder<'a> {
     /// What `select` picks without a GPU: builds what the GPU fails to build. Never `Gpu`.
     /// Kept for the whole build, so it keeps its state across the steps it builds.
