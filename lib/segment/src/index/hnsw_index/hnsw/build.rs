@@ -50,12 +50,14 @@ mod remote_steps;
 #[path = "build/no_remote_steps.rs"]
 mod remote_steps;
 
-use self::block_budget::needs_main_graph;
 use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
-use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
+use self::payload_blocks::{
+    BlockLoader, FieldBlocks, field_over_budget_without_main_graph, field_payload_blocks,
+    payload_block_fields,
+};
 #[cfg(feature = "testing")]
 pub use self::pipnn_builder::with_pipnn_min_points;
 
@@ -108,11 +110,14 @@ impl HNSWIndex {
         let payload_m = payload_hnsw_m(&config);
         let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
 
+        // No main graph was asked for, but the payload blocks of a field are too many to build
+        // without one: build it, with the `m` of the payload links.
+        //
         // Decided before anything else: the method to build with, the remote task and the old
         // graph to reuse all follow the `m` of the graph that is built. It is saved with the
         // graph, so the next build compares against it.
         if config.m == 0
-            && needs_main_graph(
+            && let Some(field) = field_over_budget_without_main_graph(
                 &payload_block_fields,
                 &payload_index_ref,
                 &config,
@@ -121,6 +126,9 @@ impl HNSWIndex {
             )?
         {
             let HnswM { m, m0 } = payload_m;
+            log::info!(
+                "building a main HNSW graph with m = {m}, though m = 0 is set: the payload blocks of field {field} hold more points than their budget"
+            );
             config.m = m;
             config.m0 = m0;
         }
