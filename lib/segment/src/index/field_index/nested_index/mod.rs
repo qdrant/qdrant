@@ -659,6 +659,7 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
                         let elements: Vec<ElementOffsetType> = points
                             .iter()
                             .flat_map(|&point| map.point_elements(point))
+                            .take(budget.saturating_add(1))
                             .collect();
                         (elements.len() <= budget).then_some(elements)
                     };
