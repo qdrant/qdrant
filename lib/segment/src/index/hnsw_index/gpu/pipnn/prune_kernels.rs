@@ -51,7 +51,7 @@ pub(crate) fn prune_fits_device(device: &gpu::Device, slots: usize) -> bool {
 /// `PruneBinding::index`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PruneBinding {
-    /// One f32 per stored vector, of `GpuBuildVectors`.
+    /// The values of each stored vector, of `GpuBuildVectors`.
     Values,
     /// The candidate ids of the batch, point after point.
     Candidates,
@@ -138,6 +138,7 @@ impl PruneKernels {
             &parameters,
             include_str!("../shaders/pipnn_prune.comp"),
             "pipnn_prune.comp",
+            gpu::Subgroups::Any,
         )?;
         log::debug!(
             "GPU PiPNN: prune kernel for {slots} slots compiled in {:?}",

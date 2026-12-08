@@ -728,6 +728,11 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         (f32::from_ne_bytes(*offset), &code[..actual_dim])
     }
 
+    /// The distance the scores are of.
+    pub fn distance_type(&self) -> DistanceType {
+        self.metadata.vector_parameters().distance_type
+    }
+
     /// The stored offset of an encoded vector and its codes, padding included: what
     /// [`EncodedVectors::score_internal`] combines the dot product of two codes with.
     ///

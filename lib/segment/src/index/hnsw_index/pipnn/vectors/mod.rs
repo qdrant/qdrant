@@ -96,9 +96,9 @@ impl<'a> IndexBuildVectors<'a> {
         }
     }
 
-    /// Reads the vectors as scalar codes. `None` unless they are scalar quantization, whose
-    /// score is made of the dot product of the bytes of two codes (but for Manhattan, which
-    /// has no [`F32ScoreForm`] either).
+    /// Reads the vectors as scalar codes. `None` unless they are scalar quantization scored
+    /// by the dot product of the bytes of two codes: not Manhattan, which has no
+    /// [`F32ScoreForm`] either.
     #[cfg(feature = "gpu")]
     pub fn byte_code_reader(self) -> Option<Box<dyn ByteCodeReader + 'a>> {
         match self {

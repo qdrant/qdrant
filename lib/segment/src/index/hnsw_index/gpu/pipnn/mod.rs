@@ -66,7 +66,7 @@ pub(crate) fn new_gpu_matrix_scorer<'a>(
     stopped: &AtomicBool,
 ) -> OperationResult<Result<GpuScorer<'a>, MatrixScorer<'a>>> {
     let Some(format) = RowFormat::of(source) else {
-        log::debug!("GPU PiPNN: the vectors have no f32 reader");
+        log::debug!("GPU PiPNN: the vectors have no rows the kernels score");
         return Ok(Err(cpu));
     };
     let Some(tile) = Tile::for_device(&device, format) else {
@@ -96,6 +96,21 @@ pub(crate) fn new_gpu_matrix_scorer<'a>(
             return Ok(Err(cpu));
         }
     };
+    if vectors.format() != format {
+        // The tile is one for `format`
+        log::warn!(
+            "GPU PiPNN: the vectors are uploaded as {:?}, not as {format:?}, the build goes on \
+             with the CPU scorer",
+            vectors.format(),
+        );
+        return Ok(Err(cpu));
+    }
+    if vectors.score().divides() && !device.has_double_precision() {
+        log::warn!(
+            "GPU PiPNN: {} has no doubles, its scores may be a few floats off the CPU's",
+            device.name(),
+        );
+    }
     log::debug!(
         "GPU PiPNN: scoring {} on {} as {:?}, tile {tile:?}",
         format_name(source),
@@ -131,7 +146,7 @@ fn format_name(source: IndexBuildVectors<'_>) -> String {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use common::types::PointOffsetType;
+    use common::types::{PointOffsetType, ScoredPointOffset};
     use parking_lot::Mutex;
     use quantization::turboquant::TQBits;
     use rand::prelude::*;
@@ -142,20 +157,34 @@ mod tests {
     use super::test_util::{test_device, unlimited};
     use super::{GpuScorer, new_gpu_matrix_scorer};
     use crate::data_types::vectors::{VectorElementType, VectorRef};
+    use crate::index::hnsw_index::pipnn::prune_backend::{
+        PruneBackend as _, PruneBatch, heuristic_links,
+    };
     use crate::index::hnsw_index::pipnn::vectors::IndexBuildVectors;
     use crate::index::hnsw_index::pipnn::vectors::test_fixture::{
         COPIES, DIM, Fixture, POINTS, binary, scalar, turbo,
     };
-    use crate::types::{BinaryQuantizationEncoding, Distance, TurboQuantBitSize};
+    use crate::types::{
+        BinaryQuantizationEncoding, Distance, QuantizationConfig, TurboQuantBitSize,
+    };
     use crate::vector_storage::matrix_scorer::{MatrixCols, MatrixJob, MatrixScorer};
     use crate::vector_storage::turbo::appendable_turbo_vector_storage::open_appendable_turbo_vector_storage;
     use crate::vector_storage::{VectorStorage as _, VectorStorageEnum};
 
     /// Each job's rows of (column position, score), best first.
     fn picks(scorer: &MatrixScorer<'_>, jobs: &[MatrixJob<'_>]) -> Vec<Vec<Vec<(u32, f32)>>> {
+        picks_of_phase(scorer, jobs, 10)
+    }
+
+    /// [`picks`] of a phase of `k`.
+    fn picks_of_phase(
+        scorer: &MatrixScorer<'_>,
+        jobs: &[MatrixJob<'_>],
+        k: usize,
+    ) -> Vec<Vec<Vec<(u32, f32)>>> {
         let picks = Mutex::new(vec![Vec::new(); jobs.len()]);
         scorer
-            .phase(10)
+            .phase(k)
             .for_each_top_k(
                 jobs.iter().copied().enumerate().map(|(i, job)| (job, i)),
                 &AtomicBool::new(false),
@@ -276,6 +305,90 @@ mod tests {
             TQBits::Bits16 => assert!(matches!(format, RowFormat::Halves { .. }), "{format:?}"),
             TQBits::Bits1 | TQBits::Bits1_5 | TQBits::Bits2 => unreachable!(),
         }
+    }
+
+    /// The GPU prune of quantized vectors links what the heuristic links with the pair scores
+    /// of their CPU scorer: the prune kernel makes the scores of scalar codes and of every
+    /// kind of TurboQuant rows, values and angular table included, as the CPU does.
+    #[rstest]
+    #[case::scalar(scalar(), Distance::Dot)]
+    #[case::scalar_euclid(scalar(), Distance::Euclid)]
+    #[case::binary(binary(BinaryQuantizationEncoding::OneBit), Distance::Dot)]
+    #[case::turbo_signs(turbo(TurboQuantBitSize::Bits1), Distance::Cosine)]
+    #[case::turbo_angular(turbo(TurboQuantBitSize::Bits1_5), Distance::Euclid)]
+    #[case::turbo_corrected(turbo(TurboQuantBitSize::Bits2), Distance::Euclid)]
+    #[case::turbo_corrected_dot(turbo(TurboQuantBitSize::Bits4), Distance::Dot)]
+    #[case::turbo_sum(turbo(TurboQuantBitSize::Bits8), Distance::Euclid)]
+    fn prune_of_quantized_vectors_matches_the_cpu(
+        #[case] config: QuantizationConfig,
+        #[case] distance: Distance,
+    ) {
+        const MAX_CANDIDATES: usize = 40;
+        const LEVEL_M: usize = 8;
+
+        let fixture = Fixture::new(&config, distance, false);
+        let source = fixture.source();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let cpu = source.matrix_scorer().unwrap();
+        let gpu = new_gpu_matrix_scorer(
+            source,
+            source.matrix_scorer().unwrap(),
+            test_device(),
+            unlimited(),
+            &pool,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let Ok(GpuScorer {
+            scorer: _,
+            prune,
+            stats,
+        }) = gpu
+        else {
+            panic!("the codes have a GPU scorer");
+        };
+
+        // Every pair's score on the CPU, and each point's candidates of them: its best
+        let all: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();
+        let job = MatrixJob {
+            rows: &all,
+            cols: MatrixCols::Rows,
+            k: POINTS,
+        };
+        let rows = pool
+            .install(|| picks_of_phase(&cpu, &[job], POINTS))
+            .remove(0);
+        let mut scores = vec![vec![f32::NAN; POINTS]; POINTS];
+        let mut lists = Vec::with_capacity(POINTS);
+        for (point, row) in rows.iter().enumerate() {
+            for &(col, score) in row {
+                scores[point][col as usize] = score;
+            }
+            let list: Vec<ScoredPointOffset> = row
+                .iter()
+                .filter(|&&(col, _)| col as usize != point)
+                .take(MAX_CANDIDATES)
+                .map(|&(idx, score)| ScoredPointOffset { idx, score })
+                .collect();
+            assert_eq!(list.len(), MAX_CANDIDATES);
+            lists.push(list);
+        }
+
+        let mut pruner = prune.level(POINTS, MAX_CANDIDATES, LEVEL_M).unwrap();
+        let mut dropped = false;
+        for chunk in lists.chunks(pruner.batch_points().min(70)) {
+            let batch = PruneBatch::from_lists(chunk.to_vec(), LEVEL_M);
+            let expected = heuristic_links(&batch, |a, b| scores[a as usize][b as usize]);
+            assert_eq!(pruner.prune(&batch).unwrap(), expected);
+            for (i, links) in expected.iter().enumerate() {
+                dropped |= !batch.candidates(i).0.starts_with(links);
+            }
+        }
+        assert!(dropped, "no point dropped a candidate");
+        assert!(!stats.failed.load(Ordering::Relaxed));
     }
 
     /// The GPU scorer of the vectors picks what their CPU scorer picks, with the same scores.

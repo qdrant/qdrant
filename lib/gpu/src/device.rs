@@ -85,6 +85,9 @@ pub struct Device {
     /// Does the device support double precision floats in shaders.
     has_double_precision: bool,
 
+    /// Can a compute pipeline require its subgroups to be full (`computeFullSubgroups`).
+    has_full_subgroups: bool,
+
     /// Is `VK_KHR_cooperative_matrix` enabled: matrix products on the device's matrix hardware.
     has_cooperative_matrix: bool,
 
@@ -257,11 +260,17 @@ impl Device {
                 instance.entry(),
                 instance.vk_instance(),
             );
+            // Without the shapes the device has no products the shaders could use: not an
+            // error of the device, the extension is optional
             let shapes = unsafe {
                 loader.get_physical_device_cooperative_matrix_properties(
                     vk_physical_device.vk_physical_device,
-                )?
-            };
+                )
+            }
+            .unwrap_or_else(|error| {
+                log::warn!("Cooperative matrix shapes can't be queried: {error}");
+                Vec::new()
+            });
             // A subgroup's product of a 16 x k matrix of `operand` by a k x 16 one into a
             // 16 x 16 matrix of `result`.
             let has_product = |k_size, operand, result| {
@@ -273,6 +282,8 @@ impl Device {
                         && shape.b_type == operand
                         && shape.c_type == result
                         && shape.result_type == result
+                        // The shaders' products don't ask for saturation
+                        && shape.saturating_accumulation == vk::FALSE
                         && shape.scope == vk::ScopeKHR::SUBGROUP
                 })
             };
@@ -299,7 +310,12 @@ impl Device {
         }
 
         // From Vulkan 1.3 we need subgroup size control if it's dynamic.
-        let mut physical_device_features_1_3 = vk::PhysicalDeviceVulkan13Features::default();
+        // Full subgroups are optional: shaders that give each subgroup a part of the work
+        // need every subgroup to be whole.
+        let has_full_subgroups =
+            enabled_physical_device_features_1_3.compute_full_subgroups == vk::TRUE;
+        let mut physical_device_features_1_3 = vk::PhysicalDeviceVulkan13Features::default()
+            .compute_full_subgroups(has_full_subgroups);
 
         let max_compute_work_group_count;
         let max_buffer_size;
@@ -501,6 +517,7 @@ impl Device {
             name: vk_physical_device.name.clone(),
             has_half_precision,
             has_double_precision,
+            has_full_subgroups,
             has_cooperative_matrix,
             has_cooperative_matrix_f16,
             has_cooperative_matrix_i8,
@@ -621,6 +638,11 @@ impl Device {
     /// Whether shaders can use `double`.
     pub fn has_double_precision(&self) -> bool {
         self.has_double_precision
+    }
+
+    /// Whether a pipeline can be built with [`crate::Subgroups::Full`].
+    pub fn has_full_subgroups(&self) -> bool {
+        self.has_full_subgroups
     }
 
     /// Whether shaders can use `GL_KHR_cooperative_matrix`. The supported matrix shapes and

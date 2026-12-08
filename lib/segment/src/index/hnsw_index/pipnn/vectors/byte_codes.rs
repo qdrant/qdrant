@@ -1,7 +1,9 @@
 //! Scalar codes read as they are stored, for a scorer that multiplies the bytes itself.
 
 use common::types::PointOffsetType;
-use quantization::{EncodedStorage, EncodedVectors, EncodedVectorsU8, SymmetricVectors as _};
+use quantization::{
+    DistanceType, EncodedStorage, EncodedVectors, EncodedVectorsU8, SymmetricVectors as _,
+};
 
 use crate::common::operation_error::OperationResult;
 use crate::vector_storage::quantized::quantized_vectors::{
@@ -37,14 +39,14 @@ pub trait ByteCodeReader: Sync {
 }
 
 /// Reads `quantized` as scalar codes, `None` unless it is scalar quantization of single
-/// vectors.
+/// vectors scored by the dot product of two codes: Manhattan isn't.
 pub(super) fn byte_code_reader(
     quantized: &QuantizedVectors,
 ) -> Option<Box<dyn ByteCodeReader + '_>> {
     match quantized.get_storage() {
-        QuantizedVectorStorage::ScalarRam(q) => Some(Box::new(ScalarCodes(q))),
-        QuantizedVectorStorage::ScalarMmap(q) => Some(Box::new(ScalarCodes(q))),
-        QuantizedVectorStorage::ScalarChunkedMmap(q) => Some(Box::new(ScalarCodes(q))),
+        QuantizedVectorStorage::ScalarRam(q) => ScalarCodes::reader(q),
+        QuantizedVectorStorage::ScalarMmap(q) => ScalarCodes::reader(q),
+        QuantizedVectorStorage::ScalarChunkedMmap(q) => ScalarCodes::reader(q),
         QuantizedVectorStorage::BinaryRam(_)
         | QuantizedVectorStorage::BinaryMmap(_)
         | QuantizedVectorStorage::BinaryChunkedMmap(_)
@@ -71,6 +73,21 @@ pub(super) fn byte_code_reader(
 
 /// The codes of one scalar quantization.
 struct ScalarCodes<'a, S: EncodedStorage>(&'a EncodedVectorsU8<S>);
+
+impl<'a, S: EncodedStorage> ScalarCodes<'a, S>
+where
+    EncodedVectorsU8<S>: Sync,
+{
+    /// `None` for Manhattan, whose score isn't made of the dot product of two codes.
+    fn reader(codes: &'a EncodedVectorsU8<S>) -> Option<Box<dyn ByteCodeReader + 'a>> {
+        match codes.distance_type() {
+            DistanceType::Dot | DistanceType::Cosine | DistanceType::L2 => {
+                Some(Box::new(Self(codes)))
+            }
+            DistanceType::L1 => None,
+        }
+    }
+}
 
 impl<S: EncodedStorage> ByteCodeReader for ScalarCodes<'_, S>
 where

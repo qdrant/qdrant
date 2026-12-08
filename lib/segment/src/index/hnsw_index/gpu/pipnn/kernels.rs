@@ -102,14 +102,16 @@ impl Tile {
     #[must_use]
     pub fn for_device(device: &gpu::Device, format: RowFormat) -> Option<Tile> {
         let fitting = |tile: &Tile| tile.fits_device(device, MAX_GPU_K);
-        let matrix_hardware = match format {
-            RowFormat::Halves { dim: _ } => device.has_cooperative_matrix_f16(),
-            RowFormat::Bytes { dim: _ } => device.has_cooperative_matrix_i8(),
-            RowFormat::Bits {
-                bits: _,
-                code_bytes: _,
-            } => false,
-        };
+        // The cooperative kernel gives each subgroup a part of the tile: they must be full
+        let matrix_hardware = device.has_full_subgroups()
+            && match format {
+                RowFormat::Halves { dim: _ } => device.has_cooperative_matrix_f16(),
+                RowFormat::Bytes { dim: _ } => device.has_cooperative_matrix_i8(),
+                RowFormat::Bits {
+                    bits: _,
+                    code_bytes: _,
+                } => false,
+            };
         let cooperative = TileSize::LARGEST_FIRST
             .into_iter()
             .filter(|_| matrix_hardware)
@@ -209,7 +211,7 @@ pub(super) fn workgroup_fits_device(device: &gpu::Device) -> bool {
 /// `OTHER_STORAGE_BINDINGS + b`. Bound in this order, at `Binding::index`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Binding {
-    /// One f32 per stored vector, of `GpuBuildVectors`.
+    /// The values of each stored vector, of `GpuBuildVectors`.
     Values,
     /// The point id of each slab row.
     SlabIds,
@@ -301,8 +303,16 @@ impl Kernels {
             })
             .build(device.clone())?;
         let parameters = KernelParameters::tile(vectors, tile, k)?;
-        let pipeline =
-            |code: &str, name: &str| compile_pipeline(device, &layout, &parameters, code, name);
+        let pipeline = |code: &str, name: &str| {
+            compile_pipeline(
+                device,
+                &layout,
+                &parameters,
+                code,
+                name,
+                gpu::Subgroups::Any,
+            )
+        };
         let gather_pipeline = pipeline(
             include_str!("../shaders/pipnn_gather.comp"),
             "pipnn_gather.comp",
@@ -312,9 +322,13 @@ impl Kernels {
                 include_str!("../shaders/pipnn_tile.comp"),
                 "pipnn_tile.comp",
             )?,
-            Multiply::Cooperative(_) => pipeline(
+            Multiply::Cooperative(_) => compile_pipeline(
+                device,
+                &layout,
+                &parameters,
                 include_str!("../shaders/pipnn_tile_coop.comp"),
                 "pipnn_tile_coop.comp",
+                gpu::Subgroups::Full,
             )?,
         };
         let merge_pipeline = pipeline(
@@ -370,6 +384,7 @@ pub(super) fn compile_pipeline(
     parameters: &KernelParameters,
     code: &str,
     name: &str,
+    subgroups: gpu::Subgroups,
 ) -> OperationResult<Arc<gpu::Pipeline>> {
     let shader = ShaderBuilder::new(device.clone())
         .with_optimization(gpu::ShaderOptimization::Zero)
@@ -379,7 +394,21 @@ pub(super) fn compile_pipeline(
     Ok(gpu::Pipeline::builder()
         .add_descriptor_set_layout(0, layout.clone())
         .add_shader(shader)
+        .with_subgroups(subgroups)
         .build(device.clone())?)
+}
+
+/// How the kernels divide the sum of two TurboQuant rows by a constant. A device's own
+/// quotient isn't the correctly rounded one of the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quotient {
+    /// The product with the reciprocal as a double (TURBO_RCP): it is within 2⁻⁵² of the
+    /// quotient, relatively, and the quotient of two floats is at least 2⁻⁴⁹ away from where
+    /// the rounding to a float changes, so the product rounds to the float the CPU has.
+    DoubleReciprocal,
+    /// The device's division by TURBO_DIV, where it has no doubles: a score may be a few
+    /// floats off the CPU's.
+    Float,
 }
 
 /// The defines and includes of a kernel.
@@ -432,7 +461,12 @@ impl KernelParameters {
                 parameters.define("ELEM_BYTES", 1);
             }
         }
-        parameters.score(vectors.score(), vectors.device().has_double_precision());
+        let quotient = if vectors.device().has_double_precision() {
+            Quotient::DoubleReciprocal
+        } else {
+            Quotient::Float
+        };
+        parameters.score(vectors.score(), vectors.format(), quotient)?;
         Ok(parameters)
     }
 
@@ -441,15 +475,19 @@ impl KernelParameters {
     /// table.
     ///
     /// TurboQuant divides the sum of some rows by a constant, and a device's own quotient
-    /// isn't the correctly rounded one of the CPU. With `doubles`, the kernels multiply by
-    /// TURBO_RCP instead, the reciprocal as a double: the product is within 2⁻⁵² of the
-    /// quotient, relatively, and the quotient of two floats is at least 2⁻⁴⁹ away from where
-    /// the rounding to a float changes, so the product rounds to the float the CPU has.
-    /// Without them the kernels divide by TURBO_DIV, and a score may be one float off.
-    fn score(&mut self, score: &RowScore, doubles: bool) {
+    /// isn't the correctly rounded one of the CPU, see [`Quotient`].
+    ///
+    /// An error if the score isn't one of rows of `format`: the kernels take the bits of a
+    /// sign score, and the size of the angular table, from the format.
+    fn score(
+        &mut self,
+        score: &RowScore,
+        format: RowFormat,
+        quotient: Quotient,
+    ) -> OperationResult<()> {
         let float = |value: f32| format!("uintBitsToFloat({:#010x}u)", value.to_bits());
-        let divisor = |parameters: &mut Self, div: f32| {
-            if doubles {
+        let divisor = |parameters: &mut Self, div: f32| match quotient {
+            Quotient::DoubleReciprocal => {
                 let bits = (1.0 / f64::from(div)).to_bits();
                 let reciprocal = format!(
                     "packDouble2x32(uvec2({:#010x}u, {:#010x}u))",
@@ -457,12 +495,66 @@ impl KernelParameters {
                     (bits >> 32) as u32,
                 );
                 parameters.define("TURBO_RCP", reciprocal);
-            } else {
+            }
+            Quotient::Float => {
                 parameters.define("TURBO_DIV", float(div));
             }
         };
+        // The bits of a row of sign bits, which the kernels count the differing ones of
+        let sign_bits = || match format {
+            RowFormat::Bits {
+                bits,
+                code_bytes: _,
+            } => Ok(bits),
+            RowFormat::Halves { dim: _ } | RowFormat::Bytes { dim: _ } => {
+                Err(OperationError::service_error(format!(
+                    "GPU PiPNN: a score of sign bits for rows of {format:?}",
+                )))
+            }
+        };
+        // The scores of the dot product of bytes take rows of bytes
+        let byte_rows = || match format {
+            RowFormat::Bytes { dim: _ } => Ok(()),
+            RowFormat::Halves { dim: _ }
+            | RowFormat::Bits {
+                bits: _,
+                code_bytes: _,
+            } => Err(OperationError::service_error(format!(
+                "GPU PiPNN: a score of bytes for rows of {format:?}",
+            ))),
+        };
         match score {
             RowScore::Form(form) => {
+                // Rows of bits have no values, so they score by the dot product alone
+                let fits = match (format, form.metric) {
+                    (
+                        RowFormat::Halves { dim: _ },
+                        F32Metric::Dot | F32Metric::CosineInvNorms | F32Metric::Euclid,
+                    ) => true,
+                    (
+                        RowFormat::Bits {
+                            bits: _,
+                            code_bytes: _,
+                        },
+                        F32Metric::Dot,
+                    ) => true,
+                    (
+                        RowFormat::Bits {
+                            bits: _,
+                            code_bytes: _,
+                        },
+                        F32Metric::CosineInvNorms | F32Metric::Euclid,
+                    )
+                    | (
+                        RowFormat::Bytes { dim: _ },
+                        F32Metric::Dot | F32Metric::CosineInvNorms | F32Metric::Euclid,
+                    ) => false,
+                };
+                if !fits {
+                    return Err(OperationError::service_error(format!(
+                        "GPU PiPNN: the score {form:?} for rows of {format:?}",
+                    )));
+                }
                 let metric = match form.metric {
                     F32Metric::Dot => "METRIC_DOT",
                     F32Metric::CosineInvNorms => "METRIC_COSINE_INV_NORMS",
@@ -472,6 +564,7 @@ impl KernelParameters {
                     .define("SCORE_OFFSET", float(form.offset));
             }
             RowScore::Scalar(ByteCodeScore { multiplier, shift }) => {
+                byte_rows()?;
                 self.define("SCORE_SCALAR", 1)
                     .define("CODE_MULTIPLIER", float(*multiplier))
                     .define("CODE_SHIFT", float(*shift));
@@ -490,11 +583,14 @@ impl KernelParameters {
                 }
                 match centroid_dot {
                     // The kernels' `CODE_BITS - 2 * differing` is the `bits - 2 * differing`
-                    // of the score: the bits of a row are those of its code
-                    TurboCentroid::Signs {
-                        bits: _,
-                        centroid_sq,
-                    } => {
+                    // of the score only if the bits of a row are those of its code
+                    TurboCentroid::Signs { bits, centroid_sq } => {
+                        let row_bits = sign_bits()?;
+                        if *bits != row_bits as f32 {
+                            return Err(OperationError::service_error(format!(
+                                "GPU PiPNN: a score of {bits} sign bits for rows of {row_bits}",
+                            )));
+                        }
                         self.define("TURBO_SIGNS", 1)
                             .define("TURBO_CENTROID_SQ", float(*centroid_sq));
                     }
@@ -502,6 +598,15 @@ impl KernelParameters {
                         dim,
                         cos_by_differing,
                     } => {
+                        // The kernels index the table by the differing bits of two rows
+                        let row_bits = sign_bits()?;
+                        if cos_by_differing.len() != row_bits + 1 {
+                            return Err(OperationError::service_error(format!(
+                                "GPU PiPNN: an angular table of {} entries for rows of \
+                                 {row_bits} bits",
+                                cos_by_differing.len(),
+                            )));
+                        }
                         self.define("TURBO_ANGULAR", 1)
                             .define("TURBO_DIM", float(*dim));
                         // The bits of the floats: `uintBitsToFloat` isn't a constant
@@ -520,13 +625,16 @@ impl KernelParameters {
                         );
                     }
                     TurboCentroid::Scaled { div } => {
+                        byte_rows()?;
                         self.define("TURBO_SCALED", 1);
                         divisor(self, *div);
                     }
                     TurboCentroid::Sum => {
+                        byte_rows()?;
                         self.define("TURBO_SUM", 1);
                     }
                     TurboCentroid::Corrected { div, mm } => {
+                        byte_rows()?;
                         self.define("TURBO_CORRECTED", 1)
                             .define("TURBO_MM", float(*mm));
                         divisor(self, *div);
@@ -534,6 +642,7 @@ impl KernelParameters {
                 }
             }
         }
+        Ok(())
     }
 
     /// The shared parameters and those of the gather, tile, and merge kernels of `tile` at `k`.
@@ -603,4 +712,114 @@ fn vector_buffers_glsl(first_binding: usize, buffers: usize) -> String {
         "{blocks}uvec2 read_vector(uint which, uint index) {{\n{chain}    \
          return vectors{last}.data[index];\n}}\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::hnsw_index::gpu::pipnn::rows::TurboScore;
+    use crate::index::hnsw_index::pipnn::vectors::F32ScoreForm;
+
+    const BITS: RowFormat = RowFormat::Bits {
+        bits: 64,
+        code_bytes: 8,
+    };
+    const BYTES: RowFormat = RowFormat::Bytes { dim: 64 };
+    const HALVES: RowFormat = RowFormat::Halves { dim: 64 };
+
+    fn turbo(centroid_dot: TurboCentroid) -> RowScore {
+        RowScore::Turbo(TurboScore {
+            centroid_dot,
+            l2: false,
+            invert: false,
+        })
+    }
+
+    fn form(metric: F32Metric) -> RowScore {
+        RowScore::Form(F32ScoreForm {
+            metric,
+            offset: 0.0,
+        })
+    }
+
+    /// The defines of `score` for rows of `format`, or its error.
+    fn defines(
+        score: &RowScore,
+        format: RowFormat,
+        quotient: Quotient,
+    ) -> OperationResult<HashMap<String, Option<String>>> {
+        let mut parameters = KernelParameters {
+            defines: HashMap::new(),
+            includes: HashMap::new(),
+        };
+        parameters.score(score, format, quotient)?;
+        Ok(parameters.defines)
+    }
+
+    /// The quotient of a TurboQuant score is a product with a double where the device has
+    /// doubles, a division where it doesn't.
+    #[test]
+    fn quotient_defines() {
+        for score in [
+            turbo(TurboCentroid::Scaled { div: 3.0 }),
+            turbo(TurboCentroid::Corrected { div: 3.0, mm: 1.0 }),
+        ] {
+            assert!(score.divides());
+            let doubles = defines(&score, BYTES, Quotient::DoubleReciprocal).unwrap();
+            assert!(doubles.contains_key("TURBO_RCP") && !doubles.contains_key("TURBO_DIV"));
+            let floats = defines(&score, BYTES, Quotient::Float).unwrap();
+            assert!(floats.contains_key("TURBO_DIV") && !floats.contains_key("TURBO_RCP"));
+        }
+        for score in [
+            turbo(TurboCentroid::Sum),
+            form(F32Metric::Dot),
+            RowScore::Scalar(ByteCodeScore {
+                multiplier: 1.0,
+                shift: 0.0,
+            }),
+        ] {
+            assert!(!score.divides());
+        }
+    }
+
+    /// A score that isn't one of rows of the format is an error, not a kernel that reads
+    /// what the rows don't hold.
+    #[test]
+    fn score_must_fit_the_rows() {
+        let quotient = Quotient::DoubleReciprocal;
+        let signs = |bits| {
+            turbo(TurboCentroid::Signs {
+                bits,
+                centroid_sq: 1.0,
+            })
+        };
+        let angular = |entries| {
+            turbo(TurboCentroid::AngularSigns {
+                dim: 64.0,
+                cos_by_differing: vec![0.5; entries],
+            })
+        };
+        let scalar = RowScore::Scalar(ByteCodeScore {
+            multiplier: 1.0,
+            shift: 0.0,
+        });
+
+        assert!(defines(&signs(64.0), BITS, quotient).is_ok());
+        assert!(defines(&signs(56.0), BITS, quotient).is_err());
+        assert!(defines(&signs(64.0), BYTES, quotient).is_err());
+        assert!(defines(&angular(65), BITS, quotient).is_ok());
+        assert!(defines(&angular(64), BITS, quotient).is_err());
+        assert!(defines(&angular(65), HALVES, quotient).is_err());
+
+        assert!(defines(&scalar, BYTES, quotient).is_ok());
+        assert!(defines(&scalar, BITS, quotient).is_err());
+        assert!(defines(&turbo(TurboCentroid::Sum), BYTES, quotient).is_ok());
+        assert!(defines(&turbo(TurboCentroid::Sum), HALVES, quotient).is_err());
+        assert!(defines(&turbo(TurboCentroid::Scaled { div: 2.0 }), BITS, quotient).is_err());
+
+        assert!(defines(&form(F32Metric::Euclid), HALVES, quotient).is_ok());
+        assert!(defines(&form(F32Metric::Dot), BITS, quotient).is_ok());
+        assert!(defines(&form(F32Metric::Euclid), BITS, quotient).is_err());
+        assert!(defines(&form(F32Metric::Dot), BYTES, quotient).is_err());
+    }
 }

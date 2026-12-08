@@ -1,6 +1,6 @@
 #version 460
 // Tile on the device's matrix hardware: one workgroup per tile of a launch, TR rows by TC
-// columns of one job, read from the slab as half floats. The subgroups of the workgroup
+// columns of one job, read from the slab as half floats or as signed bytes. The subgroups of the workgroup
 // (SUBGROUP invocations each) split the tile into a grid of GRID_ROWS x GRID_COLS parts; each
 // multiplies its part as 16 x 16 cooperative matrices, 16 half floats of every row and column
 // at a time, accumulated in f32, and stores the dot products in shared memory. With
@@ -14,7 +14,7 @@
 // CPU's in their last bits.
 //
 // A part reads whole 16 x 16 blocks, so up to TR - 1 rows and TC - 1 columns past the job's
-// last: the rows of the next job, or the padding the slab ends with (`SLAB_PAD_ROWS`). Their
+// last: the rows of the next job, or the padding the slab ends with (`Tile::slab_pad_rows`). Their
 // dot products land in cells no row scans.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require

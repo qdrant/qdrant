@@ -2,7 +2,7 @@
 #define PIPNN_COMMON_HEADER
 
 // Shared declarations of the GPU PiPNN kernels (pipnn_gather.comp, pipnn_tile.comp,
-// pipnn_merge.comp, pipnn_prune.comp), compiled by `gpu/pipnn/kernels.rs` and
+// pipnn_tile_coop.comp, pipnn_merge.comp, pipnn_prune.comp), compiled by `gpu/pipnn/kernels.rs` and
 // `gpu/pipnn/prune_kernels.rs`.
 //
 // A launch scores a batch of jobs. The gather copies the vectors of the launch into a dense

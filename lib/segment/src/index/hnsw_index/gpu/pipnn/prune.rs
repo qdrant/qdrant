@@ -4,7 +4,7 @@
 //! whose leaf k-NN ran on the GPU the pair scores share the scale of the reservoir scores. A
 //! level gets its own launcher, whose buffers live until the level's prune ends: PiPNN prunes a
 //! level after its leaf k-NN is done, so they never coexist with a matrix phase's. One thread
-//! prunes a level, so there's no launcher lock, and nothing here touches rayon.
+//! prunes a level, so there's no launcher lock. The picks of a batch become links on rayon.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

@@ -15,6 +15,54 @@ use crate::index::hnsw_index::pipnn::vectors::{
 const BYTES_DEPTH: usize = 32;
 const _: () = assert!(BYTES_DEPTH.is_multiple_of(STAGE_FLOATS));
 
+/// The most entries of a TurboQuant angular table the kernels take: the table is a constant
+/// array of them, which compiles in milliseconds up to here, in seconds beyond, and is no
+/// valid SPIR-V past 65,532 entries. 4,096 code bits and the zero: 4,096 dimensions at 1 bit,
+/// 2,730 at 1.5 bits.
+const MAX_ANGULAR_TABLE: usize = 4097;
+
+/// The TurboQuant rows of a source, for the kernels.
+pub(crate) enum TurboRowsOf<'a> {
+    /// Rows the kernels score.
+    Rows(Box<dyn TurboRowReader + 'a>),
+    /// Rows with an angular table above [`MAX_ANGULAR_TABLE`]. The source's f32 score form
+    /// isn't their score, so the CPU builds from them.
+    TooLarge,
+    /// The source has no TurboQuant rows: it is uploaded as its other readers give it.
+    NotTurbo,
+}
+
+/// See [`TurboRowsOf`].
+#[must_use]
+pub(crate) fn turbo_rows_of(source: IndexBuildVectors<'_>) -> TurboRowsOf<'_> {
+    let Some(reader) = source.turbo_row_reader() else {
+        return TurboRowsOf::NotTurbo;
+    };
+    let TurboRowScore {
+        centroid_dot,
+        l2: _,
+        invert: _,
+    } = reader.score();
+    let fits = match centroid_dot {
+        TurboCentroidDot::AngularSigns {
+            dim: _,
+            cos_by_differing,
+        } => cos_by_differing.len() <= MAX_ANGULAR_TABLE,
+        TurboCentroidDot::Signs {
+            bits: _,
+            centroid_sq: _,
+        }
+        | TurboCentroidDot::Scaled { div: _ }
+        | TurboCentroidDot::Sum
+        | TurboCentroidDot::Corrected { div: _, mm: _ } => true,
+    };
+    if fits {
+        TurboRowsOf::Rows(reader)
+    } else {
+        TurboRowsOf::TooLarge
+    }
+}
+
 /// What a row holds: its elements, zero-padded to whole stages of the kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowFormat {
@@ -33,11 +81,13 @@ pub(crate) enum RowFormat {
 impl RowFormat {
     /// The rows of `source`: the rows of its matrix scorer if it is TurboQuant, its binary or
     /// scalar codes if it has them, otherwise half floats of its f32 vectors. `None` if it
-    /// has none of them.
+    /// has none of them, or TurboQuant rows the kernels don't take ([`TurboRowsOf::TooLarge`]).
     #[must_use]
     pub fn of(source: IndexBuildVectors<'_>) -> Option<Self> {
-        if let Some(reader) = source.turbo_row_reader() {
-            return Some(Self::of_turbo(reader.elems()));
+        match turbo_rows_of(source) {
+            TurboRowsOf::Rows(reader) => return Some(Self::of_turbo(reader.elems())),
+            TurboRowsOf::TooLarge => return None,
+            TurboRowsOf::NotTurbo => {}
         }
         if let Some(reader) = source.bit_code_reader() {
             return Some(Self::of_bit_codes(&*reader));
@@ -113,6 +163,35 @@ pub(crate) enum RowScore {
     Turbo(TurboScore),
 }
 
+impl RowScore {
+    /// Whether the score divides the sum of two rows by a constant, which only a device
+    /// with doubles does as the CPU does (see `Quotient` of the kernels).
+    #[must_use]
+    pub fn divides(&self) -> bool {
+        match self {
+            RowScore::Form(_) | RowScore::Scalar(_) => false,
+            RowScore::Turbo(TurboScore {
+                centroid_dot,
+                l2: _,
+                invert: _,
+            }) => match centroid_dot {
+                TurboCentroid::Scaled { div: _ } | TurboCentroid::Corrected { div: _, mm: _ } => {
+                    true
+                }
+                TurboCentroid::Signs {
+                    bits: _,
+                    centroid_sq: _,
+                }
+                | TurboCentroid::AngularSigns {
+                    dim: _,
+                    cos_by_differing: _,
+                }
+                | TurboCentroid::Sum => false,
+            },
+        }
+    }
+}
+
 /// [`TurboRowScore`], owned.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TurboScore {
@@ -122,7 +201,7 @@ pub(crate) struct TurboScore {
 }
 
 /// [`TurboCentroidDot`], owned.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum TurboCentroid {
     Signs {
         bits: f32,
@@ -140,6 +219,34 @@ pub(crate) enum TurboCentroid {
         div: f32,
         mm: f32,
     },
+}
+
+/// Without the entries of the angular table: thousands of floats in a log line.
+impl std::fmt::Debug for TurboCentroid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TurboCentroid::Signs { bits, centroid_sq } => f
+                .debug_struct("Signs")
+                .field("bits", bits)
+                .field("centroid_sq", centroid_sq)
+                .finish(),
+            TurboCentroid::AngularSigns {
+                dim,
+                cos_by_differing,
+            } => f
+                .debug_struct("AngularSigns")
+                .field("dim", dim)
+                .field("table", &cos_by_differing.len())
+                .finish(),
+            TurboCentroid::Scaled { div } => f.debug_struct("Scaled").field("div", div).finish(),
+            TurboCentroid::Sum => f.write_str("Sum"),
+            TurboCentroid::Corrected { div, mm } => f
+                .debug_struct("Corrected")
+                .field("div", div)
+                .field("mm", mm)
+                .finish(),
+        }
+    }
 }
 
 impl From<TurboRowScore<'_>> for TurboScore {

@@ -15,14 +15,15 @@ use half::slice::{HalfBitsSliceExt as _, HalfFloatSliceExt as _};
 use rayon::prelude::*;
 use zerocopy::IntoBytes as _;
 
-use super::rows::{RowFormat, RowReader, RowScore};
+use super::rows::{RowFormat, RowReader, RowScore, TurboRowsOf, turbo_rows_of};
 use crate::common::operation_error::{
     CancelledError, OperationError, OperationResult, check_process_stopped,
 };
 use crate::index::hnsw_index::gpu::gpu_vector_storage::UPLOAD_CHUNK_SIZE;
 use crate::index::hnsw_index::gpu::{GPU_TIMEOUT, get_gpu_builds_per_device};
 use crate::index::hnsw_index::pipnn::vectors::{
-    BitCodeReader, ByteCodeReader, F32ScoreForm, F32VectorReader, IndexBuildVectors, TurboRowReader,
+    BitCodeReader, ByteCodeReader, F32Metric, F32ScoreForm, F32VectorReader, IndexBuildVectors,
+    TurboRowReader,
 };
 
 /// Elements per stage of the tile kernel: rows are zero-padded to a multiple of it.
@@ -30,6 +31,40 @@ pub(crate) const STAGE_FLOATS: usize = 16;
 /// Floats of the values of a vector: whatever its score takes, the others 0 (see
 /// [`RowScore`]). A `vec4` of the kernels.
 pub(crate) const VALUE_FLOATS: usize = 4;
+/// The most vectors may lose as half floats, as the square of the length of their difference
+/// from them relative to their own: 2⁻¹⁶, a length off by 2⁻⁸. Half floats of ordinary values
+/// are off by 2⁻¹¹ at most; values below their range lose about all of it.
+///
+/// Taken over all the vectors ([`HalfLoss`]), since scores compare the vectors with each
+/// other: a few tiny vectors among ordinary ones lose nothing that matters, a dataset of
+/// tiny values loses everything (one with a few ordinary vectors too, which this sum doesn't
+/// see). And over each vector where the score divides by its
+/// length ([`F32Metric::CosineInvNorms`]), which is then all the vector has.
+const HALF_LOSS_SQ: f64 = 1.0 / 65536.0;
+
+/// What the vectors of an upload lose as half floats: the squares of the lengths of their
+/// differences from them, and of their own lengths, summed over the finite vectors. In f64:
+/// the squares of values this small are below f32.
+#[derive(Default)]
+struct HalfLoss {
+    lost_and_norm: parking_lot::Mutex<(f64, f64)>,
+}
+
+impl HalfLoss {
+    fn add(&self, lost: f64, norm: f64) {
+        let mut sums = self.lost_and_norm.lock();
+        sums.0 += lost;
+        sums.1 += norm;
+    }
+
+    /// Whether the vectors lost more than [`HALF_LOSS_SQ`] of themselves.
+    #[must_use]
+    fn exceeds(&self) -> bool {
+        let (lost, norm) = *self.lost_and_norm.lock();
+        lost > HALF_LOSS_SQ * norm
+    }
+}
+
 /// Bytes of the values of a vector.
 pub(crate) const VALUE_BYTES: usize = VALUE_FLOATS * size_of::<f32>();
 /// The values of a vector.
@@ -77,7 +112,8 @@ enum UploadFailure {
     Operation(OperationError),
     /// A GPU error: `GpuBuildVectors::new` falls back to the CPU.
     Gpu(gpu::GpuError),
-    /// A finite value beyond the half floats: `GpuBuildVectors::new` falls back to the CPU.
+    /// A finite value beyond the half floats, or values too small for them (see
+    /// [`HALF_LOSS_SQ`]): `GpuBuildVectors::new` falls back to the CPU.
     OutOfRange,
 }
 
@@ -113,9 +149,11 @@ pub(crate) struct GpuBuildVectors {
 }
 
 impl GpuBuildVectors {
-    /// `Ok(None)` (logged) without a score form, when vectors + `reserve_bytes` exceed the share,
-    /// when the vector buffers + `OTHER_STORAGE_BINDINGS` exceed `max_storage_bindings`, or when an
-    /// allocation or upload fails. `Err` only when stopped or on a failed read.
+    /// `Ok(None)` (logged) without a score form or rows the kernels take, when vectors +
+    /// `reserve_bytes` exceed the share, when the vector buffers + `OTHER_STORAGE_BINDINGS`
+    /// exceed `max_storage_bindings`, when half floats can't hold the values
+    /// ([`UploadFailure::OutOfRange`]), or when an allocation or upload fails. `Err` only when
+    /// stopped or on a failed read.
     pub fn new(
         source: IndexBuildVectors<'_>,
         device: Arc<gpu::Device>,
@@ -127,9 +165,16 @@ impl GpuBuildVectors {
             log::debug!("GPU PiPNN: the vectors have no f32 score form");
             return Ok(None);
         };
-        if let Some(reader) = source.turbo_row_reader() {
-            let rows = RowReader::Turbo(&*reader);
-            return Self::from_rows(rows, device, limits, reserve_bytes, stopped);
+        match turbo_rows_of(source) {
+            TurboRowsOf::Rows(reader) => {
+                let rows = RowReader::Turbo(&*reader);
+                return Self::from_rows(rows, device, limits, reserve_bytes, stopped);
+            }
+            TurboRowsOf::TooLarge => {
+                log::debug!("GPU PiPNN: the angular table of the vectors is too large");
+                return Ok(None);
+            }
+            TurboRowsOf::NotTurbo => {}
         }
         if let Some(reader) = source.bit_code_reader() {
             let rows = RowReader::Bits(&*reader, form);
@@ -232,7 +277,10 @@ impl GpuBuildVectors {
                 return Ok(None);
             }
             Err(UploadFailure::OutOfRange) => {
-                log::warn!("GPU PiPNN: a vector has values beyond the range of half floats");
+                log::warn!(
+                    "GPU PiPNN: the vectors have values beyond the range of half floats, or too \
+                     small for them",
+                );
                 return Ok(None);
             }
         }
@@ -293,11 +341,20 @@ impl GpuBuildVectors {
             chunk_rows * VALUE_BYTES,
         )?;
         let mut context = gpu::Context::new(self.device.clone())?;
+        let loss = HalfLoss::default();
 
         for first in (0..self.count).step_by(chunk_rows) {
             check_process_stopped(stopped)?;
             let rows = chunk_rows.min(self.count - first);
-            self.fill_staging(reader, first, rows, &rows_staging, &values_staging, stopped)?;
+            self.fill_staging(
+                reader,
+                first,
+                rows,
+                &rows_staging,
+                &values_staging,
+                &loss,
+                stopped,
+            )?;
 
             // A chunk may straddle the borders of the vector buffers.
             let mut row = first;
@@ -323,11 +380,16 @@ impl GpuBuildVectors {
             context.run()?;
             context.wait_finish(GPU_TIMEOUT)?;
         }
+        if loss.exceeds() {
+            return Err(UploadFailure::OutOfRange);
+        }
         Ok(())
     }
 
     /// Reads rows `first..first + rows` in parallel into the staging buffers, each vector at its
-    /// own index whatever order the reader delivers them in.
+    /// own index whatever order the reader delivers them in. Adds what half floats lose of
+    /// them to `loss`.
+    #[expect(clippy::too_many_arguments)]
     fn fill_staging(
         &self,
         reader: RowReader<'_>,
@@ -335,6 +397,7 @@ impl GpuBuildVectors {
         rows: usize,
         rows_staging: &gpu::Buffer,
         values_staging: &gpu::Buffer,
+        loss: &HalfLoss,
         stopped: &AtomicBool,
     ) -> Result<(), UploadFailure> {
         let starts: Vec<usize> = (0..rows).step_by(TASK_ROWS).collect();
@@ -349,7 +412,7 @@ impl GpuBuildVectors {
             let at = start * self.row_bytes();
             let values = match reader {
                 RowReader::Halves(reader, form) => {
-                    let (block, values) = self.half_rows(reader, form, &ids)?;
+                    let (block, values) = self.half_rows(reader, form, &ids, loss)?;
                     rows_staging.upload(block.as_bytes(), at)?;
                     values
                 }
@@ -380,6 +443,7 @@ impl GpuBuildVectors {
         reader: &dyn F32VectorReader,
         form: F32ScoreForm,
         ids: &[PointOffsetType],
+        loss: &HalfLoss,
     ) -> Result<(Vec<u16>, Vec<Values>), UploadFailure> {
         let dim = reader.dim();
         let elements = self.format.elements();
@@ -389,6 +453,7 @@ impl GpuBuildVectors {
         let mut rounded = vec![0.0f32; dim];
         let mut wrong_dim = false;
         let mut out_of_range = false;
+        let (mut rows_lost, mut rows_norm) = (0.0f64, 0.0f64);
         // A row the reader skips would stay zero
         let mut delivered = 0;
         reader.for_each_in_batch(ids, &mut |i, vector, _| {
@@ -397,10 +462,23 @@ impl GpuBuildVectors {
                 let halves: &mut [half::f16] = block[i * elements..][..dim].reinterpret_cast_mut();
                 halves.convert_from_f32_slice(vector);
                 halves.convert_to_f32_slice(&mut rounded);
-                out_of_range |= rounded
-                    .iter()
-                    .zip(vector)
-                    .any(|(rounded, value)| rounded.is_infinite() && value.is_finite());
+                let (mut lost, mut norm) = (0.0f64, 0.0f64);
+                for (rounded, value) in rounded.iter().zip(vector) {
+                    out_of_range |= rounded.is_infinite() && value.is_finite();
+                    let (rounded, value) = (f64::from(*rounded), f64::from(*value));
+                    lost += (rounded - value) * (rounded - value);
+                    norm += value * value;
+                }
+                // Values too small for half floats round to zero, or to a few bits
+                match form.metric {
+                    F32Metric::CosineInvNorms => out_of_range |= lost > HALF_LOSS_SQ * norm,
+                    F32Metric::Dot | F32Metric::Euclid => {}
+                }
+                // A vector with an infinite or NaN value is scored as it is
+                if lost.is_finite() && norm.is_finite() {
+                    rows_lost += lost;
+                    rows_norm += norm;
+                }
                 values[i][0] = form.vector_value(&rounded);
             } else {
                 wrong_dim = true;
@@ -414,6 +492,7 @@ impl GpuBuildVectors {
         if out_of_range {
             return Err(UploadFailure::OutOfRange);
         }
+        loss.add(rows_lost, rows_norm);
         Self::check_delivered(delivered, ids.len())?;
         Ok((block, values))
     }
@@ -610,7 +689,6 @@ mod tests {
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
         download_row, download_row_bytes, stored, test_device, unlimited, vectors_from_rows,
     };
-    use crate::index::hnsw_index::pipnn::vectors::F32Metric;
     use crate::types::{Distance, QuantizationConfig, ScalarQuantizationConfig};
     use crate::vector_storage::dense::volatile_dense_vector_storage::{
         new_volatile_dense_byte_vector_storage, new_volatile_dense_vector_storage,
@@ -804,6 +882,62 @@ mod tests {
         assert!(upload(-1e5).is_none());
         assert!(upload(f32::INFINITY).is_some());
         assert!(upload(f32::NAN).is_some());
+    }
+
+    /// A vector of values below what half floats hold, which would be scored as about zero,
+    /// leaves the build to the CPU; values that small beside ordinary ones don't.
+    #[test]
+    fn values_below_half_floats_give_none() {
+        let form = F32ScoreForm {
+            metric: F32Metric::Dot,
+            offset: 0.0,
+        };
+        let upload_rows = |rows: Vec<Vec<f32>>, metric: F32Metric| {
+            GpuBuildVectors::from_rows(
+                RowReader::Halves(
+                    &crate::index::hnsw_index::gpu::pipnn::test_util::RowsReader(&rows),
+                    F32ScoreForm {
+                        metric,
+                        offset: form.offset,
+                    },
+                ),
+                test_device(),
+                unlimited(),
+                0,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        let upload = |row: [f32; 3]| upload_rows(vec![row.to_vec(); 4], form.metric);
+        assert!(upload([1e-9, -2e-9, 3e-9]).is_none());
+        // Subnormal half floats: a few bits each
+        assert!(upload([1e-6, -2e-6, 3e-6]).is_none());
+        // Squares below f32
+        assert!(upload([1e-25, -2e-25, 3e-25]).is_none());
+        assert!(upload([1.0, 1e-9, -3.0]).is_some());
+        assert!(upload([1e-3, -2e-3, 3e-3]).is_some());
+        assert!(upload([0.0, 0.0, 0.0]).is_some());
+
+        // A tiny vector among ordinary ones loses nothing next to them, unless the score
+        // divides by its length
+        let mixed = || {
+            vec![
+                vec![1.0, 2.0, 3.0],
+                vec![1e-6, -2e-6, 3e-6],
+                vec![-1.0, 0.5, 2.0],
+            ]
+        };
+        assert!(upload_rows(mixed(), F32Metric::Dot).is_some());
+        assert!(upload_rows(mixed(), F32Metric::Euclid).is_some());
+        assert!(upload_rows(mixed(), F32Metric::CosineInvNorms).is_none());
+
+        // Wherever the tiny vector is among the read tasks, and whatever else is there
+        let mut many = vec![vec![1.0, 2.0, 3.0]; 2 * TASK_ROWS];
+        many.push(vec![1e-6, -2e-6, 3e-6]);
+        assert!(upload_rows(many, F32Metric::Dot).is_some());
+        let mut tiny = vec![vec![1e-6, -2e-6, 3e-6]; TASK_ROWS];
+        tiny.push(vec![f32::NAN, 1.0, f32::INFINITY]);
+        assert!(upload_rows(tiny, F32Metric::Dot).is_none());
     }
 
     #[test]

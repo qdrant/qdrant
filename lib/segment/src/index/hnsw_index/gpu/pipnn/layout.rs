@@ -78,11 +78,14 @@ impl HostMirror {
     }
 }
 
-/// The bytes of a launch buffer of `bytes` and of its host-visible twin, if it has one.
+/// The bytes of a launch buffer of `bytes` and of its host-visible twins, if it has any: one
+/// for an upload, two for a download, since the picks of a launch keep theirs while the next
+/// launch of the call runs.
 pub(super) fn with_host_mirror(binding: Binding, bytes: u64) -> u64 {
     match HostMirror::of(binding) {
         HostMirror::None => bytes,
-        HostMirror::Upload | HostMirror::Download => bytes.saturating_mul(2),
+        HostMirror::Upload => bytes.saturating_mul(2),
+        HostMirror::Download => bytes.saturating_mul(3),
     }
 }
 
