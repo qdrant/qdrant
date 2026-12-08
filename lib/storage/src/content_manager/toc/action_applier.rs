@@ -406,12 +406,15 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
-                if state.is_none() {
-                    shard_holder
+                // Keep cleanup failures local, the mark stays for the next retry
+                if state.is_none()
+                    && let Err(err) = shard_holder
                         .read()
                         .await
                         .retry_scale_down_cleanup(None)
-                        .await?;
+                        .await
+                {
+                    log::error!("Failed scale-down cleanup after resharding ended: {err}");
                 }
 
                 Ok(())
