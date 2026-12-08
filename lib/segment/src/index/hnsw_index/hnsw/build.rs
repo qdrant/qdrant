@@ -127,7 +127,7 @@ impl HNSWIndex {
         {
             let HnswM { m, m0 } = payload_m;
             log::info!(
-                "building a main HNSW graph with m = {m}, though m = 0 is set: the payload blocks of field {field} hold more points than their budget"
+                "building a main HNSW graph with m = {m} at {path:?}, though m = 0 is set: the payload blocks of field {field} hold more points than their budget"
             );
             config.m = m;
             config.m0 = m0;

@@ -34,6 +34,10 @@ const DIM: usize = 16;
 const POINTS: usize = 2_000;
 const PAYLOAD_M: usize = 16;
 const TAGS_KEY: &str = "tags";
+/// One of [`GROUPS`] values per tagged point. Not indexed, unless a test does it. It sorts
+/// before the tags, so the build looks at it first.
+const GROUP_KEY: &str = "group";
+const GROUPS: usize = 4;
 /// Every point at a multiple of this has no tags, so it is in no payload block: only a main
 /// graph links it.
 const UNTAGGED_EVERY: usize = 10;
@@ -90,7 +94,11 @@ fn make_segment(path: &Path, vectors: &[Vec<f32>], tags: Tags) -> (Segment, Vec<
                 .map(|tag| format!("t{tag}"))
                 .collect()
         };
-        let payload = payload_json! {TAGS_KEY: point_tags};
+        let payload = if point_tags.is_empty() {
+            payload_json! {TAGS_KEY: point_tags}
+        } else {
+            payload_json! {TAGS_KEY: point_tags, GROUP_KEY: format!("g{}", row % GROUPS)}
+        };
         segment.set_full_payload(op_num, id, &payload).unwrap();
     }
     segment
@@ -99,6 +107,30 @@ fn make_segment(path: &Path, vectors: &[Vec<f32>], tags: Tags) -> (Segment, Vec<
         .set_indexed(&JsonPath::new(TAGS_KEY), PayloadSchemaType::Keyword)
         .unwrap();
     (segment, tag_points)
+}
+
+/// What the index of `segment` at `path` is built and opened with: `m = 0`, so no main graph is
+/// asked for.
+fn open_args<'a>(path: &'a Path, segment: &Segment) -> HnswIndexOpenArgs<'a> {
+    let full_scan_threshold_kb = THRESHOLD_POINTS * DIM * size_of::<f32>() / 1024;
+    let hnsw_config = HnswConfig {
+        m: 0,
+        ef_construct: Some(64),
+        full_scan_threshold: full_scan_threshold_kb,
+        max_indexing_threads: 1,
+        payload_m: Some(PAYLOAD_M),
+        ..Default::default()
+    };
+    HnswIndexOpenArgs {
+        path,
+        id_tracker: segment.id_tracker.clone(),
+        vector_storage: segment.vector_data[DEFAULT_VECTOR_NAME]
+            .vector_storage
+            .clone(),
+        quantized_vectors: Default::default(),
+        payload_index: Arc::clone(&segment.payload_index),
+        hnsw_config,
+    }
 }
 
 /// Build with `m = 0`: no main graph is asked for.
@@ -120,26 +152,8 @@ fn build_index_counting<R: Rng + ?Sized>(
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
 ) -> (HNSWIndex, usize) {
     let (progress_view, progress) = new_progress_tracker();
-    let full_scan_threshold_kb = THRESHOLD_POINTS * DIM * size_of::<f32>() / 1024;
-    let hnsw_config = HnswConfig {
-        m: 0,
-        ef_construct: Some(64),
-        full_scan_threshold: full_scan_threshold_kb,
-        max_indexing_threads: 1,
-        payload_m: Some(PAYLOAD_M),
-        ..Default::default()
-    };
     let index = HNSWIndex::build(
-        HnswIndexOpenArgs {
-            path,
-            id_tracker: segment.id_tracker.clone(),
-            vector_storage: segment.vector_data[DEFAULT_VECTOR_NAME]
-                .vector_storage
-                .clone(),
-            quantized_vectors: Default::default(),
-            payload_index: Arc::clone(&segment.payload_index),
-            hnsw_config,
-        },
+        open_args(path, segment),
         VectorIndexBuildArgs {
             permit: &mut ResourcePermit::dummy(1),
             old_indices,
@@ -281,6 +295,36 @@ fn test_field_over_budget_gets_a_main_graph() {
         let filtered = recall(&index, &mut rng, Some(&tag_filter(tag)));
         assert!(filtered >= 0.9, "recall {filtered:.3} with tag {tag}");
     }
+
+    // Opened again with `m = 0`, the graph is searched as it was built
+    drop(index);
+    let index = HNSWIndex::open(open_args(&hnsw_path, &segment)).unwrap();
+    let unfiltered = recall(&index, &mut rng, None);
+    assert!(unfiltered >= 0.9, "unfiltered recall {unfiltered:.3}");
+    let filtered = recall(&index, &mut rng, Some(&tag_filter(left_out)));
+    assert!(filtered >= 0.9, "recall {filtered:.3} with tag {left_out}");
+}
+
+/// Every field is checked against the budget, not only the first one: here the first field
+/// has one value per point, and the tags after it are over budget.
+#[test]
+fn test_second_field_over_budget_gets_a_main_graph() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("second_field").tempdir().unwrap();
+
+    let vectors = vectors(&mut rng);
+    let (segment, _) = make_segment(&dir.path().join("segment"), &vectors, OVER_BUDGET);
+    segment
+        .payload_index
+        .borrow_mut()
+        .set_indexed(&JsonPath::new(GROUP_KEY), PayloadSchemaType::Keyword)
+        .unwrap();
+    let hnsw_path = dir.path().join("hnsw");
+    let index = build_index(&mut rng, &hnsw_path, &segment, &[]);
+
+    assert_eq!(saved_config(&hnsw_path).m, PAYLOAD_M);
+    assert_eq!(linked_untagged_points(&index), POINTS / UNTAGGED_EVERY);
 }
 
 /// A field within its budget: the build stays without a main graph, as asked. Points in no
@@ -334,35 +378,54 @@ fn test_graph_with_added_main_graph_is_healed() {
     assert_ne!(levels(&fresh), old_levels);
 }
 
+/// The graph of `old_segment`, and the one built of `segment` with it as the old graph.
+fn build_after(
+    rng: &mut StdRng,
+    dir: &Path,
+    old_segment: &Segment,
+    segment: &Segment,
+) -> (HNSWIndex, HNSWIndex) {
+    let old = build_index(rng, &dir.join("hnsw_old"), old_segment, &[]);
+    let old = Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(old)));
+    let index = build_index(rng, &dir.join("hnsw"), segment, std::slice::from_ref(&old));
+    let old = Arc::into_inner(old).unwrap().into_inner();
+    let VectorIndexEnum::Hnsw(old) = old else {
+        unreachable!("the old index is an HNSW index");
+    };
+    (old, index)
+}
+
 /// An old graph built on the other side of the budget is not reused: one has a main graph,
-/// and the other must not. A build that reused it would keep the levels of its points.
+/// and the other must not. A build that reuses an old graph keeps the levels of its points,
+/// as it does on the same side of the budget.
 #[test]
 fn test_old_graph_is_not_reused_across_the_budget() {
     let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(42);
     let dir = Builder::new().prefix("across_budget").tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
 
     let vectors = vectors(&mut rng);
-    let (over, _) = make_segment(&dir.path().join("segment_over"), &vectors, OVER_BUDGET);
-    let (within, _) = make_segment(&dir.path().join("segment_within"), &vectors, WITHIN_BUDGET);
+    let (over, _) = make_segment(&path("segment_over"), &vectors, OVER_BUDGET);
+    let (over_too, _) = make_segment(&path("segment_over_too"), &vectors, OVER_BUDGET);
+    let (within, _) = make_segment(&path("segment_within"), &vectors, WITHIN_BUDGET);
+    let (within_too, _) = make_segment(&path("segment_within_too"), &vectors, WITHIN_BUDGET);
+
+    // The same side of the budget, in another segment of the same points: reused
+    let (old, index) = build_after(&mut rng, &path("over_over"), &over, &over_too);
+    assert_eq!(tagged_levels(&index), tagged_levels(&old));
+    let (old, index) = build_after(&mut rng, &path("within_within"), &within, &within_too);
+    assert_eq!(tagged_levels(&index), tagged_levels(&old));
 
     // Within the budget, then over it: the main graph is built from scratch
-    let old = build_index(&mut rng, &dir.path().join("hnsw_within"), &within, &[]);
-    let old_levels = tagged_levels(&old);
-    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(old)))];
-    let path = dir.path().join("hnsw_within_then_over");
-    let index = build_index(&mut rng, &path, &over, &old_indices);
-    assert_eq!(saved_config(&path).m, PAYLOAD_M);
+    let (old, index) = build_after(&mut rng, &path("within_over"), &within, &over);
+    assert_eq!(saved_config(&path("within_over").join("hnsw")).m, PAYLOAD_M);
     assert_eq!(linked_untagged_points(&index), POINTS / UNTAGGED_EVERY);
-    assert_ne!(tagged_levels(&index), old_levels);
+    assert_ne!(tagged_levels(&index), tagged_levels(&old));
 
     // Over the budget, then within it: no link of the old main graph is kept
-    let old = build_index(&mut rng, &dir.path().join("hnsw_over"), &over, &[]);
-    let old_levels = tagged_levels(&old);
-    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(old)))];
-    let path = dir.path().join("hnsw_over_then_within");
-    let index = build_index(&mut rng, &path, &within, &old_indices);
-    assert_eq!(saved_config(&path).m, 0);
+    let (old, index) = build_after(&mut rng, &path("over_within"), &over, &within);
+    assert_eq!(saved_config(&path("over_within").join("hnsw")).m, 0);
     assert_eq!(linked_untagged_points(&index), 0);
-    assert_ne!(tagged_levels(&index), old_levels);
+    assert_ne!(tagged_levels(&index), tagged_levels(&old));
 }
