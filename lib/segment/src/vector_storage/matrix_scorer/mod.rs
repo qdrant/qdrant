@@ -22,6 +22,8 @@ pub use pairwise::{Cols as MatrixCols, TopK as MatrixTopK};
 use quantization::encoded_vectors_binary::BinaryOperands;
 use quantization::encoded_vectors_u8::ScalarOperands;
 use quantization::turboquant::matrix::{TurboMatrixOperands, TurboSource};
+#[cfg(feature = "gpu")]
+use quantization::turboquant::rows::TurboRows;
 
 use self::dense_operands::{DenseOperands, MatrixElement};
 pub use self::job::MatrixJob;
@@ -209,6 +211,22 @@ where
         TurboStorageSource(storage),
         invert_score(storage.distance()),
     ))
+}
+
+/// The vectors of a TurboQuant datatype storage as rows for a scorer that multiplies them
+/// itself, scoring as its matrix scorer does. `None` where [`TurboRows::new`] has none.
+#[cfg(feature = "gpu")]
+pub(crate) fn turbo_storage_rows<S>(
+    storage: &S,
+) -> Option<TurboRows<'_, impl TurboSource<Error = OperationError> + '_>>
+where
+    S: TurboScoring + Sync,
+{
+    TurboRows::new(
+        storage.quantizer(),
+        TurboStorageSource(storage),
+        invert_score(storage.distance()),
+    )
 }
 
 fn turbo_matrix_scorer<'a, S>(

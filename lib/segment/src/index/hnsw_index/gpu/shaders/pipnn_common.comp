@@ -2,7 +2,7 @@
 #define PIPNN_COMMON_HEADER
 
 // Shared declarations of the GPU PiPNN kernels (pipnn_gather.comp, pipnn_tile.comp,
-// pipnn_merge.comp, pipnn_prune.comp), compiled by `gpu/pipnn/kernels.rs` and
+// pipnn_tile_coop.comp, pipnn_merge.comp, pipnn_prune.comp), compiled by `gpu/pipnn/kernels.rs` and
 // `gpu/pipnn/prune_kernels.rs`.
 //
 // A launch scores a batch of jobs. The gather copies the vectors of the launch into a dense
@@ -12,25 +12,94 @@
 // column positions within the job's columns, best first, ties to the lower position, NaN never,
 // NO_PICK in the slots left over.
 //
-// With PIPNN_PRUNE defined, a launch prunes a batch of points instead: the gather copies their
-// candidates into the slab, point after point, and the prune kernel picks each point's links.
-// Its parameters differ, and it has no jobs.
+// With PIPNN_PRUNE defined, a launch prunes a batch of points instead: the prune kernel reads
+// each point's candidates from the vector buffers and picks its links. Its parameters differ,
+// and it has no jobs.
 //
-// Defines: WORKGROUP, PADDED_DIM, STAGE_FLOATS, ROWS_PER_BUFFER, NO_PICK, one of METRIC_DOT /
-// METRIC_COSINE_INV_NORMS / METRIC_EUCLID, SCORE_OFFSET, and the binding of every buffer
+// Defines: WORKGROUP, PADDED_DIM, STAGE_FLOATS, ROWS_PER_BUFFER, NO_PICK, ELEM_BITS and
+// CODE_BITS for rows of code bits, ELEM_BYTES for rows of bytes (see below), how two rows
+// score (see `combine`), and the binding of every buffer
 // (BINDING_*); TR, TC, KTOP, SHARED_WORDS, JOB_WORDS for the scoring kernels; PIPNN_PRUNE,
 // SLOTS, SHARED_WORDS for the prune.
 
 #extension GL_EXT_control_flow_attributes : enable
 
-// vec4 per slab or vector row
-const uint ROW_VEC4S = PADDED_DIM / 4;
+// Vectors are rows of PADDED_DIM elements, in the vector buffers and in the slab, read in
+// pieces of 8 bytes, a uvec2 each. The elements are half floats, four to a piece, with
+// ELEM_BITS 32-bit words of code bits, two to a piece, or with ELEM_BYTES code bytes, eight
+// to a piece. The kernels stage a row STAGE_FLOATS elements at a time, an element per 32-bit
+// word of shared memory.
+//
+// With ELEM_BITS the rows are binary codes of CODE_BITS bits, zero-padded, and the "dot
+// product" of two rows is that of their bits as signs, +1 for a set bit and -1 for a clear
+// one: CODE_BITS - 2 * (differing bits), exact in a float below 2^24 bits.
+//
+// With ELEM_BYTES the rows are signed bytes, one per dimension, zero-padded. The kernels
+// stage the bytes as floats and multiply them as they multiply floats, but add the slices of
+// a dot product as integers, so it is exact below 2^16 dimensions and rounded to a float
+// once.
+#if defined(ELEM_BITS) && defined(ELEM_BYTES)
+#error "rows are code bits or code bytes"
+#endif
+#if defined(ELEM_BITS)
+const uint PIECE_ELEMS = 2;
+#elif defined(ELEM_BYTES)
+const uint PIECE_ELEMS = 8;
+#else
+const uint PIECE_ELEMS = 4;
+#endif
+const uint ROW_PIECES = PADDED_DIM / PIECE_ELEMS;
+
+// The four floats of a piece. Exact: every half float is a float.
+vec4 unpack_piece(uvec2 piece) {
+    return vec4(unpackHalf2x16(piece.x), unpackHalf2x16(piece.y));
+}
+
+// The four signed bytes of a word as floats.
+vec4 unpack_bytes(uint word) {
+    return vec4((ivec4(int(word)) << ivec4(24, 16, 8, 0)) >> 24);
+}
+
+// Stages the elements of `piece` (zeros unless `ok`) into the shared words `sm`: element e of
+// the piece at `sm[base + (lq * PIECE_ELEMS + e) * stride + lr]`, floats as their bits.
+#if defined(ELEM_BITS)
+#define STAGE_PIECE(base, stride, lq, lr, ok, piece)                      \
+    {                                                                     \
+        uvec2 stage_w = (ok) ? (piece) : uvec2(0);                        \
+        sm[(base) + ((lq) * 2 + 0) * (stride) + (lr)] = stage_w.x;        \
+        sm[(base) + ((lq) * 2 + 1) * (stride) + (lr)] = stage_w.y;        \
+    }
+#elif defined(ELEM_BYTES)
+#define STAGE_PIECE(base, stride, lq, lr, ok, piece)                                   \
+    {                                                                                  \
+        uvec2 stage_p = (ok) ? (piece) : uvec2(0);                                     \
+        uvec4 stage_lo = floatBitsToUint(unpack_bytes(stage_p.x));                     \
+        uvec4 stage_hi = floatBitsToUint(unpack_bytes(stage_p.y));                     \
+        sm[(base) + ((lq) * 8 + 0) * (stride) + (lr)] = stage_lo.x;                    \
+        sm[(base) + ((lq) * 8 + 1) * (stride) + (lr)] = stage_lo.y;                    \
+        sm[(base) + ((lq) * 8 + 2) * (stride) + (lr)] = stage_lo.z;                    \
+        sm[(base) + ((lq) * 8 + 3) * (stride) + (lr)] = stage_lo.w;                    \
+        sm[(base) + ((lq) * 8 + 4) * (stride) + (lr)] = stage_hi.x;                    \
+        sm[(base) + ((lq) * 8 + 5) * (stride) + (lr)] = stage_hi.y;                    \
+        sm[(base) + ((lq) * 8 + 6) * (stride) + (lr)] = stage_hi.z;                    \
+        sm[(base) + ((lq) * 8 + 7) * (stride) + (lr)] = stage_hi.w;                    \
+    }
+#else
+#define STAGE_PIECE(base, stride, lq, lr, ok, piece)                                   \
+    {                                                                                  \
+        uvec4 stage_w = floatBitsToUint((ok) ? unpack_piece(piece) : vec4(0.0));       \
+        sm[(base) + ((lq) * 4 + 0) * (stride) + (lr)] = stage_w.x;                     \
+        sm[(base) + ((lq) * 4 + 1) * (stride) + (lr)] = stage_w.y;                     \
+        sm[(base) + ((lq) * 4 + 2) * (stride) + (lr)] = stage_w.z;                     \
+        sm[(base) + ((lq) * 4 + 3) * (stride) + (lr)] = stage_w.w;                     \
+    }
+#endif
 
 #ifdef PIPNN_PRUNE
 
 layout(set = 0, binding = BINDING_PARAMS) readonly restrict buffer Params {
-    // Rows the gather copies into the slab: the candidates of the batch's points
-    uint slabRows;
+    // Candidates of the batch's points
+    uint candidates;
     // Points of the batch
     uint points;
     // Most links per point
@@ -97,17 +166,74 @@ bool is_nan_bits(uint score) {
     return (score & 0x7fffffffu) > 0x7f800000u;
 }
 
-// The pair score of a dot product, as the CPU combines it (`F32ScoreForm::score`), in its
-// operation order.
-float combine(float dot, float value_a, float value_b) {
-#if defined(METRIC_DOT)
+// The pair score of two rows from what the kernels compute of the pair (`dot`: the dot product
+// of their half floats or of their bytes, or CODE_BITS - 2 * differing bits) and the values of
+// each row, as the CPU combines them, in its operation order. One of:
+// - METRIC_DOT / METRIC_COSINE_INV_NORMS / METRIC_EUCLID, with SCORE_OFFSET
+//   (`F32ScoreForm::score`): the value of a row is `x`.
+// - SCORE_SCALAR, with CODE_MULTIPLIER and CODE_SHIFT (`EncodedVectorsU8::score_internal`):
+//   the value of a row is the offset of its code, `x`.
+// - SCORE_TURBO (`TurboRowScore::score`): the values of a row are its scale `x`, its squared
+//   length `y`, and its correction `z`. With one of TURBO_SIGNS (TURBO_CENTROID_SQ),
+//   TURBO_ANGULAR (TURBO_DIM, and the table TURBO_COS_BITS of pipnn_turbo.comp), TURBO_SCALED
+//   (a divisor), TURBO_SUM, TURBO_CORRECTED (a divisor, TURBO_MM), and optionally TURBO_L2
+//   and TURBO_INVERT. A divisor is TURBO_RCP, its reciprocal as a double, which gives the
+//   correctly rounded quotient, or TURBO_DIV on a device without doubles.
+#ifdef TURBO_ANGULAR
+// Generated by `kernels.rs`: `const uint TURBO_COS_BITS[]`, the bits of the cosine by the
+// number of differing bits
+#include "pipnn_turbo.comp"
+#endif
+
+#if defined(TURBO_RCP)
+float turbo_quotient(float sum) {
+    precise double quotient = double(sum) * TURBO_RCP;
+    return float(quotient);
+}
+#elif defined(TURBO_DIV)
+float turbo_quotient(float sum) {
+    precise float quotient = sum / TURBO_DIV;
+    return quotient;
+}
+#endif
+
+float combine(float dot, vec4 value_a, vec4 value_b) {
+#if defined(SCORE_TURBO)
+#if defined(TURBO_SIGNS)
+    precise float raw = TURBO_CENTROID_SQ * dot;
+#elif defined(TURBO_ANGULAR)
+    // Exact: both are integers
+    uint differing = uint((float(CODE_BITS) - dot) * 0.5);
+    float cos = uintBitsToFloat(TURBO_COS_BITS[differing]);
+    precise float raw = value_a.z * value_b.z * cos + TURBO_DIM
+        - 0.5 * (value_a.z * value_a.z + value_b.z * value_b.z);
+#elif defined(TURBO_SCALED)
+    precise float raw = turbo_quotient(dot);
+#elif defined(TURBO_SUM)
+    precise float raw = dot;
+#elif defined(TURBO_CORRECTED)
+    precise float raw = turbo_quotient(dot) + value_a.z + value_b.z - TURBO_MM;
+#else
+#error "no TurboQuant centroid dot defined"
+#endif
+#ifdef TURBO_L2
+    precise float score = value_a.y + value_b.y - 2.0 * value_a.x * value_b.x * raw;
+#else
+    precise float score = raw * value_a.x * value_b.x;
+#endif
+#ifdef TURBO_INVERT
+    score = -score;
+#endif
+#elif defined(SCORE_SCALAR)
+    precise float score = CODE_MULTIPLIER * dot + (value_a.x - CODE_SHIFT) + value_b.x;
+#elif defined(METRIC_DOT)
     precise float score = dot + SCORE_OFFSET;
 #elif defined(METRIC_COSINE_INV_NORMS)
-    precise float score = dot * value_a * value_b;
+    precise float score = dot * value_a.x * value_b.x;
 #elif defined(METRIC_EUCLID)
-    precise float score = 2.0 * dot - value_a - value_b;
+    precise float score = 2.0 * dot - value_a.x - value_b.x;
 #else
-#error "no metric defined"
+#error "no score defined"
 #endif
     return score;
 }

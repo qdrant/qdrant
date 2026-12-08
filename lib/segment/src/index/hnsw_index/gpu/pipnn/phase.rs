@@ -291,7 +291,7 @@ impl<'c, 'j> Call<'c, 'j> {
                 MatrixCols::Rows => rows.len(),
                 MatrixCols::Other(cols) => cols.len(),
             };
-            if !picks.cols_below(part.first_row, part.rows.len(), k, cols) {
+            if !picks.cols_below(part.first_row, part.rows.len(), k, cols)? {
                 return Err(OperationError::service_error(format!(
                     "GPU PiPNN: a pick of a job of {cols} columns is outside them",
                 )));
@@ -313,18 +313,21 @@ impl<'c, 'j> Call<'c, 'j> {
             .try_for_each(|part| {
                 let _scope = ambient::unmeasured_guard(reason("Internal operation"));
                 let MatrixJob { rows, cols: _, k } = self.jobs[part.job];
-                let raw = picks.raw(part.first_row, part.rows.len());
-                let complete = match self.cut[part.job].as_deref() {
-                    None => {
-                        let mut job_picks = MatrixPicks::new(k, rows.len());
-                        job_picks.fill_raw(0, &raw);
-                        Some(job_picks)
-                    }
-                    Some(cut) => {
-                        cut.fill(k, part.rows.start, &raw);
-                        cut.done(part.rows.len())
-                    }
-                };
+                // Copied out of the launch's buffers, which stay locked only for the copy
+                let complete =
+                    picks.with_raw(part.first_row, part.rows.len(), |raw| {
+                        match self.cut[part.job].as_deref() {
+                            None => {
+                                let mut job_picks = MatrixPicks::new(k, rows.len());
+                                job_picks.fill_raw(0, &raw);
+                                Some(job_picks)
+                            }
+                            Some(cut) => {
+                                cut.fill(k, part.rows.start, &raw);
+                                cut.done(part.rows.len())
+                            }
+                        }
+                    })?;
                 match complete {
                     Some(job_picks) => {
                         (self.scored)(part.job, rows.len());
@@ -396,9 +399,9 @@ mod tests {
     use crate::index::hnsw_index::gpu::pipnn::matrix::GpuMatrix;
     use crate::index::hnsw_index::gpu::pipnn::stats::GpuStats;
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        assert_rows_match, test_device, tolerance, unlimited,
+        assert_rows_match, stored, test_device, tolerance, unlimited,
     };
-    use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VramLimits};
+    use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VALUE_BYTES, VramLimits};
     use crate::index::hnsw_index::pipnn::vectors::{F32ScoreForm, IndexBuildVectors};
     use crate::types::Distance;
     use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
@@ -509,7 +512,11 @@ mod tests {
             let mut rng = StdRng::seed_from_u64(37);
             let mut storage = new_volatile_dense_vector_storage(DIM, Distance::Euclid);
             let vectors: Vec<Vec<f32>> = (0..POINTS)
-                .map(|_| (0..DIM).map(|_| rng.sample(StandardNormal)).collect())
+                .map(|_| {
+                    (0..DIM)
+                        .map(|_| stored(rng.sample(StandardNormal)))
+                        .collect()
+                })
                 .collect();
             for (id, vector) in vectors.iter().enumerate() {
                 storage
@@ -550,7 +557,8 @@ mod tests {
             )
             .unwrap()
             .expect("the vectors fit");
-            let tile = Tile::for_device(vectors.device()).expect("the test device has a tile");
+            let tile = Tile::for_device(vectors.device(), vectors.format())
+                .expect("the test device has a tile");
             GpuMatrix::new(Arc::new(vectors), tile, self.cpu_scorer())
         }
 
@@ -890,11 +898,15 @@ mod tests {
         let jobs = random_jobs(&mut StdRng::seed_from_u64(6), 60);
         let cpu = cpu_picks(&fixture, &jobs);
         // A working budget a byte short of a launch of the largest leaf
-        let tile = Tile::for_device(&test_device()).expect("the test device has a tile");
+        let tile = Tile::for_device(
+            &test_device(),
+            super::super::rows::RowFormat::Halves { dim: DIM },
+        )
+        .expect("the test device has a tile");
         let row_bytes = GpuBuildVectors::row_bytes_of_dim(DIM);
         let largest_leaf = jobs[LARGEST_ROWS_JOB].rows.len();
         let budget = LaunchCapacity::rows_job_bytes(row_bytes, tile, PHASE_K, largest_leaf) - 1;
-        let vectors_bytes = (POINTS * (row_bytes + size_of::<f32>())) as u64;
+        let vectors_bytes = (POINTS * (row_bytes + VALUE_BYTES)) as u64;
         let limits = VramLimits {
             share_bytes: vectors_bytes + budget,
             ..unlimited()

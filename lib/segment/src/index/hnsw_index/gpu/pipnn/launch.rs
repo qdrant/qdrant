@@ -8,6 +8,8 @@
 use std::sync::Arc;
 
 use common::types::PointOffsetType;
+use parking_lot::Mutex;
+use zerocopy::FromBytes as _;
 
 use super::capacity::LaunchCapacity;
 use super::kernels::{Binding, Kernels, WORKGROUP};
@@ -23,40 +25,101 @@ pub(crate) struct LaunchJob<'a> {
     pub cols: MatrixCols<'a>,
 }
 
+/// The host-visible buffers one launch's picks are copied into.
+struct ResultHost {
+    cols: Arc<gpu::Buffer>,
+    scores: Arc<gpu::Buffer>,
+}
+
+/// The result buffers no launch's picks hold: a launch takes one, its picks give it back.
+type ResultHosts = Arc<Mutex<Vec<ResultHost>>>;
+
 /// Picks of every row of a launch, job after job, `k` slots per row, `NO_PICK` padded,
 /// columns as positions within the job's columns.
-#[derive(Debug)]
+///
+/// Read where the launch copied them, in host-visible buffers of their own: the next launch
+/// copies into others, so a launch's picks stay readable while the next one runs. Dropping the
+/// picks gives the buffers back to the launcher.
 pub(crate) struct LaunchPicks {
     k: usize,
-    cols: Vec<u32>,
-    scores: Vec<f32>,
+    /// `Some` until dropped.
+    host: Option<ResultHost>,
+    hosts: ResultHosts,
+    /// Tests only: see [`Self::break_first_pick`].
+    #[cfg(test)]
+    broken_first_pick: bool,
+}
+
+impl Drop for LaunchPicks {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            self.hosts.lock().push(host);
+        }
+    }
 }
 
 impl LaunchPicks {
-    /// Rows `first_row..first_row + rows` of the launch.
-    pub fn raw(&self, first_row: usize, rows: usize) -> RawPicks<'_> {
-        let slots = first_row * self.k..(first_row + rows) * self.k;
-        RawPicks::new(rows, self.k, &self.cols[slots.clone()], &self.scores[slots])
+    /// Gives `f` rows `first_row..first_row + rows` of the launch, read in place. The buffers
+    /// are locked while `f` runs.
+    pub fn with_raw<R>(
+        &self,
+        first_row: usize,
+        rows: usize,
+        f: impl FnOnce(RawPicks<'_>) -> R,
+    ) -> OperationResult<R> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| OperationError::service_error("GPU PiPNN: picks without buffers"))?;
+        let word = size_of::<u32>();
+        let bytes = first_row * self.k * word..(first_row + rows) * self.k * word;
+        let misaligned = || OperationError::service_error("GPU PiPNN: misaligned picks");
+        let k = self.k;
+        host.cols.read(bytes.clone(), |cols| {
+            let cols = <[u32]>::ref_from_bytes(cols).map_err(|_| misaligned())?;
+            host.scores.read(bytes, |scores| {
+                let scores = <[f32]>::ref_from_bytes(scores).map_err(|_| misaligned())?;
+                Ok(f(RawPicks::new(rows, k, cols, scores)))
+            })?
+        })?
     }
 
     /// Whether the picks of rows `first_row..first_row + rows` that a job of `k` reads (the
     /// first `k` slots of each row, up to the first `NO_PICK`) are all below `cols`.
-    #[must_use]
-    pub fn cols_below(&self, first_row: usize, rows: usize, k: usize, cols: usize) -> bool {
-        let slots = &self.cols[first_row * self.k..(first_row + rows) * self.k];
-        slots.chunks_exact(self.k).all(|row| {
-            row.iter()
-                .take(k)
-                .take_while(|&&col| col != NO_PICK)
-                .all(|&col| (col as usize) < cols)
-        })
+    pub fn cols_below(
+        &self,
+        first_row: usize,
+        rows: usize,
+        k: usize,
+        cols: usize,
+    ) -> OperationResult<bool> {
+        #[cfg(test)]
+        if self.broken_first_pick && first_row == 0 && rows > 0 {
+            return Ok(false);
+        }
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| OperationError::service_error("GPU PiPNN: picks without buffers"))?;
+        let word = size_of::<u32>();
+        let bytes = first_row * self.k * word..(first_row + rows) * self.k * word;
+        host.cols.read(bytes, |slots| {
+            let slots = <[u32]>::ref_from_bytes(slots)
+                .map_err(|_| OperationError::service_error("GPU PiPNN: misaligned picks"))?;
+            Ok(slots.chunks_exact(self.k).all(|row| {
+                row.iter()
+                    .take(k)
+                    .take_while(|&&col| col != NO_PICK)
+                    .all(|&col| (col as usize) < cols)
+            }))
+        })?
     }
 
-    /// Tests only: makes the first pick of the launch a column no job has, as a misbehaving
-    /// driver might.
+    /// Tests only: the first pick of the launch counts as a column no job has, as a
+    /// misbehaving driver might write.
     #[cfg(test)]
     pub fn break_first_pick(&mut self) {
-        self.cols[0] = NO_PICK - 1;
+        self.broken_first_pick = true;
     }
 }
 
@@ -67,6 +130,8 @@ pub(crate) struct Launcher {
     context: gpu::Context,
     /// The buffers of the launches so far, `None` before the first.
     buffers: Option<LaunchBuffers>,
+    /// Host-visible result buffers that no picks hold.
+    result_hosts: ResultHosts,
     /// Most workgroups along x of a dispatch: maxComputeWorkGroupCount[0], or less in tests.
     max_dispatch_width: usize,
     /// Tests only: how many times the launch buffers were allocated or reallocated.
@@ -82,6 +147,7 @@ impl Launcher {
             kernels,
             context,
             buffers: None,
+            result_hosts: ResultHosts::default(),
             max_dispatch_width: usize::MAX,
             #[cfg(test)]
             allocations: 0,
@@ -120,15 +186,55 @@ impl Launcher {
                 .max(1),
         };
 
+        // Of the size of the device's result buffers, so that the launches of a call, which
+        // share them, share the host's too. Smaller ones are of launches before a growth.
+        let result_bytes = buffers.device(Binding::ResultCols).size();
+        let free = {
+            let mut hosts = self.result_hosts.lock();
+            hosts.retain(|host| host.cols.size() == result_bytes);
+            hosts.pop()
+        };
+        let host = match free {
+            Some(host) => host,
+            None => {
+                let new = |name: &str| {
+                    gpu::Buffer::new(
+                        self.vectors.device().clone(),
+                        name,
+                        gpu::BufferType::GpuToCpu,
+                        result_bytes,
+                    )
+                };
+                ResultHost {
+                    cols: new("PiPNN launch ResultCols download")?,
+                    scores: new("PiPNN launch ResultScores download")?,
+                }
+            }
+        };
+        // From here on the picks own the buffers, and give them back when dropped.
+        let picks = LaunchPicks {
+            k,
+            host: Some(host),
+            hosts: self.result_hosts.clone(),
+            #[cfg(test)]
+            broken_first_pick: false,
+        };
+        let Some(host) = &picks.host else {
+            return Err(OperationError::service_error(
+                "GPU PiPNN: picks without buffers",
+            ));
+        };
+
         buffers.upload(&mut self.context, &data)?;
         buffers.score(
             &mut self.context,
             &self.kernels,
             &counts,
-            self.vectors.row_bytes(),
+            self.vectors.row_pieces(),
+            host,
             dispatch,
         )?;
-        buffers.download(&counts, k)
+        Ok(picks)
     }
 
     /// Tests only: dispatches wider than `groups` workgroups go into two dimensions.
@@ -249,9 +355,8 @@ impl Launcher {
         let host = match HostMirror::of(binding) {
             HostMirror::None => None,
             HostMirror::Upload => Some(new(format!("{name} upload"), gpu::BufferType::CpuToGpu)?),
-            HostMirror::Download => {
-                Some(new(format!("{name} download"), gpu::BufferType::GpuToCpu)?)
-            }
+            // Each launch's picks hold their own, see `ResultHost`
+            HostMirror::Download => None,
         };
         Ok((device, host))
     }
@@ -310,13 +415,14 @@ impl LaunchBuffers {
         context: &mut gpu::Context,
         kernels: &Kernels,
         counts: &LaunchCounts,
-        row_bytes: usize,
+        row_pieces: usize,
+        result: &ResultHost,
         dispatch: Dispatch,
     ) -> OperationResult<()> {
         let set = std::slice::from_ref(&self.descriptor_set);
-        let slab_vec4s = counts.slab_rows * (row_bytes / size_of::<[f32; 4]>());
+        let slab_pieces = counts.slab_rows * row_pieces;
         context.bind_pipeline(kernels.gather_pipeline().clone(), set)?;
-        dispatch.groups(context, slab_vec4s.div_ceil(WORKGROUP))?;
+        dispatch.groups(context, slab_pieces.div_ceil(WORKGROUP))?;
         context.barrier_buffers(&[
             self.device(Binding::Slab).clone(),
             self.device(Binding::SlabValues).clone(),
@@ -332,10 +438,13 @@ impl LaunchBuffers {
         let results = [Binding::ResultScores, Binding::ResultCols];
         context.barrier_buffers(&results.map(|binding| self.device(binding).clone()))?;
         let result_bytes = counts.result_rows * kernels.k() * size_of::<u32>();
-        for binding in results {
+        for (binding, host) in [
+            (Binding::ResultScores, &result.scores),
+            (Binding::ResultCols, &result.cols),
+        ] {
             context.copy_gpu_buffer(
                 self.device(binding).clone(),
-                self.host(binding)?.clone(),
+                host.clone(),
                 0,
                 0,
                 result_bytes,
@@ -344,15 +453,6 @@ impl LaunchBuffers {
         context.run()?;
         context.wait_finish(GPU_TIMEOUT)?;
         Ok(())
-    }
-
-    fn download(&self, counts: &LaunchCounts, k: usize) -> OperationResult<LaunchPicks> {
-        let slots = counts.result_rows * k;
-        Ok(LaunchPicks {
-            k,
-            cols: self.host(Binding::ResultCols)?.download_vec(0, slots)?,
-            scores: self.host(Binding::ResultScores)?.download_vec(0, slots)?,
-        })
     }
 }
 
@@ -393,13 +493,12 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::index::hnsw_index::gpu::pipnn::kernels::{Kernels, Tile};
+    use crate::index::hnsw_index::gpu::pipnn::kernels::{Kernels, Multiply, Tile, TileSize};
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
-        assert_rows_match, tolerance, unlimited, vectors_from_rows,
+        TestRows, assert_rows_match, stored, tolerance, unlimited, vectors_from_rows,
+        vectors_from_test_rows,
     };
-    use crate::index::hnsw_index::gpu::pipnn::vectors::{
-        GpuBuildVectors, STAGE_FLOATS, VramLimits,
-    };
+    use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VramLimits};
     use crate::index::hnsw_index::pipnn::vectors::{F32Metric, F32ScoreForm};
     use crate::vector_storage::matrix_scorer::{MatrixCols, MatrixPicks};
 
@@ -414,6 +513,11 @@ mod tests {
     enum Data {
         /// ±1, standing in for binary quantization: integer dot products, exact in f32.
         PlusMinusOne,
+        /// ±1 uploaded as binary codes, as binary quantization is.
+        SignBits,
+        /// -128..=127 uploaded as scalar codes: integer dot products, exact in f32 at the
+        /// dims of the tests.
+        CodeBytes,
         /// Small non-negative integers, standing in for u8: exact dot products, and the
         /// same two products with the inverse norms on both sides, so exact scores.
         SmallIntegers,
@@ -427,9 +531,12 @@ mod tests {
                 .map(|_| {
                     (0..dim)
                         .map(|_| match self {
-                            Data::PlusMinusOne => (rng.random_range(0..2) * 2 - 1) as f32,
+                            Data::PlusMinusOne | Data::SignBits => {
+                                (rng.random_range(0..2) * 2 - 1) as f32
+                            }
+                            Data::CodeBytes => rng.random_range(-128..=127) as f32,
                             Data::SmallIntegers => rng.random_range(0..=15) as f32,
-                            Data::Normal => rng.sample(StandardNormal),
+                            Data::Normal => stored(rng.sample(StandardNormal)),
                         })
                         .collect()
                 })
@@ -440,8 +547,16 @@ mod tests {
         /// only scores within the tolerance.
         fn exact(self) -> bool {
             match self {
-                Data::PlusMinusOne | Data::SmallIntegers => true,
+                Data::PlusMinusOne | Data::SignBits | Data::CodeBytes | Data::SmallIntegers => true,
                 Data::Normal => false,
+            }
+        }
+
+        fn test_rows(self) -> TestRows {
+            match self {
+                Data::SignBits => TestRows::Bits,
+                Data::CodeBytes => TestRows::Bytes,
+                Data::PlusMinusOne | Data::SmallIntegers | Data::Normal => TestRows::Halves,
             }
         }
     }
@@ -514,8 +629,10 @@ mod tests {
     /// The tile a test compiles the kernels for.
     #[derive(Clone, Copy, Debug)]
     enum TestTile {
-        /// The device's pick, the largest that fits.
+        /// The device's pick: the largest that fits, on its matrix hardware if it has any.
         Device,
+        /// The largest that fits, multiplied staged: the CPU's order of additions.
+        Staged,
         /// The smallest, which fits every device that has a tile.
         Small,
     }
@@ -523,10 +640,14 @@ mod tests {
     /// Kernels for `tile` and `k`, and a launcher on `vectors`.
     fn launcher(vectors: GpuBuildVectors, tile: TestTile, k: usize) -> Launcher {
         let vectors = Arc::new(vectors);
-        let device_tile = Tile::for_device(vectors.device()).expect("the test device has a tile");
+        let device_tile = Tile::for_device(vectors.device(), vectors.format())
+            .expect("the test device has a tile");
         let tile = match tile {
             TestTile::Device => device_tile,
-            TestTile::Small => Tile::Rows64Cols64,
+            TestTile::Staged => {
+                Tile::staged_for_device(vectors.device()).expect("the test device has a tile")
+            }
+            TestTile::Small => Tile::staged(TileSize::Rows64Cols64),
         };
         let kernels = Arc::new(Kernels::new(&vectors, tile, k).unwrap());
         Launcher::new(vectors, kernels).unwrap()
@@ -549,7 +670,9 @@ mod tests {
         for (j, job) in jobs.iter().enumerate() {
             // Through `fill_raw`, which checks best first, ties to the lower column, no NaN.
             let mut job_picks = MatrixPicks::new(k, job.rows.len());
-            job_picks.fill_raw(0, &picks.raw(first_row, job.rows.len()));
+            picks
+                .with_raw(first_row, job.rows.len(), |raw| job_picks.fill_raw(0, &raw))
+                .unwrap();
             first_row += job.rows.len();
 
             let cols = cols_of(job);
@@ -580,7 +703,12 @@ mod tests {
                     |c| score(rows, &values, form, row, cols[c as usize]),
                     |score| tolerance(form, values[row as usize], max_col_value, score),
                 );
-                if data.exact() {
+                // The matrix hardware adds floats in its own order, and not always exactly.
+                let exact_sums = match (launcher.kernels.tile().multiply(), data.test_rows()) {
+                    (Multiply::Staged, _) | (Multiply::Cooperative(_), TestRows::Bytes) => true,
+                    (Multiply::Cooperative(_), TestRows::Halves | TestRows::Bits) => false,
+                };
+                if data.exact() && exact_sums {
                     assert_eq!(got_row, want_row, "job {j}, row {r}");
                 }
             }
@@ -617,6 +745,16 @@ mod tests {
     #[case::euclid_1(F32Metric::Euclid, Data::Normal, 1, 10, TestTile::Device)]
     #[case::euclid_37(F32Metric::Euclid, Data::Normal, 37, 16, TestTile::Device)]
     #[case::euclid_300(F32Metric::Euclid, Data::Normal, 300, 1, TestTile::Device)]
+    // Staged, whatever the device picks: exact on the integer data
+    #[case::dot_300_staged(F32Metric::Dot, Data::PlusMinusOne, 300, 10, TestTile::Staged)]
+    #[case::cosine_37_staged(
+        F32Metric::CosineInvNorms,
+        Data::SmallIntegers,
+        37,
+        4,
+        TestTile::Staged
+    )]
+    #[case::euclid_300_staged(F32Metric::Euclid, Data::Normal, 300, 16, TestTile::Staged)]
     // The 64 x 64 tile (4 invocations per row in its scan), whatever the device picks
     #[case::dot_37_small_tile(F32Metric::Dot, Data::PlusMinusOne, 37, 16, TestTile::Small)]
     #[case::cosine_300_small_tile(
@@ -627,6 +765,23 @@ mod tests {
         TestTile::Small
     )]
     #[case::euclid_1_small_tile(F32Metric::Euclid, Data::Normal, 1, 4, TestTile::Small)]
+    // Binary codes: less than a word, padding within a word, and more than one stage
+    #[case::bits_1(F32Metric::Dot, Data::SignBits, 1, 10, TestTile::Device)]
+    #[case::bits_37(F32Metric::Dot, Data::SignBits, 37, 16, TestTile::Device)]
+    #[case::bits_300(F32Metric::Dot, Data::SignBits, 300, 1, TestTile::Device)]
+    #[case::bits_1100(F32Metric::Dot, Data::SignBits, 1100, 10, TestTile::Device)]
+    #[case::bits_600_small_tile(F32Metric::Dot, Data::SignBits, 600, 4, TestTile::Small)]
+    #[case::bytes_1(F32Metric::Dot, Data::CodeBytes, 1, 10, TestTile::Device)]
+    #[case::bytes_37(F32Metric::Dot, Data::CodeBytes, 37, 16, TestTile::Device)]
+    #[case::bytes_300(F32Metric::Dot, Data::CodeBytes, 300, 1, TestTile::Device)]
+    #[case::bytes_euclid_300(F32Metric::Euclid, Data::CodeBytes, 300, 10, TestTile::Device)]
+    #[case::bytes_euclid_100_small_tile(
+        F32Metric::Euclid,
+        Data::CodeBytes,
+        100,
+        4,
+        TestTile::Small
+    )]
     fn launch_matches_brute_force(
         #[case] metric: F32Metric,
         #[case] data: Data,
@@ -637,7 +792,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(dim as u64 * 100 + k as u64);
         let rows_by_id = data.rows(STORED, dim, &mut rng);
         let form = form(metric);
-        let mut launcher = launcher(vectors_from_rows(&rows_by_id, form, unlimited()), tile, k);
+        let vectors = vectors_from_test_rows(data.test_rows(), &rows_by_id, form, unlimited());
+        let mut launcher = launcher(vectors, tile, k);
 
         let leaves: Vec<Vec<PointOffsetType>> = [1, 2, 63, 64, 65, 130, 1024]
             .into_iter()
@@ -741,7 +897,7 @@ mod tests {
         let dim = 20;
         let rows = Data::Normal.rows(12, dim, &mut rng);
         let form = form(F32Metric::Euclid);
-        let row_bytes = dim.next_multiple_of(STAGE_FLOATS) * size_of::<f32>();
+        let row_bytes = GpuBuildVectors::row_bytes_of_dim(dim);
         let limits = VramLimits {
             max_buffer_bytes: 3 * row_bytes as u64 + 1,
             ..unlimited()
@@ -749,7 +905,8 @@ mod tests {
         let vectors = vectors_from_rows(&rows, form, limits);
         assert_eq!(vectors.rows_per_buffer(), 3);
         let k = 2;
-        let mut launcher = launcher(vectors, TestTile::Device, k);
+        // Staged: the cooperative kernel pads the slab past these buffers.
+        let mut launcher = launcher(vectors, TestTile::Staged, k);
 
         // A launch's buffers are as limited: its slab holds 3 rows.
         for leaf in [[2, 3, 4], [5, 6, 9], [0, 8, 11]] {

@@ -5,6 +5,10 @@
 //! gives the vectors as matrix scores ([`IndexBuildVectors::matrix_scorer`]), as f32
 //! ([`IndexBuildVectors::f32_reader`]), and as pair scores ([`IndexBuildVectors::pair_scorer`]).
 
+#[cfg(feature = "gpu")]
+mod bit_codes;
+#[cfg(feature = "gpu")]
+mod byte_codes;
 mod original;
 mod pair_scorer;
 mod quantized;
@@ -12,13 +16,21 @@ mod quantized;
 mod score_form;
 #[cfg(test)]
 pub(crate) mod test_fixture;
+#[cfg(feature = "gpu")]
+mod turbo_rows;
 
+#[cfg(feature = "gpu")]
+pub use bit_codes::BitCodeReader;
+#[cfg(feature = "gpu")]
+pub use byte_codes::{ByteCodeReader, ByteCodeScore};
 use common::types::PointOffsetType;
 use quantization::DuplicateKey;
 #[cfg(feature = "gpu")]
 pub use score_form::F32Metric;
 #[cfg(feature = "gpu")]
 pub use score_form::F32ScoreForm;
+#[cfg(feature = "gpu")]
+pub use turbo_rows::TurboRowReader;
 
 use crate::common::operation_error::OperationResult;
 use crate::vector_storage::VectorStorageEnum;
@@ -61,6 +73,37 @@ impl<'a> IndexBuildVectors<'a> {
         match self {
             Self::Original(storage) => original::f32_reader(storage),
             Self::Quantized(quantized) => quantized::f32_reader(quantized),
+        }
+    }
+
+    /// Reads the vectors as binary codes. `None` unless they are binary quantization, whose
+    /// score counts differing bits.
+    #[cfg(feature = "gpu")]
+    pub fn bit_code_reader(self) -> Option<Box<dyn BitCodeReader + 'a>> {
+        match self {
+            Self::Original(_) => None,
+            Self::Quantized(quantized) => bit_codes::bit_code_reader(quantized),
+        }
+    }
+
+    /// Reads the vectors as the rows of TurboQuant's matrix scorer. `None` unless they are
+    /// TurboQuant, quantized or stored as such, at a width and distance that have rows.
+    #[cfg(feature = "gpu")]
+    pub fn turbo_row_reader(self) -> Option<Box<dyn TurboRowReader + 'a>> {
+        match self {
+            Self::Original(storage) => turbo_rows::original_reader(storage),
+            Self::Quantized(quantized) => turbo_rows::quantized_reader(quantized),
+        }
+    }
+
+    /// Reads the vectors as scalar codes. `None` unless they are scalar quantization scored
+    /// by the dot product of the bytes of two codes: not Manhattan, which has no
+    /// [`F32ScoreForm`] either.
+    #[cfg(feature = "gpu")]
+    pub fn byte_code_reader(self) -> Option<Box<dyn ByteCodeReader + 'a>> {
+        match self {
+            Self::Original(_) => None,
+            Self::Quantized(quantized) => byte_codes::byte_code_reader(quantized),
         }
     }
 }
