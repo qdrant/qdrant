@@ -2369,6 +2369,69 @@ fn test_pointer_to_invalid_bytes_returns_error(
     assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
 }
 
+/// Deleting a value only drops its pointer, it doesn't read the value. So deleting a value that
+/// can't be read (see `test_pointer_to_invalid_bytes_returns_error`) must succeed, and the value
+/// must read as absent afterwards, also once flushed and reopened. This is how a corrupt point gets
+/// cleaned up: a failing delete would leave the segment in a failed state, as replaying the
+/// operation fails again.
+#[rstest]
+fn test_delete_corrupt_value(
+    #[values(Compression::None, Compression::LZ4)] compression: Compression,
+) {
+    let (dir, payloads) = stored_small_payloads(compression);
+
+    // Point offset 1 at zeroed blocks that don't hold a value
+    let corrupt_offset = 1;
+    overwrite_tracker_field(&dir, corrupt_offset, TRACKER_BLOCK_OFFSET_FIELD, 100);
+    remove_tracker_journal(&dir);
+
+    let mut storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+    assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
+
+    let _scope = ambient::test_guard();
+
+    // Deleting the corrupt value succeeds and reports that there was a value
+    assert!(storage.delete_value(corrupt_offset as PointOffset).unwrap());
+
+    let assert_deleted = |storage: &Blobstore<Payload>| {
+        for (offset, payload) in payloads.iter().enumerate() {
+            let stored = storage
+                .get_value::<Random>(offset as PointOffset, READ)
+                .unwrap();
+            let expected = (offset != corrupt_offset).then_some(payload);
+            assert_eq!(stored.as_ref(), expected, "value {offset}");
+        }
+    };
+    assert_deleted(&storage);
+
+    // Deleting it again finds no value
+    assert!(!storage.delete_value(corrupt_offset as PointOffset).unwrap());
+
+    // The delete persists
+    storage.flusher()().unwrap();
+    drop(storage);
+    let storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+    assert_deleted(&storage);
+
+    // Iterating, as payload indices do when they are loaded, no longer fails
+    let mut iterated = Vec::new();
+    storage
+        .iter::<_, BlobstoreError>(
+            |offset, payload| {
+                iterated.push((offset, payload));
+                Ok(true)
+            },
+            WRITE,
+        )
+        .unwrap();
+    assert_eq!(
+        iterated,
+        [(0, payloads[0].clone()), (2, payloads[2].clone())],
+    );
+}
+
 /// All values must read back as stored
 fn assert_payloads(storage: &Blobstore<Payload>, payloads: &[Payload]) {
     let _scope = ambient::test_guard();
