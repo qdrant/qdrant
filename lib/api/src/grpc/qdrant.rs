@@ -9090,7 +9090,7 @@ pub struct RelevanceFeedbackInput {
     pub target: ::core::option::Option<VectorInput>,
     /// Previous results scored by the feedback provider.
     #[prost(message, repeated, tag = "2")]
-    #[validate(nested)]
+    #[validate(length(min = 1, max = 100), nested)]
     pub feedback: ::prost::alloc::vec::Vec<FeedbackItem>,
     /// Formula and trained coefficients to use.
     #[prost(message, optional, tag = "3")]
