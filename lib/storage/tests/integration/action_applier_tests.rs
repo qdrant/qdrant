@@ -2455,7 +2455,8 @@ fn spawn_transfer_driver_action_reports_failure() {
     })
     .unwrap();
 
-    let proposal = proposals.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The driver backs off between attempts. Allow time for it to finish on busy CI runners.
+    let proposal = proposals.recv_timeout(Duration::from_secs(30)).unwrap();
     let expected =
         ConsensusOperations::abort_transfer("test".into(), transfer.clone(), "transmission failed");
     assert_eq!(proposal, expected);
