@@ -94,19 +94,25 @@ impl AuthKeys {
     fn get_jwt_parser(service_config: &ServiceConfig) -> (Option<JwtParser>, Option<JwtParser>) {
         if service_config.jwt_rbac.unwrap_or_default() {
             (
-                service_config
-                    .api_key
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .map(|secret| JwtParser::new(secret)),
-                service_config
-                    .alt_api_key
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .map(|secret| JwtParser::new(secret)),
+                Self::new_jwt_parser(service_config.api_key.as_deref(), "api_key"),
+                Self::new_jwt_parser(service_config.alt_api_key.as_deref(), "alt_api_key"),
             )
         } else {
             (None, None)
+        }
+    }
+
+    /// An unset or empty secret means no parser.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a non-empty secret is rejected as a JWT key, so a misconfigured key fails
+    /// at startup instead of silently disabling JWT RBAC.
+    fn new_jwt_parser(secret: Option<&str>, config_key: &str) -> Option<JwtParser> {
+        let secret = secret.filter(|s| !s.is_empty())?;
+        match JwtParser::new(secret) {
+            Ok(parser) => Some(parser),
+            Err(err) => panic!("invalid `service.{config_key}` for JWT RBAC: {err}"),
         }
     }
 
@@ -426,6 +432,15 @@ mod tests {
         let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
         assert!(parser.is_none());
         assert!(alt_parser.is_none());
+    }
+
+    #[test]
+    fn empty_jwt_secret_does_not_affect_other_key() {
+        let mut cfg = config(Some(""), Some("x"), None);
+        cfg.jwt_rbac = Some(true);
+        let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
+        assert!(parser.is_none());
+        assert!(alt_parser.is_some());
     }
 
     #[test]
