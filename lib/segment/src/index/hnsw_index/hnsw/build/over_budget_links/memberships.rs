@@ -16,8 +16,8 @@ const MAX_SIGNATURE_WORDS: usize = 8;
 /// read per point to find out. With at most `bits` blocks, a common bit is a shared block. With
 /// more, several blocks set the same bit, and a common bit is checked against the block lists.
 ///
-/// The signature has a fixed size, so the table takes 4 bytes per membership and at most 64
-/// bytes per point, however many blocks there are.
+/// The signature has a fixed size, so the table takes 4 bytes per membership and at most 72
+/// bytes per point, with the offsets, however many blocks there are.
 pub(super) struct Memberships {
     /// Where the blocks of each point start in `blocks`, and one more for the end.
     offsets: Vec<usize>,
