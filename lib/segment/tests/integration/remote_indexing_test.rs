@@ -374,6 +374,71 @@ fn payload_blocks_only_graph_is_built_remotely() {
     assert!(filtered_hits >= 450, "{filtered_hits}");
 }
 
+/// `m = 0` with a field whose payload blocks hold more points than its budget: the build gets
+/// a main graph after all, and the task is submitted with it. The indexer builds what it is
+/// sent, so this is decided before the submission.
+#[test]
+fn field_over_budget_is_submitted_with_a_main_graph() {
+    const TAGS_KEY: &str = "tags";
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(11);
+    let (_dir, mut segment) = segment(&mut rng);
+    // 12 of 60 tags per point: about 270 points per tag, and 10.8 times the points of the
+    // segment in all the blocks of the field, above its budget of 8 times
+    for n in (0..NUM_VECTORS).filter(|n| n % 10 != 0) {
+        let tags: Vec<String> = rand::seq::index::sample(&mut rng, 60, 12)
+            .iter()
+            .map(|tag| format!("t{tag}"))
+            .collect();
+        segment
+            .set_payload(
+                2 * NUM_VECTORS + n,
+                n.into(),
+                &payload_json! {TAGS_KEY: tags},
+                &None,
+            )
+            .unwrap();
+    }
+    segment
+        .payload_index
+        .borrow_mut()
+        .set_indexed(&JsonPath::new(TAGS_KEY), PayloadSchemaType::Keyword)
+        .unwrap();
+
+    let stopped = AtomicBool::new(false);
+    let indexer = Arc::new(LoopbackIndexer::new(
+        config(OnFailure::Local, Duration::from_secs(10)),
+        vec![LoopbackBehavior::Build],
+    ));
+    let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
+    let (_hnsw_dir, index) = with_thread_remote_indexer(dyn_indexer, || {
+        build_m(
+            &segment,
+            &mut ResourcePermit::dummy(2),
+            &stopped,
+            &mut rng,
+            0,
+            Some(16),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        indexer.wait_outcomes(1, Duration::from_secs(5)),
+        vec![RunOutcome::Uploaded]
+    );
+    let submitted = indexer.submitted_indexes.lock().clone();
+    let main_graphs: Vec<(usize, usize)> = submitted
+        .iter()
+        .map(|index| match index {
+            RemoteIndexParams::Hnsw(hnsw) => (hnsw.m, hnsw.m0),
+        })
+        .collect();
+    assert_eq!(main_graphs, vec![(16, 32)]);
+    let (hits, filtered_hits) = accuracy(&segment, &index, &mut rng);
+    assert!(hits >= 450, "{hits}");
+    assert!(filtered_hits >= 450, "{filtered_hits}");
+}
+
 /// The payload indexes whose blocks a graph links, as sent with the task: the indexed integer
 /// field with `payload_m` set, none with `payload_m == 0`.
 #[test]

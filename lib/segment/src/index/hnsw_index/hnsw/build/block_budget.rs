@@ -30,13 +30,48 @@ const BLOCK_BUDGET_SEGMENTS: usize = 8;
 /// the vector.
 ///
 /// Without a main graph there is no budget: the blocks are all the links there are, and a
-/// block left out could not be searched at all.
+/// block left out could not be searched at all. A build whose blocks would be over the budget
+/// gets a main graph instead, see [`over_budget_without_main_graph`].
 pub(super) fn block_budget(total_vector_count: usize, has_main_graph: bool) -> usize {
     if has_main_graph {
-        total_vector_count.saturating_mul(BLOCK_BUDGET_SEGMENTS)
+        budget_with_main_graph(total_vector_count)
     } else {
         usize::MAX
     }
+}
+
+fn budget_with_main_graph(total_vector_count: usize) -> usize {
+    total_vector_count.saturating_mul(BLOCK_BUDGET_SEGMENTS)
+}
+
+/// Whether the blocks of one field, of these cardinalities, are too many to build without a
+/// main graph: whether they hold more points in total than the budget the field has with one.
+///
+/// Without a main graph every block is linked, whatever its size, so the cost of the build
+/// follows from the values of its fields, and has no bound. Leaving blocks out is not safe
+/// there, see [`block_budget`]. With a main graph it is, so a build that was asked for none
+/// (`m == 0`) gets one if a field is over: it then links the blocks within the budget, like
+/// any other build, and the main graph connects the points of the rest.
+///
+/// A build within the budget stays without a main graph. That is every keyword, numeric or
+/// geo field with one value per point, such as a tenant field.
+pub(super) fn over_budget_without_main_graph(
+    cardinalities: impl IntoIterator<Item = usize>,
+    total_vector_count: usize,
+) -> bool {
+    exceeds_budget(cardinalities, budget_with_main_graph(total_vector_count))
+}
+
+/// Whether blocks of these cardinalities hold more points in total than `budget`.
+fn exceeds_budget(cardinalities: impl IntoIterator<Item = usize>, budget: usize) -> bool {
+    let mut left = budget;
+    for cardinality in cardinalities {
+        match left.checked_sub(cardinality) {
+            Some(rest) => left = rest,
+            None => return true,
+        }
+    }
+    false
 }
 
 /// The blocks of one field left out because they are over its budget.
@@ -240,6 +275,34 @@ mod tests {
             stays_all_fit(&[total_vector_count; 100], budget),
             [true; 100]
         );
+    }
+
+    #[test]
+    fn blocks_exceed_the_budget_by_their_total() {
+        assert!(!exceeds_budget([], 0));
+        assert!(!exceeds_budget([30, 10, 20], 60));
+        assert!(exceeds_budget([30, 10, 20], 59));
+        assert!(exceeds_budget([1], 0));
+        // The total does not overflow
+        assert!(exceeds_budget([usize::MAX, usize::MAX], usize::MAX));
+        assert!(!exceeds_budget([usize::MAX], usize::MAX));
+    }
+
+    /// A field whose blocks do not overlap is within the budget. It takes blocks that hold
+    /// every point more than `BLOCK_BUDGET_SEGMENTS` times in total to be over it.
+    #[test]
+    fn field_is_over_budget_without_main_graph_above_the_budget() {
+        let total_vector_count = 1000;
+        let over = |blocks| {
+            over_budget_without_main_graph(
+                std::iter::repeat_n(total_vector_count, blocks),
+                total_vector_count,
+            )
+        };
+        assert!(!over(1));
+        assert!(!over(BLOCK_BUDGET_SEGMENTS));
+        assert!(over(BLOCK_BUDGET_SEGMENTS + 1));
+        assert!(!over_budget_without_main_graph([], 0));
     }
 
     /// A remote build selects with a size limit that is not below the exact one, which the
