@@ -44,6 +44,7 @@ pub(super) async fn transfer_stream_records(
 ) -> CollectionResult<()> {
     let remote_peer_id = remote_shard.peer_id;
     let cutoff;
+    let hashring;
     let filter = transfer_config.filter;
     let merge_points = filter.is_some();
 
@@ -74,6 +75,14 @@ pub(super) async fn transfer_stream_records(
             return Err(CollectionError::service_error(format!(
                 "Shard {shard_id} cannot be proxied because it does not exist"
             )));
+        };
+
+        // The ring keeps points by remote shard ID and can't combine with a filter
+        let same_shard = transfer_config.to_shard_id.is_none_or(|id| id == shard_id);
+        hashring = if filter.is_none() && same_shard {
+            shard_holder.plain_transfer_hashring(shard_id)
+        } else {
+            None
         };
 
         replica_set
@@ -125,7 +134,7 @@ pub(super) async fn transfer_stream_records(
         &shard_holder,
         shard_id,
         &remote_shard,
-        None,
+        hashring.as_ref(),
         merge_points,
         &progress,
     )

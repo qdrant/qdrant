@@ -770,6 +770,14 @@ impl ShardHolder {
         self.rings.get(&shard_key)
     }
 
+    /// Ring to filter plain transfer batches by. `None` during resharding.
+    pub fn plain_transfer_hashring(&self, shard_id: ShardId) -> Option<HashRingRouter> {
+        match self.hash_ring_router(shard_id)? {
+            ring @ HashRingRouter::Single(_) => Some(ring.clone()),
+            HashRingRouter::Resharding { .. } => None,
+        }
+    }
+
     pub fn hash_ring_filter(&self, shard_id: ShardId) -> Option<hash_ring::HashRingFilter> {
         let router = self.hash_ring_router(shard_id)?;
         let ring = match router {
