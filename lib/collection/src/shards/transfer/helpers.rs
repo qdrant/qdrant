@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ShardTransfer, ShardTransferKey, ShardTransferMethod};
+use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::shard::PeerId;
+use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
 
 fn get_transfer(
@@ -63,12 +64,44 @@ where
     res.cloned()
 }
 
-/// `ReshardingScaleDown` counts as active, so only promote replicas that already hold the full shard
-pub fn is_valid_resharding_destination(state: ReplicaState) -> bool {
-    matches!(
-        state,
-        ReplicaState::Active | ReplicaState::ReshardingScaleDown | ReplicaState::Resharding,
-    )
+/// Check that a resharding transfer may promote the destination replica
+///
+/// `ReshardingScaleDown` counts as active, so only promote replicas that already hold the full
+/// shard. A missing replica is created empty, which is only fine when scaling up, because
+/// `Resharding` replicas are not active.
+///
+/// Returns the reason the transfer must be rejected.
+pub fn check_resharding_destination(
+    peer_id: PeerId,
+    shard_id: ShardId,
+    state: Option<ReplicaState>,
+    direction: Option<ReshardingDirection>,
+) -> Result<(), String> {
+    match state {
+        Some(
+            ReplicaState::Active | ReplicaState::ReshardingScaleDown | ReplicaState::Resharding,
+        ) => Ok(()),
+        Some(
+            state @ (ReplicaState::Dead
+            | ReplicaState::Partial
+            | ReplicaState::Initializing
+            | ReplicaState::Listener
+            | ReplicaState::PartialSnapshot
+            | ReplicaState::Recovery
+            | ReplicaState::ActiveRead
+            | ReplicaState::ManualRecovery),
+        ) => Err(format!(
+            "Resharding shard transfer can't be started, \
+             because destination shard {peer_id}/{shard_id} is in {state:?} state",
+        )),
+        None => match direction {
+            Some(ReshardingDirection::Up) => Ok(()),
+            Some(ReshardingDirection::Down) | None => Err(format!(
+                "Resharding shard transfer can't be started, \
+                 because peer {peer_id} has no replica of destination shard {shard_id}",
+            )),
+        },
+    }
 }
 
 /// Confirms that the transfer makes sense with the current state cluster
@@ -91,6 +124,7 @@ pub fn validate_transfer(
     destination_replicas: Option<&HashMap<PeerId, ReplicaState>>,
     current_transfers: &HashSet<ShardTransfer>,
     shards_key_mapping: &ShardKeyMapping,
+    resharding_direction: Option<ReshardingDirection>,
 ) -> CollectionResult<()> {
     let Some(source_replicas) = source_replicas else {
         return Err(CollectionError::bad_request(format!(
@@ -192,15 +226,13 @@ pub fn validate_transfer(
             )));
         }
 
-        if let Some(state) = destination_replicas.get(&transfer.to)
-            && !is_valid_resharding_destination(*state)
-        {
-            return Err(CollectionError::bad_request(format!(
-                "Resharding shard transfer can't be started, \
-                 because destination shard {}/{to_shard_id} is in {state:?} state",
-                transfer.to,
-            )));
-        }
+        check_resharding_destination(
+            transfer.to,
+            to_shard_id,
+            destination_replicas.get(&transfer.to).copied(),
+            resharding_direction,
+        )
+        .map_err(CollectionError::bad_request)?;
 
         // Both shard IDs must share the same shard key
         let source_shard_key = shards_key_mapping
@@ -255,7 +287,6 @@ pub fn validate_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shards::shard::ShardId;
 
     fn transfer(
         shard_id: ShardId,
@@ -358,8 +389,52 @@ mod tests {
             Some(&destination_replicas),
             &HashSet::new(),
             &shards_key_mapping,
+            Some(ReshardingDirection::Up),
         );
 
         assert!(matches!(result, Err(CollectionError::BadRequest { .. })));
+    }
+
+    #[test]
+    fn missing_resharding_destination_only_allowed_when_scaling_up() {
+        assert_eq!(
+            check_resharding_destination(3, 0, None, Some(ReshardingDirection::Up)),
+            Ok(()),
+        );
+        assert!(check_resharding_destination(3, 0, None, Some(ReshardingDirection::Down)).is_err());
+        assert!(check_resharding_destination(3, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn validate_resharding_transfer_into_missing_replica() {
+        let transfer = transfer(
+            1,
+            Some(0),
+            1,
+            2,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+        let all_peers = HashSet::from([1, 2]);
+        let source_replicas = HashMap::from([(1, ReplicaState::Active)]);
+        // Peer 2 has no replica of destination shard 0
+        let destination_replicas = HashMap::from([(1, ReplicaState::Active)]);
+
+        let validate = |direction| {
+            validate_transfer(
+                &transfer,
+                &all_peers,
+                Some(&source_replicas),
+                Some(&destination_replicas),
+                &HashSet::new(),
+                &ShardKeyMapping::default(),
+                Some(direction),
+            )
+        };
+
+        assert!(validate(ReshardingDirection::Up).is_ok());
+        assert!(matches!(
+            validate(ReshardingDirection::Down),
+            Err(CollectionError::BadRequest { .. }),
+        ));
     }
 }

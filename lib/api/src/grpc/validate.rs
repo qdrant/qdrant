@@ -453,7 +453,7 @@ impl Validate for super::qdrant::expression::Variant {
             grpc::expression::Variant::Constant(_) => Ok(()),
             grpc::expression::Variant::Variable(_) => Ok(()),
             grpc::expression::Variant::Condition(condition) => condition.validate(),
-            grpc::expression::Variant::GeoDistance(_) => Ok(()),
+            grpc::expression::Variant::GeoDistance(geo_distance) => geo_distance.validate(),
             grpc::expression::Variant::Datetime(_) => Ok(()),
             grpc::expression::Variant::DatetimeKey(_) => Ok(()),
             grpc::expression::Variant::Mult(mult_expression) => mult_expression.validate(),
@@ -667,10 +667,14 @@ mod tests {
 
     use crate::grpc::qdrant::{
         CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, FieldCondition, GeoBoundingBox, GeoLineString, GeoPoint,
-        GeoPolygon, GeoRadius, PayloadIndexParams, SearchParams, SearchPoints, TextIndexParams,
-        UpdateCollection, create_vector_name_request, payload_index_params, vector,
+        DenseVectorCreationConfig, Expression, FeedbackItem, FeedbackStrategy, FieldCondition,
+        Formula, GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius,
+        NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints, RelevanceFeedbackInput,
+        SearchParams, SearchPoints, SparseVector, SumExpression, TextIndexParams, UpdateCollection,
+        VectorInput, create_vector_name_request, expression, feedback_strategy,
+        payload_index_params, query, vector, vector_input,
     };
+    use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
     #[test]
     fn test_dense_vector_rejects_empty_data() {
@@ -1104,5 +1108,113 @@ mod tests {
         ] {
             assert!(params.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn test_formula_geo_distance_rejects_out_of_range_coordinates() {
+        let make_query = |lon: f64, lat: f64| QueryPoints {
+            collection_name: "geof".into(),
+            query: Some(Query {
+                variant: Some(query::Variant::Formula(Formula {
+                    expression: Some(Expression {
+                        variant: Some(expression::Variant::Sum(SumExpression {
+                            sum: vec![
+                                Expression {
+                                    variant: Some(expression::Variant::Variable("$score".into())),
+                                },
+                                Expression {
+                                    variant: Some(expression::Variant::GeoDistance(GeoDistance {
+                                        origin: Some(GeoPoint { lon, lat }),
+                                        to: "loc".into(),
+                                    })),
+                                },
+                            ],
+                        })),
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+
+        assert!(make_query(1.0, 2.0).validate().is_ok());
+        assert!(make_query(180.0, -90.0).validate().is_ok());
+        assert!(make_query(-180.0, 90.0).validate().is_ok());
+
+        for (lon, lat) in [
+            (1000.0, 1000.0),
+            (180.1, 0.0),
+            (-180.1, 0.0),
+            (0.0, 90.1),
+            (0.0, -90.1),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let err = make_query(lon, lat).validate().unwrap_err().to_string();
+            assert!(
+                err.contains("[-90;90]") && err.contains("[-180;180]"),
+                "expected coordinate range error for ({lon}, {lat}), got: {err}"
+            );
+        }
+    }
+
+    fn dense_input() -> VectorInput {
+        VectorInput {
+            variant: Some(vector_input::Variant::Dense(DenseVector {
+                data: vec![1.0, 2.0, 3.0],
+            })),
+        }
+    }
+
+    fn feedback_query(feedback: Vec<FeedbackItem>) -> Query {
+        Query {
+            variant: Some(query::Variant::RelevanceFeedback(RelevanceFeedbackInput {
+                target: Some(dense_input()),
+                feedback,
+                strategy: Some(FeedbackStrategy {
+                    variant: Some(feedback_strategy::Variant::Naive(NaiveFeedbackStrategy {
+                        a: 1.0,
+                        b: 1.0,
+                        c: 1.0,
+                    })),
+                }),
+            })),
+        }
+    }
+
+    #[test]
+    fn test_relevance_feedback_item_count() {
+        let item = FeedbackItem {
+            example: Some(dense_input()),
+            score: 1.0,
+        };
+
+        assert!(feedback_query(vec![]).validate().is_err());
+        assert!(
+            feedback_query(vec![item.clone(); MAX_FEEDBACK_ITEMS])
+                .validate()
+                .is_ok(),
+        );
+        assert!(
+            feedback_query(vec![item; MAX_FEEDBACK_ITEMS + 1])
+                .validate()
+                .is_err(),
+        );
+    }
+
+    #[test]
+    fn test_relevance_feedback_items_are_validated() {
+        // A sparse vector with more indices than values is invalid.
+        let invalid = FeedbackItem {
+            example: Some(VectorInput {
+                variant: Some(vector_input::Variant::Sparse(SparseVector {
+                    values: vec![1.0],
+                    indices: vec![1, 2],
+                })),
+            }),
+            score: 1.0,
+        };
+
+        assert!(feedback_query(vec![invalid]).validate().is_err());
     }
 }

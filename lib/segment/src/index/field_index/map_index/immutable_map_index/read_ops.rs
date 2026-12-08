@@ -6,7 +6,7 @@ use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
 use itertools::Itertools as _;
 
-use super::super::read_ops::MapIndexRead;
+use super::super::read_ops::{MapIndexRead, default_count_for_values_batch};
 use super::super::{IdIter, MapIndexKey};
 use super::{ContainerSegment, ImmutableMapIndex};
 use crate::common::operation_error::OperationResult;
@@ -67,6 +67,14 @@ where
             .value_to_points
             .get(value)
             .map(|entry| entry.count as usize))
+    }
+
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        default_count_for_values_batch(self, values, f)
     }
 
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {

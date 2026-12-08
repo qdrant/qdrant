@@ -29,7 +29,6 @@ use std::time::Duration;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
-use ordered_float::OrderedFloat;
 use rand::SeedableRng;
 use rand::distr::Distribution;
 use rand::rngs::StdRng;
@@ -147,10 +146,7 @@ impl ShardFixture {
 fn seq_below(n: usize) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(SEQ_KEY),
-        Range {
-            lt: Some(OrderedFloat(n as f64)),
-            ..Default::default()
-        },
+        Range::from_bounds_float(..n as f64),
     )))
 }
 

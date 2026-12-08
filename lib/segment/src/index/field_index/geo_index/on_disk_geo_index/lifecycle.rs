@@ -347,26 +347,45 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             .unwrap_or(0))
     }
 
+    /// Counts of all `hashes` in one batched read of their blocks.
+    pub fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        mut f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        let mut emit = |user_data, counts: Option<Counts>| {
+            let (points, values) =
+                counts.map_or((0, 0), |c| (c.points as usize, c.values as usize));
+            f(user_data, points, values);
+        };
+        let Some(block_index) = &self.storage.counts_per_hash_block_index else {
+            for (user_data, hash) in hashes {
+                emit(user_data, self.counts_of_hash(hash)?);
+            }
+            return Ok(());
+        };
+        let ranges = hashes
+            .map(|(user_data, hash)| ((user_data, hash), counts_block_range(block_index, hash)));
+        self.storage.counts_per_hash.read_batch(
+            ranges,
+            Random,
+            |(user_data, hash), counts: &[Counts]| {
+                emit(user_data, find_counts(counts, hash));
+                OperationResult::Ok(())
+            },
+        )
+    }
+
     fn counts_of_hash(&self, hash: GeoHash) -> OperationResult<Option<Counts>> {
         let len = self.storage.counts_per_hash.len()? as usize;
 
         if let Some(block_index) = &self.storage.counts_per_hash_block_index {
-            let block = block_index.find_block(|counts| counts.hash.normalize().cmp(&hash));
-            if block.is_empty() {
+            let range = counts_block_range(block_index, hash);
+            if range.length == 0 {
                 return Ok(None);
             }
-
-            HwMetric::PayloadIndexIoRead.bump(block.len() * size_of::<Counts>());
-
-            let range = ReadRange::new(
-                (block.start * size_of::<Counts>()) as u64,
-                block.len() as u64,
-            );
             let counts = self.storage.counts_per_hash.read(range, Random)?;
-            return Ok(counts
-                .binary_search_by(|counts| counts.hash.normalize().cmp(&hash))
-                .ok()
-                .map(|idx| counts[idx]));
+            return Ok(find_counts(&counts, hash));
         }
 
         // Simulate binary search complexity as IO read estimation
@@ -648,4 +667,21 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub(crate) fn ram_usage_bytes(&self) -> usize {
         self.storage.ram_usage_bytes()
     }
+}
+
+/// The block of `counts_per_hash` that may hold `hash`.
+fn counts_block_range(block_index: &SortedBlockIndex<Counts>, hash: GeoHash) -> ReadRange {
+    let block = block_index.find_block(|counts| counts.hash.normalize().cmp(&hash));
+    HwMetric::PayloadIndexIoRead.bump(block.len() * size_of::<Counts>());
+    ReadRange::new(
+        (block.start * size_of::<Counts>()) as u64,
+        block.len() as u64,
+    )
+}
+
+fn find_counts(counts: &[Counts], hash: GeoHash) -> Option<Counts> {
+    counts
+        .binary_search_by(|counts| counts.hash.normalize().cmp(&hash))
+        .ok()
+        .map(|idx| counts[idx])
 }

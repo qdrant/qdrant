@@ -91,7 +91,7 @@ impl Consensus {
         settings: Settings,
         channel_service: ChannelService,
         propose_receiver: mpsc::Receiver<ConsensusOperations>,
-        telemetry_collector: Arc<tokio::sync::Mutex<TelemetryCollector>>,
+        telemetry_collector: Arc<TelemetryCollector>,
         tonic_telemetry_collector: Arc<parking_lot::Mutex<TonicTelemetryCollector>>,
         toc: Arc<TableOfContent>,
         runtime: Handle,
@@ -331,6 +331,8 @@ impl Consensus {
             id: state_ref.this_peer_id(),
             applied: state_ref.last_applied_entry().unwrap_or_default(),
             batch_append: true,
+            // A peer removed while down keeps campaigning; pre-vote stops it from raising the term.
+            pre_vote: true,
             ..Default::default()
         };
 

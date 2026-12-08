@@ -283,9 +283,9 @@ where
         }
     }
 
-    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>> {
-        let res = self.storage.delete_value(point_id)?;
-        Ok(res)
+    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<()> {
+        self.storage.delete_value(point_id)?;
+        Ok(())
     }
 
     #[cfg(test)]

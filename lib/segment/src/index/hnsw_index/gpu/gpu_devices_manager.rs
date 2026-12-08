@@ -37,6 +37,7 @@ impl GpuDevicesMaganer {
         wait_free: bool,
         parallel_indexes: usize,
     ) -> OperationResult<Self> {
+        super::set_gpu_builds_per_device(parallel_indexes);
         let instance = gpu::Instance::builder().build()?;
 
         // Device filter is case-insensitive and comma-separated.

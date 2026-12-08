@@ -16,8 +16,9 @@ use crate::types::IndexingEffort;
 pub enum MainGraphAlgorithm {
     /// Insert the points one by one. `ef_construct` controls the quality.
     Hnsw,
-    /// PiPNN where it applies (large enough segments, vectors with a matrix scorer, no GPU),
-    /// HNSW insertion otherwise.
+    /// PiPNN where it applies (large enough segments, vectors with a matrix scorer), HNSW
+    /// insertion otherwise. PiPNN scores on the GPU if the build has one that takes the
+    /// vectors, and on the CPU if not.
     Pipnn(PipnnSettings),
 }
 

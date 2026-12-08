@@ -144,12 +144,7 @@ fn cardinality_request(
     index: &NumericIndex<FloatPayloadType, FloatPayloadType>,
     query: Range<FloatPayloadType>,
 ) -> CardinalityEstimation {
-    let ordered_range = Range {
-        lt: query.lt.map(OrderedFloat::from),
-        gt: query.gt.map(OrderedFloat::from),
-        gte: query.gte.map(OrderedFloat::from),
-        lte: query.lte.map(OrderedFloat::from),
-    };
+    let ordered_range = query.map(OrderedFloat::from);
 
     let estimation =
         query::range_cardinality(index.inner(), &RangeInterface::Float(ordered_range)).unwrap();
@@ -201,64 +196,16 @@ fn test_set_empty_payload() {
 fn test_cardinality_exp(#[case] index_type: IndexType) {
     let (_temp_dir, index) = random_index(1000, 1, index_type);
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(60.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
+    cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
     let (_temp_dir, index) = random_index(1000, 2, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(60.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
+    cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..));
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(110.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(110.0..));
 }
 
 #[rstest]
@@ -394,12 +341,7 @@ fn test_numeric_index_load_from_disk(#[case] index_type: IndexType) {
 
     test_cond(
         &new_index,
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 }
@@ -481,47 +423,23 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
+        Range::from_bounds(..2.6),
         vec![1, 2, 3, 4, 5, 6, 7],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     // Remove some points
     index.remove_point(1).unwrap();
@@ -541,47 +459,19 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![3, 4, 6, 7, 8, 9],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
-        vec![3, 4, 6, 7],
-    );
+    test_cond(index.inner(), Range::from_bounds(..2.6), vec![3, 4, 6, 7]);
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![3, 4, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 }
 
 #[rstest]
@@ -626,47 +516,23 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
+        Range::from_bounds(..2.6),
         vec![1, 2, 3, 4, 5, 6, 7],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     // Remove some points
     index.remove_point(1).unwrap();
@@ -697,47 +563,19 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![3, 4, 6, 7, 8, 9],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
-        vec![3, 4, 6, 7],
-    );
+    test_cond(index.inner(), Range::from_bounds(..2.6), vec![3, 4, 6, 7]);
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![3, 4, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     assert_eq!(index.inner().get_points_count(), 6);
 }
@@ -787,12 +625,7 @@ fn test_numeric_index_reload_short_deleted_bitslice(#[case] index_type: IndexTyp
     // empty payload), every other id live including those beyond the bitslice.
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![2, 3, 5, 6, 7, 8, 9],
     );
     assert_eq!(index.inner().get_points_count(), 7);
@@ -861,12 +694,7 @@ fn test_numeric_index_open_compact_deleted_mask(#[case] index_type: IndexType) {
     // Same expectations as the legacy-format test.
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![2, 3, 5, 6, 7, 8, 9],
     );
     assert_eq!(index.inner().get_points_count(), 7);
@@ -879,12 +707,7 @@ fn test_cond<T: NumericIndexValue + PartialOrd + Clone + 'static>(
 ) where
     Vec<T>: Blob,
 {
-    let ordered_range = Range {
-        lt: rng.lt.map(OrderedFloat::from),
-        gt: rng.gt.map(OrderedFloat::from),
-        gte: rng.gte.map(OrderedFloat::from),
-        lte: rng.lte.map(OrderedFloat::from),
-    };
+    let ordered_range = rng.map(OrderedFloat::from);
 
     let condition = FieldCondition::new_range(JsonPath::new("unused"), ordered_range);
     let _scope = ambient::test_guard();
@@ -899,26 +722,10 @@ fn test_cond<T: NumericIndexValue + PartialOrd + Clone + 'static>(
 #[case(IndexType::RamMmap)]
 fn test_empty_cardinality(#[case] index_type: IndexType) {
     let (_temp_dir, index) = random_index(0, 1, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
 
     let (_temp_dir, index) = random_index(0, 0, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
 }
 
 /// Reopen an immutable numeric index with an id-tracker deletion bitslice and
@@ -954,12 +761,7 @@ fn test_remove_reopen() {
 
     // Range query covering all four original values returns only the live
     // ones; deleted points must be filtered out by the immutable index.
-    let range = Range {
-        lt: None,
-        gt: None,
-        gte: Some(OrderedFloat(0.0)),
-        lte: Some(OrderedFloat(100.0)),
-    };
+    let range = Range::from_bounds_float(0.0..=100.0);
     let mut hits: Vec<_> = index
         .inner()
         .filter(&FieldCondition::new_range(JsonPath::new("unused"), range))
@@ -1012,10 +814,7 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `gte: 1.5` ⇒ `>= 1.5` ⇒ integer 1 must NOT match, integer 2 must match.
     assert_eq!(
-        run(Range {
-            gte: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(1.5..)),
         vec![1],
         "gte: 1.5 must exclude integer 1",
     );
@@ -1032,20 +831,14 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `lt: 1.5` ⇒ `< 1.5` ⇒ integer 1 must match, integer 2 must NOT.
     assert_eq!(
-        run(Range {
-            lt: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(..1.5)),
         vec![0],
         "lt: 1.5 must include integer 1 and exclude 2",
     );
 
     // `lte: 1.5` ⇒ `<= 1.5` ⇒ integer 1 must match, integer 2 must NOT.
     assert_eq!(
-        run(Range {
-            lte: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(..=1.5)),
         vec![0],
         "lte: 1.5 must include integer 1 and exclude 2",
     );
@@ -1097,24 +890,14 @@ fn test_block_index_fallback_equivalence() {
         let b: FloatPayloadType = rng.random_range(-10.0..110.0);
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let (lo, hi) = (OrderedFloat(lo), OrderedFloat(hi));
-        queries.push(Range {
-            lt: None,
-            gt: None,
-            gte: Some(lo),
-            lte: Some(hi),
-        });
+        queries.push(Range::from_bounds(lo..=hi));
         queries.push(Range {
             lt: Some(hi),
             gt: Some(lo),
             gte: None,
             lte: None,
         });
-        queries.push(Range {
-            lt: None,
-            gt: None,
-            gte: Some(lo),
-            lte: Some(lo),
-        });
+        queries.push(Range::from_bounds(lo..=lo));
     }
 
     let deleted = empty_deleted();

@@ -16,6 +16,7 @@
 //! [`BoolIndexRead`]: super::super::bool_index::BoolIndexRead
 
 use std::cmp::{max, min};
+use std::iter;
 use std::path::PathBuf;
 
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
@@ -52,6 +53,14 @@ pub trait GeoIndexRead {
     fn points_of_hash(&self, hash: GeoHash) -> OperationResult<usize>;
 
     fn values_of_hash(&self, hash: GeoHash) -> OperationResult<usize>;
+
+    /// Batched counterpart of [`Self::points_of_hash`] and [`Self::values_of_hash`].
+    /// `f` gets `(user_data, points, values)`.
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()>;
 
     fn check_values_any(
         &self,
@@ -121,16 +130,17 @@ pub trait GeoIndexRead {
             return Ok(CardinalityEstimation::exact(0));
         };
 
-        let total_points = self.points_of_hash(common_hash)?;
-        let total_values = self.values_of_hash(common_hash)?;
-
-        let (sum, maximum_per_hash) = values
-            .iter()
-            .map(|&region| self.points_of_hash(region))
-            .try_fold((0, 0), |(sum, maximum), count| {
-                let count = count?;
-                OperationResult::Ok((sum + count, max(maximum, count)))
-            })?;
+        let (mut total_points, mut total_values) = (0, 0);
+        let (mut sum, mut maximum_per_hash) = (0, 0);
+        let requests = iter::once((true, common_hash)).chain(values.iter().map(|&h| (false, h)));
+        self.counts_of_hashes_batch(requests, |is_common, points, values_of_hash| {
+            if is_common {
+                (total_points, total_values) = (points, values_of_hash);
+            } else {
+                sum += points;
+                maximum_per_hash = max(maximum_per_hash, points);
+            }
+        })?;
 
         // Assume all selected points have `max_values_per_point` value hits.
         // Therefore number of points can't be less than `total_hits / max_values_per_point`
@@ -194,6 +204,25 @@ pub trait GeoIndexRead {
     }
 }
 
+/// [`GeoIndexRead::counts_of_hashes_batch`] by one lookup per hash, for in-memory variants.
+pub(super) fn default_counts_of_hashes_batch<U: UserData, G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    hashes: impl Iterator<Item = (U, GeoHash)>,
+    mut f: impl FnMut(U, usize, usize),
+) -> OperationResult<()> {
+    for (user_data, hash) in hashes {
+        f(
+            user_data,
+            geo.points_of_hash(hash)?,
+            geo.values_of_hash(hash)?,
+        );
+    }
+    Ok(())
+}
+
+/// Lazy filter for the in-RAM variants, whose `check_values_any` never fails.
+/// A variant that reads values from storage must use [`filter_eager`]: a lazy
+/// filter can only turn a failed read into "no match".
 pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
     geo: &'a G,
     condition: &FieldCondition,
@@ -206,7 +235,7 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
                 geo.check_values_any(point, &|geo_point| {
                     geo_condition_copy.check_point(geo_point)
                 })
-                .unwrap_or(false) // TODO(uio): handle errors
+                .unwrap_or(false) // in-RAM variants only, see `filter_eager`
             },
         ))));
     }
@@ -219,7 +248,7 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
                 geo.check_values_any(point, &|geo_point| {
                     geo_condition_copy.check_point(geo_point)
                 })
-                .unwrap_or(false) // TODO(uio): handle errors
+                .unwrap_or(false) // in-RAM variants only, see `filter_eager`
             },
         ))));
     }
@@ -232,12 +261,25 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
                 geo.check_values_any(point, &|geo_point| {
                     geo_condition_copy.check_point(geo_point)
                 })
-                .unwrap_or(false) // TODO(uio): handle errors
+                .unwrap_or(false) // in-RAM variants only, see `filter_eager`
             },
         ))));
     }
 
     Ok(None)
+}
+
+/// [`filter`] for a variant that reads values from storage: checks every
+/// candidate up front in one batched pass, so a failed read fails the query.
+pub(super) fn filter_eager<'a, G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    condition: &FieldCondition,
+) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
+    let mut points = Vec::new();
+    if !filter_into(geo, condition, &mut points)? {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(points.into_iter())))
 }
 
 /// Batched counterpart of [`filter`].

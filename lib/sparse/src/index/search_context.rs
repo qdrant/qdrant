@@ -24,6 +24,35 @@ pub struct IndexedPostingListIterator<T: PostingListIter> {
 /// Making this larger makes the search faster but uses more (pooled) memory
 const ADVANCE_BATCH_SIZE: usize = 10_000;
 
+/// Number of batch scores checked against the threshold at once.
+const SCORE_BLOCK_SIZE: usize = 16;
+
+/// Push the scores that beat the threshold and pass the filter. `scores[i]` is the score
+/// of point `first_id + i`.
+fn publish_scores<F: Fn(PointOffsetType) -> bool>(
+    top_results: &mut TopK,
+    first_id: PointOffsetType,
+    scores: &[ScoreType],
+    filter_condition: &F,
+) {
+    for (offset, &score) in scores.iter().enumerate() {
+        // Publish only the non-zero scores above the current min to beat.
+        // A non-negative threshold already rules out zero scores; testing
+        // `score != 0.0` on every slot would be a badly predicted branch.
+        if score > top_results.threshold() && (top_results.threshold() >= 0.0 || score != 0.0) {
+            let real_id = first_id + offset as PointOffsetType;
+            // do not score if filter condition is not satisfied
+            if !filter_condition(real_id) {
+                continue;
+            }
+            top_results.push(ScoredPointOffset {
+                score,
+                idx: real_id,
+            });
+        }
+    }
+}
+
 pub struct SearchContext<'a, T: PostingListIter = PostingListIterator<'a>> {
     postings_iterators: Vec<IndexedPostingListIterator<T>>,
     query: RemappedSparseVector,
@@ -167,24 +196,22 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
             );
         }
 
-        for (local_index, &score) in self.scores.iter().enumerate() {
-            // Publish only the non-zero scores above the current min to beat.
-            // A non-negative threshold already rules out zero scores; testing
-            // `score != 0.0` on every slot would be a badly predicted branch.
-            if score > self.top_results.threshold()
-                && (self.top_results.threshold() >= 0.0 || score != 0.0)
-            {
-                let real_id = batch_start_id + local_index as PointOffsetType;
-                // do not score if filter condition is not satisfied
-                if !filter_condition(real_id) {
-                    continue;
-                }
-                let score_point_offset = ScoredPointOffset {
-                    score,
-                    idx: real_id,
-                };
-                self.top_results.push(score_point_offset);
+        let (blocks, remainder) = self.scores.as_chunks::<SCORE_BLOCK_SIZE>();
+        for (block_index, block) in blocks.iter().enumerate() {
+            // The threshold only rises on a push, so a block with no score to publish
+            // at its start has none to publish at all.
+            let threshold = self.top_results.threshold();
+            // Non-short-circuit `|` and `&` keep this check free of branches, so it vectorizes
+            if block.iter().fold(false, |any, &score| {
+                any | ((score > threshold) & (score != 0.0))
+            }) {
+                let first_id = batch_start_id + (block_index * SCORE_BLOCK_SIZE) as PointOffsetType;
+                publish_scores(&mut self.top_results, first_id, block, filter_condition);
             }
+        }
+        if !remainder.is_empty() {
+            let first_id = batch_start_id + (blocks.len() * SCORE_BLOCK_SIZE) as PointOffsetType;
+            publish_scores(&mut self.top_results, first_id, remainder, filter_condition);
         }
     }
 

@@ -57,6 +57,14 @@ where
         self.in_memory_index.get_count_for_value(value)
     }
 
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        self.in_memory_index.count_for_values_batch(values, f)
+    }
+
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         self.in_memory_index.get_iterator(value)
     }

@@ -8,7 +8,7 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use itertools::Itertools;
 
-use super::super::read_ops::GeoIndexRead;
+use super::super::read_ops::{GeoIndexRead, default_counts_of_hashes_batch};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::geo_hash::{GeoHash, encode_max_precision};
 use crate::index::field_index::utils::check_each_sequential;
@@ -246,6 +246,14 @@ impl GeoIndexRead for InMemoryGeoIndex {
 
     fn values_of_hash(&self, hash: GeoHash) -> OperationResult<usize> {
         Ok(self.values_per_hash.get(&hash).copied().unwrap_or(0))
+    }
+
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        default_counts_of_hashes_batch(self, hashes, f)
     }
 
     fn check_values_any(

@@ -110,7 +110,10 @@ impl PayloadFieldIndexRead for GeoIndex {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
-        read_ops::filter(self, condition)
+        match self {
+            GeoIndex::OnDisk(index) => read_ops::filter_eager(index, condition),
+            GeoIndex::Mutable(_) | GeoIndex::Immutable(_) => read_ops::filter(self, condition),
+        }
     }
 
     fn filter_into(
