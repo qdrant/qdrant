@@ -14,9 +14,9 @@ pub struct JwtParser {
 impl JwtParser {
     const ALGORITHM: Algorithm = Algorithm::HS256;
 
-    /// Returns None if the secret is empty, as it can't be used as an HMAC key.
-    pub fn new(secret: &str) -> Option<Self> {
-        let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
+    /// Fails if the secret is not a valid HMAC key, e.g. when it is empty.
+    pub fn new(secret: &str) -> Result<Self, jsonwebtoken::errors::Error> {
+        let key = DecodingKey::from_secret(secret.as_bytes())?;
         let mut validation = Validation::new(Self::ALGORITHM);
 
         // Qdrant server is the only audience
@@ -28,7 +28,7 @@ impl JwtParser {
         // All claims are optional
         validation.required_spec_claims = Default::default();
 
-        Some(JwtParser { key, validation })
+        Ok(JwtParser { key, validation })
     }
 
     /// Decode the token and return the claims, this already validates the `exp` claim with some leeway.
@@ -203,6 +203,6 @@ mod tests {
 
     #[test]
     fn test_empty_secret() {
-        assert!(JwtParser::new("").is_none());
+        assert!(JwtParser::new("").is_err());
     }
 }
