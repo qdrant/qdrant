@@ -845,6 +845,7 @@ fn oversized_search_and_query_limits_rejected() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: false,
         })
         .err()
         .expect("query with u64::MAX limit should be rejected");
@@ -1484,6 +1485,7 @@ fn deeply_nested_prefetch_rejected() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: false,
         })
         .err()
         .expect("a depth-65 prefetch tree must be rejected");
@@ -2339,6 +2341,7 @@ fn rrf_fusion_over_prefetches_returns_fused_set() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: false,
         })
         .expect("RRF fusion query failed");
 
@@ -2685,6 +2688,7 @@ fn advanced_vector_queries_return_results() {
                 filter: None,
                 score_threshold: None,
                 params: None,
+                with_prefetch_scores: false,
             })
             .expect("advanced query failed");
         assert!(!hits.is_empty(), "advanced query returned no hits");
@@ -2707,6 +2711,7 @@ fn advanced_vector_queries_return_results() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: false,
         })
         .expect("mmr query failed");
     assert!(!hits.is_empty(), "mmr query returned no hits");
@@ -2730,6 +2735,7 @@ fn advanced_vector_queries_return_results() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: false,
         })
         .expect_err("recommend without positives must fail");
     assert!(
@@ -2798,12 +2804,95 @@ fn formula_rescoring_boosts_by_payload() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: false,
         })
         .expect("formula query failed");
     assert!(
         matches!(hits[0].id, PointId::NumId { value: 2 }),
         "the popular point must rank first after formula boost"
     );
+}
+
+/// `with_prefetch_scores` returns the score of each hit in every prefetch, in request order:
+/// `None` for a prefetch the hit didn't come out of, a result without a score for a prefetch
+/// without a query.
+#[test]
+fn query_returns_prefetch_scores() {
+    use qdrant_edge_ffi::types::NamedVector;
+    use qdrant_edge_ffi::{Fusion, Prefetch, QueryRequest, ScoringQuery};
+
+    let dir = tempfile::tempdir().expect("tempdir failed");
+    let path = dir.path().to_string_lossy().into_owned();
+    let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
+    upsert_three(&shard);
+
+    let request = |with_prefetch_scores| QueryRequest {
+        limit: 3,
+        offset: None,
+        query: Some(ScoringQuery::Fusion {
+            fusion: Fusion::Rrf {
+                k: 60,
+                weights: None,
+            },
+        }),
+        prefetches: vec![
+            // Point 3 only: [0.5, 0.5, 0.5, 0.5] scores 0.5
+            Prefetch {
+                limit: 1,
+                query: Some(ScoringQuery::Vector {
+                    query: Query::Nearest {
+                        vector: NamedVector::Dense {
+                            values: vec![1.0, 0.0, 0.0, 0.0],
+                        },
+                        using: Some("vec".to_string()),
+                    },
+                }),
+                prefetches: vec![],
+                filter: None,
+                score_threshold: None,
+                params: None,
+            },
+            // All points, without a score
+            Prefetch {
+                limit: 3,
+                query: None,
+                prefetches: vec![],
+                filter: None,
+                score_threshold: None,
+                params: None,
+            },
+        ],
+        with_vector: None,
+        with_payload: None,
+        filter: None,
+        score_threshold: None,
+        params: None,
+        with_prefetch_scores,
+    };
+
+    let hits = shard.query(request(true)).expect("query failed");
+    assert_eq!(hits.len(), 3);
+    for hit in &hits {
+        let prefetch = hit.prefetch.as_ref().expect("prefetch scores requested");
+        assert_eq!(prefetch.len(), 2);
+
+        let nearest = prefetch[0].as_ref();
+        if matches!(hit.id, PointId::NumId { value: 3 }) {
+            let nearest = nearest.expect("point 3 came out of the nearest prefetch");
+            assert!((nearest.score.unwrap() - 0.5).abs() < 1e-6);
+            assert!(nearest.prefetch.is_none());
+        } else {
+            assert!(nearest.is_none(), "{hit:?} is not in the nearest prefetch");
+        }
+
+        let scroll = prefetch[1]
+            .as_ref()
+            .expect("every point is in the scroll prefetch");
+        assert!(scroll.score.is_none());
+    }
+
+    let hits = shard.query(request(false)).expect("query failed");
+    assert!(hits.iter().all(|hit| hit.prefetch.is_none()));
 }
 
 /// `max` against a dominating constant pins every score to that constant. Asserting the exact
@@ -2867,6 +2956,7 @@ fn formula_max_clamps_scores_to_a_floor() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: false,
         })
         .expect("formula query failed");
 
@@ -2954,6 +3044,7 @@ fn formula_min_clamps_scores_to_a_ceiling() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: false,
         })
         .expect("formula query failed");
 
@@ -3027,6 +3118,7 @@ fn query_groups_returns_one_group_per_key() {
                 filter: None,
                 score_threshold: None,
                 params: None,
+                with_prefetch_scores: false,
             },
             group_by: "category".to_string(),
             groups: 10,
@@ -3887,6 +3979,7 @@ fn query_order_by_populates_order_value() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: false,
         })
         .expect("order-by query failed");
 
@@ -4340,6 +4433,7 @@ fn query_batch_matches_individual_queries() {
         with_vector: None,
         with_payload: None,
         score_threshold: None,
+        with_prefetch_scores: false,
     };
 
     let requests = vec![
@@ -4616,6 +4710,7 @@ fn text_query_ranks_by_bm25() {
         filter: None,
         score_threshold: None,
         params: None,
+        with_prefetch_scores: false,
     };
 
     // Only "point two" holds "two"; "point" is in every title.

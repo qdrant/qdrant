@@ -27,6 +27,12 @@ pub struct QueryRequest {
     pub with_vector: WithVector,
     /// Select which payload to return with the response. Default is false.
     pub with_payload: WithPayloadInterface,
+    /// Return the score of each point in every prefetch of the request, in
+    /// [`ScoredPoint::prefetch`](segment::types::ScoredPoint::prefetch). Default is false.
+    ///
+    /// The results mirror the prefetch tree of the request: element `i` belongs to
+    /// `prefetches[i]`, at every nesting level. Ignored by queries without prefetches.
+    pub with_prefetch_scores: bool,
 }
 
 impl QueryRequest {
@@ -41,6 +47,7 @@ impl QueryRequest {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores: false,
         }
     }
 

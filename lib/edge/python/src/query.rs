@@ -62,6 +62,7 @@ impl PyQueryRequest {
         filter = None,
         score_threshold = None,
         params = None,
+        with_prefetch_scores = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -74,6 +75,7 @@ impl PyQueryRequest {
         filter: Option<PyFilter>,
         score_threshold: Option<f32>,
         params: Option<PySearchParams>,
+        with_prefetch_scores: Option<bool>,
     ) -> Self {
         Self(QueryRequest {
             prefetches: PyPrefetch::peel_vec(prefetches.unwrap_or_default()),
@@ -87,6 +89,7 @@ impl PyQueryRequest {
             filter: filter.map(Filter::from),
             score_threshold,
             params: params.map(SearchParams::from),
+            with_prefetch_scores: with_prefetch_scores.unwrap_or(false),
         })
     }
 
@@ -135,6 +138,11 @@ impl PyQueryRequest {
         PyWithPayload::wrap_ref(&self.0.with_payload)
     }
 
+    #[getter]
+    pub fn with_prefetch_scores(&self) -> bool {
+        self.0.with_prefetch_scores
+    }
+
     pub fn __repr__(&self) -> String {
         self.repr()
     }
@@ -153,6 +161,7 @@ impl PyQueryRequest {
             params: _,
             with_vector: _,
             with_payload: _,
+            with_prefetch_scores: _,
         } = self.0;
     }
 }

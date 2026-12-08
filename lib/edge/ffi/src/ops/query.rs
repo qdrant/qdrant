@@ -833,6 +833,11 @@ pub struct QueryRequest {
     /// Search tuning parameters.
     #[uniffi(default = None)]
     pub params: Option<SearchParams>,
+    /// Return the score of each point in every prefetch of the request, in
+    /// [`ScoredPoint::prefetch`](crate::types::ScoredPoint::prefetch).
+    /// Ignored by queries without `prefetches`.
+    #[uniffi(default = false)]
+    pub with_prefetch_scores: bool,
 }
 
 impl TryFrom<QueryRequest> for edge::QueryRequest {
@@ -849,6 +854,7 @@ impl TryFrom<QueryRequest> for edge::QueryRequest {
             filter,
             score_threshold,
             params,
+            with_prefetch_scores,
         } = r;
         Ok(edge::QueryRequest {
             prefetches: prefetches
@@ -868,6 +874,7 @@ impl TryFrom<QueryRequest> for edge::QueryRequest {
             filter: filter.map(SegmentFilter::try_from).transpose()?,
             score_threshold,
             params: params.map(SegmentSearchParams::from),
+            with_prefetch_scores,
         })
     }
 }

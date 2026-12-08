@@ -34,11 +34,11 @@ mod reexports_from_qdrant_crates {
         MatchPhrase, MatchPrefix, MatchSubstring, MatchText, MatchTextAny, MatchValue, Memory,
         MinShould, MultiVectorComparator, MultiVectorConfig, Nested, NestedCondition, Payload,
         PayloadFieldSchema, PayloadIndexInfo, PayloadSchemaParams, PayloadSchemaType,
-        PayloadSelector, PayloadSelectorExclude, PayloadSelectorInclude, ProductQuantizationConfig,
-        QuantizationConfig, QuantizationSearchParams, Range, RangeInterface,
-        ScalarQuantizationConfig, ScalarType, ScoredPoint, SearchParams, SegmentConfig,
-        SegmentState, Slice, SliceCondition, SparseVectorDataConfig, ValueVariants, ValuesCount,
-        VectorDataConfig, VectorStorageDatatype, WithPayloadInterface, WithVector,
+        PayloadSelector, PayloadSelectorExclude, PayloadSelectorInclude, PrefetchResult,
+        PrefetchResults, ProductQuantizationConfig, QuantizationConfig, QuantizationSearchParams,
+        Range, RangeInterface, ScalarQuantizationConfig, ScalarType, ScoredPoint, SearchParams,
+        SegmentConfig, SegmentState, Slice, SliceCondition, SparseVectorDataConfig, ValueVariants,
+        ValuesCount, VectorDataConfig, VectorStorageDatatype, WithPayloadInterface, WithVector,
     };
     pub use segment::vector_storage::query::{
         ContextPair, ContextQuery, DiscoverQuery, FeedbackItem,
