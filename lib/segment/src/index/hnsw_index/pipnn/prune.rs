@@ -35,7 +35,18 @@
 //! each writing to its own range of the result. A point's links only depend on its reservoir and
 //! on `score_internal`, so the result doesn't depend on the number of threads.
 //!
-//! Progress: each job adds its points to the counter of the final prune once it's done, see
+//! # Backends
+//!
+//! A [`PruneBackend`] can prune a level in batches instead, see [`prune`]. Each batch is exported
+//! as a [`PruneBatch`] on the current rayon pool, and the backend's links are taken as they come.
+//! Progress is added per batch. The CPU prunes whatever the backend declines, and the rest of
+//! the level after an error of the backend. Host memory while a batch is built: about 16 B per
+//! candidate (its entry in the point's list, then its id and score in the batch) plus 24 B per
+//! point. The backend's batch size bounds it.
+//!
+//! # Progress
+//!
+//! Each job adds its points to the counter of the final prune once it's done, see
 //! [`progress`](super::progress).
 
 use std::sync::atomic::AtomicBool;
@@ -48,6 +59,7 @@ use rayon::prelude::*;
 
 use super::hash_prune::Reservoirs;
 use super::progress::Counter;
+use super::prune_backend::{PruneBackend, PruneBatch};
 use super::vectors::IndexBuildVectors;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::links_container::LinksContainer;
@@ -64,6 +76,9 @@ const POINTS_PER_JOB: usize = 64;
 /// Links of `points` (the points of one level, sorted, distinct, non-deleted), at most `level_m`
 /// each, chosen from their reservoirs by the HNSW heuristic. In the order of `points`.
 ///
+/// If `backend` takes the level, it prunes it in batches of its own size, in the order of
+/// `points`, and the CPU prunes the rest if it fails (or declines). Each point is counted once.
+///
 /// Scores pairs as `score_internal` of HNSW insertion's scorer does, with a
 /// [`IndexBuildVectors::pair_scorer`] of `source`, which reads no original vector when it is
 /// quantized. Skips candidates that `not_deleted` rejects.
@@ -71,7 +86,82 @@ const POINTS_PER_JOB: usize = 64;
 /// Runs in parallel on the current rayon pool, and checks `stopped` before every
 /// [`POINTS_PER_JOB`] points. Adds all of `points` to `progress` by the time it returns, each job
 /// its own once it's done. Fails if a scorer over the original vectors can't be created.
+#[expect(clippy::too_many_arguments, reason = "the inputs of the final prune")]
 pub(super) fn prune(
+    reservoirs: &Reservoirs,
+    points: &[PointOffsetType],
+    level_m: usize,
+    source: IndexBuildVectors<'_>,
+    not_deleted: &NotDeletedChecker<'_>,
+    backend: Option<&dyn PruneBackend>,
+    stopped: &AtomicBool,
+    progress: Counter<'_>,
+) -> OperationResult<Vec<Vec<PointOffsetType>>> {
+    check_process_stopped(stopped)?;
+    let pruner = backend
+        .filter(|_| level_m > 0)
+        .and_then(|backend| backend.level(points.len(), reservoirs.capacity(), level_m));
+    let Some(mut pruner) = pruner else {
+        return prune_on_cpu(
+            reservoirs,
+            points,
+            level_m,
+            source,
+            not_deleted,
+            stopped,
+            progress,
+        );
+    };
+    let mut links = Vec::with_capacity(points.len());
+    for chunk in points.chunks(pruner.batch_points().max(1)) {
+        check_process_stopped(stopped)?;
+        let batch = PruneBatch::from_lists(
+            chunk
+                .par_iter()
+                .map(|&point| {
+                    let _scope = ambient::unmeasured_guard(reason("Internal operation"));
+                    candidates(reservoirs, point, not_deleted)
+                })
+                .collect(),
+            level_m,
+        );
+        // The backend logs its own errors; a wrong count is one too
+        let failure = match pruner.prune(&batch) {
+            Ok(batch_links) if batch_links.len() == chunk.len() => {
+                links.extend(batch_links);
+                progress.add(chunk.len() as u64);
+                continue;
+            }
+            Ok(batch_links) => {
+                format!("{} lists for {} points", batch_links.len(), chunk.len())
+            }
+            Err(error) => error.to_string(),
+        };
+        log::debug!(
+            "PiPNN prune backend failed after {} of {} points, the rest of the level on the \
+                 CPU: {failure}",
+            links.len(),
+            points.len(),
+        );
+        break;
+    }
+    // Releases the backend's level before the CPU prunes the rest
+    drop(pruner);
+    let rest = prune_on_cpu(
+        reservoirs,
+        &points[links.len()..],
+        level_m,
+        source,
+        not_deleted,
+        stopped,
+        progress,
+    )?;
+    links.extend(rest);
+    Ok(links)
+}
+
+/// The CPU's prune of `points`, see [`prune`].
+fn prune_on_cpu(
     reservoirs: &Reservoirs,
     points: &[PointOffsetType],
     level_m: usize,
@@ -137,6 +227,7 @@ fn candidates(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use common::bitvec::BitVec;
     use rand::rngs::StdRng;
@@ -149,6 +240,7 @@ mod tests {
     use crate::common::operation_error::OperationError;
     use crate::data_types::vectors::{VectorElementType, VectorRef};
     use crate::index::hnsw_index::pipnn::progress::TestCounter;
+    use crate::index::hnsw_index::pipnn::prune_backend::{LevelPruner, heuristic_links};
     use crate::index::hnsw_index::point_scorer::FilteredScorer;
     use crate::types::{
         BinaryQuantization, BinaryQuantizationConfig, BinaryQuantizationEncoding, Distance,
@@ -333,6 +425,7 @@ mod tests {
                 level_m,
                 self.source(),
                 &self.not_deleted(),
+                None,
                 stopped,
                 counter.counter(),
             );
@@ -734,6 +827,130 @@ mod tests {
         assert!(matches!(result, Err(OperationError::Cancelled { .. })));
     }
 
+    /// Points per batch of the test backend: several batches, the last one partial.
+    const BATCH_POINTS: usize = 37;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Takes,
+        FailsAtBatch(usize),
+        StopsAfterBatch(usize),
+        Declines,
+    }
+
+    /// A backend that prunes with the CPU's heuristic, and misbehaves as `kind` says.
+    struct TestBackend<'a> {
+        kind: Kind,
+        source: IndexBuildVectors<'a>,
+        stopped: &'a AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl TestBackend<'_> {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl PruneBackend for TestBackend<'_> {
+        fn level(
+            &self,
+            _points: usize,
+            _max_candidates: usize,
+            _level_m: usize,
+        ) -> Option<Box<dyn LevelPruner + '_>> {
+            match self.kind {
+                Kind::Declines => None,
+                Kind::Takes | Kind::FailsAtBatch(_) | Kind::StopsAfterBatch(_) => {
+                    Some(Box::new(TestPruner { backend: self }))
+                }
+            }
+        }
+    }
+
+    struct TestPruner<'a, 'b> {
+        backend: &'a TestBackend<'b>,
+    }
+
+    impl LevelPruner for TestPruner<'_, '_> {
+        fn batch_points(&self) -> usize {
+            BATCH_POINTS
+        }
+
+        fn prune(&mut self, batch: &PruneBatch) -> OperationResult<Vec<Vec<PointOffsetType>>> {
+            assert_eq!(batch.firsts().len(), batch.points() + 1);
+            assert_eq!(batch.ids().len(), *batch.firsts().last().unwrap());
+            assert_eq!(batch.scores().len(), batch.ids().len());
+            assert_eq!(batch.level_m(), LEVEL_M);
+            let call = self.backend.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            match self.backend.kind {
+                Kind::FailsAtBatch(n) if call == n => {
+                    return Err(OperationError::service_error("test backend failure"));
+                }
+                Kind::StopsAfterBatch(n) if call == n => {
+                    self.backend.stopped.store(true, Ordering::Relaxed);
+                }
+                Kind::Takes | Kind::FailsAtBatch(_) | Kind::StopsAfterBatch(_) | Kind::Declines => {
+                }
+            }
+            let pairs = self.backend.source.pair_scorer(0)?;
+            Ok(heuristic_links(batch, |a, b| pairs.score(a, b)))
+        }
+    }
+
+    /// Whatever the backend does, every point is pruned once, with the CPU's links, and counted
+    /// once; a stop ends the prune.
+    #[rstest]
+    fn backend_batches_and_fallback(
+        #[values(
+            Kind::Takes,
+            Kind::FailsAtBatch(3),
+            Kind::StopsAfterBatch(1),
+            Kind::Declines
+        )]
+        kind: Kind,
+    ) {
+        let _scope = ambient::test_guard();
+        let fixture = Fixture::new(Data::Integer, Distance::Euclid, None);
+        let candidates = fixture.candidates(1);
+        let reservoirs = fixture.reservoirs(&candidates);
+        let stopped = AtomicBool::new(false);
+        let backend = TestBackend {
+            kind,
+            source: fixture.source(),
+            stopped: &stopped,
+            calls: AtomicUsize::new(0),
+        };
+        let counter = TestCounter::default();
+        let result = prune(
+            &reservoirs,
+            &fixture.points,
+            LEVEL_M,
+            fixture.source(),
+            &fixture.not_deleted(),
+            Some(&backend),
+            &stopped,
+            counter.counter(),
+        );
+        match kind {
+            Kind::StopsAfterBatch(_) => {
+                assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+                assert_eq!(backend.calls(), 1);
+                return;
+            }
+            Kind::Takes => assert_eq!(backend.calls(), fixture.points.len().div_ceil(BATCH_POINTS)),
+            Kind::FailsAtBatch(n) => assert_eq!(backend.calls(), n),
+            Kind::Declines => assert_eq!(backend.calls(), 0),
+        }
+        let expected = fixture.expected(&candidates, LEVEL_M, |p| fixture.scorer(p));
+        assert_same_links(&fixture.points, &result.unwrap(), &expected);
+        assert_eq!(
+            counter.load(),
+            fixture.points.len() as u64,
+            "each point counted once",
+        );
+    }
+
     #[test]
     fn no_points() {
         let _scope = ambient::test_guard();
@@ -746,6 +963,7 @@ mod tests {
             LEVEL_M,
             fixture.source(),
             &fixture.not_deleted(),
+            None,
             &AtomicBool::new(false),
             counter.counter(),
         )
@@ -766,6 +984,7 @@ mod tests {
             LEVEL_M,
             fixture.source(),
             &fixture.not_deleted(),
+            None,
             &AtomicBool::new(false),
             counter.counter(),
         )

@@ -1,0 +1,193 @@
+#version 460
+// Tile: one workgroup per tile of a launch, TR rows by TC columns of one job, read from the
+// slab. WORKGROUP = 256 invocations in a 16 x 16 grid, each (TR / 16) x (TC / 16) dot
+// products, staged STAGE_FLOATS floats at a time through shared memory. The chain of fused
+// multiply-adds restarts every 256 floats and the slices are added in order, `precise`, like
+// the CPU's f32 kernels (pairwise::KernelElem for f32). The dot products are combined into
+// scores (`combine`), then the top-k scan runs on all invocations: WORKGROUP / TR per row, each
+// a share of the tile's columns, merged at the end into the partial list of (row, column
+// tile).
+#extension GL_GOOGLE_include_directive : require
+#include "pipnn_common.comp"
+
+#if WORKGROUP != 256
+#error "the 16 x 16 grid of the tile kernel needs 256 invocations"
+#endif
+#if TR % 16 != 0 || TC % 16 != 0 || WORKGROUP % TR != 0 || TC % (WORKGROUP / TR) != 0
+#error "the tile does not divide into the grid"
+#endif
+#if PADDED_DIM % STAGE_FLOATS != 0 || STAGE_FLOATS % 4 != 0 || 256 % STAGE_FLOATS != 0
+#error "rows must be padded to whole stages of whole vec4"
+#endif
+// SHARED_WORDS comes from `Tile::shared_words`: the stage, the score tile, or the lists of
+// the final merge, whichever is largest.
+#if STAGE_FLOATS * (TR + 4) + STAGE_FLOATS * (TC + 4) > SHARED_WORDS || TR * (TC + 1) > SHARED_WORDS || 2 * TR * KTOP > SHARED_WORDS
+#error "SHARED_WORDS is below what the tile kernel uses"
+#endif
+
+layout(local_size_x = WORKGROUP) in;
+
+layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
+    vec4 data[];
+} slab;
+
+layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
+    float data[];
+} slabValues;
+
+// (job, row tile, column tile, 0)
+layout(set = 0, binding = BINDING_TILES) readonly restrict buffer Tiles {
+    uvec4 data[];
+} tiles;
+
+layout(set = 0, binding = BINDING_PARTIAL_SCORES) writeonly restrict buffer PartialScores {
+    float data[];
+} partialScores;
+
+layout(set = 0, binding = BINDING_PARTIAL_COLS) writeonly restrict buffer PartialCols {
+    uint data[];
+} partialCols;
+
+const uint BK = STAGE_FLOATS;
+// vec4 per row and stage
+const uint BV = BK / 4;
+const uint SLICE = 256;
+const uint MR = TR / 16, NC = TC / 16;
+// Row strides of the stage (transposed, a row of BK floats per column) and of the score tile
+const uint SA = TR + 4, SB = TC + 4, SS = TC + 1;
+// Invocations per row in the scan, and the columns each scans
+const uint PARTS = WORKGROUP / TR;
+const uint SCOLS = TC / PARTS;
+// vec4 loads per invocation per stage
+const uint IA = (TR * BV + WORKGROUP - 1) / WORKGROUP;
+const uint IB = (TC * BV + WORKGROUP - 1) / WORKGROUP;
+// 32-bit words: floats as their bits (`floatBitsToUint`, which keeps them), so that the column
+// positions of the final merge are stored as they are, never as the bits of a float.
+shared uint sm[SHARED_WORDS];
+
+void main() {
+    uint tileIndex = group_index();
+    // The same for the whole workgroup, so no invocation misses a barrier
+    if (tileIndex >= params.tileCount) {
+        return;
+    }
+    uvec4 t = tiles.data[tileIndex];
+    uint rt = t.y, ct = t.z;
+    Job job = load_job(t.x);
+    uint n = job.rows, L = job.cols;
+    uint T = (L + TC - 1) / TC;
+    uint tid = gl_LocalInvocationIndex, tx = tid % 16, ty = tid / 16;
+
+    // The slab vec4 this invocation loads per stage: piece idx % BV of row (column) idx / BV
+    uint abase[IA];
+    bool aok[IA];
+    [[unroll]] for (uint it = 0; it < IA; it++) {
+        uint idx = tid + it * WORKGROUP;
+        uint r = rt * TR + idx / BV;
+        aok[it] = idx < TR * BV && r < n;
+        abase[it] = aok[it] ? (job.slabRow + r) * ROW_VEC4S + idx % BV : 0;
+    }
+    uint bbase[IB];
+    bool bok[IB];
+    [[unroll]] for (uint it = 0; it < IB; it++) {
+        uint idx = tid + it * WORKGROUP;
+        uint c = ct * TC + idx / BV;
+        bok[it] = idx < TC * BV && c < L;
+        bbase[it] = bok[it] ? (job.slabCol + c) * ROW_VEC4S + idx % BV : 0;
+    }
+
+    precise float acc[MR][NC];
+    precise float tot[MR][NC];
+    [[unroll]] for (uint i = 0; i < MR; i++)
+        [[unroll]] for (uint j = 0; j < NC; j++) { acc[i][j] = 0.0; tot[i][j] = 0.0; }
+    for (uint k0 = 0; k0 < PADDED_DIM; k0 += BK) {
+        [[unroll]] for (uint it = 0; it < IA; it++) {
+            uint idx = tid + it * WORKGROUP;
+            if (idx < TR * BV) {
+                uvec4 a = floatBitsToUint(aok[it] ? slab.data[abase[it] + k0 / 4] : vec4(0.0));
+                uint lr = idx / BV, lq = idx % BV;
+                sm[(lq * 4 + 0) * SA + lr] = a.x; sm[(lq * 4 + 1) * SA + lr] = a.y;
+                sm[(lq * 4 + 2) * SA + lr] = a.z; sm[(lq * 4 + 3) * SA + lr] = a.w;
+            }
+        }
+        [[unroll]] for (uint it = 0; it < IB; it++) {
+            uint idx = tid + it * WORKGROUP;
+            if (idx < TC * BV) {
+                uvec4 b = floatBitsToUint(bok[it] ? slab.data[bbase[it] + k0 / 4] : vec4(0.0));
+                uint lc = idx / BV, lq = idx % BV;
+                uint o = BK * SA;
+                sm[o + (lq * 4 + 0) * SB + lc] = b.x; sm[o + (lq * 4 + 1) * SB + lc] = b.y;
+                sm[o + (lq * 4 + 2) * SB + lc] = b.z; sm[o + (lq * 4 + 3) * SB + lc] = b.w;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+            float ar[MR], br[NC];
+            [[unroll]] for (uint i = 0; i < MR; i++) ar[i] = uintBitsToFloat(sm[kk * SA + ty * MR + i]);
+            [[unroll]] for (uint j = 0; j < NC; j++) br[j] = uintBitsToFloat(sm[BK * SA + kk * SB + tx * NC + j]);
+            [[unroll]] for (uint i = 0; i < MR; i++)
+                [[unroll]] for (uint j = 0; j < NC; j++) acc[i][j] = fma(ar[i], br[j], acc[i][j]);
+        }
+        barrier();
+        if ((k0 + BK) % SLICE == 0 || k0 + BK >= PADDED_DIM) {
+            bool first = k0 + BK <= SLICE;
+            [[unroll]] for (uint i = 0; i < MR; i++)
+                [[unroll]] for (uint j = 0; j < NC; j++) {
+                    tot[i][j] = first ? acc[i][j] : tot[i][j] + acc[i][j];
+                    acc[i][j] = 0.0;
+                }
+        }
+    }
+
+    // The scores of the tile into shared memory (the stage is free after the last barrier)
+    float va[MR], vb[NC];
+    [[unroll]] for (uint i = 0; i < MR; i++) {
+        uint r = rt * TR + ty * MR + i;
+        va[i] = r < n ? slabValues.data[job.slabRow + r] : 0.0;
+    }
+    [[unroll]] for (uint j = 0; j < NC; j++) {
+        uint c = ct * TC + tx * NC + j;
+        vb[j] = c < L ? slabValues.data[job.slabCol + c] : 0.0;
+    }
+    [[unroll]] for (uint i = 0; i < MR; i++)
+        [[unroll]] for (uint j = 0; j < NC; j++)
+            sm[(ty * MR + i) * SS + tx * NC + j] = floatBitsToUint(combine(tot[i][j], va[i], vb[j]));
+    barrier();
+
+    uint srow = tid % TR, part = tid / TR;
+    uint row = rt * TR + srow;
+    TOPK_INIT(bs, bc)
+    if (row < n) {
+        uint c0 = part * SCOLS;
+        for (uint c = c0; c < c0 + SCOLS; c++) {
+            uint col = ct * TC + c;
+            if (col >= L) break;
+            uint s = sm[srow * SS + c];
+            if (is_nan_bits(s) || (job.skipSelf != 0 && col == row)) continue;
+            TOPK_INSERT(bs, bc, uintBitsToFloat(s), col)
+        }
+    }
+    barrier();
+    // Parts 1.. hand their lists to part 0 through shared memory, one part at a time
+    for (uint p = 1; p < PARTS; p++) {
+        if (part == p)
+            [[unroll]] for (uint q = 0; q < KTOP; q++) {
+                sm[srow * KTOP + q] = floatBitsToUint(bs[q]);
+                sm[TR * KTOP + srow * KTOP + q] = bc[q];
+            }
+        barrier();
+        if (part == 0)
+            [[unroll]] for (uint q = 0; q < KTOP; q++) {
+                uint c = sm[TR * KTOP + srow * KTOP + q];
+                if (c != NO_PICK) TOPK_INSERT(bs, bc, uintBitsToFloat(sm[srow * KTOP + q]), c)
+            }
+        barrier();
+    }
+    if (part == 0 && row < n) {
+        uint o = job.partialFirst + (row * T + ct) * KTOP;
+        [[unroll]] for (uint q = 0; q < KTOP; q++) {
+            partialScores.data[o + q] = bs[q];
+            partialCols.data[o + q] = bc[q];
+        }
+    }
+}
