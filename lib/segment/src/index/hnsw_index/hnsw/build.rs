@@ -50,6 +50,7 @@ mod remote_steps;
 #[path = "build/no_remote_steps.rs"]
 mod remote_steps;
 
+use self::block_budget::needs_main_graph;
 use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
@@ -105,6 +106,25 @@ impl HNSWIndex {
         let mut config = derive_config(&hnsw_config, &*vector_storage_ref, total_vector_count);
 
         let payload_m = payload_hnsw_m(&config);
+        let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
+
+        // Decided before anything else: the method to build with, the remote task and the old
+        // graph to reuse all follow the `m` of the graph that is built. It is saved with the
+        // graph, so the next build compares against it.
+        if config.m == 0
+            && needs_main_graph(
+                &payload_block_fields,
+                &payload_index_ref,
+                &config,
+                total_vector_count,
+                stopped,
+            )?
+        {
+            let HnswM { m, m0 } = payload_m;
+            config.m = m;
+            config.m0 = m0;
+        }
+
         let num_entries = std::cmp::max(
             1,
             total_vector_count
@@ -140,7 +160,6 @@ impl HNSWIndex {
             migrate: progress.subtask("migrate"),
             main_graph: progress.subtask("main_graph"),
         });
-        let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
 
         // Remote indexing, if configured and the vector data is large enough (§4.2)
         let remote = remote_steps::build_args(
