@@ -267,6 +267,18 @@ impl ResponseError for HttpError {
             StorageError::InsufficientStorage { .. } => http::StatusCode::INSUFFICIENT_STORAGE,
         }
     }
+
+    fn error_response(&self) -> HttpResponse {
+        let status = self.status_code();
+
+        if status == http::StatusCode::NOT_MODIFIED {
+            return HttpResponse::build(status).finish();
+        }
+
+        HttpResponse::build(status)
+            .insert_header((header::CONTENT_TYPE, "text/plain; charset=utf-8"))
+            .body(self.to_string())
+    }
 }
 
 impl From<StorageError> for HttpError {
@@ -284,5 +296,57 @@ impl From<CollectionError> for HttpError {
 impl From<std::io::Error> for HttpError {
     fn from(err: std::io::Error) -> Self {
         HttpError(err.into()) // TODO: Is this good enough?.. 🤔
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use actix_web::App;
+    use actix_web::body::to_bytes;
+    use actix_web::test;
+    use actix_web::web;
+
+    use super::*;
+
+    async fn error_response(error: StorageError) -> actix_web::dev::ServiceResponse {
+        let app = test::init_service(App::new().route(
+            "/",
+            web::get().to(move || {
+                let error = HttpError::from(error.clone());
+                async move { Err::<HttpResponse, HttpError>(error) }
+            }),
+        ))
+        .await;
+
+        let request = test::TestRequest::get().uri("/").to_request();
+        test::call_service(&app, request).await
+    }
+
+    #[actix_web::test]
+    async fn empty_partial_snapshot_response_has_no_body() {
+        let response = error_response(StorageError::EmptyPartialSnapshot { shard_id: 0 }).await;
+
+        assert_eq!(response.status(), http::StatusCode::NOT_MODIFIED);
+        let has_content_type = response.headers().contains_key(header::CONTENT_TYPE);
+
+        let body = to_bytes(response.into_body()).await.unwrap();
+        assert!(
+            body.is_empty(),
+            "304 response must not include a body, got: {:?}",
+            String::from_utf8_lossy(&body),
+        );
+        assert!(
+            !has_content_type,
+            "304 response must not include content metadata",
+        );
+    }
+
+    #[actix_web::test]
+    async fn other_errors_still_have_a_body() {
+        let response = error_response(StorageError::bad_input("bad input")).await;
+
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body()).await.unwrap();
+        assert!(!body.is_empty());
     }
 }
