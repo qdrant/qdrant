@@ -236,15 +236,17 @@ fn link_blocks(
                 break;
             }
             let nearest = candidates.take_nearest(&short, STEPS_PER_ROUND, &mut stepped_from);
+            if nearest.is_empty() {
+                // Every candidate of the short blocks was stepped from
+                break;
+            }
             met.clear();
             for from in nearest {
                 step(from, &mut met);
             }
             // Before the score: most of the points met are in no short block
             met.retain(|&other| candidates.shares_wanted_block(other, &short));
-            if met.is_empty() {
-                break;
-            }
+            // With nothing met, the next round steps from the candidates that are left
             candidates.score(&mut scorer, &met)?;
             scored += met.len();
         }
