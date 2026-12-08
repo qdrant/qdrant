@@ -331,6 +331,8 @@ impl Consensus {
             id: state_ref.this_peer_id(),
             applied: state_ref.last_applied_entry().unwrap_or_default(),
             batch_append: true,
+            // A peer removed while down keeps campaigning; pre-vote stops it from raising the term.
+            pre_vote: true,
             ..Default::default()
         };
 
