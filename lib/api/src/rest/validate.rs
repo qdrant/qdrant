@@ -323,7 +323,10 @@ pub fn validate_relevance_feedback_input(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rest::schema::{FeedbackItem, FeedbackStrategy, NaiveFeedbackStrategy, NaiveFeedbackStrategyParams, RelevanceFeedbackInput};
+    use crate::rest::schema::{
+        FeedbackItem, FeedbackStrategy, NaiveFeedbackStrategy, NaiveFeedbackStrategyParams,
+        RelevanceFeedbackInput,
+    };
 
     fn feedback_input_with_len(len: usize) -> RelevanceFeedbackInput {
         RelevanceFeedbackInput {
