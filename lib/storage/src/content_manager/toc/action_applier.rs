@@ -429,6 +429,21 @@ impl TableOfContent {
                 Ok(())
             }
 
+            Action::ScaleDownCleanupAfterTransfer {
+                collection,
+                transfer,
+            } => {
+                let collection = self.get_collection_unchecked(collection).await?;
+                let shard_holder = collection.shards_holder();
+                shard_holder
+                    .read()
+                    .await
+                    .retry_scale_down_cleanup(Some(transfer))
+                    .await?;
+
+                Ok(())
+            }
+
             Action::RevertHashRing { collection, key } => {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
