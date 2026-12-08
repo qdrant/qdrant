@@ -406,15 +406,13 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
-                // Keep cleanup failures local, the mark stays for the next retry
-                if state.is_none()
-                    && let Err(err) = shard_holder
+                // Cleanup failures stay local, their marks wait for the next retry
+                if state.is_none() {
+                    shard_holder
                         .read()
                         .await
                         .retry_scale_down_cleanup(None)
-                        .await
-                {
-                    log::error!("Failed scale-down cleanup after resharding ended: {err}");
+                        .await;
                 }
 
                 Ok(())
@@ -446,11 +444,12 @@ impl TableOfContent {
             } => {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
+                // Cleanup failures stay local, their marks wait for the next retry
                 shard_holder
                     .read()
                     .await
                     .retry_scale_down_cleanup(Some(transfer))
-                    .await?;
+                    .await;
 
                 Ok(())
             }

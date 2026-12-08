@@ -20,7 +20,7 @@ use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::resharding::{ReshardKey, ReshardState, ReshardingStage};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_trait::WaitUntil;
-use crate::shards::transfer::ShardTransfer;
+use crate::shards::transfer::{ShardTransfer, ShardTransferKey};
 
 /// Outcome of a resharding pre-check: whether caller should run the operation,
 /// or treat it as already-applied no-op.
@@ -465,6 +465,8 @@ impl ShardHolder {
 
     /// Scale-down resharding only. Delete points that were transferred from target
     /// shard during scale-down resharding.
+    ///
+    /// Logs failures and marks the shard for a retry, so an abort never stops halfway.
     pub async fn scale_down_cleanup_points(
         &self,
         resharding_key: &ReshardKey,
@@ -485,18 +487,26 @@ impl ShardHolder {
             }
 
             // Remove any points that might have been transferred from target shard
-            let cleaned = self
+            let cleaned = match self
                 .delete_points_outside_ring(id, shard, WaitUntil::Wal)
-                .await?;
+                .await
+            {
+                Ok(cleaned) => cleaned,
+                Err(err) => {
+                    log::error!("Failed scale-down cleanup of shard {id}, retrying later: {err}");
+                    false
+                }
+            };
 
             // An incoming transfer may bring copies back
             let this_peer_id = shard.this_peer_id();
             let incoming = self.get_transfers(|transfer| {
                 transfer.to == this_peer_id && is_plain_transfer_into(transfer, id)
             });
-            if !cleaned || !incoming.is_empty() {
-                self.pending_scale_down_cleanup
-                    .write(|ids| ids.insert(id))?;
+            if (!cleaned || !incoming.is_empty())
+                && let Err(err) = self.pending_scale_down_cleanup.write(|ids| ids.insert(id))
+            {
+                log::error!("Failed to mark shard {id} for scale-down cleanup retry: {err}");
             }
         }
 
@@ -507,10 +517,9 @@ impl ShardHolder {
     /// Keeps the mark while the local shard is a dummy.
     ///
     /// `ending` is a transfer that is ending but still registered. Call before promoting its target.
-    pub async fn retry_scale_down_cleanup(
-        &self,
-        ending: Option<&ShardTransfer>,
-    ) -> CollectionResult<()> {
+    ///
+    /// Logs failures and keeps their marks for the next retry.
+    pub async fn retry_scale_down_cleanup(&self, ending: Option<&ShardTransfer>) {
         let pending: Vec<ShardId> = self
             .pending_scale_down_cleanup
             .read()
@@ -520,35 +529,45 @@ impl ShardHolder {
         let ending = ending.map(ShardTransfer::key);
 
         for id in pending {
-            let Some(shard) = self.get_shard(id) else {
-                self.pending_scale_down_cleanup
-                    .write(|ids| ids.remove(&id))?;
-                continue;
-            };
-
-            let this_peer_id = shard.this_peer_id();
-            let incoming = self.get_transfers(|transfer| {
-                transfer.to == this_peer_id
-                    && is_plain_transfer_into(transfer, id)
-                    && Some(transfer.key()) != ending
-            });
-            let key = self.shard_id_to_key_mapping.get(&id);
-            let resharding = self
-                .resharding_state
-                .read()
-                .as_ref()
-                .is_some_and(|state| state.shard_key.as_ref() == key);
-            if !incoming.is_empty() || resharding {
-                continue;
+            if let Err(err) = self.retry_scale_down_cleanup_of(id, ending.as_ref()).await {
+                log::error!("Failed scale-down cleanup of shard {id}: {err}");
             }
+        }
+    }
 
-            if self
-                .delete_points_outside_ring(id, shard, WaitUntil::Segment)
-                .await?
-            {
-                self.pending_scale_down_cleanup
-                    .write(|ids| ids.remove(&id))?;
-            }
+    async fn retry_scale_down_cleanup_of(
+        &self,
+        id: ShardId,
+        ending: Option<&ShardTransferKey>,
+    ) -> CollectionResult<()> {
+        let Some(shard) = self.get_shard(id) else {
+            self.pending_scale_down_cleanup
+                .write(|ids| ids.remove(&id))?;
+            return Ok(());
+        };
+
+        let this_peer_id = shard.this_peer_id();
+        let incoming = self.get_transfers(|transfer| {
+            transfer.to == this_peer_id
+                && is_plain_transfer_into(transfer, id)
+                && Some(&transfer.key()) != ending
+        });
+        let key = self.shard_id_to_key_mapping.get(&id);
+        let resharding = self
+            .resharding_state
+            .read()
+            .as_ref()
+            .is_some_and(|state| state.shard_key.as_ref() == key);
+        if !incoming.is_empty() || resharding {
+            return Ok(());
+        }
+
+        if self
+            .delete_points_outside_ring(id, shard, WaitUntil::Segment)
+            .await?
+        {
+            self.pending_scale_down_cleanup
+                .write(|ids| ids.remove(&id))?;
         }
 
         Ok(())
