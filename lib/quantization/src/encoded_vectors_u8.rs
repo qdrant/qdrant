@@ -345,6 +345,15 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         meta_path: &Path,
     ) -> UioResult<Self> {
         let metadata: Metadata = read_json_via(fs, meta_path)?;
+        match &metadata {
+            Metadata::Int8(MetadataInt8 {
+                actual_dim,
+                alpha: _,
+                offset: _,
+                multiplier: _,
+                vector_parameters,
+            }) => validate_actual_dim(*actual_dim, vector_parameters)?,
+        }
         let result = Self {
             encoded_vectors,
             metadata,
@@ -391,15 +400,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
             offset,
             multiplier,
         } = parameters;
-        if actual_dim != get_actual_dim(&vector_parameters) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "scalar quantization: actual dim {actual_dim} does not match dim {}",
-                    vector_parameters.dim,
-                ),
-            ));
-        }
+        validate_actual_dim(actual_dim, &vector_parameters)?;
         let result = Self {
             encoded_vectors,
             metadata: Metadata::Int8(MetadataInt8 {
@@ -818,6 +819,26 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
             encoded_query: query,
         }
     }
+}
+
+/// Check that `actual_dim` is the padded dimension of `vector_parameters`.
+///
+/// Scoring reads `actual_dim` elements of both the stored vector and the encoded query, and the
+/// query only holds the padded dimension. The metadata may come from a crafted snapshot.
+fn validate_actual_dim(
+    actual_dim: usize,
+    vector_parameters: &VectorParameters,
+) -> std::io::Result<()> {
+    if actual_dim != get_actual_dim(vector_parameters) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "scalar quantization: actual dim {actual_dim} does not match dim {}",
+                vector_parameters.dim,
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn get_actual_dim(vector_parameters: &VectorParameters) -> usize {
