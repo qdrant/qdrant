@@ -108,12 +108,19 @@ impl Buffer {
         // Allocate memory for the buffer.
         let buffer_allocation_requirements =
             unsafe { device.vk_device().get_buffer_memory_requirements(vk_buffer) };
-        let allocation_result = device.allocate(&AllocationCreateDesc {
-            name: name.as_ref(),
-            requirements: buffer_allocation_requirements,
-            location,
-            linear: true, // Buffers are always linear.
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+        let allocate = |location| {
+            device.allocate(&AllocationCreateDesc {
+                name: name.as_ref(),
+                requirements: buffer_allocation_requirements,
+                location,
+                linear: true, // Buffers are always linear.
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+        };
+        let allocation_result = allocate(location).or_else(|error| match buffer_type {
+            // No room in host memory: the allocator's own choice may still have some
+            BufferType::CpuToGpu => allocate(MemoryLocation::CpuToGpu),
+            BufferType::Uniform | BufferType::Storage | BufferType::GpuToCpu => Err(error),
         });
 
         // Check if the allocation was successful.
@@ -222,6 +229,14 @@ impl Buffer {
     }
 
     fn view(&self, range: Range<usize>) -> GpuResult<MappedMutexGuard<'_, [u8]>> {
+        // The allocation can be larger than the buffer
+        if range.end > self.size {
+            return Err(GpuError::OutOfBounds(format!(
+                "Out of bounds while accessing the buffer: \
+                 range {range:?} exceeds the buffer size of {} bytes.",
+                self.size
+            )));
+        }
         let slice = MutexGuard::try_map(self.allocation.lock(), |allocation| {
             allocation.mapped_slice_mut()
         })

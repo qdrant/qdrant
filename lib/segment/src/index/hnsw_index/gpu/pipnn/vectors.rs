@@ -42,6 +42,10 @@ pub(crate) const VALUE_FLOATS: usize = 4;
 /// length ([`F32Metric::CosineInvNorms`]), which is then all the vector has.
 const HALF_LOSS_SQ: f64 = 1.0 / 65536.0;
 
+/// The least normal half float, 2⁻¹⁴. The ones below it are subnormal: exact on the CPU, but
+/// a GPU is free to flush them to zero, so they count as lost.
+const HALF_MIN_NORMAL: f64 = 1.0 / 16384.0;
+
 /// What the vectors of an upload lose as half floats: the squares of the lengths of their
 /// differences from them, and of their own lengths, summed over the finite vectors. In f64:
 /// the squares of values this small are below f32.
@@ -466,7 +470,13 @@ impl GpuBuildVectors {
                 for (rounded, value) in rounded.iter().zip(vector) {
                     out_of_range |= rounded.is_infinite() && value.is_finite();
                     let (rounded, value) = (f64::from(*rounded), f64::from(*value));
-                    lost += (rounded - value) * (rounded - value);
+                    // A GPU may read a subnormal half float as zero
+                    let read = if rounded.abs() < HALF_MIN_NORMAL {
+                        0.0
+                    } else {
+                        rounded
+                    };
+                    lost += (read - value) * (read - value);
                     norm += value * value;
                 }
                 // Values too small for half floats round to zero, or to a few bits
@@ -912,6 +922,10 @@ mod tests {
         assert!(upload([1e-9, -2e-9, 3e-9]).is_none());
         // Subnormal half floats: a few bits each
         assert!(upload([1e-6, -2e-6, 3e-6]).is_none());
+        // Subnormal half floats that are exact: a GPU may still read them as zeros
+        assert!(upload([2f32.powi(-20), 2f32.powi(-19), -2f32.powi(-18)]).is_none());
+        // The least normal half float is kept
+        assert!(upload([2f32.powi(-14), 2f32.powi(-13), -2f32.powi(-12)]).is_some());
         // Squares below f32
         assert!(upload([1e-25, -2e-25, 3e-25]).is_none());
         assert!(upload([1.0, 1e-9, -3.0]).is_some());
