@@ -26,8 +26,8 @@ use crate::segment::Segment;
 use crate::segment_constructor::VectorIndexBuildArgs;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{
-    Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Match,
-    PayloadSchemaType, SearchParams, SeqNumberType,
+    Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig, IndexingEffort,
+    Match, PayloadSchemaType, SearchParams, SeqNumberType,
 };
 
 const DIM: usize = 16;
@@ -54,10 +54,24 @@ struct Tags {
 }
 
 /// About 216 points per tag, and 10.8 times the points of the segment in all the blocks of
-/// the field: above its budget of 8 times.
+/// the field: above its budget of 8 times, and within the 16 times of a high effort.
 const OVER_BUDGET: Tags = Tags {
     count: 100,
     per_point: 12,
+};
+
+/// About 180 points per tag, and 6.3 times the points of the segment in all the blocks: above
+/// the budget of a low effort, 4 times, and within the default one.
+const OVER_LOW_BUDGET: Tags = Tags {
+    count: 70,
+    per_point: 7,
+};
+
+/// About 216 points per tag, and 18 times the points of the segment in all the blocks: above
+/// the budget of a high effort, 16 times, and within the 32 times of the highest one.
+const OVER_HIGH_BUDGET: Tags = Tags {
+    count: 167,
+    per_point: 20,
 };
 
 /// About 240 points per tag, and 3.6 times the points of the segment in all the blocks.
@@ -110,8 +124,17 @@ fn make_segment(path: &Path, vectors: &[Vec<f32>], tags: Tags) -> (Segment, Vec<
 }
 
 /// What the index of `segment` at `path` is built and opened with: `m = 0`, so no main graph is
-/// asked for.
+/// asked for, and the default effort.
 fn open_args<'a>(path: &'a Path, segment: &Segment) -> HnswIndexOpenArgs<'a> {
+    open_args_with_effort(path, segment, None)
+}
+
+/// Like [`open_args`], with an `indexing_effort`.
+fn open_args_with_effort<'a>(
+    path: &'a Path,
+    segment: &Segment,
+    indexing_effort: Option<IndexingEffort>,
+) -> HnswIndexOpenArgs<'a> {
     let full_scan_threshold_kb = THRESHOLD_POINTS * DIM * size_of::<f32>() / 1024;
     let hnsw_config = HnswConfig {
         m: 0,
@@ -119,6 +142,7 @@ fn open_args<'a>(path: &'a Path, segment: &Segment) -> HnswIndexOpenArgs<'a> {
         full_scan_threshold: full_scan_threshold_kb,
         max_indexing_threads: 1,
         payload_m: Some(PAYLOAD_M),
+        indexing_effort,
         ..Default::default()
     };
     HnswIndexOpenArgs {
@@ -151,9 +175,18 @@ fn build_index_counting<R: Rng + ?Sized>(
     segment: &Segment,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
 ) -> (HNSWIndex, usize) {
+    build_counting(rng, open_args(path, segment), old_indices)
+}
+
+/// Like [`build_index_counting`], with any `open_args`.
+fn build_counting<R: Rng + ?Sized>(
+    rng: &mut R,
+    open_args: HnswIndexOpenArgs<'_>,
+    old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
+) -> (HNSWIndex, usize) {
     let (progress_view, progress) = new_progress_tracker();
     let index = HNSWIndex::build(
-        open_args(path, segment),
+        open_args,
         VectorIndexBuildArgs {
             permit: &mut ResourcePermit::dummy(1),
             old_indices,
@@ -351,6 +384,59 @@ fn test_field_within_budget_gets_no_main_graph() {
 
     let filtered = recall(&index, &mut rng, Some(&tag_filter(0)));
     assert!(filtered >= 0.9, "recall {filtered:.3}");
+}
+
+/// The budget follows the effort of the build. Tags over the budget of one effort get a main
+/// graph there, and the blocks within that budget. They are within the budget of the next
+/// effort, where they get no main graph, and every block.
+#[test]
+fn test_budget_follows_the_effort() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("budget_effort").tempdir().unwrap();
+
+    let vectors = vectors(&mut rng);
+    // Tags, the effort whose budget they are over, that budget in segments, the next effort
+    let cases = [
+        (
+            OVER_LOW_BUDGET,
+            IndexingEffort::Low,
+            4,
+            IndexingEffort::Medium,
+        ),
+        (OVER_BUDGET, IndexingEffort::Medium, 8, IndexingEffort::High),
+        (
+            OVER_HIGH_BUDGET,
+            IndexingEffort::High,
+            16,
+            IndexingEffort::XHigh,
+        ),
+    ];
+    for (tags, effort, budget_segments, next_effort) in cases {
+        let path = dir.path().join(format!("{effort:?}"));
+        let (segment, tag_points) = make_segment(&path.join("segment"), &vectors, tags);
+        let block_total = tag_points.iter().sum::<usize>();
+        let budget = budget_segments * POINTS;
+        assert!(
+            (budget + 1..=2 * budget).contains(&block_total),
+            "{block_total} points in blocks, budget {budget} with {effort:?}",
+        );
+
+        let over_path = path.join("hnsw_over");
+        let args = open_args_with_effort(&over_path, &segment, Some(effort));
+        let (_, block_points) = build_counting(&mut rng, args, &[]);
+        assert_eq!(saved_config(&over_path).m, PAYLOAD_M, "{effort:?}");
+        assert!(
+            (budget / 2..=budget).contains(&block_points),
+            "{block_points} points linked in blocks, budget {budget} with {effort:?}",
+        );
+
+        let within_path = path.join("hnsw_within");
+        let args = open_args_with_effort(&within_path, &segment, Some(next_effort));
+        let (_, block_points) = build_counting(&mut rng, args, &[]);
+        assert_eq!(saved_config(&within_path).m, 0, "{next_effort:?}");
+        assert_eq!(block_points, block_total, "{next_effort:?}");
+    }
 }
 
 /// The next build of a segment over budget decides the same, so it heals the graph with the

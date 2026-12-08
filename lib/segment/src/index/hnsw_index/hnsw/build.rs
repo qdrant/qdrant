@@ -109,6 +109,7 @@ impl HNSWIndex {
 
         let payload_m = payload_hnsw_m(&config);
         let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
+        let effort = hnsw_config.indexing_effort();
 
         // No main graph was asked for, but the payload blocks of a field are too many to build
         // without one: build it, with the `m` of the payload links.
@@ -122,6 +123,7 @@ impl HNSWIndex {
                 &payload_index_ref,
                 &config,
                 total_vector_count,
+                effort,
                 stopped,
             )?
         {
@@ -162,6 +164,10 @@ impl HNSWIndex {
         if !ctx.has_main_graph() {
             debug!("skip building main HNSW graph");
         }
+
+        // Of one field. The same for a local and a remote build, which link the same blocks.
+        let block_budget =
+            block_budget::block_budget(total_vector_count, ctx.has_main_graph(), effort);
 
         // Progress subtasks, created before any work so that every phase is listed from the start
         ctx.progress = ctx.has_main_graph().then(|| MainGraphProgress {
@@ -235,7 +241,7 @@ impl HNSWIndex {
                 remote,
                 main_graph: pipnn_builder::main_graph_algorithm(
                     hnsw_config.indexing_algorithm(),
-                    hnsw_config.indexing_effort(),
+                    effort,
                 ),
             },
         )?;
@@ -250,6 +256,7 @@ impl HNSWIndex {
             &payload_index_ref,
             &vector_storage_ref,
             &config,
+            block_budget,
             stopped,
         )?;
 
@@ -304,6 +311,7 @@ impl HNSWIndex {
                     field: &field,
                     progress: field_progress,
                     skip,
+                    budget: block_budget,
                     blocks,
                     loader: BlockLoader {
                         payload_index: &payload_index_ref,
