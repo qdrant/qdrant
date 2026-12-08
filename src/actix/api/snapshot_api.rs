@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use ::common::ambient::AmbientFutureExt;
@@ -25,7 +24,6 @@ use reqwest::Url;
 use schemars::JsonSchema;
 use segment::common::BYTES_IN_MB;
 use serde::{Deserialize, Serialize};
-use shard::generations::ShardGenerations;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::{StorageError, StorageResult};
@@ -646,20 +644,10 @@ async fn delete_shard_snapshot(
     helpers::time_or_accept(future, query.wait.unwrap_or(true)).await
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct PartialSnapshotCreateParam {
-    /// Generations of the manifest sent in the body, in the text form of [`ShardGenerations`].
-    ///
-    /// Older versions accept only a manifest without generations (a bare map of segments), and
-    /// ignore query parameters, so a peer that may be older sends the generations here instead.
-    generations: Option<String>,
-}
-
 #[post("/collections/{collection_name}/shards/{shard}/snapshot/partial/create")]
 async fn create_partial_snapshot(
     dispatcher: web::Data<Dispatcher>,
     path: valid::Path<CollectionShardPath>,
-    query: web::Query<PartialSnapshotCreateParam>,
     manifest: web::Json<SnapshotManifest>,
     ActixAuth(auth): ActixAuth,
 ) -> Result<SnapshotStream, HttpError> {
@@ -667,27 +655,7 @@ async fn create_partial_snapshot(
         collection_name: collection,
         shard,
     } = path.into_inner();
-    let PartialSnapshotCreateParam { generations } = query.into_inner();
-    let mut manifest = manifest.into_inner();
-
-    let generations = generations
-        .map(|generations| ShardGenerations::from_str(&generations))
-        .transpose()
-        .map_err(|err| StorageError::bad_request(err.to_string()))?;
-
-    match (manifest.generations(), generations) {
-        (Some(in_manifest), Some(in_query)) => {
-            if in_manifest != &in_query {
-                return Err(StorageError::bad_request(format!(
-                    "generations in the manifest ({in_manifest}) \
-                     don't match the generations parameter ({in_query})",
-                ))
-                .into());
-            }
-        }
-        (None, Some(in_query)) => manifest.set_generations(Some(in_query)),
-        (Some(_), None) | (None, None) => {}
-    }
+    let manifest = manifest.into_inner();
 
     // nothing to verify.
     let pass = new_unchecked_verification_pass();
@@ -891,22 +859,13 @@ async fn recover_partial_snapshot_from(
                 partial_snapshot_temp_path.as_ref(),
             );
 
-            // The write replica may run an older version, which accepts only a bare map of
-            // segments and ignores unknown query parameters: send the generations separately
-            let create_snapshot_url = match snapshot_manifest.generations() {
-                Some(generations) => format!(
-                    "{create_snapshot_url}?generations={}",
-                    urlencoding::encode(&generations.to_string()),
-                ),
-                None => create_snapshot_url,
-            };
-
-            let response = http_client
-                .post(create_snapshot_url)
-                .json(snapshot_manifest.segments())
-                .send()
-                .await?
-                .error_for_status()?;
+            let response = request_partial_snapshot(
+                &http_client,
+                &create_snapshot_url,
+                &snapshot_manifest,
+            )
+            .await?
+            .error_for_status()?;
 
             if response.status() == reqwest::StatusCode::NOT_MODIFIED {
                 let shard_holder = collection.shards_holder();
@@ -984,6 +943,40 @@ async fn recover_partial_snapshot_from(
     helpers::time_or_accept(future, wait.unwrap_or(true)).await
 }
 
+/// Requests a partial snapshot for `manifest` from the write replica at `create_snapshot_url`.
+///
+/// Sends the manifest with its generations first. Older versions accept only the format before
+/// generations, a bare map of segments: they parse every key as a segment id, so they reject the
+/// manifest with 400 Bad Request. Then the same manifest is sent again as a bare map.
+async fn request_partial_snapshot(
+    http_client: &reqwest::Client,
+    create_snapshot_url: &str,
+    manifest: &SnapshotManifest,
+) -> reqwest::Result<reqwest::Response> {
+    let response = http_client
+        .post(create_snapshot_url)
+        .json(manifest)
+        .send()
+        .await?;
+
+    // Without generations, the manifest already is a bare map of segments
+    if response.status() != reqwest::StatusCode::BAD_REQUEST || manifest.generations().is_none() {
+        return Ok(response);
+    }
+
+    log::debug!(
+        "{create_snapshot_url} rejected the snapshot manifest with generations, \
+         retrying with segments only: {}",
+        response.text().await.unwrap_or_default(),
+    );
+
+    http_client
+        .post(create_snapshot_url)
+        .json(manifest.segments())
+        .send()
+        .await
+}
+
 #[get("/collections/{collection_name}/shards/{shard}/snapshot/partial/manifest")]
 async fn get_partial_snapshot_manifest(
     dispatcher: web::Data<Dispatcher>,
@@ -1040,3 +1033,6 @@ pub fn config_snapshots_api(cfg: &mut web::ServiceConfig) {
         .service(recover_partial_snapshot_from)
         .service(get_partial_snapshot_manifest);
 }
+
+#[cfg(test)]
+mod tests;

@@ -179,36 +179,11 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
     assert resp.status_code == 304
 
-    # The manifest format before generations (a bare map of segments) is still accepted, and the
-    # generations can be passed as a query parameter instead
+    # The manifest format before generations, a bare map of segments, is still accepted: older
+    # read replicas send it, and newer ones fall back to it when an older write replica rejects
+    # generations
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
     assert resp.status_code == 304
-
-    generations_param = generations_to_text(read_manifest["generations"])
-    resp = create_partial_snapshot(
-        write_peer,
-        shard = 0,
-        manifest = read_manifest["segments"],
-        params = { "generations": generations_param },
-    )
-    assert resp.status_code == 304
-
-    # Generations in the manifest and in the parameter must agree
-    resp = create_partial_snapshot(
-        write_peer,
-        shard = 0,
-        manifest = read_manifest,
-        params = { "generations": "" },
-    )
-    assert resp.status_code == 400
-
-    resp = create_partial_snapshot(
-        write_peer,
-        shard = 0,
-        manifest = read_manifest["segments"],
-        params = { "generations": "not-a-generation" },
-    )
-    assert resp.status_code == 400
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered
@@ -366,18 +341,13 @@ def try_recover_partial_snapshot_from(peer_url: str, recover_peer_url: str, shar
 
     return resp
 
-def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any, params = None):
+def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any):
     resp = requests.post(
         f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/create",
         json = manifest,
-        params = params,
     )
 
     return resp
-
-def generations_to_text(generations: list) -> str:
-    """Text form of a generations list, as the `generations` query parameter takes it"""
-    return ",".join(f"{generation['id']}:{generation['start']}" for generation in generations)
 
 def get_snapshot_manifest(peer_url: str, shard = 0):
     resp = requests.get(f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/manifest")

@@ -31,10 +31,8 @@ mod info;
 pub mod snapshot;
 #[cfg(test)]
 mod tests;
-mod text;
 
 pub use info::ShardGenerationsInfo;
-pub use text::ParseGenerationsError;
 
 /// The most generations a shard keeps. Older ones are dropped.
 ///

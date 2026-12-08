@@ -8,9 +8,8 @@
 //! - A manifest without generations is serialized as a bare map, so manifests from Edge shards
 //!   and older versions keep their format.
 //!
-//! Older versions reject the new format, because they parse every key as a segment id. Send
-//! [`SnapshotManifest::segments`] to a peer that may be older, and pass the generations
-//! separately.
+//! Older versions reject the new format with 400 Bad Request, because they parse every key as a
+//! segment id. A peer that gets that answer sends [`SnapshotManifest::segments`] instead.
 
 use std::collections::HashMap;
 
