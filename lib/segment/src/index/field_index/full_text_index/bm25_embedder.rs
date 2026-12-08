@@ -218,7 +218,7 @@ fn build_tokens_processor(
     // Historically `language: "none"` (and any other unsupported value) silently disabled both
     // stemming and stopwords. That hack is deprecated: use `stemmer: {"type": "none"}` plus an
     // empty stopword set instead. We still tolerate it to avoid breaking existing configs, but
-    // warn once so users can migrate (this runs once per embedded input).
+    // warn once so users can migrate (this runs every time an embedder is built).
     if stopwords.is_none() && stemmer.is_none() && Language::from_str(&language).is_err() {
         static DEPRECATION_WARNING: std::sync::Once = std::sync::Once::new();
         DEPRECATION_WARNING.call_once(|| {
