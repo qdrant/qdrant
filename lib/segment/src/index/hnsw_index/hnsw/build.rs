@@ -37,6 +37,7 @@ mod graph_builder;
 mod healing_builder;
 mod hnsw_builder;
 mod local_builder;
+mod over_budget_links;
 mod payload_blocks;
 mod pipnn_builder;
 #[cfg(feature = "remote-indexing")]
@@ -49,12 +50,12 @@ mod remote_steps;
 #[cfg(not(feature = "remote-indexing"))]
 #[path = "build/no_remote_steps.rs"]
 mod remote_steps;
-mod search_links;
 
 use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
+use self::over_budget_links::find_over_budget_links;
 use self::payload_blocks::{
     BlockLoader, FieldBlocks, field_over_budget_without_main_graph, field_payload_blocks,
     payload_block_fields,
@@ -272,56 +273,24 @@ impl HNSWIndex {
             .as_ref()
             .filter(|_| builder.seeds_payload_blocks());
 
-        // Large blocks get their links from one search per point in the main graph, instead of
-        // a graph each. Not when the blocks are the only links, or were prepared for a remote
-        // build
-        let min_search_block_size = search_links::min_block_size(total_vector_count);
-        let mut pending_search_links = None;
-        if let Some((_, fields)) = &progress_payload_blocks
-            && fallback_blocks.is_none()
-            && builder.local().ctx.has_main_graph()
-        {
-            let loader = BlockLoader {
-                payload_index: &payload_index_ref,
-                vector_storage: &vector_storage_ref,
-                config: &config,
-                stopped,
-            };
-            let mut large_blocks = Vec::new();
-            for (_, field, payload_schema) in fields {
-                let blocks = field_payload_blocks(
-                    field,
-                    payload_schema,
-                    &payload_index_ref,
-                    payload_seed,
-                    &config,
-                    stopped,
-                )?;
-                for block in blocks {
-                    if block.cardinality < min_search_block_size
-                        || !builder.local().fits(block.cardinality)
-                    {
-                        continue;
-                    }
-                    if let Some(block) = loader.load(block)? {
-                        large_blocks.push(block);
-                    }
-                }
-            }
-            debug!(
-                "searching the links of {} payload blocks in the main graph",
-                large_blocks.len()
-            );
-            pending_search_links = Some(search_links::find_search_links(
+        // The blocks that the budget of a field leaves out get links from the main graph. Not
+        // when the blocks were prepared for a remote build that fell back: those keep the
+        // budget alone
+        let over_budget_links = match &progress_payload_blocks {
+            Some((_, fields)) if fallback_blocks.is_none() => find_over_budget_links(
                 builder.local(),
-                large_blocks,
-                &search_links::SearchLinksParams {
-                    ef: config.ef_construct,
-                    m: payload_m.m0,
-                    main_links: config.m0,
+                fields.iter().map(|(_, field, schema)| (field, schema)),
+                BlockLoader {
+                    payload_index: &payload_index_ref,
+                    vector_storage: &vector_storage_ref,
+                    config: &config,
+                    stopped,
                 },
-            )?);
-        }
+                payload_seed,
+                payload_m,
+            )?,
+            Some(_) | None => None,
+        };
 
         if let Some((progress_additional_links, fields)) = progress_payload_blocks {
             progress_additional_links.start();
@@ -353,13 +322,6 @@ impl HNSWIndex {
                     &config,
                     stopped,
                 )?;
-                // The rest are linked by the search
-                let blocks: Vec<_> = blocks
-                    .into_iter()
-                    .filter(|block| {
-                        pending_search_links.is_none() || block.cardinality < min_search_block_size
-                    })
-                    .collect();
 
                 builder.build_field_blocks(FieldBlocks {
                     field: &field,
@@ -381,9 +343,9 @@ impl HNSWIndex {
         // Last, so that the connectivity check of the block graphs sees none of these links:
         // it is calibrated on the main graph, and would skip nearly every block in a graph
         // this dense
-        if let Some(search_links) = pending_search_links {
-            let added = search_links.merge(builder.local());
-            debug!("added {added} payload links found by the search");
+        if let Some(over_budget_links) = over_budget_links {
+            let added = over_budget_links.merge(builder.local());
+            debug!("added {added} payload links for the blocks over the budget");
         }
 
         // Consumes the builder: what it holds is released before the graph is saved

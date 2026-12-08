@@ -20,8 +20,9 @@ use crate::index::field_index::PayloadBlockCondition;
 ///
 /// With one value per point, a field whose blocks do not overlap holds every point once, a
 /// numeric field twice, and an integer field with both lookup and range three times: all far
-/// below the budget. Text fields and fields with many values per point can exceed it, and
-/// then filters on the blocks left out lose recall: this trades build time for it.
+/// below the budget. Text fields and fields with many values per point can exceed it. The
+/// blocks left out then get links from the main graph, see [`super::over_budget_links`]: much
+/// cheaper than a graph each, at some recall of the filters on them.
 const BLOCK_BUDGET_SEGMENTS: usize = 8;
 
 /// The budget of one field, in points, in a segment of `total_vector_count` points.
@@ -51,7 +52,7 @@ fn budget_with_main_graph(total_vector_count: usize) -> usize {
 /// follows from the values of its fields, and has no bound. Leaving blocks out is not safe
 /// there, see [`block_budget`]. With a main graph it is, so a build that was asked for none
 /// (`m == 0`) gets one if a field is over: it then links the blocks within the budget, like
-/// any other build, and the main graph connects the points of the rest.
+/// any other build, and the rest get their links from the main graph.
 ///
 /// A build within the budget stays without a main graph. That is every keyword, numeric or
 /// geo field with one value per point, such as a tenant field.
@@ -124,6 +125,27 @@ pub(super) fn retain_within_budget(
         blocks.retain(|_| within_budget.next().unwrap_or(true));
     }
     over_budget
+}
+
+/// The blocks of one field that are over `budget`, in order: those that
+/// [`retain_within_budget`] leaves out of the same blocks, with the same `fits`.
+///
+/// They get no graph of their own. With a main graph, they get links from it instead, see
+/// [`super::over_budget_links`].
+pub(super) fn over_budget_blocks(
+    blocks: Vec<PayloadBlockCondition>,
+    budget: usize,
+    fits: impl FnMut(usize) -> bool,
+) -> Vec<PayloadBlockCondition> {
+    let cardinalities: Vec<_> = blocks.iter().map(|block| block.cardinality).collect();
+    let (within_budget, over_budget) = within_budget(&cardinalities, budget, fits);
+    if over_budget.blocks == 0 {
+        return Vec::new();
+    }
+    std::iter::zip(blocks, within_budget)
+        .filter(|(_, stays)| !stays)
+        .map(|(block, _)| block)
+        .collect()
 }
 
 /// For each block, by its cardinality, whether it stays, and what is left out in total.
@@ -216,6 +238,37 @@ mod tests {
         let mut no_blocks = Vec::new();
         let over_budget = retain_within_budget(&mut no_blocks, 0, |_| true);
         assert_eq!(over_budget.blocks, 0);
+    }
+
+    /// The blocks over the budget are exactly those that are not retained.
+    #[test]
+    fn blocks_over_budget_are_those_not_retained() {
+        let cardinalities = |blocks: &[PayloadBlockCondition]| {
+            blocks
+                .iter()
+                .map(|block| block.cardinality)
+                .collect::<Vec<_>>()
+        };
+        let blocks = || {
+            vec![
+                block("a", 30),
+                block("b", 10),
+                block("c", 50),
+                block("d", 20),
+                block("e", 25),
+            ]
+        };
+        let fits = |cardinality| cardinality <= 40;
+
+        // 10 + 20 fit the budget. 50 is too large to link, so it is neither kept nor over
+        let over_budget = over_budget_blocks(blocks(), 35, fits);
+        assert_eq!(cardinalities(&over_budget), [30, 25]);
+        let mut retained = blocks();
+        let _ = retain_within_budget(&mut retained, 35, fits);
+        assert_eq!(cardinalities(&retained), [10, 50, 20]);
+
+        assert!(over_budget_blocks(blocks(), 85, fits).is_empty());
+        assert!(over_budget_blocks(Vec::new(), 0, fits).is_empty());
     }
 
     #[test]
