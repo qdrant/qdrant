@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref as _;
-use std::sync::Arc;
 
 use common::ambient::AmbientFutureExt;
 use common::reason::reason;
 use common::types::DeferredBehavior;
-use segment::types::{Condition, CustomIdCheckerCondition as _, Filter, ShardKey};
+use segment::types::{CustomIdCheckerCondition as _, Filter, ShardKey};
 use shard::operations::point_ops::UpdateMode;
 
 use super::ShardHolder;
@@ -491,7 +490,8 @@ impl ShardHolder {
                 .delete_points_outside_ring(id, shard, WaitUntil::Wal)
                 .await
             {
-                Ok(cleaned) => cleaned,
+                Ok(ScaleDownCleanup::Done) => true,
+                Ok(ScaleDownCleanup::Postponed) => false,
                 Err(err) => {
                     log::error!("Failed scale-down cleanup of shard {id}, retrying later: {err}");
                     false
@@ -562,12 +562,15 @@ impl ShardHolder {
             return Ok(());
         }
 
-        if self
+        match self
             .delete_points_outside_ring(id, shard, WaitUntil::Segment)
             .await?
         {
-            self.pending_scale_down_cleanup
-                .write(|ids| ids.remove(&id))?;
+            ScaleDownCleanup::Done => {
+                self.pending_scale_down_cleanup
+                    .write(|ids| ids.remove(&id))?;
+            }
+            ScaleDownCleanup::Postponed => {}
         }
 
         Ok(())
@@ -578,22 +581,21 @@ impl ShardHolder {
         id: ShardId,
         shard: &ShardReplicaSet,
         wait: WaitUntil,
-    ) -> CollectionResult<bool> {
+    ) -> CollectionResult<ScaleDownCleanup> {
         // A dummy may stand in for shard files that load again later
         if shard.is_dummy().await {
-            log::warn!("Postponing scale-down cleanup of shard {id}, its local shard is a dummy");
-            return Ok(false);
+            log::debug!("Postponing scale-down cleanup of shard {id}, its local shard is a dummy");
+            return Ok(ScaleDownCleanup::Postponed);
         }
-        let Some(filter) = self.hash_ring_filter(id) else {
+        let Some(ring) = self.hash_ring_filter(id) else {
             log::warn!("Skipping scale-down cleanup of shard {id}, it has no hash ring");
-            return Ok(true);
+            return Ok(ScaleDownCleanup::Done);
         };
-        let filter = Filter::new_must_not(Condition::new_custom(Arc::new(filter)));
         shard
-            .delete_local_points(filter, DeferredBehavior::WithDeferred, wait)
+            .delete_local_points_outside_ring(&ring, DeferredBehavior::WithDeferred, wait)
             .unmeasured(reason("Internal operation"))
             .await?;
-        Ok(true)
+        Ok(ScaleDownCleanup::Done)
     }
 
     /// Revert resharding hash-ring into regular mode.
@@ -968,6 +970,13 @@ fn shard_key_fmt(key: &Option<ShardKey>) -> &dyn fmt::Display {
         Some(key) => key,
         None => &"default",
     }
+}
+
+#[must_use]
+enum ScaleDownCleanup {
+    Done,
+    /// The local shard is a dummy, keep the mark
+    Postponed,
 }
 
 fn is_plain_transfer_into(transfer: &ShardTransfer, shard_id: ShardId) -> bool {
