@@ -90,9 +90,18 @@ impl LocalShard {
             .get_size_stats(timeout.saturating_sub(start.elapsed()))
             .await?;
 
-        let generations = self
+        // Optional, like in cluster info: a lock timeout leaves the generations out instead of
+        // failing the whole shard's telemetry
+        let generations = match self
             .generations_info(timeout.saturating_sub(start.elapsed()))
-            .await?;
+            .await
+        {
+            Ok(generations) => Some(generations),
+            Err(err) => {
+                log::warn!("Failed to read shard generations for telemetry: {err}");
+                None
+            }
+        };
 
         Ok(LocalShardTelemetry {
             variant_name: None,
@@ -118,7 +127,7 @@ impl LocalShard {
             indexed_only_excluded_vectors: (!index_only_excluded_vectors.is_empty())
                 .then_some(index_only_excluded_vectors),
             update_queue: Some(self.local_update_queue_info().await),
-            generations: Some(generations),
+            generations,
         })
     }
 
