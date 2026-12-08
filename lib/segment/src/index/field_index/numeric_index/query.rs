@@ -202,8 +202,7 @@ where
         .map(|range| {
             let mut cardinality = range_cardinality(index, range)?;
             cardinality
-                .primary_clauses
-                .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
             Ok(cardinality)
         })
         .transpose()

@@ -23,7 +23,7 @@ use common::types::PointOffsetType;
 
 use crate::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::{CardinalityEstimation, PrimaryCondition};
+use crate::index::field_index::{CardinalityEstimation, PrimaryClause, PrimaryCondition};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::FieldCondition;
@@ -195,10 +195,13 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
                 min: 0,
                 exp: estimated,
                 max: estimated,
-                primary_clauses: vec![PrimaryCondition::from(FieldCondition::new_is_empty(
-                    key.clone(),
-                    true,
-                ))],
+                primary_clauses: vec![PrimaryClause {
+                    condition: PrimaryCondition::from(FieldCondition::new_is_empty(
+                        key.clone(),
+                        true,
+                    )),
+                    exp: estimated,
+                }],
             }
         } else {
             let count = has_values_flags.count_trues()?;
@@ -221,10 +224,13 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
                 min: 0,
                 exp: estimated,
                 max: estimated,
-                primary_clauses: vec![PrimaryCondition::from(FieldCondition::new_is_null(
-                    key.clone(),
-                    false,
-                ))],
+                primary_clauses: vec![PrimaryClause {
+                    condition: PrimaryCondition::from(FieldCondition::new_is_null(
+                        key.clone(),
+                        false,
+                    )),
+                    exp: estimated,
+                }],
             }
         }
     } else {

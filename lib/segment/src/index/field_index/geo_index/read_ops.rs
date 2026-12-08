@@ -319,9 +319,7 @@ pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(
             return Ok(None);
         };
         let mut estimation = geo.match_cardinality(&geo_hashes)?;
-        estimation
-            .primary_clauses
-            .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+        estimation.push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
         return Ok(Some(estimation));
     }
 
@@ -330,9 +328,7 @@ pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(
             return Ok(None);
         };
         let mut estimation = geo.match_cardinality(&geo_hashes)?;
-        estimation
-            .primary_clauses
-            .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+        estimation.push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
         return Ok(Some(estimation));
     }
 
@@ -364,8 +360,7 @@ pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(
         }
 
         exterior_estimation
-            .primary_clauses
-            .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+            .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
         return Ok(Some(exterior_estimation));
     }
 

@@ -182,7 +182,7 @@ where
                     let expected_draws = sample_target
                         .saturating_mul(available_points)
                         .div_ceil(unique_values_count.max(1));
-                    !self.should_pre_filter(filter, cardinality, Some(expected_draws))?
+                    !self.should_pre_filter(filter, cardinality, Some(expected_draws))
                 }
                 None => true,
             }

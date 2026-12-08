@@ -103,13 +103,9 @@ impl PayloadIndexRead for PlainPayloadIndex {
         Ok(self.id_tracker.borrow().available_point_count())
     }
 
-    fn filter_io(
-        &self,
-        _filter: &Filter,
-        _estimation: &CardinalityEstimation,
-    ) -> OperationResult<Option<FilterIo>> {
+    fn filter_io(&self, _filter: &Filter, _estimation: &CardinalityEstimation) -> Option<FilterIo> {
         // No field indexes: checks read the payload storage, which isn't priced as cold
-        Ok(None)
+        None
     }
 
     /// Forward to non nested implementation.

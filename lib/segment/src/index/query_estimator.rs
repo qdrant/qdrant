@@ -8,7 +8,7 @@ use std::cmp::{max, min};
 use itertools::Itertools;
 
 use crate::common::operation_error::OperationResult;
-use crate::index::field_index::{CardinalityEstimation, PrimaryCondition};
+use crate::index::field_index::{CardinalityEstimation, PrimaryClause};
 use crate::types::{Condition, Filter, MinShould};
 
 /// Re-estimate cardinality based on number of available vectors
@@ -146,7 +146,7 @@ pub fn combine_should_estimations(
     estimations: &[CardinalityEstimation],
     total: usize,
 ) -> CardinalityEstimation {
-    let mut clauses: Vec<PrimaryCondition> = vec![];
+    let mut clauses: Vec<PrimaryClause> = vec![];
     for estimation in estimations {
         if estimation.primary_clauses.is_empty() {
             // If some branch is un-indexed - we can't make
@@ -379,7 +379,7 @@ mod tests {
     #![expect(clippy::wildcard_enum_match_arm, reason = "test code")]
 
     use super::*;
-    use crate::index::field_index::ResolvedHasId;
+    use crate::index::field_index::{PrimaryCondition, ResolvedHasId};
     use crate::json_path::JsonPath;
     use crate::types::{FieldCondition, HasIdCondition};
 
@@ -412,60 +412,67 @@ mod tests {
             Condition::Slice(_) => panic!("unexpected Slice"),
             Condition::Field(field) => match field.key.to_string().as_str() {
                 "color" => CardinalityEstimation {
-                    primary_clauses: vec![PrimaryCondition::Condition(Box::new(field.clone()))],
+                    primary_clauses: vec![],
                     min: 100,
                     exp: 200,
                     max: 300,
-                },
+                }
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone()))),
                 "size" => CardinalityEstimation {
-                    primary_clauses: vec![PrimaryCondition::Condition(Box::new(field.clone()))],
+                    primary_clauses: vec![],
                     min: 100,
                     exp: 100,
                     max: 100,
-                },
+                }
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone()))),
                 "price" => CardinalityEstimation {
-                    primary_clauses: vec![PrimaryCondition::Condition(Box::new(field.clone()))],
+                    primary_clauses: vec![],
                     min: 10,
                     exp: 15,
                     max: 20,
-                },
+                }
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone()))),
                 _ => CardinalityEstimation::unknown(TOTAL),
             },
             Condition::HasId(has_id) => CardinalityEstimation {
-                primary_clauses: vec![PrimaryCondition::Ids(ResolvedHasId {
-                    point_ids: has_id.has_id.clone(),
-                    resolved_point_offsets: has_id
-                        .has_id
-                        .iter()
-                        .map(|id| id.to_string().parse().unwrap())
-                        .collect(),
-                })],
+                primary_clauses: vec![],
                 min: has_id.has_id.len(),
                 exp: has_id.has_id.len(),
                 max: has_id.has_id.len(),
-            },
+            }
+            .with_primary_clause(PrimaryCondition::Ids(ResolvedHasId {
+                point_ids: has_id.has_id.clone(),
+                resolved_point_offsets: has_id
+                    .has_id
+                    .iter()
+                    .map(|id| id.to_string().parse().unwrap())
+                    .collect(),
+            })),
             Condition::IsEmpty(condition) => CardinalityEstimation {
-                primary_clauses: vec![PrimaryCondition::Condition(Box::new(
-                    FieldCondition::new_is_empty(condition.is_empty.key.clone(), true),
-                ))],
+                primary_clauses: vec![],
                 min: 0,
                 exp: TOTAL / 2,
                 max: TOTAL,
-            },
+            }
+            .with_primary_clause(PrimaryCondition::Condition(Box::new(
+                FieldCondition::new_is_empty(condition.is_empty.key.clone(), true),
+            ))),
             Condition::IsNull(condition) => CardinalityEstimation {
-                primary_clauses: vec![PrimaryCondition::Condition(Box::new(
-                    FieldCondition::new_is_null(condition.is_null.key.clone(), true),
-                ))],
+                primary_clauses: vec![],
                 min: 0,
                 exp: TOTAL / 2,
                 max: TOTAL,
-            },
+            }
+            .with_primary_clause(PrimaryCondition::Condition(Box::new(
+                FieldCondition::new_is_null(condition.is_null.key.clone(), true),
+            ))),
             Condition::HasVector(condition) => CardinalityEstimation {
-                primary_clauses: vec![PrimaryCondition::HasVector(condition.has_vector.clone())],
+                primary_clauses: vec![],
                 min: 0,
                 exp: TOTAL / 2,
                 max: TOTAL,
-            },
+            }
+            .with_primary_clause(PrimaryCondition::HasVector(condition.has_vector.clone())),
         })
     }
 
@@ -492,7 +499,7 @@ mod tests {
 
         let estimation = estimate_filter(&test_estimator, &query, TOTAL).unwrap();
         assert_eq!(estimation.primary_clauses.len(), 1);
-        match &estimation.primary_clauses[0] {
+        match &estimation.primary_clauses[0].condition {
             PrimaryCondition::Condition(field) => assert_eq!(&field.key.to_string(), "size"),
             _ => panic!(),
         }
@@ -670,12 +677,15 @@ mod tests {
 
         let estimation = estimate_filter(&test_estimator, &query, TOTAL).unwrap();
         assert_eq!(estimation.primary_clauses.len(), 2);
-        estimation.primary_clauses.iter().for_each(|x| match x {
-            PrimaryCondition::Condition(field) => {
-                assert!(["price", "size"].contains(&field.key.to_string().as_str()))
-            }
-            _ => panic!("Should not go here"),
-        });
+        estimation
+            .primary_clauses
+            .iter()
+            .for_each(|x| match &x.condition {
+                PrimaryCondition::Condition(field) => {
+                    assert!(["price", "size"].contains(&field.key.to_string().as_str()))
+                }
+                _ => panic!("Should not go here"),
+            });
         assert!(estimation.max <= TOTAL);
         assert!(estimation.exp <= estimation.max);
         assert!(estimation.min <= estimation.exp);

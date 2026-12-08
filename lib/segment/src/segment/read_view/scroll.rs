@@ -43,7 +43,7 @@ where
         filter: &Filter,
         query_cardinality: &CardinalityEstimation,
         limit: Option<usize>,
-    ) -> OperationResult<bool> {
+    ) -> bool {
         // ToDo: Add telemetry for this heuristics
 
         // Calculate expected number of condition checks required for
@@ -55,12 +55,12 @@ where
         let exp_stream_checks =
             (limit.unwrap_or(available_points) as f64 / check_probability) as usize;
 
-        match self.payload_index.filter_io(filter, query_cardinality)? {
-            Some(filter_io) => Ok(cold_index_is_cheaper(&filter_io, exp_stream_checks)),
+        match self.payload_index.filter_io(filter, query_cardinality) {
+            Some(filter_io) => cold_index_is_cheaper(&filter_io, exp_stream_checks),
             None => {
                 // Assume it would require about `query cardinality` checks.
                 let exp_index_checks = query_cardinality.max;
-                Ok(exp_stream_checks > exp_index_checks)
+                exp_stream_checks > exp_index_checks
             }
         }
     }
@@ -164,7 +164,7 @@ where
             None => Ok(self.read_by_id_stream(offset, limit, deferred_behavior)),
             Some(condition) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-                if self.should_pre_filter(condition, &cardinality_estimation, limit)? {
+                if self.should_pre_filter(condition, &cardinality_estimation, limit) {
                     self.filtered_read_by_index(
                         offset,
                         limit,

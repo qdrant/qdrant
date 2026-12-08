@@ -59,14 +59,10 @@ where
             // A full scan: every point is checked against the filter
             return Ok(self.available_point_count());
         }
-        self.count_primary_candidates(estimation)
+        Ok(self.count_primary_candidates(estimation))
     }
 
-    fn filter_io(
-        &self,
-        filter: &Filter,
-        estimation: &CardinalityEstimation,
-    ) -> OperationResult<Option<FilterIo>> {
+    fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo> {
         self.estimate_filter_io(filter, estimation)
     }
 
@@ -239,7 +235,7 @@ where
             let primary_clause_iterators: OperationResult<Option<Vec<_>>> = query_cardinality
                 .primary_clauses
                 .iter()
-                .map(|clause| self.query_field(clause, first))
+                .map(|clause| self.query_field(&clause.condition, first))
                 .collect();
 
             if let Some(primary_iterators) = primary_clause_iterators? {
@@ -268,7 +264,7 @@ where
                     // conditions themselves are not read up front again.
                     let materialization = MaterializationHint {
                         expected_checks: ExpectedChecks::Batched {
-                            count: self.count_primary_candidates(query_cardinality)?,
+                            count: self.count_primary_candidates(query_cardinality),
                         },
                         primary: Some(query_cardinality),
                     };

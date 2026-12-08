@@ -8,9 +8,10 @@
 use super::StructPayloadIndexReadView;
 use super::filtering::primary_clauses_match_filter;
 use super::materialization::reads_posting_list;
-use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
-use crate::index::field_index::{CardinalityEstimation, FieldIndexRead, PrimaryCondition};
+use crate::index::field_index::{
+    CardinalityEstimation, FieldIndexRead, PrimaryClause, PrimaryCondition,
+};
 use crate::index::query_optimization::expected_checks::COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
 use crate::index::query_optimization::filter_io::FilterIo;
 use crate::json_path::JsonPath;
@@ -31,12 +32,6 @@ fn batched_reads(checks: usize) -> usize {
     checks.div_ceil(COLD_SERIAL_TO_BATCHED_CHECKS_RATIO)
 }
 
-/// Disk round trips and candidates of reading one primary clause.
-struct PrimaryRead {
-    reads: usize,
-    candidates: usize,
-}
-
 impl<'a, P, I, V, F> StructPayloadIndexReadView<'a, P, I, V, F>
 where
     P: PayloadStorageRead,
@@ -49,100 +44,66 @@ where
         &self,
         filter: &Filter,
         estimation: &CardinalityEstimation,
-    ) -> OperationResult<Option<FilterIo>> {
+    ) -> Option<FilterIo> {
         let mut cold_fields = Vec::new();
         self.collect_cold_fields(filter, None, &mut cold_fields);
         let reads_per_check = cold_fields.len();
-
-        let available = self.available_point_count();
         if reads_per_check == 0 {
-            return Ok(None);
+            return None;
         }
+
         if estimation.primary_clauses.is_empty() {
             // A full scan: every point is checked against the filter
-            return Ok(Some(FilterIo {
+            return Some(FilterIo {
                 prepare_reads: 0,
                 reads_per_check,
-                index_checks: available,
-            }));
+                index_checks: self.available_point_count(),
+            });
         }
 
-        let mut prepare_reads = 0usize;
-        let mut candidates = 0usize;
-        for clause in &estimation.primary_clauses {
-            let PrimaryRead {
-                reads,
-                candidates: clause_candidates,
-            } = self.primary_read(clause, available)?;
-            prepare_reads = prepare_reads.saturating_add(reads);
-            candidates = candidates.saturating_add(clause_candidates);
-        }
-
+        let prepare_reads = estimation
+            .primary_clauses
+            .iter()
+            .map(|clause| self.primary_clause_reads(clause))
+            .fold(0usize, usize::saturating_add);
         let index_checks = if primary_clauses_match_filter(filter, estimation) {
             0
         } else {
-            candidates.min(available)
+            self.count_primary_candidates(estimation)
         };
-        Ok(Some(FilterIo {
+        Some(FilterIo {
             prepare_reads,
             reads_per_check,
             index_checks,
-        }))
+        })
     }
 
-    /// Mirrors [`Self::query_field`]: the first index of the field that answers the
-    /// condition reads it.
-    fn primary_read(
-        &self,
-        clause: &PrimaryCondition,
-        available: usize,
-    ) -> OperationResult<PrimaryRead> {
-        let condition = match clause {
+    /// Disk round trips of reading the points of a primary clause, see [`Self::query_field`].
+    ///
+    /// Errs on the side of cold: the clause reads a cold index if any index of its field is
+    /// cold, as with [`Self::collect_cold_fields`].
+    fn primary_clause_reads(&self, clause: &PrimaryClause) -> usize {
+        let PrimaryClause { condition, exp } = clause;
+        let condition = match condition {
             PrimaryCondition::Condition(condition) => condition,
-            // Point sets held in memory
-            PrimaryCondition::Ids(ids) => {
-                return Ok(PrimaryRead {
-                    reads: 0,
-                    candidates: ids.resolved_point_offsets.len(),
-                });
-            }
-            PrimaryCondition::Points(resolved) => {
-                return Ok(PrimaryRead {
-                    reads: 0,
-                    candidates: resolved.len(),
-                });
-            }
-            // Not read through an index: every point is a candidate
-            PrimaryCondition::HasVector(_) => {
-                return Ok(PrimaryRead {
-                    reads: 0,
-                    candidates: available,
-                });
-            }
+            // Point sets held in memory, or no index read at all
+            PrimaryCondition::Ids(_)
+            | PrimaryCondition::Points(_)
+            | PrimaryCondition::HasVector(_) => return 0,
         };
-
-        let indexes = self.field_indexes.get(&condition.key);
-        for index in indexes.into_iter().flatten() {
-            let Some(estimation) = index.estimate_cardinality(condition)? else {
-                continue;
-            };
-            let candidates = estimation.exp;
-            let reads = if !index.is_cold() {
-                0
-            } else if reads_posting_list(condition) {
-                // Nested indexes list elements, not points, so this undercounts their pages
-                posting_reads(candidates)
-            } else {
-                // Checked point by point in one batched pass, see `query_field`
-                batched_reads(candidates)
-            };
-            return Ok(PrimaryRead { reads, candidates });
+        let is_cold = self
+            .field_indexes
+            .get(&condition.key)
+            .is_some_and(|indexes| indexes.iter().any(F::is_cold));
+        if !is_cold {
+            0
+        } else if reads_posting_list(condition) {
+            // Nested indexes list elements, not points, so this undercounts their pages
+            posting_reads(*exp)
+        } else {
+            // Checked point by point in one batched pass, see `query_field`
+            batched_reads(*exp)
         }
-        // No index answers it: the index path falls back to a full scan
-        Ok(PrimaryRead {
-            reads: 0,
-            candidates: available,
-        })
     }
 
     /// Collects the distinct fields, nested under `nested_path`, whose conditions in `filter`

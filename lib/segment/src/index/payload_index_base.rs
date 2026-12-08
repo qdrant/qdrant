@@ -53,11 +53,7 @@ pub trait PayloadIndexRead {
     /// Disk IO of evaluating `filter`, matching about `estimation` points, on cold field
     /// indexes (`memory: cold`), see [`FilterIo`]. `None` if no check of the filter reads a
     /// cold field index.
-    fn filter_io(
-        &self,
-        filter: &Filter,
-        estimation: &CardinalityEstimation,
-    ) -> OperationResult<Option<FilterIo>>;
+    fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo>;
 
     /// Estimate amount of points (min, max) which satisfies filtering of a nested condition.
     fn estimate_nested_cardinality(

@@ -71,9 +71,14 @@ fn cold_nested_index_prefers_index_over_serial_checks() {
             let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
             // The random-spread assumption: far more than the 2 points that match
             assert!(estimation.exp > 50, "{estimation:?}");
+            // The clause counts the points of its condition, not the elements of the index
+            let [clause] = estimation.primary_clauses.as_slice() else {
+                panic!("{estimation:?}");
+            };
+            assert_eq!(clause.exp, estimation.exp, "{estimation:?}");
 
             let cold = memory.is_some_and(|memory| memory.is_cold());
-            let filter_io = view.payload_index.filter_io(&filter, &estimation).unwrap();
+            let filter_io = view.payload_index.filter_io(&filter, &estimation);
             if cold {
                 // One cold field per check, one page of its posting list
                 let filter_io = filter_io.expect("checks read a cold index");
@@ -82,7 +87,7 @@ fn cold_nested_index_prefers_index_over_serial_checks() {
             } else {
                 assert_eq!(filter_io, None);
             }
-            let pre_filter = view.should_pre_filter(&filter, &estimation, limit).unwrap();
+            let pre_filter = view.should_pre_filter(&filter, &estimation, limit);
             assert_eq!(
                 pre_filter, cold,
                 "{memory:?}: in RAM the planner streams, on cold storage it reads the index: \
