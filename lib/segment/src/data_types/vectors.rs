@@ -386,10 +386,8 @@ impl<T: PrimitiveVectorElement> TypedMultiDenseVector<T> {
     /// Consumes the multi vector and returns the underlying individual vectors
     pub fn into_multi_vectors(self) -> Vec<Vec<T>> {
         self.flattened_vectors
-            .into_iter()
             .chunks(self.dim)
-            .into_iter()
-            .map(Iterator::collect)
+            .map(<[T]>::to_vec)
             .collect()
     }
 
