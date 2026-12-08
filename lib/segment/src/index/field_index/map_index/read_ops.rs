@@ -18,6 +18,26 @@ use crate::index::payload_config::{IndexMutability, StorageType};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
 
+/// Calls `f` for every point of every value that is not in `excluded`.
+fn for_each_point_except<'a, N, I, K, A>(
+    index: &I,
+    excluded: &IndexSet<K, A>,
+    mut f: impl FnMut(PointOffsetType),
+) -> OperationResult<()>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    I: MapIndexRead<'a, N>,
+    A: BuildHasher,
+    K: Borrow<N> + Hash + Eq,
+{
+    index.for_each_value(|key| {
+        if !excluded.contains(key.borrow()) {
+            index.get_iterator(key.borrow())?.for_each(&mut f);
+        }
+        Ok(())
+    })
+}
+
 /// Read-only operations supported by every map-index storage variant
 /// ([`super::mutable_map_index::MutableMapIndex`],
 /// [`super::immutable_map_index::ImmutableMapIndex`],
@@ -213,23 +233,36 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         A: BuildHasher,
         K: Borrow<N> + Hash + Eq,
     {
-        // Most points usually match, so a bitmap beats a hash set here.
-        let mut seen = BitVec::new();
+        // Same rule as `posting_prefers_bits`: a bitset over the indexed points is cheaper
+        // once the list of matching points would be as large.
+        let mut excluded_values = 0;
+        for value in excluded {
+            excluded_values += self.get_count_for_value(value.borrow())?.unwrap_or(0);
+        }
+        let max_points = self.get_values_count().saturating_sub(excluded_values);
+        let bitset_bytes = self.get_indexed_points().div_ceil(8);
+
         let mut points = Vec::new();
-        self.for_each_value(|key| {
-            if !excluded.contains(key.borrow()) {
-                for point in self.get_iterator(key.borrow())? {
-                    let idx = point as usize;
-                    if idx >= seen.len() {
-                        seen.resize(idx + 1, false);
-                    }
-                    if !seen.replace(idx, true) {
-                        points.push(point);
-                    }
+        if max_points * size_of::<PointOffsetType>() >= bitset_bytes {
+            let mut seen = BitVec::new();
+            for_each_point_except(self, excluded, |point| {
+                let idx = point as usize;
+                if idx >= seen.len() {
+                    seen.resize(idx + 1, false);
                 }
-            }
-            Ok(())
-        })?;
+                if !seen.replace(idx, true) {
+                    points.push(point);
+                }
+            })?;
+        } else {
+            let mut seen =
+                ahash::HashSet::with_capacity_and_hasher(max_points, ahash::RandomState::new());
+            for_each_point_except(self, excluded, |point| {
+                if seen.insert(point) {
+                    points.push(point);
+                }
+            })?;
+        }
         Ok(Box::new(points.into_iter()))
     }
 

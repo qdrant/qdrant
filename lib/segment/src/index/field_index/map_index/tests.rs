@@ -1182,3 +1182,41 @@ fn test_on_disk_count_per_value(#[case] memory: Memory) {
     assert_eq!(counts(None), BTreeMap::from([(1, 2), (2, 1), (3, 2)]));
     assert_eq!(counts(Some(3)), BTreeMap::from([(1, 1), (2, 1), (3, 1)]));
 }
+
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_except_filter_few_matches_at_high_offsets(#[case] index_type: IndexType) {
+    use uuid::Uuid;
+
+    use crate::types::{AnyVariants, Match};
+
+    let _scope = ambient::test_guard();
+    let uuids: Vec<UuidIntType> = (1..=3).map(|i| i * 1_000_000_007).collect();
+    let num_points = 10_000;
+    let data: Vec<Vec<UuidIntType>> = (0..num_points)
+        .map(|point| match num_points - point {
+            1 | 3 => vec![uuids[0], uuids[1], uuids[2]],
+            _ => vec![uuids[0]],
+        })
+        .collect();
+    let temp_dir = Builder::new()
+        .prefix("except_sparse_dir")
+        .tempdir()
+        .unwrap();
+    let into_value = |uuid: &UuidIntType| Value::String(Uuid::from_u128(*uuid).to_string());
+    save_map_index::<UuidIntType>(&data, temp_dir.path(), index_type, into_value);
+    let index = load_map_index::<UuidIntType>(&data, temp_dir.path(), index_type);
+
+    let excluded = Uuid::from_u128(uuids[0]).to_string();
+    let condition = FieldCondition::new_match(
+        PayloadKeyType::new("test"),
+        Match::new_except(AnyVariants::Strings([excluded].into_iter().collect())),
+    );
+    let mut points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
+    points.sort_unstable();
+
+    let last = num_points as PointOffsetType - 1;
+    assert_eq!(points, vec![last - 2, last]);
+}
