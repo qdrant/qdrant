@@ -356,14 +356,10 @@ impl SegmentBuilder {
             }
         }
 
-        // Copy points in the source segments' storage order, with or without defrag ordering.
-        //
-        // Reading in storage order makes sequential reads more efficient, and
-        // also helps keep points that were inserted together closer.
-        if self.defragment_keys.is_empty() {
-            points_to_insert.sort_unstable_by_key(|i| (i.internal_id, i.segment_index));
-        } else {
-            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.internal_id, i.segment_index));
+        if !self.defragment_keys.is_empty() {
+            // Group by defrag key, keeping external-id order within each group.
+            // External ids are unique after dedup, so this is a total order.
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.external_id));
         }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
@@ -452,6 +448,14 @@ impl SegmentBuilder {
 
             let source_refs: Vec<&VectorStorageEnum> =
                 other_vector_storages.iter().map(|s| &**s).collect();
+
+            // Points are read in external-id order, which can be a random pattern in case of
+            // appendable segments with UUIDs. Populate storage first.
+            for source in &source_refs {
+                check_process_stopped(stopped)?;
+                source.populate()?;
+            }
+
             let internal_range = merge_from(
                 &mut vector_data.vector_storage,
                 &points_to_insert,
@@ -474,6 +478,12 @@ impl SegmentBuilder {
 
         let _scope =
             ambient::unmeasured_guard(reason("Disposable counter for internal operations."));
+
+        // Same as for vectors: payloads can be read in random storage order, populate them first.
+        for segment in segments {
+            check_process_stopped(stopped)?;
+            segment.payload_storage.borrow().populate()?;
+        }
 
         let internal_id_iter = new_internal_range.zip(points_to_insert.iter());
 

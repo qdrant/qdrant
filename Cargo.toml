@@ -106,7 +106,7 @@ rustls-pemfile = "2.2.0"
 nix = { workspace = true }
 prometheus = { version = "0.14.0", default-features = false }
 validator = { workspace = true }
-jsonwebtoken = { version = "11.0", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto"] }
 tempfile = { workspace = true }
 
 # Consensus related crates

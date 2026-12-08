@@ -1,4 +1,3 @@
-use itertools::Itertools;
 use segment::common::operation_error::OperationError;
 use segment::data_types::vectors::{
     DenseVector, MultiDenseVector, MultiDenseVectorInternal, NamedVectorStruct, VectorInternal,
@@ -29,12 +28,7 @@ fn convert_to_plain_multi_vector(
         )));
     }
 
-    Ok(data
-        .into_iter()
-        .chunks(dim)
-        .into_iter()
-        .map(Iterator::collect)
-        .collect())
+    Ok(data.chunks(dim).map(<[f32]>::to_vec).collect())
 }
 
 impl TryFrom<rest::VectorOutput> for grpc::VectorOutput {
@@ -575,15 +569,9 @@ impl From<grpc::SparseVector> for SparseVector {
 
 impl From<MultiDenseVectorInternal> for grpc::MultiDenseVector {
     fn from(value: MultiDenseVectorInternal) -> Self {
-        let MultiDenseVectorInternal {
-            flattened_vectors,
-            dim,
-        } = value;
-        let vectors = flattened_vectors
+        let vectors = value
+            .into_multi_vectors()
             .into_iter()
-            .chunks(dim)
-            .into_iter()
-            .map(Iterator::collect::<Vec<_>>)
             .map(grpc::DenseVector::from)
             .collect();
         Self { vectors }
@@ -667,6 +655,27 @@ mod tests {
         assert_eq!(
             VectorInternal::try_from(raw).unwrap_err().code(),
             tonic::Code::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn multi_dense_vector_splits_in_order() {
+        let flattened = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let expected = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
+
+        let multi = MultiDenseVectorInternal::new(flattened.clone(), 2);
+        assert_eq!(multi.clone().into_multi_vectors(), expected);
+
+        let grpc_vectors: Vec<_> = grpc::MultiDenseVector::from(multi)
+            .vectors
+            .into_iter()
+            .map(|vector| vector.data)
+            .collect();
+        assert_eq!(grpc_vectors, expected);
+
+        assert_eq!(
+            convert_to_plain_multi_vector(flattened, 3).unwrap(),
+            expected
         );
     }
 }

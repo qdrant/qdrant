@@ -2,6 +2,7 @@ mod apply;
 mod edge_verify;
 mod fixture;
 mod op;
+mod temp_dir;
 mod trace;
 mod verify;
 
@@ -884,7 +885,8 @@ pub async fn run(
                 // flight; a CreateSnapshot drawn while one is running is a no-op. The op draws no
                 // rng, so the op stream stays reproducible even with snapshots enabled.
                 if pending_snapshot.is_none() {
-                    let temp_dir = tempfile::tempdir().expect("failed to create snapshot temp dir");
+                    let temp_dir = temp_dir::model_testing_temp_dir()
+                        .expect("failed to create snapshot temp dir");
                     let snapshot_collection = Arc::clone(&collection);
                     pending_snapshot = Some(tokio::spawn(async move {
                         let res = snapshot_collection
@@ -1389,7 +1391,7 @@ mod tests {
         op_num: usize,
         edge_verify: bool,
     ) {
-        let storage_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let storage_dir = temp_dir::model_testing_temp_dir().expect("failed to create temp dir");
         let seed = resolve_seed(seed_override(std::env::var(SEED_ENV)).as_deref(), || {
             rand::rng().random()
         });

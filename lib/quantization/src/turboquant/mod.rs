@@ -12,6 +12,7 @@ pub mod matrix;
 mod permutation;
 pub mod quantization;
 pub mod rotation;
+pub mod rows;
 pub mod simd;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
