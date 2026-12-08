@@ -50,9 +50,12 @@ fn bm25_embedder(
         .map_err(|err| InferenceError::InvalidInput(err.to_string()))
 }
 
-/// Distinct BM25 configs whose embedder is kept during one call. Each input with a later config
-/// builds its own embedder.
-const MAX_CACHED_BM25_EMBEDDERS: usize = 8;
+/// Distinct BM25 configs whose embedder is kept during one call; inputs with a later config
+/// build their own embedder. 32 covers a per-document `language` over all 30 supported
+/// languages. The cache is searched linearly (~25-50 ns per entry), and a full scan of 32 stays
+/// below the cheapest embedder build (~2.5 µs). The cap also bounds memory: an all-languages
+/// stopword set is ~0.5 MB per embedder, so a request holds at most ~15 MB.
+pub(crate) const MAX_CACHED_BM25_EMBEDDERS: usize = 32;
 
 /// Run inference with only local models. CPU-bound: call it off the async workers.
 ///

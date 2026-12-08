@@ -10,6 +10,7 @@ use segment::index::field_index::full_text_index::bm25_embedder::{
 use serde_json::{Value, json};
 use shard::operations::point_ops::VectorPersisted;
 
+use crate::local_model::MAX_CACHED_BM25_EMBEDDERS;
 use crate::*;
 
 const BM25_LOCAL_MODEL_NAME: &str = "bm25";
@@ -60,9 +61,13 @@ async fn test_bm25_end_to_end() {
         Some(json!({"k": 1.5, "b": 0.5, "avg_len": 8.0})),
     ]
     .into_iter()
-    .chain((4..12).map(|avg_len| Some(json!({"avg_len": f64::from(avg_len)}))))
+    .chain(
+        (4u32..)
+            .take(MAX_CACHED_BM25_EMBEDDERS)
+            .map(|avg_len| Some(json!({"avg_len": f64::from(avg_len)}))),
+    )
     .collect();
-    let mut bm25_configs_inputs: Vec<_> = (0..rng.random_range(30..100))
+    let mut bm25_configs_inputs: Vec<_> = (0..rng.random_range(configs.len()..3 * configs.len()))
         .map(|i| InferenceInput {
             options: configs[i % configs.len()]
                 .clone()
