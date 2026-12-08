@@ -51,7 +51,7 @@ use crate::actix::web_ui::{WEB_UI_PATH, web_ui_factory, web_ui_folder};
 use crate::common::auth::AuthKeys;
 use crate::common::debugger::DebuggerState;
 use crate::common::health;
-use crate::common::http_client::{HttpClient, ServerCertVerification};
+use crate::common::http_client::{HttpClient, Redirects, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
 use crate::settings::{Settings, max_web_workers};
 use crate::tracing::LoggerHandle;
@@ -84,6 +84,7 @@ pub fn init(
         let http_client = web::Data::new(HttpClient::from_settings(
             &settings,
             ServerCertVerification::Strict,
+            Redirects::Follow,
         )?);
         let health_checker = web::Data::new(health_checker);
         let web_ui_available = web_ui_folder(&settings);

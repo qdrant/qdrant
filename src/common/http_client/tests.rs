@@ -85,6 +85,7 @@ impl TestServer {
             tls_config,
             verify_https_client_certificate,
             server_cert_verification,
+            Redirects::Follow,
         )
         .unwrap()
         .get(&self.url)
