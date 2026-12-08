@@ -244,7 +244,7 @@ pub fn combine_min_should_estimations(
 fn min_should_primary_clauses(
     estimations: &[CardinalityEstimation],
     min_count: usize,
-) -> Vec<PrimaryCondition> {
+) -> Vec<PrimaryClause> {
     let mut indexed = estimations
         .iter()
         .filter(|estimation| !estimation.primary_clauses.is_empty())
@@ -807,7 +807,7 @@ mod tests {
                     assert_eq!(estimation.max, enumerated.max, "{case}");
 
                     // Same clauses, each listed once.
-                    let mut distinct: Vec<&PrimaryCondition> = vec![];
+                    let mut distinct: Vec<&PrimaryClause> = vec![];
                     for clause in &enumerated.primary_clauses {
                         if !distinct.contains(&clause) {
                             distinct.push(clause);
