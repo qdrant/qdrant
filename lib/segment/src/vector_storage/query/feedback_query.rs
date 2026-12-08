@@ -214,3 +214,85 @@ impl<T> Query<T> for FeedbackQuery<T> {
         score as ScoreType
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    use super::*;
+
+    /// Scores with the pair formula directly, as the query did before folding.
+    fn score_by_pairs(
+        feedback: &[FeedbackItem<usize>],
+        coefficients: NaiveFeedbackCoefficients,
+        similarities: &[f32],
+        target: usize,
+    ) -> f64 {
+        let NaiveFeedbackCoefficients { a, b, c } = coefficients;
+        let mut score = f64::from(a.0) * f64::from(similarities[target]);
+        for positive in feedback {
+            for negative in feedback {
+                let confidence = f64::from(positive.score.0) - f64::from(negative.score.0);
+                if confidence <= 0.0 {
+                    continue;
+                }
+                let delta = f64::from(similarities[positive.vector])
+                    - f64::from(similarities[negative.vector]);
+                score += confidence.powf(f64::from(b.0)) * f64::from(c.0) * delta;
+            }
+        }
+        score
+    }
+
+    #[test]
+    fn folded_score_matches_pairs() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..1000 {
+            let coefficients = NaiveFeedbackCoefficients {
+                a: OrderedFloat(rng.random_range(0.0..2.0)),
+                b: OrderedFloat(rng.random_range(-1.0..2.0)),
+                c: OrderedFloat(rng.random_range(0.0..2.0)),
+            };
+
+            // Vectors are indices into `similarities`; few distinct scores to get ties
+            let n = rng.random_range(0..=20);
+            let feedback = (1..=n)
+                .map(|vector| FeedbackItem {
+                    vector,
+                    score: OrderedFloat(f32::from(rng.random_range(0..5_u8)) / 4.0),
+                })
+                .collect_vec();
+            let similarities = (0..=n).map(|_| rng.random_range(0.7..0.9)).collect_vec();
+
+            let expected = score_by_pairs(&feedback, coefficients, &similarities, 0);
+            let query = FeedbackQuery::new(0, feedback.clone(), coefficients);
+            let score = query.score_by(|&vector| similarities[vector]);
+
+            assert!(
+                (f64::from(score) - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+                "folded score {score} differs from pair score {expected} for {feedback:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn equal_feedback_scores_leave_only_target() {
+        let feedback = (1..=3)
+            .map(|vector| FeedbackItem {
+                vector,
+                score: OrderedFloat(0.5),
+            })
+            .collect_vec();
+        let coefficients = NaiveFeedbackCoefficients {
+            a: OrderedFloat(0.5),
+            b: OrderedFloat(1.0),
+            c: OrderedFloat(1.0),
+        };
+
+        let query = FeedbackQuery::new(0, feedback, coefficients);
+
+        assert!(query.weighted_feedback.is_empty());
+        assert_eq!(query.score_by(|_| 0.8), 0.4);
+    }
+}
