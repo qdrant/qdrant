@@ -4,7 +4,7 @@ use std::future::Future;
 use actix_web::http::header;
 use actix_web::http::header::HeaderMap;
 use actix_web::rt::time::Instant;
-use actix_web::{HttpResponse, ResponseError, http};
+use actix_web::{HttpResponse, ResponseError, body, http};
 use api::rest::models::{ApiResponse, ApiStatus, HardwareUsage, InferenceUsage, Usage};
 use collection::operations::types::CollectionError;
 use common::ambient::{AmbientContext, AmbientFutureExt};
@@ -116,7 +116,7 @@ pub fn process_response_error_with_inference_usage(
         response_builder.insert_header(header_pair);
     }
     if http_code == http::StatusCode::NOT_MODIFIED {
-        return response_builder.finish();
+        return response_builder.body(body::None::new());
     }
     response_builder.json(json_body)
 }
@@ -274,7 +274,7 @@ impl ResponseError for HttpError {
     fn error_response(&self) -> HttpResponse {
         let status = self.status_code();
         if status == http::StatusCode::NOT_MODIFIED {
-            return HttpResponse::build(status).finish();
+            return HttpResponse::build(status).body(body::None::new());
         }
         HttpResponse::build(status)
             .insert_header(header::ContentType::plaintext())
@@ -308,10 +308,7 @@ mod tests {
 
     fn assert_empty_not_modified(response: &HttpResponse) {
         assert_eq!(response.status(), http::StatusCode::NOT_MODIFIED);
-        assert!(matches!(
-            response.body().size(),
-            BodySize::None | BodySize::Sized(0)
-        ));
+        assert_eq!(response.body().size(), BodySize::None);
         assert!(response.headers().get(header::CONTENT_TYPE).is_none());
     }
 
