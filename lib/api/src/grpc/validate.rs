@@ -667,11 +667,14 @@ mod tests {
 
     use crate::grpc::qdrant::{
         CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, Expression, FieldCondition, Formula, GeoBoundingBox,
-        GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, PayloadIndexParams, Query,
-        QueryPoints, SearchParams, SearchPoints, SumExpression, TextIndexParams, UpdateCollection,
-        create_vector_name_request, expression, payload_index_params, query, vector,
+        DenseVectorCreationConfig, Expression, FeedbackItem, FeedbackStrategy, FieldCondition,
+        Formula, GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius,
+        NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints, RelevanceFeedbackInput,
+        SearchParams, SearchPoints, SparseVector, SumExpression, TextIndexParams, UpdateCollection,
+        VectorInput, create_vector_name_request, expression, feedback_strategy,
+        payload_index_params, query, vector, vector_input,
     };
+    use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
     #[test]
     fn test_dense_vector_rejects_empty_data() {
@@ -1153,5 +1156,65 @@ mod tests {
                 "expected coordinate range error for ({lon}, {lat}), got: {err}"
             );
         }
+    }
+
+    fn dense_input() -> VectorInput {
+        VectorInput {
+            variant: Some(vector_input::Variant::Dense(DenseVector {
+                data: vec![1.0, 2.0, 3.0],
+            })),
+        }
+    }
+
+    fn feedback_query(feedback: Vec<FeedbackItem>) -> Query {
+        Query {
+            variant: Some(query::Variant::RelevanceFeedback(RelevanceFeedbackInput {
+                target: Some(dense_input()),
+                feedback,
+                strategy: Some(FeedbackStrategy {
+                    variant: Some(feedback_strategy::Variant::Naive(NaiveFeedbackStrategy {
+                        a: 1.0,
+                        b: 1.0,
+                        c: 1.0,
+                    })),
+                }),
+            })),
+        }
+    }
+
+    #[test]
+    fn test_relevance_feedback_item_count() {
+        let item = FeedbackItem {
+            example: Some(dense_input()),
+            score: 1.0,
+        };
+
+        assert!(feedback_query(vec![]).validate().is_err());
+        assert!(
+            feedback_query(vec![item.clone(); MAX_FEEDBACK_ITEMS])
+                .validate()
+                .is_ok(),
+        );
+        assert!(
+            feedback_query(vec![item; MAX_FEEDBACK_ITEMS + 1])
+                .validate()
+                .is_err(),
+        );
+    }
+
+    #[test]
+    fn test_relevance_feedback_items_are_validated() {
+        // A sparse vector with more indices than values is invalid.
+        let invalid = FeedbackItem {
+            example: Some(VectorInput {
+                variant: Some(vector_input::Variant::Sparse(SparseVector {
+                    values: vec![1.0],
+                    indices: vec![1, 2],
+                })),
+            }),
+            score: 1.0,
+        };
+
+        assert!(feedback_query(vec![invalid]).validate().is_err());
     }
 }

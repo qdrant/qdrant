@@ -344,7 +344,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ContextInputPair.negative", ""),
             ("ContextInput.pairs", ""),
             ("RelevanceFeedbackInput.target", ""),
-            ("RelevanceFeedbackInput.feedback", ""),
+            ("RelevanceFeedbackInput.feedback", "length(min = 1, max = 100), nested"),
             ("RelevanceFeedbackInput.strategy", ""),
             ("FeedbackStrategy.variant", ""),
             ("FeedbackItem.example", ""),
