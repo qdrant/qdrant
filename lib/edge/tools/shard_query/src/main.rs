@@ -101,6 +101,7 @@
 mod backend;
 mod cli;
 mod parse;
+mod phases;
 mod report;
 mod request;
 
@@ -119,7 +120,8 @@ use object_store::gcp::GoogleCloudStorage;
 
 use crate::backend::{build_aws_config, build_cached_fs, build_gcs_config, build_uio_config};
 use crate::cli::{Backend, Cli, ConnectionArgs, ReloadTrigger};
-use crate::report::{print_diff, print_io_stats};
+use crate::phases::PhaseLog;
+use crate::report::print_diff;
 use crate::request::PreparedRequest;
 
 /// Open the read-only shard over backend `A` and dispatch the requested command.
@@ -135,7 +137,10 @@ where
     // Segment data — and the segment manifest used for discovery — are read through a disk cache:
     // fetched from object storage once, then served from the local mirror directory afterwards.
     let cached_fs = build_cached_fs::<A>(remote_config, prefix, cache_dir)?;
-    let stats = cached_fs.remote_fs().stats();
+    let mut phases = PhaseLog::new(
+        cached_fs.remote_fs().stats(),
+        cli.connection.stats_json.clone(),
+    );
     log::info!("caching segment reads under {}", cache_dir.display());
 
     // Build the request before the open: the shard is opened for exactly this request, so the
@@ -168,25 +173,25 @@ where
         waterline: None,
     };
 
-    let before_open = stats.snapshot();
+    let before_open = phases.start();
     let shard = trace::span!("open")
         .enter(|| {
             ReadOnlyEdgeShard::<DiskCache<BlobFile<A>>>::open(cached_fs, prefix, options, &scope)
         })
         .context("failed to open read-only edge shard over object storage");
-    print_io_stats("open", &stats.snapshot().delta_since(&before_open));
+    phases.finish("open", before_open)?;
     let shard = shard?;
     let scoped = shard.with(&scope);
     log::info!("opened shard with {} segment(s)", shard.segments_count());
 
-    let before_prepare = stats.snapshot();
+    let before_prepare = phases.start();
     let result = trace::span!("prepare").enter(|| request.fill_random_vector(&scoped));
-    print_io_stats("prepare", &stats.snapshot().delta_since(&before_prepare));
+    phases.finish("prepare", before_prepare)?;
     result?;
 
-    let before_query = stats.snapshot();
+    let before_query = phases.start();
     let result = trace::span!("query").enter(|| request.run(&scoped));
-    print_io_stats("query", &stats.snapshot().delta_since(&before_query));
+    phases.finish("query", before_query)?;
     let (rows, next_offset) = result?;
     request.print_full(&rows, next_offset.as_ref())?;
 
@@ -205,9 +210,9 @@ where
             return Ok(());
         }
 
-        let before_reload = stats.snapshot();
+        let before_reload = phases.start();
         let result = trace::span!("reload").enter(|| scoped.live_reload());
-        print_io_stats("reload", &stats.snapshot().delta_since(&before_reload));
+        phases.finish("reload", before_reload)?;
         if let Err(err) = result {
             // The shard keeps serving its previous state; retry on the next trigger.
             log::error!("live_reload failed (will retry on next reload): {err}");
@@ -218,9 +223,9 @@ where
             shard.segments_count(),
         );
 
-        let before_query = stats.snapshot();
+        let before_query = phases.start();
         let result = trace::span!("query").enter(|| request.run(&scoped));
-        print_io_stats("query", &stats.snapshot().delta_since(&before_query));
+        phases.finish("query", before_query)?;
         let (rows, _) = result?;
         println!("--- live_reload #{iteration}: diff vs previous results ---");
         print_diff(&previous, &rows)?;
@@ -274,6 +279,10 @@ fn main() -> Result<()> {
 
     let sink = trace::Sink::file(trace_path.clone())?;
     sink.start()?;
+    // Search and IO worker threads carry no ambient context; without a global sink their events are dropped.
+    if trace::install(sink.clone()).is_err() {
+        log::warn!("a global trace sink is already installed; worker-thread events go there");
+    }
     let cpu_sampler = trace::CpuSampler::start()?;
     let result = AmbientContext::root("shard_query", None, Some(sink.clone())).measure(run_backend);
     sink.send(cpu_sampler.finish());
