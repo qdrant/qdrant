@@ -109,7 +109,7 @@ pub trait PayloadStorage: PayloadStorageRead {
     fn delete(&mut self, point_id: PointOffsetType, key: &JsonPath) -> OperationResult<Vec<Value>>;
 
     /// Clear all payload of the point
-    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>>;
+    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<()>;
 
     /// Completely delete payload storage, without keeping allocated memory. Pufff!
     #[cfg(test)]

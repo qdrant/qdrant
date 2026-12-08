@@ -281,7 +281,7 @@ where
     /// Deleting values is not supported in append-only mode.
     // Takes &mut self for signature parity with the mutable variant
     #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
-    pub(super) fn delete_value(&mut self, _point_offset: PointOffset) -> Result<Option<V>> {
+    pub(super) fn delete_value(&mut self, _point_offset: PointOffset) -> Result<bool> {
         Err(BlobstoreError::unsupported_operation("deleting values"))
     }
 

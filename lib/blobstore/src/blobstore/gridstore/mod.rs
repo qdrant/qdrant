@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use common::ambient::hw::HwMetric;
-use common::generic_consts::{AccessPattern, Random, Sequential};
+use common::generic_consts::{AccessPattern, Sequential};
 use common::is_alive_lock::IsAliveLock;
 use common::universal_io::{Populate, UniversalWrite, UniversalWriteFs, UserData};
 use itertools::Itertools;
@@ -383,20 +383,10 @@ where
 
     /// Delete a value from the storage.
     ///
-    /// Returns None if the point_offset, page, or value was not found.
-    /// Returns the deleted value otherwise.
+    /// Returns whether there was a value.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(super) fn delete_value(&mut self, point_offset: PointOffset) -> Result<Option<V>> {
-        let Some(pointer) = self.tracker.write().unset(point_offset)? else {
-            return Ok(None);
-        };
-
-        self.with_view(|view| {
-            let raw = view.read_from_pages::<Random>(pointer)?;
-            let decompressed = view.decompress(raw)?;
-            let value = V::from_bytes(&decompressed)?;
-            Ok(Some(value))
-        })
+    pub(super) fn delete_value(&mut self, point_offset: PointOffset) -> Result<bool> {
+        Ok(self.tracker.write().unset(point_offset)?.is_some())
     }
 
     /// Clear the storage, going back to the initial state.
