@@ -168,29 +168,93 @@ pub fn combine_min_should_estimations(
         return CardinalityEstimation::exact(0);
     }
 
-    // The exact estimate below enumerates every `C(N, min_count)` combination of
+    // Combine only the counts, and pick the primary clauses once. Cloning the clauses
+    // into every combination multiplies the size of the conditions by the number of
+    // combinations.
+    let counts = estimations
+        .iter()
+        .map(|estimation| {
+            let CardinalityEstimation {
+                primary_clauses: _,
+                min,
+                exp,
+                max,
+            } = *estimation;
+            CardinalityEstimation {
+                primary_clauses: vec![],
+                min,
+                exp,
+                max,
+            }
+        })
+        .collect_vec();
+
+    // The exact estimate enumerates every `C(N, min_count)` combination of
     // conditions. That count grows combinatorially, so a single `min_should` with
     // a few dozen conditions and a mid-range `min_count` would request a
     // pathologically large allocation (issue #7974). When there are too many
     // combinations, approximate instead of enumerating them.
-    if !combinations_at_most(estimations.len(), min_count, MIN_SHOULD_MAX_COMBINATIONS) {
-        return approximate_min_should_estimations(estimations, total);
-    }
+    let CardinalityEstimation {
+        primary_clauses: _,
+        min,
+        exp,
+        max,
+    } = if combinations_at_most(estimations.len(), min_count, MIN_SHOULD_MAX_COMBINATIONS) {
+        /*
+        | First estimate cardinality of intersections and then combine the estimations
+        | ex) min_count : 2, # of estimations : 4
+        | |(A ⋂ B) ∪ (A ⋂ C) ∪ (A ⋂ D) ∪ (B ⋂ C) ∪ (B ⋂ D) ∪ (C ⋂ D)|
+         */
+        let intersection_estimations = counts
+            .iter()
+            .combinations(min_count)
+            .map(|intersection| {
+                combine_must_estimations(&intersection.into_iter().cloned().collect_vec(), total)
+            })
+            .collect_vec();
+        combine_should_estimations(&intersection_estimations, total)
+    } else {
+        approximate_min_should_estimations(&counts, total)
+    };
 
-    /*
-    | First estimate cardinality of intersections and then combine the estimations
-    | ex) min_count : 2, # of estimations : 4
-    | |(A ⋂ B) ∪ (A ⋂ C) ∪ (A ⋂ D) ∪ (B ⋂ C) ∪ (B ⋂ D) ∪ (C ⋂ D)|
-     */
-    let intersection_estimations = estimations
+    CardinalityEstimation {
+        primary_clauses: min_should_primary_clauses(estimations, min_count),
+        min,
+        exp,
+        max,
+    }
+}
+
+/// Primary clauses that select every point matching at least `min_count` of the conditions.
+///
+/// Gives the same clauses as taking the most selective indexed condition of every
+/// combination, without enumerating the combinations, and lists each clause once.
+fn min_should_primary_clauses(
+    estimations: &[CardinalityEstimation],
+    min_count: usize,
+) -> Vec<PrimaryCondition> {
+    let mut indexed = estimations
         .iter()
-        .combinations(min_count)
-        .map(|intersection| {
-            combine_must_estimations(&intersection.into_iter().cloned().collect_vec(), total)
-        })
+        .filter(|estimation| !estimation.primary_clauses.is_empty())
         .collect_vec();
 
-    combine_should_estimations(&intersection_estimations, total)
+    // If `min_count` conditions are not indexed, a point can match only those, so there
+    // is no primary selection.
+    if estimations.len() - indexed.len() >= min_count {
+        return vec![];
+    }
+
+    // An indexed condition is the most selective one of some combination if at least
+    // `min_count - 1` other conditions can join it: the conditions that are not indexed
+    // and the less selective indexed ones. That holds for the `n - min_count + 1` most
+    // selective indexed conditions. The sort is stable, so ties keep their order, like
+    // `min_by_key` in `combine_must_estimations`.
+    indexed.sort_by_key(|estimation| estimation.exp);
+    indexed
+        .into_iter()
+        .take(estimations.len() - min_count + 1)
+        .flat_map(|estimation| estimation.primary_clauses.iter().cloned())
+        .collect()
 }
 
 /// Maximum number of `min_should` condition combinations to enumerate exactly
@@ -230,12 +294,17 @@ fn approximate_min_should_estimations(
     estimations: &[CardinalityEstimation],
     total: usize,
 ) -> CardinalityEstimation {
-    let union = combine_should_estimations(estimations, total);
+    let CardinalityEstimation {
+        primary_clauses,
+        min: _,
+        exp,
+        max,
+    } = combine_should_estimations(estimations, total);
     CardinalityEstimation {
-        primary_clauses: union.primary_clauses,
+        primary_clauses,
         min: 0,
-        exp: union.exp,
-        max: union.max,
+        exp,
+        max,
     }
 }
 
@@ -594,7 +663,8 @@ mod tests {
         });
 
         let estimation = estimate_filter(&test_estimator, &query, TOTAL).unwrap();
-        assert_eq!(estimation.primary_clauses.len(), 3);
+        // Every pair has `size` or `price` as its most selective condition.
+        assert_eq!(estimation.primary_clauses.len(), 2);
         assert!(estimation.max <= TOTAL);
         assert!(estimation.exp <= estimation.max);
         assert!(estimation.min <= estimation.exp);
@@ -647,11 +717,9 @@ mod tests {
     #[test]
     fn min_should_large_combination_count_approximation_keeps_primary_clauses_consistent() {
         // Same explosive count as the regression above, but with INDEXED conditions
-        // (non-empty primary_clauses). This locks the approximation onto the path
-        // the exact estimator would otherwise take: it must return the union's
-        // primary clauses (covering every condition, exactly as the exact path does
-        // in `another_min_should_estimation_query_test`) and a zero lower bound, so
-        // downstream post-filtering behaves the same as before this change.
+        // (non-empty primary_clauses). The approximation must keep a zero lower bound
+        // and the primary clauses the exact path would pick: the 64 - 32 + 1 most
+        // selective conditions.
         let total = 1_000usize;
         let estimations: Vec<CardinalityEstimation> = (0..64)
             .map(|i| {
@@ -668,8 +736,79 @@ mod tests {
         assert_eq!(estimation.min, 0);
         assert!(estimation.max <= total);
         assert!(estimation.exp <= estimation.max);
-        // Union clauses cover every condition, consistent with the exact path.
-        assert_eq!(estimation.primary_clauses.len(), estimations.len());
+        assert_eq!(estimation.primary_clauses.len(), 64 - 32 + 1);
+    }
+
+    #[test]
+    fn min_should_primary_clauses_match_enumeration() {
+        // Compare with taking the clauses of every combination, over all small shapes:
+        // every mix of indexed and not indexed conditions, with ties in `exp`.
+        let total = 1_000usize;
+        for n in 1..=6usize {
+            for not_indexed_mask in 0..(1u32 << n) {
+                let estimations = (0..n)
+                    .map(|i| {
+                        let exp = (i * 37 % 4) * 100 + 50;
+                        let estimation = CardinalityEstimation {
+                            primary_clauses: vec![],
+                            min: exp / 2,
+                            exp,
+                            max: exp * 2,
+                        };
+                        if not_indexed_mask & (1 << i) != 0 {
+                            return estimation;
+                        }
+                        let Condition::Field(field) = test_condition(&format!("field_{i}")) else {
+                            unreachable!()
+                        };
+                        estimation.with_primary_clause(PrimaryCondition::Condition(Box::new(field)))
+                    })
+                    .collect_vec();
+
+                for min_count in 1..=n {
+                    let enumerated =
+                        combine_min_should_estimations_exact(&estimations, min_count, total);
+                    let estimation = combine_min_should_estimations(&estimations, min_count, total);
+                    let case = format!("n={n} not_indexed={not_indexed_mask:b} k={min_count}");
+
+                    assert_eq!(estimation.min, enumerated.min, "{case}");
+                    assert_eq!(estimation.exp, enumerated.exp, "{case}");
+                    assert_eq!(estimation.max, enumerated.max, "{case}");
+
+                    // Same clauses, each listed once.
+                    let mut distinct: Vec<&PrimaryCondition> = vec![];
+                    for clause in &enumerated.primary_clauses {
+                        if !distinct.contains(&clause) {
+                            distinct.push(clause);
+                        }
+                    }
+                    assert_eq!(estimation.primary_clauses.len(), distinct.len(), "{case}");
+                    for clause in &estimation.primary_clauses {
+                        assert!(distinct.contains(&clause), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn min_should_lists_each_primary_clause_once() {
+        // 18 indexed conditions, at least 9: 48,620 combinations, below the threshold.
+        // Enumerating clauses would list one per combination.
+        let total = 1_000usize;
+        let estimations = (0..18)
+            .map(|i| {
+                let Condition::Field(field) = test_condition(&format!("field_{i}")) else {
+                    unreachable!()
+                };
+                CardinalityEstimation::exact(10 + i)
+                    .with_primary_clause(PrimaryCondition::Condition(Box::new(field)))
+            })
+            .collect_vec();
+
+        let estimation = combine_min_should_estimations(&estimations, 9, total);
+
+        assert_eq!(estimation.primary_clauses.len(), 18 - 9 + 1);
     }
 
     /// Exact `min_should` estimation by brute-force enumeration (mirrors the
