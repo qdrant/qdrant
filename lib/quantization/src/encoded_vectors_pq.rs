@@ -18,12 +18,12 @@ use fs_err as fs;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::EncodingError;
 use crate::encoded_storage::{EncodedStorage, EncodedStorageBuilder, validate_storage_vector_size};
 use crate::encoded_vectors::{
     EncodedVectors, VectorParameters, calibration_vectors, validate_vector_parameters,
 };
 use crate::kmeans::kmeans;
+use crate::{EncodingError, training_rng};
 
 pub const KMEANS_SAMPLE_SIZE: usize = 10_000;
 pub const KMEANS_MAX_ITERATIONS: usize = 100;
@@ -426,7 +426,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsPQ<TStorage> {
 
         // find random subset of data as random non-intersected indexes
         let mut selected_vectors: Vec<usize> =
-            rand::seq::index::sample(&mut rand::rng(), count, sample_size).into_vec();
+            rand::seq::index::sample(&mut training_rng(), count, sample_size).into_vec();
         if stopped.load(Ordering::Relaxed) {
             return Err(EncodingError::Stopped);
         }

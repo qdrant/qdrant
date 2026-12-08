@@ -17,7 +17,17 @@ pub use encoded_storage::{EncodedStorage, EncodedStorageBuilder, EncodedStorageW
 pub use encoded_vectors::{DistanceType, EncodedVectors, EncodedVectorsWrite, VectorParameters};
 pub use encoded_vectors_pq::{EncodedQueryPQ, EncodedVectorsPQ};
 pub use encoded_vectors_u8::{EncodedQueryU8, EncodedVectorsU8};
+use rand::SeedableRng as _;
+use rand::rngs::StdRng;
 pub use symmetric_vectors::{DuplicateKey, SymmetricVectors};
+
+/// Seed of the generator that samples the training vectors, so that the same input always gives
+/// the same quantization.
+const TRAINING_SEED: u64 = 42;
+
+pub(crate) fn training_rng() -> StdRng {
+    StdRng::seed_from_u64(TRAINING_SEED)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EncodingError {
