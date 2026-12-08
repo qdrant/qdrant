@@ -52,8 +52,10 @@ pub trait RoaringFlagsRead {
     fn iter_falses(&self) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + '_>> {
         let len = self.len() as PointOffsetType;
         let trues = self.get_bitmap()?;
-        // Each true ends a gap, which costs a few times more than yielding an id of the complement.
-        // Below one true in eight, walking the gaps is still faster.
+        if trues.is_empty() {
+            return Ok(Box::new(0..len));
+        }
+        // Measured break-even between walking the gaps and building the complement.
         if trues.len() >= u64::from(len) / 8 {
             let mut falses = RoaringBitmap::new();
             falses.insert_range(0..len);
