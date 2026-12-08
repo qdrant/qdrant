@@ -54,7 +54,10 @@ use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
-use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
+use self::payload_blocks::{
+    BlockLoader, FieldBlocks, field_over_budget_without_main_graph, field_payload_blocks,
+    payload_block_fields,
+};
 #[cfg(feature = "testing")]
 pub use self::pipnn_builder::with_pipnn_min_points;
 
@@ -105,6 +108,31 @@ impl HNSWIndex {
         let mut config = derive_config(&hnsw_config, &*vector_storage_ref, total_vector_count);
 
         let payload_m = payload_hnsw_m(&config);
+        let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
+
+        // No main graph was asked for, but the payload blocks of a field are too many to build
+        // without one: build it, with the `m` of the payload links.
+        //
+        // Decided before anything else: the method to build with, the remote task and the old
+        // graph to reuse all follow the `m` of the graph that is built. It is saved with the
+        // graph, so the next build compares against it.
+        if config.m == 0
+            && let Some(field) = field_over_budget_without_main_graph(
+                &payload_block_fields,
+                &payload_index_ref,
+                &config,
+                total_vector_count,
+                stopped,
+            )?
+        {
+            let HnswM { m, m0 } = payload_m;
+            log::info!(
+                "building a main HNSW graph with m = {m} at {path:?}, though m = 0 is set: the payload blocks of field {field} hold more points than their budget"
+            );
+            config.m = m;
+            config.m0 = m0;
+        }
+
         let num_entries = std::cmp::max(
             1,
             total_vector_count
@@ -140,7 +168,6 @@ impl HNSWIndex {
             migrate: progress.subtask("migrate"),
             main_graph: progress.subtask("main_graph"),
         });
-        let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
 
         // Remote indexing, if configured and the vector data is large enough (§4.2)
         let remote = remote_steps::build_args(
