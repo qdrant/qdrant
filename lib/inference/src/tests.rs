@@ -10,6 +10,7 @@ use segment::index::field_index::full_text_index::bm25_embedder::{
 use serde_json::{Value, json};
 use shard::operations::point_ops::VectorPersisted;
 
+use crate::local_model::MAX_CACHED_BM25_EMBEDDERS;
 use crate::*;
 
 const BM25_LOCAL_MODEL_NAME: &str = "bm25";
@@ -51,6 +52,35 @@ async fn test_bm25_end_to_end() {
         .collect();
     let res = run_inference_with_mocked_remote(only_bm25_inputs.clone()).await;
     check_inference_response(only_bm25_inputs, res);
+
+    // Test BM25 with more configs in one request than the embedder cache holds
+    let configs: Vec<_> = [
+        None,
+        Some(json!({"language": "german"})),
+        Some(json!({"language": "french"})),
+        Some(json!({"k": 1.5, "b": 0.5, "avg_len": 8.0})),
+    ]
+    .into_iter()
+    .chain(
+        (4u32..)
+            .take(MAX_CACHED_BM25_EMBEDDERS)
+            .map(|avg_len| Some(json!({"avg_len": f64::from(avg_len)}))),
+    )
+    .collect();
+    let mut bm25_configs_inputs: Vec<_> = (0..rng.random_range(configs.len()..3 * configs.len()))
+        .map(|i| InferenceInput {
+            options: configs[i % configs.len()]
+                .clone()
+                .map(|config| serde_json::from_value(config).unwrap()),
+            ..text_input(
+                &format!("the dogs were running {i} times"),
+                BM25_LOCAL_MODEL_NAME,
+            )
+        })
+        .collect();
+    bm25_configs_inputs.shuffle(&mut rng);
+    let res = run_inference_with_mocked_remote(bm25_configs_inputs.clone()).await;
+    check_inference_response(bm25_configs_inputs, res);
 
     // Test BM25 and inference mixed.
     let mut inputs: Vec<InferenceInput> = vec![];
