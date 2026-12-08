@@ -20,6 +20,7 @@ use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::resharding::{ReshardKey, ReshardState, ReshardingStage};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_trait::WaitUntil;
+use crate::shards::transfer::ShardTransfer;
 
 /// Outcome of a resharding pre-check: whether caller should run the operation,
 /// or treat it as already-applied no-op.
@@ -483,21 +484,83 @@ impl ShardHolder {
                 continue;
             }
 
-            // We only cleanup local shards
-            if !shard.is_local().await {
+            // Remove any points that might have been transferred from target shard
+            self.delete_points_outside_ring(id, shard, WaitUntil::Wal)
+                .await?;
+
+            // An incoming transfer may bring copies back
+            let this_peer_id = shard.this_peer_id();
+            let incoming = self.get_transfers(|transfer| {
+                transfer.to == this_peer_id && is_plain_transfer_into(transfer, id)
+            });
+            if !incoming.is_empty() {
+                self.pending_scale_down_cleanup.lock().insert(id);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Clean marked replicas that no transfer or resharding of their key can bring copies into.
+    ///
+    /// `ending` is a transfer that is ending but still registered. Call before promoting its target.
+    pub async fn retry_scale_down_cleanup(
+        &self,
+        ending: Option<&ShardTransfer>,
+    ) -> CollectionResult<()> {
+        let pending: Vec<ShardId> = self
+            .pending_scale_down_cleanup
+            .lock()
+            .iter()
+            .copied()
+            .collect();
+        let ending = ending.map(ShardTransfer::key);
+
+        for id in pending {
+            let Some(shard) = self.get_shard(id) else {
+                self.pending_scale_down_cleanup.lock().remove(&id);
+                continue;
+            };
+
+            let this_peer_id = shard.this_peer_id();
+            let incoming = self.get_transfers(|transfer| {
+                transfer.to == this_peer_id
+                    && is_plain_transfer_into(transfer, id)
+                    && Some(transfer.key()) != ending
+            });
+            let key = self.shard_id_to_key_mapping.get(&id);
+            let resharding = self
+                .resharding_state
+                .read()
+                .as_ref()
+                .is_some_and(|state| state.shard_key.as_ref() == key);
+            if !incoming.is_empty() || resharding {
                 continue;
             }
 
-            // Remove any points that might have been transferred from target shard
-            // Replica may be dead, so we force the delete operation
-            let filter = self.hash_ring_filter(id).expect("hash ring filter");
-            let filter = Filter::new_must_not(Condition::new_custom(Arc::new(filter)));
-            shard
-                .delete_local_points(filter, true, DeferredBehavior::WithDeferred, WaitUntil::Wal)
-                .unmeasured(reason("Internal operation"))
+            self.delete_points_outside_ring(id, shard, WaitUntil::Segment)
                 .await?;
+            self.pending_scale_down_cleanup.lock().remove(&id);
         }
 
+        Ok(())
+    }
+
+    async fn delete_points_outside_ring(
+        &self,
+        id: ShardId,
+        shard: &ShardReplicaSet,
+        wait: WaitUntil,
+    ) -> CollectionResult<()> {
+        let Some(filter) = self.hash_ring_filter(id) else {
+            log::warn!("Skipping scale-down cleanup of shard {id}, it has no hash ring");
+            return Ok(());
+        };
+        let filter = Filter::new_must_not(Condition::new_custom(Arc::new(filter)));
+        shard
+            .delete_local_points(filter, DeferredBehavior::WithDeferred, wait)
+            .unmeasured(reason("Internal operation"))
+            .await?;
         Ok(())
     }
 
@@ -873,6 +936,10 @@ fn shard_key_fmt(key: &Option<ShardKey>) -> &dyn fmt::Display {
         Some(key) => key,
         None => &"default",
     }
+}
+
+fn is_plain_transfer_into(transfer: &ShardTransfer, shard_id: ShardId) -> bool {
+    transfer.shard_id == shard_id && transfer.to_shard_id.is_none() && !transfer.is_resharding()
 }
 
 /// Resharding consensus operations must be idempotent.
