@@ -14,6 +14,7 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::index::hnsw_index::HnswGraph;
 use crate::types::Distance;
+use crate::vector_storage::DenseChunkReads;
 use crate::vector_storage::dense::dense_vectors::DenseVectorBlob;
 use crate::vector_storage::turbo::shared::score_query_bytes;
 use crate::vector_storage::turbo::turbo_vectors::TurboVectorBlob;
@@ -90,6 +91,9 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> DenseVectorBlob for GraphVecto
             .for_each_base_vector_in_batch(keys, |idx, vector| {
                 f(idx, std::slice::from_ref(&Cow::Borrowed(vector)));
             })
+    }
+    fn chunk_reads(&self) -> DenseChunkReads {
+        DenseChunkReads::OneAtATime
     }
 }
 

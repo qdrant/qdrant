@@ -19,6 +19,7 @@ use fs_err::{File, OpenOptions};
 use crate::common::error_logging::LogError;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::primitive::PrimitiveVectorElement;
+use crate::vector_storage::DenseChunkReads;
 use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::query_scorer::is_read_with_prefetch_efficient;
 
@@ -203,17 +204,21 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
 
     /// Like [`Self::for_each_in_batch`], but hands over up to [`VECTOR_READ_BATCH_SIZE`]
     /// consecutive vectors of the batch at once, with the index of the first. Only random-access
-    /// scoring reads through it (HNSW, see `RawScorer::score_points_scattered`); plain search
-    /// reads through [`Self::for_each_in_batch`].
+    /// scoring reads through it (HNSW, and filtered plain search over far-apart ids, see
+    /// `RawScorer::score_points_scattered`); other plain search reads through
+    /// [`Self::for_each_in_batch`].
     pub fn for_each_chunk_in_batch<F: FnMut(usize, &[Cow<'_, [T]>])>(
         &self,
         keys: &[PointOffsetType],
         mut f: F,
     ) -> OperationResult<()> {
-        if TypedStorage::<ReadOnly<S>, T>::kind().can_be_async() {
-            return self.for_each_in_batch_async(keys, |idx, vector| {
-                f(idx, std::slice::from_ref(&Cow::Borrowed(vector)));
-            });
+        match self.chunk_reads() {
+            DenseChunkReads::Chunks => {}
+            DenseChunkReads::OneAtATime => {
+                return self.for_each_in_batch_async(keys, |idx, vector| {
+                    f(idx, std::slice::from_ref(&Cow::Borrowed(vector)));
+                });
+            }
         }
 
         if keys.len() > 1 {
@@ -258,6 +263,16 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
         }
 
         Ok(())
+    }
+
+    /// Whether [`Self::for_each_chunk_in_batch`] hands over several vectors at once: on a
+    /// synchronous backend (mmap); an asynchronous one (io_uring) reads one vector at a time.
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        if TypedStorage::<ReadOnly<S>, T>::kind().can_be_async() {
+            DenseChunkReads::OneAtATime
+        } else {
+            DenseChunkReads::Chunks
+        }
     }
 
     fn for_each_in_batch_async<F>(
@@ -388,6 +403,11 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectors<T, S> {
         f: F,
     ) -> OperationResult<()> {
         self.data.for_each_chunk_in_batch(keys, f)
+    }
+
+    /// See [`ImmutableDenseVectorData::chunk_reads`].
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        self.data.chunk_reads()
     }
 
     /// Marks the key as deleted.

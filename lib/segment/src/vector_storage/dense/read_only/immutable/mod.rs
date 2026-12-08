@@ -2,6 +2,7 @@ use common::universal_io::Populate;
 
 use crate::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
 use crate::types::Distance;
+use crate::vector_storage::DenseChunkReads;
 use crate::vector_storage::dense::dense_vectors::DenseVectorBlob;
 
 mod lifecycle;
@@ -21,6 +22,13 @@ pub struct ReadOnlyImmutableDenseVectorStorage<B: DenseVectorBlob> {
     distance: Distance,
     /// Whether vector data is populated into RAM (drives `is_cold`).
     populate: Populate,
+}
+
+impl<B: DenseVectorBlob> ReadOnlyImmutableDenseVectorStorage<B> {
+    /// See [`DenseVectorBlob::chunk_reads`].
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        self.vectors.chunk_reads()
+    }
 }
 
 #[cfg(test)]

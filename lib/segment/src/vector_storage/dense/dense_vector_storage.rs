@@ -25,7 +25,8 @@ use crate::types::{Distance, Memory, VectorStorageDatatype};
 use crate::vector_storage::common::error_immutable_insert;
 use crate::vector_storage::dense::immutable_dense_vectors::ImmutableDenseVectors;
 use crate::vector_storage::{
-    DenseVectorStorage, DenseVectorStorageRead, VectorStorage, VectorStorageEnum, VectorStorageRead,
+    DenseChunkReads, DenseVectorStorage, DenseVectorStorageRead, VectorStorage, VectorStorageEnum,
+    VectorStorageRead,
 };
 
 pub(crate) const VECTORS_PATH: &str = "matrix.dat";
@@ -56,6 +57,15 @@ where
     T: PrimitiveVectorElement,
     S: UniversalRead,
 {
+    /// Whether [`DenseVectorStorageRead::for_each_dense_chunk`] hands over several vectors at
+    /// once (see `ImmutableDenseVectorData::chunk_reads`).
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        match &self.vectors {
+            Some(vectors) => vectors.chunk_reads(),
+            None => DenseChunkReads::OneAtATime,
+        }
+    }
+
     /// Populate all pages in the mmap.
     /// Block until all pages are populated.
     pub fn populate(&self) {

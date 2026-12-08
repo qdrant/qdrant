@@ -3,6 +3,7 @@ use point_scorer::{FilteredBytesScorer, FilteredScorer};
 
 use crate::vector_storage::query_scorer::QueryScorerBytes;
 
+mod chunk_spread;
 mod config;
 mod entry_points;
 mod graph;
