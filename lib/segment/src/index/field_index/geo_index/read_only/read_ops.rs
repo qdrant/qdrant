@@ -226,7 +226,12 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
-        read_ops::filter(self, condition)
+        match self {
+            ReadOnlyGeoIndex::OnDisk(index) => read_ops::filter_eager(index, condition),
+            ReadOnlyGeoIndex::Appendable(_) | ReadOnlyGeoIndex::Immutable(_) => {
+                read_ops::filter(self, condition)
+            }
+        }
     }
 
     fn filter_into(

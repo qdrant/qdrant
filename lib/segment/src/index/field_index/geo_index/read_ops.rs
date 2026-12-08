@@ -220,6 +220,9 @@ pub(super) fn default_counts_of_hashes_batch<U: UserData, G: GeoIndexRead + ?Siz
     Ok(())
 }
 
+/// Lazy filter for the in-RAM variants, whose `check_values_any` never fails.
+/// A variant that reads values from storage must use [`filter_eager`]: a lazy
+/// filter can only turn a failed read into "no match".
 pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
     geo: &'a G,
     condition: &FieldCondition,
@@ -232,7 +235,7 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
                 geo.check_values_any(point, &|geo_point| {
                     geo_condition_copy.check_point(geo_point)
                 })
-                .unwrap_or(false) // TODO(uio): handle errors
+                .unwrap_or(false) // in-RAM variants only, see `filter_eager`
             },
         ))));
     }
@@ -245,7 +248,7 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
                 geo.check_values_any(point, &|geo_point| {
                     geo_condition_copy.check_point(geo_point)
                 })
-                .unwrap_or(false) // TODO(uio): handle errors
+                .unwrap_or(false) // in-RAM variants only, see `filter_eager`
             },
         ))));
     }
@@ -258,12 +261,25 @@ pub(super) fn filter<'a, G: GeoIndexRead + ?Sized>(
                 geo.check_values_any(point, &|geo_point| {
                     geo_condition_copy.check_point(geo_point)
                 })
-                .unwrap_or(false) // TODO(uio): handle errors
+                .unwrap_or(false) // in-RAM variants only, see `filter_eager`
             },
         ))));
     }
 
     Ok(None)
+}
+
+/// [`filter`] for a variant that reads values from storage: checks every
+/// candidate up front in one batched pass, so a failed read fails the query.
+pub(super) fn filter_eager<'a, G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    condition: &FieldCondition,
+) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
+    let mut points = Vec::new();
+    if !filter_into(geo, condition, &mut points)? {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(points.into_iter())))
 }
 
 /// Batched counterpart of [`filter`].
