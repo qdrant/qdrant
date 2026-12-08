@@ -83,6 +83,15 @@ pub struct CreateArgs {
     /// Store payload on disk (mmap) instead of RAM.
     #[arg(long, default_value_t = false)]
     pub on_disk_payload: bool,
+
+    /// A complete `EdgeConfig` as JSON, or `@PATH` to read it from a file. Replaces every
+    /// vector, quantization, optimizer and payload-storage flag above.
+    #[arg(
+        long,
+        value_name = "JSON|@PATH",
+        conflicts_with_all = ["dense", "sparse", "quantization", "indexing_threshold_kb", "on_disk_payload"]
+    )]
+    pub config: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
