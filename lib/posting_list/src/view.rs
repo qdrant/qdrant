@@ -5,7 +5,7 @@ use bitpacking::BitPacker;
 use common::types::PointOffsetType;
 use zerocopy::little_endian::U32;
 
-use crate::iterator::PostingIterator;
+use crate::iterator::{PostingIterator, PostingLenIterator};
 use crate::posting_list::RemainderPosting;
 use crate::value_handler::PostingValue;
 use crate::visitor::PostingVisitor;
@@ -42,6 +42,11 @@ impl<'a, V: PostingValue> IntoIterator for PostingListView<'a, V> {
 impl<'a, V: PostingValue> PostingListView<'a, V> {
     pub fn visitor(self) -> PostingVisitor<'a, V> {
         PostingVisitor::new(self)
+    }
+
+    /// Iterate over ids and value lengths without reading the values.
+    pub fn len_iter(self) -> PostingLenIterator<'a, V> {
+        PostingLenIterator::new(self.visitor())
     }
 
     // not implemented as ToOwned trait because it requires PostingList's Borrow to return
@@ -201,6 +206,27 @@ impl<'a, V: PostingValue> PostingListView<'a, V> {
     pub(crate) fn search_in_remainders(&self, id: PointOffsetType) -> Result<usize, usize> {
         self.remainders
             .binary_search_by(|elem| elem.id.get().cmp(&id))
+    }
+
+    /// Call `f` with the ids of the posting list in ascending order, one decompressed
+    /// chunk of [`CHUNK_LEN`] ids at a time, then the remainder.
+    ///
+    /// Cheaper than iterating the ids one by one when the caller only needs the ids.
+    pub fn for_each_id_chunk(&self, mut f: impl FnMut(&[PointOffsetType])) {
+        let mut ids = [0; CHUNK_LEN];
+        for chunk_index in 0..self.chunks.len() {
+            self.decompress_chunk(chunk_index, &mut ids);
+            f(&ids);
+        }
+        // The remainder holds fewer than `CHUNK_LEN` elements.
+        debug_assert!(self.remainders.len() < CHUNK_LEN);
+        let remainder = &mut ids[..self.remainders.len()];
+        for (id, element) in remainder.iter_mut().zip(self.remainders) {
+            *id = element.id.get();
+        }
+        if !remainder.is_empty() {
+            f(remainder);
+        }
     }
 
     /// The total number of elements in the posting list.

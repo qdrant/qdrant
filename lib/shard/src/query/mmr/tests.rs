@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
-use common::counter::hardware_accumulator::HwMeasurementAcc;
+use common::ambient;
 use ordered_float::OrderedFloat;
 use rstest::rstest;
+use segment::common::operation_error::OperationError;
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, VectorInternal, VectorStructInternal,
 };
@@ -35,6 +36,7 @@ fn create_scored_point_with_vector(
         vector: Some(VectorStructInternal::Named(vectors)),
         shard_key: None,
         order_value: None,
+        location: None,
     }
 }
 
@@ -48,6 +50,7 @@ fn create_scored_point_without_vector(id: PointIdType) -> ScoredPoint {
         vector: None,
         shard_key: None,
         order_value: None,
+        location: None,
     }
 }
 
@@ -73,6 +76,7 @@ fn create_scored_point_with_sparse_vector(
         vector: Some(VectorStructInternal::Named(vectors)),
         shard_key: None,
         order_value: None,
+        location: None,
     }
 }
 
@@ -97,6 +101,7 @@ fn create_scored_point_with_multi_vector(
         vector: Some(VectorStructInternal::Named(vector_map)),
         shard_key: None,
         order_value: None,
+        location: None,
     }
 }
 
@@ -123,14 +128,8 @@ fn test_mmr_lambda(#[case] lambda: f32, #[case] expected_order: &[u64]) {
         candidates_limit: 100,
     };
 
-    let result = mmr_from_points_with_vector(
-        points.clone(),
-        mmr,
-        distance,
-        None,
-        3,
-        HwMeasurementAcc::new(),
-    );
+    let result =
+        ambient::test(|| mmr_from_points_with_vector(points.clone(), mmr, distance, None, 3));
 
     let scored_points = result.unwrap();
     assert_eq!(scored_points.len(), 3);
@@ -155,7 +154,7 @@ fn test_mmr_less_than_two_points() {
     let distance = Distance::Cosine;
 
     let mmr = MmrInternal {
-        vector: vec![1.0, 0.0].into(), // TODO: MMR vector dimension does not match point vector dimension!?
+        vector: vec![1.0, 0.0, 0.0].into(),
         using: VectorNameBuf::from(""),
         lambda: OrderedFloat(0.5),
         candidates_limit: 100,
@@ -164,14 +163,7 @@ fn test_mmr_less_than_two_points() {
     // Test with empty points
     let empty_points = vec![];
 
-    let result = mmr_from_points_with_vector(
-        empty_points,
-        mmr.clone(),
-        distance,
-        None,
-        5,
-        HwMeasurementAcc::new(),
-    );
+    let result = mmr_from_points_with_vector(empty_points, mmr.clone(), distance, None, 5);
 
     assert!(result.is_ok());
     assert_eq!(result.unwrap().len(), 0);
@@ -183,14 +175,7 @@ fn test_mmr_less_than_two_points() {
         None,
     )];
 
-    let result = mmr_from_points_with_vector(
-        single_point,
-        mmr,
-        distance,
-        None,
-        5,
-        HwMeasurementAcc::new(),
-    );
+    let result = mmr_from_points_with_vector(single_point, mmr, distance, None, 5);
 
     assert!(result.is_ok());
     let scored_points = result.unwrap();
@@ -216,8 +201,7 @@ fn test_mmr_points_without_required_vector() {
         candidates_limit: 100,
     };
 
-    let result =
-        mmr_from_points_with_vector(points, mmr, distance, None, 5, HwMeasurementAcc::new());
+    let result = ambient::test(|| mmr_from_points_with_vector(points, mmr, distance, None, 5));
 
     assert!(result.is_ok());
     let scored_points = result.unwrap();
@@ -247,8 +231,7 @@ fn test_mmr_duplicate_points() {
         candidates_limit: 100,
     };
 
-    let result =
-        mmr_from_points_with_vector(points, mmr, distance, None, 5, HwMeasurementAcc::new());
+    let result = ambient::test(|| mmr_from_points_with_vector(points, mmr, distance, None, 5));
 
     assert!(result.is_ok());
     let scored_points = result.unwrap();
@@ -277,14 +260,9 @@ fn test_mmr_dense_vectors() {
 
     // Test with all distance metrics for dense vectors
     for distance in Distance::iter() {
-        let result = mmr_from_points_with_vector(
-            dense_points.clone(),
-            mmr.clone(),
-            distance,
-            None,
-            3,
-            HwMeasurementAcc::new(),
-        );
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(dense_points.clone(), mmr.clone(), distance, None, 3)
+        });
 
         assert!(
             result.is_ok(),
@@ -330,15 +308,9 @@ fn test_mmr_sparse_vectors() {
         candidates_limit: 100,
     };
 
-    let sparse_result = mmr_from_points_with_vector(
-        sparse_points,
-        sparse_mmr,
-        distance,
-        None,
-        3,
-        HwMeasurementAcc::new(),
-    )
-    .unwrap();
+    let sparse_result =
+        ambient::test(|| mmr_from_points_with_vector(sparse_points, sparse_mmr, distance, None, 3))
+            .unwrap();
 
     assert_eq!(sparse_result.len(), 3);
 }
@@ -377,14 +349,15 @@ fn test_mmr_multi_vector() {
     };
 
     for distance in Distance::iter() {
-        let multi_result = mmr_from_points_with_vector(
-            multi_points.clone(),
-            multi_mmr.clone(),
-            distance,
-            Some(multi_vector_config),
-            3,
-            HwMeasurementAcc::new(),
-        );
+        let multi_result = ambient::test(|| {
+            mmr_from_points_with_vector(
+                multi_points.clone(),
+                multi_mmr.clone(),
+                distance,
+                Some(multi_vector_config),
+                3,
+            )
+        });
 
         assert!(
             multi_result.is_ok(),
@@ -392,5 +365,87 @@ fn test_mmr_multi_vector() {
         );
         let multi_scored_points = multi_result.unwrap();
         assert_eq!(multi_scored_points.len(), 3);
+    }
+}
+
+/// A query vector with another dimension than the stored vectors must be rejected, not scored.
+#[rstest]
+#[case::longer(32)]
+#[case::shorter(1)]
+fn test_mmr_wrong_query_dim(#[case] query_dim: usize) {
+    let points = vec![
+        create_scored_point_with_vector(1.into(), vec![1.0, 0.0, 0.0, 0.0], None),
+        create_scored_point_with_vector(2.into(), vec![0.0, 1.0, 0.0, 0.0], None),
+        create_scored_point_with_vector(3.into(), vec![0.0, 0.0, 1.0, 0.0], None),
+    ];
+
+    let mmr = MmrInternal {
+        vector: vec![1.0; query_dim].into(),
+        using: VectorNameBuf::from(""),
+        lambda: OrderedFloat(0.5),
+        candidates_limit: 100,
+    };
+
+    for distance in Distance::iter() {
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(points.clone(), mmr.clone(), distance, None, 3)
+        });
+
+        assert!(
+            matches!(
+                result,
+                Err(OperationError::WrongVectorDimension {
+                    expected_dim: 4,
+                    received_dim,
+                }) if received_dim == query_dim,
+            ),
+            "expected dimension error for distance {distance:?}, got {result:?}",
+        );
+    }
+}
+
+/// A query vector with another dimension than the stored multivectors must be rejected, not scored.
+#[rstest]
+#[case::dense(vec![1.0; 32].into())]
+#[case::multi(MultiDenseVectorInternal::new(vec![1.0; 64], 32).into())]
+fn test_mmr_multi_vector_wrong_query_dim(#[case] query: VectorInternal) {
+    let multi_vector_config = MultiVectorConfig {
+        comparator: MultiVectorComparator::MaxSim,
+    };
+
+    let points = vec![
+        create_scored_point_with_multi_vector(1.into(), vec![vec![1.0, 0.0], vec![0.0, 1.0]], None),
+        create_scored_point_with_multi_vector(2.into(), vec![vec![0.0, 1.0], vec![1.0, 0.0]], None),
+        create_scored_point_with_multi_vector(3.into(), vec![vec![1.0, 1.0], vec![0.0, 0.0]], None),
+    ];
+
+    let mmr = MmrInternal {
+        vector: query,
+        using: VectorNameBuf::from(""),
+        lambda: OrderedFloat(0.5),
+        candidates_limit: 100,
+    };
+
+    for distance in Distance::iter() {
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(
+                points.clone(),
+                mmr.clone(),
+                distance,
+                Some(multi_vector_config),
+                3,
+            )
+        });
+
+        assert!(
+            matches!(
+                result,
+                Err(OperationError::WrongVectorDimension {
+                    expected_dim: 2,
+                    received_dim: 32,
+                }),
+            ),
+            "expected dimension error for distance {distance:?}, got {result:?}",
+        );
     }
 }

@@ -37,12 +37,14 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
+    use segment::segment_constructor::cache_after_build::CacheAfterBuild;
     use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
     use segment::types::{Distance, HnswConfig, HnswGlobalConfig};
     use shard::locked_segment::LockedSegment;
     use shard::operations::optimization::OptimizerThresholds;
     use shard::optimizers::config::{DenseVectorOptimizerConfig, SegmentOptimizerConfig};
     use shard::optimizers::segment_optimizer::SegmentOptimizer;
+    use shard::segment_holder::FlushMode;
     use shard::segment_holder::locked::LockedSegmentHolder;
     use tempfile::Builder;
 
@@ -53,23 +55,30 @@ mod tests {
     fn test_segment_config(dim: usize) -> SegmentOptimizerConfig {
         let temp_dir = Builder::new().prefix("segment_cfg_dir").tempdir().unwrap();
         let segment = build_simple_segment(temp_dir.path(), dim, Distance::Dot).unwrap();
-        let mut dense_vector = HashMap::new();
-        for vector_name in segment.segment_config.vector_data.keys() {
-            dense_vector.insert(
+        let mut dense_vectors = HashMap::new();
+        for (vector_name, vector_data) in &segment.segment_config.vector_data {
+            dense_vectors.insert(
                 vector_name.clone(),
                 DenseVectorOptimizerConfig {
+                    size: vector_data.size,
+                    distance: vector_data.distance,
+                    memory: None,
                     on_disk: None,
                     hnsw_config: HnswConfig::default(),
                     quantization_config: None,
+                    multivector_config: vector_data.multivector_config,
+                    datatype: vector_data.datatype,
                 },
             );
         }
         SegmentOptimizerConfig {
             payload_storage_type: segment.segment_config.payload_storage_type,
-            plain_dense_vector_config: segment.segment_config.vector_data.clone(),
-            plain_sparse_vector_config: segment.segment_config.sparse_vector_data.clone(),
-            dense_vector,
-            sparse_vector: Default::default(),
+            id_tracker_memory: segment.segment_config.id_tracker_memory,
+            dense_vectors,
+            sparse_vectors: Default::default(),
+            live_vector_names: None,
+            payload_schema: None,
+            cache_after_build: CacheAfterBuild::Drop,
         }
     }
 
@@ -130,6 +139,80 @@ mod tests {
         let check_result = check_result.into_iter().exactly_one().unwrap();
 
         assert_eq!(check_result.len(), 3);
+    }
+
+    /// Plan merges for segments of the given sizes (KiB == vectors at dim 256).
+    fn plan_sizes(sizes: &[usize], max_segment_size_kb: usize) -> Vec<Vec<usize>> {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
+        let dim = 256;
+        let mut holder = SegmentHolder::default();
+        let mut id_to_size = HashMap::new();
+        for &size in sizes {
+            let id = holder.add_new(random_segment(dir.path(), 100, size as u64, dim));
+            id_to_size.insert(id, size);
+        }
+        let mut merge_optimizer = get_merge_optimizer(dir.path(), temp_dir.path(), dim, None);
+        merge_optimizer.set_default_segments_number_for_test(1);
+        merge_optimizer
+            .threshold_config_mut_for_test()
+            .max_segment_size_kb = max_segment_size_kb;
+        let locked_holder = LockedSegmentHolder::new(holder);
+        merge_optimizer
+            .plan_optimizations_for_test(&locked_holder)
+            .into_iter()
+            .map(|batch| batch.iter().map(|id| id_to_size[id]).sorted().collect())
+            .collect()
+    }
+
+    #[test]
+    fn test_merge_does_not_pad_small_segments_with_a_large_one() {
+        // Indexing threshold is 50 KiB: two fresh segments must not drag a
+        // 900 KiB segment into the batch (it would be rewritten to absorb 9 KiB).
+        assert_eq!(plan_sizes(&[2, 7, 900], 2000), Vec::<Vec<usize>>::new());
+        // Small segments still merge among themselves (batch below the floor) ...
+        assert_eq!(plan_sizes(&[2, 7, 30, 900], 2000), vec![vec![2, 7, 30]]);
+        // ... and similar-size large segments still merge.
+        assert_eq!(
+            plan_sizes(&[300, 400, 450], 2000),
+            vec![vec![300, 400, 450]]
+        );
+        // The share is checked on the whole batch, not per added segment:
+        // [100, 250] alone is 71%, but in [100, 250, 300] no input is above 46%.
+        assert_eq!(
+            plan_sizes(&[100, 250, 300], 2000),
+            vec![vec![100, 250, 300]]
+        );
+        // 800 is 73% of [100, 200, 800]; [100, 200] alone is held.
+        assert_eq!(plan_sizes(&[100, 200, 800], 2000), Vec::<Vec<usize>>::new());
+        // A small segment is absorbed when the batch stays balanced.
+        assert_eq!(plan_sizes(&[2, 300, 310], 2000), vec![vec![2, 300, 310]]);
+        assert_eq!(
+            plan_sizes(&[2, 300, 300, 300, 300, 300, 300, 300], 2000),
+            vec![vec![2, 300, 300, 300, 300, 300, 300]]
+        );
+        // A held pair is planned together with a later pair, past a skip.
+        assert_eq!(
+            plan_sizes(&[2, 7, 120, 990, 995], 2000),
+            vec![vec![2, 7], vec![990, 995]]
+        );
+    }
+
+    #[test]
+    fn test_merge_does_not_pair_an_empty_segment_with_one_other() {
+        // Merging an empty appendable segment with one other segment rewrites
+        // that segment and creates a new empty appendable one, so the same
+        // merge would be planned forever. It must not count as a batch, even
+        // below the floor.
+        assert_eq!(
+            plan_sizes(&[0, 30, 990, 995], 2000),
+            Vec::<Vec<usize>>::new()
+        );
+        // With two non-empty small segments it is a real merge.
+        assert_eq!(
+            plan_sizes(&[0, 10, 30, 990, 995], 2000),
+            vec![vec![0, 10, 30], vec![990, 995]]
+        );
     }
 
     #[test]
@@ -194,6 +277,14 @@ mod tests {
                 assert_eq!(new_segment.get().read().available_point_count(), 3 * 3 + 10);
             }
         }
+
+        // The optimization defers destroying the merged source segments to a post-flush action;
+        // their files are removed once a flush confirms the merged data is durable (see
+        // `SegmentHolder::register_post_flush_action`). Flush to run the action before asserting.
+        locked_holder
+            .read()
+            .flush_all(FlushMode::Sync, true)
+            .expect("failed to flush segment holder");
 
         // Check if optimized segments removed from disk
         old_path.into_iter().for_each(|x| assert!(!x.exists()));

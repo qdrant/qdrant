@@ -7,6 +7,7 @@ mod tonic_telemetry;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ::api::grpc::QDRANT_DESCRIPTOR_SET;
 use ::api::grpc::grpc_health_v1::health_check_response::ServingStatus;
@@ -17,6 +18,7 @@ use ::api::grpc::grpc_health_v1::{
 };
 use ::api::grpc::qdrant::collections_internal_server::CollectionsInternalServer;
 use ::api::grpc::qdrant::collections_server::CollectionsServer;
+use ::api::grpc::qdrant::indexing_task_server::IndexingTaskServer;
 use ::api::grpc::qdrant::points_internal_server::PointsInternalServer;
 use ::api::grpc::qdrant::points_server::PointsServer;
 use ::api::grpc::qdrant::qdrant_internal_server::QdrantInternalServer;
@@ -34,12 +36,13 @@ use storage::rbac::{Access, Auth};
 use tokio::runtime::Handle;
 use tokio::signal;
 use tonic::codec::CompressionEncoding;
+use tonic::codegen::InterceptedService;
 use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 use crate::common::auth::AuthKeys;
 use crate::common::helpers;
-use crate::common::http_client::HttpClient;
+use crate::common::http_client::{HttpClient, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_ops::requests_telemetry::TonicTelemetryCollector;
 use crate::settings::Settings;
@@ -60,6 +63,13 @@ use crate::tonic::api::telemetry_wrapper::{
 type StorageBackend = common::universal_io::IoUringFile;
 #[cfg(not(target_os = "linux"))]
 type StorageBackend = common::universal_io::MmapFile;
+
+/// Maximum size of a health check request message, after decompression.
+///
+/// Health check requests are tiny, and health check endpoints skip authentication. Keep this
+/// limit low, so that an unauthenticated client can't make us decompress and allocate a huge
+/// message.
+const HEALTH_CHECK_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024;
 
 #[derive(Default)]
 pub struct QdrantService {}
@@ -135,7 +145,15 @@ pub fn init(
 
         log::info!("Qdrant gRPC listening on {grpc_port}");
 
-        let mut server = Server::builder();
+        let mut server = Server::builder()
+            // Use a high limit for pending accept reset streams.
+            // We can have a huge number of reset/dropped HTTP2 streams when there are
+            // a lot of clients dropping connections. This internally causes a
+            // GOAWAY/ENHANCE_YOUR_CALM error.
+            // We prefer to keep more pending reset streams even though this may be expensive,
+            // versus an internal error that is very hard to handle.
+            // More info: <https://github.com/qdrant/qdrant/issues/1907>
+            .http2_max_pending_accept_reset_streams(Some(1024));
 
         if settings.service.enable_tls {
             log::info!("TLS enabled for gRPC API (TTL not supported)");
@@ -176,7 +194,7 @@ pub fn init(
                 QdrantServer::new(qdrant_service)
                     .send_compressed(CompressionEncoding::Gzip)
                     .accept_compressed(CompressionEncoding::Gzip)
-                    .max_decoding_message_size(usize::MAX),
+                    .max_decoding_message_size(HEALTH_CHECK_MAX_DECODING_MESSAGE_SIZE),
             )
             .add_service(
                 CollectionsServer::new(collections_service)
@@ -200,7 +218,7 @@ pub fn init(
                 HealthServer::new(health_service)
                     .send_compressed(CompressionEncoding::Gzip)
                     .accept_compressed(CompressionEncoding::Gzip)
-                    .max_decoding_message_size(usize::MAX),
+                    .max_decoding_message_size(HEALTH_CHECK_MAX_DECODING_MESSAGE_SIZE),
             )
             .add_service(
                 StorageReadServer::new(storage_read_service)
@@ -233,7 +251,7 @@ fn reflection_service() -> tonic_reflection::server::Builder<'static> {
 pub fn init_internal(
     toc: Arc<TableOfContent>,
     consensus_state: ConsensusStateRef,
-    telemetry_collector: Arc<tokio::sync::Mutex<TelemetryCollector>>,
+    telemetry_collector: Arc<TelemetryCollector>,
     tonic_telemetry_collector: Arc<parking_lot::Mutex<TonicTelemetryCollector>>,
     settings: Settings,
     host: String,
@@ -246,29 +264,35 @@ pub fn init_internal(
 
     use crate::tonic::api::raft_api::RaftService;
 
-    let http_client = HttpClient::from_settings(&settings)?;
+    // Only used to download shard snapshots from other peers during shard transfers
+    let http_client =
+        HttpClient::from_settings(&settings, ServerCertVerification::SkipForPeersWithoutCaCert)?;
 
     runtime
         .block_on(async {
             let socket = SocketAddr::from((host.parse::<IpAddr>().unwrap(), internal_grpc_port));
             let qdrant_service = QdrantService::default();
-            // Only enforce authentication on the internal API when the operator
-            // explicitly opts in. The API key is still forwarded unconditionally
-            // on outgoing internal requests, so the cluster keeps working
-            // across a rolling upgrade while `enforce_internal_auth` is false.
-            let internal_auth_layer = if settings.service.enforce_internal_auth.unwrap_or_default()
-            {
-                AuthKeys::try_create(&settings.service, toc.clone()).map(auth::AuthLayer::new)
+            // The internal layer accepts read-write keys only: a read-only key
+            // or a JWT must not be able to join consensus or move shards.
+            let internal_auth_layer = if settings.service.enforce_internal_auth() {
+                AuthKeys::try_create(&settings.service, toc.clone())
+                    .map(auth::AuthLayer::new_internal)
             } else {
                 None
             };
 
+            let keepalive_interval =
+                Duration::from_millis(settings.cluster.p2p.keepalive_interval_ms);
+            let keepalive_timeout =
+                Duration::from_millis(settings.cluster.p2p.keepalive_timeout_ms);
+
             let points_internal_service =
                 PointsInternalService::new(toc.clone(), settings.service.clone());
+            let shard_snapshots_service =
+                ShardSnapshotsService::new(toc.clone(), http_client, settings.service.clone());
             let qdrant_internal_service =
                 QdrantInternalService::new(telemetry_collector, settings, consensus_state.clone());
             let collections_internal_service = CollectionsInternalService::new(toc.clone());
-            let shard_snapshots_service = ShardSnapshotsService::new(toc.clone(), http_client);
             let raft_service =
                 RaftService::new(to_consensus, consensus_state, tls_config.is_some());
 
@@ -282,7 +306,12 @@ pub fn init_internal(
                 // We prefer to keep more pending reset streams even though this may be expensive,
                 // versus an internal error that is very hard to handle.
                 // More info: <https://github.com/qdrant/qdrant/issues/1907>
-                .http2_max_pending_accept_reset_streams(Some(1024));
+                .http2_max_pending_accept_reset_streams(Some(1024))
+                // Detect and close stale/ghost connections behind stateful network layers.
+                // See: <https://github.com/qdrant/qdrant/issues/11271>
+                .http2_keepalive_interval(Some(keepalive_interval))
+                .http2_keepalive_timeout(Some(keepalive_timeout))
+                .tcp_keepalive(Some(keepalive_interval));
 
             if let Some(config) = tls_config {
                 log::info!("TLS enabled for internal gRPC API (TTL not supported)");
@@ -307,7 +336,7 @@ pub fn init_internal(
                     QdrantServer::new(qdrant_service)
                         .send_compressed(CompressionEncoding::Gzip)
                         .accept_compressed(CompressionEncoding::Gzip)
-                        .max_decoding_message_size(usize::MAX),
+                        .max_decoding_message_size(HEALTH_CHECK_MAX_DECODING_MESSAGE_SIZE),
                 )
                 .add_service(
                     QdrantInternalServer::new(qdrant_internal_service)
@@ -335,6 +364,15 @@ pub fn init_internal(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
                 )
+                .add_service(InterceptedService::new(
+                    IndexingTaskServer::new(
+                        crate::tonic::api::indexing_task_api::IndexingTaskService,
+                    )
+                    .send_compressed(CompressionEncoding::Gzip)
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .max_decoding_message_size(usize::MAX),
+                    crate::tonic::api::indexing_task_api::token_interceptor,
+                ))
                 .add_service(
                     RaftServer::new(raft_service)
                         .send_compressed(CompressionEncoding::Gzip)

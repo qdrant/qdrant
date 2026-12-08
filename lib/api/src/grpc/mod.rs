@@ -8,6 +8,10 @@ pub mod dynamic_pool;
 #[path = "grpc.health.v1.rs"]
 pub mod grpc_health_v1;
 pub mod ops;
+pub mod pre_encoded;
+#[cfg(feature = "remote-indexing")]
+pub mod remote_indexing;
+mod timeout_status;
 pub mod transport_channel_pool;
 pub mod validate;
 

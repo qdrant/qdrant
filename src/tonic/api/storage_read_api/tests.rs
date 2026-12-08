@@ -1,8 +1,12 @@
+// Deprecated storage placement params (`on_disk`, `always_ram`, `on_disk_payload`) are still
+// handled here for backward compatibility with the new `memory` parameter
+#![allow(deprecated)]
+
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use api::grpc::qdrant::{ReadBatchRange, ReadMultiEntry};
+use api::grpc::qdrant::ReadBatchRange;
 use collection::common::snapshots_manager::SnapshotsConfig;
 use collection::config::WalConfig;
 use collection::optimizers_builder::OptimizersConfig;
@@ -21,6 +25,7 @@ use storage::types::{PerformanceConfig, StorageConfig};
 use tempfile::TempDir;
 use tonic::Code;
 
+use super::limits::{MAX_READ_BATCH_RANGES, MAX_READ_BYTES_PER_REQUEST};
 use super::*;
 
 #[cfg(unix)]
@@ -35,6 +40,7 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
         snapshots_config: SnapshotsConfig::default(),
         temp_path: None,
         on_disk_payload: false,
+        payload: None,
         optimizers: OptimizersConfig {
             deleted_threshold: 0.5,
             vacuum_min_vector_number: 100,
@@ -59,6 +65,7 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
             incoming_shard_transfers_limit: Some(1),
             outgoing_shard_transfers_limit: Some(1),
             async_scorer: None,
+            io_uring: None,
             load_concurrency: LoadConcurrencyConfig::default(),
         },
         hnsw_index: HnswConfig::default(),
@@ -73,6 +80,7 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        quotas: Default::default(),
     }
 }
 
@@ -254,7 +262,7 @@ async fn list_files_returns_paths_relative_to_shard_dir() {
     write_shard_file(&shard_dir, "index/chunk_2.bin", b"456");
     write_shard_file(&shard_dir, "index/other.bin", b"789");
 
-    let mut paths = service
+    let mut files = service
         .list_files(Request::new(ListFilesRequest {
             collection_name: TEST_COLLECTION_NAME.to_string(),
             shard_id: TEST_SHARD_ID,
@@ -263,16 +271,23 @@ async fn list_files_returns_paths_relative_to_shard_dir() {
         .await
         .unwrap()
         .into_inner()
-        .paths;
+        .files;
 
-    paths.sort();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
 
+    for entry in &files {
+        assert!(
+            entry.last_modified.is_some(),
+            "local listing must carry a modification time",
+        );
+    }
+    let paths_and_sizes: Vec<_> = files
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.size))
+        .collect();
     assert_eq!(
-        paths,
-        vec![
-            "index/chunk_1.bin".to_string(),
-            "index/chunk_2.bin".to_string(),
-        ]
+        paths_and_sizes,
+        [("index/chunk_1.bin", 3), ("index/chunk_2.bin", 3)]
     );
 
     drop_service(service, storage_dir).await;
@@ -527,30 +542,79 @@ async fn read_batch_returns_each_requested_slice() {
 }
 
 #[tokio::test]
-async fn read_multi_reads_ranges_in_request_order() {
+async fn read_bytes_rejects_length_over_limit() {
     let (service, storage_dir, shard_dir) = create_service_async().await;
-    write_shard_file(&shard_dir, "segments/a.bin", b"abcdefghij");
-    write_shard_file(&shard_dir, "segments/b.bin", b"klmnopqrst");
+    write_shard_file(&shard_dir, "limit/data.bin", b"tiny");
 
-    let response = service
-        .read_multi(Request::new(ReadMultiRequest {
+    let err = service
+        .read_bytes(Request::new(ReadBytesRequest {
             collection_name: TEST_COLLECTION_NAME.to_string(),
             shard_id: TEST_SHARD_ID,
-            reads: vec![
-                ReadMultiEntry {
-                    path: "segments/a.bin".to_string(),
-                    byte_offset: 1,
+            path: "limit/data.bin".to_string(),
+            byte_offset: 0,
+            length: MAX_READ_BYTES_PER_REQUEST + 1,
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    drop_service(service, storage_dir).await;
+}
+
+#[tokio::test]
+async fn read_whole_rejects_file_over_limit() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    let path = write_shard_file(&shard_dir, "limit/large.bin", b"");
+    // Sparse file, so the test doesn't write the whole limit to disk
+    fs_err::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(MAX_READ_BYTES_PER_REQUEST + 1)
+        .unwrap();
+
+    let err = service
+        .read_whole(Request::new(ReadWholeRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: "limit/large.bin".to_string(),
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert!(
+        err.message().contains("ReadBytesStream"),
+        "unexpected error message: {}",
+        err.message(),
+    );
+
+    drop_service(service, storage_dir).await;
+}
+
+#[tokio::test]
+async fn read_batch_returns_slices_in_request_order() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    write_shard_file(&shard_dir, "batch/data.bin", b"0123456789");
+
+    let response = service
+        .read_batch(Request::new(ReadBatchRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: "batch/data.bin".to_string(),
+            ranges: vec![
+                ReadBatchRange {
+                    byte_offset: 7,
                     length: 3,
                 },
-                ReadMultiEntry {
-                    path: "segments/b.bin".to_string(),
-                    byte_offset: 2,
-                    length: 4,
-                },
-                ReadMultiEntry {
-                    path: "segments/a.bin".to_string(),
-                    byte_offset: 6,
+                ReadBatchRange {
+                    byte_offset: 0,
                     length: 2,
+                },
+                ReadBatchRange {
+                    byte_offset: 2,
+                    length: 1,
                 },
             ],
         }))
@@ -560,31 +624,65 @@ async fn read_multi_reads_ranges_in_request_order() {
 
     assert_eq!(
         response.data,
-        vec![b"bcd".to_vec(), b"mnop".to_vec(), b"gh".to_vec()]
+        vec![b"789".to_vec(), b"01".to_vec(), b"2".to_vec()]
     );
 
     drop_service(service, storage_dir).await;
 }
 
-#[tokio::test]
-async fn read_multi_rejects_empty_entry_path() {
-    let (service, storage_dir, _shard_dir) = create_service_async().await;
+async fn read_batch_error(ranges: &[(u64, u64)]) -> Status {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    write_shard_file(&shard_dir, "batch/data.bin", b"0123456789");
 
     let err = service
-        .read_multi(Request::new(ReadMultiRequest {
+        .read_batch(Request::new(ReadBatchRequest {
             collection_name: TEST_COLLECTION_NAME.to_string(),
             shard_id: TEST_SHARD_ID,
-            reads: vec![ReadMultiEntry {
-                path: "".to_string(),
-                byte_offset: 0,
-                length: 1,
-            }],
+            path: "batch/data.bin".to_string(),
+            ranges: ranges
+                .iter()
+                .map(|&(byte_offset, length)| ReadBatchRange {
+                    byte_offset,
+                    length,
+                })
+                .collect(),
         }))
         .await
         .unwrap_err();
 
-    assert_eq!(err.code(), Code::InvalidArgument);
     drop_service(service, storage_dir).await;
+    err
+}
+
+#[tokio::test]
+async fn read_batch_rejects_duplicate_ranges() {
+    let err = read_batch_error(&[(0, 4), (6, 2), (0, 4)]).await;
+    assert_eq!(err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn read_batch_rejects_overlapping_ranges() {
+    let err = read_batch_error(&[(0, 4), (3, 2)]).await;
+    assert_eq!(err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn read_batch_rejects_too_many_ranges() {
+    let ranges = (0..=MAX_READ_BATCH_RANGES as u64)
+        .map(|byte_offset| (byte_offset, 0))
+        .collect::<Vec<_>>();
+    let err = read_batch_error(&ranges).await;
+    assert_eq!(err.code(), Code::ResourceExhausted);
+}
+
+#[tokio::test]
+async fn read_batch_rejects_too_many_bytes() {
+    let err = read_batch_error(&[
+        (0, MAX_READ_BYTES_PER_REQUEST),
+        (MAX_READ_BYTES_PER_REQUEST, 1),
+    ])
+    .await;
+    assert_eq!(err.code(), Code::ResourceExhausted);
 }
 
 #[tokio::test]

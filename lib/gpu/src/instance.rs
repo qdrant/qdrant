@@ -15,7 +15,7 @@ static APPLICATION_NAME: &std::ffi::CStr = c"qdrant";
 /// It also manages all Vulkan API layers and API extensions.
 pub struct Instance {
     /// Vulkan API entry point. It should be kept alive while the instance is alive.
-    _entry: ash::Entry,
+    entry: ash::Entry,
 
     /// Native Vulkan instance handle.
     vk_instance: ash::Instance,
@@ -250,7 +250,7 @@ impl Instance {
         };
 
         Ok(Arc::new(Self {
-            _entry: entry,
+            entry,
             vk_instance,
             vk_physical_devices,
             allocation_callbacks,
@@ -277,6 +277,10 @@ impl Instance {
             .map(|alloc| alloc.allocation_callbacks())
     }
 
+    pub(crate) fn entry(&self) -> &ash::Entry {
+        &self.entry
+    }
+
     pub fn vk_instance(&self) -> &ash::Instance {
         &self.vk_instance
     }
@@ -291,10 +295,11 @@ impl Instance {
         shader_name: &str,
         defines: Option<&HashMap<String, Option<String>>>,
         includes: Option<&HashMap<String, String>>,
+        optimization: ShaderOptimization,
     ) -> GpuResult<Vec<u8>> {
         let mut options = shaderc::CompileOptions::new()
             .map_err(|_| GpuError::Other("Failed to create shaderc compile options".to_string()))?;
-        options.set_optimization_level(shaderc::OptimizationLevel::Performance);
+        options.set_optimization_level(shaderc::OptimizationLevel::from(optimization));
         options.set_target_env(
             shaderc::TargetEnv::Vulkan,
             shaderc::EnvVersion::Vulkan1_3 as u32,

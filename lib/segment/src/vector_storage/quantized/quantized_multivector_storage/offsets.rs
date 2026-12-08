@@ -1,20 +1,22 @@
+use std::io::Read as _;
 use std::ops::DerefMut as _;
 use std::path::{Path, PathBuf};
 
-use common::counter::hardware_counter::HardwareCounterCell;
-use common::generic_consts::Random;
-use common::mmap::{Advice, AdviceSetting, MmapFlusher, MmapSlice};
+use common::generic_consts::{Random, Sequential};
+use common::mmap::{Advice, AdviceSetting, Flusher, MmapSlice};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    MmapFile, MmapFs, OpenOptions, Populate, ReadRange, TypedStorage, UniversalRead, UniversalWrite,
+    CachedReadFs, MmapFile, MmapFs, OpenOptions, Populate, ReadRange, TypedStorage, UioResult,
+    UniversalRead, UniversalReadFs, UniversalWrite,
 };
 use fs_err as fs;
 use memmap2::MmapMut;
 
-use super::{MultivectorOffset, MultivectorOffsetsStorage};
-use crate::common::operation_error::OperationResult;
+use super::{MultivectorOffset, MultivectorOffsetsStorage, MultivectorOffsetsStorageWrite};
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::vector_storage::VectorOffsetType;
-use crate::vector_storage::chunked_vectors::{ChunkedVectors, ChunkedVectorsRead};
+use crate::vector_storage::chunked_vectors::ChunkedVectors;
+use crate::vector_storage::chunked_vectors::read_only::ReadOnlyChunkedVectors;
 
 pub struct MultivectorOffsetsStorageRam {
     offsets: Vec<MultivectorOffset>,
@@ -45,22 +47,47 @@ impl MultivectorOffsetsStorageRam {
         })
     }
 
+    /// Check offsets loaded from disk. See [`validate_offsets_count`] and [`validate_offsets`].
+    pub fn validate(&self, points_count: usize, inner_vectors_count: usize) -> OperationResult<()> {
+        let Self { offsets, path: _ } = self;
+        validate_offsets_count(offsets.len(), points_count)?;
+        validate_offsets(offsets, 0, inner_vectors_count)
+    }
+
+    fn open_options(populate: Populate) -> OpenOptions {
+        OpenOptions {
+            writeable: false,
+            need_sequential: true,
+            populate,
+            advice: AdviceSetting::Global,
+        }
+    }
+
+    /// Schedule background prefetch of the offsets file [`Self::open`] reads.
+    ///
+    /// The open reads the whole file, so the prefetch populates it.
+    pub fn preopen(fs: &impl CachedReadFs, path: &Path) -> OperationResult<()> {
+        fs.schedule_open(
+            path,
+            Some(Self::open_options(Populate::PreferBackground)),
+            None,
+        );
+        Ok(())
+    }
+
     /// Load all offsets into RAM through the provided [`UniversalRead`] filesystem,
     /// performing no writes.
     ///
     /// Read-only counterpart of [`Self::load`] used by read-only storages.
-    pub fn open<S: UniversalRead>(fs: &S::Fs, path: &Path) -> OperationResult<Self> {
-        let offsets = TypedStorage::<S, MultivectorOffset>::open(
-            fs,
+    pub fn open<S: UniversalRead>(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+    ) -> OperationResult<Self> {
+        let offsets = TypedStorage::<S, MultivectorOffset>::new(fs.open(
             path,
-            OpenOptions {
-                writeable: false,
-                need_sequential: true,
-                populate: Populate::No,
-                advice: AdviceSetting::Global,
-            },
+            Self::open_options(Populate::No),
             Default::default(),
-        )?;
+        )?);
         Ok(MultivectorOffsetsStorageRam {
             offsets: offsets.read_whole()?.into_owned(),
             path: path.to_path_buf(),
@@ -73,34 +100,19 @@ impl MultivectorOffsetsStorage for MultivectorOffsetsStorageRam {
         self.offsets[idx as usize]
     }
 
-    fn iter_offsets(
+    fn for_each_offset(
         &self,
         ids: &[PointOffsetType],
-    ) -> impl Iterator<Item = (usize, MultivectorOffset)> {
-        ids.iter().map(|&id| self.get_offset(id)).enumerate()
+        mut callback: impl FnMut(usize, MultivectorOffset),
+    ) -> OperationResult<()> {
+        for (index, &id) in ids.iter().enumerate() {
+            callback(index, self.get_offset(id));
+        }
+        Ok(())
     }
 
     fn len(&self) -> usize {
         self.offsets.len()
-    }
-
-    fn upsert_offset(
-        &mut self,
-        id: PointOffsetType,
-        offset: MultivectorOffset,
-        _hw_counter: &HardwareCounterCell,
-    ) -> std::io::Result<()> {
-        // Skip hardware counter increment because it's a RAM storage.
-        if id as usize >= self.len() {
-            self.offsets
-                .resize(id as usize + 1, MultivectorOffset::default());
-        }
-        self.offsets[id as usize] = offset;
-        Ok(())
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        Box::new(|| Ok(()))
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -114,6 +126,26 @@ impl MultivectorOffsetsStorage for MultivectorOffsetsStorageRam {
     fn heap_size_bytes(&self) -> usize {
         let Self { offsets, path: _ } = self;
         offsets.capacity() * std::mem::size_of::<MultivectorOffset>()
+    }
+}
+
+impl MultivectorOffsetsStorageWrite for MultivectorOffsetsStorageRam {
+    fn upsert_offset(
+        &mut self,
+        id: PointOffsetType,
+        offset: MultivectorOffset,
+    ) -> std::io::Result<()> {
+        // Skip hardware counter increment because it's a RAM storage.
+        if id as usize >= self.len() {
+            self.offsets
+                .resize(id as usize + 1, MultivectorOffset::default());
+        }
+        self.offsets[id as usize] = offset;
+        Ok(())
+    }
+
+    fn flusher(&self) -> Flusher {
+        Box::new(|| Ok(()))
     }
 }
 
@@ -136,29 +168,88 @@ impl MultivectorOffsetsStorageMmap<MmapFile> {
     pub fn load(path: &Path) -> OperationResult<Self> {
         Self::open(&MmapFs, path)
     }
+
+    /// Check offsets loaded from disk. See [`validate_offsets_count`] and [`validate_offsets`].
+    ///
+    /// Reads the file with plain sequential reads in batches, rather than through the mapping,
+    /// which is advised for random access and would not read ahead.
+    pub fn validate(&self, points_count: usize, inner_vectors_count: usize) -> OperationResult<()> {
+        /// Number of offsets to read at once, 512 KiB
+        const BATCH_LEN: usize = 64 * 1024;
+
+        let len = self.offsets.len()? as usize;
+        validate_offsets_count(len, points_count)?;
+
+        let mut file = fs::File::open(&self.path)?;
+        let mut buffer = vec![MultivectorOffset::default(); len.min(BATCH_LEN)];
+        for first_id in (0..len).step_by(BATCH_LEN) {
+            let batch = &mut buffer[..(len - first_id).min(BATCH_LEN)];
+            file.read_exact(bytemuck::cast_slice_mut(batch))?;
+            validate_offsets(batch, first_id, inner_vectors_count)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl<S: UniversalRead> MultivectorOffsetsStorageMmap<S> {
+    fn open_options(populate: Populate) -> OpenOptions {
+        OpenOptions {
+            writeable: false,
+            need_sequential: false,
+            populate,
+            advice: AdviceSetting::Global,
+        }
+    }
+
+    /// Schedule background prefetch of the offsets file [`Self::open`] reads.
+    ///
+    /// The offsets are read lazily; `populate` warms the parked handle for
+    /// the `cached` memory placement.
+    pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path, populate: Populate) {
+        fs.schedule_open(path, Some(Self::open_options(populate)), None);
+    }
+
     /// Open the offsets file read-only through the provided [`UniversalRead`] filesystem.
     ///
     /// Performs no writes, making this the entry point used by read-only storages.
-    pub fn open(fs: &S::Fs, path: &Path) -> OperationResult<Self> {
-        let offsets = TypedStorage::<S, MultivectorOffset>::open(
-            fs,
+    pub fn open(fs: &impl UniversalReadFs<File = S>, path: &Path) -> OperationResult<Self> {
+        let offsets = TypedStorage::<S, MultivectorOffset>::new(fs.open(
             path,
-            OpenOptions {
-                writeable: false,
-                need_sequential: false,
-                populate: Populate::No,
-                advice: AdviceSetting::Global,
-            },
+            Self::open_options(Populate::No),
             Default::default(),
-        )?;
+        )?);
 
         Ok(Self {
             offsets,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Check offsets opened through `S`. See [`validate_offsets_count`] and [`validate_offsets`].
+    ///
+    /// Same check as [`MultivectorOffsetsStorageMmap::<MmapFile>::validate`], but every read goes
+    /// through `S`, for read-only storages. Reads the file in sequential batches.
+    pub fn validate_through_read(
+        &self,
+        points_count: usize,
+        inner_vectors_count: usize,
+    ) -> OperationResult<()> {
+        /// Number of offsets to read at once, 512 KiB
+        const BATCH_LEN: usize = 64 * 1024;
+
+        let len = self.offsets.len()? as usize;
+        validate_offsets_count(len, points_count)?;
+
+        let ranges = (0..len).step_by(BATCH_LEN).map(|first_id| {
+            let batch_len = (len - first_id).min(BATCH_LEN);
+            let byte_offset = (first_id * size_of::<MultivectorOffset>()) as u64;
+            (first_id, ReadRange::new(byte_offset, batch_len as u64))
+        });
+        self.offsets
+            .read_batch::<_, _, OperationError>(ranges, Sequential, |first_id, batch| {
+                validate_offsets(batch, first_id, inner_vectors_count)
+            })
     }
 
     pub fn populate(&self) -> OperationResult<()> {
@@ -174,9 +265,10 @@ impl<S: UniversalRead> MultivectorOffsetsStorage for MultivectorOffsetsStorageMm
     fn get_offset(&self, idx: PointOffsetType) -> MultivectorOffset {
         let offset = self
             .offsets
-            .read::<Random>(ReadRange::one(
-                u64::from(idx) * size_of::<MultivectorOffset>() as u64,
-            ))
+            .read(
+                ReadRange::one(u64::from(idx) * size_of::<MultivectorOffset>() as u64),
+                Random,
+            )
             .expect("multi-vector offset read");
 
         let [offset] = offset.as_ref() else {
@@ -186,50 +278,30 @@ impl<S: UniversalRead> MultivectorOffsetsStorage for MultivectorOffsetsStorageMm
         *offset
     }
 
-    fn iter_offsets(
+    fn for_each_offset(
         &self,
         ids: &[PointOffsetType],
-    ) -> impl Iterator<Item = (usize, MultivectorOffset)> {
+        mut callback: impl FnMut(usize, MultivectorOffset),
+    ) -> OperationResult<()> {
         let ranges = ids.iter().copied().enumerate().map(|(idx, id)| {
             let offset = u64::from(id) * size_of::<MultivectorOffset>() as u64;
-            let range = ReadRange::one(offset);
-            (idx, range)
+            (idx, ReadRange::one(offset))
         });
 
-        self.offsets
-            .read_iter::<Random, _>(ranges)
-            .expect("multi-vector offsets iterator initialized")
-            .map(|result| {
-                let (idx, offset) = result.expect("multi-vector offset read");
-                let [offset] = offset.as_ref() else {
-                    unreachable!("multi-vector offsets are stored as a single-element slice");
-                };
-
-                (idx, *offset)
-            })
+        self.offsets.read_batch(ranges, Random, |idx, offset| {
+            let [offset] = offset else {
+                unreachable!("multi-vector offsets are stored as a single-element slice");
+            };
+            callback(idx, *offset);
+            UioResult::Ok(())
+        })?;
+        Ok(())
     }
 
     fn len(&self) -> usize {
         self.offsets
             .len()
             .expect("multi-vector offsets length read") as _
-    }
-
-    fn upsert_offset(
-        &mut self,
-        _id: PointOffsetType,
-        _offset: MultivectorOffset,
-        _hw_counter: &HardwareCounterCell,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Cannot upsert offset in mmap storage",
-        ))
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        // Mmap storage does not need a flusher, as it is non-appendable and already backed by a file.
-        Box::new(|| Ok(()))
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -264,10 +336,9 @@ impl<S: UniversalWrite + Send + 'static> MultivectorOffsetsStorageChunked<S> {
         offsets: impl Iterator<Item = MultivectorOffset>,
         in_ram: bool,
     ) -> OperationResult<Self> {
-        let hw_counter = HardwareCounterCell::disposable();
         let mut offsets_storage = Self::load(fs, path, in_ram)?;
         for (id, offset) in offsets.enumerate() {
-            offsets_storage.upsert_offset(id as PointOffsetType, offset, &hw_counter)?;
+            offsets_storage.upsert_offset(id as PointOffsetType, offset)?;
         }
         offsets_storage.flusher()()?;
         Ok(offsets_storage)
@@ -279,13 +350,7 @@ impl<S: UniversalWrite + Send + 'static> MultivectorOffsetsStorageChunked<S> {
         } else {
             AdviceSetting::Global
         };
-        let data = ChunkedVectors::open(
-            fs,
-            path,
-            1,
-            advice,
-            Some(in_ram), // populate
-        )?;
+        let data = ChunkedVectors::open(fs, path, 1, advice, Populate::from(in_ram))?;
         Ok(Self { data })
     }
 
@@ -309,49 +374,30 @@ impl<S: UniversalWrite + Send + 'static> MultivectorOffsetsStorage
             .unwrap_or_default()
     }
 
-    fn iter_offsets(
+    fn for_each_offset(
         &self,
         ids: &[PointOffsetType],
-    ) -> impl Iterator<Item = (usize, MultivectorOffset)> {
+        mut callback: impl FnMut(usize, MultivectorOffset),
+    ) -> OperationResult<()> {
         let point_offsets = ids
             .iter()
             .enumerate()
             .map(|(idx, &point_offset)| (idx, point_offset, 1));
 
         self.data
-            .iter_vectors::<Random, _>(point_offsets)
-            .map(|(idx, multi_offset)| {
+            .for_each_vector::<Random, _>(point_offsets, |idx, multi_offset| {
                 let &[multi_offset] = multi_offset.as_ref() else {
                     unreachable!("multi-vector offsets are stored as vectors of length 1");
                 };
 
-                (idx, multi_offset)
-            })
+                callback(idx, multi_offset);
+                Ok(())
+            })?;
+        Ok(())
     }
 
     fn len(&self) -> usize {
         self.data.len()
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        let flusher = ChunkedVectors::flusher(&self.data);
-        Box::new(move || {
-            flusher().map_err(|e| {
-                std::io::Error::other(format!("Failed to flush multivector offsets storage: {e}"))
-            })?;
-            Ok(())
-        })
-    }
-
-    fn upsert_offset(
-        &mut self,
-        id: PointOffsetType,
-        offset: MultivectorOffset,
-        hw_counter: &HardwareCounterCell,
-    ) -> std::io::Result<()> {
-        self.data
-            .insert(id as VectorOffsetType, &[offset], hw_counter)
-            .map_err(std::io::Error::other)
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -368,15 +414,68 @@ impl<S: UniversalWrite + Send + 'static> MultivectorOffsetsStorage
     }
 }
 
+impl<S: UniversalWrite + Send + 'static> MultivectorOffsetsStorageWrite
+    for MultivectorOffsetsStorageChunked<S>
+{
+    fn upsert_offset(
+        &mut self,
+        id: PointOffsetType,
+        offset: MultivectorOffset,
+    ) -> std::io::Result<()> {
+        self.data
+            .insert(id as VectorOffsetType, &[offset])
+            .map_err(std::io::Error::other)
+    }
+
+    fn flusher(&self) -> Flusher {
+        let flusher = ChunkedVectors::flusher(&self.data);
+        Box::new(move || {
+            flusher().map_err(|e| {
+                std::io::Error::other(format!("Failed to flush multivector offsets storage: {e}"))
+            })?;
+            Ok(())
+        })
+    }
+}
+
 /// Read-only counterpart of [`MultivectorOffsetsStorageChunked`], generic over
 /// the [`UniversalRead`] backend `S`.
 pub struct MultivectorOffsetsStorageChunkedRead<S: UniversalRead> {
-    pub(super) data: ChunkedVectorsRead<MultivectorOffset, S>,
+    pub(super) data: ReadOnlyChunkedVectors<MultivectorOffset, S>,
 }
 
 impl<S: UniversalRead> MultivectorOffsetsStorageChunkedRead<S> {
-    pub fn open(fs: &S::Fs, path: &Path) -> OperationResult<Self> {
-        let data = ChunkedVectorsRead::open(fs, path, 1, AdviceSetting::Global, None)?;
+    pub fn get_offset_opt(&self, idx: PointOffsetType) -> Option<MultivectorOffset> {
+        self.data
+            .get::<Random>(idx as VectorOffsetType)
+            .and_then(|offsets| offsets.first().copied())
+    }
+
+    /// Schedule background prefetch of the files [`Self::open`] will read.
+    ///
+    /// `populate` warms the parked chunks for the `cached` memory placement;
+    /// the open itself always maps them lazily.
+    pub fn preopen(
+        fs: &impl CachedReadFs<File = S>,
+        path: &Path,
+        populate: Populate,
+    ) -> OperationResult<()> {
+        ReadOnlyChunkedVectors::<MultivectorOffset, S>::preopen(
+            fs,
+            path,
+            AdviceSetting::Global,
+            populate,
+        )
+    }
+
+    pub fn open(fs: &impl UniversalReadFs<File = S>, path: &Path) -> OperationResult<Self> {
+        let data = ReadOnlyChunkedVectors::open(
+            fs,
+            path,
+            1,
+            AdviceSetting::Global,
+            Populate::No, // TODO(uio): consider `in_ram`?
+        )?;
         Ok(Self { data })
     }
 
@@ -391,50 +490,33 @@ impl<S: UniversalRead> MultivectorOffsetsStorageChunkedRead<S> {
 
 impl<S: UniversalRead> MultivectorOffsetsStorage for MultivectorOffsetsStorageChunkedRead<S> {
     fn get_offset(&self, idx: PointOffsetType) -> MultivectorOffset {
-        self.data
-            .get::<Random>(idx as VectorOffsetType)
-            .and_then(|offsets| offsets.first().copied())
-            .unwrap_or_default()
+        self.get_offset_opt(idx).unwrap_or_default()
     }
 
-    fn iter_offsets(
+    fn for_each_offset(
         &self,
         ids: &[PointOffsetType],
-    ) -> impl Iterator<Item = (usize, MultivectorOffset)> {
+        mut callback: impl FnMut(usize, MultivectorOffset),
+    ) -> OperationResult<()> {
         let point_offsets = ids
             .iter()
             .enumerate()
             .map(|(idx, &point_offset)| (idx, point_offset, 1));
 
         self.data
-            .iter_vectors::<Random, _>(point_offsets)
-            .map(|(idx, multi_offset)| {
+            .for_each_vector::<Random, _>(point_offsets, |idx, multi_offset| {
                 let &[multi_offset] = multi_offset.as_ref() else {
                     unreachable!("multi-vector offsets are stored as vectors of length 1");
                 };
 
-                (idx, multi_offset)
-            })
+                callback(idx, multi_offset);
+                Ok(())
+            })?;
+        Ok(())
     }
 
     fn len(&self) -> usize {
         self.data.len()
-    }
-
-    fn upsert_offset(
-        &mut self,
-        _id: PointOffsetType,
-        _offset: MultivectorOffset,
-        _hw_counter: &HardwareCounterCell,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Cannot upsert offset in read-only chunked storage",
-        ))
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        Box::new(|| Ok(()))
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -448,6 +530,44 @@ impl<S: UniversalRead> MultivectorOffsetsStorage for MultivectorOffsetsStorageCh
     fn heap_size_bytes(&self) -> usize {
         self.data.heap_size_bytes()
     }
+}
+
+/// Check that there is an offset for each of the `points_count` points.
+///
+/// Scoring expects an offset for every point and panics otherwise. An immutable storage is
+/// always created with one offset per point.
+fn validate_offsets_count(offsets_count: usize, points_count: usize) -> OperationResult<()> {
+    if offsets_count < points_count {
+        return Err(OperationError::inconsistent_storage(format!(
+            "Quantized multivector storage has {offsets_count} offsets, but {points_count} points",
+        )));
+    }
+    Ok(())
+}
+
+/// Check that every offset only addresses existing inner vectors.
+///
+/// Scoring expects this and panics otherwise. Offsets loaded from disk may come from a crafted
+/// snapshot, so check them before use. `first_id` is the point offset of the first entry in
+/// `offsets`.
+fn validate_offsets(
+    offsets: &[MultivectorOffset],
+    first_id: usize,
+    inner_vectors_count: usize,
+) -> OperationResult<()> {
+    for (index, &MultivectorOffset { start, count }) in offsets.iter().enumerate() {
+        let in_bounds = start
+            .checked_add(count)
+            .is_some_and(|end| end as usize <= inner_vectors_count);
+        if !in_bounds {
+            return Err(OperationError::inconsistent_storage(format!(
+                "Quantized multivector offset of point {} addresses {count} inner vectors \
+                 starting at {start}, but there are only {inner_vectors_count}",
+                first_id + index,
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn create_offsets_file_from_iter(
@@ -482,4 +602,80 @@ fn create_offsets_file_from_iter(
     }
     offsets_mmap_type.flusher()()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offset(start: PointOffsetType, count: PointOffsetType) -> MultivectorOffset {
+        MultivectorOffset { start, count }
+    }
+
+    #[test]
+    fn validate_offsets_bounds() {
+        // Ending exactly at the last inner vector is valid, so is an empty multivector at the end
+        validate_offsets(&[offset(0, 2), offset(2, 3), offset(5, 0)], 0, 5).unwrap();
+        validate_offsets(&[], 0, 0).unwrap();
+        validate_offsets(&[offset(0, 0)], 0, 0).unwrap();
+
+        // One past the end, past the end, and overflowing `u32`
+        validate_offsets(&[offset(0, 2), offset(2, 4)], 0, 5).unwrap_err();
+        validate_offsets(&[offset(6, 0)], 0, 5).unwrap_err();
+        validate_offsets(&[offset(1, 0)], 0, 0).unwrap_err();
+        validate_offsets(&[offset(u32::MAX, 2)], 0, usize::MAX).unwrap_err();
+        validate_offsets(&[offset(0xFFFF_FFF0, 2)], 0, 19_520).unwrap_err();
+    }
+
+    #[test]
+    fn validate_offsets_count_bounds() {
+        validate_offsets_count(3, 3).unwrap();
+        validate_offsets_count(4, 3).unwrap();
+        validate_offsets_count(2, 3).unwrap_err();
+        validate_offsets_count(0, 0).unwrap();
+    }
+
+    /// Spans several read batches, with the invalid offset in the last one, in the RAM and mmap
+    /// storage.
+    #[test]
+    fn validate_offsets_storages() {
+        let dir = tempfile::Builder::new()
+            .prefix("multivector-offsets")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("offsets.data");
+
+        let count = 2 * 64 * 1024 + 3;
+        let valid = (0..count as PointOffsetType).map(|id| offset(id * 2, 2));
+        let inner_vectors_count = count * 2;
+        let mut invalid: Vec<_> = valid.clone().collect();
+        invalid[count - 2] = offset(inner_vectors_count as PointOffsetType - 1, 2);
+
+        let mmap = MultivectorOffsetsStorageMmap::create(&path, valid.clone(), count).unwrap();
+        mmap.validate(count, inner_vectors_count).unwrap();
+        mmap.validate(count + 1, inner_vectors_count).unwrap_err();
+        drop(mmap);
+        let ram = MultivectorOffsetsStorageRam::load(&path).unwrap();
+        ram.validate(count, inner_vectors_count).unwrap();
+        ram.validate(count + 1, inner_vectors_count).unwrap_err();
+        drop(ram);
+
+        fs_err::write(&path, bytemuck::cast_slice(&invalid)).unwrap();
+        let err = MultivectorOffsetsStorageMmap::load(&path)
+            .unwrap()
+            .validate(count, inner_vectors_count)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("point {}", count - 2)),
+            "{err}"
+        );
+        let err = MultivectorOffsetsStorageRam::load(&path)
+            .unwrap()
+            .validate(count, inner_vectors_count)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("point {}", count - 2)),
+            "{err}"
+        );
+    }
 }

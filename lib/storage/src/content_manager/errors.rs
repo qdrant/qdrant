@@ -25,6 +25,9 @@ pub enum StorageError {
     },
     #[error("Bad request: {description}")]
     BadRequest { description: String },
+    // operation requires distributed mode, but node runs standalone
+    #[error("{description}")]
+    StandaloneMode { description: String },
     #[error("Storage locked: {description}")]
     Locked { description: String },
     #[error("Timeout: {description}")]
@@ -46,6 +49,9 @@ pub enum StorageError {
     ShardUnavailable { description: String },
     #[error("Partial snapshot for shard {shard_id} contains no changes")]
     EmptyPartialSnapshot { shard_id: ShardId },
+    /// A node has reached its resource quota and cannot take on more data.
+    #[error("Insufficient storage: {description}")]
+    InsufficientStorage { description: String },
 }
 
 impl StorageError {
@@ -65,6 +71,12 @@ impl StorageError {
     pub fn bad_request(description: impl Into<String>) -> Self {
         Self::BadRequest {
             description: description.into(),
+        }
+    }
+
+    pub fn standalone_mode() -> Self {
+        Self::StandaloneMode {
+            description: "Qdrant is running in standalone mode".into(),
         }
     }
 
@@ -178,6 +190,24 @@ impl StorageError {
             CollectionError::ShardUnavailable { .. } => StorageError::ShardUnavailable {
                 description: overriding_description,
             },
+            CollectionError::InsufficientStorage { .. } => StorageError::InsufficientStorage {
+                description: overriding_description,
+            },
+        }
+    }
+}
+
+impl From<shard::quota::QuotaError> for StorageError {
+    fn from(err: shard::quota::QuotaError) -> Self {
+        use shard::quota::QuotaError;
+
+        match err {
+            QuotaError::LimitReached(description) => {
+                StorageError::InsufficientStorage { description }
+            }
+            QuotaError::InvalidConfig(description) => StorageError::BadRequest { description },
+            // A quota file we cannot read or write is the node's problem.
+            QuotaError::Io(description) => StorageError::service_error(description),
         }
     }
 }
@@ -234,6 +264,9 @@ impl From<CollectionError> for StorageError {
                 description,
                 retry_after,
             },
+            CollectionError::InsufficientStorage { description } => {
+                StorageError::InsufficientStorage { description }
+            }
             CollectionError::ShardUnavailable { description } => {
                 StorageError::ShardUnavailable { description }
             }
@@ -325,7 +358,22 @@ impl From<tonic::transport::Error> for StorageError {
 
 impl From<reqwest::Error> for StorageError {
     fn from(err: reqwest::Error) -> Self {
-        Self::service_error(format!("Http request error: {err}"))
+        // reqwest only displays the top level error, not what caused it. Include the causes, so
+        // that users can tell a rejected TLS certificate from an unreachable server.
+        let mut description = format!("Http request error: {err}");
+
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            let cause_description = cause.to_string();
+            // Some errors already display their cause
+            if !description.ends_with(&cause_description) {
+                description.push_str(": ");
+                description.push_str(&cause_description);
+            }
+            source = cause.source();
+        }
+
+        Self::service_error(description)
     }
 }
 

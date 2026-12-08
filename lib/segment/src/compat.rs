@@ -74,14 +74,13 @@ impl From<SegmentConfigV5> for SegmentConfig {
             })
             .collect();
 
-        // ToDo: remove this whole thing once we drop rocksdb support
-
         let default_storage_type = PayloadStorageType::Mmap;
 
         SegmentConfig {
             vector_data,
             sparse_vector_data: Default::default(),
             payload_storage_type: payload_storage_type.unwrap_or(default_storage_type),
+            id_tracker_memory: None,
         }
     }
 }
@@ -166,13 +165,16 @@ mod tests {
                         size: 10,
                         distance: Distance::Dot,
                         hnsw_config: Some(HnswConfig {
+                            memory: None,
                             m: 20,
-                            ef_construct: 100,
+                            ef_construct: Some(100),
                             full_scan_threshold: 10000,
                             max_indexing_threads: 0,
                             on_disk: None,
                             payload_m: Some(10),
                             inline_storage: None,
+                            indexing_algorithm: None,
+                            indexing_effort: None,
                         }),
                         quantization_config: None,
                         on_disk: None,
@@ -186,6 +188,7 @@ mod tests {
                         hnsw_config: None,
                         quantization_config: Some(QuantizationConfig::Scalar(ScalarQuantization {
                             scalar: ScalarQuantizationConfig {
+                                memory: None,
                                 r#type: Default::default(),
                                 quantile: Some(0.99),
                                 always_ram: Some(true),
@@ -198,13 +201,16 @@ mod tests {
             .into_iter()
             .collect(),
             index: Indexes::Hnsw(HnswConfig {
+                memory: None,
                 m: 25,
-                ef_construct: 120,
+                ef_construct: Some(120),
                 full_scan_threshold: 10000,
                 max_indexing_threads: 0,
                 on_disk: None,
                 payload_m: None,
                 inline_storage: None,
+                indexing_algorithm: None,
+                indexing_effort: None,
             }),
             storage_type: StorageTypeV5::InMemory,
             payload_storage_type: None,
@@ -262,6 +268,7 @@ mod tests {
                         hnsw_config: None,
                         quantization_config: Some(QuantizationConfig::Scalar(ScalarQuantization {
                             scalar: ScalarQuantizationConfig {
+                                memory: None,
                                 r#type: Default::default(),
                                 quantile: Some(0.99),
                                 always_ram: Some(true),
@@ -274,18 +281,22 @@ mod tests {
             .into_iter()
             .collect(),
             index: Indexes::Hnsw(HnswConfig {
+                memory: None,
                 m: 25,
-                ef_construct: 120,
+                ef_construct: Some(120),
                 full_scan_threshold: 10000,
                 max_indexing_threads: 0,
                 on_disk: None,
                 payload_m: None,
                 inline_storage: None,
+                indexing_algorithm: None,
+                indexing_effort: None,
             }),
             storage_type: StorageTypeV5::InMemory,
             payload_storage_type: None,
             quantization_config: Some(QuantizationConfig::Scalar(ScalarQuantization {
                 scalar: ScalarQuantizationConfig {
+                    memory: None,
                     r#type: Default::default(),
                     quantile: Some(0.95),
                     always_ram: Some(true),

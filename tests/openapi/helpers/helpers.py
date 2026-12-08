@@ -155,7 +155,9 @@ def reciprocal_rank_fusion(
         sorted_points.append(point)
     return sorted_points
 
-def distribution_based_score_fusion(responses: List[List[Any]], limit: int = 10) -> List[Any]:
+def distribution_based_score_fusion(
+    responses: List[List[Any]], limit: int = 10, weights: List[float] = None
+) -> List[Any]:
     def normalize(response: List[Any]) -> List[Any]:
         total = sum([point["score"] for point in response])
         mean = total / len(response)
@@ -171,9 +173,11 @@ def distribution_based_score_fusion(responses: List[List[Any]], limit: int = 10)
         return response
     
     points_map = {}
-    for response in responses:
+    for source_idx, response in enumerate(responses):
+        weight = weights[source_idx] if weights else 1.0
         normalized = normalize(response)
         for point in normalized:
+            point["score"] *= weight
             entry = points_map.get(point["id"])
             if entry is None:
                 points_map[point["id"]] = point
@@ -206,3 +210,18 @@ def skip_if_no_feature(feature):
     feature_is_enabled = check_feature_enabled(feature)
     if not feature_is_enabled:
         pytest.skip(f"Skipping because the feature {feature} is disabled at runtime.")
+
+
+def is_distributed_mode() -> bool:
+    response = request_with_validation(
+        api='/cluster',
+        method="GET",
+    )
+    assert response.ok
+    # Standalone nodes report `disabled`; any other status means consensus is enabled.
+    return response.json()['result']['status'] != 'disabled'
+
+
+def skip_if_distributed_mode():
+    if is_distributed_mode():
+        pytest.skip("Skipping because Qdrant is running in distributed mode.")

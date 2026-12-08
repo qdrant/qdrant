@@ -418,6 +418,17 @@ ACTION_ACCESS = {
     "cluster_telemetry": EndpointAccess(True, True, True, "GET /cluster/telemetry"),
     "recover_raft_state": EndpointAccess(False, False, True, "POST /cluster/recover"),
     "delete_peer": EndpointAccess(False, False, True, "DELETE /cluster/peer/{peer_id}"),
+    "get_consensus_state": EndpointAccess(False, False, True, "GET /cluster/consensus_state"),
+    "patch_consensus_state": EndpointAccess(False, False, True, "PATCH /cluster/consensus_state"),
+    "get_shared_indexing": EndpointAccess(
+        True, False, True, "GET /cluster/settings/shared_indexing", coll_r=False
+    ),
+    "update_shared_indexing": EndpointAccess(
+        False, False, True, "PUT /cluster/settings/shared_indexing"
+    ),
+    ### Quotas ###
+    "get_quotas": EndpointAccess(True, False, True, "GET /quotas", coll_r=False),
+    "update_quotas": EndpointAccess(False, False, True, "PUT /quotas"),
     ### Points ###
     "get_point": EndpointAccess(
         True,
@@ -622,28 +633,25 @@ ACTION_ACCESS = {
     "update_logger_config": EndpointAccess(False, False, True, "POST /logger"),
     ### StorageRead (gRPC only, no REST equivalent) ###
     "storage_read_list_files": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/ListFiles"
+        True, True, True, None, "qdrant.StorageRead/ListFiles", coll_prw=False
     ),
     "storage_read_file_exists": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/FileExists"
+        True, True, True, None, "qdrant.StorageRead/FileExists", coll_prw=False
     ),
     "storage_read_file_length": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/FileLength"
+        True, True, True, None, "qdrant.StorageRead/FileLength", coll_prw=False
     ),
     "storage_read_read_bytes": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/ReadBytes"
+        True, True, True, None, "qdrant.StorageRead/ReadBytes", coll_prw=False
     ),
     "storage_read_read_bytes_stream": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/ReadBytesStream"
+        True, True, True, None, "qdrant.StorageRead/ReadBytesStream", coll_prw=False
     ),
     "storage_read_read_whole": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/ReadWhole"
+        True, True, True, None, "qdrant.StorageRead/ReadWhole", coll_prw=False
     ),
     "storage_read_read_batch": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/ReadBatch"
-    ),
-    "storage_read_read_multi": EndpointAccess(
-        True, True, True, None, "qdrant.StorageRead/ReadMulti"
+        True, True, True, None, "qdrant.StorageRead/ReadBatch", coll_prw=False
     ),
 }
 
@@ -753,6 +761,11 @@ def check_rest_access(
         # https://github.com/psf/requests/issues/5425
         if should_succeed or not isinstance(e.args[0].args[1], TimeoutError):
             raise e
+    except requests.exceptions.Timeout:
+        # The same early-response hang can surface as ReadTimeout instead of
+        # ConnectionError(TimeoutError). Tolerate it only for denied requests.
+        if should_succeed:
+            raise
 
 
 def check_grpc_access(
@@ -796,6 +809,10 @@ class GrpcClients:
         self.coll_rw = grpc_requests.Client(
             GRPC_URI,
             interceptors=[MetadataInterceptor([("authorization", f"Bearer {TOKEN_COLL_RW}")])],
+        )
+        self.coll_prw = grpc_requests.Client(
+            GRPC_URI,
+            interceptors=[MetadataInterceptor([("authorization", f"Bearer {TOKEN_COLL_PRW}")])],
         )
         self.m = grpc_requests.Client(
             GRPC_URI, interceptors=[MetadataInterceptor([("authorization", f"Bearer {TOKEN_M}")])]
@@ -914,6 +931,8 @@ def check_access(
         check_grpc_access(grpc.r, service, method, grpc_request, allowed_for.read)
         check_grpc_access(grpc.coll_r, service, method, grpc_request, allowed_for.coll_r)
         check_grpc_access(grpc.coll_rw, service, method, grpc_request, allowed_for.coll_rw)
+        if allowed_for.coll_prw is not None:
+            check_grpc_access(grpc.coll_prw, service, method, grpc_request, allowed_for.coll_prw)
         check_grpc_access(grpc.m, service, method, grpc_request, allowed_for.manage)
 
         # Check that API key is the same as manage token
@@ -1395,7 +1414,9 @@ def collection_snapshot():
 def test_upload_collection_snapshot(collection_snapshot: bytes):
     check_access(
         "upload_collection_snapshot",
-        rest_req_kwargs={"files": {"snapshot": collection_snapshot}, "timeout": 1},
+        # Bound hangs on early auth rejection (requests#5425), but leave enough
+        # headroom for authorized uploads under CI load.
+        rest_req_kwargs={"files": {"snapshot": collection_snapshot}, "timeout": 10},
         path_params={"collection_name": COLL_NAME},
     )
 
@@ -1438,7 +1459,9 @@ def shard_snapshot(shard_snapshot_name):
 def test_upload_shard_snapshot(shard_snapshot: bytes):
     check_access(
         "upload_shard_snapshot",
-        rest_req_kwargs={"files": {"snapshot": shard_snapshot}, "timeout": 1},
+        # Bound hangs on early auth rejection (requests#5425), but leave enough
+        # headroom for authorized uploads under CI load.
+        rest_req_kwargs={"files": {"snapshot": shard_snapshot}, "timeout": 10},
         path_params={"collection_name": COLL_NAME, "shard_id": SHARD_ID},
     )
 
@@ -1538,6 +1561,38 @@ def test_recover_raft_state():
 
 def test_delete_peer():
     check_access("delete_peer", path_params={"peer_id": "2000"})
+
+
+def test_get_consensus_state():
+    check_access("get_consensus_state")
+
+
+def test_patch_consensus_state():
+    # Empty diff in dry run mode, so an authorized call does not change anything
+    check_access(
+        "patch_consensus_state",
+        rest_request={},
+        rest_req_kwargs={"params": {"dry_run": "true"}},
+    )
+
+
+def test_get_shared_indexing():
+    check_access("get_shared_indexing")
+
+
+def test_update_shared_indexing():
+    # Shared indexing is not configured in this cluster: an authorized call is refused with
+    # 400 after the access check, and changes nothing
+    check_access("update_shared_indexing", rest_request={"enabled": False})
+
+
+def test_get_quotas():
+    check_access("get_quotas")
+
+
+def test_update_quotas():
+    # Keep quotas disabled, so an authorized call does not affect other tests
+    check_access("update_quotas", rest_request={"enabled": False})
 
 
 def test_get_point():
@@ -1991,6 +2046,22 @@ def test_telemetry():
     check_access("telemetry")
 
 
+def test_telemetry_hides_other_collections():
+    other_collection = random_str()
+    fixtures.create_collection(REST_URI, collection=other_collection, headers=API_KEY_HEADERS)
+    try:
+        res = requests.get(
+            f"{REST_URI}/telemetry?details_level=2",
+            headers={"authorization": f"Bearer {TOKEN_COLL_R}"},
+        )
+        assert res.status_code == 200, res.text
+        collections = res.json()["result"]["collections"]
+        assert [c["id"] for c in collections["collections"]] == [COLL_NAME]
+        assert [s["id"] for s in collections["snapshots"]] == [COLL_NAME]
+    finally:
+        fixtures.drop_collection(REST_URI, collection=other_collection, headers=API_KEY_HEADERS)
+
+
 def test_metrics():
     check_access("metrics")
 
@@ -2088,16 +2159,5 @@ def test_storage_read_read_batch():
             "shard_id": STORAGE_READ_SHARD_ID,
             "path": STORAGE_READ_TEST_PATH,
             "ranges": [{"byteOffset": 0, "length": 1}],
-        },
-    )
-
-
-def test_storage_read_read_multi():
-    check_access(
-        "storage_read_read_multi",
-        grpc_request={
-            "collection_name": COLL_NAME,
-            "shard_id": STORAGE_READ_SHARD_ID,
-            "reads": [{"path": STORAGE_READ_TEST_PATH, "byteOffset": 0, "length": 1}],
         },
     )

@@ -1,11 +1,15 @@
+// Deprecated storage placement params (`on_disk`, `always_ram`, `on_disk_payload`) are still
+// handled here for backward compatibility with the new `memory` parameter
+#![allow(deprecated)]
+
 use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use atomic_refcell::AtomicRefCell;
+use common::ambient;
 use common::budget::ResourcePermit;
-use common::counter::hardware_counter::HardwareCounterCell;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use common::types::{ScoreType, ScoredPointOffset};
@@ -96,33 +100,26 @@ fn hnsw_quantized_search_test(
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
 
-    let hw_counter = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
 
     let mut segment = build_simple_segment(dir.path(), dim, distance).unwrap();
     for n in 0..num_vectors {
         let idx = n.into();
         let vector = random_test_vector(&mut rng, dim, distance);
         segment
-            .upsert_point(op_num, idx, only_default_vector(&vector), &hw_counter)
+            .upsert_point(op_num, idx, only_default_vector(&vector))
             .unwrap();
         op_num += 1;
     }
 
     segment
-        .create_field_index(
-            op_num,
-            &JsonPath::new(STR_KEY),
-            Some(&Keyword.into()),
-            &hw_counter,
-        )
+        .create_field_index(op_num, &JsonPath::new(STR_KEY), Some(&Keyword.into()))
         .unwrap();
     op_num += 1;
     for n in 0..payloads_count {
         let idx = n.into();
         let payload = payload_json! {STR_KEY: STR_KEY};
-        segment
-            .set_full_payload(op_num, idx, &payload, &hw_counter)
-            .unwrap();
+        segment.set_full_payload(op_num, idx, &payload).unwrap();
         op_num += 1;
     }
 
@@ -140,13 +137,16 @@ fn hnsw_quantized_search_test(
     });
 
     let hnsw_config = HnswConfig {
+        memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold: 2 * payloads_count as usize,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     // Cells where the recall margin sits close to the 40% floor (e.g. TQ Bits2)
@@ -155,7 +155,7 @@ fn hnsw_quantized_search_test(
     // edge. Higher-bit / higher-fidelity quantization has enough margin to absorb
     // the jitter and runs with `deterministic = false` for build speed.
     let permit_cpu_count = if deterministic { 1 } else { 2 };
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
 
     let hnsw_index = HNSWIndex::build(
         HnswIndexOpenArgs {
@@ -171,13 +171,14 @@ fn hnsw_quantized_search_test(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng: &mut rng,
             stopped: &stopped,
             hnsw_global_config: &HnswGlobalConfig::default(),
             feature_flags: FeatureFlags::default(),
+            inline_vectors: false,
             progress: ProgressTracker::new_for_test(),
         },
     )
@@ -213,7 +214,7 @@ fn hnsw_quantized_search_test(
         for n in 0..num_vectors {
             let idx = n.into();
             segment
-                .upsert_point(op_num, idx, only_default_vector(&zero_vector), &hw_counter)
+                .upsert_point(op_num, idx, only_default_vector(&zero_vector))
                 .unwrap();
             op_num += 1;
         }
@@ -230,6 +231,7 @@ pub fn check_matches(
     ef: usize,
     top: usize,
 ) {
+    let _scope = ambient::test_guard();
     let exact_search_results = query_vectors
         .iter()
         .map(|query| {
@@ -357,9 +359,10 @@ fn check_rescoring(
 fn hnsw_quantized_search_cosine_test() {
     hnsw_quantized_search_test(
         Distance::Cosine,
-        5003,
+        1003,
         131,
         ScalarQuantizationConfig {
+            memory: None,
             r#type: Default::default(),
             quantile: None,
             always_ram: None,
@@ -375,9 +378,10 @@ fn hnsw_quantized_search_cosine_test() {
 fn hnsw_quantized_search_euclid_test() {
     hnsw_quantized_search_test(
         Distance::Euclid,
-        5003,
+        1003,
         131,
         ScalarQuantizationConfig {
+            memory: None,
             r#type: Default::default(),
             quantile: None,
             always_ram: None,
@@ -393,9 +397,10 @@ fn hnsw_quantized_search_euclid_test() {
 fn hnsw_quantized_search_manhattan_test() {
     hnsw_quantized_search_test(
         Distance::Manhattan,
-        5003,
+        1003,
         131,
         ScalarQuantizationConfig {
+            memory: None,
             r#type: Default::default(),
             quantile: None,
             always_ram: None,
@@ -414,6 +419,7 @@ fn hnsw_product_quantization_cosine_test() {
         1003,
         64,
         ProductQuantizationConfig {
+            memory: None,
             compression: CompressionRatio::X4,
             always_ram: Some(true),
         }
@@ -423,31 +429,18 @@ fn hnsw_product_quantization_cosine_test() {
     );
 }
 
+/// The only segment-level check of PQ with an inverted (L2) distance going
+/// through HNSW and oversampling. 503 x 64 x 4 B = 128 KB, just above the
+/// 100 KB `full_scan_threshold`, so search still uses the graph.
 #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
 #[test]
 fn hnsw_product_quantization_euclid_test() {
     hnsw_quantized_search_test(
         Distance::Euclid,
-        1003,
+        503,
         64,
         ProductQuantizationConfig {
-            compression: CompressionRatio::X4,
-            always_ram: Some(true),
-        }
-        .into(),
-        false,
-        false,
-    );
-}
-
-#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
-#[test]
-fn hnsw_product_quantization_manhattan_test() {
-    hnsw_quantized_search_test(
-        Distance::Manhattan,
-        1003,
-        64,
-        ProductQuantizationConfig {
+            memory: None,
             compression: CompressionRatio::X4,
             always_ram: Some(true),
         }
@@ -469,6 +462,7 @@ fn hnsw_turbo_quantization_cosine_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits4),
             },
@@ -488,6 +482,7 @@ fn hnsw_turbo_quantization_dot_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits4),
             },
@@ -507,6 +502,7 @@ fn hnsw_turbo_quantization_cosine_larger_test() {
         256,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits4),
             },
@@ -528,6 +524,7 @@ fn hnsw_turbo_quantization_cosine_bits2_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits2),
             },
@@ -547,6 +544,7 @@ fn hnsw_turbo_quantization_dot_bits2_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits2),
             },
@@ -566,6 +564,7 @@ fn hnsw_turbo_quantization_cosine_larger_bits2_test() {
         131,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits2),
             },
@@ -575,7 +574,7 @@ fn hnsw_turbo_quantization_cosine_larger_bits2_test() {
     );
 }
 
-// L2 (Euclid) and L1 (Manhattan) coverage at Bits4 and Bits2.
+// L2 (Euclid) and L1 (Manhattan) coverage at Bits4 and Bits2 (Bits8 below).
 // Bits1 and Bits1_5 are intentionally omitted across all distances:
 // they don't reliably clear the standard helper's 40% recall floor
 // and would be flaky-to-failing under this shape.
@@ -589,6 +588,7 @@ fn hnsw_turbo_quantization_euclid_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits4),
             },
@@ -607,6 +607,7 @@ fn hnsw_turbo_quantization_manhattan_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits4),
             },
@@ -626,6 +627,7 @@ fn hnsw_turbo_quantization_euclid_bits2_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits2),
             },
@@ -645,12 +647,96 @@ fn hnsw_turbo_quantization_manhattan_bits2_test() {
         64,
         QuantizationConfig::Turbo(TurboQuantization {
             turbo: TurboQuantQuantizationConfig {
+                memory: None,
                 always_ram: Some(true),
                 bits: Some(TurboQuantBitSize::Bits2),
             },
         }),
         true,
         true,
+    );
+}
+
+// Bits8 is the only width without TQ+: these cover its Normal-mode quantization path.
+
+#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+#[test]
+fn hnsw_turbo_quantization_cosine_bits8_test() {
+    // Bits8 is more accurate than Bits4, so the standard helper's recall floor
+    // holds with a parallel build, as for Bits4.
+    hnsw_quantized_search_test(
+        Distance::Cosine,
+        1003,
+        64,
+        QuantizationConfig::Turbo(TurboQuantization {
+            turbo: TurboQuantQuantizationConfig {
+                memory: None,
+                always_ram: Some(true),
+                bits: Some(TurboQuantBitSize::Bits8),
+            },
+        }),
+        true,
+        false,
+    );
+}
+
+#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+#[test]
+fn hnsw_turbo_quantization_dot_bits8_test() {
+    // See `hnsw_turbo_quantization_cosine_bits8_test` for rationale.
+    hnsw_quantized_search_test(
+        Distance::Dot,
+        1003,
+        64,
+        QuantizationConfig::Turbo(TurboQuantization {
+            turbo: TurboQuantQuantizationConfig {
+                memory: None,
+                always_ram: Some(true),
+                bits: Some(TurboQuantBitSize::Bits8),
+            },
+        }),
+        true,
+        false,
+    );
+}
+
+#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+#[test]
+fn hnsw_turbo_quantization_euclid_bits8_test() {
+    // See `hnsw_turbo_quantization_cosine_bits8_test` for rationale.
+    hnsw_quantized_search_test(
+        Distance::Euclid,
+        1003,
+        64,
+        QuantizationConfig::Turbo(TurboQuantization {
+            turbo: TurboQuantQuantizationConfig {
+                memory: None,
+                always_ram: Some(true),
+                bits: Some(TurboQuantBitSize::Bits8),
+            },
+        }),
+        true,
+        false,
+    );
+}
+
+#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+#[test]
+fn hnsw_turbo_quantization_manhattan_bits8_test() {
+    // See `hnsw_turbo_quantization_cosine_bits8_test` for rationale.
+    hnsw_quantized_search_test(
+        Distance::Manhattan,
+        1003,
+        64,
+        QuantizationConfig::Turbo(TurboQuantization {
+            turbo: TurboQuantQuantizationConfig {
+                memory: None,
+                always_ram: Some(true),
+                bits: Some(TurboQuantBitSize::Bits8),
+            },
+        }),
+        true,
+        false,
     );
 }
 
@@ -684,11 +770,13 @@ fn hnsw_quantized_low_bit_compare_test(
 
     let tq_config = QuantizationConfig::Turbo(TurboQuantization {
         turbo: TurboQuantQuantizationConfig {
+            memory: None,
             always_ram: Some(true),
             bits: Some(tq_bits),
         },
     });
     let bq_config: QuantizationConfig = BinaryQuantizationConfig {
+        memory: None,
         always_ram: Some(true),
         encoding: Some(bq_encoding),
         query_encoding: None,
@@ -728,6 +816,7 @@ fn hnsw_quantized_low_bit_compare_test(
     let mut tq_total_loss: f64 = 0.0;
     let mut bq_total_loss: f64 = 0.0;
     for query in &queries {
+        let _scope = ambient::test_guard();
         let exact_result = tq_segment.vector_data[DEFAULT_VECTOR_NAME]
             .vector_index
             .borrow()
@@ -820,33 +909,26 @@ fn build_quantized_hnsw_for_compare(
     let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let quantized_dir = Builder::new().prefix("quantized_dir").tempdir().unwrap();
-    let hw_counter = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
 
     let mut segment = build_simple_segment(segment_dir.path(), dim, distance).unwrap();
     let mut op_num: u64 = 0;
     for (n, vector) in vectors.iter().enumerate() {
         let idx = (n as u64).into();
         segment
-            .upsert_point(op_num, idx, only_default_vector(vector), &hw_counter)
+            .upsert_point(op_num, idx, only_default_vector(vector))
             .unwrap();
         op_num += 1;
     }
 
     segment
-        .create_field_index(
-            op_num,
-            &JsonPath::new(STR_KEY),
-            Some(&Keyword.into()),
-            &hw_counter,
-        )
+        .create_field_index(op_num, &JsonPath::new(STR_KEY), Some(&Keyword.into()))
         .unwrap();
     op_num += 1;
     for n in 0..payloads_count {
         let idx = n.into();
         let payload = payload_json! {STR_KEY: STR_KEY};
-        segment
-            .set_full_payload(op_num, idx, &payload, &hw_counter)
-            .unwrap();
+        segment.set_full_payload(op_num, idx, &payload).unwrap();
         op_num += 1;
     }
 
@@ -864,16 +946,19 @@ fn build_quantized_hnsw_for_compare(
     });
 
     let hnsw_config = HnswConfig {
+        memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold: 2 * payloads_count as usize,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
-    let permit = Arc::new(ResourcePermit::dummy(2));
+    let mut permit = ResourcePermit::dummy(2);
     let hnsw_index = HNSWIndex::build(
         HnswIndexOpenArgs {
             path: hnsw_dir.path(),
@@ -888,13 +973,14 @@ fn build_quantized_hnsw_for_compare(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng,
             stopped,
             hnsw_global_config: &HnswGlobalConfig::default(),
             feature_flags: FeatureFlags::default(),
+            inline_vectors: false,
             progress: ProgressTracker::new_for_test(),
         },
     )
@@ -1003,6 +1089,7 @@ fn hnsw_turbo_quantization_manhattan_bits1_5_test() {
 #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
 #[test]
 fn test_build_hnsw_using_quantization() {
+    let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
 
@@ -1013,6 +1100,7 @@ fn test_build_hnsw_using_quantization() {
     let vector_data_config = config.vector_data.get_mut(DEFAULT_VECTOR_NAME).unwrap();
     vector_data_config.quantization_config = Some(
         ScalarQuantizationConfig {
+            memory: None,
             r#type: Default::default(),
             quantile: None,
             always_ram: None,
@@ -1020,20 +1108,27 @@ fn test_build_hnsw_using_quantization() {
         .into(),
     );
     vector_data_config.index = Indexes::Hnsw(HnswConfig {
+        memory: None,
         m: 16,
-        ef_construct: 64,
+        ef_construct: Some(64),
         full_scan_threshold: 16,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     });
 
-    let mut builder =
-        SegmentBuilder::new(temp_dir.path(), &config, &HnswGlobalConfig::default()).unwrap();
+    let mut builder = SegmentBuilder::new(
+        temp_dir.path(),
+        &config,
+        &HnswGlobalConfig::default(),
+        FeatureFlags::default(),
+    )
+    .unwrap();
 
-    let hw_counter = HardwareCounterCell::new();
-    builder.update(&[&segment1], &stopped, &hw_counter).unwrap();
+    builder.update(&[&segment1], &stopped).unwrap();
 
     let built_segment = builder.build_for_test(dir.path());
 

@@ -1,9 +1,8 @@
-use common::universal_io::UniversalRead;
+use common::universal_io::Populate;
 
 use crate::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
-use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::types::Distance;
-use crate::vector_storage::dense::immutable_dense_vectors::ImmutableDenseVectorData;
+use crate::vector_storage::dense::dense_vectors::DenseVectorBlob;
 
 mod lifecycle;
 mod live_reload;
@@ -12,21 +11,21 @@ mod read_ops;
 /// Read-only counterpart of the immutable (mmap) dense vector storage.
 ///
 /// Vector data is immutable, so it is read straight from the shared
-/// [`ImmutableDenseVectorData`] blob; deletions are tracked in memory and folded
-/// from the live-reload delta.
+/// [`DenseVectorBlob`]; deletions are tracked in memory and folded from the
+/// live-reload delta.
 #[derive(Debug)]
-pub struct ReadOnlyImmutableDenseVectorStorage<T: PrimitiveVectorElement, S: UniversalRead> {
-    vectors: ImmutableDenseVectorData<T, S>,
+pub struct ReadOnlyImmutableDenseVectorStorage<B: DenseVectorBlob> {
+    vectors: B,
     /// Flags marking deleted vectors.
     deleted: InMemoryBitvecFlags,
     distance: Distance,
-    /// Whether vector data is populated into RAM (drives `is_on_disk`).
-    populate: bool,
+    /// Whether vector data is populated into RAM (drives `is_cold`).
+    populate: Populate,
 }
 
 #[cfg(test)]
 mod tests {
-    use common::counter::hardware_counter::HardwareCounterCell;
+    use common::ambient;
     use common::generic_consts::Random;
     use common::sorted_slice::SortedSlice;
     use common::types::PointOffsetType;
@@ -39,7 +38,9 @@ mod tests {
     use crate::common::live_reload::LiveReload;
     use crate::data_types::vectors::{DenseVector, VectorElementType, VectorRef};
     use crate::segment_constructor::batched_reader::merge_from_single_source;
+    use crate::types::Memory;
     use crate::vector_storage::dense::dense_vector_storage::open_dense_vector_storage;
+    use crate::vector_storage::dense::immutable_dense_vectors::ImmutableDenseVectorData;
     use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
     use crate::vector_storage::{VectorStorage, VectorStorageRead};
 
@@ -61,18 +62,18 @@ mod tests {
             .tempdir()
             .unwrap();
         let mut rng = StdRng::seed_from_u64(42);
-        let hw = HardwareCounterCell::disposable();
+        let _scope = ambient::test_guard();
 
         let vectors: Vec<DenseVector> = (0..POINT_COUNT).map(|_| rand_vec(&mut rng, DIM)).collect();
 
         let mut deleted_ids = Vec::new();
         {
             let mut storage =
-                open_dense_vector_storage(dir.path(), DIM, Distance::Dot, false).unwrap();
+                open_dense_vector_storage(dir.path(), DIM, Distance::Dot, Memory::Cold).unwrap();
             let mut staging = new_volatile_dense_vector_storage(DIM, Distance::Dot);
             for (id, vector) in vectors.iter().enumerate() {
                 staging
-                    .insert_vector(id as PointOffsetType, VectorRef::from(vector), &hw)
+                    .insert_vector(id as PointOffsetType, VectorRef::from(vector))
                     .unwrap();
             }
             for id in (0..POINT_COUNT).step_by(11) {
@@ -83,13 +84,9 @@ mod tests {
             storage.flusher()().unwrap();
         }
 
-        let storage = ReadOnlyImmutableDenseVectorStorage::<VectorElementType, MmapFile>::open(
-            &MmapFs,
-            dir.path(),
-            DIM,
-            Distance::Dot,
-            false,
-        )
+        let storage = ReadOnlyImmutableDenseVectorStorage::<
+            ImmutableDenseVectorData<VectorElementType, MmapFile>,
+        >::open(&MmapFs, dir.path(), DIM, Distance::Dot, Populate::No)
         .unwrap();
 
         assert_eq!(storage.total_vector_count(), POINT_COUNT as usize);
@@ -120,29 +117,26 @@ mod tests {
             .tempdir()
             .unwrap();
         let mut rng = StdRng::seed_from_u64(7);
-        let hw = HardwareCounterCell::disposable();
+        let _scope = ambient::test_guard();
 
         let vectors: Vec<DenseVector> = (0..POINT_COUNT).map(|_| rand_vec(&mut rng, DIM)).collect();
 
-        let mut writer = open_dense_vector_storage(dir.path(), DIM, Distance::Dot, false).unwrap();
+        let mut writer =
+            open_dense_vector_storage(dir.path(), DIM, Distance::Dot, Memory::Cold).unwrap();
         {
             let mut staging = new_volatile_dense_vector_storage(DIM, Distance::Dot);
             for (id, vector) in vectors.iter().enumerate() {
                 staging
-                    .insert_vector(id as PointOffsetType, VectorRef::from(vector), &hw)
+                    .insert_vector(id as PointOffsetType, VectorRef::from(vector))
                     .unwrap();
             }
             merge_from_single_source(&mut writer, &staging, POINT_COUNT).unwrap();
             writer.flusher()().unwrap();
         }
 
-        let mut reader = ReadOnlyImmutableDenseVectorStorage::<VectorElementType, MmapFile>::open(
-            &MmapFs,
-            dir.path(),
-            DIM,
-            Distance::Dot,
-            false,
-        )
+        let mut reader = ReadOnlyImmutableDenseVectorStorage::<
+            ImmutableDenseVectorData<VectorElementType, MmapFile>,
+        >::open(&MmapFs, dir.path(), DIM, Distance::Dot, Populate::No)
         .unwrap();
         assert_eq!(reader.deleted_vector_count(), 0);
 
@@ -158,7 +152,6 @@ mod tests {
                 &MmapFs,
                 &SortedSlice::new(&deleted_ids).unwrap(),
                 &SortedSlice::new(&[]).unwrap(),
-                &hw,
             )
             .unwrap();
 

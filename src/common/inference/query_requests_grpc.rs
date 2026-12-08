@@ -5,7 +5,8 @@ use api::grpc::{InferenceUsage, qdrant as grpc};
 use api::rest::{self, LookupLocation, RecommendStrategy};
 use collection::operations::universal_query::collection_query::{
     CollectionPrefetch, CollectionQueryGroupsRequest, CollectionQueryRequest, FeedbackInternal,
-    FeedbackStrategy, Mmr, NearestWithMmr, Query, VectorInputInternal, VectorQuery,
+    FeedbackStrategy, Mmr, NearestWithMmr, Query, TextQueryInternal, TextQueryParams,
+    VectorInputInternal, VectorQuery,
 };
 use collection::operations::universal_query::formula::FormulaInternal;
 use collection::operations::universal_query::shard_query::{FusionInternal, SampleInternal};
@@ -63,9 +64,7 @@ pub async fn convert_query_point_groups_from_grpc(
     let BatchAccumGrpc { objects } = batch;
 
     let (inferred, usage) =
-        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params)
-            .await
-            .map_err(|e| Status::internal(format!("Inference error: {e}")))?;
+        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params).await?;
 
     let query = if let Some(q) = query {
         Some(convert_query_with_inferred(q, &inferred)?)
@@ -99,7 +98,7 @@ pub async fn convert_query_point_groups_from_grpc(
         limit: limit
             .map(|l| l as usize)
             .unwrap_or(CollectionQueryRequest::DEFAULT_LIMIT),
-        params: params.map(From::from),
+        params: params.map(TryFrom::try_from).transpose()?,
         with_lookup: with_lookup.map(TryFrom::try_from).transpose()?,
     };
 
@@ -142,9 +141,7 @@ pub async fn convert_query_points_from_grpc(
     let BatchAccumGrpc { objects } = batch;
 
     let (inferred, usage) =
-        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params)
-            .await
-            .map_err(|e| Status::internal(format!("Inference error: {e}")))?;
+        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params).await?;
 
     let prefetch = prefetch
         .into_iter()
@@ -168,7 +165,7 @@ pub async fn convert_query_points_from_grpc(
             offset: offset
                 .map(|o| o as usize)
                 .unwrap_or(CollectionQueryRequest::DEFAULT_OFFSET),
-            params: params.map(From::from),
+            params: params.map(TryFrom::try_from).transpose()?,
             with_vector: with_vectors
                 .map(From::from)
                 .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_VECTOR),
@@ -215,7 +212,7 @@ fn convert_prefetch_with_inferred(
         limit: limit
             .map(|l| l as usize)
             .unwrap_or(CollectionQueryRequest::DEFAULT_LIMIT),
-        params: params.map(SearchParams::from),
+        params: params.map(SearchParams::try_from).transpose()?,
         lookup_from: lookup_from.map(LookupLocation::try_from).transpose()?,
     })
 }
@@ -294,8 +291,20 @@ fn convert_query_with_inferred(
         Variant::OrderBy(order_by) => Query::OrderBy(OrderBy::try_from(order_by)?),
         Variant::Fusion(fusion) => Query::Fusion(FusionInternal::try_from(fusion)?),
         Variant::Rrf(rrf) => Query::Fusion(FusionInternal::try_from(rrf)?),
+        Variant::Dbsf(dbsf) => Query::Fusion(FusionInternal::from(dbsf)),
         Variant::Formula(formula) => Query::Formula(FormulaInternal::try_from(formula)?),
         Variant::Sample(sample) => Query::Sample(SampleInternal::try_from(sample)?),
+        Variant::Text(grpc::TextQuery { query, scoring }) => {
+            let params = scoring.map(|scoring| match scoring {
+                grpc::text_query::Scoring::Bm25(grpc::Bm25Params { k, b }) => {
+                    TextQueryParams::bm25(k, b)
+                }
+            });
+            Query::Text(TextQueryInternal {
+                text: query,
+                params,
+            })
+        }
         Variant::NearestWithMmr(grpc::NearestInputWithMmr { nearest, mmr }) => {
             let nearest =
                 nearest.ok_or_else(|| Status::invalid_argument("nearest vector is missing"))?;
@@ -377,9 +386,7 @@ fn convert_vector_input_with_inferred(
             VectorInternal::MultiDense(MultiDenseVectorInternal::from(multi_dense)),
         )),
         Variant::Document(doc) => {
-            let doc: rest::Document = doc
-                .try_into()
-                .map_err(|e| Status::internal(format!("Document conversion error: {e}")))?;
+            let doc: rest::Document = doc.try_into()?;
             let data = InferenceData::Document(doc);
             let vector = inferred
                 .get_vector(&data)
@@ -390,9 +397,7 @@ fn convert_vector_input_with_inferred(
             )))
         }
         Variant::Image(img) => {
-            let img: rest::Image = img
-                .try_into()
-                .map_err(|e| Status::internal(format!("Image conversion error: {e}",)))?;
+            let img: rest::Image = img.try_into()?;
             let data = InferenceData::Image(img);
 
             let vector = inferred
@@ -404,9 +409,7 @@ fn convert_vector_input_with_inferred(
             )))
         }
         Variant::Object(obj) => {
-            let obj: rest::InferenceObject = obj
-                .try_into()
-                .map_err(|e| Status::internal(format!("Object conversion error: {e}")))?;
+            let obj: rest::InferenceObject = obj.try_into()?;
             let data = InferenceData::Object(obj);
             let vector = inferred
                 .get_vector(&data)

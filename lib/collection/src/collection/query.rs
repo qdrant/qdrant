@@ -2,8 +2,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::counter::hardware_accumulator::HwMeasurementAcc;
-use futures::{TryFutureExt, future};
+use api::rest::BatchErrorMode;
+use futures::future;
 use itertools::{Either, Itertools};
 use rand::RngExt;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
@@ -16,13 +16,12 @@ use tokio::time::Instant;
 use super::Collection;
 use crate::collection::mmr::mmr_from_points_with_vector;
 use crate::collection_manager::probabilistic_search_sampling::find_search_sampling_over_point_distribution;
-use crate::common::batching::batch_requests;
-use crate::common::fetch_vectors::{
-    build_vector_resolver_queries, resolve_referenced_vectors_batch,
-};
+use crate::common::batching::{batch_requests, empty_batch_results};
+use crate::common::fetch_vectors::{build_vector_resolver_query, resolve_referenced_vectors_batch};
 use crate::common::retrieve_request_trait::RetrieveRequest;
 use crate::common::transpose_iterator::transposed_iter;
 use crate::operations::consistency_params::ReadConsistency;
+use crate::operations::routing::RoutingToken;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::operations::universal_query::collection_query::CollectionQueryRequest;
@@ -46,9 +45,9 @@ impl Collection {
         &self,
         request: ShardQueryRequest,
         read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
         shard_selection: ShardSelectorInternal,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<ScoredPoint>> {
         if request.limit == 0 {
             return Ok(vec![]);
@@ -57,16 +56,16 @@ impl Collection {
             .do_query_batch(
                 vec![request],
                 read_consistency,
+                routing_token,
                 shard_selection,
                 timeout,
-                hw_measurement_acc,
             )
             .await?;
         Ok(results.into_iter().next().unwrap())
     }
 
     /// If the query limit above this value, it will be a subject to undersampling.
-    const SHARD_QUERY_SUBSAMPLING_LIMIT: usize = 128;
+    pub(crate) const SHARD_QUERY_SUBSAMPLING_LIMIT: usize = 128;
 
     /// Give some more ensurance for undersampling,
     /// retrieve more points to prevent undersampling errors.
@@ -147,13 +146,15 @@ impl Collection {
         &self,
         batch_request: Arc<Vec<ShardQueryRequest>>,
         read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<Vec<ShardQueryResponse>>> {
-        // query all shards concurrently
-        let shard_holder = self.shards_holder.read().await;
-        let target_shards = shard_holder.select_shards(shard_selection)?;
+        let target_shards = self
+            .select_shards(shard_selection, |shard, shard_key| {
+                (Arc::clone(shard), shard_key.cloned())
+            })
+            .await?;
 
         let num_unique_shard_keys = target_shards
             .iter()
@@ -171,29 +172,28 @@ impl Collection {
             is_auto_sharding,
         );
 
-        let all_searches = target_shards.iter().map(|(shard, shard_key)| {
-            let shard_key = shard_key.cloned();
+        // query all shards concurrently
+        let all_searches = target_shards.into_iter().map(|(shard, shard_key)| {
             let request_clone = Arc::clone(&batch_request);
-            shard
-                .query_batch(
-                    request_clone,
-                    read_consistency,
-                    shard_selection.is_shard_id(),
-                    timeout,
-                    hw_measurement_acc.clone(),
-                )
-                .and_then(move |mut shard_responses| async move {
-                    if shard_key.is_none() {
-                        return Ok(shard_responses);
-                    }
+            async move {
+                let mut shard_responses = shard
+                    .query_batch(
+                        request_clone,
+                        read_consistency,
+                        routing_token,
+                        shard_selection.is_shard_id(),
+                        timeout,
+                    )
+                    .await?;
+                if shard_key.is_some() {
                     shard_responses
                         .iter_mut()
                         .flatten()
                         .flatten()
                         .for_each(|point| point.shard_key.clone_from(&shard_key));
-
-                    Ok(shard_responses)
-                })
+                }
+                CollectionResult::Ok(shard_responses)
+            }
         });
         future::try_join_all(all_searches).await
     }
@@ -203,15 +203,15 @@ impl Collection {
         &self,
         requests_batch: Vec<ShardQueryRequest>,
         read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
         shard_selection: ShardSelectorInternal,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let start = Instant::now();
 
         // shortcuts batch if all requests with limit=0
         if requests_batch.iter().all(|s| s.limit == 0) {
-            return Ok(vec![]);
+            return Ok(empty_batch_results(requests_batch.len()));
         }
 
         let is_payload_required = requests_batch.iter().all(|s| s.with_payload.is_required());
@@ -256,9 +256,9 @@ impl Collection {
                 .do_query_batch_impl(
                     without_payload_batch,
                     read_consistency,
+                    routing_token,
                     &shard_selection,
                     timeout,
-                    hw_measurement_acc.clone(),
                 )
                 .await?;
             // update timeout
@@ -270,9 +270,9 @@ impl Collection {
                         Some(req.with_payload),
                         req.with_vector,
                         read_consistency,
+                        routing_token,
                         &shard_selection,
                         timeout,
-                        hw_measurement_acc.clone(),
                     )
                 },
             );
@@ -281,9 +281,9 @@ impl Collection {
             self.do_query_batch_impl(
                 requests_batch,
                 read_consistency,
+                routing_token,
                 &shard_selection,
                 timeout,
-                hw_measurement_acc.clone(),
             )
             .await
         }
@@ -294,9 +294,9 @@ impl Collection {
         &self,
         requests_batch: Vec<ShardQueryRequest>,
         read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let instant = Instant::now();
 
@@ -306,9 +306,9 @@ impl Collection {
             .batch_query_shards_concurrently(
                 requests_batch.clone(),
                 read_consistency,
+                routing_token,
                 shard_selection,
                 timeout,
-                hw_measurement_acc.clone(),
             )
             .await?;
 
@@ -326,7 +326,6 @@ impl Collection {
                         merged_intermediates,
                         request,
                         timeout.map(|timeout| timeout.saturating_sub(instant.elapsed())),
-                        hw_measurement_acc.clone(),
                     )
                     .await?;
 
@@ -351,7 +350,6 @@ impl Collection {
         mut intermediates: Vec<Vec<ScoredPoint>>,
         request: &ShardQueryRequest,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<ScoredPoint>> {
         let ShardQueryRequest {
             prefetches: _,
@@ -375,7 +373,14 @@ impl Collection {
                             .map(|w| w.iter().map(|f| f.into_inner()).collect::<Vec<_>>());
                         rrf_scoring(intermediates, *k, weights_slice.as_deref())?
                     }
-                    FusionInternal::Dbsf => score_fusion(intermediates, ScoreFusion::dbsf()),
+                    FusionInternal::Dbsf { weights } => {
+                        let weights = weights
+                            .iter()
+                            .flatten()
+                            .map(|w| w.into_inner())
+                            .collect::<Vec<_>>();
+                        score_fusion(intermediates, ScoreFusion::dbsf_weighted(weights))
+                    }
                 };
                 if let Some(&score_threshold) = score_threshold.as_ref() {
                     fused = fused
@@ -391,15 +396,16 @@ impl Collection {
                 let collection_params = self.collection_config.read().await.params.clone();
                 let search_runtime_handle = &self.search_runtime;
                 let timeout = timeout.unwrap_or(self.shared_storage_config.search_timeout);
+                // MMR runs before the offset is applied below, so it must select the whole page.
+                let mmr_limit = limit.saturating_add(*offset);
 
                 let mut mmr_result = mmr_from_points_with_vector(
                     &collection_params,
                     points_with_vector,
                     mmr.clone(),
-                    *limit,
+                    mmr_limit,
                     search_runtime_handle,
                     timeout,
-                    hw_measurement_acc,
                 )
                 .await?;
 
@@ -423,7 +429,8 @@ impl Collection {
             | Some(ScoringQuery::Vector(_))
             | Some(ScoringQuery::OrderBy(_))
             | Some(ScoringQuery::Formula(_))
-            | Some(ScoringQuery::Sample(_)) => {
+            | Some(ScoringQuery::Sample(_))
+            | Some(ScoringQuery::Text(_)) => {
                 // Otherwise, it will be a list with a single list of scored points.
                 debug_assert_eq!(intermediates.len(), 1);
                 intermediates.pop().ok_or_else(|| {
@@ -439,25 +446,106 @@ impl Collection {
         Ok(result)
     }
 
+    /// Check the text queries of `request` against this collection's payload
+    /// schema, see [`CollectionQueryRequest::check_text_queries`].
+    pub(crate) fn check_text_queries(
+        &self,
+        request: &CollectionQueryRequest,
+    ) -> CollectionResult<()> {
+        request.check_text_queries(&self.payload_index_schema.read())
+    }
+
     /// To be called on the user-responding instance. Resolves ids into vectors, and merges the results from local and remote shards.
     ///
     /// This function is used to query the collection. It will return a list of scored points.
+    ///
+    /// Any error fails the whole batch, see [`Self::query_batch_with_error_mode`] for per-query errors.
     pub async fn query_batch<F, Fut>(
         &self,
         requests_batch: Vec<(CollectionQueryRequest, ShardSelectorInternal)>,
         collection_by_name: F,
         read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Option<Arc<Collection>>>,
+    {
+        self.query_batch_with_error_mode(
+            requests_batch,
+            collection_by_name,
+            read_consistency,
+            routing_token,
+            timeout,
+            BatchErrorMode::FailBatch,
+        )
+        .await?
+        .into_iter()
+        .collect()
+    }
+
+    /// Same as [`Self::query_batch`], but with configurable handling of per-query errors.
+    ///
+    /// With [`BatchErrorMode::FailBatch`] the first error fails the whole batch,
+    /// so all inner results are `Ok`.
+    ///
+    /// With [`BatchErrorMode::FailQuery`] errors caused by a single query
+    /// (invalid text query, referenced point not found, conversion into shard request)
+    /// are returned in place of that query's result, and the other queries are executed.
+    /// Errors not attributable to a single query (vector resolution, shard execution, timeout)
+    /// still fail the whole batch.
+    ///
+    /// The returned vector always has the same length and order as `requests_batch`.
+    pub async fn query_batch_with_error_mode<F, Fut>(
+        &self,
+        requests_batch: Vec<(CollectionQueryRequest, ShardSelectorInternal)>,
+        collection_by_name: F,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        timeout: Option<Duration>,
+        error_mode: BatchErrorMode,
+    ) -> CollectionResult<Vec<CollectionResult<Vec<ScoredPoint>>>>
     where
         F: Fn(String) -> Fut,
         Fut: Future<Output = Option<Arc<Collection>>>,
     {
         let start = Instant::now();
 
-        // Lift nested prefetches to root queries for vector resolution
-        let resolver_requests = build_vector_resolver_queries(&requests_batch);
+        // Per-query errors, indexed like `requests_batch`.
+        // In `FailBatch` mode the first error is returned immediately instead.
+        let mut query_errors: Vec<Option<CollectionError>> = vec![None; requests_batch.len()];
+        let fail_query = |query_errors: &mut [Option<CollectionError>],
+                          idx: usize,
+                          err: CollectionError|
+         -> CollectionResult<()> {
+            match error_mode {
+                BatchErrorMode::FailBatch => Err(err),
+                BatchErrorMode::FailQuery => {
+                    query_errors[idx] = Some(err);
+                    Ok(())
+                }
+            }
+        };
+
+        for (idx, (request, _)) in requests_batch.iter().enumerate() {
+            if let Err(err) = self.check_text_queries(request) {
+                fail_query(&mut query_errors, idx, err)?;
+            }
+        }
+
+        // Lift nested prefetches to root queries for vector resolution.
+        // Keep the index of the original request for each resolver request.
+        let (resolver_request_idxs, resolver_requests): (Vec<_>, Vec<_>) = requests_batch
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| query_errors[*idx].is_none())
+            .flat_map(|(idx, (request, shard_selector))| {
+                build_vector_resolver_query(request, shard_selector)
+                    .into_iter()
+                    .map(move |resolver_request| (idx, resolver_request))
+            })
+            .unzip();
 
         // Build referenced vectors
         let ids_to_vectors = resolve_referenced_vectors_batch(
@@ -465,8 +553,8 @@ impl Collection {
             self,
             collection_by_name,
             read_consistency,
+            routing_token,
             timeout,
-            hw_measurement_acc.clone(),
         )
         .await?;
 
@@ -474,55 +562,94 @@ impl Collection {
         let timeout = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
 
         // Check we actually fetched all referenced vectors from the resolver requests
-        for (resolver_req, _) in &resolver_requests {
-            for point_id in resolver_req.get_referenced_point_ids() {
-                let lookup_collection = resolver_req.get_lookup_collection();
-                if ids_to_vectors.get(lookup_collection, point_id).is_none() {
-                    return Err(CollectionError::PointNotFound {
-                        missed_point_id: point_id,
-                    });
-                }
+        for (&idx, (resolver_req, _)) in resolver_request_idxs.iter().zip(&resolver_requests) {
+            if query_errors[idx].is_some() {
+                continue;
+            }
+            let lookup_collection = resolver_req.get_lookup_collection();
+            let missed_point_id = resolver_req
+                .get_referenced_point_ids()
+                .into_iter()
+                .find(|&point_id| ids_to_vectors.get(lookup_collection, point_id).is_none());
+            if let Some(missed_point_id) = missed_point_id {
+                fail_query(
+                    &mut query_errors,
+                    idx,
+                    CollectionError::PointNotFound { missed_point_id },
+                )?;
             }
         }
 
-        let futures = batch_requests::<
-            (CollectionQueryRequest, ShardSelectorInternal),
+        // Convert into shard requests, skipping failed queries.
+        // Each entry: (index in `requests_batch`, shard request, shard selector)
+        let mut shard_requests = Vec::with_capacity(requests_batch.len());
+        for (idx, (request, shard_selection)) in requests_batch.into_iter().enumerate() {
+            if query_errors[idx].is_some() {
+                continue;
+            }
+            match request.try_into_shard_request(&self.id, &ids_to_vectors) {
+                Ok(shard_request) => shard_requests.push((idx, shard_request, shard_selection)),
+                Err(err) => fail_query(&mut query_errors, idx, err)?,
+            }
+        }
+
+        // Group consecutive requests with the same shard selector, remembering original indices
+        let groups = batch_requests::<
+            (usize, ShardQueryRequest, ShardSelectorInternal),
             ShardSelectorInternal,
-            Vec<ShardQueryRequest>,
+            (Vec<usize>, Vec<ShardQueryRequest>),
             Vec<_>,
         >(
-            requests_batch,
-            |(_req, shard)| shard,
-            |(req, _), acc| {
-                req.try_into_shard_request(&self.id, &ids_to_vectors)
-                    .map(|shard_req| {
-                        acc.push(shard_req);
-                    })
+            shard_requests,
+            |(_idx, _req, shard)| shard,
+            |(idx, req, _shard), (idxs, reqs)| {
+                idxs.push(idx);
+                reqs.push(req);
+                Ok(())
             },
-            |shard_selection, shard_requests, futures| {
-                if shard_requests.is_empty() {
-                    return Ok(());
+            |shard_selection, (idxs, reqs), groups| {
+                if !reqs.is_empty() {
+                    groups.push((shard_selection, idxs, reqs));
                 }
-
-                futures.push(self.do_query_batch(
-                    shard_requests,
-                    read_consistency,
-                    shard_selection,
-                    timeout,
-                    hw_measurement_acc.clone(),
-                ));
-
                 Ok(())
             },
         )?;
 
-        let results = future::try_join_all(futures)
-            .await?
+        let (group_idxs, futures): (Vec<_>, Vec<_>) = groups
             .into_iter()
-            .flatten()
-            .collect();
+            .map(|(shard_selection, idxs, reqs)| {
+                let future = self.do_query_batch(
+                    reqs,
+                    read_consistency,
+                    routing_token,
+                    shard_selection,
+                    timeout,
+                );
+                (idxs, future)
+            })
+            .unzip();
 
-        Ok(results)
+        let group_results = future::try_join_all(futures).await?;
+
+        let mut results: Vec<Option<Vec<ScoredPoint>>> = vec![None; query_errors.len()];
+        for (idxs, group_result) in group_idxs.into_iter().zip(group_results) {
+            debug_assert_eq!(idxs.len(), group_result.len());
+            for (idx, points) in idxs.into_iter().zip(group_result) {
+                results[idx] = Some(points);
+            }
+        }
+
+        query_errors
+            .into_iter()
+            .zip(results)
+            .map(|(error, points)| match (error, points) {
+                (Some(err), _) => Ok(Err(err)),
+                (None, Some(points)) => Ok(Ok(points)),
+                (None, None) => Err(CollectionError::service_error(
+                    "Query batch result is missing for a query",
+                )),
+            })
+            .collect()
     }
 
     /// To be called on the remote instance. Only used for the internal service.
@@ -534,7 +661,6 @@ impl Collection {
         requests: Vec<ShardQueryRequest>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let requests_arc = Arc::new(requests);
 
@@ -544,9 +670,10 @@ impl Collection {
             .batch_query_shards_concurrently(
                 Arc::clone(&requests_arc),
                 None,
+                // Internal node-to-node call: routing was already resolved by the coordinator.
+                None,
                 shard_selection,
                 timeout,
-                hw_measurement_acc,
             )
             .await?;
 
@@ -666,7 +793,9 @@ impl Collection {
                             .kmerge_by(|a, b| ScoredPointTies(a) < ScoredPointTies(b)),
                     ),
                 }
-                .dedup()
+                // Rows are duplicates only if their sort key (order value or score, then id) is equal:
+                // an order-by point gets one row per value, and all those rows share the same score.
+                .dedup_by(|a, b| ScoredPointTies(a) == ScoredPointTies(b))
                 .take(query_info.take)
                 .collect();
 
@@ -736,7 +865,8 @@ fn intermediate_query_infos(request: &ShardQueryRequest) -> Vec<IntermediateQuer
         | Some(ScoringQuery::Vector(_))
         | Some(ScoringQuery::OrderBy(_))
         | Some(ScoringQuery::Formula(_))
-        | Some(ScoringQuery::Sample(_)) => {
+        | Some(ScoringQuery::Sample(_))
+        | Some(ScoringQuery::Text(_)) => {
             // Otherwise, we expect the root result
             vec![IntermediateQueryInfo {
                 scoring_query: request.query.as_ref(),

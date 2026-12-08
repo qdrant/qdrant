@@ -10,12 +10,14 @@ pub const HNSW_INDEX_CONFIG_FILE: &str = "hnsw_config.json";
 
 #[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
 pub struct HnswGraphConfig {
+    /// M of the main graph: the requested one, or that of the payload links if `m = 0` was
+    /// requested and the build needed a main graph to keep its payload blocks within budget.
     pub m: usize,
-    /// Requested M
-    pub m0: usize,
     /// Actual M on level 0
-    pub ef_construct: usize,
+    pub m0: usize,
     /// Number of neighbours to search on construction
+    pub ef_construct: usize,
+    /// Number of neighbours to hold in the candidate list during search (initialized to `ef_construct`)
     pub ef: usize,
     /// We prefer a full scan search upto (excluding) this number of vectors.
     ///
@@ -58,7 +60,10 @@ impl HnswGraphConfig {
         path.join(HNSW_INDEX_CONFIG_FILE)
     }
 
-    pub fn load_via<Fs: UniversalReadFs>(fs: &Fs, path: &Path) -> OperationResult<Option<Self>> {
+    pub fn load_universal<Fs: UniversalReadFs>(
+        fs: &Fs,
+        path: &Path,
+    ) -> OperationResult<Option<Self>> {
         Ok(read_json_via(fs, path).ok_not_found()?)
     }
 

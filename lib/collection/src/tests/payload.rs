@@ -1,8 +1,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
-use common::counter::hardware_accumulator::HwMeasurementAcc;
 use common::save_on_disk::SaveOnDisk;
 use ordered_float::OrderedFloat;
 use segment::json_path::JsonPath;
@@ -55,12 +55,8 @@ async fn test_payload_missing_index_check() {
     let upsert_ops = upsert_operation();
 
     shard
-        .update(
-            upsert_ops.into(),
-            WaitUntil::Visible,
-            None,
-            HwMeasurementAcc::new(),
-        )
+        .update(upsert_ops.into(), WaitUntil::Visible, None)
+        .measured(AmbientContext::new())
         .await
         .unwrap();
 
@@ -105,10 +101,7 @@ async fn test_payload_missing_index_check() {
         JsonPath::new("location"),
         Filter::new_must(Condition::Field(FieldCondition::new_range(
             JsonPath::new("lat"),
-            Range {
-                gt: Some(12.into()),
-                ..Default::default()
-            },
+            Range::from_bounds_float(12.0..),
         ))),
     );
     let num_filter = Filter::new_must(condition);
@@ -153,7 +146,7 @@ async fn test_payload_missing_index_check() {
     );
 }
 
-async fn create_index(
+pub async fn create_index(
     shard: &LocalShard,
     payload_index_schema: &Arc<SaveOnDisk<PayloadIndexSchema>>,
     name: &str,
@@ -174,12 +167,8 @@ async fn create_index(
         }),
     );
     shard
-        .update(
-            create_index.into(),
-            WaitUntil::Visible,
-            None,
-            HwMeasurementAcc::new(),
-        )
+        .update(create_index.into(), WaitUntil::Visible, None)
+        .measured(AmbientContext::new())
         .await
         .unwrap();
 }

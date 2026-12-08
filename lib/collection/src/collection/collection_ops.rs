@@ -1,7 +1,9 @@
 use std::cmp;
+use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
 
-use common::counter::hardware_accumulator::HwMeasurementAcc;
+use common::ambient::AmbientFutureExt;
+use common::reason::reason;
 use common::types::DeferredBehavior;
 use futures::{TryStreamExt as _, future};
 use segment::types::{Payload, QuantizationConfig, StrictModeConfig};
@@ -10,6 +12,8 @@ use shard::count::CountRequestInternal;
 use shard::operations::optimization::{OptimizationsRequestOptions, OptimizationsResponse};
 
 use super::Collection;
+use super::shard_transfer::AbortShardTransferScope;
+use crate::config::CollectionParams;
 use crate::operations::config_diff::*;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::*;
@@ -28,6 +32,40 @@ pub static ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION: LazyLock<Version> =
     LazyLock::new(|| Version::parse("1.16.3-dev").expect("valid version string"));
 
 impl Collection {
+    /// Persist the shard count used to load auto shards after restart
+    pub async fn set_shard_number(&self, shard_number: NonZeroU32) -> CollectionResult<()> {
+        let mut config = self.collection_config.write().await;
+        if config.params.shard_number != shard_number {
+            let mut new_config = config.clone();
+            new_config.params.shard_number = shard_number;
+            new_config.save(&self.path)?;
+            *config = new_config;
+        }
+
+        Ok(())
+    }
+
+    /// Persist `uuid` as the collection's identity, if the collection has none yet.
+    ///
+    /// Collections created outside of consensus (in a standalone deployment) have no UUID.
+    /// They receive one when consensus first registers them.
+    ///
+    /// Returns `false` and changes nothing if the collection already has a UUID.
+    #[must_use = "the UUID is not assigned if the collection already has one"]
+    pub async fn assign_missing_uuid(&self, uuid: uuid::Uuid) -> CollectionResult<bool> {
+        let mut config = self.collection_config.write().await;
+        if config.uuid.is_some() {
+            return Ok(false);
+        }
+
+        let mut new_config = config.clone();
+        new_config.uuid = Some(uuid);
+        new_config.save(&self.path)?;
+        *config = new_config;
+
+        Ok(true)
+    }
+
     /// Updates collection params:
     /// Saves new params on disk
     ///
@@ -162,11 +200,15 @@ impl Collection {
             crate::config::CollectionConfigInternal,
         > = self.collection_config.write().await;
 
-        if let Some(current_metadata) = collection_config_guard.metadata.as_mut() {
-            current_metadata.merge(&metadata);
-        } else {
-            collection_config_guard.metadata = Some(metadata);
-        }
+        // Metadata update is merged into existing metadata, and a `null` value removes its key.
+        //
+        // If collection has no metadata yet, saving the update as is would store `null` values:
+        // `{"a": 1, "b": null}` would be saved with `"b": null`.
+        // Merging into empty metadata removes `null` values on the first update too.
+        collection_config_guard
+            .metadata
+            .get_or_insert_default()
+            .merge(&metadata);
         drop(collection_config_guard);
         self.collection_config.read().await.save(&self.path)?;
         Ok(())
@@ -200,7 +242,24 @@ impl Collection {
             let updates = shard_holder.all_shards().map(|replica_set| {
                 replica_set.on_strict_mode_config_update(&new_strict_mode_config)
             });
-            future::try_join_all(updates).await?;
+            // Drive every shard update to completion even if a sibling fails, so a single
+            // shard error does not skip rate-limiter updates on the remaining shards.
+            let results = future::join_all(updates).await;
+
+            let mut first_err = None;
+            for result in results {
+                if let Err(err) = result {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    } else {
+                        log::error!("Additional shard strict mode update failure: {err}");
+                    }
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
 
         // Publish the new config and persist it.
@@ -277,8 +336,13 @@ impl Collection {
 
         for (replica_set, peer_id, transfers) in to_remove {
             for transfer in transfers {
-                self.abort_shard_transfer_and_resharding(transfer.key())
-                    .await?;
+                self.abort_shard_transfer_and_resharding_scoped(
+                    transfer.key(),
+                    AbortShardTransferScope {
+                        skip_replica: Some((replica_set.shard_id, peer_id)),
+                    },
+                )
+                .await?;
             }
 
             replica_set.remove_peer(peer_id).await?;
@@ -312,6 +376,17 @@ impl Collection {
     /// recreation has already been applied and persisted by the time we get here, so there is no
     /// caller left to propagate them to. Failures are also surfaced as optimizer errors per shard
     /// (see `LocalShard::on_optimizer_config_update`).
+    /// Whether any local shard of this collection has an optimizer error recorded.
+    pub async fn has_optimizer_errors(&self) -> bool {
+        let shard_holder = self.shards_holder.read().await;
+        for replica_set in shard_holder.all_shards() {
+            if replica_set.has_local_optimizer_errors().await {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn recreate_optimizers_background(&self) {
         // Single-flight: only spawn a task if none is running. Otherwise the request is coalesced
         // into a queued re-run handled by the task that is already running.
@@ -352,12 +427,36 @@ impl Collection {
     ///
     /// Implementation behind [`Collection::recreate_optimizers_background`]. Takes an owned
     /// [`SharedShardHolder`] so the returned future is `'static` and can be spawned as a task.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not cancel safe and must be run to completion. Early cancellation may result in dead workers.
     async fn recreate_optimizers(shards_holder: SharedShardHolder) -> CollectionResult<()> {
         let shard_holder = shards_holder.read().await;
         let updates = shard_holder
             .all_shards()
             .map(|replica_set| replica_set.on_optimizer_config_update());
-        future::try_join_all(updates).await?;
+
+        // `on_optimizer_config_update` is *not* cancel safe: once a shard has stopped its update
+        // workers it must reach `run_workers` before the future is dropped. `try_join_all` cancels
+        // sibling futures on the first error, so use `join_all` and aggregate errors instead.
+        let results = future::join_all(updates).await;
+
+        let mut first_err = None;
+        for result in results {
+            if let Err(err) = result {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                } else {
+                    log::error!("Additional shard optimizer recreation failure: {err}");
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
         Ok(())
     }
 
@@ -377,12 +476,13 @@ impl Collection {
         &self,
         shard_selection: &ShardSelectorInternal,
     ) -> CollectionResult<CollectionInfo> {
-        let shards_holder = self.shards_holder.read().await;
-        let shards = shards_holder.select_shards(shard_selection)?;
+        let shards = self
+            .select_shards(shard_selection, |shard, _| Arc::clone(shard))
+            .await?;
         let mut requests: futures::stream::FuturesUnordered<_> = shards
-            .into_iter()
+            .iter()
             // `info` requests received through internal gRPC *always* have `shard_selection`
-            .map(|(shard, _shard_key)| shard.info(shard_selection.is_shard_id()))
+            .map(|shard| shard.info(shard_selection.is_shard_id()))
             .collect();
 
         let mut info = match requests.try_next().await? {
@@ -404,6 +504,7 @@ impl Collection {
                 config: _,
                 payload_schema,
                 update_queue,
+                created_at: _,
             } = response;
             info.status = cmp::max(info.status, status);
             info.optimizer_status = cmp::max(info.optimizer_status, optimizer_status);
@@ -413,7 +514,13 @@ impl Collection {
                 .map(|(a, b)| a + b);
             info.points_count = info.points_count.zip(points_count).map(|(a, b)| a + b);
             info.segments_count += segments_count;
-            info.warnings.extend(warnings);
+
+            // Every shard reports the same config warnings, keep a single copy of each
+            for warning in warnings {
+                if !info.warnings.contains(&warning) {
+                    info.warnings.push(warning);
+                }
+            }
 
             if let Some(UpdateQueueInfo {
                 length,
@@ -437,6 +544,17 @@ impl Collection {
                     .and_modify(|info_schema| info_schema.points += response_schema.points)
                     .or_insert(response_schema);
             }
+        }
+
+        let config = self.collection_config.read().await;
+
+        // Shard responses from remote peers don't carry it, take it from the local config
+        info.created_at = config.created_at;
+
+        // Single shard requests come from other peers, which check replication on their side
+        if !shard_selection.is_shard_id() {
+            info.warnings
+                .extend(replication_warning(&config.params, self.peer_count()));
         }
 
         Ok(info)
@@ -465,14 +583,11 @@ impl Collection {
 
                 // Cluster info is explicitly excluded from hardware measurements
                 // So that we can monitor hardware usage without interference
-                let hw_acc = HwMeasurementAcc::disposable();
                 let count_result = replica_set
-                    .count_local(
-                        count_request.clone(),
-                        None,
-                        hw_acc,
-                        DeferredBehavior::VisibleOnly,
-                    )
+                    .count_local(count_request.clone(), None, DeferredBehavior::VisibleOnly)
+                    .unmeasured(reason(
+                        "Cluster info is excluded from hardware measurements",
+                    ))
                     .await
                     .unwrap_or_default();
 
@@ -554,4 +669,37 @@ impl Collection {
             log::warn!("Collection {}: {}", self.name(), warning.message);
         }
     }
+
+    /// Number of peers in the cluster, including this one
+    fn peer_count(&self) -> usize {
+        let peers = self.channel_service.id_to_address.read();
+        // This peer is not registered there if distributed mode is disabled
+        let this_peer = usize::from(!peers.contains_key(&self.this_peer_id));
+        peers.len() + this_peer
+    }
+}
+
+/// Warn if the cluster has fewer peers than `replication_factor`
+///
+/// A peer holds at most one replica of a shard, so shards can't reach the configured replication
+/// factor until more peers join the cluster.
+fn replication_warning(params: &CollectionParams, peer_count: usize) -> Option<CollectionWarning> {
+    let replication_factor = params.replication_factor.get() as usize;
+
+    if peer_count >= replication_factor {
+        return None;
+    }
+
+    let (peers, replicas) = if peer_count == 1 {
+        ("peer", "replica")
+    } else {
+        ("peers", "replicas")
+    };
+
+    Some(CollectionWarning {
+        message: format!(
+            "`replication_factor` is {replication_factor}, but the cluster has only {peer_count} \
+             {peers}, so a shard can't have more than {peer_count} {replicas}.",
+        ),
+    })
 }

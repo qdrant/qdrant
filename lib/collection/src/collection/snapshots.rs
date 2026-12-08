@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use common::fs::read_json;
+use common::ambient::AmbientFutureExt;
+use common::fs::{bulk_sync_dir, read_json, sync_parent_dir};
 use common::storage_version::StorageVersion as _;
 use common::tar_ext::BuilderExt;
 use common::tar_unpack::tar_unpack_file;
@@ -11,24 +13,23 @@ use segment::utils::fs::move_all;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
-use tokio::sync::OwnedRwLockReadGuard;
 
 use super::Collection;
 use crate::collection::CollectionVersion;
 use crate::common::snapshot_stream::SnapshotStream;
 use crate::common::snapshots_manager::SnapshotStorageManager;
 use crate::config::{COLLECTION_CONFIG_FILE, CollectionConfigInternal, ShardingMethod};
-use crate::operations::snapshot_ops::SnapshotDescription;
+use crate::operations::snapshot_ops::{SnapshotDescription, unique_snapshot_timestamp};
 use crate::operations::types::{CollectionError, CollectionResult, NodeType};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::remote_shard::RemoteShard;
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_config::{self, ShardConfig};
-use crate::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
+use crate::shards::shard_holder::recovery_guard::{RecoveryProgressHandle, ShardRecoveryGuard};
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
 use crate::shards::shard_holder::{SHARD_KEY_MAPPING_FILE, ShardHolder, shard_not_found_error};
-use crate::shards::shard_path;
+use crate::shards::{shard_initializing_flag_path, shard_path};
 
 impl Collection {
     pub fn get_snapshots_storage_manager(&self) -> CollectionResult<SnapshotStorageManager> {
@@ -61,7 +62,7 @@ impl Collection {
         let snapshot_name = format!(
             "{}-{this_peer_id}-{}.snapshot",
             self.name(),
-            chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S"),
+            unique_snapshot_timestamp(),
         );
 
         // Final location of snapshot
@@ -83,7 +84,7 @@ impl Collection {
         let tar = BuilderExt::new_seekable_owned(File::create(snapshot_temp_arc_file.path())?);
 
         // Create snapshot of each shard
-        {
+        let (shard_number, shard_key_mapping) = {
             let snapshot_temp_temp_dir = tempfile::Builder::new()
                 .prefix(&format!("{snapshot_name}-temp-"))
                 .tempdir_in(global_temp_dir)
@@ -96,7 +97,7 @@ impl Collection {
                 })?;
 
             let mut futures = Vec::new();
-            {
+            let metadata = {
                 let shards_holder = self.shards_holder.read().await;
 
                 // Create snapshot of each shard
@@ -112,18 +113,29 @@ impl Collection {
                             SnapshotFormat::Regular,
                             None,
                             save_wal,
+                            false,
                         )
                         .await?;
                     futures.push(future);
                 }
-            }
+
+                // Capture the shard number and shard key mapping under the same lock as the
+                // shards above. Creating a shard key or resharding changes them together with the
+                // shards. Reading them later could reference shards this snapshot doesn't
+                // contain, which makes it impossible to restore.
+                let shard_number = self.collection_config.read().await.params.shard_number;
+                let shard_key_mapping = shards_holder.get_shard_key_to_ids_mapping();
+                (shard_number, shard_key_mapping)
+            };
 
             for future in futures {
                 future.await.map_err(|err| {
                     CollectionError::service_error(format!("failed to create snapshot: {err}"))
                 })?;
             }
-        }
+
+            metadata
+        };
 
         // Save collection config and version
         tar.append_data(
@@ -132,16 +144,21 @@ impl Collection {
         )
         .await?;
 
-        tar.append_data(
-            self.collection_config.read().await.to_bytes()?,
-            Path::new(COLLECTION_CONFIG_FILE),
-        )
-        .await?;
+        // Read the rest of the config after the shard data. Schema changes, such as creating a
+        // named vector, update the config before they go through the WAL. The archived WAL replays
+        // them on restore, so the config must not be older than it.
+        let collection_config = {
+            let mut collection_config = self.collection_config.read().await.clone();
+            collection_config.params.shard_number = shard_number;
+            collection_config.to_bytes()?
+        };
+        tar.append_data(collection_config, Path::new(COLLECTION_CONFIG_FILE))
+            .await?;
 
-        self.shards_holder
-            .read()
-            .await
-            .save_key_mapping_to_tar(&tar)
+        let shard_key_mapping = serde_json::to_vec(&shard_key_mapping).map_err(|err| {
+            CollectionError::service_error(format!("failed to serialize shard key mapping: {err}"))
+        })?;
+        tar.append_data(shard_key_mapping, Path::new(SHARD_KEY_MAPPING_FILE))
             .await?;
 
         self.payload_index_schema
@@ -185,6 +202,15 @@ impl Collection {
             }
         }
 
+        // A snapshot without a collection config is a malformed archive. Reject it
+        // explicitly: the raw IO error from `load` would embed the server-side
+        // temporary path in the API response.
+        if !CollectionConfigInternal::check(target_dir) {
+            return Err(CollectionError::bad_input(
+                "Snapshot archive does not contain a collection config",
+            ));
+        }
+
         let config = CollectionConfigInternal::load(target_dir)?;
         config.validate_and_warn();
         let configured_shards = config.params.shard_number.get();
@@ -214,6 +240,18 @@ impl Collection {
             "Shard mapping must contain all shards",
         );
 
+        // Restoring validates untrusted snapshot data. Mark shards as initializing until they are
+        // restored, validated and synced to disk, so they load as dirty if we are interrupted. The
+        // target may be in the collections directory, e.g. when recovering a snapshot on startup.
+        let shard_flags = shard_ids_list
+            .iter()
+            .map(|&shard_id| shard_initializing_flag_path(target_dir, shard_id))
+            .collect::<Vec<_>>();
+        for shard_flag in &shard_flags {
+            File::create(shard_flag)?.sync_all()?;
+            sync_parent_dir(shard_flag)?;
+        }
+
         for shard_id in shard_ids_list {
             let shard_path = shard_path(target_dir, shard_id);
             let shard_config_opt = ShardConfig::load(&shard_path)?;
@@ -236,6 +274,12 @@ impl Collection {
                     shard_path.display()
                 )));
             }
+        }
+
+        bulk_sync_dir(target_dir)?;
+        for shard_flag in &shard_flags {
+            fs_err::remove_file(shard_flag)?;
+            sync_parent_dir(shard_flag)?;
         }
 
         Ok(())
@@ -289,15 +333,24 @@ impl Collection {
         shard_id: ShardId,
         temp_dir: &Path,
     ) -> CollectionResult<SnapshotDescription> {
-        let snapshot_creator = self
+        // Snapshot setup can wait for update-queue capacity. Clone the shard so that
+        // this wait does not hold the shard holder read lock and block holder writers.
+        let shard = self
             .shards_holder
             .read()
             .await
-            .create_shard_snapshot(&self.snapshots_path, self.name(), shard_id, temp_dir)
-            .await?;
-        // We don't hold shards_holder lock here on purpose,
-        // because snapshot creation may take a long time,
-        // and we don't want to block other operations on the collection.
+            .get_shard(shard_id)
+            .cloned()
+            .ok_or_else(|| shard_not_found_error(shard_id))?;
+
+        let snapshot_creator = ShardHolder::create_shard_snapshot(
+            &shard,
+            &self.snapshots_path,
+            self.name(),
+            shard_id,
+            temp_dir,
+        )
+        .await?;
         snapshot_creator.await
     }
 
@@ -307,11 +360,15 @@ impl Collection {
         manifest: Option<SnapshotManifest>,
         temp_dir: &Path,
     ) -> CollectionResult<SnapshotStream> {
-        let shard = OwnedRwLockReadGuard::try_map(
-            self.shards_holder.clone().read_owned().await,
-            |shard_holder| shard_holder.get_shard(shard_id),
-        )
-        .map_err(|_| shard_not_found_error(shard_id))?;
+        // Streaming uses the same snapshot setup and must not hold the holder lock
+        // while waiting for update-queue capacity.
+        let shard = self
+            .shards_holder
+            .read()
+            .await
+            .get_shard(shard_id)
+            .cloned()
+            .ok_or_else(|| shard_not_found_error(shard_id))?;
 
         ShardHolder::stream_shard_snapshot(shard, self.name(), shard_id, manifest, temp_dir).await
     }
@@ -331,35 +388,60 @@ impl Collection {
         recovery_progress: Option<RecoveryProgressHandle>,
         cancel: cancel::CancellationToken,
     ) -> CollectionResult<impl Future<Output = CollectionResult<()>> + 'static> {
-        // `ShardHolder::validate_shard_snapshot` is cancel safe, so we explicitly cancel it
-        // when token is triggered
+        let replica_set = self
+            .shards_holder
+            .read()
+            .await
+            .get_shard(shard_id)
+            .cloned()
+            .ok_or_else(|| shard_not_found_error(shard_id))?;
+
+        let snapshot_temp_dir = ShardHolder::prepare_shard_snapshot(
+            snapshot_data,
+            self.name(),
+            shard_id,
+            this_peer_id,
+            is_distributed,
+            temp_dir,
+            recovery_progress.as_ref(),
+            cancel.clone(),
+        )
+        .await?;
+
+        // Acquire the shard holder lock, check that the replica set was not removed or
+        // replaced during snapshot preparation, and hold the lock until the snapshot is
+        // recovered so the shard cannot be replaced or removed
         let shard_holder = self.shards_holder.clone().read_owned().await;
 
+        // Check that the replica set is unchanged
+        let current_replica_set = shard_holder
+            .get_shard(shard_id)
+            .ok_or_else(|| shard_not_found_error(shard_id))?;
+
+        if !Arc::ptr_eq(&replica_set, current_replica_set) {
+            return Err(CollectionError::bad_request(format!(
+                "Shard {shard_id} was replaced during snapshot preparation"
+            )));
+        }
+
+        // `ShardHolder::restore_shard_snapshot` is *not* cancel-safe,
+        // it must be spawned onto runtime
         let collection_path = self.path.clone();
-        let collection_name = self.name().to_string();
-
-        let temp_dir = temp_dir.to_path_buf();
-
-        // `ShardHolder::restore_shard_snapshot` is *not* cancel safe, so we spawn it onto runtime,
-        // so that it won't be cancelled if current future is dropped
-        let restore = self.update_runtime.spawn(async move {
-            shard_holder
-                .restore_shard_snapshot(
-                    snapshot_data,
-                    recovery_type,
-                    &collection_path,
-                    &collection_name,
-                    shard_id,
-                    this_peer_id,
-                    is_distributed,
-                    &temp_dir,
-                    recovery_progress,
-                    cancel,
-                )
-                .await?;
-
-            CollectionResult::Ok(())
-        });
+        let restore = self.update_runtime.spawn(
+            async move {
+                shard_holder
+                    .restore_shard_snapshot(
+                        snapshot_temp_dir.path(),
+                        recovery_type,
+                        &collection_path,
+                        shard_id,
+                        recovery_progress,
+                        cancel,
+                    )
+                    .await
+            }
+            .in_current_ambient(),
+        );
 
         // Flatten nested `Result<Result<()>>` into `Result<()>`
         let restore = async move {
@@ -377,17 +459,74 @@ impl Collection {
             .assert_shard_exists(shard_id)
     }
 
+    /// Start a snapshot recovery of `shard_id`, waiting for one already in progress to
+    /// finish.
+    ///
+    /// The returned guard holds the shard's recovery lock and must be held for the whole
+    /// recovery - clear, download and restore. See [`ShardRecoveryGuard`].
+    pub async fn start_shard_recovery(
+        &self,
+        shard_id: ShardId,
+    ) -> CollectionResult<ShardRecoveryGuard> {
+        // Release the shard holder before awaiting: the lock is held for the length of a
+        // snapshot download, which would stall the whole collection.
+        let replica_set = self
+            .shards_holder
+            .read()
+            .await
+            .get_shard(shard_id)
+            .cloned()
+            .ok_or_else(|| shard_not_found_error(shard_id))?;
+
+        let recovery_lock = replica_set.take_snapshot_recovery_lock().await;
+
+        Ok(self
+            .shards_holder
+            .read()
+            .await
+            .start_shard_recovery(shard_id, recovery_lock))
+    }
+
     /// Drop the local shard and clear its on-disk data, before a shard snapshot
     /// transfer downloads a replacement snapshot. See
     /// [`ShardReplicaSet::clear_local_for_snapshot_recovery`] for details and safety
     /// constraints.
+    ///
+    /// A shard transfer into this shard must be registered, from `from_peer_id` if that is given.
+    /// This is destructive, so a sender that drives a transfer consensus has since aborted must
+    /// not get to wipe a replica that another transfer is populating. Senders running an older
+    /// version don't identify themselves, they are only held to *some* transfer being registered.
     pub async fn clear_local_shard_for_snapshot_recovery(
         &self,
         shard_id: ShardId,
+        from_peer_id: Option<PeerId>,
     ) -> CollectionResult<()> {
-        self.shards_holder
-            .read()
-            .await
+        let shard_holder = self.shards_holder.read().await;
+
+        let transfers =
+            shard_holder.get_transfers(|transfer| transfer.is_target(self.this_peer_id, shard_id));
+
+        let is_registered = if let Some(from_peer_id) = from_peer_id {
+            transfers
+                .iter()
+                .any(|transfer| transfer.from == from_peer_id)
+        } else {
+            !transfers.is_empty()
+        };
+
+        if !is_registered {
+            let from = match from_peer_id {
+                Some(from_peer_id) => format!("from peer {from_peer_id}"),
+                None => "from any peer".into(),
+            };
+
+            return Err(CollectionError::bad_request(format!(
+                "Refusing to clear shard {shard_id} for snapshot recovery: \
+                 there is no registered transfer {from}",
+            )));
+        }
+
+        shard_holder
             .get_shard(shard_id)
             .ok_or_else(|| shard_not_found_error(shard_id))?
             .clear_local_for_snapshot_recovery(&self.path)

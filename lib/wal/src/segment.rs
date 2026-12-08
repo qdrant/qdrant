@@ -25,20 +25,25 @@ const HEADER_LEN: usize = 8;
 /// The length of a CRC value.
 const CRC_LEN: usize = 4;
 
-pub struct Entry {
-    view: MmapViewSync,
+/// An entry read from a segment.
+///
+/// Borrows the segment, so the segment cannot be mutated (truncated or appended to) while the
+/// entry is alive.
+pub struct Entry<'a> {
+    data: &'a [u8],
 }
 
-impl Deref for Entry {
+impl Deref for Entry<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        unsafe { self.view.as_slice() }
+        self.data
     }
 }
 
-impl fmt::Debug for Entry {
+impl fmt::Debug for Entry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Entry {{ len: {} }}", self.view.len())
+        let Self { data } = self;
+        f.debug_struct("Entry").field("len", &data.len()).finish()
     }
 }
 
@@ -315,15 +320,11 @@ impl Segment {
 
     /// Returns the segment entry at the specified index, or `None` if no such
     /// entry exists.
-    pub fn entry(&self, index: usize) -> Option<Entry> {
-        self.index.get(index).map(|&(offset, len)| {
-            let mut view = unsafe { self.mmap.clone() };
-            // restrict only fails on bounds errors, but an invariant of
-            // Segment is that the index always holds valid offset and
-            // length bounds.
-            view.restrict(offset, len)
-                .expect("illegal segment offset or length");
-            Entry { view }
+    pub fn entry(&self, index: usize) -> Option<Entry<'_>> {
+        self.index.get(index).map(|&(offset, len)| Entry {
+            // An invariant of Segment is that the index always holds valid offset and length
+            // bounds.
+            data: &self.as_slice()[offset..offset + len],
         })
     }
 
@@ -460,10 +461,7 @@ impl Segment {
                 self.flush_offset = end;
 
                 let log_msg = if log_enabled!(log::Level::Trace) {
-                    format!(
-                        "{:?}: async flushing byte range [{}, {})",
-                        &self, start, end
-                    )
+                    format!("{self:?}: async flushing byte range [{start}, {end})")
                 } else {
                     String::new()
                 };
@@ -655,40 +653,26 @@ impl Segment {
             }
         }
     }
-
-    pub(crate) fn copy_to_path<P>(&self, path: P) -> Result<()>
-    where
-        P: AsRef<Path>,
-    {
-        if path.as_ref().exists() {
-            return Err(Error::new(
-                ErrorKind::AlreadyExists,
-                format!("Path {:?} already exists", path.as_ref()),
-            ));
-        }
-
-        let mut other = Self::create(path, self.capacity())?;
-        unsafe {
-            other
-                .mmap
-                .as_mut_slice()
-                .copy_from_slice(self.mmap.as_slice());
-        }
-        Ok(())
-    }
 }
 
 impl fmt::Debug for Segment {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "Segment {{ path: {:?}, flush_offset: {}, entries: {}, space: ({}/{}) }}",
-            &self.path,
-            self.flush_offset,
-            self.len(),
-            self.size(),
-            self.capacity()
-        )
+        let Self {
+            path,
+            flush_offset,
+            mmap: _,
+            index: _,
+            crc: _,
+        } = self;
+        f.debug_struct("Segment")
+            .field("path", path)
+            .field("flush_offset", flush_offset)
+            .field("entries", &self.len())
+            .field(
+                "space",
+                &format_args!("({}/{})", self.size(), self.capacity()),
+            )
+            .finish_non_exhaustive()
     }
 }
 

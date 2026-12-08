@@ -1,14 +1,13 @@
 use std::path::PathBuf;
 
-use common::counter::hardware_accumulator::HwMeasurementAcc;
-use common::counter::hardware_counter::HardwareCounterCell;
 use common::types::PointOffsetType;
 use serde_json::Value;
 
 use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
+use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
-use crate::index::query_optimization::optimized_filter::ConditionCheckerFn;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, PayloadKeyType};
 
 /// Read-only operations available on every payload field index.
@@ -21,22 +20,41 @@ use crate::types::{FieldCondition, PayloadKeyType};
 /// `F: FieldIndexRead` consumers get these methods directly.
 pub trait PayloadFieldIndexRead {
     /// Return number of points with at least one value indexed in here
-    fn count_indexed_points(&self) -> usize;
+    ///
+    /// Fallible: an index whose backing data is materialized on demand (the
+    /// read-only bool index) has to read it to count. See
+    /// [`RoaringFlagsRead::get_bitmap`](crate::common::flags::roaring_flags::RoaringFlagsRead::get_bitmap).
+    fn count_indexed_points(&self) -> OperationResult<usize>;
 
     /// Get iterator over points fitting given `condition`
     /// Return `None` if condition does not match the index type
     fn filter<'a>(
         &'a self,
         condition: &'a FieldCondition,
-        hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>>;
+
+    /// Push the points fitting `condition` into `sink`.
+    /// Returns `false`, pushing nothing, if the condition does not match the index type.
+    ///
+    /// The points are those of [`Self::filter`], but may come in any order and repeat. An
+    /// index that can only read its posting lists inside a callback pushes from there,
+    /// instead of collecting every point to return an iterator. Others push the points of
+    /// [`Self::filter`] with [`push_filtered`](crate::index::query_optimization::point_sink::push_filtered).
+    #[must_use = "`false` means the index did not handle the condition"]
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool>
+    where
+        // Generic over the sink, so not callable through `dyn PayloadFieldIndex`.
+        Self: Sized;
 
     /// Return estimation of amount of points which satisfy given condition.
     /// Returns `Ok(None)` if the condition does not match the index type
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<CardinalityEstimation>>;
 
     /// Iterate conditions for payload blocks with minimum size of `threshold`
@@ -55,8 +73,7 @@ pub trait PayloadFieldIndexRead {
     fn condition_checker<'a>(
         &'a self,
         _condition: &FieldCondition,
-        _hw_acc: HwMeasurementAcc,
-    ) -> Option<ConditionCheckerFn<'a>>;
+    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>>;
 
     /// Index-aware check for conditions that need parameters held by
     /// the index (today: full-text tokenizers).
@@ -68,7 +85,6 @@ pub trait PayloadFieldIndexRead {
         &self,
         _condition: &FieldCondition,
         _payload_value: &Value,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<bool>> {
         Ok(None)
     }

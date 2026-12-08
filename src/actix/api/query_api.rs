@@ -3,6 +3,7 @@ use actix_web_validator::{Json, Path, Query};
 use api::rest::models::InferenceUsage;
 use api::rest::{QueryGroupsRequest, QueryRequest, QueryRequestBatch, QueryResponse};
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
+use common::ambient::AmbientFutureExt;
 use itertools::Itertools;
 use storage::content_manager::collection_verification::{
     check_strict_mode, check_strict_mode_batch,
@@ -13,6 +14,7 @@ use tokio::time::Instant;
 
 use super::CollectionPath;
 use super::read_params::ReadParams;
+use super::routing_token::ActixRoutingToken;
 use crate::actix::auth::ActixAuth;
 use crate::actix::helpers::{self, get_request_hardware_counter};
 use crate::common::inference::api_keys::InferenceApiKeys;
@@ -28,6 +30,7 @@ use crate::settings::ServiceConfig;
 pub const THIS_FILE: &str = file!();
 
 #[post("/collections/{collection_name}/points/query")]
+#[allow(clippy::too_many_arguments)]
 async fn query_points(
     dispatcher: web::Data<Dispatcher>,
     collection: Path<CollectionPath>,
@@ -35,6 +38,7 @@ async fn query_points(
     params: Query<ReadParams>,
     service_config: web::Data<ServiceConfig>,
     ActixAuth(auth): ActixAuth,
+    ActixRoutingToken(routing_token): ActixRoutingToken,
     api_keys: InferenceApiKeys,
 ) -> impl Responder {
     let QueryRequest {
@@ -54,7 +58,6 @@ async fn query_points(
         None => ShardSelectorInternal::All,
         Some(shard_keys) => shard_keys.into(),
     };
-    let hw_measurement_acc = request_hw_counter.get_counter();
     let mut inference_usage = InferenceUsage::default();
 
     let inference_params = InferenceParams::new(api_keys, params.timeout());
@@ -80,9 +83,9 @@ async fn query_points(
                 &collection.collection_name,
                 vec![(request, shard_selection)],
                 params.consistency,
+                routing_token,
                 auth,
                 params.timeout(),
-                hw_measurement_acc,
             )
             .await?
             .pop()
@@ -93,8 +96,12 @@ async fn query_points(
             .map(api::rest::ScoredPoint::from)
             .collect_vec();
 
-        Ok(QueryResponse { points })
+        Ok(QueryResponse {
+            points,
+            error: None,
+        })
     }
+    .measured(request_hw_counter.get_counter())
     .await;
 
     helpers::process_response_with_inference_usage(
@@ -106,6 +113,7 @@ async fn query_points(
 }
 
 #[post("/collections/{collection_name}/points/query/batch")]
+#[allow(clippy::too_many_arguments)]
 async fn query_points_batch(
     dispatcher: web::Data<Dispatcher>,
     collection: Path<CollectionPath>,
@@ -113,9 +121,11 @@ async fn query_points_batch(
     params: Query<ReadParams>,
     service_config: web::Data<ServiceConfig>,
     ActixAuth(auth): ActixAuth,
+    ActixRoutingToken(routing_token): ActixRoutingToken,
     api_keys: InferenceApiKeys,
 ) -> impl Responder {
-    let QueryRequestBatch { searches } = request.into_inner();
+    let QueryRequestBatch { searches, on_error } = request.into_inner();
+    let error_mode = on_error.unwrap_or_default();
 
     let request_hw_counter = get_request_hardware_counter(
         &dispatcher,
@@ -124,7 +134,6 @@ async fn query_points_batch(
         None,
     );
     let timing = Instant::now();
-    let hw_measurement_acc = request_hw_counter.get_counter();
 
     let mut all_usages: InferenceUsage = InferenceUsage::default();
 
@@ -164,25 +173,34 @@ async fn query_points_batch(
 
         let res = dispatcher
             .toc(&auth, &pass)
-            .query_batch(
+            .query_batch_with_error_mode(
                 &collection.collection_name,
                 batch,
                 params.consistency,
+                routing_token,
                 auth,
                 params.timeout(),
-                hw_measurement_acc,
+                error_mode,
             )
             .await?
             .into_iter()
-            .map(|response| QueryResponse {
-                points: response
-                    .into_iter()
-                    .map(api::rest::ScoredPoint::from)
-                    .collect_vec(),
+            .map(|response| match response {
+                Ok(points) => QueryResponse {
+                    points: points
+                        .into_iter()
+                        .map(api::rest::ScoredPoint::from)
+                        .collect_vec(),
+                    error: None,
+                },
+                Err(err) => QueryResponse {
+                    points: vec![],
+                    error: Some(api::rest::QueryBatchError::from(err)),
+                },
             })
             .collect_vec();
         Ok(res)
     }
+    .measured(request_hw_counter.get_counter())
     .await;
 
     helpers::process_response_with_inference_usage(
@@ -194,6 +212,7 @@ async fn query_points_batch(
 }
 
 #[post("/collections/{collection_name}/points/query/groups")]
+#[allow(clippy::too_many_arguments)]
 async fn query_points_groups(
     dispatcher: web::Data<Dispatcher>,
     collection: Path<CollectionPath>,
@@ -201,6 +220,7 @@ async fn query_points_groups(
     params: Query<ReadParams>,
     service_config: web::Data<ServiceConfig>,
     ActixAuth(auth): ActixAuth,
+    ActixRoutingToken(routing_token): ActixRoutingToken,
     api_keys: InferenceApiKeys,
 ) -> impl Responder {
     let QueryGroupsRequest {
@@ -215,7 +235,6 @@ async fn query_points_groups(
         None,
     );
     let timing = Instant::now();
-    let hw_measurement_acc = request_hw_counter.get_counter();
     let mut inference_usage = InferenceUsage::default();
 
     let inference_params = InferenceParams::new(api_keys, params.timeout());
@@ -244,14 +263,15 @@ async fn query_points_groups(
             &collection.collection_name,
             request,
             params.consistency,
+            routing_token,
             shard_selection,
             auth,
             params.timeout(),
-            hw_measurement_acc,
         )
         .await?;
         Ok(query_result)
     }
+    .measured(request_hw_counter.get_counter())
     .await;
 
     helpers::process_response_with_inference_usage(

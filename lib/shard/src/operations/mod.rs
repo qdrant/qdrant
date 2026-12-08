@@ -1,3 +1,4 @@
+pub mod affected_points;
 pub mod operation_name;
 pub mod optimization;
 pub mod payload_ops;
@@ -20,7 +21,10 @@ pub use self::vector_name_ops::{
 use crate::PeerId;
 use crate::operations::point_ops::PointOperations;
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, EnumDiscriminants, Hash)]
+/// `Debug` is implemented by hand and prints only [`CollectionUpdateOperations::log_summary`],
+/// so formatting an operation with `{:?}` never writes point payloads, vectors or filter values
+/// to logs. Serialize the operation (e.g. with `serde_json`) to see its full contents.
+#[derive(Clone, PartialEq, Deserialize, Serialize, EnumDiscriminants, Hash)]
 #[strum_discriminants(derive(EnumIter))]
 #[serde(untagged, rename_all = "snake_case")]
 pub enum CollectionUpdateOperations {
@@ -61,6 +65,53 @@ impl CollectionUpdateOperations {
         }
     }
 
+    /// Whether applying this operation grows what the node holds, which is what
+    /// [`crate::quota`] caps.
+    ///
+    /// Only deleting whole points is excluded, and it has to be: it is the one
+    /// way out of a node that has hit its limit. Deleting a vector or a payload
+    /// key is not — copy-on-write rewrites the point to drop a field, so it
+    /// grows storage before anything is reclaimed.
+    ///
+    /// Shard-transfer syncs are excluded as well: a transfer is sized up once
+    /// before it starts, and refusing its batches partway would abandon work
+    /// that is nearly done, only for the whole transfer to be retried from the
+    /// beginning.
+    pub fn consumes_quota(&self) -> bool {
+        match self {
+            Self::PointOperation(op) => match op {
+                PointOperations::UpsertPoints(_)
+                | PointOperations::UpsertPointsConditional(_)
+                | PointOperations::UpsertPointsRaw(_) => true,
+                PointOperations::DeletePoints { .. } | PointOperations::DeletePointsByFilter(_) => {
+                    false
+                }
+                PointOperations::SyncPoints(_) | PointOperations::SyncPointsRaw(_) => false,
+            },
+            Self::VectorOperation(op) => match op {
+                vector_ops::VectorOperations::UpdateVectors(_) => true,
+                // With CoW all modifications to points create more load.
+                vector_ops::VectorOperations::DeleteVectors(..)
+                | vector_ops::VectorOperations::DeleteVectorsByFilter(..) => true,
+            },
+            Self::PayloadOperation(op) => match op {
+                payload_ops::PayloadOps::SetPayload(_)
+                | payload_ops::PayloadOps::OverwritePayload(_) => true,
+                // With CoW all modifications to points create more load.
+                payload_ops::PayloadOps::DeletePayload(_)
+                | payload_ops::PayloadOps::ClearPayload { .. }
+                | payload_ops::PayloadOps::ClearPayloadByFilter(_) => true,
+            },
+            // Both arrive already committed through consensus, on a path that
+            // does not go past a quota check — they are gated before the
+            // proposal instead, so that a peer cannot refuse what the cluster
+            // has already agreed to.
+            Self::FieldIndexOperation(_) | Self::VectorNameOperation(_) => false,
+            #[cfg(feature = "staging")]
+            Self::StagingOperation(_) => false,
+        }
+    }
+
     /// List point IDs that can be created during the operation.
     /// Do not list IDs that are deleted or modified.
     pub fn upsert_point_ids(&self) -> Option<Vec<PointIdType>> {
@@ -71,6 +122,12 @@ impl CollectionUpdateOperations {
                 PointOperations::DeletePoints { .. } => None,
                 PointOperations::DeletePointsByFilter(_) => None,
                 PointOperations::SyncPoints(op) => {
+                    Some(op.points.iter().map(|point| point.id).collect())
+                }
+                PointOperations::UpsertPointsRaw(points) => {
+                    Some(points.iter().map(|point| point.id).collect())
+                }
+                PointOperations::SyncPointsRaw(op) => {
                     Some(op.points.iter().map(|point| point.id).collect())
                 }
             },
@@ -379,11 +436,32 @@ mod tests {
                 points: Vec::new(),
             });
 
+            // Use a non-empty raw point, with a payload blob, so both byte-blob paths
+            // are actually exercised
+            let raw_point = PointStructRawPersisted {
+                id: 1.into(),
+                vectors: vec![("dense".to_string(), vec![0, 1, 2, 3, 255])].into(),
+                payload: None,
+                payload_raw: Some(segment::types::RawPayload::from_storage_bytes(
+                    br#"{"city":"Berlin"}"#.to_vec(),
+                )),
+            };
+
+            let upsert_raw = Self::UpsertPointsRaw(vec![raw_point.clone()]);
+
+            let sync_raw = Self::SyncPointsRaw(PointSyncRawOperation {
+                from_id: Some(1.into()),
+                to_id: None,
+                points: vec![raw_point],
+            });
+
             prop_oneof![
                 Just(upsert),
                 Just(delete),
                 Just(delete_by_filter),
                 Just(sync),
+                Just(upsert_raw),
+                Just(sync_raw),
             ]
             .boxed()
         }
@@ -568,5 +646,73 @@ mod tests {
         let deserialized: CollectionUpdateOperations = raw.deserialize().unwrap();
 
         assert_eq!(operation, deserialized);
+    }
+    /// New operations can carry payloads nested up to `MAX_NEW_PAYLOAD_NESTING_DEPTH` levels deep.
+    /// WAL records with such payloads must be readable, for every operation that carries one.
+    #[test]
+    fn test_wal_roundtrip_deepest_new_payload() {
+        use segment::json_path::MAX_NEW_PAYLOAD_NESTING_DEPTH;
+
+        use crate::wal::WalRawRecord;
+
+        let mut payload = serde_json::Map::new();
+        for _ in 1..MAX_NEW_PAYLOAD_NESTING_DEPTH {
+            let mut outer = serde_json::Map::new();
+            outer.insert("a".to_string(), serde_json::Value::Object(payload));
+            payload = outer;
+        }
+        let payload = Payload(payload);
+
+        let set_payload_op = || SetPayloadOp {
+            payload: payload.clone(),
+            points: Some(vec![1.into()]),
+            filter: None,
+            key: None,
+        };
+        let points_list = || {
+            PointInsertOperationsInternal::PointsList(vec![PointStructPersisted {
+                id: 1.into(),
+                vector: VectorStructPersisted::Single(vec![1.0]),
+                payload: Some(payload.clone()),
+            }])
+        };
+
+        let operations = [
+            CollectionUpdateOperations::PayloadOperation(PayloadOps::SetPayload(set_payload_op())),
+            CollectionUpdateOperations::PayloadOperation(PayloadOps::OverwritePayload(
+                set_payload_op(),
+            )),
+            CollectionUpdateOperations::PointOperation(
+                PointOperations::UpsertPoints(points_list()),
+            ),
+            CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+                PointInsertOperationsInternal::PointsBatch(BatchPersisted {
+                    ids: vec![1.into()],
+                    vectors: BatchVectorStructPersisted::Single(vec![vec![1.0]]),
+                    payloads: Some(vec![Some(payload.clone())]),
+                }),
+            )),
+            CollectionUpdateOperations::PointOperation(PointOperations::UpsertPointsConditional(
+                ConditionalInsertOperationInternal {
+                    points_op: points_list(),
+                    condition: Filter::new_must(Condition::HasId(HasIdCondition::from(
+                        [PointIdType::from(1)]
+                            .into_iter()
+                            .collect::<ahash::AHashSet<_>>(),
+                    ))),
+                    update_mode: Some(UpdateMode::Upsert),
+                },
+            )),
+        ];
+
+        for operation in operations {
+            let record = OperationWithClockTag {
+                operation,
+                clock_tag: Some(ClockTag::new(1, 2, 3)),
+            };
+            let raw = WalRawRecord::new(&record).unwrap();
+            let deserialized: OperationWithClockTag = raw.deserialize().unwrap();
+            assert_eq!(record, deserialized);
+        }
     }
 }

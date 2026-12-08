@@ -12,6 +12,7 @@ N_PEERS = 3
 N_SHARDS = 1
 N_REPLICAS = 3
 COLLECTION_NAME = "test_collection"
+PAYLOAD_INDEX_CONFIG_FILE = "snapshot/files/payload_index/config.json"
 
 def create_snapshot(peer_api_uri):
     r = requests.post(f"{peer_api_uri}/collections/{COLLECTION_NAME}/snapshots")
@@ -41,7 +42,7 @@ def fail_to_recover_snapshot(peer_api_uri, snapshot_url):
     r = requests.put(f"{peer_api_uri}/collections/{COLLECTION_NAME}/snapshots/recover",
                      json={"location": snapshot_url})
     assert r.status_code == 500
-    assert "Failed to read segment state" in r.json()["status"]["error"]
+    assert "Failed to deserialize" in r.json()["status"]["error"]
 
 
 def recover_shard(peer_api_uri, collection_name):
@@ -78,7 +79,11 @@ def recover_shard(peer_api_uri, collection_name):
                 "shard_id": shard_id
             }
         })
-    assert r.status_code == 200
+    # The cluster recovery loop may start the same transfer between the
+    # transfers-empty check and this call; treat that race as success.
+    if r.status_code == 400 and "already involved in transfer" in r.text:
+        return
+    assert r.status_code == 200, r.text
 
 def first_segment_name(peer_storage: str, collection_name: str) -> str:
     # get first segment name from storage
@@ -99,9 +104,11 @@ def corrupt_snapshot(snapshot_path: pathlib.Path, segment_name: str):
         extracted_segment_tar = os.path.join(temp_dir, segment_archive)
 
         if os.path.exists(extracted_segment_tar):
-            # Modify the segment tar to remove the `segment.json` file
+            # Corrupt the payload index config in the segment tar. Restoring a snapshot validates
+            # some segment files before swapping the shard in, but not this one, so the failure
+            # happens when loading the swapped-in shard
             corrupted_inner_tar = extracted_segment_tar + "-corrupted"
-            remove_file_from_tar(extracted_segment_tar, "snapshot/files/segment.json", corrupted_inner_tar)
+            corrupt_file_in_tar(extracted_segment_tar, PAYLOAD_INDEX_CONFIG_FILE, corrupted_inner_tar)
 
             # Replace the original inner segment tar with the corrupted one
             os.rename(corrupted_inner_tar, extracted_segment_tar)
@@ -117,19 +124,20 @@ def corrupt_shard_dir(shard_path: pathlib.Path):
     wal_path = shard_path / "wal"
     shutil.rmtree(wal_path)
 
-def remove_file_from_tar(original_tar, file_to_remove, new_tar):
-    file_to_remove = file_to_remove.replace(os.sep, "/")
+def corrupt_file_in_tar(original_tar, file_to_corrupt, new_tar):
+    file_to_corrupt = file_to_corrupt.replace(os.sep, "/")
 
     with tempfile.TemporaryDirectory() as temp_dir:
         # Extract the inner tar
         subprocess.run(["tar", "--extract", "--sparse", "--file", original_tar, "--directory", temp_dir], check=True)
 
-        # Remove the target file
-        file_path = os.path.join(temp_dir, file_to_remove)
+        # Overwrite the target file with invalid JSON
+        file_path = os.path.join(temp_dir, file_to_corrupt)
         if os.path.exists(file_path):
-            os.remove(file_path)
+            with open(file_path, "w") as f:
+                f.write("corrupted")
         else:
-            assert False, f"File {file_to_remove} not found in {original_tar}"
+            assert False, f"File {file_to_corrupt} not found in {original_tar}"
 
         # Repack the inner tar
         subprocess.run(["tar", "--create", "--sparse", "--file", new_tar, "-C", temp_dir, "."], check=True)
@@ -203,8 +211,7 @@ def test_corrupted_snapshot_recovery(tmp_path: pathlib.Path):
 
         # Initiate transfer from another peer to recover the shard.
         # This part checks that dummy shard can be recovered with shard transfer.
-        # If a transfer was already auto-initiated by the cluster recovery loop,
-        # skip the manual call — it would fail with 400 "already involved in transfer".
+        # recover_shard also tolerates a 400 if the recovery loop raced us.
         recover_shard(peer_api_uris[-1], collection_name=COLLECTION_NAME)
 
     # Assert storage does not contain initialized flag when transfer is started

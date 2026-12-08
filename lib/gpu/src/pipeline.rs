@@ -29,10 +29,22 @@ pub struct Pipeline {
     vk_pipeline: vk::Pipeline,
 }
 
+/// What a pipeline requires of the subgroups of its workgroups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Subgroups {
+    /// Whatever the device makes of a workgroup: its last subgroup may be partial.
+    #[default]
+    Any,
+    /// Every subgroup holds the subgroup size of invocations. The workgroup's x size must be
+    /// a multiple of it, and the device needs [`Device::has_full_subgroups`].
+    Full,
+}
+
 #[derive(Default)]
 pub struct PipelineBuilder {
     shader: Option<Arc<Shader>>,
     descriptor_set_layouts: HashMap<usize, Arc<DescriptorSetLayout>>,
+    subgroups: Subgroups,
 }
 
 // Mark `Pipeline` as a GPU resource that should be kept alive while it's in use by the GPU context.
@@ -54,6 +66,11 @@ impl PipelineBuilder {
         self
     }
 
+    pub fn with_subgroups(mut self, subgroups: Subgroups) -> Self {
+        self.subgroups = subgroups;
+        self
+    }
+
     pub fn build(&self, device: Arc<Device>) -> GpuResult<Arc<Pipeline>> {
         Ok(Arc::new(Pipeline::new(device, self)?))
     }
@@ -65,6 +82,17 @@ impl Pipeline {
     }
 
     pub(crate) fn new(device: Arc<Device>, builder: &PipelineBuilder) -> GpuResult<Self> {
+        // Before anything is created that an error would have to destroy
+        match builder.subgroups {
+            Subgroups::Any => {}
+            Subgroups::Full => {
+                if !device.has_full_subgroups() {
+                    return Err(GpuError::NotSupported(
+                        "Full subgroups are not supported".to_string(),
+                    ));
+                }
+            }
+        }
         let vk_descriptor_set_layouts = (0..builder.descriptor_set_layouts.len())
             .map(|descriptor_set_index| {
                 if let Some(descriptor_set_layouts) =
@@ -115,6 +143,13 @@ impl Pipeline {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader.vk_shader_module())
             .name(SHADER_ENTRY_POINT);
+        match builder.subgroups {
+            Subgroups::Any => {}
+            Subgroups::Full => {
+                vk_pipeline_shader_stage_create_info = vk_pipeline_shader_stage_create_info
+                    .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+        }
 
         // Append the subgroup size info to the shader stage create info if it's present.
         if let Some(subgroup_size_info) = &mut subgroup_size_create_info {

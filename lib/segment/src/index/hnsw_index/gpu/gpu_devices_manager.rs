@@ -37,6 +37,7 @@ impl GpuDevicesMaganer {
         wait_free: bool,
         parallel_indexes: usize,
     ) -> OperationResult<Self> {
+        super::set_gpu_builds_per_device(parallel_indexes);
         let instance = gpu::Instance::builder().build()?;
 
         // Device filter is case-insensitive and comma-separated.
@@ -87,13 +88,13 @@ impl GpuDevicesMaganer {
                             false,
                         ) {
                             Ok(device) => {
-                                log::info!("Initialized GPU device: {:?}", &physical_device.name);
+                                log::info!("Initialized GPU device: {:?}", physical_device.name);
                                 Some(Mutex::new(device))
                             }
                             Err(err) => {
                                 log::error!(
                                     "Failed to create GPU device: {:?}, error: {:?}",
-                                    &physical_device.name,
+                                    physical_device.name,
                                     err
                                 );
                                 None

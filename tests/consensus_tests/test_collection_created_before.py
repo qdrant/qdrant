@@ -15,7 +15,7 @@ def test_collection_before_peers_added(tmp_path: pathlib.Path):
     peer_api_uris = []
 
     (bootstrap_api_uri, bootstrap_uri) = start_first_peer(
-        peer_dirs[0], "peer_0_0.log")
+        peer_dirs[0], "peer_0_0.log", extra_env=LONGER_ELECTION_TIMEOUT_ENV)
     peer_api_uris.append(bootstrap_api_uri)
 
     # Wait for leader
@@ -35,7 +35,7 @@ def test_collection_before_peers_added(tmp_path: pathlib.Path):
     # Start other peers
     for i in range(1, len(peer_dirs)):
         peer_api_uris.append(start_peer(
-            peer_dirs[i], f"peer_0_{i}.log", bootstrap_uri))
+            peer_dirs[i], f"peer_0_{i}.log", bootstrap_uri, extra_env=LONGER_ELECTION_TIMEOUT_ENV))
 
     # Wait for cluster
     wait_for_uniform_cluster_status(peer_api_uris, leader)

@@ -6,6 +6,7 @@ pub mod gpu_level_builder;
 pub mod gpu_links;
 pub mod gpu_vector_storage;
 pub mod gpu_visited_flags;
+pub(crate) mod pipnn;
 pub mod shader_builder;
 
 #[cfg(test)]
@@ -50,6 +51,17 @@ pub fn set_gpu_groups_count(groups_count: Option<usize>) {
     }
 }
 
+/// How many builds may share one device, so a build takes its share of VRAM.
+static GPU_BUILDS_PER_DEVICE: AtomicUsize = AtomicUsize::new(1);
+
+pub(crate) fn set_gpu_builds_per_device(builds: usize) {
+    GPU_BUILDS_PER_DEVICE.store(builds, Ordering::Relaxed);
+}
+
+pub(crate) fn get_gpu_builds_per_device() -> usize {
+    GPU_BUILDS_PER_DEVICE.load(Ordering::Relaxed)
+}
+
 pub fn get_gpu_groups_count() -> usize {
     GPU_GROUPS_COUNT.load(Ordering::Relaxed)
 }
@@ -90,7 +102,6 @@ fn create_graph_layers_builder(
 #[cfg(test)]
 mod tests {
     use ahash::HashSet;
-    use common::counter::hardware_counter::HardwareCounterCell;
     use common::generic_consts::Random;
     use common::types::PointOffsetType;
     use rand::SeedableRng;
@@ -133,9 +144,7 @@ mod tests {
         let mut storage = new_volatile_dense_vector_storage(dim, Distance::Cosine);
         for idx in 0..num_vectors as PointOffsetType {
             let v = vector_holder.storage().get_vector::<Random>(idx);
-            storage
-                .insert_vector(idx, v.as_vec_ref(), &HardwareCounterCell::new())
-                .unwrap();
+            storage.insert_vector(idx, v.as_vec_ref()).unwrap();
         }
 
         // Build HNSW index
@@ -211,28 +220,28 @@ mod tests {
         let mut total_sames = 0;
         let total_top = top * test.search_vectors.len();
         for search_vector in &test.search_vectors {
-            let scorer = test.vector_holder.scorer(search_vector.clone());
+            let mut scorer = test.vector_holder.scorer(search_vector.clone());
 
             let search_result_gpu = graph
                 .search(
                     top,
                     ef,
                     SearchAlgorithm::Hnsw,
-                    scorer,
-                    None,
+                    &mut scorer,
+                    &graph.unfiltered_entry_point(),
                     &DEFAULT_STOPPED,
                 )
                 .unwrap();
 
-            let scorer = test.vector_holder.scorer(search_vector.clone());
+            let mut scorer = test.vector_holder.scorer(search_vector.clone());
 
             let search_result_cpu = ref_graph
                 .search(
                     top,
                     ef,
                     SearchAlgorithm::Hnsw,
-                    scorer,
-                    None,
+                    &mut scorer,
+                    &ref_graph.unfiltered_entry_point(),
                     &DEFAULT_STOPPED,
                 )
                 .unwrap();

@@ -14,12 +14,11 @@ use collection::operations::vector_params_builder::VectorParamsBuilder;
 use collection::optimizers_builder::OptimizersConfig;
 use collection::shards::local_shard::LocalShard;
 use collection::shards::shard_trait::{ShardOperation, WaitUntil};
+use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
-use common::counter::hardware_accumulator::HwMeasurementAcc;
 use common::save_on_disk::SaveOnDisk;
 use criterion::{Criterion, criterion_group, criterion_main};
-use ordered_float::OrderedFloat;
-use rand::rng;
+use rand::rngs::SmallRng;
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::vectors::{VectorStructInternal, only_default_vector};
 use segment::fixtures::payload_fixtures::random_vector;
@@ -31,9 +30,6 @@ use shard::search::CoreSearchRequestBatch;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Runtime;
 use tokio::sync::RwLock;
-
-#[cfg(not(target_os = "windows"))]
-mod prof;
 
 fn setup() -> (TempDir, LocalShard, Runtime) {
     let storage_dir = Builder::new().prefix("storage").tempdir().unwrap();
@@ -72,6 +68,7 @@ fn setup() -> (TempDir, LocalShard, Runtime) {
         strict_mode_config: Default::default(),
         uuid: None,
         metadata: None,
+        created_at: None,
     };
 
     let optimizers_config = collection_config.optimizer_config.clone();
@@ -101,19 +98,18 @@ fn setup() -> (TempDir, LocalShard, Runtime) {
     let rnd_batch = create_rnd_batch();
 
     handle
-        .block_on(shard.update(
-            rnd_batch.into(),
-            WaitUntil::Visible,
-            None,
-            HwMeasurementAcc::new(),
-        ))
+        .block_on(
+            shard
+                .update(rnd_batch.into(), WaitUntil::Visible, None)
+                .measured(AmbientContext::new()),
+        )
         .unwrap();
 
     (storage_dir, shard, runtime)
 }
 
 fn create_rnd_batch() -> CollectionUpdateOperations {
-    let mut rng = rng();
+    let mut rng = rand::make_rng::<SmallRng>();
     let num_points = 2000;
     let dim = 100;
     let mut points = Vec::with_capacity(num_points);
@@ -141,15 +137,7 @@ fn some_filters() -> Vec<Option<Filter>> {
             FieldCondition::new_match("a".parse().unwrap(), 3.into()),
         ))),
         Some(Filter::new_must(Condition::Field(
-            FieldCondition::new_range(
-                "a".parse().unwrap(),
-                Range {
-                    lt: None,
-                    gt: Some(OrderedFloat(-1.)),
-                    gte: None,
-                    lte: Some(OrderedFloat(100.0)),
-                },
-            ),
+            FieldCondition::new_range("a".parse().unwrap(), Range::from_bounds_float(-1.0..=100.0)),
         ))),
     ]
 }
@@ -168,7 +156,7 @@ fn batch_search_bench(c: &mut Criterion) {
         group.bench_function(format!("query-batch-{fid}"), |b| {
             b.iter(|| {
                 search_runtime.block_on(async {
-                    let mut rng = rng();
+                    let mut rng = rand::make_rng::<SmallRng>();
                     let mut searches = Vec::with_capacity(batch_size);
                     for _i in 0..batch_size {
                         let query = random_vector(&mut rng, 100);
@@ -186,9 +174,10 @@ fn batch_search_bench(c: &mut Criterion) {
                         searches.push(search_query);
                     }
 
-                    let hw_acc = HwMeasurementAcc::new();
+                    let ctx = AmbientContext::new();
                     let result = shard
-                        .query_batch(Arc::new(searches), &search_runtime_handle, None, hw_acc)
+                        .query_batch(Arc::new(searches), &search_runtime_handle, None)
+                        .measured(ctx)
                         .await
                         .unwrap();
                     assert!(!result.is_empty());
@@ -199,7 +188,7 @@ fn batch_search_bench(c: &mut Criterion) {
         group.bench_function(format!("search-batch-{fid}"), |b| {
             b.iter(|| {
                 search_runtime.block_on(async {
-                    let mut rng = rng();
+                    let mut rng = rand::make_rng::<SmallRng>();
                     let mut searches = Vec::with_capacity(batch_size);
                     for _i in 0..batch_size {
                         let query = random_vector(&mut rng, 100);
@@ -216,10 +205,11 @@ fn batch_search_bench(c: &mut Criterion) {
                         searches.push(search_query.into());
                     }
 
-                    let hw_acc = HwMeasurementAcc::new();
+                    let ctx = AmbientContext::new();
                     let search_query = CoreSearchRequestBatch { searches };
                     let result = shard
-                        .core_search(Arc::new(search_query), &search_runtime_handle, None, hw_acc)
+                        .core_search(Arc::new(search_query), &search_runtime_handle, None)
+                        .measured(ctx)
                         .await
                         .unwrap();
                     assert!(!result.is_empty());
@@ -248,7 +238,7 @@ fn batch_rrf_query_bench(c: &mut Criterion) {
         group.bench_function(format!("hybrid-query-batch-{fid}"), |b| {
             b.iter(|| {
                 search_runtime.block_on(async {
-                    let mut rng = rng();
+                    let mut rng = rand::make_rng::<SmallRng>();
                     let mut searches = Vec::with_capacity(batch_size);
                     for _i in 0..batch_size {
                         let query1 = random_vector(&mut rng, 100);
@@ -287,9 +277,10 @@ fn batch_rrf_query_bench(c: &mut Criterion) {
                         searches.push(search_query);
                     }
 
-                    let hw_acc = HwMeasurementAcc::new();
+                    let ctx = AmbientContext::new();
                     let result = shard
-                        .query_batch(Arc::new(searches), &search_runtime_handle, None, hw_acc)
+                        .query_batch(Arc::new(searches), &search_runtime_handle, None)
+                        .measured(ctx)
                         .await
                         .unwrap();
                     assert!(!result.is_empty());
@@ -318,7 +309,7 @@ fn batch_rescore_bench(c: &mut Criterion) {
         group.bench_function(format!("rescore-query-batch-{fid}"), |b| {
             b.iter(|| {
                 search_runtime.block_on(async {
-                    let mut rng = rng();
+                    let mut rng = rand::make_rng::<SmallRng>();
                     let mut searches = Vec::with_capacity(batch_size);
                     for _i in 0..batch_size {
                         let query1 = random_vector(&mut rng, 100);
@@ -344,9 +335,10 @@ fn batch_rescore_bench(c: &mut Criterion) {
                         searches.push(search_query);
                     }
 
-                    let hw_acc = HwMeasurementAcc::new();
+                    let ctx = AmbientContext::new();
                     let result = shard
-                        .query_batch(Arc::new(searches), &search_runtime_handle, None, hw_acc)
+                        .query_batch(Arc::new(searches), &search_runtime_handle, None)
+                        .measured(ctx)
                         .await
                         .unwrap();
                     assert!(!result.is_empty());

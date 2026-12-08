@@ -228,7 +228,9 @@ const fn default_avg_len() -> NotNan<f64> {
 pub struct TextPreprocessingConfig {
     /// Defines which language to use for text preprocessing.
     /// This parameter is used to construct default stopwords filter and stemmer.
-    /// To disable language-specific processing, set this to `"language": "none"`.
+    /// To disable language-specific processing, set `stemmer` to `{"type": "none"}`
+    /// and configure an empty stopword set. The legacy `"language": "none"` hack is
+    /// deprecated and may be rejected in a future release.
     /// If not specified, English is assumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -552,6 +554,18 @@ pub struct Rrf {
     pub weights: Option<Vec<f32>>,
 }
 
+/// Parameters for Distribution-Based Score Fusion
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct Dbsf {
+    /// Weights for each prefetch source. Normalized scores of each prefetch are multiplied by its weight
+    /// before being summed. Higher weight gives more influence on the final ranking.
+    /// If not specified, all prefetches are weighted equally.
+    /// The number of weights should match the number of prefetches. Weights must be non-negative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<f32>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum VectorInput {
@@ -577,6 +591,7 @@ pub struct QueryRequestInternal {
     pub query: Option<QueryInterface>,
 
     /// Define which vector name to use for querying. If missing, the default vector is used.
+    /// For a `text` query, the payload field whose text index to search.
     pub using: Option<VectorNameBuf>,
 
     /// Filter conditions - return only those points that satisfy the specified conditions.
@@ -622,11 +637,62 @@ pub struct QueryRequest {
 pub struct QueryRequestBatch {
     #[validate(nested)]
     pub searches: Vec<QueryRequest>,
+    /// What to do if one of the queries in the batch fails.
+    /// Default: `fail_batch`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<BatchErrorMode>,
+}
+
+/// Defines how an error in one of the queries of a batch affects the whole batch
+///
+/// * `fail_batch` - default, an error in any query fails the whole batch request
+/// * `fail_query` - an error caused by a query itself (e.g. a referenced point is not found)
+///   fails only that query. Its result is returned with empty `points` and the `error` field set,
+///   other queries are executed normally.
+///   Errors not related to a specific query (e.g. timeout, unavailable shards, strict mode)
+///   still fail the whole batch.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchErrorMode {
+    #[default]
+    FailBatch,
+    FailQuery,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct QueryResponse {
     pub points: Vec<ScoredPoint>,
+    /// Error of this query, if it failed.
+    /// Only set in batch responses requested with `on_error: fail_query`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<QueryBatchError>,
+}
+
+/// Error of a single query in a batch
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct QueryBatchError {
+    /// Category of the error
+    pub code: QueryBatchErrorCode,
+    /// Human-readable description of the error
+    pub message: String,
+    /// ID of the point which was not found, if `code` is `point_not_found`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_id: Option<PointIdType>,
+}
+
+/// Category of an error of a single query in a batch
+///
+/// * `point_not_found` - a point referenced by the query (e.g. as a recommend example) does not exist
+/// * `not_found` - some other object referenced by the query does not exist
+/// * `bad_request` - the query is invalid
+/// * `other` - any other error
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryBatchErrorCode {
+    PointNotFound,
+    NotFound,
+    BadRequest,
+    Other,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -661,6 +727,9 @@ pub enum Query {
     /// Apply reciprocal rank fusion to multiple prefetches
     Rrf(RrfQuery),
 
+    /// Apply distribution-based score fusion to multiple prefetches
+    Dbsf(DbsfQuery),
+
     /// Score boosting via an arbitrary formula
     Formula(FormulaQuery),
 
@@ -669,6 +738,9 @@ pub enum Query {
 
     /// Use feedback from an oracle to improve the results
     RelevanceFeedback(RelevanceFeedbackQuery),
+
+    /// Rank by BM25 over the text index of the payload field named by `using`.
+    Text(TextQuery),
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
@@ -712,6 +784,80 @@ pub struct OrderByQuery {
     pub order_by: OrderByInterface,
 }
 
+/// Rank by BM25 over the text index of the payload field named by `using`, which must have
+/// `scoring` set. A point scores when it holds any of the query's terms: required or excluded
+/// terms belong in the request's `filter`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct TextQuery {
+    #[validate(nested)]
+    pub text: TextInterface,
+}
+
+/// The text to search for, or the text with scorer parameters.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[serde(expecting = "Expected a string, or an object with a query and optional scorer parameters")]
+pub enum TextInterface {
+    Query(String),
+    Struct(TextQueryInput),
+}
+
+impl Validate for TextInterface {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        match self {
+            TextInterface::Query(_) => Ok(()),
+            TextInterface::Struct(input) => input.validate(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct TextQueryInput {
+    /// Text to search for, tokenized by the field's text index.
+    pub query: String,
+    /// Parameters of the scorer, keyed by its name. They must match the `scoring` type of the
+    /// field's text index. If absent, the scorer runs with its defaults.
+    #[validate(nested)]
+    pub scoring: Option<TextQueryScoring>,
+}
+
+/// Parameters of one scorer, keyed by its name.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[serde(expecting = "Expected parameters of one scorer, keyed by its name, such as bm25")]
+pub enum TextQueryScoring {
+    Bm25(Bm25Scoring),
+}
+
+impl Validate for TextQueryScoring {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        match self {
+            TextQueryScoring::Bm25(scoring) => scoring.validate(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct Bm25Scoring {
+    /// BM25 parameters, for a field scored with BM25.
+    #[validate(nested)]
+    pub bm25: Bm25Params,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct Bm25Params {
+    /// Term frequency saturation. Default is 1.2.
+    #[validate(range(min = 0.0))]
+    pub k: Option<f32>,
+    /// Document length normalization, from 0 (none) to 1 (full). Default is 0.75.
+    #[validate(range(min = 0.0, max = 1.0))]
+    pub b: Option<f32>,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "snake_case")]
 pub struct FusionQuery {
@@ -724,6 +870,13 @@ pub struct FusionQuery {
 pub struct RrfQuery {
     #[validate(nested)]
     pub rrf: Rrf,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct DbsfQuery {
+    #[validate(nested)]
+    pub dbsf: Dbsf,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -783,6 +936,7 @@ pub struct Prefetch {
     pub query: Option<QueryInterface>,
 
     /// Define which vector name to use for querying. If missing, the default vector is used.
+    /// For a `text` query, the payload field whose text index to search.
     pub using: Option<VectorNameBuf>,
 
     /// Filter conditions - return only those points that satisfy the specified conditions.
@@ -935,6 +1089,8 @@ pub enum Expression {
     DatetimeKey(DatetimeKeyExpression),
     Mult(MultExpression),
     Sum(SumExpression),
+    Max(MaxExpression),
+    Min(MinExpression),
     Neg(NegExpression),
     Abs(AbsExpression),
     Div(DivExpression),
@@ -943,6 +1099,7 @@ pub enum Expression {
     Exp(ExpExpression),
     Log10(Log10Expression),
     Ln(LnExpression),
+    Acosh(AcoshExpression),
     LinDecay(LinDecayExpression),
     ExpDecay(ExpDecayExpression),
     GaussDecay(GaussDecayExpression),
@@ -957,7 +1114,7 @@ pub struct GeoDistance {
 pub struct GeoDistanceParams {
     /// The origin geo point to measure from
     pub origin: GeoPoint,
-    /// Payload field with the destination geo point
+    /// Payload field with the destination geo point. If the field holds several geo points, the distance to the nearest one is used
     pub to: JsonPath,
 }
 
@@ -981,6 +1138,20 @@ pub struct MultExpression {
 pub struct SumExpression {
     #[validate(nested)]
     pub sum: Vec<Expression>,
+}
+
+/// Largest of the given expressions. Requires at least one operand.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+pub struct MaxExpression {
+    #[validate(nested)]
+    pub max: Vec<Expression>,
+}
+
+/// Smallest of the given expressions. Requires at least one operand.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+pub struct MinExpression {
+    #[validate(nested)]
+    pub min: Vec<Expression>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
@@ -1045,6 +1216,12 @@ pub struct Log10Expression {
 pub struct LnExpression {
     #[validate(nested)]
     pub ln: Box<Expression>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+pub struct AcoshExpression {
+    #[validate(nested)]
+    pub acosh: Box<Expression>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
@@ -1250,6 +1427,7 @@ pub struct QueryGroupsRequestInternal {
     pub query: Option<QueryInterface>,
 
     /// Define which vector name to use for querying. If missing, the default vector is used.
+    /// For a `text` query, the payload field whose text index to search.
     pub using: Option<VectorNameBuf>,
 
     /// Filter conditions - return only those points that satisfy the specified conditions.
