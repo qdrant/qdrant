@@ -296,7 +296,7 @@ impl Validate for Expression {
 /// clones of two query vectors, so an uncapped list amplifies a small request
 /// into a quadratic memory spike. Real-world feedback is human-labeled and
 /// stays in the tens, so this leaves generous headroom.
-/// Mirrors `RelevanceFeedbackInput.feedback` validation in the gRPC API.
+/// The gRPC API applies the same limit to `RelevanceFeedbackInput.feedback` in `build.rs`.
 pub const MAX_FEEDBACK_ITEMS: usize = 100;
 
 /// Struct level validation for `FeedbackInput`
