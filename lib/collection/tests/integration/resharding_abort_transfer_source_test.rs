@@ -109,27 +109,13 @@ async fn test_abort_resharding_down_cleans_transfer_target_when_transfer_ends(
         .unwrap();
     wait_for_total(&collection, POINTS).await;
 
-    // Transfer brings the copies back
-    let receiver = replica_set(&collection, RECEIVER).await;
-    receiver
-        .update_local(
-            OperationWithClockTag::from(upsert_all()),
-            WaitUntil::Segment,
-            None,
-            true,
-        )
-        .measured(AmbientContext::new())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(count(&collection, RECEIVER).await, POINTS);
+    bring_copies_back(&collection).await;
 
     shard_holder
         .read()
         .await
         .retry_scale_down_cleanup(Some(&transfer))
-        .await
-        .unwrap();
+        .await;
     shard_holder
         .read()
         .await
@@ -144,8 +130,39 @@ async fn test_abort_resharding_down_cleans_transfer_target_when_transfer_ends(
         );
         let shard_holder = shard_holder.read().await;
         shard_holder.register_finish_transfer(&other.key()).unwrap();
-        shard_holder.retry_scale_down_cleanup(None).await.unwrap();
+        shard_holder.retry_scale_down_cleanup(None).await;
     }
+    wait_for_total(&collection, POINTS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleans_transfer_target_after_snapshot_apply() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    let transfer = ShardTransfer {
+        shard_id: RECEIVER,
+        to_shard_id: None,
+        from: 1,
+        to: 0,
+        sync: true,
+        method: Some(ShardTransferMethod::WalDelta),
+        filter: None,
+    };
+    collection
+        .shards_holder()
+        .read()
+        .await
+        .register_start_shard_transfer(transfer)
+        .unwrap();
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    bring_copies_back(&collection).await;
+
+    // Raft snapshot from a cluster where the transfer has ended
+    let mut state = collection.state().await;
+    state.transfers.clear();
+    collection.apply_state(state, 0, |_| {}).await.unwrap();
     wait_for_total(&collection, POINTS).await;
 }
 
@@ -193,6 +210,23 @@ async fn resharding_down_with_copies() -> (TempDir, Collection, ReshardKey) {
     assert_eq!(count(&collection, RECEIVER).await, POINTS);
 
     (dir, collection, key)
+}
+
+/// An incoming transfer writes the copies into the receiver again
+async fn bring_copies_back(collection: &Collection) {
+    replica_set(collection, RECEIVER)
+        .await
+        .update_local(
+            OperationWithClockTag::from(upsert_all()),
+            WaitUntil::Segment,
+            None,
+            true,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count(collection, RECEIVER).await, POINTS);
 }
 
 fn upsert_all() -> CollectionUpdateOperations {

@@ -6,14 +6,24 @@ use std::time::{Duration, Instant};
 use collection::collection::Collection;
 use collection::config::ShardingMethod;
 use collection::operations::cluster_ops::ReshardingDirection;
+use collection::operations::point_ops::{
+    BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal, PointOperations,
+};
+use collection::operations::types::CountRequestInternal;
+use collection::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use collection::optimizers_builder::OptimizersConfig;
 use collection::shards::channel_service::ChannelService;
+use collection::shards::replica_set::ShardReplicaSet;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::resharding::ReshardKey;
+use collection::shards::shard_trait::WaitUntil;
 use collection::shards::transfer::{ShardTransfer, ShardTransferMethod};
+use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::load_concurrency::LoadConcurrencyConfig;
 use common::mmap;
+use common::types::DeferredBehavior;
+use segment::types::{CustomIdCheckerCondition as _, PointIdType};
 use tempfile::{Builder, TempDir};
 
 use super::TableOfContent;
@@ -22,6 +32,7 @@ use crate::content_manager::collection_meta_ops::{
     CollectionMetaOperations, CreateCollection, CreateCollectionOperation,
 };
 use crate::content_manager::consensus::operation_sender::OperationSender;
+use crate::content_manager::consensus_state_machine::Action;
 use crate::content_manager::errors::StorageError;
 use crate::dispatcher::Dispatcher;
 use crate::rbac::{Access, AccessRequirements, Auth};
@@ -427,6 +438,124 @@ fn snapshot_state_failure_keeps_published_collection() {
         original_state
     );
     assert!(toc.get_collection_path("existing").exists());
+}
+
+const CLEANUP_POINTS: u64 = 100;
+
+#[test]
+fn ending_resharding_retries_pending_scale_down_cleanup() {
+    let (_storage_dir, toc) = new_toc();
+    create_collection_with_shards(&toc, "test", 2);
+    let collection = get_collection(&toc, "test");
+    let key = ReshardKey {
+        uuid: uuid::Uuid::nil(),
+        direction: ReshardingDirection::Down,
+        peer_id: toc.this_peer_id,
+        shard_id: 1,
+        shard_key: None,
+    };
+    let incoming = incoming_transfer(&toc);
+
+    let receiver = toc.general_runtime.block_on(async {
+        let shard_holder = collection.shards_holder();
+        let mut holder = shard_holder.write().await;
+        holder
+            .start_resharding_unchecked(key.clone(), None)
+            .await
+            .unwrap();
+        // The cleanup marks shard 0, a transfer into it is running
+        holder
+            .register_start_shard_transfer(incoming.clone())
+            .unwrap();
+        holder.scale_down_cleanup_points(&key).await.unwrap();
+        holder.register_finish_transfer(&incoming.key()).unwrap();
+        holder.get_shard(0).unwrap().clone()
+    });
+
+    // The transfer brought copies of shard 1's points into shard 0
+    plant_points(&toc, &receiver);
+
+    toc.apply_action_sync(Action::SetReshardingState {
+        collection: "test".to_string(),
+        state: None,
+    })
+    .unwrap();
+    assert_eq!(
+        count_points(&toc, &receiver),
+        points_in_ring(&toc, &collection, 0),
+        "shard 0 must keep exactly its own points once resharding ends",
+    );
+}
+
+fn incoming_transfer(toc: &TableOfContent) -> ShardTransfer {
+    ShardTransfer {
+        shard_id: 0,
+        to_shard_id: None,
+        from: REMOVED_PEER_ID,
+        to: toc.this_peer_id,
+        sync: true,
+        method: Some(ShardTransferMethod::WalDelta),
+        filter: None,
+    }
+}
+
+/// Writes all points into the replica, about half of them belong to the other shard
+fn plant_points(toc: &TableOfContent, replica: &ShardReplicaSet) {
+    let batch = BatchPersisted {
+        ids: (0..CLEANUP_POINTS).map(u64::into).collect(),
+        vectors: BatchVectorStructPersisted::Single(vec![vec![1.0; 4]; CLEANUP_POINTS as usize]),
+        payloads: None,
+    };
+    let upsert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::from(batch),
+    ));
+    toc.general_runtime
+        .block_on(
+            replica
+                .update_local(
+                    OperationWithClockTag::from(upsert),
+                    WaitUntil::Segment,
+                    None,
+                    true,
+                )
+                .measured(AmbientContext::new()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(count_points(toc, replica), CLEANUP_POINTS as usize);
+}
+
+fn count_points(toc: &TableOfContent, replica: &ShardReplicaSet) -> usize {
+    let request = CountRequestInternal {
+        filter: None,
+        exact: true,
+    };
+    toc.general_runtime
+        .block_on(
+            replica
+                .count_local(Arc::new(request), None, DeferredBehavior::WithDeferred)
+                .measured(AmbientContext::new()),
+        )
+        .unwrap()
+        .unwrap()
+        .count
+}
+
+/// Number of planted points the ring routes to `shard_id`
+fn points_in_ring(toc: &TableOfContent, collection: &Collection, shard_id: u32) -> usize {
+    let ring = toc.general_runtime.block_on(async {
+        collection
+            .shards_holder()
+            .read()
+            .await
+            .hash_ring_filter(shard_id)
+            .unwrap()
+    });
+    let in_ring = (0..CLEANUP_POINTS)
+        .filter(|&id| ring.check(PointIdType::from(id)))
+        .count();
+    assert!(0 < in_ring && in_ring < CLEANUP_POINTS as usize);
+    in_ring
 }
 
 // block_on polls snapshot application on the calling thread. Keep the failure local

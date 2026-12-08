@@ -464,6 +464,8 @@ impl ShardHolder {
 
     /// Scale-down resharding only. Delete points that were transferred from target
     /// shard during scale-down resharding.
+    ///
+    /// Logs failures and marks the shard for a retry, so an abort never stops halfway.
     pub async fn scale_down_cleanup_points(
         &self,
         resharding_key: &ReshardKey,
@@ -484,15 +486,23 @@ impl ShardHolder {
             }
 
             // Remove any points that might have been transferred from target shard
-            self.delete_points_outside_ring(id, shard, WaitUntil::Wal)
-                .await?;
+            let cleaned = match self
+                .delete_points_outside_ring(id, shard, WaitUntil::Wal)
+                .await
+            {
+                Ok(()) => true,
+                Err(err) => {
+                    log::error!("Failed scale-down cleanup of shard {id}, retrying later: {err}");
+                    false
+                }
+            };
 
             // An incoming transfer may bring copies back
             let this_peer_id = shard.this_peer_id();
             let incoming = self.get_transfers(|transfer| {
                 transfer.to == this_peer_id && is_plain_transfer_into(transfer, id)
             });
-            if !incoming.is_empty() {
+            if !cleaned || !incoming.is_empty() {
                 self.pending_scale_down_cleanup.lock().insert(id);
             }
         }
@@ -501,12 +511,10 @@ impl ShardHolder {
     }
 
     /// Clean marked replicas that no transfer or resharding of their key can bring copies into.
+    /// Logs failures and keeps their marks for the next retry.
     ///
     /// `ending` is a transfer that is ending but still registered. Call before promoting its target.
-    pub async fn retry_scale_down_cleanup(
-        &self,
-        ending: Option<&ShardTransfer>,
-    ) -> CollectionResult<()> {
+    pub async fn retry_scale_down_cleanup(&self, ending: Option<&ShardTransfer>) {
         let pending: Vec<ShardId> = self
             .pending_scale_down_cleanup
             .lock()
@@ -537,12 +545,16 @@ impl ShardHolder {
                 continue;
             }
 
-            self.delete_points_outside_ring(id, shard, WaitUntil::Segment)
-                .await?;
-            self.pending_scale_down_cleanup.lock().remove(&id);
+            match self
+                .delete_points_outside_ring(id, shard, WaitUntil::Segment)
+                .await
+            {
+                Ok(()) => {
+                    self.pending_scale_down_cleanup.lock().remove(&id);
+                }
+                Err(err) => log::error!("Failed scale-down cleanup of shard {id}: {err}"),
+            }
         }
-
-        Ok(())
     }
 
     async fn delete_points_outside_ring(

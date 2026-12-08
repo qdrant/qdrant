@@ -406,6 +406,15 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
+                // A running resharding of the key blocked the retry until now
+                if state.is_none() {
+                    shard_holder
+                        .read()
+                        .await
+                        .retry_scale_down_cleanup(None)
+                        .await;
+                }
+
                 Ok(())
             }
 
@@ -439,7 +448,7 @@ impl TableOfContent {
                     .read()
                     .await
                     .retry_scale_down_cleanup(Some(transfer))
-                    .await?;
+                    .await;
 
                 Ok(())
             }
