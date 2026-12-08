@@ -74,7 +74,7 @@ memchr = { workspace = true }
 memmap2 = { workspace = true }
 schemars = { workspace = true }
 log = { workspace = true }
-geo = { version = "0.33.1", default-features = false }
+geo = { version = "0.34.0", default-features = false }
 geohash = "0.13.2"
 num-traits = { workspace = true }
 num-derive = "0.5.1"
