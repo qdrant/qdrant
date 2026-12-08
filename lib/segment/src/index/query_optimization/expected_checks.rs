@@ -18,6 +18,13 @@ const COLD_POSTING_TO_BATCHED_CHECKS_RATIO: usize = 64;
 /// Same, for an index held in RAM (cached or pinned).
 const RAM_POSTING_TO_BATCHED_CHECKS_RATIO: usize = 4;
 
+/// Batched checks worth one serial check when checks read cold storage (`memory: cold`).
+///
+/// A serial check waits for its own disk round trip, while a batch keeps up to 16 reads in
+/// flight (the io_uring queue length), so each of its checks costs about that share of a
+/// round trip.
+pub const COLD_SERIAL_TO_BATCHED_CHECKS_RATIO: usize = 16;
+
 impl ExpectedChecks {
     /// Whether a posting list of `posting_len` points is worth reading up front instead
     /// of checking points through an index that is cold (`memory: cold`) or not.

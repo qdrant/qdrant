@@ -1,0 +1,85 @@
+//! The read planner on per-element indexes held cold (`memory: cold`).
+
+use super::*;
+
+/// A rare value whose elements cluster on few points, like a label in the frames of a few
+/// videos. Converting its element count to points assumes the elements spread randomly,
+/// so the estimate is far above the true count. In RAM the planner then streams, which is
+/// cheap enough. On a cold index every streamed check is a disk round trip, while the index
+/// reads one short posting list, so the planner must take the index.
+#[test]
+fn cold_nested_index_prefers_index_over_serial_checks() {
+    let _scope = ambient::test_guard();
+    let num_points = 400u64;
+    let num_offers = 50;
+    let rare_points = [7u64, 300];
+
+    for memory in [None, Some(Memory::Cold)] {
+        let dir = Builder::new().prefix("nested_planner").tempdir().unwrap();
+        let mut segment =
+            build_simple_segment(&dir.path().join("source"), 2, Distance::Dot).unwrap();
+        for id in 0..num_points {
+            let shop = if rare_points.contains(&id) {
+                "rare".to_string()
+            } else {
+                format!("common_{}", id % 4)
+            };
+            let offers = vec![json!({ "shop": shop }); num_offers];
+            segment
+                .upsert_point(id + 1, id.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            segment
+                .set_full_payload(
+                    id + 1,
+                    id.into(),
+                    &serde_json::from_value(json!({ "offers": offers })).unwrap(),
+                )
+                .unwrap();
+        }
+        segment
+            .create_field_index(
+                num_points + 1,
+                &JsonPath::from_str("offers[].shop").unwrap(),
+                Some(&schema(PayloadSchemaType::Keyword, true, memory)),
+            )
+            .unwrap();
+        // Indexes of sealed segments are opened in their configured memory mode
+        let segment = optimize(&segment, &dir.path().join("optimized"));
+
+        let filter: Filter = serde_json::from_value(json!({
+            "must": [{"nested": {
+                "key": "offers",
+                "filter": {"must": [{"key": "shop", "match": {"value": "rare"}}]},
+            }}]
+        }))
+        .unwrap();
+
+        let limit = Some(10);
+        let matches = segment
+            .read_filtered(
+                None,
+                limit,
+                Some(&filter),
+                &AtomicBool::new(false),
+                DeferredBehavior::WithDeferred,
+            )
+            .unwrap();
+        let expected: Vec<ExtendedPointId> = rare_points.into_iter().map(Into::into).collect();
+        assert_eq!(matches, expected, "{memory:?}");
+
+        segment.with_view(|view| {
+            let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
+            // The random-spread assumption: far more than the 2 points that match
+            assert!(estimation.exp > 50, "{estimation:?}");
+
+            let cold = memory.is_some_and(|memory| memory.is_cold());
+            assert_eq!(view.payload_index.checks_read_cold(&filter), cold);
+            let pre_filter = view.should_pre_filter(&filter, &estimation, limit).unwrap();
+            assert_eq!(
+                pre_filter, cold,
+                "{memory:?}: in RAM the planner streams, on cold storage it reads the index: \
+                 {estimation:?}",
+            );
+        });
+    }
+}

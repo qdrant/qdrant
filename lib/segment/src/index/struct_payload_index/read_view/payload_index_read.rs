@@ -60,6 +60,10 @@ where
         self.count_primary_candidates(estimation)
     }
 
+    fn checks_read_cold(&self, filter: &Filter) -> bool {
+        self.filter_reads_cold(filter, None)
+    }
+
     fn estimate_nested_cardinality(
         &self,
         query: &Filter,

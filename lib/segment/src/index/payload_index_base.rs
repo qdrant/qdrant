@@ -49,6 +49,10 @@ pub trait PayloadIndexRead {
     /// points its primary clauses yield, or every point without primary clauses.
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize>;
 
+    /// Whether checking points against `filter` one at a time reads a cold field index
+    /// (`memory: cold`) serving one of its conditions. Each such check waits on the disk.
+    fn checks_read_cold(&self, filter: &Filter) -> bool;
+
     /// Estimate amount of points (min, max) which satisfies filtering of a nested condition.
     fn estimate_nested_cardinality(
         &self,

@@ -45,6 +45,7 @@ use crate::types::{
     VectorDataConfig, VectorStorageType,
 };
 
+mod planner;
 mod read_only;
 mod update_only;
 

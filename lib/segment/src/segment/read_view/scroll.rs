@@ -11,6 +11,7 @@ use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
+use crate::index::query_optimization::expected_checks::COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -23,17 +24,26 @@ where
     TPS: PayloadStorageRead,
     TVD: VectorDataRead,
 {
-    /// Estimates how many checks it would need for getting `limit` amount of points by streaming
-    /// and then filtering, versus getting all filtered points from the index and then sorting them
-    /// afterwards.
+    /// Estimates the cost of getting `limit` points matching `filter` by streaming points and
+    /// checking each against it, versus getting all filtered points from the index and then
+    /// sorting them afterwards. Returns true if the index is cheaper.
     ///
-    /// If the filter is restrictive enough to yield fewer points than the amount of points a
-    /// streaming approach would need to advance, it returns true.
+    /// Both costs are counted in checks of one point. In RAM a check costs about the same on
+    /// either path, so the planner compares counts: the expected number of points the stream
+    /// advances through until `limit` of them match, against the filter's `max` cardinality.
+    ///
+    /// When the checks read a cold field index (`memory: cold`), the paths differ in IO: the
+    /// stream checks points one at a time, each waiting for its own disk round trip, while the
+    /// index path reads posting lists sequentially and checks its candidates in batches, whose
+    /// reads overlap. A streamed check then costs [`COLD_SERIAL_TO_BATCHED_CHECKS_RATIO`] batched
+    /// ones, and the index path costs the candidates its primary clauses yield, or a full scan
+    /// without them, see [`PayloadIndexRead::materialization_cost`].
     pub fn should_pre_filter(
         &self,
+        filter: &Filter,
         query_cardinality: &CardinalityEstimation,
         limit: Option<usize>,
-    ) -> bool {
+    ) -> OperationResult<bool> {
         // ToDo: Add telemetry for this heuristics
 
         // Calculate expected number of condition checks required for
@@ -45,10 +55,15 @@ where
         let exp_stream_checks =
             (limit.unwrap_or(available_points) as f64 / check_probability) as usize;
 
-        // Assume it would require about `query cardinality` checks.
-        let exp_index_checks = query_cardinality.max;
+        if !self.payload_index.checks_read_cold(filter) {
+            // Assume it would require about `query cardinality` checks.
+            let exp_index_checks = query_cardinality.max;
+            return Ok(exp_stream_checks > exp_index_checks);
+        }
 
-        exp_stream_checks > exp_index_checks
+        let stream_cost = exp_stream_checks.saturating_mul(COLD_SERIAL_TO_BATCHED_CHECKS_RATIO);
+        let index_cost = self.payload_index.materialization_cost(query_cardinality)?;
+        Ok(stream_cost > index_cost)
     }
 
     pub fn read_by_id_stream(
@@ -150,7 +165,7 @@ where
             None => Ok(self.read_by_id_stream(offset, limit, deferred_behavior)),
             Some(condition) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-                if self.should_pre_filter(&cardinality_estimation, limit) {
+                if self.should_pre_filter(condition, &cardinality_estimation, limit)? {
                     self.filtered_read_by_index(
                         offset,
                         limit,

@@ -81,7 +81,7 @@ where
             None => Ok(self.read_by_random_id(limit)),
             Some(condition) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-                if self.should_pre_filter(&cardinality_estimation, Some(limit)) {
+                if self.should_pre_filter(condition, &cardinality_estimation, Some(limit))? {
                     self.filtered_read_by_index_shuffled(
                         limit,
                         condition,

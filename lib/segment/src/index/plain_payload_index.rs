@@ -102,6 +102,12 @@ impl PayloadIndexRead for PlainPayloadIndex {
         Ok(self.id_tracker.borrow().available_point_count())
     }
 
+    fn checks_read_cold(&self, _filter: &Filter) -> bool {
+        // Both read paths check every point the same way here: the "index" path is a full
+        // scan, so the cost of one check doesn't decide between them.
+        false
+    }
+
     /// Forward to non nested implementation.
     fn estimate_nested_cardinality(
         &self,
