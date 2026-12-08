@@ -9,10 +9,10 @@ use super::vectors::GpuBuildVectors;
 /// buffer ≤ max_buffer_bytes, their sum ≤ working_budget_bytes, result rows ≤ vectors.count().
 ///
 /// A launch's buffers, per row of its slab, its result, and its partial lists (see
-/// `LaunchCounts::bytes`): the slab (`row_bytes`), its ids and values (4 B each), `k` picks per
-/// result row (8 B) and its job (4 B), `k` partial picks per (row, column tile) (8 B), 16 B per
-/// tile, 32 B per job, and the parameters. The sum counts the host-visible twins of the
-/// uploaded and downloaded buffers too.
+/// `LaunchCounts::bytes`): the slab (`row_bytes`), its ids (4 B each) and values (16 B each),
+/// `k` picks per result row (8 B) and its job (4 B), `k` partial picks per (row, column tile)
+/// (8 B), 16 B per tile, 32 B per job, and the parameters. The sum counts the host-visible
+/// twins of the uploaded and downloaded buffers too (`with_host_mirror`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LaunchCapacity {
     row_bytes: usize,

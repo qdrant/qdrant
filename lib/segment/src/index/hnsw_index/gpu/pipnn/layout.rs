@@ -5,7 +5,7 @@ use common::types::PointOffsetType;
 
 use super::kernels::{Binding, Tile};
 use super::launch::LaunchJob;
-use super::vectors::OTHER_STORAGE_BINDINGS;
+use super::vectors::{OTHER_STORAGE_BINDINGS, VALUE_BYTES};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::vector_storage::matrix_scorer::MatrixCols;
 
@@ -78,11 +78,14 @@ impl HostMirror {
     }
 }
 
-/// The bytes of a launch buffer of `bytes` and of its host-visible twin, if it has one.
+/// The bytes of a launch buffer of `bytes` and of its host-visible twins, if it has any: one
+/// for an upload, two for a download, since the picks of a launch keep theirs while the next
+/// launch of the call runs.
 pub(super) fn with_host_mirror(binding: Binding, bytes: u64) -> u64 {
     match HostMirror::of(binding) {
         HostMirror::None => bytes,
-        HostMirror::Upload | HostMirror::Download => bytes.saturating_mul(2),
+        HostMirror::Upload => bytes.saturating_mul(2),
+        HostMirror::Download => bytes.saturating_mul(3),
     }
 }
 
@@ -97,6 +100,8 @@ pub(super) struct LaunchCounts {
     pub tiles: usize,
     /// `k` per (row, column tile) of each job.
     pub partial_slots: usize,
+    /// Rows the slab is allocated past `slab_rows`, see `Tile::slab_pad_rows`.
+    pub slab_pad_rows: usize,
 }
 
 impl LaunchCounts {
@@ -116,6 +121,7 @@ impl LaunchCounts {
 
     fn add(&mut self, shape: JobShape, tile: Tile, k: usize) {
         let JobShape { rows, cols, kind } = shape;
+        self.slab_pad_rows = self.slab_pad_rows.max(tile.slab_pad_rows());
         let slab_cols = match kind {
             JobKind::Rows => 0,
             JobKind::Other => cols,
@@ -142,8 +148,12 @@ impl LaunchCounts {
         let times = |count: usize, per: u64| (count as u64).saturating_mul(per);
         let bytes = match binding {
             Binding::Values => return None,
-            Binding::SlabIds | Binding::SlabValues => times(self.slab_rows, word),
-            Binding::Slab => times(self.slab_rows, row_bytes as u64),
+            Binding::SlabIds => times(self.slab_rows, word),
+            Binding::SlabValues => times(self.slab_rows, VALUE_BYTES as u64),
+            Binding::Slab => times(
+                self.slab_rows.saturating_add(self.slab_pad_rows),
+                row_bytes as u64,
+            ),
             Binding::Jobs => times(self.jobs, JOB_WORDS as u64 * word)
                 .saturating_add(times(self.result_rows, word)),
             Binding::Tiles => times(self.tiles, TILE_WORDS as u64 * word),
