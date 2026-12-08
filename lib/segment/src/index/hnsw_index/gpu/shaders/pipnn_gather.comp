@@ -11,7 +11,7 @@
 layout(local_size_x = WORKGROUP) in;
 
 layout(set = 0, binding = BINDING_VALUES) readonly restrict buffer Values {
-    float data[];
+    vec4 data[];
 } values;
 
 layout(set = 0, binding = BINDING_SLAB_IDS) readonly restrict buffer SlabIds {
@@ -23,7 +23,7 @@ layout(set = 0, binding = BINDING_SLAB) writeonly restrict buffer Slab {
 } slab;
 
 layout(set = 0, binding = BINDING_SLAB_VALUES) writeonly restrict buffer SlabValues {
-    float data[];
+    vec4 data[];
 } slabValues;
 
 void main() {

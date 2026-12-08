@@ -4,8 +4,8 @@
 // (SUBGROUP invocations each) split the tile into a grid of GRID_ROWS x GRID_COLS parts; each
 // multiplies its part as 16 x 16 cooperative matrices, 16 half floats of every row and column
 // at a time, accumulated in f32, and stores the dot products in shared memory. With
-// ELEM_BYTES the rows are scalar codes, read as bytes, 32 of every row and column at a time,
-// accumulated in 32-bit unsigned integers: exact, see pipnn_common.comp. The scan then
+// ELEM_BYTES the rows are signed bytes, 32 of every row and column at a time, accumulated in
+// 32-bit integers: exact, see pipnn_common.comp. The scan then
 // runs as in `pipnn_tile.comp`: the dot products are combined into scores (`combine`), and
 // WORKGROUP / TR invocations per row, each a share of the tile's columns, keep the top-k,
 // merged at the end into the partial list of (row, column tile).
@@ -32,8 +32,8 @@
 // The element of a row, the accumulator of its products, and how many elements a product
 // takes of every row and column: its depth.
 #ifdef ELEM_BYTES
-#define COOP_ELEM uint8_t
-#define COOP_ACC uint
+#define COOP_ELEM int8_t
+#define COOP_ACC int
 #define COOP_DEPTH 32
 #else
 #define COOP_ELEM float16_t
@@ -59,7 +59,7 @@ layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
 } slab;
 
 layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
-    float data[];
+    vec4 data[];
 } slabValues;
 
 // (job, row tile, column tile, 0)
@@ -88,13 +88,20 @@ const uint SCOLS = TC / PARTS;
 // bits, where the dot products are integers)
 shared COOP_ACC dots[TR * TC];
 #ifdef ELEM_BYTES
-#define LIST_SCORE_PUT(score) floatBitsToUint(score)
-#define LIST_SCORE_GET(word) uintBitsToFloat(word)
+#define LIST_SCORE_PUT(score) floatBitsToInt(score)
+#define LIST_SCORE_GET(word) intBitsToFloat(word)
 #else
 #define LIST_SCORE_PUT(score) (score)
 #define LIST_SCORE_GET(word) (word)
 #endif
+// The first value of every column of the tile: all that a score but TurboQuant's takes, which
+// reads the values of its columns from the slab instead
 shared float colValues[TC];
+#ifdef SCORE_TURBO
+#define COL_VALUES(c) slabValues.data[job.slabCol + ct * TC + (c)]
+#else
+#define COL_VALUES(c) vec4(colValues[c], 0.0, 0.0, 0.0)
+#endif
 shared uint listCols[TR * KTOP];
 
 void main() {
@@ -135,7 +142,7 @@ void main() {
             coopMatStore(acc[i][j], dots, (partRow + i * LM) * TC + partCol + j * LM, TC, gl_CooperativeMatrixLayoutRowMajor);
     if (tid < TC) {
         uint c = ct * TC + tid;
-        colValues[tid] = c < L ? slabValues.data[job.slabCol + c] : 0.0;
+        colValues[tid] = c < L ? slabValues.data[job.slabCol + c].x : 0.0;
     }
     barrier();
 
@@ -143,12 +150,12 @@ void main() {
     uint row = rt * TR + srow;
     TOPK_INIT(bs, bc)
     if (row < n) {
-        float va = slabValues.data[job.slabRow + row];
+        vec4 va = slabValues.data[job.slabRow + row];
         uint c0 = part * SCOLS;
         for (uint c = c0; c < c0 + SCOLS; c++) {
             uint col = ct * TC + c;
             if (col >= L) break;
-            float s = combine(float(dots[srow * TC + c]), va, colValues[c]);
+            float s = combine(float(dots[srow * TC + c]), va, COL_VALUES(c));
             if (is_nan_bits(floatBitsToUint(s)) || (job.skipSelf != 0 && col == row)) continue;
             TOPK_INSERT(bs, bc, s, col)
         }

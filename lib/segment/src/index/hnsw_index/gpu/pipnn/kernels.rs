@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::layout::JOB_WORDS;
-use super::rows::RowFormat;
+use super::rows::{RowFormat, RowScore, TurboCentroid, TurboScore};
 use super::vectors::{GpuBuildVectors, OTHER_STORAGE_BINDINGS, STAGE_FLOATS};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::hnsw_index::gpu::shader_builder::{ShaderBuilder, ShaderBuilderParameters};
-use crate::index::hnsw_index::pipnn::vectors::F32Metric;
+use crate::index::hnsw_index::pipnn::vectors::{ByteCodeScore, F32Metric};
 use crate::vector_storage::matrix_scorer::NO_PICK;
 
 /// Largest `k` the tile kernel keeps in registers (a design limit of the kernel).
@@ -40,8 +40,7 @@ pub(crate) enum Multiply {
     /// (`pipnn_tile.comp`): every device, and the CPU's order of additions.
     Staged,
     /// Cooperative matrices on the device's matrix hardware (`pipnn_tile_coop.comp`): of half
-    /// floats accumulated in f32, or of the bytes of scalar codes accumulated in 32-bit
-    /// integers, exactly.
+    /// floats accumulated in f32, or of signed bytes accumulated in 32-bit integers, exactly.
     Cooperative(Grid),
 }
 
@@ -93,8 +92,8 @@ impl TileSize {
 
 impl Tile {
     /// The largest tile the device multiplies on its matrix hardware (cooperative matrices of
-    /// half floats into f32 for rows of half floats, of bytes into 32-bit integers for rows
-    /// of scalar codes), otherwise the largest it multiplies staged: there is no matrix
+    /// half floats into f32 for rows of half floats, of signed bytes into 32-bit integers for
+    /// rows of bytes), otherwise the largest it multiplies staged: there is no matrix
     /// hardware for counting bits. `None`
     /// if no tile's shared memory fits maxComputeSharedMemorySize or the device allows fewer
     /// than WORKGROUP invocations (maxComputeWorkGroupInvocations, maxComputeWorkGroupSize[0],
@@ -105,7 +104,7 @@ impl Tile {
         let fitting = |tile: &Tile| tile.fits_device(device, MAX_GPU_K);
         let matrix_hardware = match format {
             RowFormat::Halves { dim: _ } => device.has_cooperative_matrix_f16(),
-            RowFormat::Bytes { dim: _, score: _ } => device.has_cooperative_matrix_u8(),
+            RowFormat::Bytes { dim: _ } => device.has_cooperative_matrix_i8(),
             RowFormat::Bits {
                 bits: _,
                 code_bytes: _,
@@ -391,9 +390,9 @@ pub(super) struct KernelParameters {
 
 impl KernelParameters {
     /// What every PiPNN kernel shares: the defines WORKGROUP, PADDED_DIM, STAGE_FLOATS,
-    /// ROWS_PER_BUFFER, NO_PICK, SCORE_OFFSET, the metric, for rows of binary codes
-    /// ELEM_BITS and CODE_BITS, and for rows of scalar codes ELEM_BYTES, CODE_MULTIPLIER and
-    /// CODE_SHIFT; the includes `pipnn_common.comp`,
+    /// ROWS_PER_BUFFER, NO_PICK, for rows of code bits ELEM_BITS and CODE_BITS, for rows of
+    /// bytes ELEM_BYTES, and those of the score ([`Self::score`]); the includes
+    /// `pipnn_common.comp`,
     /// and `pipnn_vectors.comp` with the vector buffers bound from `first_vector_binding` on.
     pub(super) fn shared(
         vectors: &GpuBuildVectors,
@@ -402,14 +401,8 @@ impl KernelParameters {
         let rows_per_buffer = u32::try_from(vectors.rows_per_buffer()).map_err(|_| {
             OperationError::service_error("GPU PiPNN: rows per vector buffer exceed 32 bits")
         })?;
-        let form = vectors.form();
-        let metric = match form.metric {
-            F32Metric::Dot => "METRIC_DOT",
-            F32Metric::CosineInvNorms => "METRIC_COSINE_INV_NORMS",
-            F32Metric::Euclid => "METRIC_EUCLID",
-        };
         let mut parameters = Self {
-            defines: HashMap::from([(metric.to_owned(), None)]),
+            defines: HashMap::new(),
             includes: HashMap::from([
                 (
                     "pipnn_common.comp".to_owned(),
@@ -426,12 +419,7 @@ impl KernelParameters {
             .define("PADDED_DIM", vectors.format().elements())
             .define("STAGE_FLOATS", STAGE_FLOATS)
             .define("ROWS_PER_BUFFER", format!("{rows_per_buffer}u"))
-            .define("NO_PICK", format!("{NO_PICK:#010x}u"))
-            // The offset's exact bits
-            .define(
-                "SCORE_OFFSET",
-                format!("uintBitsToFloat({:#010x}u)", form.offset.to_bits()),
-            );
+            .define("NO_PICK", format!("{NO_PICK:#010x}u"));
         match vectors.format() {
             RowFormat::Halves { dim: _ } => {}
             RowFormat::Bits {
@@ -440,16 +428,112 @@ impl KernelParameters {
             } => {
                 parameters.define("ELEM_BITS", 1).define("CODE_BITS", bits);
             }
-            RowFormat::Bytes { dim: _, score } => {
-                // The exact bits of both
-                let bits = |value: f32| format!("uintBitsToFloat({:#010x}u)", value.to_bits());
-                parameters
-                    .define("ELEM_BYTES", 1)
-                    .define("CODE_MULTIPLIER", bits(score.multiplier))
-                    .define("CODE_SHIFT", bits(score.shift));
+            RowFormat::Bytes { dim: _ } => {
+                parameters.define("ELEM_BYTES", 1);
             }
         }
+        parameters.score(vectors.score(), vectors.device().has_double_precision());
         Ok(parameters)
+    }
+
+    /// The defines of `combine` in `pipnn_common.comp` for `score`, floats by their exact
+    /// bits, and for TurboQuant's angular scores the include `pipnn_turbo.comp` with their
+    /// table.
+    ///
+    /// TurboQuant divides the sum of some rows by a constant, and a device's own quotient
+    /// isn't the correctly rounded one of the CPU. With `doubles`, the kernels multiply by
+    /// TURBO_RCP instead, the reciprocal as a double: the product is within 2⁻⁵² of the
+    /// quotient, relatively, and the quotient of two floats is at least 2⁻⁴⁹ away from where
+    /// the rounding to a float changes, so the product rounds to the float the CPU has.
+    /// Without them the kernels divide by TURBO_DIV, and a score may be one float off.
+    fn score(&mut self, score: &RowScore, doubles: bool) {
+        let float = |value: f32| format!("uintBitsToFloat({:#010x}u)", value.to_bits());
+        let divisor = |parameters: &mut Self, div: f32| {
+            if doubles {
+                let bits = (1.0 / f64::from(div)).to_bits();
+                let reciprocal = format!(
+                    "packDouble2x32(uvec2({:#010x}u, {:#010x}u))",
+                    bits as u32,
+                    (bits >> 32) as u32,
+                );
+                parameters.define("TURBO_RCP", reciprocal);
+            } else {
+                parameters.define("TURBO_DIV", float(div));
+            }
+        };
+        match score {
+            RowScore::Form(form) => {
+                let metric = match form.metric {
+                    F32Metric::Dot => "METRIC_DOT",
+                    F32Metric::CosineInvNorms => "METRIC_COSINE_INV_NORMS",
+                    F32Metric::Euclid => "METRIC_EUCLID",
+                };
+                self.define(metric, 1)
+                    .define("SCORE_OFFSET", float(form.offset));
+            }
+            RowScore::Scalar(ByteCodeScore { multiplier, shift }) => {
+                self.define("SCORE_SCALAR", 1)
+                    .define("CODE_MULTIPLIER", float(*multiplier))
+                    .define("CODE_SHIFT", float(*shift));
+            }
+            RowScore::Turbo(TurboScore {
+                centroid_dot,
+                l2,
+                invert,
+            }) => {
+                self.define("SCORE_TURBO", 1);
+                if *l2 {
+                    self.define("TURBO_L2", 1);
+                }
+                if *invert {
+                    self.define("TURBO_INVERT", 1);
+                }
+                match centroid_dot {
+                    // The kernels' `CODE_BITS - 2 * differing` is the `bits - 2 * differing`
+                    // of the score: the bits of a row are those of its code
+                    TurboCentroid::Signs {
+                        bits: _,
+                        centroid_sq,
+                    } => {
+                        self.define("TURBO_SIGNS", 1)
+                            .define("TURBO_CENTROID_SQ", float(*centroid_sq));
+                    }
+                    TurboCentroid::AngularSigns {
+                        dim,
+                        cos_by_differing,
+                    } => {
+                        self.define("TURBO_ANGULAR", 1)
+                            .define("TURBO_DIM", float(*dim));
+                        // The bits of the floats: `uintBitsToFloat` isn't a constant
+                        // expression, so the table can't hold the floats themselves
+                        let table: Vec<String> = cos_by_differing
+                            .iter()
+                            .map(|cos| format!("{:#010x}u", cos.to_bits()))
+                            .collect();
+                        self.includes.insert(
+                            "pipnn_turbo.comp".to_owned(),
+                            format!(
+                                "const uint TURBO_COS_BITS[{}] = uint[](\n{}\n);\n",
+                                table.len(),
+                                table.join(",\n"),
+                            ),
+                        );
+                    }
+                    TurboCentroid::Scaled { div } => {
+                        self.define("TURBO_SCALED", 1);
+                        divisor(self, *div);
+                    }
+                    TurboCentroid::Sum => {
+                        self.define("TURBO_SUM", 1);
+                    }
+                    TurboCentroid::Corrected { div, mm } => {
+                        self.define("TURBO_CORRECTED", 1)
+                            .define("TURBO_MM", float(*mm));
+                        divisor(self, *div);
+                    }
+                }
+            }
+        }
     }
 
     /// The shared parameters and those of the gather, tile, and merge kernels of `tile` at `k`.

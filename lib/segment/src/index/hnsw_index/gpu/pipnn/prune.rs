@@ -240,7 +240,7 @@ mod tests {
         CandidateScores, IntegerData, PRUNE_POINTS, PRUNE_ROWS, candidate_lists, dot, unlimited,
         vectors_from_rows,
     };
-    use crate::index::hnsw_index::gpu::pipnn::vectors::VramLimits;
+    use crate::index::hnsw_index::gpu::pipnn::vectors::{VALUE_BYTES, VramLimits};
     use crate::index::hnsw_index::pipnn::prune_backend::heuristic_links;
     use crate::index::hnsw_index::pipnn::vectors::{F32Metric, F32ScoreForm};
 
@@ -303,7 +303,7 @@ mod tests {
         assert!(prune.level(PRUNE_POINTS, MAX_PRUNE_SLOTS + 1, 16).is_none());
         assert!(prune.level(PRUNE_POINTS, MAX_CANDIDATES, 0).is_none());
         let no_room = VramLimits {
-            share_bytes: (PRUNE_ROWS * (GpuBuildVectors::row_bytes_of_dim(DIM) + size_of::<f32>()))
+            share_bytes: (PRUNE_ROWS * (GpuBuildVectors::row_bytes_of_dim(DIM) + VALUE_BYTES))
                 as u64,
             ..unlimited()
         };

@@ -401,7 +401,7 @@ mod tests {
     use crate::index::hnsw_index::gpu::pipnn::test_util::{
         assert_rows_match, stored, test_device, tolerance, unlimited,
     };
-    use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VramLimits};
+    use crate::index::hnsw_index::gpu::pipnn::vectors::{GpuBuildVectors, VALUE_BYTES, VramLimits};
     use crate::index::hnsw_index::pipnn::vectors::{F32ScoreForm, IndexBuildVectors};
     use crate::types::Distance;
     use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
@@ -906,7 +906,7 @@ mod tests {
         let row_bytes = GpuBuildVectors::row_bytes_of_dim(DIM);
         let largest_leaf = jobs[LARGEST_ROWS_JOB].rows.len();
         let budget = LaunchCapacity::rows_job_bytes(row_bytes, tile, PHASE_K, largest_leaf) - 1;
-        let vectors_bytes = (POINTS * (row_bytes + size_of::<f32>())) as u64;
+        let vectors_bytes = (POINTS * (row_bytes + VALUE_BYTES)) as u64;
         let limits = VramLimits {
             share_bytes: vectors_bytes + budget,
             ..unlimited()

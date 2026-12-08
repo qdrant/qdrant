@@ -1,7 +1,8 @@
-//! Every vector of a build, uploaded once to VRAM as zero-padded rows, plus a per-vector value.
+//! Every vector of a build, uploaded once to VRAM as zero-padded rows, plus the values of each
+//! vector that its score takes.
 //!
-//! The rows are binary or scalar codes where the source has them, otherwise half floats, see
-//! [`RowFormat`].
+//! The rows are those of the matrix scorer for TurboQuant, binary or scalar codes where the
+//! source has them, otherwise half floats, see [`RowFormat`].
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -14,18 +15,25 @@ use half::slice::{HalfBitsSliceExt as _, HalfFloatSliceExt as _};
 use rayon::prelude::*;
 use zerocopy::IntoBytes as _;
 
-use super::rows::{RowFormat, RowReader};
+use super::rows::{RowFormat, RowReader, RowScore};
 use crate::common::operation_error::{
     CancelledError, OperationError, OperationResult, check_process_stopped,
 };
 use crate::index::hnsw_index::gpu::gpu_vector_storage::UPLOAD_CHUNK_SIZE;
 use crate::index::hnsw_index::gpu::{GPU_TIMEOUT, get_gpu_builds_per_device};
 use crate::index::hnsw_index::pipnn::vectors::{
-    BitCodeReader, ByteCodeReader, F32ScoreForm, F32VectorReader, IndexBuildVectors,
+    BitCodeReader, ByteCodeReader, F32ScoreForm, F32VectorReader, IndexBuildVectors, TurboRowReader,
 };
 
 /// Elements per stage of the tile kernel: rows are zero-padded to a multiple of it.
 pub(crate) const STAGE_FLOATS: usize = 16;
+/// Floats of the values of a vector: whatever its score takes, the others 0 (see
+/// [`RowScore`]). A `vec4` of the kernels.
+pub(crate) const VALUE_FLOATS: usize = 4;
+/// Bytes of the values of a vector.
+pub(crate) const VALUE_BYTES: usize = VALUE_FLOATS * size_of::<f32>();
+/// The values of a vector.
+type Values = [f32; VALUE_FLOATS];
 /// Storage buffers the kernels bind besides the vector buffers.
 pub(crate) const OTHER_STORAGE_BINDINGS: usize = 11;
 /// Rows one rayon task reads and converts at a time. Not measured or tuned to a machine: a
@@ -94,7 +102,7 @@ impl From<CancelledError> for UploadFailure {
 /// All vectors of a build in VRAM, ids `0..count` indexing the rows directly.
 pub(crate) struct GpuBuildVectors {
     device: Arc<gpu::Device>,
-    form: F32ScoreForm,
+    score: RowScore,
     count: usize,
     format: RowFormat,
     rows_per_buffer: usize,
@@ -119,26 +127,29 @@ impl GpuBuildVectors {
             log::debug!("GPU PiPNN: the vectors have no f32 score form");
             return Ok(None);
         };
+        if let Some(reader) = source.turbo_row_reader() {
+            let rows = RowReader::Turbo(&*reader);
+            return Self::from_rows(rows, device, limits, reserve_bytes, stopped);
+        }
         if let Some(reader) = source.bit_code_reader() {
-            let rows = RowReader::Bits(&*reader);
-            return Self::from_rows(rows, form, device, limits, reserve_bytes, stopped);
+            let rows = RowReader::Bits(&*reader, form);
+            return Self::from_rows(rows, device, limits, reserve_bytes, stopped);
         }
         if let Some(reader) = source.byte_code_reader() {
             let rows = RowReader::Bytes(&*reader);
-            return Self::from_rows(rows, form, device, limits, reserve_bytes, stopped);
+            return Self::from_rows(rows, device, limits, reserve_bytes, stopped);
         }
         let Some(reader) = source.f32_reader() else {
             log::debug!("GPU PiPNN: the vectors have no f32 reader");
             return Ok(None);
         };
-        let rows = RowReader::Halves(&*reader);
-        Self::from_rows(rows, form, device, limits, reserve_bytes, stopped)
+        let rows = RowReader::Halves(&*reader, form);
+        Self::from_rows(rows, device, limits, reserve_bytes, stopped)
     }
 
-    /// [`Self::new`] on a reader of the rows and their score form.
+    /// [`Self::new`] on a reader of the rows.
     pub(crate) fn from_rows(
         reader: RowReader<'_>,
-        form: F32ScoreForm,
         device: Arc<gpu::Device>,
         limits: VramLimits,
         reserve_bytes: u64,
@@ -160,7 +171,7 @@ impl GpuBuildVectors {
             return Ok(None);
         };
         let vectors_bytes = (count as u64).checked_mul(row_bytes as u64);
-        let values_bytes = count as u64 * size_of::<f32>() as u64;
+        let values_bytes = count as u64 * VALUE_BYTES as u64;
         let Some(vectors_bytes) = vectors_bytes else {
             log::warn!("GPU PiPNN: the vectors overflow 64 bits");
             return Ok(None);
@@ -203,7 +214,7 @@ impl GpuBuildVectors {
         let (vector_buffers, values) = buffers;
         let this = Self {
             device,
-            form,
+            score: reader.score(),
             count,
             format,
             rows_per_buffer,
@@ -255,7 +266,7 @@ impl GpuBuildVectors {
             device.clone(),
             "PiPNN vector values",
             gpu::BufferType::Storage,
-            count * size_of::<f32>(),
+            count * VALUE_BYTES,
         )?;
         Ok((buffers, values))
     }
@@ -279,7 +290,7 @@ impl GpuBuildVectors {
             self.device.clone(),
             "PiPNN values upload staging",
             gpu::BufferType::CpuToGpu,
-            chunk_rows * size_of::<f32>(),
+            chunk_rows * VALUE_BYTES,
         )?;
         let mut context = gpu::Context::new(self.device.clone())?;
 
@@ -306,8 +317,8 @@ impl GpuBuildVectors {
                 values_staging.clone(),
                 self.values.clone(),
                 0,
-                first * size_of::<f32>(),
-                rows * size_of::<f32>(),
+                first * VALUE_BYTES,
+                rows * VALUE_BYTES,
             )?;
             context.run()?;
             context.wait_finish(GPU_TIMEOUT)?;
@@ -337,12 +348,12 @@ impl GpuBuildVectors {
                 .collect();
             let at = start * self.row_bytes();
             let values = match reader {
-                RowReader::Halves(reader) => {
-                    let (block, values) = self.half_rows(reader, &ids)?;
+                RowReader::Halves(reader, form) => {
+                    let (block, values) = self.half_rows(reader, form, &ids)?;
                     rows_staging.upload(block.as_bytes(), at)?;
                     values
                 }
-                RowReader::Bits(reader) => {
+                RowReader::Bits(reader, _) => {
                     let (block, values) = self.bit_rows(reader, &ids)?;
                     rows_staging.upload(block.as_slice(), at)?;
                     values
@@ -352,8 +363,13 @@ impl GpuBuildVectors {
                     rows_staging.upload(block.as_slice(), at)?;
                     values
                 }
+                RowReader::Turbo(reader) => {
+                    let (block, values) = self.turbo_rows(reader, &ids)?;
+                    rows_staging.upload(block.as_slice(), at)?;
+                    values
+                }
             };
-            values_staging.upload(values.as_bytes(), start * size_of::<f32>())?;
+            values_staging.upload(values.as_bytes(), start * VALUE_BYTES)?;
             Ok(())
         })
     }
@@ -362,12 +378,13 @@ impl GpuBuildVectors {
     fn half_rows(
         &self,
         reader: &dyn F32VectorReader,
+        form: F32ScoreForm,
         ids: &[PointOffsetType],
-    ) -> Result<(Vec<u16>, Vec<f32>), UploadFailure> {
+    ) -> Result<(Vec<u16>, Vec<Values>), UploadFailure> {
         let dim = reader.dim();
         let elements = self.format.elements();
         let mut block = vec![0u16; ids.len() * elements];
-        let mut values = vec![0.0f32; ids.len()];
+        let mut values = vec![Values::default(); ids.len()];
         // The vector as the GPU scores it: rounded to half floats.
         let mut rounded = vec![0.0f32; dim];
         let mut wrong_dim = false;
@@ -384,7 +401,7 @@ impl GpuBuildVectors {
                     .iter()
                     .zip(vector)
                     .any(|(rounded, value)| rounded.is_infinite() && value.is_finite());
-                values[i] = self.form.vector_value(&rounded);
+                values[i][0] = form.vector_value(&rounded);
             } else {
                 wrong_dim = true;
             }
@@ -407,7 +424,7 @@ impl GpuBuildVectors {
         &self,
         reader: &dyn BitCodeReader,
         ids: &[PointOffsetType],
-    ) -> Result<(Vec<u8>, Vec<f32>), UploadFailure> {
+    ) -> Result<(Vec<u8>, Vec<Values>), UploadFailure> {
         let code_bytes = reader.code_bytes();
         let row_bytes = self.row_bytes();
         let mut block = vec![0u8; ids.len() * row_bytes];
@@ -428,7 +445,7 @@ impl GpuBuildVectors {
             )));
         }
         Self::check_delivered(delivered, ids.len())?;
-        Ok((block, vec![0.0f32; ids.len()]))
+        Ok((block, vec![Values::default(); ids.len()]))
     }
 
     /// The rows of `ids` as scalar codes, and their values: the offsets the codes are stored
@@ -437,11 +454,11 @@ impl GpuBuildVectors {
         &self,
         reader: &dyn ByteCodeReader,
         ids: &[PointOffsetType],
-    ) -> Result<(Vec<u8>, Vec<f32>), UploadFailure> {
+    ) -> Result<(Vec<u8>, Vec<Values>), UploadFailure> {
         let dim = reader.dim();
         let row_bytes = self.row_bytes();
         let mut block = vec![0u8; ids.len() * row_bytes];
-        let mut values = vec![0.0f32; ids.len()];
+        let mut values = vec![Values::default(); ids.len()];
         let mut wrong_size = false;
         // A row the reader skips would stay zero
         let mut delivered = 0;
@@ -449,7 +466,7 @@ impl GpuBuildVectors {
             delivered += 1;
             if code.len() == dim && dim <= row_bytes {
                 block[i * row_bytes..][..dim].copy_from_slice(code);
-                values[i] = offset;
+                values[i][0] = offset;
             } else {
                 wrong_size = true;
             }
@@ -457,6 +474,54 @@ impl GpuBuildVectors {
         if wrong_size {
             return Err(UploadFailure::Operation(OperationError::service_error(
                 "a code's size differs from the reader's",
+            )));
+        }
+        Self::check_delivered(delivered, ids.len())?;
+        Ok((block, values))
+    }
+
+    /// The rows of `ids` as TurboQuant's matrix scorer multiplies them, and their values:
+    /// scale, squared length, and correction.
+    fn turbo_rows(
+        &self,
+        reader: &dyn TurboRowReader,
+        ids: &[PointOffsetType],
+    ) -> Result<(Vec<u8>, Vec<Values>), UploadFailure> {
+        let stored_bytes = match self.format {
+            RowFormat::Bits {
+                bits: _,
+                code_bytes,
+            } => code_bytes,
+            RowFormat::Bytes { dim } => dim,
+            RowFormat::Halves { dim: _ } => {
+                return Err(UploadFailure::Operation(OperationError::service_error(
+                    "TurboQuant rows are bits or bytes",
+                )));
+            }
+        };
+        let row_bytes = self.row_bytes();
+        let mut block = vec![0u8; ids.len() * row_bytes];
+        let mut values = vec![Values::default(); ids.len()];
+        let mut wrong_size = false;
+        // A row the reader skips would stay zero
+        let mut delivered = 0;
+        reader.for_each_in_batch(ids, &mut |i, row, row_values| {
+            delivered += 1;
+            if row.len() == stored_bytes && stored_bytes <= row_bytes {
+                block[i * row_bytes..][..stored_bytes].copy_from_slice(row);
+                values[i] = [
+                    row_values.scale,
+                    row_values.l2_sq,
+                    row_values.correction,
+                    0.0,
+                ];
+            } else {
+                wrong_size = true;
+            }
+        })?;
+        if wrong_size {
+            return Err(UploadFailure::Operation(OperationError::service_error(
+                "a row's size differs from the reader's",
             )));
         }
         Self::check_delivered(delivered, ids.len())?;
@@ -477,8 +542,8 @@ impl GpuBuildVectors {
         &self.device
     }
 
-    pub fn form(&self) -> F32ScoreForm {
-        self.form
+    pub fn score(&self) -> &RowScore {
+        &self.score
     }
 
     /// Stored vectors, deleted included.
@@ -514,8 +579,9 @@ impl GpuBuildVectors {
         &self.buffers
     }
 
-    /// One f32 per vector: what its score form takes (0.0 for Dot), or for scalar codes the
-    /// offset of the code.
+    /// [`VALUE_FLOATS`] per vector: first what its score form takes (0.0 for Dot), or for
+    /// scalar codes the offset of the code; for TurboQuant the scale, squared length, and
+    /// correction.
     pub fn values(&self) -> &Arc<gpu::Buffer> {
         &self.values
     }
@@ -668,13 +734,8 @@ mod tests {
         // The quantizer pads its codes
         let dim = reader.dim();
         assert!(dim >= stored_dim);
-        assert_eq!(
-            vectors.format(),
-            RowFormat::Bytes {
-                dim,
-                score: reader.score(),
-            },
-        );
+        assert_eq!(vectors.format(), RowFormat::Bytes { dim },);
+        assert_eq!(vectors.score(), &RowScore::Scalar(reader.score()));
         let ids: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();
         let mut expected = vec![(Vec::new(), 0.0); POINTS];
         reader
@@ -729,8 +790,8 @@ mod tests {
             GpuBuildVectors::from_rows(
                 RowReader::Halves(
                     &crate::index::hnsw_index::gpu::pipnn::test_util::RowsReader(&rows),
+                    form,
                 ),
-                form,
                 test_device(),
                 unlimited(),
                 0,
@@ -751,7 +812,7 @@ mod tests {
         let source = IndexBuildVectors::Original(&storage);
         let stopped = AtomicBool::new(false);
         let padded_row_bytes = 48 * size_of::<half::f16>();
-        let needed = POINTS as u64 * (padded_row_bytes as u64 + 4) + 1000;
+        let needed = POINTS as u64 * (padded_row_bytes + VALUE_BYTES) as u64 + 1000;
         let new = |limits: VramLimits| {
             GpuBuildVectors::new(source, test_device(), limits, 1000, &stopped).unwrap()
         };

@@ -100,7 +100,7 @@ pub(crate) fn new_gpu_matrix_scorer<'a>(
         "GPU PiPNN: scoring {} on {} as {:?}, tile {tile:?}",
         format_name(source),
         device.name(),
-        vectors.form(),
+        vectors.score(),
     );
     let matrix = GpuMatrix::new(Arc::new(vectors), tile, cpu);
     let stats = matrix.stats();
@@ -133,14 +133,23 @@ mod tests {
 
     use common::types::PointOffsetType;
     use parking_lot::Mutex;
+    use quantization::turboquant::TQBits;
+    use rand::prelude::*;
+    use rand_distr::StandardNormal;
     use rstest::rstest;
 
     use super::rows::RowFormat;
     use super::test_util::{test_device, unlimited};
     use super::{GpuScorer, new_gpu_matrix_scorer};
-    use crate::index::hnsw_index::pipnn::vectors::test_fixture::{Fixture, POINTS, binary, scalar};
-    use crate::types::{BinaryQuantizationEncoding, Distance};
+    use crate::data_types::vectors::{VectorElementType, VectorRef};
+    use crate::index::hnsw_index::pipnn::vectors::IndexBuildVectors;
+    use crate::index::hnsw_index::pipnn::vectors::test_fixture::{
+        COPIES, DIM, Fixture, POINTS, binary, scalar, turbo,
+    };
+    use crate::types::{BinaryQuantizationEncoding, Distance, TurboQuantBitSize};
     use crate::vector_storage::matrix_scorer::{MatrixCols, MatrixJob, MatrixScorer};
+    use crate::vector_storage::turbo::appendable_turbo_vector_storage::open_appendable_turbo_vector_storage;
+    use crate::vector_storage::{VectorStorage as _, VectorStorageEnum};
 
     /// Each job's rows of (column position, score), best first.
     fn picks(scorer: &MatrixScorer<'_>, jobs: &[MatrixJob<'_>]) -> Vec<Vec<Vec<(u32, f32)>>> {
@@ -184,7 +193,7 @@ mod tests {
             matches!(format, RowFormat::Bits { .. }),
             "uploaded as {format:?}",
         );
-        assert_picks_of_the_cpu(&fixture);
+        assert_picks_of_the_cpu(fixture.source());
     }
 
     /// Scalar quantization is uploaded as its codes, and the kernels multiply their bytes in
@@ -200,13 +209,77 @@ mod tests {
             matches!(format, RowFormat::Bytes { .. }),
             "uploaded as {format:?}",
         );
-        assert_picks_of_the_cpu(&fixture);
+        assert_picks_of_the_cpu(fixture.source());
     }
 
-    /// The GPU scorer of the fixture's vectors picks what their CPU scorer picks, with the
-    /// same scores.
-    fn assert_picks_of_the_cpu(fixture: &Fixture) {
-        let source = fixture.source();
+    /// TurboQuant is uploaded as the rows its matrix scorer multiplies, bits or signed bytes,
+    /// with the values of each vector, and the kernels make the score of them as the CPU
+    /// does: the same picks with the same scores, ties included, for every width and
+    /// distance, TQ+ corrections included.
+    #[rstest]
+    fn turbo_rows_match_the_cpu(
+        #[values(
+            TurboQuantBitSize::Bits1,
+            TurboQuantBitSize::Bits1_5,
+            TurboQuantBitSize::Bits2,
+            TurboQuantBitSize::Bits4,
+            TurboQuantBitSize::Bits8
+        )]
+        bits: TurboQuantBitSize,
+        #[values(Distance::Dot, Distance::Cosine, Distance::Euclid)] distance: Distance,
+    ) {
+        let fixture = Fixture::new(&turbo(bits), distance, false);
+        let format = RowFormat::of(fixture.source()).unwrap();
+        let expected = match bits {
+            TurboQuantBitSize::Bits1 | TurboQuantBitSize::Bits1_5 => {
+                matches!(format, RowFormat::Bits { .. })
+            }
+            TurboQuantBitSize::Bits2 | TurboQuantBitSize::Bits4 | TurboQuantBitSize::Bits8 => {
+                matches!(format, RowFormat::Bytes { .. })
+            }
+        };
+        assert!(expected, "uploaded as {format:?}");
+        assert_picks_of_the_cpu(fixture.source());
+    }
+
+    /// A storage of TurboQuant vectors is uploaded as its codes too, signed bytes scored as
+    /// the CPU scores them. But for 16 bits, whose values no row of bytes holds: half floats.
+    #[rstest]
+    fn turbo_storages_match_the_cpu(
+        #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
+        #[values(Distance::Dot, Distance::Cosine, Distance::Euclid)] distance: Distance,
+    ) {
+        let _scope = common::ambient::test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = VectorStorageEnum::DenseTurboAppendableMemmap(Box::new(
+            open_appendable_turbo_vector_storage(dir.path(), DIM, distance, bits, true).unwrap(),
+        ));
+        let mut rng = StdRng::seed_from_u64(7);
+        let vectors: Vec<Vec<f32>> = (0..POINTS - COPIES)
+            .map(|_| (0..DIM).map(|_| rng.sample(StandardNormal)).collect())
+            .collect();
+        // Copies of the first vectors last: ties
+        let copies = vectors[..COPIES].to_vec();
+        for (id, vector) in vectors.into_iter().chain(copies).enumerate() {
+            let vector = distance.preprocess_vector::<VectorElementType>(vector);
+            storage
+                .insert_vector(id as PointOffsetType, VectorRef::from(&vector))
+                .unwrap();
+        }
+        let source = IndexBuildVectors::Original(&storage);
+        let format = RowFormat::of(source).unwrap();
+        match bits {
+            TQBits::Bits4 | TQBits::Bits8 => {
+                assert!(matches!(format, RowFormat::Bytes { .. }), "{format:?}");
+                assert_picks_of_the_cpu(source);
+            }
+            TQBits::Bits16 => assert!(matches!(format, RowFormat::Halves { .. }), "{format:?}"),
+            TQBits::Bits1 | TQBits::Bits1_5 | TQBits::Bits2 => unreachable!(),
+        }
+    }
+
+    /// The GPU scorer of the vectors picks what their CPU scorer picks, with the same scores.
+    fn assert_picks_of_the_cpu(source: IndexBuildVectors<'_>) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()

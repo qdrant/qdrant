@@ -5,7 +5,7 @@ use common::types::PointOffsetType;
 
 use super::kernels::{Binding, Tile};
 use super::launch::LaunchJob;
-use super::vectors::OTHER_STORAGE_BINDINGS;
+use super::vectors::{OTHER_STORAGE_BINDINGS, VALUE_BYTES};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::vector_storage::matrix_scorer::MatrixCols;
 
@@ -145,7 +145,8 @@ impl LaunchCounts {
         let times = |count: usize, per: u64| (count as u64).saturating_mul(per);
         let bytes = match binding {
             Binding::Values => return None,
-            Binding::SlabIds | Binding::SlabValues => times(self.slab_rows, word),
+            Binding::SlabIds => times(self.slab_rows, word),
+            Binding::SlabValues => times(self.slab_rows, VALUE_BYTES as u64),
             Binding::Slab => times(
                 self.slab_rows.saturating_add(self.slab_pad_rows),
                 row_bytes as u64,

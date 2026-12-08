@@ -16,6 +16,8 @@ mod quantized;
 mod score_form;
 #[cfg(test)]
 pub(crate) mod test_fixture;
+#[cfg(feature = "gpu")]
+mod turbo_rows;
 
 #[cfg(feature = "gpu")]
 pub use bit_codes::BitCodeReader;
@@ -27,6 +29,8 @@ use quantization::DuplicateKey;
 pub use score_form::F32Metric;
 #[cfg(feature = "gpu")]
 pub use score_form::F32ScoreForm;
+#[cfg(feature = "gpu")]
+pub use turbo_rows::TurboRowReader;
 
 use crate::common::operation_error::OperationResult;
 use crate::vector_storage::VectorStorageEnum;
@@ -79,6 +83,16 @@ impl<'a> IndexBuildVectors<'a> {
         match self {
             Self::Original(_) => None,
             Self::Quantized(quantized) => bit_codes::bit_code_reader(quantized),
+        }
+    }
+
+    /// Reads the vectors as the rows of TurboQuant's matrix scorer. `None` unless they are
+    /// TurboQuant, quantized or stored as such, at a width and distance that have rows.
+    #[cfg(feature = "gpu")]
+    pub fn turbo_row_reader(self) -> Option<Box<dyn TurboRowReader + 'a>> {
+        match self {
+            Self::Original(storage) => turbo_rows::original_reader(storage),
+            Self::Quantized(quantized) => turbo_rows::quantized_reader(quantized),
         }
     }
 

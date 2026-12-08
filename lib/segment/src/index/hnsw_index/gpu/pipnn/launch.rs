@@ -515,8 +515,8 @@ mod tests {
         PlusMinusOne,
         /// ±1 uploaded as binary codes, as binary quantization is.
         SignBits,
-        /// 0..=127 uploaded as scalar codes, as scalar quantization is: integer dot
-        /// products, exact in f32 at the dims of the tests.
+        /// -128..=127 uploaded as scalar codes: integer dot products, exact in f32 at the
+        /// dims of the tests.
         CodeBytes,
         /// Small non-negative integers, standing in for u8: exact dot products, and the
         /// same two products with the inverse norms on both sides, so exact scores.
@@ -534,7 +534,7 @@ mod tests {
                             Data::PlusMinusOne | Data::SignBits => {
                                 (rng.random_range(0..2) * 2 - 1) as f32
                             }
-                            Data::CodeBytes => rng.random_range(0..=127) as f32,
+                            Data::CodeBytes => rng.random_range(-128..=127) as f32,
                             Data::SmallIntegers => rng.random_range(0..=15) as f32,
                             Data::Normal => stored(rng.sample(StandardNormal)),
                         })

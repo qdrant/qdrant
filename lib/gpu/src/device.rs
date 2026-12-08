@@ -82,6 +82,9 @@ pub struct Device {
     /// Does the device support half precision floats.
     has_half_precision: bool,
 
+    /// Does the device support double precision floats in shaders.
+    has_double_precision: bool,
+
     /// Is `VK_KHR_cooperative_matrix` enabled: matrix products on the device's matrix hardware.
     has_cooperative_matrix: bool,
 
@@ -89,9 +92,9 @@ pub struct Device {
     /// floats accumulated in f32, per subgroup.
     has_cooperative_matrix_f16: bool,
 
-    /// Whether the cooperative matrices include the product of a 16 x 32 matrix of bytes by
-    /// a 32 x 16 one into a 16 x 16 one of 32-bit unsigned integers, within a subgroup.
-    has_cooperative_matrix_u8: bool,
+    /// Whether the cooperative matrices include the product of a 16 x 32 matrix of signed
+    /// bytes by a 32 x 16 one into a 16 x 16 one of 32-bit integers, within a subgroup.
+    has_cooperative_matrix_i8: bool,
 }
 
 // GPU execution queue.
@@ -180,8 +183,6 @@ impl Device {
             })
             .collect();
 
-        let physical_device_features = vk::PhysicalDeviceFeatures::default();
-
         // Define Vulkan features that we need.
         let mut enabled_physical_device_features_1_1 =
             vk::PhysicalDeviceVulkan11Features::default();
@@ -205,6 +206,12 @@ impl Device {
                 &mut enabled_physical_devices_features,
             );
         };
+
+        // Doubles are optional: shaders that need a correctly rounded quotient make it of them.
+        let has_double_precision =
+            enabled_physical_devices_features.features.shader_float64 == vk::TRUE;
+        let physical_device_features =
+            vk::PhysicalDeviceFeatures::default().shader_float64(has_double_precision);
 
         // From Vulkan 1.1 we need storage buffer 16 bit access.
         if !enabled_physical_device_features_1_1.storage_buffer16_bit_access == 0 {
@@ -245,7 +252,7 @@ impl Device {
         physical_device_features_1_2 = physical_device_features_1_2
             .vulkan_memory_model(has_cooperative_matrix)
             .vulkan_memory_model_device_scope(has_cooperative_matrix);
-        let (has_cooperative_matrix_f16, has_cooperative_matrix_u8) = if has_cooperative_matrix {
+        let (has_cooperative_matrix_f16, has_cooperative_matrix_i8) = if has_cooperative_matrix {
             let loader = ash::khr::cooperative_matrix::Instance::new(
                 instance.entry(),
                 instance.vk_instance(),
@@ -277,8 +284,8 @@ impl Device {
                 ),
                 has_product(
                     32,
-                    vk::ComponentTypeKHR::UINT8,
-                    vk::ComponentTypeKHR::UINT32,
+                    vk::ComponentTypeKHR::SINT8,
+                    vk::ComponentTypeKHR::SINT32,
                 ),
             )
         } else {
@@ -493,9 +500,10 @@ impl Device {
             max_compute_workgroup_subgroups,
             name: vk_physical_device.name.clone(),
             has_half_precision,
+            has_double_precision,
             has_cooperative_matrix,
             has_cooperative_matrix_f16,
-            has_cooperative_matrix_u8,
+            has_cooperative_matrix_i8,
         }))
     }
 
@@ -610,6 +618,11 @@ impl Device {
         self.has_half_precision
     }
 
+    /// Whether shaders can use `double`.
+    pub fn has_double_precision(&self) -> bool {
+        self.has_double_precision
+    }
+
     /// Whether shaders can use `GL_KHR_cooperative_matrix`. The supported matrix shapes and
     /// element types still have to be queried.
     pub fn has_cooperative_matrix(&self) -> bool {
@@ -622,10 +635,10 @@ impl Device {
         self.has_cooperative_matrix_f16
     }
 
-    /// Whether a subgroup multiplies a 16 x 32 cooperative matrix of bytes by a 32 x 16 one
-    /// into a 16 x 16 one of 32-bit unsigned integers, exactly.
-    pub fn has_cooperative_matrix_u8(&self) -> bool {
-        self.has_cooperative_matrix_u8
+    /// Whether a subgroup multiplies a 16 x 32 cooperative matrix of signed bytes by a
+    /// 32 x 16 one into a 16 x 16 one of 32-bit integers, exactly.
+    pub fn has_cooperative_matrix_i8(&self) -> bool {
+        self.has_cooperative_matrix_i8
     }
 
     pub fn compute_queue(&self) -> &Queue {

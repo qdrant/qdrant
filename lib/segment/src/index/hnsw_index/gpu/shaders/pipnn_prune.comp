@@ -45,7 +45,7 @@
 layout(local_size_x = WORKGROUP) in;
 
 layout(set = 0, binding = BINDING_VALUES) readonly restrict buffer Values {
-    float data[];
+    vec4 data[];
 } values;
 
 // The candidates of the batch's points, point after point
@@ -114,9 +114,9 @@ void main() {
     precise float acc[MR][MR];
 #ifdef ELEM_BYTES
     // The slices are added as integers: exact
-    uint tot[MR][MR];
+    int tot[MR][MR];
     [[unroll]] for (uint i = 0; i < MR; i++)
-        [[unroll]] for (uint j = 0; j < MR; j++) { acc[i][j] = 0.0; tot[i][j] = 0u; }
+        [[unroll]] for (uint j = 0; j < MR; j++) { acc[i][j] = 0.0; tot[i][j] = 0; }
 #else
     precise float tot[MR][MR];
     [[unroll]] for (uint i = 0; i < MR; i++)
@@ -155,7 +155,7 @@ void main() {
             // A slice of products of bytes is below 2^24: an integer, exactly
             [[unroll]] for (uint i = 0; i < MR; i++)
                 [[unroll]] for (uint j = 0; j < MR; j++) {
-                    tot[i][j] += uint(acc[i][j]);
+                    tot[i][j] += int(acc[i][j]);
                     acc[i][j] = 0.0;
                 }
 #else
@@ -183,7 +183,7 @@ void main() {
     [[unroll]] for (uint i = 0; i < MR; i++) {
         uint r = ty * MR + i;
         if (r < n) {
-            float valueR = values.data[candidates.data[first + r]];
+            vec4 valueR = values.data[candidates.data[first + r]];
             [[unroll]] for (uint j = 0; j < MR; j++) {
                 uint c = tx * MR + j;
                 if (c < n) {

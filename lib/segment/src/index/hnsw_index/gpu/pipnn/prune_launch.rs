@@ -699,7 +699,8 @@ mod tests {
         CandidateScores::Lattice,
         None
     )]
-    // One point per batch, its candidates over 20 vector buffers
+    // One point per batch, its candidates over 6 vector buffers: the fewest rows per buffer
+    // whose bytes still hold the values of every row, which are one buffer
     #[case::dot_split_buffers(
         F32Metric::Dot,
         IntegerData::PlusMinusOne,
@@ -707,7 +708,7 @@ mod tests {
         64,
         32,
         CandidateScores::Real,
-        Some(100)
+        Some(334)
     )]
     #[case::xhigh_slots(
         F32Metric::Euclid,
@@ -763,7 +764,9 @@ mod tests {
         let values: Vec<f32> = rows.iter().map(|row| form.vector_value(row)).collect();
         let row_bytes = match data.test_rows() {
             TestRows::Halves => GpuBuildVectors::row_bytes_of_dim(dim),
-            TestRows::Bits => RowReader::Bits(&SignRowsReader(&rows)).format().row_bytes(),
+            TestRows::Bits => RowReader::Bits(&SignRowsReader(&rows), form)
+                .format()
+                .row_bytes(),
             TestRows::Bytes => {
                 let reader = ByteRowsReader { rows: &rows, form };
                 RowReader::Bytes(&reader).format().row_bytes()

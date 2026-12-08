@@ -35,7 +35,7 @@ layout(set = 0, binding = BINDING_SLAB) readonly restrict buffer Slab {
 } slab;
 
 layout(set = 0, binding = BINDING_SLAB_VALUES) readonly restrict buffer SlabValues {
-    float data[];
+    vec4 data[];
 } slabValues;
 
 // (job, row tile, column tile, 0)
@@ -108,9 +108,9 @@ void main() {
     precise float acc[MR][NC];
 #ifdef ELEM_BYTES
     // The slices are added as integers: exact
-    uint tot[MR][NC];
+    int tot[MR][NC];
     [[unroll]] for (uint i = 0; i < MR; i++)
-        [[unroll]] for (uint j = 0; j < NC; j++) { acc[i][j] = 0.0; tot[i][j] = 0u; }
+        [[unroll]] for (uint j = 0; j < NC; j++) { acc[i][j] = 0.0; tot[i][j] = 0; }
 #else
     precise float tot[MR][NC];
     [[unroll]] for (uint i = 0; i < MR; i++)
@@ -154,7 +154,7 @@ void main() {
             // A slice of products of bytes is below 2^24: an integer, exactly
             [[unroll]] for (uint i = 0; i < MR; i++)
                 [[unroll]] for (uint j = 0; j < NC; j++) {
-                    tot[i][j] += uint(acc[i][j]);
+                    tot[i][j] += int(acc[i][j]);
                     acc[i][j] = 0.0;
                 }
 #else
@@ -178,14 +178,14 @@ void main() {
 #endif
 
     // The scores of the tile into shared memory (the stage is free after the last barrier)
-    float va[MR], vb[NC];
+    vec4 va[MR], vb[NC];
     [[unroll]] for (uint i = 0; i < MR; i++) {
         uint r = rt * TR + ty * MR + i;
-        va[i] = r < n ? slabValues.data[job.slabRow + r] : 0.0;
+        va[i] = r < n ? slabValues.data[job.slabRow + r] : vec4(0.0);
     }
     [[unroll]] for (uint j = 0; j < NC; j++) {
         uint c = ct * TC + tx * NC + j;
-        vb[j] = c < L ? slabValues.data[job.slabCol + c] : 0.0;
+        vb[j] = c < L ? slabValues.data[job.slabCol + c] : vec4(0.0);
     }
     [[unroll]] for (uint i = 0; i < MR; i++)
         [[unroll]] for (uint j = 0; j < NC; j++)
