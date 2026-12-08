@@ -74,12 +74,14 @@ fn cold_nested_index_prefers_index_over_serial_checks() {
 
             let cold = memory.is_some_and(|memory| memory.is_cold());
             let filter_io = view.payload_index.filter_io(&filter, &estimation).unwrap();
-            assert_eq!(
-                filter_io.reads_per_check,
-                usize::from(cold),
-                "{filter_io:?}"
-            );
-            assert_eq!(filter_io.prepare_reads, usize::from(cold), "{filter_io:?}");
+            if cold {
+                // One cold field per check, one page of its posting list
+                let filter_io = filter_io.expect("checks read a cold index");
+                assert_eq!(filter_io.reads_per_check, 1, "{filter_io:?}");
+                assert_eq!(filter_io.prepare_reads, 1, "{filter_io:?}");
+            } else {
+                assert_eq!(filter_io, None);
+            }
             let pre_filter = view.should_pre_filter(&filter, &estimation, limit).unwrap();
             assert_eq!(
                 pre_filter, cold,

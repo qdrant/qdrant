@@ -51,13 +51,13 @@ pub trait PayloadIndexRead {
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize>;
 
     /// Disk IO of evaluating `filter`, matching about `estimation` points, on cold field
-    /// indexes (`memory: cold`): the reads to prepare the index path's candidates, and the reads
-    /// of each point check. See [`FilterIo`].
+    /// indexes (`memory: cold`), see [`FilterIo`]. `None` if no check of the filter reads a
+    /// cold field index.
     fn filter_io(
         &self,
         filter: &Filter,
         estimation: &CardinalityEstimation,
-    ) -> OperationResult<FilterIo>;
+    ) -> OperationResult<Option<FilterIo>>;
 
     /// Estimate amount of points (min, max) which satisfies filtering of a nested condition.
     fn estimate_nested_cardinality(

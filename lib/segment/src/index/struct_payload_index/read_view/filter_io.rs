@@ -11,11 +11,25 @@ use super::materialization::reads_posting_list;
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::{CardinalityEstimation, FieldIndexRead, PrimaryCondition};
+use crate::index::query_optimization::expected_checks::COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
 use crate::index::query_optimization::filter_io::FilterIo;
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::types::{Condition, Filter, IsEmptyCondition, IsNullCondition, MinShould};
 use crate::vector_storage::VectorStorageRead;
+
+/// Posting-list entries in one disk page: 4 KiB of `u32` point offsets.
+const POSTING_ENTRIES_PER_PAGE: usize = 4096 / size_of::<u32>();
+
+/// Disk round trips to read a posting list of `posting_len` entries sequentially.
+fn posting_reads(posting_len: usize) -> usize {
+    posting_len.div_ceil(POSTING_ENTRIES_PER_PAGE)
+}
+
+/// Disk round trips of checking `checks` points in batches, whose reads overlap.
+fn batched_reads(checks: usize) -> usize {
+    checks.div_ceil(COLD_SERIAL_TO_BATCHED_CHECKS_RATIO)
+}
 
 /// Disk round trips and candidates of reading one primary clause.
 struct PrimaryRead {
@@ -35,28 +49,22 @@ where
         &self,
         filter: &Filter,
         estimation: &CardinalityEstimation,
-    ) -> OperationResult<FilterIo> {
+    ) -> OperationResult<Option<FilterIo>> {
         let mut cold_fields = Vec::new();
         self.collect_cold_fields(filter, None, &mut cold_fields);
         let reads_per_check = cold_fields.len();
 
         let available = self.available_point_count();
         if reads_per_check == 0 {
-            // No cold reads: planners compare check counts instead, see
-            // `FilterIo::index_is_cheaper`. Skip estimating the primary clauses again.
-            return Ok(FilterIo {
-                prepare_reads: 0,
-                reads_per_check,
-                index_checks: available,
-            });
+            return Ok(None);
         }
         if estimation.primary_clauses.is_empty() {
             // A full scan: every point is checked against the filter
-            return Ok(FilterIo {
+            return Ok(Some(FilterIo {
                 prepare_reads: 0,
                 reads_per_check,
                 index_checks: available,
-            });
+            }));
         }
 
         let mut prepare_reads = 0usize;
@@ -75,11 +83,11 @@ where
         } else {
             candidates.min(available)
         };
-        Ok(FilterIo {
+        Ok(Some(FilterIo {
             prepare_reads,
             reads_per_check,
             index_checks,
-        })
+        }))
     }
 
     /// Mirrors [`Self::query_field`]: the first index of the field that answers the
@@ -123,10 +131,10 @@ where
                 0
             } else if reads_posting_list(condition) {
                 // Nested indexes list elements, not points, so this undercounts their pages
-                FilterIo::posting_reads(candidates)
+                posting_reads(candidates)
             } else {
                 // Checked point by point in one batched pass, see `query_field`
-                FilterIo::batched_reads(candidates)
+                batched_reads(candidates)
             };
             return Ok(PrimaryRead { reads, candidates });
         }
@@ -212,5 +220,20 @@ where
         if is_cold && !cold_fields.contains(&full_key) {
             cold_fields.push(full_key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_posting_and_batched_reads() {
+        assert_eq!(posting_reads(0), 0);
+        assert_eq!(posting_reads(1), 1);
+        assert_eq!(posting_reads(1024), 1);
+        assert_eq!(posting_reads(1025), 2);
+        assert_eq!(batched_reads(16), 1);
+        assert_eq!(batched_reads(17), 2);
     }
 }

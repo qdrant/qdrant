@@ -66,7 +66,7 @@ where
         &self,
         filter: &Filter,
         estimation: &CardinalityEstimation,
-    ) -> OperationResult<FilterIo> {
+    ) -> OperationResult<Option<FilterIo>> {
         self.estimate_filter_io(filter, estimation)
     }
 

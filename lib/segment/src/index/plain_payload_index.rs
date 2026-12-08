@@ -107,14 +107,9 @@ impl PayloadIndexRead for PlainPayloadIndex {
         &self,
         _filter: &Filter,
         _estimation: &CardinalityEstimation,
-    ) -> OperationResult<FilterIo> {
-        // Both read paths check every point the same way here: the "index" path is a full
-        // scan, so the cost of one check doesn't decide between them.
-        Ok(FilterIo {
-            prepare_reads: 0,
-            reads_per_check: 0,
-            index_checks: self.id_tracker.borrow().available_point_count(),
-        })
+    ) -> OperationResult<Option<FilterIo>> {
+        // No field indexes: checks read the payload storage, which isn't priced as cold
+        Ok(None)
     }
 
     /// Forward to non nested implementation.
