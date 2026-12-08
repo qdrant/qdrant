@@ -2,6 +2,7 @@ use common::types::ScoreType;
 use ordered_float::OrderedFloat;
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, SearchParams, WithPayloadInterface, WithVector};
 
 use super::prefetch_results::SourceScore;
@@ -39,7 +40,7 @@ pub struct RootPlan {
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
     /// Attach the results of each prefetch to the returned points
-    pub with_prefetch_scores: bool,
+    pub with_prefetch_scores: WithPrefetchScores,
 }
 
 #[derive(Debug, PartialEq)]
@@ -202,7 +203,11 @@ impl PlannedQuery {
         };
 
         // Prefetch results only exist for queries with prefetches
-        root_plan.with_prefetch_scores = with_prefetch_scores && has_prefetches;
+        root_plan.with_prefetch_scores = if has_prefetches {
+            with_prefetch_scores
+        } else {
+            WithPrefetchScores::DISABLED
+        };
 
         self.root_plans.push(root_plan);
 
@@ -277,7 +282,7 @@ impl PlannedQuery {
             merge_plan,
             with_vector,
             with_payload,
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         })
     }
 
@@ -364,7 +369,7 @@ impl PlannedQuery {
             merge_plan,
             with_vector,
             with_payload,
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         })
     }
 

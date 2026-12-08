@@ -17,6 +17,7 @@ use itertools::Itertools;
 use segment::data_types::index::{TextIndexParams, TextScoringParams};
 use segment::data_types::query_context::fancy_idf;
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::json_path::JsonPath;
 use segment::types::{
@@ -110,7 +111,7 @@ fn request(query: ScoringQuery, limit: usize, offset: usize) -> ShardQueryReques
         params: None,
         with_vector: false.into(),
         with_payload: false.into(),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     }
 }
 

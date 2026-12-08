@@ -16,6 +16,7 @@ use common::budget::ResourceBudget;
 use rstest::rstest;
 use segment::data_types::facets::FacetParams;
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
     Distance, ExtendedPointId, Payload, PayloadFieldSchema, PayloadSchemaType,
     WithPayloadInterface, WithVector,
@@ -233,7 +234,7 @@ async fn read(collection: &Collection, op: ReadOp) -> CollectionResult<()> {
                 with_payload: WithPayloadInterface::Bool(false),
                 with_vector: WithVector::Bool(false),
                 score_threshold: None,
-                with_prefetch_scores: false,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             };
             collection
                 .query(request, None, None, shard_selection, None)

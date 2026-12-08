@@ -5,6 +5,7 @@ use ordered_float::OrderedFloat;
 use segment::common::operation_error::OperationError;
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::vectors::{MultiDenseVectorInternal, NamedQuery, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::json_path::JsonPath;
 use segment::types::*;
 use sparse::common::sparse_vector::SparseVector;
@@ -64,7 +65,7 @@ fn test_try_from_double_rescore() {
         }),
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -123,7 +124,7 @@ fn test_try_from_double_rescore() {
                     })
                 }))
             },
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }]
     );
 }
@@ -148,7 +149,7 @@ fn test_try_from_limit_offset_saturates_on_overflow() {
         params: None,
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -173,7 +174,7 @@ fn test_try_from_no_prefetch() {
         params: Some(SearchParams::default()),
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -204,7 +205,7 @@ fn test_try_from_no_prefetch() {
                 sources: vec![Source::SearchesIdx(0)],
                 rescore_stages: None,
             },
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }]
     );
 }
@@ -228,7 +229,7 @@ fn test_try_from_no_prefetch_mmr() {
         params: None,
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(true),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -303,7 +304,7 @@ fn test_try_from_hybrid_query() {
         params: None,
         with_payload: WithPayloadInterface::Bool(false),
         with_vector: WithVector::Bool(true),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -357,7 +358,7 @@ fn test_try_from_hybrid_query() {
                     params: None,
                 }))
             },
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }]
     );
 }
@@ -377,7 +378,7 @@ fn test_try_from_rrf_without_source() {
         params: None,
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]);
@@ -429,7 +430,7 @@ fn test_base_params_mapping_in_try_from() {
         params: top_level_params.clone(),
         with_payload: WithPayloadInterface::Bool(true),
         with_vector: WithVector::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -451,7 +452,7 @@ fn test_base_params_mapping_in_try_from() {
                     params: top_level_params,
                 }))
             },
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }]
     );
 
@@ -526,7 +527,7 @@ fn test_detect_max_depth() {
         params: None,
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
     assert_eq!(request.prefetches_depth(), 0);
 
@@ -625,7 +626,7 @@ fn test_from_batch_of_requests() {
             params: None,
             with_payload: WithPayloadInterface::Bool(false),
             with_vector: WithVector::Bool(false),
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         },
         // A no-prefetch scroll query
         ShardQueryRequest {
@@ -638,7 +639,7 @@ fn test_from_batch_of_requests() {
             params: None,
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(false),
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         },
         // A double fusion query
         ShardQueryRequest {
@@ -667,7 +668,7 @@ fn test_from_batch_of_requests() {
             params: None,
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(true),
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         },
     ];
 
@@ -692,7 +693,7 @@ fn test_from_batch_of_requests() {
                     sources: vec![Source::SearchesIdx(0)],
                     rescore_stages: None,
                 },
-                with_prefetch_scores: false,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             },
             RootPlan {
                 with_vector: WithVector::Bool(false),
@@ -701,7 +702,7 @@ fn test_from_batch_of_requests() {
                     sources: vec![Source::ScrollsIdx(0)],
                     rescore_stages: None,
                 },
-                with_prefetch_scores: false,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             },
             RootPlan {
                 with_vector: WithVector::Bool(true),
@@ -732,7 +733,7 @@ fn test_from_batch_of_requests() {
                         params: None,
                     })),
                 },
-                with_prefetch_scores: false,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             },
         ]
     );
@@ -771,7 +772,7 @@ fn test_try_from_text_without_prefetch() {
         params: None,
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -799,7 +800,7 @@ fn test_try_from_text_without_prefetch() {
                 sources: vec![Source::TextsIdx(0)],
                 rescore_stages: None,
             },
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }]
     );
 }
@@ -845,7 +846,7 @@ fn test_try_from_text_prefetch_fused() {
         params: None,
         with_payload: WithPayloadInterface::Bool(false),
         with_vector: WithVector::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -885,7 +886,7 @@ fn test_try_from_text_rescore() {
         params: None,
         with_payload: WithPayloadInterface::Bool(false),
         with_vector: WithVector::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let at_root = request(vec![prefetch()], ScoringQuery::Text(text_query("fox")));
@@ -964,7 +965,7 @@ fn test_try_from_text_carries_the_idf_corpus() {
         params: Some(params),
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
-        with_prefetch_scores: false,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
     let as_prefetch = |params| ShardQueryRequest {
         prefetches: vec![ShardPrefetch {

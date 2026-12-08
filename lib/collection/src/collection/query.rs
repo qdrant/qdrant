@@ -370,7 +370,7 @@ impl Collection {
                 // If the root query is a Fusion, the returned results correspond to each the prefetches.
 
                 // Record the results of the points in each prefetch before fusing them
-                let prefetch_results = with_prefetch_scores.then(|| {
+                let prefetch_results = with_prefetch_scores.is_enabled().then(|| {
                     let sources_score: Vec<_> = prefetches
                         .iter()
                         .map(|prefetch| SourceScore::from_scoring_query(prefetch.query.as_ref()))

@@ -463,6 +463,13 @@ message WithVectorsSelector {
   }
 }
 
+message WithPrefetchScoresSelector {
+  oneof selector_options {
+    // If `true` - return the score of each point in every prefetch, if `false` - none
+    bool enable = 1;
+  }
+}
+
 message QuantizationSearchParams {
   // If set to true, search will ignore quantized vector data
   optional bool ignore = 1;
@@ -1201,8 +1208,8 @@ message QueryPoints {
   optional LookupLocation lookup_from = 14;
   // If set, overrides global timeout setting for this request. Unit is seconds.
   optional uint64 timeout = 15;
-  // Return the score of each point in every prefetch of the request. Default is false.
-  optional bool with_prefetch_scores = 16;
+  // Options for returning the score of each point in every prefetch of the request. Default is false.
+  optional WithPrefetchScoresSelector with_prefetch_scores = 16;
 }
 
 // Defines how an error in one of the queries of a batch affects the whole batch
@@ -1497,7 +1504,7 @@ message ScoredPoint {
   optional ShardKey shard_key = 7;
   // Order by value
   optional OrderValue order_value = 8;
-  // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
+  // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
   // Element `i` belongs to the prefetch `i` of the request.
   repeated PrefetchResult prefetch = 9;
 }

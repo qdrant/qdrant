@@ -10,6 +10,7 @@ use ordered_float::OrderedFloat;
 use parking_lot::Mutex;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayloadInterface, WithVector};
 use shard::query::planned_query::RescoreStages;
 use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
@@ -199,7 +200,7 @@ impl LocalShard {
         search_runtime_handle: &'a AdaptiveSearchHandle,
         timeout: Duration,
         depth: usize,
-        with_prefetch_scores: bool,
+        with_prefetch_scores: WithPrefetchScores,
     ) -> BoxFuture<'a, CollectionResult<Vec<Vec<ScoredPoint>>>> {
         async move {
             let MergePlan {
@@ -211,7 +212,7 @@ impl LocalShard {
             let max_len = plan_sources.len();
             let mut sources = Vec::with_capacity(max_len);
 
-            let sources_score: Vec<SourceScore> = if with_prefetch_scores {
+            let sources_score: Vec<SourceScore> = if with_prefetch_scores.is_enabled() {
                 plan_sources.iter().map(Source::source_score).collect()
             } else {
                 Vec::new()
@@ -237,7 +238,7 @@ impl LocalShard {
                                 search_runtime_handle,
                                 timeout,
                                 depth + 1,
-                                with_prefetch_scores,
+                                with_prefetch_scores.clone(),
                             )
                             .await?
                             .into_iter();
@@ -258,6 +259,7 @@ impl LocalShard {
                 let rescored = if let Some(rescore_params) = shard_level {
                     // Record the results of the points in each source before rescoring them
                     let prefetch_results = with_prefetch_scores
+                        .is_enabled()
                         .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
 
                     let mut rescored = self

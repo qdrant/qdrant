@@ -13,6 +13,7 @@ use common::ambient::{AmbientContext, AmbientFutureExt};
 use itertools::Itertools;
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
     PointIdType, PrefetchResult, ScoredPoint, SearchParams, WithPayloadInterface, WithVector,
 };
@@ -132,7 +133,7 @@ fn request(
         params: Some(exact()),
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
-        with_prefetch_scores,
+        with_prefetch_scores: WithPrefetchScores::from(with_prefetch_scores),
     }
 }
 

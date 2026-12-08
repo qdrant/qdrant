@@ -10,6 +10,7 @@ use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface, OrderV
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, NamedQuery, VectorInternal, VectorStructInternal,
 };
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::index::field_index::full_text_index::tokenizers::Tokenizer;
 use segment::types::{
@@ -634,7 +635,7 @@ pub(super) async fn apply_query(
                     }),
                     with_vector: WithVector::Bool(false),
                     with_payload: WithPayloadInterface::Bool(false),
-                    with_prefetch_scores: false,
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
                 },
                 None,
                 None,
@@ -734,7 +735,7 @@ pub(super) async fn apply_query_fusion(
                 params: None,
                 with_vector: WithVector::Bool(false),
                 with_payload: WithPayloadInterface::Bool(false),
-                with_prefetch_scores: false,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             },
             None,
             None,
@@ -1460,7 +1461,7 @@ pub(super) async fn apply_query_text(
                     params: None,
                     with_vector: WithVector::Bool(false),
                     with_payload: WithPayloadInterface::Bool(false),
-                    with_prefetch_scores: false,
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
                 },
                 None,
                 None,

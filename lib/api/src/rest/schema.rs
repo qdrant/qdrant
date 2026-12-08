@@ -10,6 +10,7 @@ use segment::common::utils::MaybeOneOrMany;
 use segment::data_types::index::{StemmingAlgorithm, StopwordsInterface, TokenizerType};
 use segment::data_types::order_by::OrderByInterface;
 use segment::data_types::vectors::{DenseVector, MultiDenseVector};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::json_path::JsonPath;
 use segment::types::{
     Condition, Filter, GeoPoint, IntPayloadType, Payload, PointIdType, SearchParams, ShardKey,
@@ -479,7 +480,7 @@ pub struct ScoredPoint {
     /// Order-by value
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<segment::data_types::order_by::OrderValue>,
-    /// Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is true.
+    /// Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is enabled.
     /// Element `i` belongs to the prefetch `i` of the request.
     /// `null` if the point did not come out of that prefetch.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,9 +664,9 @@ pub struct QueryRequestInternal {
     #[serde(default)]
     pub lookup_from: Option<LookupLocation>,
 
-    /// Return the score of each point in every prefetch of the request. Default is false.
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
     /// The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.
-    pub with_prefetch_scores: Option<bool>,
+    pub with_prefetch_scores: Option<WithPrefetchScores>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]

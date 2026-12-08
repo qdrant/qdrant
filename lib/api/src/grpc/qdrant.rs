@@ -8352,6 +8352,26 @@ pub mod with_vectors_selector {
     }
 }
 #[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WithPrefetchScoresSelector {
+    #[prost(oneof = "with_prefetch_scores_selector::SelectorOptions", tags = "1")]
+    pub selector_options: ::core::option::Option<
+        with_prefetch_scores_selector::SelectorOptions,
+    >,
+}
+/// Nested message and enum types in `WithPrefetchScoresSelector`.
+pub mod with_prefetch_scores_selector {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum SelectorOptions {
+        /// If `true` - return the score of each point in every prefetch, if `false` - none
+        #[prost(bool, tag = "1")]
+        Enable(bool),
+    }
+}
+#[allow(clippy::all)]
 #[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -9614,9 +9634,9 @@ pub struct QueryPoints {
     #[prost(uint64, optional, tag = "15")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
-    /// Return the score of each point in every prefetch of the request. Default is false.
-    #[prost(bool, optional, tag = "16")]
-    pub with_prefetch_scores: ::core::option::Option<bool>,
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
+    #[prost(message, optional, tag = "16")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -10118,7 +10138,7 @@ pub struct ScoredPoint {
     /// Order by value
     #[prost(message, optional, tag = "8")]
     pub order_value: ::core::option::Option<OrderValue>,
-    /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is true.
+    /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
     /// Element `i` belongs to the prefetch `i` of the request.
     #[prost(message, repeated, tag = "9")]
     pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
@@ -14260,8 +14280,8 @@ pub struct QueryShardPoints {
     pub with_payload: ::core::option::Option<WithPayloadSelector>,
     #[prost(message, optional, tag = "10")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
-    #[prost(bool, optional, tag = "11")]
-    pub with_prefetch_scores: ::core::option::Option<bool>,
+    #[prost(message, optional, tag = "11")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {

@@ -19,6 +19,7 @@ use segment::data_types::index::{
 };
 use segment::data_types::modifier::Modifier;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedMultiDenseVector, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::data_types::{facets as segment_facets, vectors as segment_vectors};
 use segment::index::query_optimization::rescore_formula::parsed_formula::{
     DatetimeExpression, DecayKind, ParsedExpression, ParsedFormula,
@@ -71,8 +72,9 @@ use crate::grpc::qdrant::{
     QuantizationType, RepeatedIntegers, RepeatedStrings, ScalarQuantization, ScoredPoint,
     SearchParams, ShardKey, ShardKeyDescription, StopwordsSet, StrictModeConfig, TextIndexParams,
     TextScoringParams, TextScoringType, TokenizerType, UpdateResult, UpdateResultInternal,
-    ValuesCount, VectorsSelector, WithPayloadSelector, WithVectorsSelector, prefetch_result,
-    shard_key, with_vectors_selector,
+    ValuesCount, VectorsSelector, WithPayloadSelector, WithPrefetchScoresSelector,
+    WithVectorsSelector, prefetch_result, shard_key, with_prefetch_scores_selector,
+    with_vectors_selector,
 };
 use crate::grpc::{
     self, BinaryQuantizationEncoding, BinaryQuantizationQueryEncoding, DecayParamsExpression,
@@ -1469,6 +1471,31 @@ impl From<WithVectorsSelector> for segment::types::WithVector {
             Some(with_vectors_selector::SelectorOptions::Enable(enabled)) => Self::Bool(enabled),
             Some(with_vectors_selector::SelectorOptions::Include(include)) => {
                 Self::Selector(include.names)
+            }
+        }
+    }
+}
+
+impl From<WithPrefetchScores> for WithPrefetchScoresSelector {
+    fn from(with_prefetch_scores: WithPrefetchScores) -> Self {
+        let selector_options = match with_prefetch_scores {
+            WithPrefetchScores::Bool(enabled) => {
+                with_prefetch_scores_selector::SelectorOptions::Enable(enabled)
+            }
+        };
+        Self {
+            selector_options: Some(selector_options),
+        }
+    }
+}
+
+impl From<WithPrefetchScoresSelector> for WithPrefetchScores {
+    fn from(selector: WithPrefetchScoresSelector) -> Self {
+        let WithPrefetchScoresSelector { selector_options } = selector;
+        match selector_options {
+            None => WithPrefetchScores::DISABLED,
+            Some(with_prefetch_scores_selector::SelectorOptions::Enable(enabled)) => {
+                WithPrefetchScores::Bool(enabled)
             }
         }
     }
@@ -4192,6 +4219,24 @@ mod prefetch_results_tests {
         prefetch: Option<segment::types::PrefetchResults>,
     ) -> SegmentPrefetchResult {
         SegmentPrefetchResult { score, prefetch }
+    }
+
+    #[test]
+    fn with_prefetch_scores_selector_round_trip() {
+        for enabled in [true, false] {
+            let options = WithPrefetchScores::Bool(enabled);
+            let grpc = WithPrefetchScoresSelector::from(options.clone());
+            assert_eq!(WithPrefetchScores::from(grpc), options);
+        }
+
+        // A selector without options disables prefetch scores
+        let empty = WithPrefetchScoresSelector {
+            selector_options: None,
+        };
+        assert_eq!(
+            WithPrefetchScores::from(empty),
+            WithPrefetchScores::DISABLED
+        );
     }
 
     /// Prefetch results cross gRPC between nodes, so they must survive a round trip.
