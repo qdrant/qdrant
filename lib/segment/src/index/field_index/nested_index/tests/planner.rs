@@ -73,7 +73,13 @@ fn cold_nested_index_prefers_index_over_serial_checks() {
             assert!(estimation.exp > 50, "{estimation:?}");
 
             let cold = memory.is_some_and(|memory| memory.is_cold());
-            assert_eq!(view.payload_index.checks_read_cold(&filter), cold);
+            let filter_io = view.payload_index.filter_io(&filter, &estimation).unwrap();
+            assert_eq!(
+                filter_io.reads_per_check,
+                usize::from(cold),
+                "{filter_io:?}"
+            );
+            assert_eq!(filter_io.prepare_reads, usize::from(cold), "{filter_io:?}");
             let pre_filter = view.should_pre_filter(&filter, &estimation, limit).unwrap();
             assert_eq!(
                 pre_filter, cold,

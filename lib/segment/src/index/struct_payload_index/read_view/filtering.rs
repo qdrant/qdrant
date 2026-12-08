@@ -208,3 +208,48 @@ where
         })
     }
 }
+
+/// Whether the primary clauses of `estimation` yield exactly the points matching `filter`, so
+/// that no candidate needs checking against it.
+///
+/// Primary clauses only come from positive conditions, so they never cover a `must_not`
+/// condition, even one equal to a primary clause. E.g. a proxy segment reads `HasId` of its
+/// deleted points as `must: HasId(ids), must_not: HasId(ids)`.
+///
+/// With `min_count > 1`, the primary clauses of `min_should` are the smallest condition of each
+/// combination: candidates, not the matching points. E.g. `min_should: [A, B, A], min_count: 2`
+/// makes both A and B primary, but means A.
+///
+/// The primary clauses come from one group only (`must`, `should` or `min_should`), but a
+/// condition of another group is still primary if it equals one of them. E.g.
+/// `should: [A, B], min_should: [A]` can take `[A, B]` from `should`, which also makes the
+/// `min_should` condition primary, but means A.
+pub(super) fn primary_clauses_match_filter(
+    filter: &Filter,
+    estimation: &CardinalityEstimation,
+) -> bool {
+    let positive_groups = [
+        filter.must.as_deref(),
+        filter.should.as_deref(),
+        filter
+            .min_should
+            .as_ref()
+            .map(|min_should| min_should.conditions.as_slice()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|conditions| !conditions.is_empty())
+    .count();
+    positive_groups <= 1
+        && filter
+            .must_not
+            .as_ref()
+            .is_none_or(|conditions| conditions.is_empty())
+        && filter
+            .min_should
+            .as_ref()
+            .is_none_or(|min_should| min_should.min_count <= 1)
+        && filter
+            .iter_conditions()
+            .all(|condition| estimation.is_primary(condition))
+}

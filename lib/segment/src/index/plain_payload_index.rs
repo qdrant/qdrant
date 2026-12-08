@@ -24,6 +24,7 @@ use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, FacetIndex, PayloadBlockCondition};
 use crate::index::payload_config::PayloadConfig;
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
@@ -102,10 +103,18 @@ impl PayloadIndexRead for PlainPayloadIndex {
         Ok(self.id_tracker.borrow().available_point_count())
     }
 
-    fn checks_read_cold(&self, _filter: &Filter) -> bool {
+    fn filter_io(
+        &self,
+        _filter: &Filter,
+        _estimation: &CardinalityEstimation,
+    ) -> OperationResult<FilterIo> {
         // Both read paths check every point the same way here: the "index" path is a full
         // scan, so the cost of one check doesn't decide between them.
-        false
+        Ok(FilterIo {
+            prepare_reads: 0,
+            reads_per_check: 0,
+            index_checks: self.id_tracker.borrow().available_point_count(),
+        })
     }
 
     /// Forward to non nested implementation.

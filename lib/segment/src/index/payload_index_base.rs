@@ -16,6 +16,7 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -49,9 +50,14 @@ pub trait PayloadIndexRead {
     /// points its primary clauses yield, or every point without primary clauses.
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize>;
 
-    /// Whether checking points against `filter` one at a time reads a cold field index
-    /// (`memory: cold`) serving one of its conditions. Each such check waits on the disk.
-    fn checks_read_cold(&self, filter: &Filter) -> bool;
+    /// Disk IO of evaluating `filter`, matching about `estimation` points, on cold field
+    /// indexes (`memory: cold`): the reads to prepare the index path's candidates, and the reads
+    /// of each point check. See [`FilterIo`].
+    fn filter_io(
+        &self,
+        filter: &Filter,
+        estimation: &CardinalityEstimation,
+    ) -> OperationResult<FilterIo>;
 
     /// Estimate amount of points (min, max) which satisfies filtering of a nested condition.
     fn estimate_nested_cardinality(

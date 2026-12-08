@@ -11,7 +11,6 @@ use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
-use crate::index::query_optimization::expected_checks::COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -28,16 +27,17 @@ where
     /// checking each against it, versus getting all filtered points from the index and then
     /// sorting them afterwards. Returns true if the index is cheaper.
     ///
-    /// Both costs are counted in checks of one point. In RAM a check costs about the same on
-    /// either path, so the planner compares counts: the expected number of points the stream
-    /// advances through until `limit` of them match, against the filter's `max` cardinality.
+    /// When the checks read no cold field index, both costs are counted in checks of one
+    /// point, which cost about the same on either path: the expected number of points the
+    /// stream advances through until `limit` of them match, against the filter's `max`
+    /// cardinality.
     ///
-    /// When the checks read a cold field index (`memory: cold`), the paths differ in IO: the
-    /// stream checks points one at a time, each waiting for its own disk round trip, while the
-    /// index path reads posting lists sequentially and checks its candidates in batches, whose
-    /// reads overlap. A streamed check then costs [`COLD_SERIAL_TO_BATCHED_CHECKS_RATIO`] batched
-    /// ones, and the index path costs the candidates its primary clauses yield, or a full scan
-    /// without them, see [`PayloadIndexRead::materialization_cost`].
+    /// When they read cold field indexes (`memory: cold`), the paths differ in disk IO, see
+    /// [`FilterIo`]: the stream checks points one at a time, each waiting for the round trips
+    /// of every cold index it reads, while the index path reads posting lists sequentially and
+    /// checks its candidates in batches, whose reads overlap.
+    ///
+    /// [`FilterIo`]: crate::index::query_optimization::filter_io::FilterIo
     pub fn should_pre_filter(
         &self,
         filter: &Filter,
@@ -55,15 +55,14 @@ where
         let exp_stream_checks =
             (limit.unwrap_or(available_points) as f64 / check_probability) as usize;
 
-        if !self.payload_index.checks_read_cold(filter) {
-            // Assume it would require about `query cardinality` checks.
-            let exp_index_checks = query_cardinality.max;
-            return Ok(exp_stream_checks > exp_index_checks);
+        let filter_io = self.payload_index.filter_io(filter, query_cardinality)?;
+        if let Some(index_is_cheaper) = filter_io.index_is_cheaper(exp_stream_checks) {
+            return Ok(index_is_cheaper);
         }
 
-        let stream_cost = exp_stream_checks.saturating_mul(COLD_SERIAL_TO_BATCHED_CHECKS_RATIO);
-        let index_cost = self.payload_index.materialization_cost(query_cardinality)?;
-        Ok(stream_cost > index_cost)
+        // Assume it would require about `query cardinality` checks.
+        let exp_index_checks = query_cardinality.max;
+        Ok(exp_stream_checks > exp_index_checks)
     }
 
     pub fn read_by_id_stream(
