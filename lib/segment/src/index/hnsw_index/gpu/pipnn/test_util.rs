@@ -251,7 +251,7 @@ pub(crate) fn tolerance(form: F32ScoreForm, value_a: f32, value_b: f32, score: f
     1e-4 * scale.max(1.0)
 }
 
-/// `got` has the length of `want`, its scores equal those of `want` rank by rank within `tol`,
+/// `got` has the length of `want` and no column twice, its scores equal those of `want` rank by rank within `tol`,
 /// and every pick of `got` scores within `tol` of what `score_of` gives its column.
 pub(crate) fn assert_rows_match(
     got: &[(u32, f32)],
@@ -260,6 +260,8 @@ pub(crate) fn assert_rows_match(
     tol: impl Fn(f32) -> f32,
 ) {
     assert_eq!(got.len(), want.len(), "got {got:?}, want {want:?}");
+    let columns: std::collections::HashSet<u32> = got.iter().map(|&(col, _)| col).collect();
+    assert_eq!(columns.len(), got.len(), "a column twice in {got:?}");
     for (rank, (&(col, score), &(_, want_score))) in got.iter().zip(want).enumerate() {
         assert!(
             (score - want_score).abs() <= tol(want_score),

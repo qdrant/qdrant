@@ -319,30 +319,34 @@ impl Carving<'_> {
         let prepared: Vec<Prepared> = next
             .into_par_iter()
             .zip(shares)
-            .map(|(next, progress)| match next {
-                Next::Leaf(leaf) => {
-                    progress.add();
-                    Prepared::Leaves(vec![leaf])
-                }
-                Next::Split {
-                    points,
-                    seed,
-                    stalls,
-                } => {
-                    // Half for its matrix job, half for its clusters
-                    let (matrix, clusters) = progress.halves();
-                    let step = self.sample(points, depth, seed, stalls, clusters);
-                    Prepared::Carve {
-                        step: Box::new(step),
-                        matrix,
+            .map(|(next, progress)| {
+                Ok(match next {
+                    Next::Leaf(leaf) => {
+                        progress.add();
+                        Prepared::Leaves(vec![leaf])
                     }
-                }
-                Next::Chunks { points, seed } => {
-                    progress.add();
-                    Prepared::Leaves(random_chunks(points, max_leaf_size, seed))
-                }
+                    Next::Split {
+                        points,
+                        seed,
+                        stalls,
+                    } => {
+                        // A stopped build doesn't sample the clusters it will not score
+                        check_process_stopped(self.stopped)?;
+                        // Half for its matrix job, half for its clusters
+                        let (matrix, clusters) = progress.halves();
+                        let step = self.sample(points, depth, seed, stalls, clusters);
+                        Prepared::Carve {
+                            step: Box::new(step),
+                            matrix,
+                        }
+                    }
+                    Next::Chunks { points, seed } => {
+                        progress.add();
+                        Prepared::Leaves(random_chunks(points, max_leaf_size, seed))
+                    }
+                })
             })
-            .collect();
+            .collect::<OperationResult<_>>()?;
 
         // The leaves of each cluster, `None` for the ones carved below
         let mut leaves = Vec::with_capacity(prepared.len());

@@ -14,7 +14,8 @@ pub(crate) struct GpuStats {
     pub failed: AtomicBool,
     /// Launches run on the GPU.
     pub launches: AtomicUsize,
-    /// Jobs scored on the CPU because the GPU failed.
+    /// Jobs scored on the CPU because the GPU failed. Not the jobs that never went to the GPU:
+    /// the ones over the capacity of a launch are scored on the CPU without a count.
     pub fallback_jobs: AtomicUsize,
     /// Phases handed to the CPU: `k = 0`, `k > MAX_GPU_K`, or after the GPU failed.
     pub cpu_phases: AtomicUsize,
@@ -60,9 +61,9 @@ impl GpuStats {
             prune_nanos,
         } = self;
         log::debug!(
-            "GPU PiPNN: {} launches, {:?} on the GPU, {:?} waiting for it; {} phases and {} jobs \
-             left to the CPU; prune: {} points in {} batches in {:?}, {} levels left to the \
-             CPU{}",
+            "GPU PiPNN: {} launches, {:?} on the GPU, {:?} waiting for it; {} phases left to the \
+             CPU, {} jobs retried on it after a GPU error; prune: {} points in {} batches in \
+             {:?}, {} levels left to the CPU{}",
             launches.load(Ordering::Relaxed),
             Duration::from_nanos(launch_nanos.load(Ordering::Relaxed)),
             Duration::from_nanos(lock_wait_nanos.load(Ordering::Relaxed)),

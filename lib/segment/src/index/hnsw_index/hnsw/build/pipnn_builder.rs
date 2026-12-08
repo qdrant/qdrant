@@ -307,12 +307,10 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
         drop(gpu_prune);
         // Also when the build failed or was stopped
         #[cfg(feature = "gpu")]
-        if let Some(stats) = self.gpu_stats.take() {
+        let gpu_stats = self.gpu_stats.take();
+        #[cfg(feature = "gpu")]
+        if let Some(stats) = &gpu_stats {
             stats.log();
-            #[cfg(feature = "testing")]
-            if links.is_ok() {
-                count_gpu_pipnn_build(&stats);
-            }
         }
         let links = links?.ok_or_else(|| {
             OperationError::service_error("PiPNN can't sketch the vectors it was selected for")
@@ -325,6 +323,11 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
             graph.add_new_point(point, point_links);
         }
         drop(main_graph);
+        // Only now: a build stopped above has no main graph
+        #[cfg(all(feature = "gpu", feature = "testing"))]
+        if let Some(stats) = &gpu_stats {
+            count_gpu_pipnn_build(stats);
+        }
         debug!(
             "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with PiPNN",
             timer.elapsed()
