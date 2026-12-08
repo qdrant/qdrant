@@ -152,9 +152,11 @@ fn scan_keys_for_substring<'a, T: MapIndexRead<'a, str>>(
     index: &'a T,
     substring: &str,
 ) -> OperationResult<Vec<EcoString>> {
+    // Built once, rather than per key as `str::contains` would.
+    let finder = memchr::memmem::Finder::new(substring);
     let mut keys = Vec::new();
     index.for_each_value(|key| {
-        if key.contains(substring) {
+        if finder.find(key.as_bytes()).is_some() {
             keys.push(EcoString::from(key));
         }
         Ok(())
