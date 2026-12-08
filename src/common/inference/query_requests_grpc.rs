@@ -688,4 +688,3 @@ mod tests {
         assert!(convert_query_with_inferred(query, &inferred).is_ok());
     }
 }
-
