@@ -115,6 +115,9 @@ pub fn process_response_error_with_inference_usage(
     for header_pair in headers {
         response_builder.insert_header(header_pair);
     }
+    if http_code == http::StatusCode::NOT_MODIFIED {
+        return response_builder.finish();
+    }
     response_builder.json(json_body)
 }
 
@@ -267,6 +270,16 @@ impl ResponseError for HttpError {
             StorageError::InsufficientStorage { .. } => http::StatusCode::INSUFFICIENT_STORAGE,
         }
     }
+
+    fn error_response(&self) -> HttpResponse {
+        let status = self.status_code();
+        if status == http::StatusCode::NOT_MODIFIED {
+            return HttpResponse::build(status).finish();
+        }
+        HttpResponse::build(status)
+            .insert_header(header::ContentType::plaintext())
+            .body(self.to_string())
+    }
 }
 
 impl From<StorageError> for HttpError {
@@ -284,5 +297,51 @@ impl From<CollectionError> for HttpError {
 impl From<std::io::Error> for HttpError {
     fn from(err: std::io::Error) -> Self {
         HttpError(err.into()) // TODO: Is this good enough?.. 🤔
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use actix_web::body::{BodySize, MessageBody};
+
+    use super::*;
+
+    fn assert_empty_not_modified(response: &HttpResponse) {
+        assert_eq!(response.status(), http::StatusCode::NOT_MODIFIED);
+        assert!(matches!(
+            response.body().size(),
+            BodySize::None | BodySize::Sized(0)
+        ));
+        assert!(response.headers().get(header::CONTENT_TYPE).is_none());
+    }
+
+    #[test]
+    fn not_modified_error_response_has_no_body() {
+        let error = HttpError::from(StorageError::EmptyPartialSnapshot { shard_id: 0 });
+        assert_empty_not_modified(&error.error_response());
+    }
+
+    #[test]
+    fn not_modified_process_response_error_has_no_body() {
+        let response = process_response_error(
+            StorageError::EmptyPartialSnapshot { shard_id: 0 },
+            Instant::now(),
+            None,
+        );
+        assert_empty_not_modified(&response);
+    }
+
+    #[test]
+    fn bad_input_error_response_has_plain_text_body() {
+        let error = HttpError::from(StorageError::bad_input("wrong vector size"));
+        let response = error.error_response();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&header::HeaderValue::from_static(
+                "text/plain; charset=utf-8"
+            )),
+        );
+        assert!(matches!(response.body().size(), BodySize::Sized(n) if n > 0));
     }
 }
