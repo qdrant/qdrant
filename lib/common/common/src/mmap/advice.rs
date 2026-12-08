@@ -130,6 +130,11 @@ pub trait Madviseable {
                 LazyLock::new(|| memmap2::Advice::PopulateRead.is_supported());
 
             if *POPULATE_READ_IS_SUPPORTED {
+                // Under `MADV_RANDOM` (the global default) readahead is off, and
+                // `MADV_POPULATE_READ` alone faults the mapping in one synchronous 4 KiB
+                // read at a time. Request readahead of the whole mapping first, so
+                // populating waits on a few large reads instead.
+                self.will_need_impl();
                 match self.advise_impl(memmap2::Advice::PopulateRead) {
                     Ok(()) => return,
                     Err(err) => log::warn!(
@@ -144,6 +149,9 @@ pub trait Madviseable {
     }
 
     fn populate_simple_impl(&self);
+
+    /// Call [`will_need`] on the whole mapping.
+    fn will_need_impl(&self);
 
     /// Hint to the OS that pages backing this memory map can be reclaimed.
     ///
@@ -242,6 +250,10 @@ impl Madviseable for memmap2::Mmap {
         populate_simple(self);
     }
 
+    fn will_need_impl(&self) {
+        will_need(self);
+    }
+
     #[cfg(unix)]
     unsafe fn unchecked_advise_impl(&self, advice: UncheckedAdvice) -> io::Result<()> {
         unsafe { self.unchecked_advise(advice) }
@@ -261,6 +273,10 @@ impl Madviseable for memmap2::MmapMut {
 
     fn populate_simple_impl(&self) {
         populate_simple(self);
+    }
+
+    fn will_need_impl(&self) {
+        will_need(self);
     }
 
     #[cfg(unix)]
@@ -283,6 +299,11 @@ impl Madviseable for memmap2::MmapRaw {
     fn populate_simple_impl(&self) {
         let mmap = unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) };
         populate_simple(mmap);
+    }
+
+    fn will_need_impl(&self) {
+        let mmap = unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) };
+        will_need(mmap);
     }
 
     #[cfg(unix)]
