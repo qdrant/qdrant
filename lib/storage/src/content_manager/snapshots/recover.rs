@@ -196,11 +196,12 @@ async fn _do_recover_from_snapshot(
         Some(collection) => collection,
         None => {
             log::debug!("Collection {collection_pass} does not exist, creating it");
-            let operation =
-                CollectionMetaOperations::CreateCollection(CreateCollectionOperation::new(
+            let operation = CollectionMetaOperations::CreateCollection(
+                CreateCollectionOperation::for_existing_collection(
                     collection_pass.to_string(),
                     snapshot_config.clone().into(),
-                )?);
+                )?,
+            );
             dispatcher
                 .submit_collection_meta_op(operation, auth.clone(), None)
                 .await?;

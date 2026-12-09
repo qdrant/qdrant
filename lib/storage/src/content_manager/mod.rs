@@ -21,6 +21,7 @@ pub mod consensus_manager;
 pub mod consensus_state_machine;
 pub mod conversions;
 pub mod errors;
+pub mod hnsw_request_limits;
 pub mod shard_distribution;
 pub mod snapshots;
 #[cfg(feature = "staging")]

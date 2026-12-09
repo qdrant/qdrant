@@ -316,7 +316,23 @@ pub struct CreateCollectionOperation {
 }
 
 impl CreateCollectionOperation {
+    /// Operation for a create collection request.
     pub fn new(
+        collection_name: String,
+        create_collection: CreateCollection,
+    ) -> StorageResult<Self> {
+        create_collection.validate_hnsw_limits().map_err(|errs| {
+            StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
+        })?;
+
+        Self::for_existing_collection(collection_name, create_collection)
+    }
+
+    /// Operation for a collection that exists already: restored from a snapshot, or moved from
+    /// standalone to cluster mode. Unlike [`Self::new`], it skips the limits for new requests in
+    /// [`hnsw_request_limits`](super::hnsw_request_limits), which a collection created before
+    /// they existed may exceed.
+    pub fn for_existing_collection(
         collection_name: String,
         create_collection: CreateCollection,
     ) -> StorageResult<Self> {
@@ -422,8 +438,12 @@ impl UpdateCollectionOperation {
         collection_name: String,
         update_collection: UpdateCollection,
     ) -> StorageResult<Self> {
-        // API-layer-independent validation, see `CreateCollectionOperation::new`.
+        // API-layer-independent validation, see `CreateCollectionOperation::for_existing_collection`.
         update_collection.validate().map_err(|errs| {
+            StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
+        })?;
+
+        update_collection.validate_hnsw_limits().map_err(|errs| {
             StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
         })?;
 
