@@ -828,3 +828,112 @@ async fn shard_id_scopes_file_access_to_that_shard() {
 
     drop_service(service, storage_dir).await;
 }
+
+/// Errors name the file relative to the storage directory, never by its absolute path.
+fn assert_names_storage_relative_path(err: &Status, path: &str, storage_dir: &Path) {
+    let message = err.message();
+    let expected = format!("{COLLECTIONS_DIR}/{TEST_COLLECTION_NAME}/{TEST_SHARD_ID}/{path}");
+    assert!(message.contains(&expected), "{message}");
+    for server_path in [
+        storage_dir.to_path_buf(),
+        fs_err::canonicalize(storage_dir).unwrap(),
+    ] {
+        let server_path = server_path.to_str().unwrap();
+        assert!(!message.contains(server_path), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn missing_file_errors_do_not_disclose_server_path() {
+    let (service, storage_dir, _shard_dir) = create_service_async().await;
+    let path = "missing/file.bin";
+
+    let errors = [
+        service
+            .file_length(Request::new(FileLengthRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_bytes(Request::new(ReadBytesRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+                byte_offset: 0,
+                length: 1,
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_whole(Request::new(ReadWholeRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_batch(Request::new(ReadBatchRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+                ranges: vec![ReadBatchRange {
+                    byte_offset: 0,
+                    length: 1,
+                }],
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_bytes_stream(Request::new(ReadBytesStreamRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+                byte_offset: 0,
+                length: 1,
+            }))
+            .await
+            .err()
+            .unwrap(),
+        service
+            .list_files(Request::new(ListFilesRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                prefix_path: path.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+    ];
+
+    for err in &errors {
+        assert_eq!(err.code(), Code::NotFound, "{}", err.message());
+        assert_names_storage_relative_path(err, path, storage_dir.path());
+    }
+
+    drop_service(service, storage_dir).await;
+}
+
+#[tokio::test]
+async fn io_errors_do_not_disclose_server_path() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    // Reading a directory as a file fails with an I/O error
+    write_shard_file(&shard_dir, "segments/data.bin", b"data");
+    let path = "segments";
+
+    let err = service
+        .read_whole(Request::new(ReadWholeRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: path.to_string(),
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Code::Internal, "{}", err.message());
+    assert_names_storage_relative_path(&err, path, storage_dir.path());
+
+    drop_service(service, storage_dir).await;
+}
