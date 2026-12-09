@@ -37,7 +37,7 @@ pub use info::ShardGenerationsInfo;
 /// The most generations a shard keeps. Older ones are dropped.
 ///
 /// Dropping old generations is always safe: two lists that no longer share any id only lead to a
-/// full copy.
+/// full copy, see [`ShardGenerations::sync_kind`].
 pub const MAX_GENERATIONS: usize = 16;
 
 /// Identifies one generation: the updates applied by one replica after one recovery.
@@ -113,6 +113,19 @@ impl From<ShardGenerations> for Vec<Generation> {
     }
 }
 
+/// How a reader syncs from a source with a partial snapshot, see [`ShardGenerations::sync_kind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncKind {
+    /// The reader is at or before the fork point: send the files that changed after the reader's
+    /// versions.
+    Forward { fork_point: SeqNumberType },
+    /// The reader is past the fork point: its files with versions above the fork point must be
+    /// sent again.
+    Rewind { fork_point: SeqNumberType },
+    /// The reader and the source share no history: send everything.
+    Full,
+}
+
 impl ShardGenerations {
     /// Generations of a new, empty shard.
     pub fn new_shard() -> Self {
@@ -179,6 +192,64 @@ impl ShardGenerations {
         generations.drain(..excess);
 
         Self { generations }
+    }
+
+    /// The fork point of a reader at `reader_version` and a source at `source_version`.
+    ///
+    /// Up to the fork point, both replicas have the same files. It's where the latest generation
+    /// they share ends: the earlier of its end on the reader and its end on the source. A
+    /// generation ends where the next one starts, or at the replica's version for the last one.
+    ///
+    /// `None` if the lists share no generation.
+    ///
+    /// Matching one generation is enough: an id is created at one recovery, and the list before
+    /// it is copied together with it. So it also works when old generations were dropped from one
+    /// of the lists.
+    pub fn fork_point(
+        reader: &Self,
+        reader_version: SeqNumberType,
+        source: &Self,
+        source_version: SeqNumberType,
+    ) -> Option<SeqNumberType> {
+        let reader = reader.visible(reader_version);
+        let source = source.visible(source_version);
+
+        let (reader_index, source_index) = reader.generations.iter().enumerate().rev().find_map(
+            |(reader_index, generation)| {
+                let source_index = source
+                    .generations
+                    .iter()
+                    .position(|other| other == generation)?;
+                Some((reader_index, source_index))
+            },
+        )?;
+
+        let reader_end = reader.end_of(reader_index, reader_version);
+        let source_end = source.end_of(source_index, source_version);
+
+        Some(reader_end.min(source_end))
+    }
+
+    /// How a reader at `reader_version` syncs from a source at `source_version`.
+    pub fn sync_kind(
+        reader: &Self,
+        reader_version: SeqNumberType,
+        source: &Self,
+        source_version: SeqNumberType,
+    ) -> SyncKind {
+        match Self::fork_point(reader, reader_version, source, source_version) {
+            Some(fork_point) if reader_version <= fork_point => SyncKind::Forward { fork_point },
+            Some(fork_point) => SyncKind::Rewind { fork_point },
+            None => SyncKind::Full,
+        }
+    }
+
+    /// Where the generation at `index` ends, on a shard at `version`.
+    fn end_of(&self, index: usize, version: SeqNumberType) -> SeqNumberType {
+        match self.generations.get(index + 1) {
+            Some(next) => next.start,
+            None => version,
+        }
     }
 
     /// Loads the generations of the shard at `shard_path`.
