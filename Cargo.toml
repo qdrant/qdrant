@@ -158,6 +158,12 @@ console-subscriber = { version = "0.5.0", default-features = false, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = { version = "0.18.0", default-features = false }
 pyroscope = { version = "2.1.0", features = ["backend-pprof-rs", "backend-jemalloc"] }
+# Not used directly. pprof_util enables prost's `no-recursion-limit` feature, which removes the
+# decode depth limit on our gRPC API (GHSA-h4mh-v26f-h4x8). 0.8.1 is the last version on another
+# prost than the API, so the feature does not reach it. Remove the pin once pprof_util drops the
+# feature: <https://github.com/polarsignals/rust-jemalloc-pprof/issues/40>
+# `src/tonic/decode_recursion_limit_tests.rs` fails if the feature reaches the API again.
+pprof_util = "=0.8.1"
 # Backtrace
 rstack-self = { version = "0.3.0", optional = true }
 
