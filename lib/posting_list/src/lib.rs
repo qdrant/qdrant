@@ -4,6 +4,8 @@ mod posting_list;
 #[cfg(test)]
 mod tests;
 mod validate;
+#[cfg(test)]
+mod validate_tests;
 mod value_handler;
 mod view;
 mod visitor;
