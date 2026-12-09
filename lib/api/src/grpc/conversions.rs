@@ -4143,3 +4143,39 @@ mod text_scoring_tests {
         assert!(SegmentTextScoringParams::try_from(unknown).is_err());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a gRPC filter nested `depth` levels deep, each level wrapping the
+    /// previous one in `must -> Condition::Filter`.
+    fn nested_filter(depth: usize) -> Filter {
+        let mut filter = Filter::default();
+        for _ in 0..depth {
+            filter = Filter {
+                must: vec![Condition {
+                    condition_one_of: Some(ConditionOneOf::Filter(filter)),
+                }],
+                ..Default::default()
+            };
+        }
+        filter
+    }
+
+    #[test]
+    fn filter_at_max_nesting_is_accepted() {
+        let filter = nested_filter(MAX_FILTER_NESTING);
+        assert!(segment::types::Filter::try_from(filter).is_ok());
+    }
+
+    #[test]
+    fn filter_beyond_max_nesting_is_rejected_not_crashed() {
+        // One level past the limit must return an error rather than recurse
+        // until the worker-thread stack overflows and aborts the process.
+        // See GHSA-h4mh-v26f-h4x8.
+        let filter = nested_filter(MAX_FILTER_NESTING + 1);
+        let err = segment::types::Filter::try_from(filter).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+}
