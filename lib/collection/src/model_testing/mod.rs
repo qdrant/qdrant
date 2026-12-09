@@ -705,10 +705,11 @@ pub async fn run(
 
     let mut applied = 0usize;
     let mut i = 0usize;
-    // `total_optimized_points` lives on the local shard and resets to 0 on every
-    // close+reopen. Track whether we ever saw optimization during this run so a
-    // restart on the last iteration doesn't send us back to `wait_for_optimizer`
-    // with a zero counter even though the optimizer already ran earlier.
+    // `total_optimized_points` and the optimization counters live on the local shard and reset
+    // on every close+reopen. Track whether we ever saw an optimization during this run so a
+    // restart on the last iteration doesn't send us back to `wait_for_optimizer` with a zero
+    // counter even though the optimizer already ran earlier. A completed optimization counts
+    // even when it produced zero points (e.g. rebuilding an empty segment).
     let mut optimizer_ran_during_run = false;
     // Current optimizer state: starts from `disable_optimizer` and follows `SetOptimizer` ops
     // (persisted in `config.json`, so restarts keep it). Never `Enabled` under
@@ -770,7 +771,7 @@ pub async fn run(
             // tells us which stage it never left.
             stage_breadcrumb(&bar, &format!("op:{i} Restart"));
             let (pre_segments, pre_optimized) = verify::run_summary(&collection).await;
-            if pre_optimized > 0 {
+            if pre_optimized > 0 || verify::completed_optimizations(&collection).await > 0 {
                 optimizer_ran_during_run = true;
             }
             trace.restart(i, model.len(), pre_segments);
@@ -943,7 +944,7 @@ pub async fn run(
     let live = verify::collect_model_from_collection(&collection).await;
     let (live_extra, live_missing) = verify::id_diff(&live, &model);
     let (mut segments, mut optimized) = verify::run_summary(&collection).await;
-    if optimized > 0 {
+    if optimized > 0 || verify::completed_optimizations(&collection).await > 0 {
         optimizer_ran_during_run = true;
     }
     trace.live_verify(
@@ -968,7 +969,7 @@ pub async fn run(
 
     // Confirm the segment optimizer actually fired — but skip on shutdown (short run may
     // not have triggered), when the optimizer is intentionally disabled, or when we
-    // already observed optimization earlier in the run (counter resets on restart).
+    // already observed a completed optimization earlier in the run (counters reset on restart).
     if !interrupted && !disable_optimizer && !optimizer_ran_during_run {
         stage_breadcrumb(&bar, "live: wait_for_optimizer");
         verify::wait_for_optimizer(&collection).await;
@@ -1528,6 +1529,66 @@ mod tests {
             false,
         )
         .await;
+    }
+
+    /// Regression test for the flaky `harness` failure where `wait_for_optimizer` panicked
+    /// with "optimizer did not run within 30s": a valid optimization can complete while
+    /// optimizing zero points (e.g. rebuilding an empty segment for a new storage placement).
+    /// The wait must observe that the optimizer ran, not just that it produced points.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wait_for_optimizer_accepts_zero_point_optimization() {
+        use segment::types::Memory;
+
+        use crate::operations::types::{VectorParamsDiff, VectorsConfigDiff};
+
+        let _scope = ambient::async_test_guard();
+        let storage_dir = temp_dir::model_testing_temp_dir().expect("failed to create temp dir");
+        let seed = 0;
+        let (_, _, collection) = fixture::fixture(
+            HARNESS_SHARD_COUNT,
+            storage_dir.path(),
+            false,
+            HARNESS_MAX_SEGMENT_SIZE_KB,
+            HARNESS_INDEXING_THRESHOLD_KB,
+            false,
+            fixture::text_index_params(seed),
+            fixture::nested_index_setup(seed),
+        )
+        .await;
+
+        // The fixture starts with empty segments in warm storage. Moving every dense vector to
+        // cold storage makes the indexing optimizer rebuild those (still empty) segments: the
+        // optimization completes successfully with zero optimized points.
+        let cold_dense = ALL_CANDIDATES
+            .iter()
+            .filter(|candidate| matches!(candidate.kind, VectorKind::Dense(_)))
+            .map(|candidate| {
+                (
+                    candidate.name.to_string(),
+                    VectorParamsDiff {
+                        hnsw_config: None,
+                        quantization_config: None,
+                        #[expect(deprecated)]
+                        on_disk: None,
+                        memory: Some(Memory::Cold),
+                    },
+                )
+            })
+            .collect();
+        collection
+            .update_vectors_from_diff(&VectorsConfigDiff(cold_dense))
+            .await
+            .expect("failed to update vector storage placement");
+        collection.recreate_optimizers_background();
+
+        verify::wait_for_optimizer(&collection).await;
+
+        let (_, optimized) = verify::run_summary(&collection).await;
+        assert_eq!(
+            optimized, 0,
+            "test setup must reproduce a zero-point optimization"
+        );
+        collection.stop_gracefully().await;
     }
 
     /// Edge-follower gate (`edge-verify` feature): the optimizer-on, restarts-on cell with
