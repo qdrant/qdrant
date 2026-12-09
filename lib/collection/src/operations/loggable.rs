@@ -218,6 +218,33 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_points_log_value_releases_truncated_capacity() {
+        // A large delete by ids: the log entry is retained, so the array must not
+        // keep the capacity of all the original ids after it has been truncated.
+        let ids_count = 100_000;
+        let ids = (0..ids_count as u64)
+            .map(segment::types::PointIdType::from)
+            .collect();
+        let operation = CollectionUpdateOperations::PointOperation(
+            shard::operations::point_ops::PointOperations::DeletePoints { ids },
+        );
+
+        let value = operation.to_log_value();
+
+        let ids = value["delete_points"]["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), MAX_LOGGED_ARRAY_LEN + 1);
+        assert_eq!(
+            ids[MAX_LOGGED_ARRAY_LEN],
+            json!(format!("... ({} more items)", ids_count - MAX_LOGGED_ARRAY_LEN)),
+        );
+        assert!(
+            ids.capacity() < 2 * (MAX_LOGGED_ARRAY_LEN + 1),
+            "truncated array still holds capacity for {} items",
+            ids.capacity(),
+        );
+    }
+
+    #[test]
     fn test_query_batch_log_value_is_bounded() {
         // Mimics an internally generated distance matrix batch: many queries,
         // each carrying a has_id filter with all sampled point ids.
