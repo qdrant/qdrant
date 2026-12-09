@@ -40,10 +40,7 @@ impl SnapshotManifest {
         self.generations = generations;
     }
 
-    /// Segments of the manifest, in the format before generations.
-    ///
-    /// Use this to send the manifest to a peer that may run an older version, which accepts only
-    /// a bare map of segments.
+    /// Segments of the manifest, without generations.
     pub fn segments(&self) -> &HashMap<String, SegmentManifest> {
         &self.segments
     }

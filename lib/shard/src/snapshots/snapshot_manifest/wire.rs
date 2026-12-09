@@ -9,7 +9,8 @@
 //!   and older versions keep their format.
 //!
 //! Older versions reject the new format with 400 Bad Request, because they parse every key as a
-//! segment id. A peer that gets that answer sends [`SnapshotManifest::segments`] instead.
+//! segment id. A newer reader doesn't retry without generations: partial snapshots aren't
+//! deployed with older versions, so the sync fails.
 
 use std::collections::HashMap;
 

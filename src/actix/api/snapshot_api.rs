@@ -859,13 +859,12 @@ async fn recover_partial_snapshot_from(
                 partial_snapshot_temp_path.as_ref(),
             );
 
-            let response = request_partial_snapshot(
-                &http_client,
-                &create_snapshot_url,
-                &snapshot_manifest,
-            )
-            .await?
-            .error_for_status()?;
+            let response = http_client
+                .post(create_snapshot_url)
+                .json(&snapshot_manifest)
+                .send()
+                .await?
+                .error_for_status()?;
 
             if response.status() == reqwest::StatusCode::NOT_MODIFIED {
                 let shard_holder = collection.shards_holder();
@@ -943,40 +942,6 @@ async fn recover_partial_snapshot_from(
     helpers::time_or_accept(future, wait.unwrap_or(true)).await
 }
 
-/// Requests a partial snapshot for `manifest` from the write replica at `create_snapshot_url`.
-///
-/// Sends the manifest with its generations first. Older versions accept only the format before
-/// generations, a bare map of segments: they parse every key as a segment id, so they reject the
-/// manifest with 400 Bad Request. Then the same manifest is sent again as a bare map.
-async fn request_partial_snapshot(
-    http_client: &reqwest::Client,
-    create_snapshot_url: &str,
-    manifest: &SnapshotManifest,
-) -> reqwest::Result<reqwest::Response> {
-    let response = http_client
-        .post(create_snapshot_url)
-        .json(manifest)
-        .send()
-        .await?;
-
-    // Without generations, the manifest already is a bare map of segments
-    if response.status() != reqwest::StatusCode::BAD_REQUEST || manifest.generations().is_none() {
-        return Ok(response);
-    }
-
-    log::debug!(
-        "{create_snapshot_url} rejected the snapshot manifest with generations, \
-         retrying with segments only: {}",
-        response.text().await.unwrap_or_default(),
-    );
-
-    http_client
-        .post(create_snapshot_url)
-        .json(manifest.segments())
-        .send()
-        .await
-}
-
 #[get("/collections/{collection_name}/shards/{shard}/snapshot/partial/manifest")]
 async fn get_partial_snapshot_manifest(
     dispatcher: web::Data<Dispatcher>,
@@ -1033,6 +998,3 @@ pub fn config_snapshots_api(cfg: &mut web::ServiceConfig) {
         .service(recover_partial_snapshot_from)
         .service(get_partial_snapshot_manifest);
 }
-
-#[cfg(test)]
-mod tests;
