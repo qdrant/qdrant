@@ -59,14 +59,14 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "file_exists")
             .await?;
-        let path = Self::resolve_path(&base, &collections_root, &path)?;
+        let (full_path, path) = Self::resolve_path(&base, &collections_root, &path)?;
 
         let fs = Arc::clone(&self.fs);
-        let exists = tokio::task::spawn_blocking(move || match fs.exists(&path) {
+        let exists = tokio::task::spawn_blocking(move || match fs.exists(&full_path) {
             Ok(exists) => Ok(exists),
             Err(UniversalIoError::NotFound { .. }) => Ok(false),
             Err(UniversalIoError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(io_error_to_status(e)),
+            Err(e) => Err(io_error_to_status(e, &path)),
         })
         .await
         .map_err(|e| Status::internal(format!("Task join error: {e}")))??;
@@ -90,13 +90,14 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "list_files")
             .await?;
-        let prefix_path = Self::resolve_path(&base, &collections_root, &prefix_path)?;
+        let (full_prefix_path, prefix_path) =
+            Self::resolve_path(&base, &collections_root, &prefix_path)?;
 
         let fs = Arc::clone(&self.fs);
-        let files = tokio::task::spawn_blocking(move || fs.prefix_list_files(&prefix_path))
+        let files = tokio::task::spawn_blocking(move || fs.prefix_list_files(&full_prefix_path))
             .await
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
-            .map_err(io_error_to_status)?;
+            .map_err(|e| io_error_to_status(e, &prefix_path))?;
 
         let files = files
             .into_iter()
@@ -141,7 +142,7 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "file_length")
             .await?;
-        let path = Self::resolve_path(&base, &collections_root, &path)?;
+        let (full_path, path) = Self::resolve_path(&base, &collections_root, &path)?;
 
         let open_options = OpenOptions {
             writeable: false,
@@ -152,9 +153,11 @@ where
         let fs = Arc::clone(&self.fs);
         let length = tokio::task::spawn_blocking(move || {
             let storage = fs
-                .open(&path, open_options, Default::default())
-                .map_err(io_error_to_status)?;
-            storage.len::<u8>().map_err(io_error_to_status)
+                .open(&full_path, open_options, Default::default())
+                .map_err(|e| io_error_to_status(e, &path))?;
+            storage
+                .len::<u8>()
+                .map_err(|e| io_error_to_status(e, &path))
         })
         .await
         .map_err(|e| Status::internal(format!("Task join error: {e}")))??;
@@ -181,7 +184,7 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "read_bytes")
             .await?;
-        let path = Self::resolve_path(&base, &collections_root, &path)?;
+        let (full_path, path) = Self::resolve_path(&base, &collections_root, &path)?;
         let open_options = OpenOptions {
             writeable: false,
             need_sequential: false,
@@ -192,11 +195,11 @@ where
         let fs = Arc::clone(&self.fs);
         let data = tokio::task::spawn_blocking(move || {
             let storage = fs
-                .open(&path, open_options, Default::default())
-                .map_err(io_error_to_status)?;
+                .open(&full_path, open_options, Default::default())
+                .map_err(|e| io_error_to_status(e, &path))?;
             let cow = storage
                 .read(ReadRange::new(byte_offset, length), Random)
-                .map_err(io_error_to_status)?;
+                .map_err(|e| io_error_to_status(e, &path))?;
             Ok::<_, Status>(cow.into_owned())
         })
         .await
@@ -227,7 +230,7 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "read_bytes_stream")
             .await?;
-        let path = Self::resolve_path(&base, &collections_root, &path)?;
+        let (full_path, path) = Self::resolve_path(&base, &collections_root, &path)?;
         let open_options = OpenOptions {
             writeable: false,
             need_sequential: false,
@@ -235,13 +238,18 @@ where
             advice: AdviceSetting::Advice(Advice::Sequential),
         };
         let range = ReadRange::new(byte_offset, length);
+        // Shared with the chunk reads below, which name it in their errors
+        let path = Arc::<str>::from(path);
         let fs = Arc::clone(&self.fs);
+        let open_path = Arc::clone(&path);
         let (storage, range) = tokio::task::spawn_blocking(move || {
             let s = fs
-                .open(&path, open_options, Default::default())
-                .map_err(io_error_to_status)?;
-            let file_len = s.len::<u8>().map_err(io_error_to_status)?;
-            validate_range(range, file_len).map_err(io_error_to_status)?;
+                .open(&full_path, open_options, Default::default())
+                .map_err(|e| io_error_to_status(e, &open_path))?;
+            let file_len = s
+                .len::<u8>()
+                .map_err(|e| io_error_to_status(e, &open_path))?;
+            validate_range(range, file_len).map_err(|e| io_error_to_status(e, &open_path))?;
             Ok::<_, Status>((s, range))
         })
         .await
@@ -250,27 +258,33 @@ where
         let storage = Arc::new(storage);
 
         let stream = futures::stream::try_unfold(
-            (storage, range.byte_offset, range.length),
-            move |(storage, current_offset, remaining)| async move {
+            (storage, path, range.byte_offset, range.length),
+            move |(storage, path, current_offset, remaining)| async move {
                 if remaining == 0 {
                     return Ok(None);
                 }
 
                 let chunk_size = remaining.min(STREAM_CHUNK_SIZE);
                 let storage_for_read = Arc::clone(&storage);
+                let path_for_read = Arc::clone(&path);
 
                 let data = tokio::task::spawn_blocking(move || {
                     storage_for_read
                         .read(ReadRange::new(current_offset, chunk_size), Random)
                         .map(|cow| cow.into_owned())
-                        .map_err(io_error_to_status)
+                        .map_err(|e| io_error_to_status(e, &path_for_read))
                 })
                 .await
                 .map_err(|e| Status::internal(format!("Task join error: {e}")))??;
 
                 Ok(Some((
                     ReadBytesStreamResponse { data },
-                    (storage, current_offset + chunk_size, remaining - chunk_size),
+                    (
+                        storage,
+                        path,
+                        current_offset + chunk_size,
+                        remaining - chunk_size,
+                    ),
                 )))
             },
         );
@@ -293,7 +307,7 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "read_whole")
             .await?;
-        let path = Self::resolve_path(&base, &collections_root, &path)?;
+        let (full_path, path) = Self::resolve_path(&base, &collections_root, &path)?;
         let open_options = OpenOptions {
             writeable: false,
             need_sequential: false,
@@ -304,15 +318,17 @@ where
         let fs = Arc::clone(&self.fs);
         let data = tokio::task::spawn_blocking(move || {
             let storage = fs
-                .open(&path, open_options, Default::default())
-                .map_err(io_error_to_status)?;
+                .open(&full_path, open_options, Default::default())
+                .map_err(|e| io_error_to_status(e, &path))?;
             // Read exactly the checked length, not `read_whole()`, which looks up the length
             // again: a file that grows in between could otherwise bypass the limit
-            let length = storage.len::<u8>().map_err(io_error_to_status)?;
+            let length = storage
+                .len::<u8>()
+                .map_err(|e| io_error_to_status(e, &path))?;
             check_read_whole_length(length)?;
             let cow = storage
                 .read(ReadRange::new(0, length), Sequential)
-                .map_err(io_error_to_status)?;
+                .map_err(|e| io_error_to_status(e, &path))?;
             Ok::<_, Status>(cow.into_owned())
         })
         .await
@@ -343,7 +359,7 @@ where
         let (base, collections_root) = self
             .check_and_resolve_shard(&auth, &collection_name, shard_id, "read_batch")
             .await?;
-        let path = Self::resolve_path(&base, &collections_root, &path)?;
+        let (full_path, path) = Self::resolve_path(&base, &collections_root, &path)?;
 
         let open_options = OpenOptions {
             writeable: false,
@@ -355,15 +371,15 @@ where
         let fs = Arc::clone(&self.fs);
         let data = tokio::task::spawn_blocking(move || {
             let storage = fs
-                .open(&path, open_options, Default::default())
-                .map_err(io_error_to_status)?;
+                .open(&full_path, open_options, Default::default())
+                .map_err(|e| io_error_to_status(e, &path))?;
             let mut results = ranges.iter().map(|_| Vec::new()).collect::<Vec<_>>();
             storage
                 .read_batch(ranges.into_iter().enumerate(), Random, |idx, chunk| {
                     results[idx].extend_from_slice(chunk);
                     Ok(())
                 })
-                .map_err(io_error_to_status)?;
+                .map_err(|e| io_error_to_status(e, &path))?;
 
             Ok::<_, Status>(results)
         })
