@@ -11,6 +11,7 @@
 //! `lib/segment` has no gRPC: the server registers the transport as a [`RemoteIndexer`].
 
 pub mod blocks;
+pub(crate) mod encoding;
 pub mod executor;
 pub mod layout;
 #[cfg(feature = "testing")]
@@ -18,6 +19,7 @@ pub mod loopback;
 pub mod metrics;
 pub mod registry;
 pub mod submit_error;
+pub(crate) mod upload_cpus;
 pub mod wire;
 
 use std::cell::RefCell;

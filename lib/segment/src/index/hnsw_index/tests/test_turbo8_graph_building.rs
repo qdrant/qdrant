@@ -312,3 +312,52 @@ fn stopped_build_leaves_no_build_vectors() {
     assert!(index.is_err(), "a stopped build must fail");
     assert!(only_index_left(&parent));
 }
+
+/// A remote build that gives up falls back to a local build from the Turbo8 copy: the graph of
+/// a local build with the flag, on one thread, by HNSW and by PiPNN (which takes its scorer from
+/// the vectors when it is created). The copy is deleted afterwards.
+#[cfg(feature = "remote-indexing")]
+#[rstest]
+fn remote_fallback_builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usize) {
+    use std::time::Duration;
+
+    use crate::index::hnsw_index::remote::loopback::{LoopbackBehavior, LoopbackIndexer};
+    use crate::index::hnsw_index::remote::{
+        OnFailure, RemoteIndexer, RemoteIndexingConfig, with_thread_remote_indexer,
+    };
+
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment = make_segment(dir.path(), Distance::Cosine, 42);
+    let none = SharedQuantized::default();
+    let no_stop = AtomicBool::new(false);
+    let build = || {
+        let (parent, index) = build_with(&segment, &none, turbo8(), min_points, &no_stop, &[], 1);
+        (parent, graph_links(&index.unwrap()))
+    };
+    let (_local_parent, local) = build();
+
+    // Fetches the task, then reports a failure: the build goes local right away
+    let indexer = Arc::new(LoopbackIndexer::new(
+        RemoteIndexingConfig {
+            min_index_size_bytes: 0,
+            min_healing_coverage: 0.5,
+            heartbeat_timeout: Duration::from_secs(10),
+            queue_timeout: Duration::from_secs(10),
+            on_failure: OnFailure::Local,
+            max_retries: 0,
+            max_block_wait: Duration::from_secs(10),
+        },
+        vec![LoopbackBehavior::Fail],
+    ));
+    let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
+    let (parent, fallback) = with_thread_remote_indexer(dyn_indexer, build);
+    assert_eq!(
+        indexer
+            .submissions
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(fallback == local);
+    assert!(only_index_left(&parent));
+}

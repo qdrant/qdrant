@@ -81,6 +81,7 @@ pub(crate) fn build_requested_graph(
             remote: None,
             // As core resolved it, whatever this process's feature flags
             main_graph: hnsw.main_graph.clone(),
+            fallback_build_vectors: None,
         },
     )?;
 
