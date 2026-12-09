@@ -15,11 +15,16 @@ pub const SAMPLE_SIZE: usize = 5_000;
 /// what keeps the estimator stable at the chosen `sample_size`.
 pub const P2_MARKERS: usize = 7;
 
+/// Min and max of all values, skipping NaN and infinities. `(f32::MAX, f32::MIN)` if there is no
+/// finite value.
 pub(crate) fn find_min_max_from_iter<'a>(
     iter: impl Iterator<Item = impl AsRef<[f32]> + 'a> + Clone,
 ) -> (f32, f32) {
     iter.fold((f32::MAX, f32::MIN), |(mut min, mut max), vector| {
         for &value in vector.as_ref() {
+            if !value.is_finite() {
+                continue;
+            }
             if value < min {
                 min = value;
             }
@@ -50,7 +55,14 @@ pub(crate) fn find_quantile_interval<'a>(
             return Err(EncodingError::Stopped);
         }
 
-        data_slice.extend_from_slice(vector.as_ref());
+        // NaN has no order, and an infinity would become a bound of the interval
+        data_slice.extend(
+            vector
+                .as_ref()
+                .iter()
+                .copied()
+                .filter(|value| value.is_finite()),
+        );
     }
 
     let data_slice_len = data_slice.len();
