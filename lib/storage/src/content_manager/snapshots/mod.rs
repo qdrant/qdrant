@@ -148,6 +148,9 @@ async fn _do_create_full_snapshot(
 
     let config_path = snapshot_dir.join(format!("config-{current_time}.json"));
 
+    // Make sure config file is removed when done, also in case of error
+    let _config_path_file = TempPath::try_from_path(&config_path)?;
+
     {
         let snapshot_config = SnapshotConfig {
             collections_mapping: collection_name_to_snapshot_path,
@@ -228,6 +231,5 @@ async fn _do_create_full_snapshot(
     let snapshot_description = snapshot_manager
         .store_file(&temp_full_snapshot_path, &full_snapshot_path)
         .await?;
-    tokio_fs::remove_file(&config_path).await?;
     Ok(snapshot_description)
 }
