@@ -13,7 +13,7 @@ use collection::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
 use collection::shards::shard_holder::shard_not_found_error;
 use collection::shards::transfer::RecoveryStage;
 use shard::snapshots::snapshot_data::SnapshotData;
-use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
+use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest, max_version};
 use storage::content_manager::errors::StorageError;
 use storage::content_manager::snapshots;
 use storage::content_manager::snapshots::download_result::DownloadResult;
@@ -86,6 +86,14 @@ pub async fn stream_shard_snapshot(
         // exactly the same, but resulting partial snapshot will still be "empty", but:
         // - it should *not* happen in practice currently
         // - we intentionally use exact equality as the most "conservative" comparison, just in case
+        //
+        // Equal versions only mean equal files as far as both shards share a history, so the
+        // reader's manifest is compared as the snapshot will compare it.
+        let (_, old_manifest) = old_manifest.clone().for_partial_snapshot(
+            current_manifest.generations(),
+            max_version(current_manifest.segments()),
+        );
+
         if old_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }

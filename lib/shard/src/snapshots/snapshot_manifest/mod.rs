@@ -12,6 +12,7 @@ use segment::types::SeqNumberType;
 use crate::files::segments_path;
 use crate::generations::ShardGenerations;
 
+mod sync;
 #[cfg(test)]
 mod tests;
 
