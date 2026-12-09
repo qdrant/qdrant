@@ -225,7 +225,7 @@ pub fn recover_full_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::SnapshotMapping;
 
@@ -297,5 +297,70 @@ mod tests {
     )]
     fn snapshot_mapping_rejects_windows_path_without_collection_name() {
         SnapshotMapping::from_cli_arg(r"C:\tmp\collection.snapshot");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid collection name \"..\"")]
+    fn snapshot_mapping_rejects_dot_segment_collection_name() {
+        SnapshotMapping::from_cli_arg("collection.snapshot:..");
+    }
+
+    #[test]
+    fn full_snapshot_mapping_accepts_plain_names() {
+        let unpack_dir = Path::new("/storage/snapshots_recovery_tmp");
+
+        let mapping = SnapshotMapping::from_full_snapshot_config(
+            unpack_dir,
+            "test_collection",
+            "test_collection-1234-2026-12-09-12-00-00.snapshot",
+        );
+        assert_eq!(
+            mapping.snapshot_path,
+            unpack_dir.join("test_collection-1234-2026-12-09-12-00-00.snapshot"),
+        );
+        assert_eq!(mapping.collection_name, "test_collection");
+
+        // Collections created before Qdrant 1.5 may use characters new collections cannot
+        let mapping =
+            SnapshotMapping::from_full_snapshot_config(unpack_dir, "legacy:name?", "a.snapshot");
+        assert_eq!(mapping.collection_name, "legacy:name?");
+    }
+
+    #[test]
+    fn full_snapshot_mapping_rejects_collection_name_paths() {
+        for collection_name in ["", ".", "..", "../../x", "a/b", "/tmp/x", "x\0"] {
+            let result = std::panic::catch_unwind(|| {
+                SnapshotMapping::from_full_snapshot_config(
+                    Path::new("/unpack"),
+                    collection_name,
+                    "a.snapshot",
+                )
+            });
+            assert!(
+                result.is_err(),
+                "accepted collection name {collection_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_snapshot_mapping_rejects_snapshot_file_paths() {
+        for snapshot_file in [
+            "",
+            ".",
+            "..",
+            "../a.snapshot",
+            "sub/a.snapshot",
+            "/etc/passwd",
+        ] {
+            let result = std::panic::catch_unwind(|| {
+                SnapshotMapping::from_full_snapshot_config(
+                    Path::new("/unpack"),
+                    "test_collection",
+                    snapshot_file,
+                )
+            });
+            assert!(result.is_err(), "accepted snapshot file {snapshot_file:?}");
+        }
     }
 }
