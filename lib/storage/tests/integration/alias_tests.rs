@@ -239,6 +239,7 @@ pub(super) fn open_dispatcher(
         max_collections: None,
         limits: LimitsConfig {
             max_shard_number: None,
+            max_named_vectors: None,
         },
         quotas: Default::default(),
     };

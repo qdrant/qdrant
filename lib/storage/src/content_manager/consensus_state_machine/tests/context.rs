@@ -74,6 +74,7 @@ fn storage_config() -> StorageConfig {
         quotas: None,
         limits: LimitsConfig {
             max_shard_number: Some(11),
+            max_named_vectors: Some(13),
         },
     }
 }

@@ -357,6 +357,12 @@ storage:
     # If null - no limit.
     max_shard_number: 1000
 
+    # Maximum number of vectors in a collection, dense and sparse together. Every vector has its
+    # own storage in each segment of each shard, which a new collection creates before other
+    # collection operations can continue.
+    # If null - no limit.
+    max_named_vectors: 1000
+
   # Cluster-wide resource quotas.
   #
   # Memory and disk are node-wide resources, so their limits are configured once for the whole

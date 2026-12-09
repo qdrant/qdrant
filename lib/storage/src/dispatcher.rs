@@ -85,6 +85,13 @@ impl Dispatcher {
                 self.toc.check_shard_number_limit(shard_number)?;
             }
 
+            let vector_count = op.create_collection.vectors.vectors_num()
+                + op.create_collection
+                    .sparse_vectors
+                    .as_ref()
+                    .map_or(0, |sparse| sparse.len());
+            self.toc.check_named_vector_limit(vector_count)?;
+
             // Keep an existing timestamp: collections re-created from a config
             // (snapshot recovery, cluster migration) retain their original creation time
             op.create_collection

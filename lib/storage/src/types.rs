@@ -81,6 +81,12 @@ const fn default_max_shard_number() -> Option<u32> {
     DEFAULT_MAX_SHARD_NUMBER
 }
 
+const DEFAULT_MAX_NAMED_VECTORS: Option<usize> = Some(1000);
+
+const fn default_max_named_vectors() -> Option<usize> {
+    DEFAULT_MAX_NAMED_VECTORS
+}
+
 /// Limits on what a single request may create.
 ///
 /// Checked before an operation is proposed to consensus, never when applying it, so peers with
@@ -95,12 +101,21 @@ pub struct LimitsConfig {
     #[serde(default = "default_max_shard_number")]
     #[validate(range(min = 1))]
     pub max_shard_number: Option<u32>,
+    /// Maximum number of vectors in a collection, dense and sparse together. `None` means no
+    /// limit.
+    ///
+    /// Every vector has its own storage in each segment of each shard, which a new collection
+    /// creates while it is applied through consensus.
+    #[serde(default = "default_max_named_vectors")]
+    #[validate(range(min = 1))]
+    pub max_named_vectors: Option<usize>,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_shard_number: DEFAULT_MAX_SHARD_NUMBER,
+            max_named_vectors: DEFAULT_MAX_NAMED_VECTORS,
         }
     }
 }
