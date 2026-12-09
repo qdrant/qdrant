@@ -247,11 +247,21 @@ impl<S: UniversalRead> Pages<S> {
         pages as usize
     }
 
-    /// Check that the value at `pointer` does not reach past the last page.
+    /// Check that the value at `pointer` starts within its page and does not reach past the last
+    /// page.
     ///
-    /// A corrupt pointer, for example with a bit flip in its length, may span pages that don't
-    /// exist. Reading it must return an error rather than index out of bounds.
+    /// A corrupt pointer, for example with a bit flip in its block offset or length, may start
+    /// beyond its page or span pages that don't exist. Reading it must return an error rather than
+    /// panic or index out of bounds.
     fn check_pages_exist(&self, pointer: ValuePointer, config: &GridstoreConfig) -> Result<()> {
+        let byte_offset = u64::from(pointer.block_offset) * config.block_size_bytes as u64;
+        if byte_offset >= config.page_size_bytes as u64 {
+            return Err(BlobstoreError::service_error(format!(
+                "Value starts at block {} which is beyond the page of {} bytes",
+                pointer.block_offset, config.page_size_bytes,
+            )));
+        }
+
         // A pointer always covers its first page, even with a zero length
         let need_pages = cmp::max(Self::value_len_pages(pointer, config), 1) as u64;
         let available_pages = self.pages.len();
