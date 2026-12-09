@@ -44,6 +44,7 @@ fn truncate_long_arrays(value: &mut Value) {
                 let omitted = items.len() - MAX_LOGGED_ARRAY_LEN;
                 items.truncate(MAX_LOGGED_ARRAY_LEN);
                 items.push(omission_marker(omitted));
+                items.shrink_to_fit();
             }
             for item in items.iter_mut() {
                 truncate_long_arrays(item);
