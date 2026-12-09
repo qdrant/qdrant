@@ -138,6 +138,20 @@ where
             status.flusher()()?;
         }
 
+        // The flags file is grown before `len` is raised, and flushed before the status, so it
+        // always holds at least `len` bits. A larger `len` comes from a corrupt or crafted status
+        // file, and opening with it would grow the flags file to fit. Lower it to what the file
+        // holds: bits past the end of the file read as `false` either way.
+        let file_bits = Self::flags_file_bits(directory)?;
+        if status.len > file_bits {
+            log::warn!(
+                "Flags length {} in {} exceeds the {file_bits} bits in the flags file, lowering it",
+                status.len,
+                status_path.display(),
+            );
+            status.len = file_bits;
+        }
+
         // Only the first `len` bits are ever read, the rest of the file is spare capacity
         let len_bytes = status.len.div_ceil(u64::BITS as usize) * size_of::<u64>();
         let populate = match populate {
@@ -155,6 +169,18 @@ where
             status,
             directory: directory.to_owned(),
         })
+    }
+
+    /// Number of bits the flags file currently holds, zero if it does not exist.
+    fn flags_file_bits(directory: &Path) -> OperationResult<usize> {
+        let bytes = match fs::metadata(directory.join(FLAGS_FILE)) {
+            Ok(metadata) => metadata.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(OperationError::from(err)),
+        };
+        Ok(usize::try_from(bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(u8::BITS as usize))
     }
 
     fn open_storage(
