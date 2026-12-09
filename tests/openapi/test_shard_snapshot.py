@@ -79,8 +79,9 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
     )
     assert response.ok
     manifest = response.json()['result']
-    # The manifest of a local shard carries its visible generations, none yet
-    assert manifest['generations'] == []
+    # The manifest of a local shard carries its visible generations
+    assert len(manifest['generations']) == 1
+    assert manifest['generations'][0]['start'] == 0
     vector_file_versions = [
         version
         for segment in manifest['segments'].values()
@@ -101,7 +102,7 @@ def get_generations(collection_name, shard_id=0):
     local_shard = next(s for s in response.json()['result']['local_shards'] if s['shard_id'] == shard_id)
     info = local_shard['generations']
     assert isinstance(info['version'], int)
-    assert info['generations'] == []
+    assert len(info['generations']) >= 1
 
     response = request_with_validation(
         api='/telemetry',
@@ -217,7 +218,8 @@ def test_shard_snapshot_operations(http_server, collection_name):
     )
     assert response.ok
 
-    # A recovery doesn't change the reported history
+    # The recovered shard adds a generation of its own, but it stays empty until the shard
+    # applies an update, so the reported history is the same
     assert get_generations(collection_name) == generations
 
 

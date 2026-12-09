@@ -43,7 +43,7 @@ impl SnapshotGenerations {
     /// Turns the generations of the shard snapshot unpacked at `snapshot_path` into the
     /// generations of the shard recovered from it.
     ///
-    /// Writes the snapshot's generations as its shard generations, next to its WAL
+    /// Writes [`ShardGenerations::recovered`] as the snapshot's shard generations, next to its WAL
     /// and segments, so they are moved into the shard together with the data. The snapshot's own
     /// file is removed.
     ///
@@ -66,10 +66,10 @@ impl SnapshotGenerations {
 
         match common::fs::read_json::<Self>(&path) {
             Ok(Self {
-                version: _,
+                version,
                 generations,
             }) => {
-                generations.save(snapshot_path)?;
+                ShardGenerations::recovered(Some(&generations), version).save(snapshot_path)?;
             }
             Err(err) => {
                 log::warn!(
