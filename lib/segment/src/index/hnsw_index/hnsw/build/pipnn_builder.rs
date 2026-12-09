@@ -329,8 +329,9 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
             count_gpu_pipnn_build(stats);
         }
         debug!(
-            "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with PiPNN",
-            timer.elapsed()
+            "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with PiPNN from {} vectors",
+            timer.elapsed(),
+            self.local.ctx.scored_vectors(),
         );
         Ok(())
     }

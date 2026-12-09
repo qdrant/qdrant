@@ -1,7 +1,8 @@
 //! Temporary vectors a graph build scores in place of the segment's own, with the
 //! `turbo8_graph_building` feature flag: a Turbo8 copy of dense float32 vectors. Both the main
 //! graph and the payload blocks are built from it; it is deleted when the build ends, and
-//! searches score the segment's own vectors.
+//! searches score the segment's own vectors. It applies to builds with `low` or `medium`
+//! indexing effort and vectors of more than 300 dimensions.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -18,12 +19,16 @@ use tempfile::TempDir;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::vectors::VectorRef;
-use crate::types::{Distance, VectorStorageDatatype};
+use crate::types::{Distance, IndexingEffort, VectorStorageDatatype};
 use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::open_appendable_memmap_vector_storage;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{
     TurboScoring as _, VectorStorage as _, VectorStorageEnum, VectorStorageRead as _,
 };
+
+/// The fewest dimensions Turbo8 graph building applies to: vectors of 300 dimensions or fewer
+/// build no faster from Turbo8.
+const TURBO8_MIN_DIM: usize = 301;
 
 /// Prefix of the temporary directory next to the index that holds the build vectors.
 const DIR_PREFIX: &str = "build_vectors_";
@@ -41,12 +46,15 @@ pub(super) enum BuildDatatype {
 }
 
 impl BuildDatatype {
-    /// The datatype the `turbo8_graph_building` feature flag asks for.
-    pub fn from_feature_flags(feature_flags: &FeatureFlags) -> Self {
-        if feature_flags.turbo8_graph_building {
-            Self::Turbo8
-        } else {
-            Self::Float32
+    /// The datatype for a build with `effort`: Turbo8 if the `turbo8_graph_building` feature flag
+    /// is on and `effort` is `low` or `medium`.
+    pub fn select(feature_flags: &FeatureFlags, effort: IndexingEffort) -> Self {
+        if !feature_flags.turbo8_graph_building {
+            return Self::Float32;
+        }
+        match effort {
+            IndexingEffort::Low | IndexingEffort::Medium => Self::Turbo8,
+            IndexingEffort::High | IndexingEffort::XHigh => Self::Float32,
         }
     }
 }
@@ -160,7 +168,8 @@ impl<'a> FallbackBuildVectors<'a> {
 /// The dimension of the vectors if a build of `storage` scores a Turbo8 copy of them for
 /// `build_datatype`, as a local build does and a remote build sends. `None` (logged) to build
 /// from the segment's own vectors: for [`BuildDatatype::Float32`], quantized vectors, Manhattan
-/// distance, or a storage that isn't dense float32 or is empty.
+/// distance, a storage that isn't dense float32 or is empty, or fewer than [`TURBO8_MIN_DIM`]
+/// dimensions.
 pub(super) fn applicable(
     build_datatype: BuildDatatype,
     storage: &VectorStorageEnum,
@@ -189,6 +198,10 @@ pub(super) fn applicable(
         );
         return None;
     };
+    if dim < TURBO8_MIN_DIM {
+        debug!("Turbo8 graph building skipped: {dim} dimensions, fewer than {TURBO8_MIN_DIM}");
+        return None;
+    }
     Some(dim)
 }
 
@@ -306,7 +319,7 @@ mod tests {
         let mut storage = open_appendable_memmap_vector_storage(
             VectorStorageDatatype::Float16,
             dir.path(),
-            4,
+            TURBO8_MIN_DIM,
             Distance::Dot,
             AdviceSetting::Global,
             true,
@@ -314,7 +327,7 @@ mod tests {
         .unwrap();
         for key in 0..3 {
             storage
-                .insert_vector(key, VectorRef::from(&[1.0, 2.0, 3.0, 4.0][..]))
+                .insert_vector(key, VectorRef::from(&[1.0; TURBO8_MIN_DIM][..]))
                 .unwrap();
         }
         let index_path = dir.path().join("index");
@@ -330,17 +343,18 @@ mod tests {
         assert!(prepared.is_none());
     }
 
-    /// Turbo8 scores Manhattan distances by dequantizing both vectors, far slower than float32:
-    /// no Turbo8 copy there, locally or for a remote build.
+    /// No Turbo8 copy, locally or for a remote build, for Manhattan distance (Turbo8 scores it by
+    /// dequantizing both vectors, far slower than float32) or for fewer than `TURBO8_MIN_DIM`
+    /// dimensions.
     #[test]
-    fn turbo8_skips_manhattan() {
+    fn applicable_skips_manhattan_and_300_dims() {
         let _scope = common::ambient::test_guard();
         let dir = Builder::new().prefix("manhattan").tempdir().unwrap();
-        let storage = |distance| {
+        let storage = |distance, dim: usize| {
             let mut storage = open_appendable_memmap_vector_storage(
                 VectorStorageDatatype::Float32,
-                &dir.path().join(format!("{distance:?}")),
-                4,
+                &dir.path().join(format!("{distance:?}_{dim}")),
+                dim,
                 distance,
                 AdviceSetting::Global,
                 true,
@@ -348,13 +362,19 @@ mod tests {
             .unwrap();
             for key in 0..3 {
                 storage
-                    .insert_vector(key, VectorRef::from(&[1.0, 2.0, 3.0, 4.0][..]))
+                    .insert_vector(key, VectorRef::from(vec![1.0; dim].as_slice()))
                     .unwrap();
             }
             storage
         };
-        let (cosine, manhattan) = (storage(Distance::Cosine), storage(Distance::Manhattan));
-        assert_eq!(applicable(BuildDatatype::Turbo8, &cosine, None), Some(4));
+        let cosine = storage(Distance::Cosine, TURBO8_MIN_DIM);
+        let manhattan = storage(Distance::Manhattan, TURBO8_MIN_DIM);
+        let narrow = storage(Distance::Cosine, TURBO8_MIN_DIM - 1);
+        assert_eq!(
+            applicable(BuildDatatype::Turbo8, &cosine, None),
+            Some(TURBO8_MIN_DIM),
+        );
+        assert_eq!(applicable(BuildDatatype::Turbo8, &narrow, None), None);
         assert_eq!(applicable(BuildDatatype::Float32, &cosine, None), None);
         assert_eq!(applicable(BuildDatatype::Turbo8, &manhattan, None), None);
     }

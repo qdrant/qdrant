@@ -65,10 +65,20 @@ pub(super) fn make_segment_of(
     seed: u64,
     points: usize,
 ) -> Segment {
+    make_segment_dim(path, distance, seed, points, DIM)
+}
+
+pub(super) fn make_segment_dim(
+    path: &Path,
+    distance: Distance,
+    seed: u64,
+    points: usize,
+    dim: usize,
+) -> Segment {
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut segment = build_simple_segment(path, DIM, distance).unwrap();
+    let mut segment = build_simple_segment(path, dim, distance).unwrap();
     for n in 0..points as u64 {
-        let vector = random_vector(&mut rng, DIM);
+        let vector = random_vector(&mut rng, dim);
         segment
             .upsert_point(n as SeqNumberType, n.into(), only_default_vector(&vector))
             .unwrap();
@@ -197,17 +207,26 @@ fn method_of(main_graph: &ProgressTree, points: usize) -> Method {
 
 /// Share of the exact top 10 that a search at ef 64 finds.
 pub(super) fn recall(index: &HNSWIndex, seed: u64) -> f64 {
-    filtered_recall(index, None, seed)
+    recall_dim(index, DIM, seed)
+}
+
+/// As [`recall`], with queries of `dim` dimensions.
+pub(super) fn recall_dim(index: &HNSWIndex, dim: usize, seed: u64) -> f64 {
+    filtered_recall_dim(index, dim, None, seed)
 }
 
 /// Share of the exact top 10 within `filter` that a search at ef 64 finds.
 fn filtered_recall(index: &HNSWIndex, filter: Option<&Filter>, seed: u64) -> f64 {
+    filtered_recall_dim(index, DIM, filter, seed)
+}
+
+fn filtered_recall_dim(index: &HNSWIndex, dim: usize, filter: Option<&Filter>, seed: u64) -> f64 {
     let mut rng = StdRng::seed_from_u64(seed);
     let queries = 100;
     let top = 10;
     let mut found = 0;
     for _ in 0..queries {
-        let query = QueryVector::Nearest(random_vector(&mut rng, DIM).into());
+        let query = QueryVector::Nearest(random_vector(&mut rng, dim).into());
         let search = |params: SearchParams| {
             index
                 .search(&[&query], filter, top, Some(&params), &Default::default())

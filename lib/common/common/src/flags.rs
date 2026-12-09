@@ -115,8 +115,9 @@ pub struct FeatureFlags {
     /// locally. Only changes how graphs are built: the resulting graph has the same format
     /// either way.
     ///
-    /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
-    /// CPU, but may be slower for fewer dimensions.
+    /// Applies only to builds with `indexing_effort` `low` or `medium` (the default) and vectors
+    /// of more than 300 dimensions: `high` and `xhigh` build from float32, and so do vectors of
+    /// 300 dimensions or fewer, which build no faster from Turbo8.
     ///
     /// Disabled by default.
     pub turbo8_graph_building: bool,
