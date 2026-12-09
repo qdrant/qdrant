@@ -3,10 +3,10 @@
 //!
 //! The query is cut into blocks of [`BLOCK_BYTES`] bytes. A block is loaded into registers once
 //! and multiplied with the same block of every vector of a pass before the next block, so
-//! the query loads are shared by the whole pass. While a vector's block is scored, the cache
-//! lines of its next block (after its last block: of its tail, if the length is not a multiple
-//! of the block) are prefetched, so they are on their way during the visits to the other
-//! vectors of the pass.
+//! the query loads are shared by the whole pass. Before a pass starts, the first block of every
+//! vector is prefetched. While a vector's block is scored, the cache lines of its next block
+//! (after its last block: of its tail, if the length is not a multiple of the block) are
+//! prefetched, so they are on their way during the visits to the other vectors of the pass.
 //!
 //! Every kernel reproduces the one-vector kernel that the metric's `similarity` uses on the
 //! same CPU: it keeps the same partial sums and adds the same products to them in the same
@@ -126,6 +126,15 @@ unsafe fn score_in_passes<T>(
             // The kernels read `query.len()` elements of every vector
             assert_eq!(slot.len(), query.len());
         }
+        // The kernels prefetch the next block while scoring the current one. Issue hints for
+        // every vector's first block before scoring any, so the initial waits can overlap too.
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
+        for vector in pass.iter() {
+            prefetch_first_block(vector.as_ptr());
+        }
         // SAFETY: the caller guarantees a kernel this CPU supports and a query of at least one
         // block; the pass has at most `MAX_PASS` vectors of the query's length and one score
         // slot each.
@@ -144,6 +153,20 @@ const fn block_len<T>() -> usize {
     all(target_arch = "aarch64", target_feature = "neon")
 ))]
 const CACHE_LINE: usize = 64;
+
+/// Prefetches every cache line touched by a pass's first block.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline(always)]
+fn prefetch_first_block<T>(block: *const T) {
+    let block = block.cast::<u8>();
+    if !block.addr().is_multiple_of(CACHE_LINE) {
+        common::prefetch::prefetch_read(block);
+    }
+    prefetch_block(block);
+}
 
 /// Prefetches the cache lines that start inside the block at `block`: 4 lines of 64 bytes.
 /// A line that starts before `block` belongs to the block before.
