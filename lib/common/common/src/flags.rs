@@ -119,7 +119,7 @@ pub struct FeatureFlags {
     /// of more than 300 dimensions: `high` and `xhigh` build from float32, and so do vectors of
     /// 300 dimensions or fewer, which build no faster from Turbo8.
     ///
-    /// Disabled by default.
+    /// Enabled by default.
     pub turbo8_graph_building: bool,
 
     /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],
@@ -149,7 +149,7 @@ impl Default for FeatureFlags {
             combined_vector_storage: true,
             versioned_deletes: false,
             pipnn_graph_building: false,
-            turbo8_graph_building: false,
+            turbo8_graph_building: true,
             serverless_compatible: false,
         }
     }

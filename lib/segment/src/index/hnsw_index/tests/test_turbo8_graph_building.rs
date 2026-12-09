@@ -47,6 +47,14 @@ fn turbo8() -> FeatureFlags {
     }
 }
 
+/// Feature flags with `turbo8_graph_building` off: builds from float32.
+fn no_turbo8() -> FeatureFlags {
+    FeatureFlags {
+        turbo8_graph_building: false,
+        ..FeatureFlags::default()
+    }
+}
+
 /// Builds the index of `segment` at `<parent>/index` on 4 threads with seed 1, PiPNN's minimum
 /// size at `min_points`, and returns the parent directory with the result.
 fn build(
@@ -139,13 +147,7 @@ fn builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usize) {
     let no_stop = AtomicBool::new(false);
     let none = SharedQuantized::default();
 
-    let (_float32_parent, float32) = build(
-        &segment,
-        &none,
-        FeatureFlags::default(),
-        min_points,
-        &no_stop,
-    );
+    let (_float32_parent, float32) = build(&segment, &none, no_turbo8(), min_points, &no_stop);
     let float32 = float32.unwrap();
     let (parent, index) = build(&segment, &none, turbo8(), min_points, &no_stop);
     let index = index.unwrap();
@@ -173,8 +175,7 @@ fn float32_at_300_dims() {
     let no_stop = AtomicBool::new(false);
     let none = SharedQuantized::default();
 
-    let (_float32_parent, float32) =
-        build(&segment, &none, FeatureFlags::default(), ANY_SIZE, &no_stop);
+    let (_float32_parent, float32) = build(&segment, &none, no_turbo8(), ANY_SIZE, &no_stop);
     let (_parent, with_flag) = build(&segment, &none, turbo8(), ANY_SIZE, &no_stop);
     assert!(graph_links(&with_flag.unwrap()) == graph_links(&float32.unwrap()));
 }
@@ -205,7 +206,7 @@ fn effort_selects_turbo8(
         graph_links(&index.unwrap())
     };
     assert_eq!(
-        links(turbo8()) != links(FeatureFlags::default()),
+        links(turbo8()) != links(no_turbo8()),
         effort == IndexingEffort::Low,
     );
 }
@@ -242,13 +243,7 @@ fn ignored_with_quantization() {
     let quantized = SharedQuantized::new(AtomicRefCell::new(Some(quantized)));
 
     let (parent, with_turbo8) = build(&segment, &quantized, turbo8(), ANY_SIZE, &no_stop);
-    let (_float32_parent, float32) = build(
-        &segment,
-        &quantized,
-        FeatureFlags::default(),
-        ANY_SIZE,
-        &no_stop,
-    );
+    let (_float32_parent, float32) = build(&segment, &quantized, no_turbo8(), ANY_SIZE, &no_stop);
     assert!(only_index_left(&parent));
     assert!(graph_links(&with_turbo8.unwrap()) == graph_links(&float32.unwrap()));
 }
@@ -271,13 +266,7 @@ fn healing_ignores_turbo8() {
     let segment = make_segment_dim(&dir.path().join("new"), Distance::Cosine, 42, POINTS, DIM);
     let none = SharedQuantized::default();
     let no_stop = AtomicBool::new(false);
-    let (_old_parent, old) = build(
-        &old_segment,
-        &none,
-        FeatureFlags::default(),
-        NEVER,
-        &no_stop,
-    );
+    let (_old_parent, old) = build(&old_segment, &none, no_turbo8(), NEVER, &no_stop);
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
         old.unwrap(),
     )))];
@@ -295,7 +284,7 @@ fn healing_ignores_turbo8() {
         );
         graph_links(&index.unwrap())
     };
-    assert!(heal(turbo8()) == heal(FeatureFlags::default()));
+    assert!(heal(turbo8()) == heal(no_turbo8()));
 }
 
 /// Deleted points get no links and nobody links to them.
