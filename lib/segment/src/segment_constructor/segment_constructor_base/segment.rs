@@ -129,8 +129,6 @@ pub fn load_segment(
             let app_version = SegmentVersion::current();
 
             if stored_version != app_version {
-                info!("Migrating segment {stored_version} -> {app_version}");
-
                 if stored_version > app_version {
                     return Err(OperationError::service_error(format!(
                         "Data version {stored_version} is newer than application version {app_version}. \
@@ -146,6 +144,7 @@ pub fn load_segment(
                     )));
                 }
 
+                info!("Migrating segment {stored_version} -> {app_version}");
                 SegmentVersion::save(path)?
             }
         }
