@@ -1285,6 +1285,31 @@ mod tests {
         );
     }
 
+    /// Taking a snapshot out of local storage must not leave its checksum file behind
+    #[tokio::test]
+    async fn local_get_stored_file_removes_checksum() {
+        let temp_dir = tempfile::Builder::new().tempdir().unwrap();
+        let source_path = temp_dir.path().join("source.snapshot");
+        let storage_path = temp_dir.path().join("collection").join("stored.snapshot");
+        let local_path = temp_dir.path().join("tmp").join("stored.snapshot");
+        fs::write(&source_path, b"snapshot").unwrap();
+
+        let manager = SnapshotStorageManager::LocalFS(SnapshotStorageLocalFS);
+        manager
+            .store_file(&source_path, &storage_path)
+            .await
+            .unwrap();
+        assert!(get_checksum_path(&storage_path).exists());
+
+        manager
+            .get_stored_file(&storage_path, &local_path)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&local_path).unwrap(), b"snapshot");
+        assert!(!storage_path.exists());
+        assert!(!get_checksum_path(&storage_path).exists());
+    }
+
     /// `from_env` maps `AWS_TIMEOUT` to the client timeout key. Building on top of it
     /// must keep that value unless the config file sets its own.
     #[test]
