@@ -59,6 +59,16 @@ pub trait ValueHandler {
     fn value_len<N>(sized_value: Self::Sized, next_sized_value: N, var_data_len: usize) -> usize
     where
         N: Fn() -> Option<Self::Sized>;
+
+    /// Check that the values of a posting list can be read from `var_data_len` bytes of
+    /// variable-size data without panicking. `values` are all sized values, in posting order.
+    ///
+    /// - For sized values there is nothing to check.
+    /// - For variable-size values the offsets must never decrease and stay within `var_data`.
+    fn validate_values(
+        values: impl Iterator<Item = Self::Sized>,
+        var_data_len: usize,
+    ) -> Result<(), &'static str>;
 }
 
 /// Fixed-size value handler
@@ -85,6 +95,13 @@ impl<V: SizedValue> ValueHandler for SizedHandler<V> {
         N: Fn() -> Option<Self::Sized>,
     {
         size_of::<V>()
+    }
+
+    fn validate_values(
+        _values: impl Iterator<Item = V>,
+        _var_data_len: usize,
+    ) -> Result<(), &'static str> {
+        Ok(())
     }
 }
 
@@ -147,5 +164,24 @@ impl<V: UnsizedValue> ValueHandler for UnsizedHandler<V> {
         };
         end.checked_sub(sized_value.get() as usize)
             .expect("posting value offsets must be non-decreasing")
+    }
+
+    fn validate_values(
+        values: impl Iterator<Item = U32>,
+        var_data_len: usize,
+    ) -> Result<(), &'static str> {
+        // Each value ends where the next one starts, the last one at the end of `var_data`
+        let mut last_offset = 0;
+        for offset in values {
+            let offset = offset.get() as usize;
+            if offset < last_offset {
+                return Err("value offsets are not sorted");
+            }
+            last_offset = offset;
+        }
+        if last_offset > var_data_len {
+            return Err("value offset out of bounds");
+        }
+        Ok(())
     }
 }

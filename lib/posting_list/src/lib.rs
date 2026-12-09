@@ -3,6 +3,7 @@ mod iterator;
 mod posting_list;
 #[cfg(test)]
 mod tests;
+mod validate;
 mod value_handler;
 mod view;
 mod visitor;
@@ -29,6 +30,9 @@ pub trait UnsizedValue {
     fn write_to(&self, dst: &mut [u8]);
 
     /// Creates a value from the given bytes.
+    ///
+    /// Must not panic, whatever the bytes and their alignment: a persisted posting list may be
+    /// corrupt. [`PostingListView::validate`] only checks where values are, not their contents.
     fn from_bytes(data: &[u8]) -> Self;
 }
 

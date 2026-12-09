@@ -33,6 +33,7 @@ use super::term_frequencies::{OnDiskTermFrequencies, TermFrequencyList};
 use super::{InvertedIndex, ParsedQuery, TokenId, TokenSet};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::data_types::index::TextIndexParams;
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
@@ -41,6 +42,7 @@ use crate::index::field_index::full_text_index::inverted_index::postings_iterato
     check_compressed_postings_phrase, intersect_compressed_postings_phrase_iterator,
 };
 use crate::index::query_optimization::point_sink::PointSink;
+use crate::types::Memory;
 
 mod create_postings;
 pub(super) mod doc_len_sidecar;
@@ -924,6 +926,31 @@ pub(in super::super) fn index_files(
         files.push(path.join(TERM_FREQUENCIES_FILE));
     }
     files
+}
+
+/// Check that the persisted posting lists of the full-text index at `path` are well-formed, see
+/// [`OnDiskPostings::validate`]. Does nothing if there are none, as in a mutable index.
+///
+/// Validates the posting lists as [`OnDiskInvertedIndex::open`] reads them with `config`.
+pub(crate) fn validate_postings(
+    path: &Path,
+    config: &TextIndexParams,
+    memory: Memory,
+) -> OperationResult<()> {
+    let has_positions = config.phrase_matching == Some(true);
+    let options = open_options(Populate::No, AdviceSetting::Advice(Advice::Sequential));
+    let Some(postings) = open_postings(&MmapFs, path, has_positions, options)? else {
+        return Ok(());
+    };
+    postings.validate()?;
+
+    // Unpacking and validating pulled the postings into the page cache, drop them again if the
+    // index is meant to stay on disk
+    if memory.is_cold() {
+        postings.clear_cache()?;
+    }
+
+    Ok(())
 }
 
 /// `None` when the postings file is absent, which means there is no index.
