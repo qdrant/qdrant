@@ -6310,6 +6310,7 @@ dependencies = [
  "procfs",
  "prometheus",
  "prost 0.11.9",
+ "prost 0.14.6",
  "pyroscope",
  "raft",
  "raft-proto",
