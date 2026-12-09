@@ -182,14 +182,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 else {
                     return Ok(None);
                 };
-                let mut points = IndexSet::new();
-                index.for_each_value(|key| {
-                    if !excluded_uuids.contains(key) {
-                        points.extend(index.get_iterator(key)?);
-                    }
-                    Ok(())
-                })?;
-                Some(Box::new(points.into_iter()))
+                Some(index.except_set(&excluded_uuids)?)
             }
             AnyVariants::Integers(_) => None,
         },
