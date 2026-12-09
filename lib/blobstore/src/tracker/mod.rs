@@ -1,4 +1,5 @@
 pub(crate) mod append_only;
+mod capture;
 // Only read by the storages yet, nothing writes it
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod compacted;
@@ -14,7 +15,7 @@ mod tests;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 use ahash::{AHashMap, AHashSet};
 use common::generic_consts::{AccessPattern, Random};
@@ -25,6 +26,7 @@ use common::universal_io::{
 };
 use smallvec::SmallVec;
 
+pub(crate) use self::capture::{Exclusivity, PendingCapture};
 pub use self::iter::{Iter, PointerItem};
 pub(crate) use self::journal::Journal;
 use self::journal::Record;
@@ -235,26 +237,15 @@ pub(crate) struct PointerUpdates {
     /// Pointer to write in tracker when persisting
     current: Option<ValuePointer>,
     /// List of pointers to free in bitmask when persisting
-    to_free: SmallVec<[OldPointer; 1]>,
-}
-
-/// A pointer to free, see [`PointerUpdates`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct OldPointer {
-    pointer: ValuePointer,
-    /// Number of captures of pending updates when this pointer was superseded, see
-    /// [`PendingCapture`]. All later captures hold this pointer, the first one written frees it.
-    ///
-    /// Tells apart reuses of the same pointer, once its blocks were freed.
-    superseded_at: u64,
+    to_free: SmallVec<[ValuePointer; 1]>,
 }
 
 impl PointerUpdates {
     /// Mark this pointer as set
     ///
     /// It will mark the pointer as used on disk on flush, and will free all previous pending
-    /// pointers. `captures` is the number of captures of pending updates so far.
-    fn set(&mut self, pointer: ValuePointer, captures: u64) {
+    /// pointers
+    fn set(&mut self, pointer: ValuePointer) {
         if self.current == Some(pointer) {
             debug_assert!(false, "we should not set the same point twice");
             return;
@@ -262,11 +253,16 @@ impl PointerUpdates {
 
         // Move the current pointer to the pointers to free, if it exists
         if let Some(old_pointer) = self.current.replace(pointer) {
-            self.push_to_free(old_pointer, captures);
+            self.to_free.push(old_pointer);
+            debug_assert_eq!(
+                self.to_free.iter().copied().collect::<AHashSet<_>>().len(),
+                self.to_free.len(),
+                "should not have duplicate pointers to free",
+            );
         }
 
         debug_assert!(
-            !self.to_free.iter().any(|old| old.pointer == pointer),
+            !self.to_free.contains(&pointer),
             "old list cannot contain pointer we just set",
         );
     }
@@ -274,8 +270,8 @@ impl PointerUpdates {
     /// Mark this pointer as unset
     ///
     /// It will completely free the pointer on disk on flush including all it's previous pending
-    /// pointers. `captures` is the number of captures of pending updates so far.
-    fn unset(&mut self, pointer: ValuePointer, captures: u64) {
+    /// pointers
+    fn unset(&mut self, pointer: ValuePointer) {
         let old_pointer = self.current.take();
 
         // Fallback: if the pointer to unset is not the current one, free both pointers, though this shouldn't happen
@@ -286,24 +282,13 @@ impl PointerUpdates {
         if let Some(old_pointer) = old_pointer
             && old_pointer != pointer
         {
-            self.push_to_free(old_pointer, captures);
+            self.to_free.push(old_pointer);
         }
 
-        self.push_to_free(pointer, captures);
-    }
-
-    fn push_to_free(&mut self, pointer: ValuePointer, captures: u64) {
-        self.to_free.push(OldPointer {
-            pointer,
-            superseded_at: captures,
-        });
+        self.to_free.push(pointer);
 
         debug_assert_eq!(
-            self.to_free
-                .iter()
-                .map(|old| old.pointer)
-                .collect::<AHashSet<_>>()
-                .len(),
+            self.to_free.iter().copied().collect::<AHashSet<_>>().len(),
             self.to_free.len(),
             "should not have duplicate pointers to free",
         );
@@ -354,20 +339,6 @@ impl PointerUpdates {
     }
 }
 
-/// Pending updates captured for a flush, see [`Tracker::capture_pending`].
-#[derive(Debug)]
-pub(crate) struct PendingCapture {
-    /// Captures are numbered in order, starting at 1
-    number: u64,
-    updates: AHashMap<PointOffset, PointerUpdates>,
-}
-
-impl PendingCapture {
-    pub(crate) fn updates(&self) -> &AHashMap<PointOffset, PointerUpdates> {
-        &self.updates
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct TrackerHeader {
@@ -386,10 +357,8 @@ pub struct Tracker<S> {
     ///
     /// When flushing, these updates get written into the storage and flushed at once.
     pub(super) pending_updates: AHashMap<PointOffset, PointerUpdates>,
-    /// Number of the last capture of pending updates, see [`PendingCapture`].
-    last_capture: AtomicU64,
-    /// Number of the last capture written to storage, see [`PendingCapture`].
-    last_written_capture: u64,
+    /// Number of captures of pending updates that are alive, see [`PendingCapture`].
+    live_captures: Arc<AtomicUsize>,
 
     /// The maximum pointer offset in the tracker (updated in memory).
     next_pointer_offset: PointOffset,
@@ -442,18 +411,9 @@ impl<S> Tracker<S> {
 
     /// Capture the pending updates, to write them to storage with [`Tracker::write_pending`].
     ///
-    /// Captures may overlap. A later capture holds all updates of an earlier one that weren't
-    /// persisted yet.
+    /// There must be at most one capture alive at once, see [`PendingCapture`].
     pub(crate) fn capture_pending(&self) -> PendingCapture {
-        PendingCapture {
-            number: self.last_capture.fetch_add(1, Ordering::Relaxed) + 1,
-            updates: self.pending_updates.clone(),
-        }
-    }
-
-    /// Whether a later capture than the given one was written already, which makes it outdated.
-    pub(crate) fn is_outdated(&self, capture: &PendingCapture) -> bool {
-        capture.number <= self.last_written_capture
+        PendingCapture::new(self.pending_updates.clone(), &self.live_captures)
     }
 }
 
@@ -489,8 +449,7 @@ impl<S: UniversalRead> Tracker<S> {
             header,
             storage,
             pending_updates,
-            last_capture: AtomicU64::new(0),
-            last_written_capture: 0,
+            live_captures: Arc::new(AtomicUsize::new(0)),
             journal: Some(Arc::new(Journal::new(dir))),
         })
     }
@@ -631,8 +590,7 @@ where
             header,
             storage,
             pending_updates,
-            last_capture: AtomicU64::new(0),
-            last_written_capture: 0,
+            live_captures: Arc::new(AtomicUsize::new(0)),
             next_pointer_offset: 0,
             journal: Some(Arc::new(journal)),
         };
@@ -669,52 +627,42 @@ where
 
     /// Writes captured pending updates to storage, see [`Tracker::capture_pending`].
     ///
-    /// Captures may overlap and may be written in any order:
-    ///
-    /// - a capture older than one already written is skipped, the latter holds all its updates
-    ///   that weren't persisted yet. Writing it would revert pointers and free live blocks.
-    /// - an earlier capture may have freed some of the old pointers already, and their blocks may
-    ///   have been reused since. Those are not freed again.
+    /// New changes may come in between capturing and writing, so this may write an earlier version
+    /// of the changes.
     ///
     /// This updates the list of pending updates inside this tracker for each given update that is
     /// processed.
     ///
     /// Returns the old pointers that were overwritten, so that they can be freed in the bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Refuses to write a capture taken while another one was alive, see [`PendingCapture`].
     #[must_use = "The old pointers need to be freed in the bitmask"]
-    pub fn write_pending(&mut self, capture: PendingCapture) -> Result<Vec<ValuePointer>> {
-        if self.is_outdated(&capture) {
-            return Ok(Vec::new());
-        }
-
-        let PendingCapture {
-            number,
-            updates: pending_updates,
-        } = capture;
+    pub fn write_pending(&mut self, capture: &PendingCapture) -> Result<Vec<ValuePointer>> {
+        capture.check_exclusive()?;
 
         let mut old_pointers = Vec::new();
 
-        for (point_offset, updates) in pending_updates {
-            // Free the pointer we overwrite, unless an earlier capture wrote this same pointer
-            if let Some(old_pointer) = self.get_raw(point_offset)?
-                && Some(old_pointer) != updates.current
-            {
+        for (&point_offset, updates) in capture.updates() {
+            // Free the pointer we overwrite, also when deleting
+            if let Some(old_pointer) = self.get_raw(point_offset)? {
+                debug_assert_ne!(
+                    Some(old_pointer),
+                    updates.current,
+                    "must not write the same pointer twice, it would be freed while in use",
+                );
                 old_pointers.push(old_pointer);
             }
 
             self.persist_pointer(point_offset, updates.current)?;
 
-            // Free old pointers, unless a capture written after they were superseded freed them
-            old_pointers.extend(
-                updates
-                    .to_free
-                    .iter()
-                    .filter(|old| old.superseded_at >= self.last_written_capture)
-                    .map(|old| old.pointer),
-            );
+            // Mark all old pointers for removal to free its blocks
+            old_pointers.extend(&updates.to_free);
 
             // Remove all persisted updates from the latest updates, drop if no changes are left
             if let Some(latest_updates) = self.pending_updates.get_mut(&point_offset) {
-                let is_empty = latest_updates.drain_persisted(&updates);
+                let is_empty = latest_updates.drain_persisted(updates);
                 if is_empty {
                     let prev = self.pending_updates.remove(&point_offset);
                     if let Some(prev) = prev {
@@ -729,8 +677,6 @@ where
 
         // Increment header count if necessary
         self.write_pointer_count()?;
-
-        self.last_written_capture = number;
 
         Ok(old_pointers)
     }
@@ -782,11 +728,10 @@ where
     }
 
     pub fn set(&mut self, point_offset: PointOffset, value_pointer: ValuePointer) {
-        let captures = self.last_capture.load(Ordering::Relaxed);
         self.pending_updates
             .entry(point_offset)
             .or_default()
-            .set(value_pointer, captures);
+            .set(value_pointer);
         self.next_pointer_offset = self.next_pointer_offset.max(point_offset + 1);
     }
 
@@ -795,11 +740,10 @@ where
         let pointer_opt = self.get::<Random>(point_offset)?;
 
         if let Some(pointer) = pointer_opt {
-            let captures = self.last_capture.load(Ordering::Relaxed);
             self.pending_updates
                 .entry(point_offset)
                 .or_default()
-                .unset(pointer, captures);
+                .unset(pointer);
         }
 
         Ok(pointer_opt)

@@ -1,5 +1,5 @@
-//! Tests for overlapping flushers: a flusher captured before an earlier one ran, and flushers
-//! running in any order.
+//! Tests for flushers: their pending updates, and detecting overlapping flushers, which must
+//! never happen.
 
 use std::path::Path;
 
@@ -53,11 +53,6 @@ fn get_on_disk(path: &Path, point_offsets: impl Iterator<Item = PointOffset>) ->
         .collect()
 }
 
-fn position(pointer: Option<ValuePointer>) -> (u32, u32) {
-    let pointer = pointer.unwrap();
-    (pointer.page_id, pointer.block_offset)
-}
-
 fn blocks_of(storage: &Blobstore<Payload>, pointer: ValuePointer) -> u32 {
     let block_size = storage.as_gridstore().config.block_size_bytes;
     Gridstore::<Payload, MmapFile>::blocks_for_value(pointer.length as usize, block_size)
@@ -81,155 +76,68 @@ fn assert_values_blocks_used(storage: &Blobstore<Payload>) {
     }
 }
 
-/// Two flushers capturing the same pending updates must not free the pointer they both write.
+/// Capturing a flusher while another one is alive is a bug, flushes are serialized.
 #[test]
-fn test_overlapping_flushers_keep_written_pointer() {
-    let (dir, mut storage) = empty_storage();
+#[cfg(debug_assertions)]
+#[should_panic(expected = "overlapping Gridstore flushers")]
+fn test_overlapping_flushers_panic() {
+    let (_dir, mut storage) = empty_storage();
     let _scope = ambient::test_guard();
 
     storage.put_value(0, &payload("value 0"), WRITE).unwrap();
 
-    let flusher_1 = storage.flusher();
-    let flusher_2 = storage.flusher();
-    flusher_1().unwrap();
-    flusher_2().unwrap();
-    assert_values_blocks_used(&storage);
-
-    // Must not reuse the blocks of point 0
-    storage.put_value(1, &payload("value 1"), WRITE).unwrap();
-    assert_ne!(
-        position(storage.get_pointer(0)),
-        position(storage.get_pointer(1)),
-    );
-    assert_eq!(get(&storage, 0), Some(payload("value 0")));
-    assert_eq!(get(&storage, 1), Some(payload("value 1")));
-
-    storage.flusher()().unwrap();
-    drop(storage);
-    let storage =
-        Blobstore::<Payload>::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
-    assert_eq!(get(&storage, 0), Some(payload("value 0")));
-    assert_eq!(get(&storage, 1), Some(payload("value 1")));
+    let _flusher_1 = storage.flusher();
+    let _flusher_2 = storage.flusher();
 }
 
-/// Overlapping flushers must free an old pointer once, its blocks may be reused in between.
+/// In release builds, an overlapping flusher fails without writing, the other one still works.
 #[test]
-fn test_overlapping_flushers_free_old_pointer_once() {
-    let (dir, mut storage) = empty_storage();
-    let _scope = ambient::test_guard();
-
-    storage.put_value(0, &payload("value 0"), WRITE).unwrap();
-    storage.flusher()().unwrap();
-    let freed = storage.get_pointer(0);
-
-    storage.delete_value(0).unwrap();
-    let flusher_1 = storage.flusher();
-    storage.put_value(1, &payload("value 1"), WRITE).unwrap();
-    let flusher_2 = storage.flusher();
-    // Keeps updates of point 0 pending after the first flusher
-    storage
-        .put_value(0, &payload("value 0 again"), WRITE)
-        .unwrap();
-
-    // Frees the old blocks of point 0, point 2 reuses them
-    flusher_1().unwrap();
-    storage.put_value(2, &payload("value 2"), WRITE).unwrap();
-    assert_eq!(position(storage.get_pointer(2)), position(freed));
-
-    // Must not free the old blocks of point 0 again, they belong to point 2 now
-    flusher_2().unwrap();
-    assert_values_blocks_used(&storage);
-
-    storage.put_value(3, &payload("value 3"), WRITE).unwrap();
-    assert_ne!(
-        position(storage.get_pointer(2)),
-        position(storage.get_pointer(3)),
-    );
-    assert_eq!(get(&storage, 0), Some(payload("value 0 again")));
-    assert_eq!(get(&storage, 1), Some(payload("value 1")));
-    assert_eq!(get(&storage, 2), Some(payload("value 2")));
-    assert_eq!(get(&storage, 3), Some(payload("value 3")));
-
-    storage.flusher()().unwrap();
-    drop(storage);
-    let storage =
-        Blobstore::<Payload>::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
-    assert_eq!(get(&storage, 0), Some(payload("value 0 again")));
-    assert_eq!(get(&storage, 1), Some(payload("value 1")));
-    assert_eq!(get(&storage, 2), Some(payload("value 2")));
-    assert_eq!(get(&storage, 3), Some(payload("value 3")));
-}
-
-/// An old pointer freed by an earlier flusher may be reused by the same point, and become an old
-/// pointer again. Overlapping flushers must not take it for the one they hold.
-#[test]
-fn test_overlapping_flushers_tell_reused_pointers_apart() {
-    let (dir, mut storage) = empty_storage();
-    let path = dir.path().to_path_buf();
-    let _scope = ambient::test_guard();
-
-    storage.put_value(0, &payload("value a"), WRITE).unwrap();
-    let reused = storage.get_pointer(0);
-    storage.put_value(0, &payload("value b"), WRITE).unwrap();
-    let flusher_1 = storage.flusher();
-    let flusher_2 = storage.flusher();
-
-    // Frees value a, value c reuses its pointer
-    flusher_1().unwrap();
-    storage.put_value(0, &payload("value c"), WRITE).unwrap();
-    assert_eq!(storage.get_pointer(0), reused);
-    let flusher_3 = storage.flusher();
-    storage.put_value(0, &payload("value d"), WRITE).unwrap();
-
-    // Must not free value c, the third flusher persists it
-    flusher_2().unwrap();
-    flusher_3().unwrap();
-    assert_eq!(
-        get_on_disk(&path, 0..1),
-        Values::from_iter([(0, payload("value c"))]),
-    );
-
-    // Must not reuse the blocks of value c
-    storage.put_value(1, &payload("value e"), WRITE).unwrap();
-    assert_values_blocks_used(&storage);
-    assert_eq!(
-        get_on_disk(&path, 0..1),
-        Values::from_iter([(0, payload("value c"))]),
-    );
-    assert_eq!(get(&storage, 0), Some(payload("value d")));
-    assert_eq!(get(&storage, 1), Some(payload("value e")));
-}
-
-/// A flusher running after a later captured one must not revert what that one persisted.
-#[test]
-fn test_outdated_flusher_is_skipped() {
+#[cfg(not(debug_assertions))]
+fn test_overlapping_flusher_fails() {
     let (dir, mut storage) = empty_storage();
     let path = dir.path().to_path_buf();
     let _scope = ambient::test_guard();
 
     storage.put_value(0, &payload("value A"), WRITE).unwrap();
-    let outdated = storage.flusher();
+    let flusher_1 = storage.flusher();
     storage.put_value(0, &payload("value B"), WRITE).unwrap();
-    let latest = storage.flusher();
+    let flusher_2 = storage.flusher();
 
-    latest().unwrap();
-    outdated().unwrap();
-    assert_values_blocks_used(&storage);
-    assert_eq!(get(&storage, 0), Some(payload("value B")));
+    flusher_2().unwrap_err();
+    assert!(get_on_disk(&path, 0..1).is_empty());
+
+    flusher_1().unwrap();
+    assert_eq!(
+        get_on_disk(&path, 0..1),
+        Values::from_iter([(0, payload("value A"))]),
+    );
+
+    // The next flusher persists the rest
+    storage.flusher()().unwrap();
     assert_eq!(
         get_on_disk(&path, 0..1),
         Values::from_iter([(0, payload("value B"))]),
     );
+    assert_values_blocks_used(&storage);
+}
 
-    // Must not reuse the blocks of point 0
-    storage.put_value(1, &payload("value C"), WRITE).unwrap();
-    assert_eq!(get(&storage, 0), Some(payload("value B")));
-    assert_eq!(get(&storage, 1), Some(payload("value C")));
+/// A flusher dropped without running, or one that failed, doesn't overlap with the next one.
+#[test]
+fn test_dropped_flusher_does_not_overlap() {
+    let (dir, mut storage) = empty_storage();
+    let path = dir.path().to_path_buf();
+    let _scope = ambient::test_guard();
 
-    // Reopening replays the journal, it must not revert point 0 either
-    drop(storage);
-    let storage = Blobstore::<Payload>::open(MmapFs, path, Populate::No).unwrap();
-    assert_eq!(get(&storage, 0), Some(payload("value B")));
+    storage.put_value(0, &payload("value A"), WRITE).unwrap();
+    drop(storage.flusher());
+
+    storage.put_value(0, &payload("value B"), WRITE).unwrap();
+    storage.flusher()().unwrap();
+    assert_eq!(
+        get_on_disk(&path, 0..1),
+        Values::from_iter([(0, payload("value B"))]),
+    );
+    assert_values_blocks_used(&storage);
 }
 
 /// Deleting a value that was replaced since the last flush must free the persisted value too.
@@ -248,20 +156,20 @@ fn test_delete_frees_replaced_persisted_value() {
     assert_eq!(used_blocks, 0, "all blocks must be free");
 }
 
-/// Randomly interleave updates with capturing flushers, and running or dropping them in any
-/// order. Compare against a model in memory and on disk after every step.
+/// Randomly interleave updates with capturing, running and dropping a flusher. Compare against a
+/// model in memory and on disk after every step.
 #[test]
-fn test_overlapping_flushers_behave_like_hashmap() {
+fn test_flushers_behave_like_hashmap() {
     // Without reopening, so no blocks leak and we can check that all are freed
     for seed in 0..16 {
-        overlapping_flushers_behave_like_hashmap(seed, 1_500, false);
+        flushers_behave_like_hashmap(seed, 1_500, false);
     }
     for seed in 16..32 {
-        overlapping_flushers_behave_like_hashmap(seed, 1_500, true);
+        flushers_behave_like_hashmap(seed, 1_500, true);
     }
 }
 
-fn overlapping_flushers_behave_like_hashmap(seed: u64, operations: usize, reopen: bool) {
+fn flushers_behave_like_hashmap(seed: u64, operations: usize, reopen: bool) {
     // Few points and value lengths, so freed blocks are reused often, also by the same point with
     // an equal pointer
     const POINTS: PointOffset = 6;
@@ -276,10 +184,9 @@ fn overlapping_flushers_behave_like_hashmap(seed: u64, operations: usize, reopen
     let mut model = Values::new();
     // Values on disk, as captured by the last flusher that ran
     let mut disk_model = Values::new();
-    // Flushers that didn't run yet, with their capture number and the values they persist
-    let mut flushers: Vec<(usize, Flusher, Values)> = Vec::new();
-    let mut captures = 0;
-    let mut last_run_capture = 0;
+    // Flusher that didn't run yet, with the values it persists. Flushes are serialized, so there
+    // is at most one
+    let mut flusher: Option<(Flusher, Values)> = None;
     // Reopening with unflushed changes leaks blocks, the bitmask is persisted eagerly
     let mut may_leak = false;
     let mut next_value = 0;
@@ -305,41 +212,32 @@ fn overlapping_flushers_behave_like_hashmap(seed: u64, operations: usize, reopen
                 let deleted = storage.delete_value(point_offset).unwrap();
                 assert_eq!(deleted, model.remove(&point_offset), "{context}");
             }
-            // Capture a flusher
+            // Capture a flusher, updates may come in before it runs
             50..72 => {
-                captures += 1;
-                flushers.push((captures, storage.flusher(), model.clone()));
+                if flusher.is_none() {
+                    flusher = Some((storage.flusher(), model.clone()));
+                }
             }
-            // Run a flusher, in any order
+            // Run the flusher
             72..95 => {
-                if flushers.is_empty() {
+                let Some((run, values)) = flusher.take() else {
                     continue;
-                }
-                let (capture, flusher, values) =
-                    flushers.swap_remove(rng.random_range(0..flushers.len()));
-                flusher().unwrap();
-
-                // An outdated flusher is skipped
-                if capture > last_run_capture {
-                    last_run_capture = capture;
-                    disk_model = values;
-                }
+                };
+                run().unwrap();
+                disk_model = values;
                 assert_eq!(
                     get_on_disk(&path, 0..POINTS),
                     disk_model,
                     "{context}: on disk",
                 );
             }
-            // Drop a flusher
+            // Drop the flusher without running it
             95..98 => {
-                if !flushers.is_empty() {
-                    let (_, flusher, _) = flushers.swap_remove(rng.random_range(0..flushers.len()));
-                    drop(flusher);
-                }
+                flusher = None;
             }
             // Reopen, losing unflushed changes
             98..100 if reopen => {
-                flushers.clear();
+                flusher = None;
                 may_leak |= !storage
                     .as_gridstore()
                     .tracker
@@ -364,10 +262,9 @@ fn overlapping_flushers_behave_like_hashmap(seed: u64, operations: usize, reopen
         assert_values_blocks_used(&storage);
     }
 
-    // Run the remaining flushers in any order, then flush everything
-    while !flushers.is_empty() {
-        let (_, flusher, _) = flushers.swap_remove(rng.random_range(0..flushers.len()));
-        flusher().unwrap();
+    // Run the remaining flusher, then flush everything
+    if let Some((run, _)) = flusher.take() {
+        run().unwrap();
     }
     storage.flusher()().unwrap();
     assert_eq!(get_on_disk(&path, 0..POINTS), model, "seed {seed}: on disk");

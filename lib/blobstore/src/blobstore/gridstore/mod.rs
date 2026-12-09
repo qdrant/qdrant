@@ -28,7 +28,9 @@ use crate::Result;
 use crate::blob::Blob;
 use crate::config::{GridstoreConfig, StorageConfig};
 use crate::error::BlobstoreError;
-use crate::tracker::{BlockOffset, PageId, PendingCapture, PointOffset, Tracker, ValuePointer};
+use crate::tracker::{
+    BlockOffset, Exclusivity, PageId, PendingCapture, PointOffset, Tracker, ValuePointer,
+};
 
 /// Read-write storage for values of type `V`, operating in mutable mode.
 ///
@@ -609,6 +611,15 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
     /// Create flusher that durably persists all pending changes when invoked.
     pub(super) fn flusher(&self) -> Flusher {
         let pending = self.tracker.read().capture_pending();
+        match pending.exclusivity() {
+            Exclusivity::Exclusive => {}
+            // Flushes are serialized, so this is a bug. The flusher refuses to write, see
+            // `PendingCapture`
+            Exclusivity::Overlapping => {
+                debug_assert!(false, "overlapping Gridstore flushers");
+                log::error!("Overlapping Gridstore flushers, this flusher will fail");
+            }
+        }
 
         let pages = Arc::downgrade(&self.pages);
         let tracker = Arc::downgrade(&self.tracker);
@@ -634,7 +645,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
             let pages_flusher = pages.read().flusher();
             pages_flusher()?;
 
-            let old_pointers = Self::flush_tracker(&tracker, pending)?;
+            let old_pointers = Self::flush_tracker(&tracker, &pending)?;
 
             if old_pointers.is_empty() {
                 return Ok(());
@@ -642,6 +653,9 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
             Self::flush_free_blocks(&bitmask, old_pointers, block_size_bytes)?;
 
+            // Keep the capture alive until the old pointers are freed, so the next flusher can't
+            // overlap with this one
+            drop(pending);
             drop(is_alive_flush_guard);
 
             Ok(())
@@ -651,16 +665,12 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
     /// Write pending updates to the tracker and flush it.
     fn flush_tracker(
         tracker: &Arc<RwLock<Tracker<S>>>,
-        pending: PendingCapture,
+        pending: &PendingCapture,
     ) -> crate::Result<Vec<ValuePointer>> {
-        let journal = {
-            let guard = tracker.read();
-            // A later capture was flushed already, don't journal pointers it superseded
-            if guard.is_outdated(&pending) {
-                return Ok(Vec::new());
-            }
-            guard.journal()
-        };
+        // Don't journal an overlapping capture, opening would replay it
+        pending.check_exclusive()?;
+
+        let journal = tracker.read().journal();
 
         // Journal the pointer writes first, so opening can repair a torn write to the tracker.
         // Not holding the tracker lock during the sync

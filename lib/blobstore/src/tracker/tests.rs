@@ -36,15 +36,10 @@ impl TestTracker {
     }
 
     pub fn write_pending_and_flush_internal(&mut self) -> Result<Vec<ValuePointer>> {
-        let res = self.write_pending(self.capture_pending())?;
+        let capture = self.capture_pending();
+        let res = self.write_pending(&capture)?;
         self.storage.flusher()()?;
         Ok(res)
-    }
-}
-
-impl PointerUpdates {
-    fn to_free_pointers(&self) -> Vec<ValuePointer> {
-        self.to_free.iter().map(|old| old.pointer).collect()
     }
 }
 
@@ -254,18 +249,18 @@ fn test_track_non_sequential_large_offset() {
 #[test]
 fn test_value_pointer_drain() {
     let mut updates = PointerUpdates::default();
-    updates.set(ValuePointer::new(1, 1, 1), 0);
+    updates.set(ValuePointer::new(1, 1, 1));
 
     // When all updates are persisted, drop the entry
     assert!(updates.clone().drain_persisted(&updates), "must drop entry");
 
-    updates.set(ValuePointer::new(1, 2, 1), 0);
+    updates.set(ValuePointer::new(1, 2, 1));
 
     // When all updates are persisted, drop the entry
     assert!(updates.clone().drain_persisted(&updates), "must drop entry");
 
     let persisted = updates.clone();
-    updates.set(ValuePointer::new(1, 3, 1), 0);
+    updates.set(ValuePointer::new(1, 3, 1));
 
     // Last pointer was not persisted, only keep it for the next flush
     {
@@ -273,14 +268,14 @@ fn test_value_pointer_drain() {
         assert!(!updates.drain_persisted(&persisted));
         assert_eq!(updates.current, Some(ValuePointer::new(1, 3, 1))); // set block offset 3
         assert_eq!(
-            updates.to_free_pointers().as_slice(),
+            updates.to_free.as_slice(),
             &[
                 ValuePointer::new(1, 2, 1), // unset block offset 2 (last persisted was set)
             ]
         );
     }
 
-    updates.set(ValuePointer::new(1, 4, 1), 0);
+    updates.set(ValuePointer::new(1, 4, 1));
 
     // Last two pointers were not persisted, only keep them for the next flush
     {
@@ -288,7 +283,7 @@ fn test_value_pointer_drain() {
         assert!(!updates.drain_persisted(&persisted));
         assert_eq!(updates.current, Some(ValuePointer::new(1, 4, 1))); // set block offset 4
         assert_eq!(
-            updates.to_free_pointers().as_slice(),
+            updates.to_free.as_slice(),
             &[
                 ValuePointer::new(1, 2, 1), // unset block offset 2 (last persisted was set)
                 ValuePointer::new(1, 3, 1), // unset block offset 3
@@ -297,7 +292,7 @@ fn test_value_pointer_drain() {
     }
 
     let persisted = updates.clone();
-    updates.unset(ValuePointer::new(1, 4, 1), 0);
+    updates.unset(ValuePointer::new(1, 4, 1));
 
     // Last pointer write is persisted, but the delete of the last pointer is not
     // Then we keep the last pointer with set=false to flush the delete next time
@@ -305,10 +300,7 @@ fn test_value_pointer_drain() {
         let mut updates = updates.clone();
         assert!(!updates.drain_persisted(&persisted));
         assert_eq!(updates.current, None);
-        assert_eq!(
-            updates.to_free_pointers().as_slice(),
-            &[ValuePointer::new(1, 4, 1)]
-        );
+        assert_eq!(updates.to_free.as_slice(), &[ValuePointer::new(1, 4, 1)]);
     }
 
     // Even if the history would somehow be shuffled we'd still properly drain
@@ -341,14 +333,14 @@ fn test_value_pointer_drain_bug_7741() {
     let mut updates = PointerUpdates::default();
 
     // Put and delete block offset 1
-    updates.set(ValuePointer::new(1, 1, 1), 0);
-    updates.unset(ValuePointer::new(1, 1, 1), 0);
+    updates.set(ValuePointer::new(1, 1, 1));
+    updates.unset(ValuePointer::new(1, 1, 1));
 
     // Clone this set of updates to flush later
     let persisted = updates.clone();
 
     // Put block offset 2
-    updates.set(ValuePointer::new(1, 2, 1), 0);
+    updates.set(ValuePointer::new(1, 2, 1));
 
     // Drain persisted updates and don't drop, still need to persist block offset 2 later
     let do_drop = updates.drain_persisted(&persisted);
@@ -357,7 +349,7 @@ fn test_value_pointer_drain_bug_7741() {
     // Pending updates must only have set for block offset 2
     let expected = {
         let mut expected = PointerUpdates::default();
-        expected.set(ValuePointer::new(1, 2, 1), 0);
+        expected.set(ValuePointer::new(1, 2, 1));
         expected
     };
     assert_eq!(
@@ -509,5 +501,56 @@ fn test_get_range() {
     assert_eq!(
         read_only.get_range::<Random>(0..8).unwrap(),
         expected_read_only
+    );
+}
+
+/// A capture taken while another one is alive is refused, it would corrupt values.
+#[test]
+fn test_overlapping_capture_is_refused() {
+    let file = Builder::new().prefix("test-tracker").tempdir().unwrap();
+    let mut tracker = TestTracker::new(&MmapFs, file.path(), None).unwrap();
+    tracker.set(0, ValuePointer::new(1, 1, 1));
+
+    let first = tracker.capture_pending();
+    let overlapping = tracker.capture_pending();
+    assert_eq!(first.exclusivity(), Exclusivity::Exclusive);
+    assert_eq!(overlapping.exclusivity(), Exclusivity::Overlapping);
+
+    // Refused without writing anything
+    assert!(tracker.write_pending(&overlapping).is_err());
+    assert_eq!(tracker.get_raw(0).unwrap(), None);
+    assert!(!tracker.pending_updates.is_empty());
+
+    // The first capture is still written normally
+    let old_pointers = tracker.write_pending(&first).unwrap();
+    assert!(old_pointers.is_empty());
+    assert_eq!(
+        tracker.get_raw(0).unwrap(),
+        Some(ValuePointer::new(1, 1, 1))
+    );
+    assert!(tracker.pending_updates.is_empty());
+}
+
+/// A capture that is dropped without being written, by a flusher that failed or never ran, does
+/// not make the next capture overlapping.
+#[test]
+fn test_dropped_capture_is_not_alive() {
+    let file = Builder::new().prefix("test-tracker").tempdir().unwrap();
+    let mut tracker = TestTracker::new(&MmapFs, file.path(), None).unwrap();
+    tracker.set(0, ValuePointer::new(1, 1, 1));
+
+    // Dropped without writing
+    drop(tracker.capture_pending());
+
+    let capture = tracker.capture_pending();
+    assert_eq!(capture.exclusivity(), Exclusivity::Exclusive);
+    tracker.write_pending(&capture).unwrap();
+    drop(capture);
+
+    // Dropped after writing
+    tracker.set(1, ValuePointer::new(1, 2, 1));
+    assert_eq!(
+        tracker.capture_pending().exclusivity(),
+        Exclusivity::Exclusive,
     );
 }
