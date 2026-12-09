@@ -777,7 +777,7 @@ impl LocalShard {
         // Finalize the holder, wiring up the segment manifest from the freshly populated set.
         let segment_holder = segment_holder.build(shard_path)?;
 
-        let generations = ShardGenerations::default();
+        let generations = ShardGenerations::new_shard();
         generations.save(shard_path)?;
 
         let local_shard = LocalShard::new(
