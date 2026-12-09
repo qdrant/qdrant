@@ -81,6 +81,10 @@ impl Dispatcher {
         auth.check_collection_meta_operation(&operation)?;
 
         if let CollectionMetaOperations::CreateCollection(op) = &mut operation {
+            if let Some(shard_number) = op.create_collection.shard_number {
+                self.toc.check_shard_number_limit(shard_number)?;
+            }
+
             // Keep an existing timestamp: collections re-created from a config
             // (snapshot recovery, cluster migration) retain their original creation time
             op.create_collection

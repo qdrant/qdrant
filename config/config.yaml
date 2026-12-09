@@ -348,6 +348,15 @@ storage:
   # If null - no limit.
   max_collections: null
 
+  # Limits on what a single request may create.
+  limits:
+    # Maximum number of shards a single request may create: the `shard_number` of a new
+    # collection, or the number of shards of a new shard key. Creating shards holds up all other
+    # collection operations until it is done, and after a restart the API only opens once it is
+    # done.
+    # If null - no limit.
+    max_shard_number: 1000
+
   # Cluster-wide resource quotas.
   #
   # Memory and disk are node-wide resources, so their limits are configured once for the whole

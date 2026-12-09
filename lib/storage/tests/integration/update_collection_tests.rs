@@ -39,7 +39,7 @@ use storage::content_manager::errors::StorageError;
 use storage::content_manager::toc::TableOfContent;
 use storage::dispatcher::Dispatcher;
 use storage::rbac::{Access, AccessRequirements, Auth};
-use storage::types::{PerformanceConfig, StorageConfig};
+use storage::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 
@@ -262,6 +262,9 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        limits: LimitsConfig {
+            max_shard_number: None,
+        },
         quotas: Default::default(),
     };
 

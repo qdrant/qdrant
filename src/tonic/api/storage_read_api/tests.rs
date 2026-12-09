@@ -21,7 +21,7 @@ use storage::rbac::auth::Auth;
 use storage::rbac::{
     Access, AuthType, CollectionAccess, CollectionAccessList, CollectionAccessMode,
 };
-use storage::types::{PerformanceConfig, StorageConfig};
+use storage::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 use tempfile::TempDir;
 use tonic::Code;
 
@@ -80,6 +80,9 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        limits: LimitsConfig {
+            max_shard_number: None,
+        },
         quotas: Default::default(),
     }
 }

@@ -75,6 +75,36 @@ const fn default_io_shard_transfers_limit() -> Option<usize> {
     DEFAULT_IO_SHARD_TRANSFER_LIMIT
 }
 
+const DEFAULT_MAX_SHARD_NUMBER: Option<u32> = Some(1000);
+
+const fn default_max_shard_number() -> Option<u32> {
+    DEFAULT_MAX_SHARD_NUMBER
+}
+
+/// Limits on what a single request may create.
+///
+/// Checked before an operation is proposed to consensus, never when applying it, so peers with
+/// different limits still agree on every committed operation.
+#[derive(Debug, Deserialize, Clone, Validate)]
+pub struct LimitsConfig {
+    /// Maximum number of shards a single request may create: the `shard_number` of a new
+    /// collection, or the number of shards of a new shard key. `None` means no limit.
+    ///
+    /// Shards are created while the operation is applied through consensus, which holds up all
+    /// other collection operations, and after a restart the API only opens once it is done.
+    #[serde(default = "default_max_shard_number")]
+    #[validate(range(min = 1))]
+    pub max_shard_number: Option<u32>,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_shard_number: DEFAULT_MAX_SHARD_NUMBER,
+        }
+    }
+}
+
 /// Global configuration of the storage, loaded on the service launch, default stored in ./config
 #[derive(Clone, Debug, Deserialize, Validate)]
 pub struct StorageConfig {
@@ -137,6 +167,10 @@ pub struct StorageConfig {
     /// Maximum number of collections to allow in the cluster.
     #[serde(default)]
     pub max_collections: Option<usize>,
+    /// Limits on what a single request may create.
+    #[validate(nested)]
+    #[serde(default)]
+    pub limits: LimitsConfig,
     /// Cluster-wide resource quotas. Absent means no quota is enforced.
     ///
     /// Only used to seed the quota manager the first time a node starts: once a
