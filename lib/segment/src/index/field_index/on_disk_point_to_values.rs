@@ -10,8 +10,8 @@ use common::generic_consts::Random;
 use common::mmap::{AdviceSetting, create_and_ensure_length, open_write_mmap};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UioResult, UniversalRead,
-    UniversalReadFs, UserData,
+    self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UioResult, UniversalIoError,
+    UniversalRead, UniversalReadFs, UserData,
 };
 use zerocopy::IntoBytes;
 
@@ -200,7 +200,19 @@ where
 
         let store = ReadOnly::open(fs, &file_name, open_options, Default::default())?;
 
-        let header = store.read(ReadRange::one(0), Random)?[0];
+        let header: Header = store.read(ReadRange::one(0), Random)?[0];
+
+        // All ranges must lie in the file, so offsets computed from them can't overflow
+        let ranges_end = header
+            .points_count
+            .checked_mul(size_of::<PointValuesRange>() as u64)
+            .and_then(|ranges_len| ranges_len.checked_add(header.ranges_start));
+        let file_len = store.len::<u8>()?;
+        if !ranges_end.is_some_and(|ranges_end| ranges_end <= file_len) {
+            return Err(OperationError::service_error(
+                NOT_ENOUGH_BYTES_ERROR_MESSAGE,
+            ));
+        }
 
         Ok(Self {
             file_name,
@@ -298,7 +310,14 @@ where
 
                 // Use next point's start as end offset for this one.
                 let end = ranges.get(1).map_or(file_len, |next| next.start);
-                let length = end - start;
+                // A corrupt file may have values that end before they start
+                let Some(length) = end.checked_sub(start) else {
+                    return Err(UniversalIoError::OutOfBounds {
+                        start,
+                        end,
+                        elements: file_len as usize,
+                    });
+                };
 
                 // Mirror `values_iter`: account the per-point access overhead
                 // plus the length of the values.
@@ -403,6 +422,13 @@ where
                 self.store.len::<u8>()?
             }
         };
+
+        // A corrupt file may have values that end before they start
+        if start > end {
+            return Err(OperationError::service_error(format!(
+                "Values of point {point_id} in `{POINT_TO_VALUES_PATH}` end before they start. Is the storage corrupted?",
+            )));
+        }
 
         Ok(Some((start..end, count as usize)))
     }
