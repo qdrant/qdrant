@@ -68,7 +68,13 @@ impl LocalShard {
             filter,
             scroll_order,
             with_payload,
+            payload_from_index,
         } = request;
+
+        let with_payload = WithPayload {
+            from_index: *payload_from_index,
+            ..WithPayload::from(with_payload)
+        };
 
         let limit = *limit;
 
@@ -76,10 +82,10 @@ impl LocalShard {
 
         let record_results = match scroll_order {
             ScrollOrder::ById => {
-                self.internal_scroll_by_id(
+                self.internal_scroll_by_id_with_payload(
                     offset_id,
                     limit,
-                    with_payload,
+                    &with_payload,
                     with_vector,
                     filter.as_ref(),
                     search_runtime_handle,
@@ -89,9 +95,9 @@ impl LocalShard {
                 .await?
             }
             ScrollOrder::ByField(order_by) => {
-                self.internal_scroll_by_field(
+                self.internal_scroll_by_field_with_payload(
                     limit,
-                    with_payload,
+                    &with_payload,
                     with_vector,
                     filter.as_ref(),
                     search_runtime_handle,
@@ -104,7 +110,7 @@ impl LocalShard {
             ScrollOrder::Random => {
                 self.scroll_randomly(
                     limit,
-                    with_payload,
+                    &with_payload,
                     with_vector,
                     filter.as_ref(),
                     search_runtime_handle,
@@ -133,11 +139,38 @@ impl LocalShard {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn internal_scroll_by_id(
         &self,
         offset: Option<ExtendedPointId>,
         limit: usize,
         with_payload_interface: &WithPayloadInterface,
+        with_vector: &WithVector,
+        filter: Option<&Filter>,
+        search_runtime_handle: &AdaptiveSearchHandle,
+        timeout: Duration,
+        deferred_behavior: DeferredBehavior,
+    ) -> CollectionResult<Vec<RecordInternal>> {
+        let with_payload = WithPayload::from(with_payload_interface);
+        self.internal_scroll_by_id_with_payload(
+            offset,
+            limit,
+            &with_payload,
+            with_vector,
+            filter,
+            search_runtime_handle,
+            timeout,
+            deferred_behavior,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn internal_scroll_by_id_with_payload(
+        &self,
+        offset: Option<ExtendedPointId>,
+        limit: usize,
+        with_payload: &WithPayload,
         with_vector: &WithVector,
         filter: Option<&Filter>,
         search_runtime_handle: &AdaptiveSearchHandle,
@@ -191,13 +224,12 @@ impl LocalShard {
             .into_iter()
             .process_results(|iter| iter.flatten().sorted().dedup().take(limit).collect_vec())?;
 
-        let with_payload = WithPayload::from(with_payload_interface);
         // update timeout
         let timeout = timeout.saturating_sub(start.elapsed());
         let mut records_map = self
             .scroll_records(
                 &point_ids,
-                &with_payload,
+                with_payload,
                 with_vector,
                 search_runtime_handle,
                 timeout,
@@ -321,6 +353,32 @@ impl LocalShard {
         timeout: Duration,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let with_payload = WithPayload::from(with_payload_interface);
+        self.internal_scroll_by_field_with_payload(
+            limit,
+            &with_payload,
+            with_vector,
+            filter,
+            search_runtime_handle,
+            order_by,
+            timeout,
+            deferred_behavior,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn internal_scroll_by_field_with_payload(
+        &self,
+        limit: usize,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        filter: Option<&Filter>,
+        search_runtime_handle: &AdaptiveSearchHandle,
+        order_by: &OrderBy,
+        timeout: Duration,
+        deferred_behavior: DeferredBehavior,
+    ) -> CollectionResult<Vec<RecordInternal>> {
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
         let segments = self.segments.clone();
@@ -382,15 +440,13 @@ impl LocalShard {
                 .unzip()
             })?;
 
-        let with_payload = WithPayload::from(with_payload_interface);
-
         // update timeout
         let timeout = timeout.saturating_sub(start.elapsed());
 
         let records_map = self
             .scroll_records(
                 &point_ids,
-                &with_payload,
+                with_payload,
                 with_vector,
                 search_runtime_handle,
                 timeout,
@@ -417,7 +473,7 @@ impl LocalShard {
     async fn scroll_randomly(
         &self,
         limit: usize,
-        with_payload_interface: &WithPayloadInterface,
+        with_payload: &WithPayload,
         with_vector: &WithVector,
         filter: Option<&Filter>,
         search_runtime_handle: &AdaptiveSearchHandle,
@@ -526,13 +582,12 @@ impl LocalShard {
 
         let selected_points: Vec<_> = random_points.into_iter().collect();
 
-        let with_payload = WithPayload::from(with_payload_interface);
         // update timeout
         let timeout = timeout.saturating_sub(start.elapsed());
         let records_map = self
             .scroll_records(
                 &selected_points,
-                &with_payload,
+                with_payload,
                 with_vector,
                 search_runtime_handle,
                 timeout,

@@ -63,7 +63,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         let [enriched_points] = self
             .fill_with_payload_or_vectors(
                 vec![bare_points.into_values().collect()],
-                with_payload,
+                segment::types::WithPayload::from(with_payload),
                 with_vector,
             )?
             .try_into()

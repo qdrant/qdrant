@@ -51,6 +51,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             with_vector: WithVector::Selector(vec![using.clone()]),
             with_payload: WithPayloadInterface::Bool(false),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         };
         let mut sampled = self.query(sampling)?;
         if sampled.len() < 2 {
@@ -93,6 +94,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                     with_vector: WithVector::Bool(false),
                     with_payload: WithPayloadInterface::Bool(false),
                     with_prefetch_scores: WithPrefetchScores::DISABLED,
+                    payload_from_index: false,
                 })
             })
             .collect::<OperationResult<Vec<_>>>()?;

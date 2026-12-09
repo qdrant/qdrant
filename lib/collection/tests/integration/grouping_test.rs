@@ -435,6 +435,215 @@ mod group_by {
             assert_eq!(group.hits.len(), group_by_request.group_size);
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_by_with_indexed_keys_matches_unindexed() {
+        use collection::operations::universal_query::collection_query::CollectionQueryRequest;
+        use segment::data_types::groups::GroupId;
+        use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
+        use segment::types::{PayloadFieldSchema, PayloadSchemaType};
+
+        let mut rng = rand::rng();
+        let collection_dir = tempfile::Builder::new()
+            .prefix("collection_indexed")
+            .tempdir()
+            .unwrap();
+        let indexed_collection = simple_collection_fixture(collection_dir.path(), 1).await;
+
+        let unindexed_dir = tempfile::Builder::new()
+            .prefix("collection_unindexed")
+            .tempdir()
+            .unwrap();
+        let unindexed_collection = simple_collection_fixture(unindexed_dir.path(), 1).await;
+
+        let vectors = (0..12)
+            .map(|_| rand_dense_vector(&mut rng, 4))
+            .collect_vec();
+        let payloads = (0..12)
+            .map(|i| {
+                let doc_id: i64 = match i % 4 {
+                    0 => -5,
+                    1 => 0,
+                    2 => 7,
+                    _ => 42,
+                };
+                let kw = format!("tag_{}", i % 3);
+                let nested = vec![json!({"k": format!("n_{}", i % 2)})];
+                Some(payload_json! {
+                    "docId": doc_id,
+                    "kw": kw,
+                    "items": nested,
+                    "other_stuff": format!("extra_{i}"),
+                })
+            })
+            .collect_vec();
+
+        for coll in [&indexed_collection, &unindexed_collection] {
+            let batch = BatchPersisted {
+                ids: (0..12u64).map(u64::into).collect_vec(),
+                vectors: BatchVectorStructPersisted::Single(vectors.clone()),
+                payloads: payloads.clone().into(),
+            };
+            let insert_points = CollectionUpdateOperations::PointOperation(
+                PointOperations::UpsertPoints(PointInsertOperationsInternal::from(batch)),
+            );
+            let res = coll
+                .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
+            assert_eq!(res.status, UpdateStatus::Completed);
+        }
+
+        indexed_collection
+            .create_payload_index_with_wait(
+                JsonPath::new("docId"),
+                PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
+                true,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        indexed_collection
+            .create_payload_index_with_wait(
+                JsonPath::new("kw"),
+                PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+                true,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        indexed_collection
+            .create_payload_index_with_wait(
+                JsonPath::new("items[].k"),
+                PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+                true,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
+        let normalize_unordered = |groups: &[collection::operations::types::PointGroup]| {
+            let mut out = groups
+                .iter()
+                .map(|g| {
+                    let mut hits = g
+                        .hits
+                        .iter()
+                        .map(|h| (h.id, h.payload.clone()))
+                        .collect_vec();
+                    hits.sort_by_key(|(id, _)| *id);
+                    (g.id.clone(), hits)
+                })
+                .collect_vec();
+            out.sort_by(|(a, _), (b, _)| format!("{a:?}").cmp(&format!("{b:?}")));
+            out
+        };
+
+        for (field, expected_groups) in [
+            (
+                "docId",
+                vec![
+                    GroupId::from(42u64),
+                    GroupId::from(7u64),
+                    GroupId::from(0u64),
+                    GroupId::from(-5i64),
+                ],
+            ),
+            (
+                "kw",
+                vec![
+                    GroupId::from("tag_0"),
+                    GroupId::from("tag_1"),
+                    GroupId::from("tag_2"),
+                ],
+            ),
+            (
+                "items[].k",
+                vec![GroupId::from("n_0"), GroupId::from("n_1")],
+            ),
+        ] {
+            let source_search = || {
+                SourceRequest::Search(SearchRequestInternal {
+                    vector: vec![0.5, 0.5, 0.5, 0.5].into(),
+                    filter: None,
+                    params: None,
+                    limit: 10,
+                    offset: None,
+                    with_payload: Some(WithPayloadInterface::Fields(vec![JsonPath::new(
+                        "other_stuff",
+                    )])),
+                    with_vector: None,
+                    score_threshold: None,
+                })
+            };
+            let req_search =
+                GroupRequest::with_limit_from_request(source_search(), JsonPath::new(field), 3);
+            let indexed_res = GroupBy::new(req_search.clone(), &indexed_collection, |_| async {
+                unreachable!()
+            })
+            .execute()
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+            let unindexed_res = GroupBy::new(req_search, &unindexed_collection, |_| async {
+                unreachable!()
+            })
+            .execute()
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+            assert_eq!(
+                normalize_unordered(&indexed_res),
+                normalize_unordered(&unindexed_res)
+            );
+            for expected in &expected_groups {
+                assert!(indexed_res.iter().any(|g| &g.id == expected));
+            }
+            for hit in indexed_res.iter().flat_map(|g| &g.hits) {
+                let payload = hit.payload.as_ref().unwrap();
+                assert!(payload.0.contains_key("other_stuff"));
+            }
+
+            // Also cover the scroll leaf path via universal query scroll (query: None).
+            let source_scroll = SourceRequest::Query(CollectionQueryRequest {
+                prefetch: vec![],
+                query: None,
+                using: DEFAULT_VECTOR_NAME.to_owned(),
+                filter: None,
+                score_threshold: None,
+                params: None,
+                limit: 12,
+                offset: 0,
+                with_vector: WithVector::Bool(false),
+                with_payload: WithPayloadInterface::Bool(false),
+                lookup_from: None,
+                with_prefetch_scores:
+                    segment::data_types::with_prefetch_scores::WithPrefetchScores::DISABLED,
+            });
+            let mut req_scroll =
+                GroupRequest::with_limit_from_request(source_scroll, JsonPath::new(field), 3);
+            req_scroll.group_size = 6;
+            let indexed_scroll = GroupBy::new(req_scroll.clone(), &indexed_collection, |_| async {
+                unreachable!()
+            })
+            .execute()
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+            let unindexed_scroll = GroupBy::new(req_scroll, &unindexed_collection, |_| async {
+                unreachable!()
+            })
+            .execute()
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+            assert_eq!(
+                normalize_unordered(&indexed_scroll),
+                normalize_unordered(&unindexed_scroll)
+            );
+        }
+    }
 }
 
 /// Tests out the different features working together. The individual features are already tested in other places.

@@ -468,6 +468,7 @@ message QueryShardPoints {
   WithPayloadSelector with_payload = 9;
   WithVectorsSelector with_vectors = 10;
   optional WithPrefetchScoresSelector with_prefetch_scores = 11;
+  optional bool payload_from_index = 12;
 }
 
 message QueryBatchPointsInternal {
