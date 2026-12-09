@@ -253,7 +253,11 @@ impl<S: UniversalRead> Pages<S> {
     /// A corrupt pointer, for example with a bit flip in its block offset or length, may start
     /// beyond its page or span pages that don't exist. Reading it must return an error rather than
     /// panic or index out of bounds.
-    fn check_pages_exist(&self, pointer: ValuePointer, config: &GridstoreConfig) -> Result<()> {
+    pub(super) fn check_pages_exist(
+        &self,
+        pointer: ValuePointer,
+        config: &GridstoreConfig,
+    ) -> Result<()> {
         let byte_offset = u64::from(pointer.block_offset) * config.block_size_bytes as u64;
         if byte_offset >= config.page_size_bytes as u64 {
             return Err(BlobstoreError::service_error(format!(

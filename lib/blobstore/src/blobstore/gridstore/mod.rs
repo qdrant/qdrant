@@ -608,7 +608,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
         let pages = Arc::downgrade(&self.pages);
         let tracker = Arc::downgrade(&self.tracker);
         let bitmask = Arc::downgrade(&self.bitmask);
-        let block_size_bytes = self.config.block_size_bytes;
+        let config = self.config.clone();
 
         let is_alive_flush_lock = self.is_alive_flush_lock.handle();
 
@@ -635,7 +635,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
                 return Ok(());
             }
 
-            Self::flush_free_blocks(&bitmask, old_pointers, block_size_bytes)?;
+            Self::flush_free_blocks(&pages, &bitmask, old_pointers, &config)?;
 
             // Keep the capture alive until the old pointers are freed, so the next flusher can't
             // overlap with this one
@@ -678,10 +678,27 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
     /// Update all free blocks in the bitmask for old pointers and flush it.
     fn flush_free_blocks(
+        pages: &RwLock<Pages<S>>,
         bitmask: &Arc<RwLock<Bitmask<S>>>,
         old_pointers: Vec<ValuePointer>,
-        block_size_bytes: usize,
+        config: &GridstoreConfig,
     ) -> crate::Result<()> {
+        // Old pointers come from the tracker, which may be corrupt, for example from a damaged
+        // snapshot. Freeing blocks beyond a pointer's page would free those of other values.
+        let old_pointers = {
+            let pages = pages.read();
+            old_pointers
+                .into_iter()
+                .filter(|&pointer| match pages.check_pages_exist(pointer, config) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        log::warn!("Not freeing blocks of invalid Gridstore value pointer: {err}");
+                        false
+                    }
+                })
+                .collect_vec()
+        };
+
         let bitmask_flusher = {
             let mut guard = bitmask.write();
             for (page_id, pointer_group) in
@@ -690,7 +707,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
                 let local_ranges = pointer_group.map(|pointer| {
                     let start = pointer.block_offset;
                     let end = pointer.block_offset
-                        + Self::blocks_for_value(pointer.length as usize, block_size_bytes);
+                        + Self::blocks_for_value(pointer.length as usize, config.block_size_bytes);
                     start as usize..end as usize
                 });
                 guard.mark_blocks_batch(page_id, local_ranges, false)?;
