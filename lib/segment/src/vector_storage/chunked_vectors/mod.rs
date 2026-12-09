@@ -253,4 +253,48 @@ mod tests {
             assert_eq!(read[i].as_ref(), Some(expected), "run {i}");
         }
     }
+
+    /// A status claiming more vectors than the chunks hold, for example from a damaged snapshot,
+    /// must fail to open: reading those vectors would find nothing.
+    #[rstest::rstest]
+    fn test_open_rejects_status_beyond_chunks(#[values(0, 10)] num_vectors: usize) {
+        let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
+        let dim = 4;
+        let open = || {
+            ChunkedVectors::<VectorElementType, MmapFile>::open(
+                MmapFs,
+                dir.path(),
+                dim,
+                AdviceSetting::Global,
+                Populate::No,
+            )
+        };
+
+        {
+            let _scope = ambient::test_guard();
+            let mut chunked = open().unwrap();
+            for i in 0..num_vectors {
+                chunked.push(&[i as VectorElementType; 4]).unwrap();
+            }
+            chunked.flusher()().unwrap();
+        }
+
+        // Chunks are created at full size
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs_err::read(dir.path().join("config.json")).unwrap()).unwrap();
+        let chunk_size_vectors = config["chunk_size_vectors"].as_u64().unwrap() as usize;
+        let capacity = num_vectors.div_ceil(chunk_size_vectors) * chunk_size_vectors;
+
+        let write_status_len = |len: usize| {
+            fs_err::write(dir.path().join("status.dat"), len.to_ne_bytes()).unwrap();
+        };
+
+        write_status_len(capacity);
+        assert_eq!(open().unwrap().len(), capacity);
+
+        for len in [capacity + 1, 1 << 40] {
+            write_status_len(len);
+            assert!(open().is_err(), "status of {len} vectors must be rejected");
+        }
+    }
 }
