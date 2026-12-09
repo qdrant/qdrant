@@ -13,6 +13,7 @@ use super::query_optimization::rescore_formula::FormulaScorer;
 use super::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
+use crate::data_types::facets::FacetValue;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
@@ -99,6 +100,15 @@ pub trait PayloadIndexRead {
     /// Used by faceting to enumerate values and per-value point sets. The
     /// concrete facet-index type is opaque per implementation.
     fn facet_index_for(&self, key: &JsonPath) -> Option<impl FacetIndex + '_>;
+
+    /// Read values at `key` for `points` from compatible keyword/integer indexes.
+    ///
+    /// Returns `Ok(None)` when no compatible index exists on `key`.
+    fn read_facet_values(
+        &self,
+        key: &JsonPath,
+        points: &[PointOffsetType],
+    ) -> OperationResult<Option<AHashMap<PointOffsetType, Vec<FacetValue>>>>;
 
     /// Add this segment's contribution to the corpus statistics of a text
     /// field: document frequency per seeded term, document count, and total

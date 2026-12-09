@@ -4762,6 +4762,7 @@ impl From<bool> for WithPayload {
         WithPayload {
             enable: x,
             payload_selector: None,
+            from_index: false,
         }
     }
 }
@@ -4772,14 +4773,17 @@ impl From<WithPayloadInterface> for WithPayload {
             WithPayloadInterface::Bool(enable) => WithPayload {
                 enable,
                 payload_selector: None,
+                from_index: false,
             },
             WithPayloadInterface::Fields(fields) => WithPayload {
                 enable: true,
                 payload_selector: Some(PayloadSelector::new_include(fields)),
+                from_index: false,
             },
             WithPayloadInterface::Selector(selector) => WithPayload {
                 enable: true,
                 payload_selector: Some(selector),
+                from_index: false,
             },
         }
     }
@@ -4880,6 +4884,10 @@ pub struct WithPayload {
     pub enable: bool,
     /// Filter include and exclude payloads
     pub payload_selector: Option<PayloadSelector>,
+    /// Internal hint: reconstruct requested payload key from compatible field indexes when available
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub from_index: bool,
 }
 
 #[derive(

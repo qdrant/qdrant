@@ -805,6 +805,7 @@ impl CollectionQueryRequest {
             with_vector: self.with_vector,
             with_payload: self.with_payload,
             with_prefetch_scores: self.with_prefetch_scores,
+            payload_from_index: false,
         })
     }
 

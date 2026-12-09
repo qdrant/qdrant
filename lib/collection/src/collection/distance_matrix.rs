@@ -187,6 +187,7 @@ impl Collection {
             with_vector: WithVector::Selector(vec![using.clone()]), // retrieve the vector
             with_payload: Default::default(),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         };
 
         let mut sampled_points = self

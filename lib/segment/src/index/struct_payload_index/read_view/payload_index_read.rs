@@ -154,6 +154,40 @@ where
             .and_then(|index| index.iter().find_map(|index| index.as_facet_index()))
     }
 
+    fn read_facet_values(
+        &self,
+        key: &JsonPath,
+        points: &[PointOffsetType],
+    ) -> OperationResult<
+        Option<AHashMap<PointOffsetType, Vec<crate::data_types::facets::FacetValue>>>,
+    > {
+        let Some(indexes) = self.field_indexes.get(key) else {
+            return Ok(None);
+        };
+        let mut facet_indexes = indexes
+            .iter()
+            .filter_map(|index| index.as_facet_index())
+            .filter(|facet_index| facet_index.supports_group_keys())
+            .peekable();
+        if facet_indexes.peek().is_none() {
+            return Ok(None);
+        }
+
+        let mut values_by_point: AHashMap<
+            PointOffsetType,
+            Vec<crate::data_types::facets::FacetValue>,
+        > = AHashMap::with_capacity(points.len());
+        for facet_index in facet_indexes {
+            facet_index.for_points_values(points.iter().copied(), |point_id, values| {
+                let entry = values_by_point.entry(point_id).or_default();
+                for value in values {
+                    entry.push(value.to_owned());
+                }
+            })?;
+        }
+        Ok(Some(values_by_point))
+    }
+
     fn formula_scorer<'q>(
         &'q self,
         parsed_formula: &'q ParsedFormula,
