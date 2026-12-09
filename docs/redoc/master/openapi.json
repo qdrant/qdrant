@@ -11840,6 +11840,17 @@
           },
           "state": {
             "$ref": "#/components/schemas/ReplicaState"
+          },
+          "generations": {
+            "description": "History of the replica's data, as generations of updates. Replicas that share a generation have the same data up to where it ends on either of them, so they can be synced with partial snapshots.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShardGenerationsInfo"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -11859,6 +11870,49 @@
           "ActiveRead",
           "ManualRecovery"
         ]
+      },
+      "ShardGenerationsInfo": {
+        "description": "Generations of a shard, with the version they were judged against. Both are needed to tell how much history two replicas share.",
+        "type": "object",
+        "required": [
+          "generations",
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "description": "Highest segment version of the shard",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "generations": {
+            "description": "Generations of the shard, oldest first, without an empty last generation. Each covers the versions above its start, up to the start of the next one, or up to `version` for the last.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Generation"
+            }
+          }
+        }
+      },
+      "Generation": {
+        "type": "object",
+        "required": [
+          "id",
+          "start"
+        ],
+        "properties": {
+          "id": {
+            "description": "Random id of the generation",
+            "type": "string",
+            "format": "uuid"
+          },
+          "start": {
+            "description": "Version the generation starts at. It covers the versions above it.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
       },
       "RemoteShardInfo": {
         "type": "object",
@@ -12788,6 +12842,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ShardUpdateQueueInfo"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "generations": {
+            "description": "History of the shard's data, as generations of updates. Replicas that share a generation have the same data up to where it ends on either of them, so they can be synced with partial snapshots.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShardGenerationsInfo"
               },
               {
                 "nullable": true
@@ -17466,6 +17531,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/PartialSnapshotTelemetry"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "generations": {
+            "description": "History of the replica's data, as generations of updates. Replicas that share a generation have the same data up to where it ends on either of them, so they can be synced with partial snapshots.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShardGenerationsInfo"
               },
               {
                 "nullable": true

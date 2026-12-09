@@ -316,6 +316,7 @@ mod tests {
 mod internal_conversions {
     use api::grpc::conversions::{convert_shard_key_from_grpc_opt, convert_shard_key_to_grpc};
     use api::grpc::qdrant as grpc;
+    use shard::generations::ShardGenerationsInfo;
     use tonic::Status;
 
     use super::*;
@@ -660,6 +661,7 @@ mod internal_conversions {
                 async_scorer: _,  // not included in grpc
                 indexed_only_excluded_vectors,
                 update_queue: _, // not included in grpc
+                generations,
             } = value;
 
             grpc::LocalShardTelemetry {
@@ -680,6 +682,7 @@ mod internal_conversions {
                     .flatten()
                     .map(|(k, v)| (k, v as u64))
                     .collect(),
+                generations: generations.map(grpc::ShardGenerationsInfo::from),
             }
         }
     }
@@ -796,6 +799,7 @@ mod internal_conversions {
                 num_vectors,
                 num_vectors_by_name,
                 indexed_only_excluded_vectors,
+                generations,
             } = value;
 
             Ok(LocalShardTelemetry {
@@ -830,6 +834,9 @@ mod internal_conversions {
                     },
                 ),
                 update_queue: None, // Not included in grpc
+                generations: generations
+                    .map(ShardGenerationsInfo::try_from)
+                    .transpose()?,
             })
         }
     }
