@@ -443,6 +443,74 @@ mod tests_mod {
         assert_eq!(count, manual_count);
     }
 
+    /// Overwrite the length in the status file, as a crafted snapshot could.
+    fn write_status_len(directory: &Path, len: usize) {
+        let status = DynamicFlagsStatus {
+            len,
+            current_file_id: 0,
+        };
+        fs::write(status_file(directory), bytemuck::bytes_of(&status)).unwrap();
+    }
+
+    #[test]
+    fn test_status_len_past_flags_file_is_lowered() {
+        let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
+        let flags_path = dir.path().join(FLAGS_FILE);
+        let num_flags = 5000;
+        let set_flags = [0, 1, 4096, num_flags - 1];
+
+        {
+            let mut dynamic_flags =
+                DynamicStoredFlags::<S>::open(&Fs::default(), dir.path(), Populate::No).unwrap();
+            dynamic_flags.set_len(&Fs::default(), num_flags).unwrap();
+            for &i in &set_flags {
+                dynamic_flags.set(i, true).unwrap();
+            }
+            dynamic_flags.flusher()().unwrap();
+        }
+
+        let file_bytes = fs::metadata(&flags_path).unwrap().len() as usize;
+        let file_bits = file_bytes * u8::BITS as usize;
+        assert!(file_bits >= num_flags);
+
+        write_status_len(dir.path(), 1 << 40);
+
+        let dynamic_flags =
+            DynamicStoredFlags::<S>::open(&Fs::default(), dir.path(), Populate::Blocking).unwrap();
+        assert_eq!(dynamic_flags.len(), file_bits);
+        assert_eq!(
+            fs::metadata(&flags_path).unwrap().len() as usize,
+            file_bytes,
+            "flags file must not grow",
+        );
+        assert_eq!(dynamic_flags.count_flags().unwrap(), set_flags.len());
+        assert_eq!(
+            dynamic_flags.iter_trues().unwrap().collect::<Vec<_>>(),
+            set_flags.map(|i| i as PointOffsetType),
+        );
+        dynamic_flags.flusher()().unwrap();
+        drop(dynamic_flags);
+
+        // The lowered length is persisted
+        let dynamic_flags =
+            DynamicStoredFlags::<S>::open(&Fs::default(), dir.path(), Populate::No).unwrap();
+        assert_eq!(dynamic_flags.len(), file_bits);
+    }
+
+    #[test]
+    fn test_status_len_without_flags_file_is_lowered() {
+        let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
+        write_status_len(dir.path(), 1 << 40);
+
+        let dynamic_flags =
+            DynamicStoredFlags::<S>::open(&Fs::default(), dir.path(), Populate::Blocking).unwrap();
+        assert_eq!(dynamic_flags.len(), 0);
+        assert_eq!(
+            fs::metadata(dir.path().join(FLAGS_FILE)).unwrap().len() as usize,
+            MINIMAL_MMAP_SIZE,
+        );
+    }
+
     #[test]
     fn test_capacity() {
         assert_eq!(file_size_for(0), 128);
