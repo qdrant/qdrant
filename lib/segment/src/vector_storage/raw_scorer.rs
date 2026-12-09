@@ -38,7 +38,19 @@ use crate::vector_storage::sparse::volatile_sparse_vector_storage::VolatileSpars
 use crate::vector_storage::{TurboMultiScoring, TurboScoring};
 
 pub trait RawScorer {
+    /// Scores `points` through the scorer's regular batch path (for dense vectors: one stored
+    /// vector after the other). Plain search (full scan, exact search, filtered plain search) and
+    /// rescoring use it, whatever the spread of the ids.
     fn score_points(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()>;
+
+    /// [`Self::score_points`] for HNSW only: the neighbors of a graph node, in search (also
+    /// filtered and ACORN search) and while building or healing a graph. A scorer may score
+    /// several vectors together, so their memory reads overlap. The scores are the same.
+    fn score_points_scattered(
         &self,
         points: &[PointOffsetType],
         scores: &mut [ScoreType],
@@ -589,6 +601,15 @@ impl<TQueryScorer: QueryScorer> RawScorer for RawScorerImpl<TQueryScorer> {
     ) -> OperationResult<()> {
         assert_eq!(points.len(), scores.len());
         self.query_scorer.score_stored_batch(points, scores)
+    }
+
+    fn score_points_scattered(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        assert_eq!(points.len(), scores.len());
+        self.query_scorer.score_stored_scattered(points, scores)
     }
 
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
