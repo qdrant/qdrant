@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref as _;
-use std::sync::Arc;
 
 use common::ambient::AmbientFutureExt;
 use common::reason::reason;
 use common::types::DeferredBehavior;
-use segment::types::{Condition, CustomIdCheckerCondition as _, Filter, ShardKey};
+use segment::types::{CustomIdCheckerCondition as _, Filter, ShardKey};
 use shard::operations::point_ops::UpdateMode;
 
 use super::ShardHolder;
@@ -552,13 +551,12 @@ impl ShardHolder {
         shard: &ShardReplicaSet,
         wait: WaitUntil,
     ) -> CollectionResult<()> {
-        let Some(filter) = self.hash_ring_filter(id) else {
+        let Some(ring) = self.hash_ring_filter(id) else {
             log::warn!("Skipping scale-down cleanup of shard {id}, it has no hash ring");
             return Ok(());
         };
-        let filter = Filter::new_must_not(Condition::new_custom(Arc::new(filter)));
         shard
-            .delete_local_points(filter, DeferredBehavior::WithDeferred, wait)
+            .delete_local_points_outside_ring(&ring, DeferredBehavior::WithDeferred, wait)
             .unmeasured(reason("Internal operation"))
             .await?;
         Ok(())
