@@ -18,6 +18,10 @@ where
     for<'a> Cow<'a, N>: Into<FacetValueRef<'a>>,
     for<'a> &'a N: Into<FacetValueRef<'a>>,
 {
+    fn supports_group_keys(&self) -> bool {
+        N::SUPPORTS_GROUP_KEYS
+    }
+
     fn unique_values_count(&self) -> usize {
         MapIndexRead::get_unique_values_count(self)
     }

@@ -363,6 +363,7 @@ impl Collection {
             with_vector,
             with_payload: _,
             with_prefetch_scores,
+            payload_from_index: _,
         } = request;
 
         let result = match query.as_ref() {

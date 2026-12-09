@@ -235,6 +235,7 @@ async fn read(collection: &Collection, op: ReadOp) -> CollectionResult<()> {
                 with_vector: WithVector::Bool(false),
                 score_threshold: None,
                 with_prefetch_scores: WithPrefetchScores::DISABLED,
+                payload_from_index: false,
             };
             collection
                 .query(request, None, None, shard_selection, None)
