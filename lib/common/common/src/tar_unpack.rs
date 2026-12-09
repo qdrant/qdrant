@@ -6,6 +6,13 @@ use std::path::Path;
 use fs_err as fs;
 use tar::{Archive, EntryType};
 
+/// Maximum size of the metadata of one tar entry: its GNU long name, GNU long link and PAX
+/// extensions combined.
+///
+/// The tar crate reads this metadata fully into memory, as many bytes as the header claims.
+/// Same limit as Go's `archive/tar`. Paths in our own snapshots are far below it.
+const MAX_METADATA_SIZE: u64 = 1024 * 1024;
+
 pub fn tar_unpack_file(path: &Path, dst: &Path) -> Result<(), io::Error> {
     let reader = io::BufReader::new(fs::File::open(path)?);
     tar_unpack_reader(reader, dst)?;
@@ -13,7 +20,8 @@ pub fn tar_unpack_file(path: &Path, dst: &Path) -> Result<(), io::Error> {
 }
 
 /// Same as [`Archive::new()`] followed by [`Archive::unpack()`], but checks
-/// that we don't unpack something beyond regular files and directories.
+/// that we don't unpack something beyond regular files and directories, and
+/// limits the size of entry metadata to `MAX_METADATA_SIZE`.
 ///
 /// Accepts a reader and returns the same reader.
 pub fn tar_unpack_reader<R: io::Read>(reader: R, dst: &Path) -> Result<R, io::Error> {
@@ -22,6 +30,7 @@ pub fn tar_unpack_reader<R: io::Read>(reader: R, dst: &Path) -> Result<R, io::Er
 
     let mut archive = Archive::new(reader);
     archive.set_overwrite(false);
+    archive.set_max_metadata_size(MAX_METADATA_SIZE);
 
     let entries = archive
         .entries()
