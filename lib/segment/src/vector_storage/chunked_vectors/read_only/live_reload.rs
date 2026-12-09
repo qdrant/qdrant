@@ -196,7 +196,11 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
 /// Vectors held contiguously by `chunks`, the chunks starting at `first_chunk`;
 /// every chunk before it is full. Counting stops at the first chunk that is not
 /// full, since a later one cannot extend a contiguous run past it.
-pub(super) fn chunks_capacity<'a, S: UniversalRead + 'a, T: bytemuck::Pod + Send + 'a>(
+pub(in crate::vector_storage::chunked_vectors) fn chunks_capacity<
+    'a,
+    S: UniversalRead + 'a,
+    T: bytemuck::Pod + Send + 'a,
+>(
     first_chunk: usize,
     chunk_size_vectors: usize,
     dim: usize,

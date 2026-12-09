@@ -15,7 +15,7 @@
 //! - [`live_reload`]: picking up vectors appended by an external writer.
 
 mod lifecycle;
-mod live_reload;
+pub(super) mod live_reload;
 mod read_ops;
 
 use std::path::PathBuf;
