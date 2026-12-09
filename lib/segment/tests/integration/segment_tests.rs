@@ -14,6 +14,8 @@ use segment::data_types::vectors::{
 use segment::entry::StorageSegmentEntry as _;
 use segment::entry::entry_point::{NonAppendableSegmentEntry as _, ReadSegmentEntry, SegmentEntry};
 use segment::fixtures::index_fixtures::random_vector;
+use segment::json_path::JsonPath;
+use segment::payload_json;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::segment_constructor::{load_segment, normalize_segment_dir};
 use segment::types::{Condition, Distance, Filter, SearchParams, SegmentType, WithPayload};
@@ -384,4 +386,50 @@ fn test_plain_search_top_zero() {
             None,
         )
         .unwrap();
+}
+
+/// A `null` value in `set_payload` removes the key even when the point has no
+/// stored payload, e.g. right after `clear_payload` or deleting its only key.
+#[test]
+fn test_set_payload_null_removes_key_without_stored_payload() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+
+    segment
+        .upsert_point(1, 1.into(), only_default_vector(&[1.0, 0.0]))
+        .unwrap();
+    segment
+        .upsert_point(1, 2.into(), only_default_vector(&[1.0, 0.0]))
+        .unwrap();
+    segment
+        .set_payload(2, 1.into(), &payload_json! {"x": 1}, &None)
+        .unwrap();
+    segment
+        .set_payload(2, 2.into(), &payload_json! {"x": 1}, &None)
+        .unwrap();
+
+    // Point 1 loses its payload entirely, point 2 loses its only key.
+    segment.clear_payload(3, 1.into()).unwrap();
+    segment
+        .delete_payload(3, 2.into(), &JsonPath::new("x"))
+        .unwrap();
+
+    let payload_with_null = payload_json! {"b": null, "c": 1};
+    segment
+        .set_payload(4, 1.into(), &payload_with_null, &None)
+        .unwrap();
+    segment
+        .set_payload(4, 2.into(), &payload_with_null, &None)
+        .unwrap();
+
+    let expected = payload_json! {"c": 1};
+    assert_eq!(segment.payload(1.into()).unwrap(), expected);
+    assert_eq!(segment.payload(2.into()).unwrap(), expected);
+
+    // Repeating the same operation must not resurrect the removed key.
+    segment
+        .set_payload(5, 1.into(), &payload_with_null, &None)
+        .unwrap();
+    assert_eq!(segment.payload(1.into()).unwrap(), expected);
 }
