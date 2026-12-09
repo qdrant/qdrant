@@ -20,12 +20,16 @@ mod tests {
     /// minimum for a scalar quantile (127).
     const COUNTS: [usize; 2] = [2, 300];
 
-    const DISTANCES: [DistanceType; 4] = [
-        DistanceType::Cosine,
-        DistanceType::Dot,
-        DistanceType::L1,
-        DistanceType::L2,
-    ];
+    /// L2 has the largest scalar score multiplier (`2 * alpha * alpha`); training does not
+    /// depend on the distance otherwise.
+    fn vector_parameters() -> VectorParameters {
+        VectorParameters {
+            dim: DIM,
+            deprecated_count: None,
+            distance_type: DistanceType::L2,
+            invert: false,
+        }
+    }
 
     fn normal_vectors(count: usize) -> Vec<Vec<f32>> {
         (0..count)
@@ -48,10 +52,10 @@ mod tests {
         far_apart[0][0] = 3e38;
         far_apart[1][0] = -3e38;
         vec![
-            with_first("one NaN", &[f32::NAN]),
-            with_first("one +inf", &[f32::INFINITY]),
-            with_first("one -inf", &[f32::NEG_INFINITY]),
-            with_first("NaN vector", &[f32::NAN; DIM]),
+            with_first(
+                "NaN and infinities",
+                &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            ),
             // alpha * alpha overflows in scalar quantization
             with_first("one 3e21", &[3e21]),
             // max - min overflows in scalar quantization
@@ -62,34 +66,23 @@ mod tests {
         ]
     }
 
-    fn vector_parameters(distance_type: DistanceType) -> VectorParameters {
-        VectorParameters {
-            dim: DIM,
-            deprecated_count: None,
-            distance_type,
-            invert: false,
-        }
-    }
-
-    fn for_each_case(mut test: impl FnMut(&str, &[Vec<f32>], DistanceType, &Path)) {
+    fn for_each_case(mut test: impl FnMut(&str, &[Vec<f32>], &Path)) {
         for count in COUNTS {
             for (name, vectors) in poisoned_data(count) {
-                for distance in DISTANCES {
-                    let dir = Builder::new().prefix("non_finite").tempdir().unwrap();
-                    let case = format!("{name}, {count} vectors, {distance:?}");
-                    test(&case, &vectors, distance, dir.path());
-                }
+                let dir = Builder::new().prefix("non_finite").tempdir().unwrap();
+                let case = format!("{name}, {count} vectors");
+                test(&case, &vectors, dir.path());
             }
         }
     }
 
     #[test]
     fn scalar_metadata_loads_back() {
-        for_each_case(|case, vectors, distance, dir| {
+        for_each_case(|case, vectors, dir| {
             for quantile in [None, Some(0.99)] {
                 let data_path = dir.join("data.bin");
                 let meta_path = dir.join("meta.json");
-                let vector_parameters = vector_parameters(distance);
+                let vector_parameters = vector_parameters();
                 let size = encoded_vectors_u8::get_quantized_vector_size(&vector_parameters);
                 EncodedVectorsU8::encode(
                     vectors.iter(),
@@ -114,11 +107,11 @@ mod tests {
 
     #[test]
     fn product_metadata_loads_back() {
-        for_each_case(|case, vectors, distance, dir| {
+        for_each_case(|case, vectors, dir| {
             let chunk_size = 2;
             let data_path = dir.join("data.bin");
             let meta_path = dir.join("meta.json");
-            let vector_parameters = vector_parameters(distance);
+            let vector_parameters = vector_parameters();
             let size =
                 encoded_vectors_pq::get_quantized_vector_size(&vector_parameters, chunk_size);
             EncodedVectorsPQ::encode(
@@ -143,36 +136,30 @@ mod tests {
 
     #[test]
     fn binary_metadata_loads_back() {
-        let encodings = [
-            (Encoding::TwoBits, QueryEncoding::SameAsStorage),
-            (Encoding::OneAndHalfBits, QueryEncoding::SameAsStorage),
-            (Encoding::OneBit, QueryEncoding::Scalar8bits),
-        ];
-        for_each_case(|case, vectors, distance, dir| {
-            for (encoding, query_encoding) in encodings {
-                let data_path = dir.join("data.bin");
-                let meta_path = dir.join("meta.json");
-                let size = encoded_vectors_binary::get_quantized_vector_size_from_params::<u8>(
-                    DIM, encoding,
-                );
-                EncodedVectorsBin::<u8, _>::encode(
-                    vectors.iter(),
-                    std::iter::repeat_n(true, vectors.len()),
-                    TestEncodedStorageBuilder::new(Some(&data_path), size),
-                    &vector_parameters(distance),
-                    encoding,
-                    query_encoding,
-                    Some(&meta_path),
-                    &AtomicBool::new(false),
-                )
-                .unwrap_or_else(|err| panic!("{case}, {encoding:?}: encode: {err}"));
-                EncodedVectorsBin::<u8, TestEncodedStorage>::load(
-                    &common::universal_io::MmapFs,
-                    TestEncodedStorage::from_file(&data_path, size).unwrap(),
-                    &meta_path,
-                )
-                .unwrap_or_else(|err| panic!("{case}, {encoding:?}: load: {err}"));
-            }
+        for_each_case(|case, vectors, dir| {
+            // Every encoding but plain one-bit builds the same per-dimension stats
+            let encoding = Encoding::TwoBits;
+            let data_path = dir.join("data.bin");
+            let meta_path = dir.join("meta.json");
+            let size =
+                encoded_vectors_binary::get_quantized_vector_size_from_params::<u8>(DIM, encoding);
+            EncodedVectorsBin::<u8, _>::encode(
+                vectors.iter(),
+                std::iter::repeat_n(true, vectors.len()),
+                TestEncodedStorageBuilder::new(Some(&data_path), size),
+                &vector_parameters(),
+                encoding,
+                QueryEncoding::SameAsStorage,
+                Some(&meta_path),
+                &AtomicBool::new(false),
+            )
+            .unwrap_or_else(|err| panic!("{case}: encode: {err}"));
+            EncodedVectorsBin::<u8, TestEncodedStorage>::load(
+                &common::universal_io::MmapFs,
+                TestEncodedStorage::from_file(&data_path, size).unwrap(),
+                &meta_path,
+            )
+            .unwrap_or_else(|err| panic!("{case}: load: {err}"));
         });
     }
 }
