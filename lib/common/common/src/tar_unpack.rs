@@ -68,3 +68,62 @@ fn tar_error(message: &str, source: io::Error) -> io::Error {
 
     io::Error::new(kind, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use tar::{Builder, Header};
+
+    use super::*;
+
+    #[test]
+    fn test_unpack_metadata_at_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive_with_pax_extension(MAX_METADATA_SIZE as usize);
+
+        tar_unpack_reader(archive.as_slice(), dir.path()).unwrap();
+
+        assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn test_unpack_rejects_metadata_over_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive_with_pax_extension(MAX_METADATA_SIZE as usize + 1);
+
+        tar_unpack_reader(archive.as_slice(), dir.path()).unwrap_err();
+
+        assert!(!dir.path().join("file").exists());
+    }
+
+    /// Archive with one regular file, described by a PAX extensions entry of `pax_size` bytes.
+    fn archive_with_pax_extension(pax_size: usize) -> Vec<u8> {
+        let mut builder = Builder::new(Vec::new());
+
+        let mut header = Header::new_ustar();
+        header.set_entry_type(EntryType::XHeader);
+        header.set_path("PaxHeaders/file").unwrap();
+        header.set_size(pax_size as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append(&header, pax_comment_record(pax_size).as_slice())
+            .unwrap();
+
+        let mut header = Header::new_ustar();
+        header.set_size(4);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "file", b"data".as_slice())
+            .unwrap();
+
+        builder.into_inner().unwrap()
+    }
+
+    /// One PAX `comment` record of exactly `size` bytes: `<size> comment=<value>\n`.
+    fn pax_comment_record(size: usize) -> Vec<u8> {
+        let value_len = size - size.to_string().len() - " comment=\n".len();
+        let record = format!("{size} comment={}\n", "a".repeat(value_len));
+        assert_eq!(record.len(), size);
+        record.into_bytes()
+    }
+}
