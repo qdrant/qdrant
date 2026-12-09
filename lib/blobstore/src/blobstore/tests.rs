@@ -2652,3 +2652,28 @@ fn test_delete_frees_replaced_persisted_value() {
     let used_blocks = storage.as_gridstore().bitmask.read().used_blocks().unwrap();
     assert_eq!(used_blocks, 0, "all blocks must be free");
 }
+
+/// Regions are read from the bitmask as whole 64 bit words, so opening a storage whose config has
+/// another region size must fail, not panic.
+#[rstest]
+fn test_open_rejects_region_size_not_multiple_of_64(#[values(1, 32)] region_size_blocks: usize) {
+    let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+
+    {
+        let config = default_config(Mode::Mutable);
+        let storage = Blobstore::<Payload>::new(MmapFs, path.clone(), config).unwrap();
+        storage.flusher()().unwrap();
+    }
+
+    let config_path = path.join("config.json");
+    let config_json = fs::read_to_string(&config_path).unwrap();
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&config_json).unwrap();
+    config.insert("region_size_blocks".to_string(), region_size_blocks.into());
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    assert!(Blobstore::<Payload>::open(MmapFs, path.clone(), Populate::No).is_err());
+    assert!(BlobstoreReader::<Payload, MmapFile>::open(&MmapFs, path, Populate::No).is_err());
+}
+
