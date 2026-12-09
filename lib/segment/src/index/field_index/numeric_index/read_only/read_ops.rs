@@ -53,6 +53,14 @@ where
         self.inner.get_values(idx)
     }
 
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        self.inner.for_each_value(items, f)
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         self.inner.values_count(idx)
     }

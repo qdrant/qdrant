@@ -1,4 +1,5 @@
 use common::types::PointOffsetType;
+use common::universal_io::UserData;
 use itertools::{Either, Itertools};
 
 use super::numeric_index_read::NumericIndexRead;
@@ -64,26 +65,19 @@ where
     I: NumericIndexRead<IntPayloadType>,
     F: NumericIndexRead<FloatPayloadType>,
 {
-    pub fn get_ordering_values(
+    pub fn for_each_ordering_value<U: UserData + Copy>(
         &self,
-        idx: PointOffsetType,
-    ) -> OperationResult<impl Iterator<Item = OrderValue> + 'a> {
-        Ok(match self {
-            NumericFieldIndexView::IntIndex(index) => Either::Left(
-                index
-                    .get_values(idx)?
-                    .into_iter()
-                    .flatten()
-                    .map(OrderValue::Int),
-            ),
-            NumericFieldIndexView::FloatIndex(index) => Either::Right(
-                index
-                    .get_values(idx)?
-                    .into_iter()
-                    .flatten()
-                    .map(OrderValue::Float),
-            ),
-        })
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        mut f: impl FnMut(U, OrderValue),
+    ) -> OperationResult<()> {
+        match self {
+            NumericFieldIndexView::IntIndex(index) => {
+                index.for_each_value(items, |tag, value| f(tag, OrderValue::Int(value)))
+            }
+            NumericFieldIndexView::FloatIndex(index) => {
+                index.for_each_value(items, |tag, value| f(tag, OrderValue::Float(value)))
+            }
+        }
     }
 }
 
@@ -96,10 +90,12 @@ where
 /// Returned iterators borrow from `&self` — callers hold them within the
 /// scope of the borrow.
 pub trait NumericFieldIndexRead {
-    fn get_ordering_values(
+    /// Calls `f` with each ordering value of each item.
+    fn for_each_ordering_value<U: UserData + Copy>(
         &self,
-        idx: PointOffsetType,
-    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_>;
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, OrderValue),
+    ) -> OperationResult<()>;
 
     fn stream_range(
         &self,
@@ -114,11 +110,12 @@ where
     I: NumericIndexRead<IntPayloadType> + StreamRange<IntPayloadType>,
     F: NumericIndexRead<FloatPayloadType> + StreamRange<FloatPayloadType>,
 {
-    fn get_ordering_values(
+    fn for_each_ordering_value<U: UserData + Copy>(
         &self,
-        idx: PointOffsetType,
-    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_> {
-        NumericFieldIndexView::get_ordering_values(self, idx)
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, OrderValue),
+    ) -> OperationResult<()> {
+        NumericFieldIndexView::for_each_ordering_value(self, items, f)
     }
 
     fn stream_range(

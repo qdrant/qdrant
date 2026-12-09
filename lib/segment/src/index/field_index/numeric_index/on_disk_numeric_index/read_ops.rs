@@ -58,6 +58,18 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         Ok(values.map(|values| Box::new(values.map(|v| *v)) as Box<dyn Iterator<Item = T>>))
     }
 
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        mut f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        self.storage.point_to_values.values_iter_batch(
+            items,
+            &self.storage.deleted,
+            |tag, values| values.for_each(|value| f(tag, *value)),
+        )
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         if !self.storage.deleted.is_active(idx) {
             return Ok(None);

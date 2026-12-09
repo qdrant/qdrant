@@ -47,6 +47,13 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
         idx: PointOffsetType,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>>;
 
+    /// Batched counterpart of [`Self::get_values`].
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()>;
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>>;
 
     fn total_unique_values_count(&self) -> OperationResult<usize>;

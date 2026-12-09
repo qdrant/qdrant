@@ -222,6 +222,7 @@ fn point_checks(segment: &Segment) {
             "kw except 8",
             Some(must(kw(Match::Except(first_8_keywords().into())))),
         ),
+        ("num < 500", Some(must(num(..500.0)))),
     ] {
         bench(segment, &format!("order_by perm 10, {name}"), |segment| {
             segment.with_view(|view| {

@@ -1,4 +1,5 @@
 use common::types::PointOffsetType;
+use common::universal_io::UserData;
 use itertools::Either;
 
 use super::point_runs::PointRuns;
@@ -25,15 +26,16 @@ impl<'a, N, M> NestedNumericView<'a, N, M> {
 impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead
     for NestedNumericView<'_, N, M>
 {
-    fn get_ordering_values(
+    fn for_each_ordering_value<U: UserData + Copy>(
         &self,
-        idx: PointOffsetType,
-    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_> {
-        let mut values = Vec::new();
-        for element in self.element_map.point_elements(idx) {
-            values.extend(self.inner.get_ordering_values(element)?);
-        }
-        Ok(values.into_iter())
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, OrderValue),
+    ) -> OperationResult<()> {
+        let elements = items.flat_map(|(tag, idx)| {
+            let elements = self.element_map.point_elements(idx);
+            elements.map(move |element| (tag, element))
+        });
+        self.inner.for_each_ordering_value(elements, f)
     }
 
     fn stream_range(
@@ -59,14 +61,15 @@ pub enum NumericView<'a, N = NumericFieldIndex<'a>, M = ElementMap> {
 }
 
 impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead for NumericView<'_, N, M> {
-    fn get_ordering_values(
+    fn for_each_ordering_value<U: UserData + Copy>(
         &self,
-        idx: PointOffsetType,
-    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_> {
-        Ok(match self {
-            NumericView::Plain(index) => Either::Left(index.get_ordering_values(idx)?),
-            NumericView::Nested(index) => Either::Right(index.get_ordering_values(idx)?),
-        })
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, OrderValue),
+    ) -> OperationResult<()> {
+        match self {
+            NumericView::Plain(index) => index.for_each_ordering_value(items, f),
+            NumericView::Nested(index) => index.for_each_ordering_value(items, f),
+        }
     }
 
     fn stream_range(

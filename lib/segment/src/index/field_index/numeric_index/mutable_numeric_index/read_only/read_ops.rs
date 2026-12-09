@@ -43,6 +43,15 @@ where
         Ok(self.in_memory_index.get_values(idx))
     }
 
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        self.in_memory_index.for_each_value(items, f);
+        Ok(())
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         Ok(self.in_memory_index.values_count(idx))
     }

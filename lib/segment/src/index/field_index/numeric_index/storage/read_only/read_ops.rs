@@ -68,6 +68,18 @@ where
         }
     }
 
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyNumericIndexInner::Appendable(index) => index.for_each_value(items, f),
+            ReadOnlyNumericIndexInner::Immutable(index) => index.for_each_value(items, f),
+            ReadOnlyNumericIndexInner::OnDisk(index) => index.for_each_value(items, f),
+        }
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             ReadOnlyNumericIndexInner::Appendable(index) => index.values_count(idx),

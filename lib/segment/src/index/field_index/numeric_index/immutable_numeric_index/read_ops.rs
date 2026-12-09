@@ -67,6 +67,18 @@ where
             .map(|iter| Box::new(iter.copied()) as Box<dyn Iterator<Item = T>>))
     }
 
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        mut f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        for (tag, idx) in items {
+            let values = self.point_to_values.get_values(idx).into_iter().flatten();
+            values.for_each(|value| f(tag, *value));
+        }
+        Ok(())
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         Ok(self.point_to_values.get_values_count(idx))
     }

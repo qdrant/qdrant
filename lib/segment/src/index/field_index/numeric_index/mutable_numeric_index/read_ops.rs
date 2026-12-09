@@ -30,6 +30,17 @@ impl<T: Encodable + Numericable + Default> InMemoryNumericIndex<T> {
         ))
     }
 
+    pub fn for_each_value<U: Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        mut f: impl FnMut(U, T),
+    ) {
+        for (tag, idx) in items {
+            let values = self.point_to_values.get(idx as usize).into_iter().flatten();
+            values.for_each(|value| f(tag, *value));
+        }
+    }
+
     pub fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
         self.point_to_values.get(idx as usize).map(Vec::len)
     }
@@ -126,6 +137,15 @@ where
         idx: PointOffsetType,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
         Ok(self.in_memory_index.get_values(idx))
+    }
+
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        self.in_memory_index.for_each_value(items, f);
+        Ok(())
     }
 
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {

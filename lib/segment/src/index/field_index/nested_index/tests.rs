@@ -747,11 +747,11 @@ fn assert_equal(flat: &Segment, nested: &Segment) {
                     direction: Some(direction),
                     start_from: None,
                 };
-                let read = |segment: &Segment| {
+                let read = |segment: &Segment, filter: Option<&Filter>| {
                     let mut points = segment
                         .read_ordered_filtered(
                             None,
-                            filter.as_ref(),
+                            filter,
                             &order_by,
                             &stopped,
                             DeferredBehavior::WithDeferred,
@@ -762,7 +762,33 @@ fn assert_equal(flat: &Segment, nested: &Segment) {
                     assert!(points.iter().tuple_windows().all(|(a, b)| a != b));
                     points
                 };
-                assert_eq!(read(flat), read(nested), "order by {order_by:?}");
+                let filter = filter.as_ref();
+                assert_eq!(
+                    read(flat, filter),
+                    read(nested, filter),
+                    "order by {order_by:?}"
+                );
+
+                // Without a limit a filter reads from the index; it must agree with the stream
+                if let Some(filter) = filter {
+                    for segment in [flat, nested] {
+                        let matches = segment
+                            .read_filtered(
+                                None,
+                                None,
+                                Some(filter),
+                                &stopped,
+                                DeferredBehavior::WithDeferred,
+                            )
+                            .unwrap();
+                        let mut streamed = read(segment, None);
+                        streamed.retain(|(_, id)| matches.contains(id));
+                        // The index path repeats a point for each of its equal values, the stream does not
+                        let mut indexed = read(segment, Some(filter));
+                        indexed.dedup();
+                        assert_eq!(indexed, streamed, "{order_by:?}");
+                    }
+                }
             }
         }
     }
