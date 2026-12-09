@@ -439,25 +439,6 @@ impl SnapshotStorageManager {
         }
     }
 
-    /// Get a stored snapshot as a file at `local_path`.
-    ///
-    /// Local storage moves the snapshot out of storage and removes its checksum file.
-    /// Object storage downloads it and keeps the stored object.
-    pub async fn get_stored_file(
-        &self,
-        storage_path: &Path,
-        local_path: &Path,
-    ) -> CollectionResult<()> {
-        match self {
-            SnapshotStorageManager::LocalFS(storage_impl) => {
-                storage_impl.get_stored_file(storage_path, local_path).await
-            }
-            SnapshotStorageManager::Cloud(storage_impl) => {
-                storage_impl.get_stored_file(storage_path, local_path).await
-            }
-        }
-    }
-
     /// Get the storage path for a collection snapshot, confined to `snapshots_path`
     pub fn get_snapshot_path(
         &self,
@@ -619,33 +600,6 @@ impl SnapshotStorageLocalFS {
         get_snapshot_description(target_path).await
     }
 
-    async fn get_stored_file(
-        &self,
-        storage_path: &Path,
-        local_path: &Path,
-    ) -> CollectionResult<()> {
-        if let Some(target_dir) = local_path.parent()
-            && !target_dir.exists()
-        {
-            fs::create_dir_all(target_dir)?;
-        }
-
-        if storage_path != local_path {
-            move_file(&storage_path, &local_path).await?;
-
-            // The snapshot left storage, so its checksum file must not stay behind
-            match tokio_fs::remove_file(get_checksum_path(storage_path)).await {
-                Ok(()) => {}
-                // We might not have a checksum file for the snapshot
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    log::warn!("Failed to delete checksum file for snapshot, ignoring: {err}");
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Get absolute file path for a full snapshot by name
     ///
     /// This enforces the file to be inside the snapshots directory
@@ -737,23 +691,6 @@ impl SnapshotStorageCloud {
         snapshot_storage_ops::multipart_upload(&self.client, source_path, target_path).await?;
         tokio_fs::remove_file(source_path).await?;
         snapshot_storage_ops::get_snapshot_description(&self.client, target_path).await
-    }
-
-    async fn get_stored_file(
-        &self,
-        storage_path: &Path,
-        local_path: &Path,
-    ) -> CollectionResult<()> {
-        if let Some(target_dir) = local_path.parent()
-            && !target_dir.exists()
-        {
-            fs::create_dir_all(target_dir)?;
-        }
-        if storage_path != local_path {
-            // download snapshot from cloud storage to local path
-            snapshot_storage_ops::download_snapshot(&self.client, storage_path, local_path).await?;
-        }
-        Ok(())
     }
 
     /// `snapshot_name` must pass [`validate_snapshot_name`] first: unlike the local filesystem,
@@ -972,9 +909,11 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "my.snapshot");
 
-        let restored = temp_dir.path().join("restored.snapshot");
-        manager.get_stored_file(target, &restored).await.unwrap();
-        assert_eq!(fs::read(&restored).unwrap(), b"snapshot bytes");
+        let restored = manager
+            .get_snapshot_file(target, temp_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&*restored).unwrap(), b"snapshot bytes");
 
         assert!(manager.delete_snapshot(target).await.unwrap());
         assert!(matches!(
@@ -1127,11 +1066,11 @@ mod tests {
                 "listing {probe:?} leaked {listed:?} from outside the prefix"
             );
 
-            let download = temp_dir.path().join("download.snapshot");
+            // Paths without a file name are rejected before the download
             assert!(
                 matches!(
-                    manager.get_stored_file(path, &download).await,
-                    Err(CollectionError::NotFound { .. })
+                    manager.get_snapshot_file(path, temp_dir.path()).await,
+                    Err(CollectionError::NotFound { .. } | CollectionError::BadRequest { .. })
                 ),
                 "download of {probe:?} reached outside the prefix"
             );
@@ -1283,31 +1222,6 @@ mod tests {
                 .unwrap(),
             fs::canonicalize(my_collection.join("my.snapshot")).unwrap(),
         );
-    }
-
-    /// Taking a snapshot out of local storage must not leave its checksum file behind
-    #[tokio::test]
-    async fn local_get_stored_file_removes_checksum() {
-        let temp_dir = tempfile::Builder::new().tempdir().unwrap();
-        let source_path = temp_dir.path().join("source.snapshot");
-        let storage_path = temp_dir.path().join("collection").join("stored.snapshot");
-        let local_path = temp_dir.path().join("tmp").join("stored.snapshot");
-        fs::write(&source_path, b"snapshot").unwrap();
-
-        let manager = SnapshotStorageManager::LocalFS(SnapshotStorageLocalFS);
-        manager
-            .store_file(&source_path, &storage_path)
-            .await
-            .unwrap();
-        assert!(get_checksum_path(&storage_path).exists());
-
-        manager
-            .get_stored_file(&storage_path, &local_path)
-            .await
-            .unwrap();
-        assert_eq!(fs::read(&local_path).unwrap(), b"snapshot");
-        assert!(!storage_path.exists());
-        assert!(!get_checksum_path(&storage_path).exists());
     }
 
     /// `from_env` maps `AWS_TIMEOUT` to the client timeout key. Building on top of it
