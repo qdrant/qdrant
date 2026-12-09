@@ -688,6 +688,7 @@ fn materialized_conditions_match_per_point_checks() {
 
     use crate::index::query_optimization::expected_checks::ExpectedChecks;
     use crate::index::struct_payload_index::MaterializationHint;
+    use crate::types::{Nested, NestedCondition};
 
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
@@ -695,6 +696,7 @@ fn materialized_conditions_match_per_point_checks() {
     let narrow = JsonPath::from_str("narrow").unwrap();
     let small = JsonPath::from_str("small").unwrap();
     let mid = JsonPath::from_str("mid").unwrap();
+    let shop = JsonPath::from_str("offers[].shop").unwrap();
     let num_points = 6600u64;
     // `narrow = "n7"` holds 66 points, `small = "s"` holds 200 and `mid = "m"` 3300: with
     // 66 checks, `small` passes the in-RAM ratio (4) and `mid` doesn't.
@@ -711,6 +713,7 @@ fn materialized_conditions_match_per_point_checks() {
             "narrow": format!("n{}", i % 100),
             "small": if in_small(i) { "s" } else { "t" },
             "mid": if in_mid(i) { "m" } else { "x" },
+            "offers": [{"shop": "t"}, {"shop": if in_small(i) { "s" } else { "t" }}],
         }))
         .unwrap();
         segment.set_full_payload(0, i.into(), &payload).unwrap();
@@ -724,12 +727,29 @@ fn materialized_conditions_match_per_point_checks() {
             )
             .unwrap();
     }
+    let nested_keyword =
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword).nested_in("offers");
+    segment
+        .create_field_index(0, &shop, Some(&nested_keyword))
+        .unwrap();
 
     let cond = |key: &JsonPath, value: &str| {
         Condition::Field(FieldCondition::new_match(
             key.clone(),
             Match::new_value(ValueVariants::String(value.to_string())),
         ))
+    };
+    let nested = |filter: Filter| {
+        Condition::Nested(NestedCondition::new(Nested {
+            key: JsonPath::from_str("offers").unwrap(),
+            filter,
+        }))
+    };
+    let shop_s = || {
+        nested(Filter::new_must(cond(
+            &JsonPath::from_str("shop").unwrap(),
+            "s",
+        )))
     };
     let filter = |must: Vec<Condition>,
                   should: Option<Vec<Condition>>,
@@ -775,6 +795,15 @@ fn materialized_conditions_match_per_point_checks() {
             ),
             Box::new(move |i| in_narrow(i) && !in_small(i)),
         ),
+        (
+            filter(vec![cond(&narrow, "n7"), shop_s()], None, None),
+            Box::new(move |i| in_narrow(i) && in_small(i)),
+        ),
+        (
+            filter(vec![cond(&narrow, "n7")], None, Some(vec![shop_s()])),
+            Box::new(move |i| in_narrow(i) && !in_small(i)),
+        ),
+        (filter(vec![shop_s()], None, None), Box::new(in_small)),
     ];
 
     segment.payload_index.borrow().with_view(|view| {

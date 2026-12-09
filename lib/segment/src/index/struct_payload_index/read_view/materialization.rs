@@ -1,7 +1,8 @@
 //! Reading small secondary conditions into point sets on the plain filtering path.
 //!
 //! When the caller knows how many points it will check against a filter, a `match` or
-//! `range` field condition whose posting list is small relative to that is read up front.
+//! `range` field condition (or a `Nested` condition of one, on a per-element index) whose
+//! posting list is small relative to that is read up front.
 //! All such posting lists of one clause are then merged into a single [`PointSet`], so a
 //! clause pays for at most one set, and that set is a sorted list unless a bitset is cheaper.
 
@@ -11,7 +12,7 @@ use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::point_set::{PointSet, PointSetContext};
-use crate::types::{Condition, FieldCondition};
+use crate::types::{Condition, FieldCondition, Filter};
 
 /// What the caller of `optimize_filter` knows about how the filter will be used.
 #[derive(Debug, Clone, Copy)]
@@ -105,4 +106,28 @@ pub(super) fn reads_posting_list(condition: &FieldCondition) -> bool {
         && values_count.is_none()
         && is_empty.is_none()
         && is_null.is_none()
+}
+
+/// The field condition that is all of `filter`, if there is one.
+pub(super) fn single_field_condition(filter: &Filter) -> Option<&FieldCondition> {
+    let Filter {
+        should,
+        min_should,
+        must,
+        must_not,
+    } = filter;
+    let ((Some([condition]), None, None | Some([]), None | Some([]))
+    | (None, None, Some([condition]), None | Some([]))) = (
+        should.as_deref(),
+        min_should,
+        must.as_deref(),
+        must_not.as_deref(),
+    )
+    else {
+        return None;
+    };
+    let Condition::Field(condition) = condition else {
+        return None;
+    };
+    Some(condition)
 }

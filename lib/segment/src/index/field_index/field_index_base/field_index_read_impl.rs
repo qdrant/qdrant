@@ -380,6 +380,28 @@ impl FieldIndexRead for FieldIndex {
             | FieldIndex::NullIndex(_) => Ok(None),
         }
     }
+
+    fn element_filter_into(
+        &self,
+        array_key: &JsonPath,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        match self {
+            FieldIndex::Nested(index) => index.element_filter_into(array_key, condition, sink),
+            FieldIndex::IntIndex(_)
+            | FieldIndex::DatetimeIndex(_)
+            | FieldIndex::IntMapIndex(_)
+            | FieldIndex::KeywordIndex(_)
+            | FieldIndex::FloatIndex(_)
+            | FieldIndex::GeoIndex(_)
+            | FieldIndex::FullTextIndex(_)
+            | FieldIndex::BoolIndex(_)
+            | FieldIndex::UuidIndex(_)
+            | FieldIndex::UuidMapIndex(_)
+            | FieldIndex::NullIndex(_) => Ok(false),
+        }
+    }
 }
 
 impl FieldIndex {

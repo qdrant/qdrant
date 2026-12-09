@@ -695,4 +695,16 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
             checker,
         )))
     }
+
+    fn element_filter_into(
+        &self,
+        array_key: &JsonPath,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        if &self.array_key != array_key {
+            return Ok(false);
+        }
+        self.filter_into(condition, sink)
+    }
 }

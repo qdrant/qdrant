@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use itertools::Itertools;
 use super::StructPayloadIndexReadView;
 use super::materialization::{
     ConvertedCondition, MaterializationHint, PostingMerge, merge_postings, reads_posting_list,
+    single_field_condition,
 };
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
@@ -207,10 +209,8 @@ where
                     let estimation =
                         self.condition_cardinality(condition, None, deferred_behavior)?;
                     if let Some(hint) = materialization
-                        && let Condition::Field(field_condition) = condition
                         && !hint.is_primary(condition)
-                        && let Some(posting) =
-                            self.read_posting(field_condition, &estimation, hint)?
+                        && let Some(posting) = self.read_posting(condition, &estimation, hint)?
                     {
                         return Ok((ConvertedCondition::Posting(posting), estimation));
                     }
@@ -364,16 +364,40 @@ where
     /// Read the posting list of `condition`, if that is cheaper than checking the
     /// expected points through the index one by one
     /// (see [`ExpectedChecks::reads_posting`]).
+    /// A `Nested` condition of a single field condition is read from a per-element index of
+    /// its array, which answers it exactly.
     ///
     /// [`ExpectedChecks::reads_posting`]: crate::index::query_optimization::expected_checks::ExpectedChecks::reads_posting
     fn read_posting(
         &self,
-        condition: &FieldCondition,
+        condition: &Condition,
         estimation: &CardinalityEstimation,
         hint: MaterializationHint<'_>,
     ) -> OperationResult<Option<PointSet>> {
+        let (array_key, condition) = match condition {
+            Condition::Field(condition) => (None, Cow::Borrowed(condition)),
+            Condition::Nested(nested) => {
+                let Some(condition) = single_field_condition(nested.filter()) else {
+                    return Ok(None);
+                };
+                let array_key = nested.array_key();
+                let condition = FieldCondition {
+                    key: array_key.extend(&condition.key),
+                    ..condition.clone()
+                };
+                (Some(array_key), Cow::Owned(condition))
+            }
+            Condition::Filter(_)
+            | Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_) => return Ok(None),
+        };
         let expected_checks = hint.expected_checks;
-        if !reads_posting_list(condition) {
+        if !reads_posting_list(&condition) {
             return Ok(None);
         }
         let Some(indexes) = self.field_indexes.get(&condition.key) else {
@@ -387,7 +411,13 @@ where
             // Pushed straight into the set: an index that reads its postings in a callback
             // doesn't collect them for an iterator first.
             let mut builder = PointSetBuilder::for_posting(estimation.exp, context);
-            if index.filter_into(condition, &mut builder)? {
+            let read = match &array_key {
+                None => index.filter_into(&condition, &mut builder)?,
+                Some(array_key) => {
+                    index.element_filter_into(array_key, &condition, &mut builder)?
+                }
+            };
+            if read {
                 return Ok(Some(builder.build()));
             }
         }

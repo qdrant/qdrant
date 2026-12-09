@@ -9,6 +9,7 @@ use crate::index::field_index::facet_index::FacetIndex;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::nested_index::ElementConditionChecker;
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -118,4 +119,15 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
         array_key: &JsonPath,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ElementConditionChecker<'a>>>;
+
+    /// Like [`PayloadFieldIndexRead::filter_into`]: the points with an element of the
+    /// `array_key` array matching `condition`, if this is a per-element index of it.
+    ///
+    /// The condition key is the full path of the field, e.g. `offers[].price`.
+    fn element_filter_into(
+        &self,
+        array_key: &JsonPath,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool>;
 }
