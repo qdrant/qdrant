@@ -6323,6 +6323,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "tracing-tracy",
+ "url",
  "urlencoding",
  "uuid",
  "validator",
