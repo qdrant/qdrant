@@ -131,6 +131,15 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
 }
 
 impl<S: UniversalRead> QuantizedVectorsRead for ReadOnlyQuantizedVectors<S> {
+    fn is_cold(&self) -> bool {
+        ReadOnlyQuantizedVectors::is_cold(self)
+    }
+
+    fn vector_size_bytes(&self) -> usize {
+        self.get_quantized_vector_layout()
+            .map_or(0, |layout| layout.size())
+    }
+
     fn config(&self) -> &QuantizedVectorsConfig {
         self.config()
     }

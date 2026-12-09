@@ -3,6 +3,7 @@ use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
 
 use super::HNSWIndexReadView;
+use super::unlinked_filter::{self, Scoring, UnlinkedWalk};
 use crate::common::operation_error::OperationResult;
 use crate::common::operation_time_statistics::ScopeDurationMeasurer;
 use crate::data_types::query_context::VectorQueryContext;
@@ -15,9 +16,21 @@ use crate::index::query_estimator::adjust_to_available_vectors;
 use crate::index::query_optimization::filter_checks::FilterChecks;
 use crate::index::query_optimization::resolve_filter::resolve_for_query_vectors;
 use crate::index::sample_estimation::sample_check_cardinality;
+use crate::index::vector_index_search_common::{get_oversampled_top, is_quantized_search};
 use crate::types::{ACORN_MAX_SELECTIVITY_DEFAULT, Filter, QuantizationSearchParams, SearchParams};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::vector_storage::{RawScorerBuilder, VectorStorageRead};
+
+/// How a filtered search goes, see [`HNSWIndexReadView::filtered_strategy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilteredStrategy {
+    /// Score the points the filter matches.
+    Plain,
+    /// Walk the graph, checking the filter on the way.
+    Graph,
+    /// The estimate straddles the threshold: sample the filter to decide.
+    Sample,
+}
 
 impl<'a, I, V, Q, P, S> HNSWIndexReadView<'a, I, V, Q, P, S>
 where
@@ -131,30 +144,30 @@ where
                     );
                 }
 
-                if query_cardinality.max < self.config.full_scan_threshold {
-                    // if cardinality is small - use plain index
-                    let _timer =
-                        ScopeDurationMeasurer::new(&self.searches_telemetry.small_cardinality);
-                    return self.search_vectors_plain(
-                        vectors,
-                        query_filter,
-                        &query_cardinality,
-                        top,
-                        params,
-                        query_context,
-                    );
-                }
-
-                if query_cardinality.min > self.config.full_scan_threshold {
-                    // if cardinality is high enough - use HNSW index
-                    return self.search_vectors_with_graph_filtered(
-                        vectors,
-                        query_filter,
-                        &query_cardinality,
-                        top,
-                        params,
-                        query_context,
-                    );
+                match self.filtered_strategy(&query_cardinality, top, params) {
+                    FilteredStrategy::Plain => {
+                        let _timer =
+                            ScopeDurationMeasurer::new(&self.searches_telemetry.small_cardinality);
+                        return self.search_vectors_plain(
+                            vectors,
+                            query_filter,
+                            &query_cardinality,
+                            top,
+                            params,
+                            query_context,
+                        );
+                    }
+                    FilteredStrategy::Graph => {
+                        return self.search_vectors_with_graph_filtered(
+                            vectors,
+                            query_filter,
+                            &query_cardinality,
+                            top,
+                            params,
+                            query_context,
+                        );
+                    }
+                    FilteredStrategy::Sample => {}
                 }
 
                 // Fast cardinality estimation is not enough, do sample estimation of cardinality.
@@ -257,6 +270,78 @@ where
             checks,
             &query_context.is_stopped(),
         )
+    }
+
+    /// How a filtered search over about `query_cardinality` points goes, once it is neither
+    /// exact nor over a segment without a graph. `query_cardinality` is adjusted to the
+    /// available vectors.
+    ///
+    /// The `full_scan_threshold` decides first: fewer matches than that are searched plainly.
+    /// Above it, a graph with payload links walks; a graph without them (`payload_m = 0`) walks
+    /// only where the walk holds together and costs less than scoring the matches, see
+    /// [`unlinked_filter`].
+    pub(super) fn filtered_strategy(
+        &self,
+        query_cardinality: &CardinalityEstimation,
+        top: usize,
+        params: Option<&SearchParams>,
+    ) -> FilteredStrategy {
+        let threshold = self.config.full_scan_threshold;
+        if query_cardinality.max < threshold {
+            return FilteredStrategy::Plain;
+        }
+
+        if !self.has_payload_links() {
+            let algorithm = self.filtered_graph_algorithm(query_cardinality, params);
+            let walk = UnlinkedWalk {
+                m0: self.config.m0,
+                acorn: matches!(algorithm, SearchAlgorithm::Acorn),
+                ef: params
+                    .and_then(|params| params.hnsw_ef)
+                    .unwrap_or(self.config.ef)
+                    .max(get_oversampled_top(self.quantized_vectors, params, top)),
+            };
+            let available = self.vector_storage.available_vector_count();
+            return if unlinked_filter::prefer_plain(
+                query_cardinality.exp,
+                available,
+                walk,
+                self.scoring(params, available),
+            ) {
+                FilteredStrategy::Plain
+            } else {
+                FilteredStrategy::Graph
+            };
+        }
+
+        if query_cardinality.min > threshold {
+            FilteredStrategy::Graph
+        } else {
+            FilteredStrategy::Sample
+        }
+    }
+
+    /// Whether the graph links the points of each payload block (`payload_m`, or `m` if unset).
+    fn has_payload_links(&self) -> bool {
+        self.config.payload_m.unwrap_or(self.config.m) > 0
+    }
+
+    /// The vectors a search with `params` scores: quantized ones if it uses quantization.
+    fn scoring(&self, params: Option<&SearchParams>, available: usize) -> Scoring {
+        match self.quantized_vectors {
+            Some(quantized) if is_quantized_search(self.quantized_vectors, params) => Scoring {
+                vector_bytes: quantized.vector_size_bytes(),
+                cold: quantized.is_cold(),
+            },
+            _ => Scoring {
+                vector_bytes: self
+                    .vector_storage
+                    .size_of_available_vectors_in_bytes()
+                    .checked_div(available)
+                    .unwrap_or(0),
+                cold: self.vector_storage.is_cold(),
+            },
+        }
     }
 
     /// ACORN runs when it is enabled and the filter is selective enough.

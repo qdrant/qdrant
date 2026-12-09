@@ -18,6 +18,12 @@ pub trait QuantizedVectorsRead {
 
     fn default_rescoring(&self) -> bool;
 
+    /// Whether the quantized vectors are left on disk and paged in on demand.
+    fn is_cold(&self) -> bool;
+
+    /// Bytes of one quantized vector.
+    fn vector_size_bytes(&self) -> usize;
+
     fn raw_scorer<'a>(&'a self, query: QueryVector) -> OperationResult<Box<dyn RawScorer + 'a>>;
 
     /// Build a raw scorer for the specified `point_id`.

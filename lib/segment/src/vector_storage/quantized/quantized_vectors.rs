@@ -322,6 +322,15 @@ impl QuantizedVectorsRead for QuantizedVectors {
         self.config()
     }
 
+    fn is_cold(&self) -> bool {
+        self.storage_impl.is_cold()
+    }
+
+    fn vector_size_bytes(&self) -> usize {
+        self.get_quantized_vector_layout()
+            .map_or(0, |layout| layout.size())
+    }
+
     fn default_rescoring(&self) -> bool {
         self.default_rescoring()
     }
