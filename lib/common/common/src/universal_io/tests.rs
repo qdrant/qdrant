@@ -316,3 +316,28 @@ fn list_files_vs_prefix_list_files() {
     assert!(dir_cached_fs.file_info(&f_sibling_file).is_none());
     assert!(dir_cached_fs.file_info(&f_sibling_dir_file).is_none());
 }
+
+/// Opening a stored struct from a file shorter than the struct, for example a truncated one, fails
+/// instead of panicking.
+#[test]
+fn stored_struct_open_short_file_fails() {
+    let dir = tempfile::tempdir().unwrap();
+
+    for len in [0, 1, 15] {
+        let path = dir.path().join(format!("short-{len}.dat"));
+        fs_err::write(&path, vec![0xAB; len]).unwrap();
+
+        let result =
+            StoredStruct::<MmapFile, [u64; 2]>::open(&MmapFs, &path, open_options(true), ());
+        assert!(
+            matches!(result, Err(UniversalIoError::OutOfBounds { .. })),
+            "file of {len} bytes: {result:?}",
+        );
+    }
+
+    let path = dir.path().join("full.dat");
+    fs_err::write(&path, [1u64, 2].map(u64::to_ne_bytes).concat()).unwrap();
+    let stored =
+        StoredStruct::<MmapFile, [u64; 2]>::open(&MmapFs, &path, open_options(true), ()).unwrap();
+    assert_eq!(*stored, [1, 2]);
+}
