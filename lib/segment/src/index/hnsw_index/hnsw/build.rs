@@ -30,6 +30,7 @@ mod block;
 mod block_budget;
 mod block_filter;
 mod build_pool;
+mod build_vectors;
 mod context;
 #[cfg(feature = "gpu")]
 mod gpu_builder;
@@ -52,6 +53,7 @@ mod remote_steps;
 
 use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
+use self::build_vectors::{BuildDatatype, BuildVectors};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
 use self::payload_blocks::{
@@ -171,6 +173,8 @@ impl HNSWIndex {
             main_graph: progress.subtask("main_graph"),
         });
 
+        let build_datatype = BuildDatatype::from_feature_flags(&feature_flags);
+
         // Remote indexing, if configured and the vector data is large enough (§4.2)
         let remote = remote_steps::build_args(
             path,
@@ -180,18 +184,6 @@ impl HNSWIndex {
             quantized_vectors_ref.as_ref(),
             &progress,
         );
-        let progress_payload_blocks = (!payload_block_fields.is_empty()).then(|| {
-            let progress_additional_links = progress.subtask("additional_links");
-            let fields = payload_block_fields
-                .into_iter()
-                .map(|(field, payload_schema)| {
-                    let subtask_name = format!("{}:{field}", payload_schema.name());
-                    let field_progress = progress_additional_links.subtask(subtask_name);
-                    (field_progress, field, payload_schema)
-                })
-                .collect::<Vec<_>>();
-            (progress_additional_links, fields)
-        });
 
         let old_index = old_indices
             .iter()
@@ -208,6 +200,50 @@ impl HNSWIndex {
             })
             .max_by_key(|old_index| old_index.valid_points)
             .map(|old_index| old_index.reuse(total_vector_count));
+
+        // Remote and GPU builds use the segment's own vectors, and so does healing: it keeps most
+        // of an old graph and must not encode every vector for the points it inserts. A build
+        // that links nothing needs no vectors at all.
+        let prepare_build_vectors = remote.is_none()
+            && gpu_device.is_none()
+            && old_index.is_none()
+            && (ctx.has_main_graph() || !payload_block_fields.is_empty());
+        let build_vectors = if prepare_build_vectors {
+            // The remote build of another vector of the segment may have lent the CPUs of the
+            // permit: take them back before encoding on them
+            if !permit.restore_cpu(stopped) {
+                return Err(OperationError::cancelled(
+                    "index build cancelled while waiting for CPU budget",
+                ));
+            }
+            BuildVectors::prepare(
+                build_datatype,
+                path,
+                &vector_storage_ref,
+                quantized_vectors_ref.as_ref(),
+                permit.num_cpus as usize,
+                stopped,
+            )?
+        } else {
+            None
+        };
+        (ctx.vector_storage, ctx.quantized_vectors) = BuildVectors::select(
+            build_vectors.as_ref(),
+            &vector_storage_ref,
+            quantized_vectors_ref.as_ref(),
+        );
+        let progress_payload_blocks = (!payload_block_fields.is_empty()).then(|| {
+            let progress_additional_links = progress.subtask("additional_links");
+            let fields = payload_block_fields
+                .into_iter()
+                .map(|(field, payload_schema)| {
+                    let subtask_name = format!("{}:{field}", payload_schema.name());
+                    let field_progress = progress_additional_links.subtask(subtask_name);
+                    (field_progress, field, payload_schema)
+                })
+                .collect::<Vec<_>>();
+            (progress_additional_links, fields)
+        });
 
         debug!(
             "building HNSW for {total_vector_count} vectors with {} CPUs",
@@ -322,6 +358,8 @@ impl HNSWIndex {
         // Consumes the builder: what it holds is released before the graph is saved
         let (graph_layers_builder, indexed_vectors) = builder.finalize()?;
         drop(old_index);
+        // Deletes the temporary vectors the graph was built from
+        drop(build_vectors);
 
         config.indexed_vector_count.replace(indexed_vectors);
 
