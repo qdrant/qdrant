@@ -5,6 +5,8 @@ pub mod load_validation;
 #[cfg(test)]
 pub mod metrics;
 #[cfg(test)]
+pub mod non_finite_training;
+#[cfg(test)]
 pub mod scoring;
 #[cfg(test)]
 pub mod standalone_encoders;
