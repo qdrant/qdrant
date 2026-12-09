@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::Arc;
 
 use ahash::AHashMap;
 use common::ambient;
 use common::budget::ResourceBudget;
 use segment::types::Distance;
+use shard::files::{generations_path, snapshot_generations_path};
+use shard::generations::ShardGenerations;
 use shard::snapshots::snapshot_data::SnapshotData;
 use tempfile::Builder;
 
@@ -17,6 +20,7 @@ use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::shard_path;
 use crate::tests::fixtures::TEST_OPTIMIZERS_CONFIG;
 
 pub fn dummy_on_replica_failure() -> ChangePeerFromState {
@@ -29,6 +33,10 @@ pub fn dummy_request_shard_transfer() -> RequestShardTransfer {
 
 pub fn dummy_abort_shard_transfer() -> AbortShardTransfer {
     Arc::new(|_transfer, _reason| {})
+}
+
+fn read_generations(shard_path: &Path) -> ShardGenerations {
+    common::fs::read_json(&generations_path(shard_path)).unwrap()
 }
 
 fn init_logger() {
@@ -131,6 +139,18 @@ async fn _test_snapshot_collection(node_type: NodeType) {
     if let Err(err) = Collection::restore_snapshot(snapshot_data, recover_dir.path(), 0, true) {
         panic!("Failed to restore snapshot: {err}")
     }
+
+    // Restored local shards copy the source's generations and add one of their own, remote ones
+    // have none
+    for shard_id in [0, 1, 3] {
+        let source = read_generations(&shard_path(collection_dir.path(), shard_id));
+        let restored = read_generations(&shard_path(recover_dir.path(), shard_id));
+        let (last, previous) = restored.generations().split_last().unwrap();
+        assert_eq!(previous, source.visible(last.start).generations());
+        assert!(source.generations().iter().all(|other| other.id != last.id));
+        assert!(!snapshot_generations_path(&shard_path(recover_dir.path(), shard_id)).exists());
+    }
+    assert!(!generations_path(&shard_path(recover_dir.path(), 2)).exists());
 
     let recovered_collection = Collection::load(
         collection_name_rec,

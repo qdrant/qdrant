@@ -10,14 +10,55 @@ use segment::segment::snapshot::SEGMENT_MANIFEST_FILE_NAME;
 use segment::types::SeqNumberType;
 
 use crate::files::segments_path;
+use crate::generations::ShardGenerations;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(transparent)]
+mod sync;
+mod wire;
+
+/// Segment ids and file versions of a shard, plus the generations they belong to.
+///
+/// Serialized as `{"generations": [...], "segments": {...}}` when the generations are known, and
+/// as a bare map of segments (the format before generations) when they're not. Both formats are
+/// accepted when parsing. See [`wire`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotManifest {
+    /// Visible generations of the shard the manifest was taken from, judged against
+    /// [`Self::max_version`].
+    ///
+    /// `None` for manifests from older versions, Edge shards, and manifests loaded from a
+    /// snapshot.
+    generations: Option<ShardGenerations>,
     segments: HashMap<String, SegmentManifest>,
 }
 
 impl SnapshotManifest {
+    pub fn generations(&self) -> Option<&ShardGenerations> {
+        self.generations.as_ref()
+    }
+
+    pub fn set_generations(&mut self, generations: Option<ShardGenerations>) {
+        self.generations = generations;
+    }
+
+    /// Segments of the manifest, without generations.
+    pub fn segments(&self) -> &HashMap<String, SegmentManifest> {
+        &self.segments
+    }
+
+    /// Whether both manifests have the same segments and file versions, ignoring generations.
+    pub fn same_segments(&self, other: &Self) -> bool {
+        self.segments == other.segments
+    }
+
+    /// Highest segment version in the manifest, or 0 without segments.
+    pub fn max_version(&self) -> SeqNumberType {
+        self.segments
+            .values()
+            .map(|manifest| manifest.segment_version)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Creates a `SnapshotManifest` by looking at the files of the unpacked snapshot
     ///
     /// # Arguments
