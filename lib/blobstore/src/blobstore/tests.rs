@@ -2373,6 +2373,32 @@ fn test_pointer_to_invalid_bytes_returns_error(
     assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
 }
 
+/// A pointer whose block offset lies beyond the end of its page, for example because of a bit
+/// flip in the block offset or a corrupt tracker in a snapshot.
+///
+/// Reading it must return an error instead: this used to panic on asserting the offset is within
+/// the page.
+#[rstest]
+fn test_pointer_block_offset_beyond_page_returns_error(
+    #[values(DEFAULT_REGION_SIZE_BLOCKS as u32, u32::MAX)] block_offset: u32,
+) {
+    let (dir, payloads) = stored_small_payloads(Compression::None);
+
+    let corrupt_offset = 1;
+    overwrite_tracker_field(
+        &dir,
+        corrupt_offset,
+        TRACKER_BLOCK_OFFSET_FIELD,
+        block_offset,
+    );
+    remove_tracker_journal(&dir);
+
+    let storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+
+    assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
+}
+
 /// Deleting a value only drops its pointer, it doesn't read the value. So deleting a value that
 /// can't be read (see `test_pointer_to_invalid_bytes_returns_error`) must succeed, and the value
 /// must read as absent afterwards, also once flushed and reopened. This is how a corrupt point gets
