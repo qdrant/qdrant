@@ -1,4 +1,6 @@
 import itertools
+import socket
+import urllib.parse
 
 import requests
 
@@ -11,6 +13,35 @@ def assert_http_ok(response: requests.Response):
         else:
             raise Exception(
                 f"{base_msg} with response body:\n{response.json()}")
+
+
+def assert_http_not_modified(response: requests.Response) -> None:
+    """
+    Same idea as:
+
+        assert response.status_code == 304
+        assert response.content == b""      # (sic)
+
+    But sends the request again over a raw socket, because Python's HTTP client
+    always sets `response.content` to `b""` regardless of the server's response.
+
+    https://github.com/qdrant/qdrant/issues/11996
+    """
+    assert response.status_code == 304
+
+    request = response.request
+    url = urllib.parse.urlsplit(request.url)
+    headers = {**request.headers, "Host": url.netloc, "Connection": "close"}
+    request_head = f"{request.method} {request.path_url} HTTP/1.1\r\n"
+    request_head += "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+
+    with socket.create_connection((url.hostname, url.port)) as sock:
+        sock.sendall(request_head.encode() + b"\r\n" + (request.body or b""))
+        with sock.makefile("rb") as raw:
+            head, _, body = raw.read().partition(b"\r\n\r\n")
+
+    assert head.startswith(b"HTTP/1.1 304 "), head
+    assert body == b"", body
 
 
 def assert_hw_measurements_equal(left: dict[str, int], right: dict[str, int]):
