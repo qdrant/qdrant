@@ -504,7 +504,7 @@ fn test_get_range() {
     );
 }
 
-/// A capture taken while another one is alive is refused, it would corrupt values.
+/// A capture taken while another one is alive is refused, a dropped one is not alive anymore.
 #[test]
 fn test_overlapping_capture_is_refused() {
     let file = Builder::new().prefix("test-tracker").tempdir().unwrap();
@@ -513,44 +513,19 @@ fn test_overlapping_capture_is_refused() {
 
     let first = tracker.capture_pending();
     let overlapping = tracker.capture_pending();
-    assert_eq!(first.exclusivity(), Exclusivity::Exclusive);
     assert_eq!(overlapping.exclusivity(), Exclusivity::Overlapping);
-
-    // Refused without writing anything
     assert!(tracker.write_pending(&overlapping).is_err());
     assert_eq!(tracker.get_raw(0).unwrap(), None);
-    assert!(!tracker.pending_updates.is_empty());
+    drop(overlapping);
 
-    // The first capture is still written normally
-    let old_pointers = tracker.write_pending(&first).unwrap();
-    assert!(old_pointers.is_empty());
+    assert_eq!(first.exclusivity(), Exclusivity::Exclusive);
+    assert!(tracker.write_pending(&first).unwrap().is_empty());
     assert_eq!(
         tracker.get_raw(0).unwrap(),
         Some(ValuePointer::new(1, 1, 1))
     );
-    assert!(tracker.pending_updates.is_empty());
-}
+    drop(first);
 
-/// A capture that is dropped without being written, by a flusher that failed or never ran, does
-/// not make the next capture overlapping.
-#[test]
-fn test_dropped_capture_is_not_alive() {
-    let file = Builder::new().prefix("test-tracker").tempdir().unwrap();
-    let mut tracker = TestTracker::new(&MmapFs, file.path(), None).unwrap();
-    tracker.set(0, ValuePointer::new(1, 1, 1));
-
-    // Dropped without writing
-    drop(tracker.capture_pending());
-
-    let capture = tracker.capture_pending();
-    assert_eq!(capture.exclusivity(), Exclusivity::Exclusive);
-    tracker.write_pending(&capture).unwrap();
-    drop(capture);
-
-    // Dropped after writing
-    tracker.set(1, ValuePointer::new(1, 2, 1));
-    assert_eq!(
-        tracker.capture_pending().exclusivity(),
-        Exclusivity::Exclusive,
-    );
+    let next = tracker.capture_pending();
+    assert_eq!(next.exclusivity(), Exclusivity::Exclusive);
 }

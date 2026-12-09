@@ -2525,3 +2525,32 @@ fn test_iter_batch_in_order() {
     assert!(!should_continue);
     assert_eq!(visited, [(8, 'd')]);
 }
+
+/// Flushes are serialized, overlapping Gridstore flushers are a bug.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "overlapping Gridstore flushers")]
+fn test_overlapping_flushers_panic() {
+    let (_dir, mut storage) = empty_storage();
+    let _scope = ambient::test_guard();
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+
+    let _flusher_1 = storage.flusher();
+    let _flusher_2 = storage.flusher();
+}
+
+/// Deleting a value that was replaced since the last flush must free the persisted value too.
+#[test]
+fn test_delete_frees_replaced_persisted_value() {
+    let (_dir, mut storage) = empty_storage();
+    let _scope = ambient::test_guard();
+
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+    storage.flusher()().unwrap();
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+    storage.delete_value(0).unwrap();
+    storage.flusher()().unwrap();
+
+    let used_blocks = storage.as_gridstore().bitmask.read().used_blocks().unwrap();
+    assert_eq!(used_blocks, 0, "all blocks must be free");
+}
