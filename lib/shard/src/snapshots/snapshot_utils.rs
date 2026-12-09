@@ -5,13 +5,18 @@ use fs_err as fs;
 use segment::common::operation_error::OperationResult;
 use segment::segment::Segment;
 
-use crate::files::{ShardDataFiles, get_shard_data_files, segments_path};
+use crate::files::{
+    ShardDataFiles, get_shard_data_files, segments_path, snapshot_generations_path,
+};
 use crate::snapshots::snapshot_manifest::SnapshotManifest;
 
 pub struct SnapshotUtils;
 
 impl SnapshotUtils {
     /// Unpacks and restores a shard snapshot from the given archive into the target path.
+    ///
+    /// Used by Edge shards, which don't keep generations: the snapshot's generations file is
+    /// removed, see [`SnapshotGenerations`](crate::generations::snapshot::SnapshotGenerations).
     ///
     /// `snapshot_path` - path to the snapshot archive.
     /// `target_path` - path to the directory where the snapshot should be unpacked.
@@ -22,6 +27,12 @@ impl SnapshotUtils {
 
         tar_unpack_file(snapshot_path, target_path)?;
         Self::restore_unpacked_snapshot(target_path)?;
+
+        let snapshot_generations_path = snapshot_generations_path(target_path);
+        if snapshot_generations_path.exists() {
+            fs::remove_file(snapshot_generations_path)?;
+        }
+
         Ok(())
     }
 
@@ -208,6 +219,28 @@ mod tests {
             &manifest,
         );
         assert_eq!(plan.delete_files, [storage_dir.join("tracker_journal.dat")]);
+    }
+
+    /// Edge unpacks a snapshot without the generations file, which only server shards use
+    #[test]
+    fn test_unpack_snapshot_removes_snapshot_generations() {
+        let source_dir = tempfile::Builder::new().tempdir().unwrap();
+        fs::create_dir_all(segments_path(source_dir.path())).unwrap();
+        fs::write(snapshot_generations_path(source_dir.path()), "{}").unwrap();
+
+        let archive_dir = tempfile::Builder::new().tempdir().unwrap();
+        let archive_path = archive_dir.path().join("shard.snapshot");
+        let mut builder = tar::Builder::new(fs::File::create(&archive_path).unwrap());
+        builder.append_dir_all(".", source_dir.path()).unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+
+        let target_dir = tempfile::Builder::new().tempdir().unwrap();
+        SnapshotUtils::unpack_snapshot(&archive_path, target_dir.path()).unwrap();
+
+        assert!(segments_path(target_dir.path()).is_dir());
+        assert!(!snapshot_generations_path(target_dir.path()).exists());
+        assert!(!generations_path(target_dir.path()).exists());
     }
 
     /// The recovered shard takes the generations restored into the snapshot, or none if the
