@@ -389,7 +389,7 @@ fn the_filter_is_checked_per_block(#[values(1, 10, 1000)] limit: usize) {
 fn filtered_in_blocks<const BLOCK: usize>(
     index: &MutableInvertedIndex,
     query: &Bm25Query,
-    accept: &Bm25Accept<'_>,
+    accept: &Bm25Accept<'_, '_>,
     expected: &[ScoredPointOffset],
     limit: usize,
 ) {

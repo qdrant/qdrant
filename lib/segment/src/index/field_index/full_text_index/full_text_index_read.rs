@@ -157,7 +157,7 @@ pub fn score_bm25<T: FullTextIndexRead>(
     terms: &[String],
     context: &TextQueryContext<'_>,
     params: Bm25Params,
-    accept: &Bm25Accept<'_>,
+    accept: &Bm25Accept<'_, '_>,
     limit: usize,
     is_stopped: &AtomicBool,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -275,7 +275,7 @@ pub trait FullTextIndexRead {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>>;

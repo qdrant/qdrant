@@ -45,20 +45,20 @@ impl Default for Bm25Params {
 
 /// Which documents a BM25 query may score: the points a query sees, and of
 /// those the ones an outer filter allows.
-pub struct Bm25Accept<'a> {
+pub struct Bm25Accept<'a, 'f> {
     /// In-memory masks: deletions, deferred and shadowed points.
     visible: &'a dyn Fn(PointOffsetType) -> bool,
     /// May read storage, and fail.
-    filter: Option<&'a OptimizedFilter<'a>>,
+    filter: Option<&'a OptimizedFilter<'f>>,
     /// The point that owns a scored document, when the index scores the elements
     /// of a nested array instead of points. `filter` is checked on that point.
     element_point: Option<&'a dyn Fn(ElementOffsetType) -> Option<PointOffsetType>>,
 }
 
-impl<'a> Bm25Accept<'a> {
+impl<'a, 'f> Bm25Accept<'a, 'f> {
     pub fn new(
         visible: &'a dyn Fn(PointOffsetType) -> bool,
-        filter: Option<&'a OptimizedFilter<'a>>,
+        filter: Option<&'a OptimizedFilter<'f>>,
     ) -> Self {
         Self {
             visible,
@@ -74,7 +74,7 @@ impl<'a> Bm25Accept<'a> {
         &'b self,
         visible: &'b dyn Fn(ElementOffsetType) -> bool,
         element_point: &'b dyn Fn(ElementOffsetType) -> Option<PointOffsetType>,
-    ) -> Bm25Accept<'b> {
+    ) -> Bm25Accept<'b, 'f> {
         debug_assert!(self.element_point.is_none());
         Bm25Accept {
             visible,
@@ -93,7 +93,7 @@ impl<'a> Bm25Accept<'a> {
     pub fn with_visible<'b>(
         &'b self,
         visible: &'b dyn Fn(PointOffsetType) -> bool,
-    ) -> Bm25Accept<'b> {
+    ) -> Bm25Accept<'b, 'f> {
         Bm25Accept {
             visible,
             filter: self.filter,
@@ -116,7 +116,7 @@ impl<'a> Bm25Accept<'a> {
 /// A batch is masked in memory first, and the outer filter then reads storage
 /// once for what is left. A filter that fails to read reports the error rather
 /// than leaving the points out.
-impl ConditionChecker for Bm25Accept<'_> {
+impl ConditionChecker for Bm25Accept<'_, '_> {
     type Error = OperationError;
 
     fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
