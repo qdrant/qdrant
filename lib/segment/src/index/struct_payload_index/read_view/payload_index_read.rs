@@ -125,7 +125,7 @@ where
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
         let Some(indexes) = self.field_indexes.get(field) else {
