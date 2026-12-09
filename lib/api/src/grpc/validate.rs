@@ -10,7 +10,7 @@ use segment::data_types::index::{validate_integer_index_params, validate_text_in
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use super::qdrant as grpc;
-use crate::rest::schema::validate_non_empty_dense;
+use crate::rest::schema::{validate_finite_vector, validate_non_empty_dense};
 
 const TIMESTAMP_MIN_SECONDS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
 const TIMESTAMP_MAX_SECONDS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
@@ -342,6 +342,8 @@ impl Validate for grpc::Vector {
             vector.validate()?;
         }
 
+        validate_finite_vector(data)?;
+
         match (indices, vectors_count) {
             (Some(_), Some(_)) => {
                 let mut errors = ValidationErrors::new();
@@ -365,9 +367,18 @@ impl Validate for grpc::Vector {
 impl Validate for grpc::vector::Vector {
     fn validate(&self) -> Result<(), ValidationErrors> {
         match self {
-            grpc::vector::Vector::Dense(dense) => validate_non_empty_dense(&dense.data),
-            grpc::vector::Vector::Sparse(sparse) => sparse.validate(),
-            grpc::vector::Vector::MultiDense(multi) => multi.validate(),
+            grpc::vector::Vector::Dense(dense) => {
+                validate_non_empty_dense(&dense.data)?;
+                validate_finite_vector(&dense.data)
+            }
+            grpc::vector::Vector::Sparse(sparse) => {
+                sparse.validate()?;
+                validate_finite_vector(&sparse.values)
+            }
+            grpc::vector::Vector::MultiDense(multi) => {
+                multi.validate()?;
+                validate_finite_vector(multi.vectors.iter().flat_map(|vector| &vector.data))
+            }
             grpc::vector::Vector::Document(_document) => Ok(()),
             grpc::vector::Vector::Image(_image) => Ok(()),
             grpc::vector::Vector::Object(_obj) => Ok(()),
