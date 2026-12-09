@@ -439,6 +439,10 @@ impl SnapshotStorageManager {
         }
     }
 
+    /// Get a stored snapshot as a file at `local_path`.
+    ///
+    /// Local storage moves the snapshot out of storage and removes its checksum file.
+    /// Object storage downloads it and keeps the stored object.
     pub async fn get_stored_file(
         &self,
         storage_path: &Path,
@@ -628,6 +632,16 @@ impl SnapshotStorageLocalFS {
 
         if storage_path != local_path {
             move_file(&storage_path, &local_path).await?;
+
+            // The snapshot left storage, so its checksum file must not stay behind
+            match tokio_fs::remove_file(get_checksum_path(storage_path)).await {
+                Ok(()) => {}
+                // We might not have a checksum file for the snapshot
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    log::warn!("Failed to delete checksum file for snapshot, ignoring: {err}");
+                }
+            }
         }
         Ok(())
     }
