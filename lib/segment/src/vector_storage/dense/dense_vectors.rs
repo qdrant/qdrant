@@ -6,6 +6,7 @@ use common::universal_io::UniversalRead;
 
 use crate::common::operation_error::OperationResult;
 use crate::data_types::primitive::PrimitiveVectorElement;
+use crate::vector_storage::DenseChunkReads;
 use crate::vector_storage::dense::immutable_dense_vectors::ImmutableDenseVectorData;
 
 pub trait DenseVectorBlob {
@@ -34,6 +35,9 @@ pub trait DenseVectorBlob {
         keys: &[PointOffsetType],
         f: F,
     ) -> OperationResult<()>;
+
+    /// Whether [`Self::for_each_chunk_in_batch`] hands over several vectors at once.
+    fn chunk_reads(&self) -> DenseChunkReads;
 }
 
 impl<T: PrimitiveVectorElement, S: UniversalRead> DenseVectorBlob
@@ -68,5 +72,9 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> DenseVectorBlob
         f: F,
     ) -> OperationResult<()> {
         ImmutableDenseVectorData::for_each_chunk_in_batch(self, keys, f)
+    }
+
+    fn chunk_reads(&self) -> DenseChunkReads {
+        ImmutableDenseVectorData::chunk_reads(self)
     }
 }
