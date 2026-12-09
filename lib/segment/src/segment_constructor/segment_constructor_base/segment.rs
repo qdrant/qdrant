@@ -14,7 +14,6 @@ use log::info;
 use uuid::Uuid;
 
 use super::create_segment::create_segment;
-use super::legacy_state::{load_segment_state_v3, load_segment_state_v5};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::struct_payload_index::IndexLoadMode;
 use crate::segment::{Segment, SegmentVersion};
@@ -139,18 +138,12 @@ pub fn load_segment(
                     )));
                 }
 
-                if stored_version.major == 0 && stored_version.minor < 3 {
+                // Segments before 0.6.0 were written by Qdrant v1.1 and older, and are no longer
+                // migrated
+                if stored_version.major == 0 && stored_version.minor < 6 {
                     return Err(OperationError::service_error(format!(
                         "Segment version({stored_version}) is not compatible with current version({app_version})"
                     )));
-                }
-
-                if stored_version.major == 0 && stored_version.minor == 3 {
-                    let segment_state = load_segment_state_v3(path)?;
-                    Segment::save_state(&segment_state, path)?;
-                } else if stored_version.major == 0 && stored_version.minor <= 5 {
-                    let segment_state = load_segment_state_v5(path)?;
-                    Segment::save_state(&segment_state, path)?;
                 }
 
                 SegmentVersion::save(path)?
