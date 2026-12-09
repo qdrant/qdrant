@@ -24,7 +24,9 @@ use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
 use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
-use segment::types::{ExtendedPointId, Filter, SeqNumberType, ShardKey, StrictModeConfig};
+use segment::types::{
+    CustomIdCheckerCondition as _, ExtendedPointId, SeqNumberType, ShardKey, StrictModeConfig,
+};
 use serde::{Deserialize, Serialize};
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
@@ -46,6 +48,7 @@ use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::collection_size_stats::CollectionSizeStats;
 use crate::common::snapshots_manager::SnapshotStorageManager;
 use crate::config::CollectionConfigInternal;
+use crate::hash_ring::HashRingFilter;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag, point_ops};
@@ -1166,10 +1169,10 @@ impl ShardReplicaSet {
         Ok(())
     }
 
-    /// Deletes from the local or proxy-wrapped shard, never forwards to a remote.
-    pub async fn delete_local_points(
+    /// Deletes points outside `ring` from the local or proxy-wrapped shard, never forwards to a remote.
+    pub async fn delete_local_points_outside_ring(
         &self,
-        filter: Filter,
+        ring: &HashRingFilter,
         deferred_behavior: DeferredBehavior,
         wait: WaitUntil,
     ) -> CollectionResult<UpdateResult> {
@@ -1195,7 +1198,7 @@ impl ShardReplicaSet {
                     BATCH_SIZE + 1,
                     &false.into(),
                     &false.into(),
-                    Some(&filter),
+                    None,
                     &self.search_runtime,
                     None,
                     deferred_behavior,
@@ -1208,7 +1211,13 @@ impl ShardReplicaSet {
                 next_offset = None;
             }
 
-            ids.extend(points.into_iter().map(|points| points.id));
+            // Checking hash ring outside of scroll because it is expensive
+            ids.extend(
+                points
+                    .into_iter()
+                    .map(|point| point.id)
+                    .filter(|&id| !ring.check(id)),
+            );
         }
 
         if ids.is_empty() {
