@@ -185,6 +185,43 @@ def test_validation_empty_vector_batch_upsert(collection_name, wait):
     )
 
 
+# A vector value out of the f32 range, such as 1e39, is parsed as an infinity. It used to be
+# stored, and made quantization of its segment fail. JSON cannot carry NaN or infinity directly.
+# Bypasses `request_with_validation` so the server-side check is what rejects the request.
+@pytest.mark.parametrize("wait", ["true", "false"])
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("PUT", "points", {"points": [{"id": 1002, "vector": [1e39, 0.1, 0.1, 0.1]}]}),
+        ("PUT", "points", {"batch": {"ids": [1002], "vectors": [[0.1, 0.1, -1e39, 0.1]]}}),
+        (
+            "PUT",
+            "points",
+            {"points": [{"id": 1002, "vector": {"sparse-text": {"indices": [1], "values": [1e39]}}}]},
+        ),
+        ("PUT", "points/vectors", {"points": [{"id": 1, "vector": [1e39, 0.1, 0.1, 0.1]}]}),
+        (
+            "POST",
+            "points/batch",
+            {"operations": [{"upsert": {"points": [{"id": 1002, "vector": [1e39, 0.1, 0.1, 0.1]}]}}]},
+        ),
+    ],
+)
+def test_validation_non_finite_vector(collection_name, wait, method, path, body):
+    response = requests.request(
+        method,
+        f"{QDRANT_HOST}/collections/{collection_name}/{path}",
+        headers=qdrant_host_headers(),
+        params={"wait": wait},
+        json=body,
+    )
+    assert response.status_code == 422, (
+        f"non-finite vector accepted by {method} {path} with wait={wait}: "
+        f"status={response.status_code}, body={response.text}"
+    )
+    assert "finite" in response.json()["status"]["error"]
+
+
 # Regression for https://github.com/qdrant/qdrant/issues/9149
 #
 # `shard_number`, `replication_factor`, and `write_consistency_factor` must be
