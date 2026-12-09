@@ -23,7 +23,7 @@ use segment::segment::Segment;
 use segment::segment::read_only::ReadOnlySegment;
 use segment::types::{
     Condition, FieldCondition, Filter, GeoPoint, GeoRadius, HasIdCondition, HnswConfig, Indexes,
-    Match, PointIdType, Range, WithPayload,
+    Match, Nested, NestedCondition, PointIdType, Range, WithPayload,
 };
 use serde_json::json;
 use tempfile::{Builder, TempDir};
@@ -40,6 +40,7 @@ fn main() {
     bench_open(&segment);
     field_conditions(&segment);
     point_checks(&segment);
+    nested_condition(&segment);
     filtered_hnsw();
 
     println!("# as built before the block-index sidecars");
@@ -253,6 +254,29 @@ fn point_checks(segment: &Segment) {
     });
 }
 
+/// A nested condition checked on the candidates of another condition.
+fn nested_condition(segment: &Segment) {
+    println!("# nested");
+    let shop = FieldCondition::new_match(JsonPath::new("shop"), "s0".to_string().into());
+    let nested_shop = Condition::Nested(NestedCondition::new(Nested {
+        key: JsonPath::new("offers"),
+        filter: must(shop),
+    }));
+    let filter = must(num(50_000.0..52_000.0)).merge_owned(Filter::new_must(nested_shop));
+    bench(
+        segment,
+        "query_points, numeric range 2% and nested shop",
+        |segment| {
+            segment.with_view(|view| {
+                let points = view
+                    .payload_index()
+                    .query_points(&filter, &AtomicBool::new(false));
+                points.unwrap().len()
+            })
+        },
+    );
+}
+
 /// The graph's random levels make the numbers vary per build.
 fn filtered_hnsw() {
     println!("# filtered HNSW");
@@ -290,6 +314,7 @@ fn build_cold_segment(index: Indexes) -> (TempDir, Segment) {
             "kw": keyword(i),
             "text": format!("w{} w{}", i % 10, i % 7),
             "flag": i.is_multiple_of(3),
+            "offers": (0..3).map(|k| json!({"shop": format!("s{}", (i + k * 7) % 100)})).collect::<Vec<_>>(),
             "geo": {
                 "lon": (position % GEO_COLUMNS) as f64 * 0.01,
                 "lat": (position / GEO_COLUMNS) as f64 * 0.01,
@@ -307,6 +332,10 @@ fn build_cold_segment(index: Indexes) -> (TempDir, Segment) {
             json!({"type": "text", "scoring": true, "memory": "cold"}),
         ),
         ("flag", json!({"type": "bool", "memory": "cold"})),
+        (
+            "offers[].shop",
+            json!({"type": "keyword", "nested": "offers[]", "memory": "cold"}),
+        ),
         ("geo", json!({"type": "geo", "memory": "cold"})),
     ];
     let all = index == Indexes::Plain {};
