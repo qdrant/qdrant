@@ -173,7 +173,7 @@ impl HNSWIndex {
             main_graph: progress.subtask("main_graph"),
         });
 
-        let build_datatype = BuildDatatype::from_feature_flags(&feature_flags);
+        let build_datatype = BuildDatatype::select(&feature_flags, hnsw_config.indexing_effort());
 
         // Remote indexing, if configured and the vector data is large enough (§4.2)
         let remote = remote_steps::build_args(

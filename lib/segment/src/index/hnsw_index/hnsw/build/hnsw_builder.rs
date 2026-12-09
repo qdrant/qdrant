@@ -115,8 +115,9 @@ impl GraphBuilderMethod for HnswBuilder<'_> {
         let timer = std::time::Instant::now();
         self.insert(&self.0.points, main_graph)?;
         debug!(
-            "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with HNSW",
-            timer.elapsed()
+            "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with HNSW from {} vectors",
+            timer.elapsed(),
+            self.0.ctx.scored_vectors(),
         );
         Ok(())
     }

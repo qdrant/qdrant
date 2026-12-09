@@ -36,11 +36,11 @@ use segment::segment::Segment;
 use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, CompressionRatio, Condition, Distance,
-    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, MultiVectorConfig,
-    PayloadSchemaType, ProductQuantization, ProductQuantizationConfig, QuantizationConfig, Range,
-    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig,
-    SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization,
-    VectorDataConfig, VectorStorageDatatype, VectorStorageType,
+    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, IndexingEffort,
+    MultiVectorConfig, PayloadSchemaType, ProductQuantization, ProductQuantizationConfig,
+    QuantizationConfig, Range, ScalarQuantization, ScalarQuantizationConfig, ScalarType,
+    SearchParams, SegmentConfig, SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig,
+    TurboQuantization, VectorDataConfig, VectorStorageDatatype, VectorStorageType,
 };
 use segment::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
@@ -48,6 +48,8 @@ use segment::vector_storage::quantized::quantized_vectors::{
 use tempfile::{Builder, TempDir};
 
 const DIM: usize = 16;
+/// The fewest dimensions Turbo8 applies to.
+const TURBO8_DIM: usize = 301;
 const NUM_VECTORS: u64 = 1_500;
 const INT_KEY: &str = "int";
 
@@ -74,7 +76,7 @@ fn segment_with(
     datatype: Option<VectorStorageDatatype>,
     quantization: Option<QuantizationConfig>,
 ) -> (TempDir, Segment) {
-    segment_of(rng, NUM_VECTORS, datatype, quantization)
+    segment_of(rng, NUM_VECTORS, DIM, datatype, quantization)
 }
 
 /// Like [`segment_with`], with `num_vectors` points. With the same seed, the points of a
@@ -82,6 +84,7 @@ fn segment_with(
 fn segment_of(
     rng: &mut StdRng,
     num_vectors: u64,
+    dim: usize,
     datatype: Option<VectorStorageDatatype>,
     quantization: Option<QuantizationConfig>,
 ) -> (TempDir, Segment) {
@@ -90,7 +93,7 @@ fn segment_of(
         vector_data: HashMap::from([(
             DEFAULT_VECTOR_NAME.to_owned(),
             VectorDataConfig {
-                size: DIM,
+                size: dim,
                 distance: Distance::Cosine,
                 storage_type: VectorStorageType::InRamChunkedMmap,
                 index: Indexes::Plain {},
@@ -105,7 +108,7 @@ fn segment_of(
     };
     let (mut segment, _token) = build_segment(dir.path(), &config, None, true).unwrap();
     for n in 0..num_vectors {
-        let vector = random_vector(rng, DIM);
+        let vector = random_vector(rng, dim);
         let payload = payload_json! {INT_KEY: random_int_payload(rng, 1..=1)};
         segment
             .upsert_point(n as SeqNumberType, n.into(), only_default_vector(&vector))
@@ -165,10 +168,11 @@ fn build_m(
         payload_m,
         &[],
         FeatureFlags::default(),
+        None,
     )
 }
 
-/// Like [`build_m`], with the graphs of `old_indices` to heal, with `feature_flags`.
+/// Like [`build_m`], with the graphs of `old_indices` to heal, with `feature_flags` and `indexing_effort`.
 #[allow(clippy::too_many_arguments)]
 fn build_healing(
     segment: &Segment,
@@ -179,6 +183,7 @@ fn build_healing(
     payload_m: Option<usize>,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
     feature_flags: FeatureFlags,
+    indexing_effort: Option<IndexingEffort>,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let data = &segment.vector_data[DEFAULT_VECTOR_NAME];
@@ -193,13 +198,14 @@ fn build_healing(
                 memory: None,
                 m,
                 ef_construct: Some(64),
-                full_scan_threshold: 8, // KB: payload blocks of ~125 points
+                // KB: payload blocks of ~125 points at 16 dimensions, ~7 at 301
+                full_scan_threshold: 8,
                 max_indexing_threads: 2,
                 on_disk: Some(false),
                 payload_m,
                 inline_storage: None,
                 indexing_algorithm: None,
-                indexing_effort: None,
+                indexing_effort,
             },
         },
         VectorIndexBuildArgs {
@@ -223,16 +229,24 @@ fn build_with(
     stopped: &AtomicBool,
     rng: &mut StdRng,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
-    build_with_flags(indexer, segment, stopped, rng, FeatureFlags::default())
+    build_with_flags(
+        indexer,
+        segment,
+        stopped,
+        rng,
+        FeatureFlags::default(),
+        None,
+    )
 }
 
-/// Like [`build_with`], with `feature_flags`.
+/// Like [`build_with`], with `feature_flags` and `indexing_effort`.
 fn build_with_flags(
     indexer: &Arc<LoopbackIndexer>,
     segment: &Segment,
     stopped: &AtomicBool,
     rng: &mut StdRng,
     feature_flags: FeatureFlags,
+    indexing_effort: Option<IndexingEffort>,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
     let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
     with_thread_remote_indexer(dyn_indexer, || {
@@ -245,6 +259,7 @@ fn build_with_flags(
             None,
             &[],
             feature_flags,
+            indexing_effort,
         )
     })
 }
@@ -253,6 +268,7 @@ fn build_with_flags(
 /// narrow range filter, which needs the payload block links. Ids, not scores: quantized
 /// indexes score differently.
 fn accuracy(segment: &Segment, index: &HNSWIndex, rng: &mut StdRng) -> (usize, usize) {
+    let dim = segment.segment_config.vector_data[DEFAULT_VECTOR_NAME].size;
     let plain = segment.vector_data[DEFAULT_VECTOR_NAME]
         .vector_index
         .borrow();
@@ -263,7 +279,7 @@ fn accuracy(segment: &Segment, index: &HNSWIndex, rng: &mut StdRng) -> (usize, u
     let mut hits = 0;
     let mut filtered_hits = 0;
     for _ in 0..100 {
-        let query = QueryVector::from(random_vector(rng, DIM));
+        let query = QueryVector::from(random_vector(rng, dim));
         let exact = plain
             .search(&[&query], None, 5, None, &Default::default())
             .unwrap();
@@ -514,7 +530,7 @@ fn submission_counts_payload_indexes() {
 fn submissions_with_old_graph(old_points: u64) -> usize {
     let stopped = AtomicBool::new(false);
     let (_old_dir, old_segment) =
-        segment_of(&mut StdRng::seed_from_u64(44), old_points, None, None);
+        segment_of(&mut StdRng::seed_from_u64(44), old_points, DIM, None, None);
     let (_old_hnsw_dir, old_index) = build(
         &old_segment,
         &mut ResourcePermit::dummy(2),
@@ -526,7 +542,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
         old_index,
     )))];
 
-    let (_dir, segment) = segment_of(&mut StdRng::seed_from_u64(44), NUM_VECTORS, None, None);
+    let (_dir, segment) = segment_of(&mut StdRng::seed_from_u64(44), NUM_VECTORS, DIM, None, None);
     let indexer = Arc::new(LoopbackIndexer::new(
         config(OnFailure::Local, Duration::from_secs(10)),
         vec![LoopbackBehavior::Build],
@@ -542,6 +558,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
             None,
             &old_indices,
             FeatureFlags::default(),
+            None,
         )
     })
     .unwrap();
@@ -779,9 +796,29 @@ fn check_remote_matches_local(
     feature_flags: FeatureFlags,
     expected_bytes: usize,
 ) {
+    check_remote_matches_local_with(
+        DIM,
+        None,
+        datatype,
+        quantization,
+        feature_flags,
+        expected_bytes,
+    );
+}
+
+/// As [`check_remote_matches_local`], with vectors of `dim` dimensions, built with
+/// `indexing_effort`.
+fn check_remote_matches_local_with(
+    dim: usize,
+    indexing_effort: Option<IndexingEffort>,
+    datatype: Option<VectorStorageDatatype>,
+    quantization: Option<QuantizationConfig>,
+    feature_flags: FeatureFlags,
+    expected_bytes: usize,
+) {
     let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(21);
-    let (_dir, segment) = segment_with(&mut rng, datatype, quantization);
+    let (_dir, segment) = segment_of(&mut rng, NUM_VECTORS, dim, datatype, quantization);
     let stopped = AtomicBool::new(false);
 
     let (_local_dir, local) = build_healing(
@@ -793,6 +830,7 @@ fn check_remote_matches_local(
         None,
         &[],
         feature_flags,
+        indexing_effort,
     )
     .unwrap();
     let local_accuracy = accuracy(&segment, &local, &mut StdRng::seed_from_u64(1));
@@ -801,8 +839,15 @@ fn check_remote_matches_local(
         config(OnFailure::Local, Duration::from_secs(10)),
         vec![LoopbackBehavior::Build],
     ));
-    let (_remote_dir, remote) =
-        build_with_flags(&indexer, &segment, &stopped, &mut rng, feature_flags).unwrap();
+    let (_remote_dir, remote) = build_with_flags(
+        &indexer,
+        &segment,
+        &stopped,
+        &mut rng,
+        feature_flags,
+        indexing_effort,
+    )
+    .unwrap();
     assert_eq!(
         indexer.wait_outcomes(1, Duration::from_secs(5)),
         vec![RunOutcome::Uploaded]
@@ -941,20 +986,50 @@ fn turbo8_graph_building() -> FeatureFlags {
 
 #[test]
 fn turbo8_graph_building_sends_turbo8_codes() {
-    // Encoded as the indexer reads them: 16 bytes of codes plus 4 for Cosine, instead of 64
+    // Encoded as the indexer reads them: 301 bytes of codes plus 4 for Cosine, instead of 1204
     // bytes of float32
-    check_remote_matches_local(None, None, turbo8_graph_building(), LIVE_POINTS * (DIM + 4));
+    check_remote_matches_local_with(
+        TURBO8_DIM,
+        None,
+        None,
+        None,
+        turbo8_graph_building(),
+        LIVE_POINTS * (TURBO8_DIM + 4),
+    );
+}
+
+#[test]
+fn turbo8_graph_building_sends_float32_at_high_effort() {
+    // `high` effort builds from float32: 1204 bytes per vector are sent, not Turbo8's 305
+    check_remote_matches_local_with(
+        TURBO8_DIM,
+        Some(IndexingEffort::High),
+        None,
+        None,
+        turbo8_graph_building(),
+        LIVE_POINTS * TURBO8_DIM * 4,
+    );
 }
 
 #[test]
 fn quantized_vectors_send_their_codes_with_turbo8_graph_building() {
-    // Turbo8 graph building doesn't apply to quantized vectors: their binary codes are sent, 16
-    // bytes per vector, not Turbo8's 20
-    check_remote_matches_local(
+    // Turbo8 graph building doesn't apply to quantized vectors: their 4-bit TurboQuant codes are
+    // sent, 301 dimensions padded to 302 (151 bytes) plus 8 bytes of extras (Cosine scale and
+    // TQ+ correction), not Turbo8's 305. Not binary quantization: these vectors are all
+    // positive, so all its codes are equal
+    check_remote_matches_local_with(
+        TURBO8_DIM,
         None,
-        Some(binary_quantization()),
+        None,
+        Some(QuantizationConfig::Turbo(TurboQuantization {
+            turbo: TurboQuantQuantizationConfig {
+                always_ram: Some(true),
+                memory: None,
+                bits: Some(TurboQuantBitSize::Bits4),
+            },
+        })),
         turbo8_graph_building(),
-        LIVE_POINTS * 16,
+        LIVE_POINTS * (151 + 8),
     );
 }
 

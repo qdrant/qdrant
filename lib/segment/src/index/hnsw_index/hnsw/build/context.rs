@@ -6,7 +6,7 @@ use common::progress_tracker::ProgressTracker;
 use crate::id_tracker::{IdTrackerEnum, IdTrackerRead as _};
 use crate::index::hnsw_index::HnswM;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
-use crate::vector_storage::{NotDeletedChecker, VectorStorageEnum};
+use crate::vector_storage::{NotDeletedChecker, VectorStorageEnum, VectorStorageRead as _};
 
 /// Inputs to a graph build and ownership of its main-graph progress phases.
 pub(super) struct GraphBuildContext<'a> {
@@ -37,6 +37,15 @@ impl<'a> GraphBuildContext<'a> {
     /// Whether the main graph gets built. Without it (`m == 0`), only payload blocks link points.
     pub fn has_main_graph(&self) -> bool {
         self.main_params.hnsw_m.m > 0
+    }
+
+    /// What the build scores, for logs: `quantized`, or the datatype of the stored vectors, e.g.
+    /// `Turbo8` for the copy that Turbo8 graph building scores.
+    pub fn scored_vectors(&self) -> String {
+        match self.quantized_vectors {
+            Some(_) => "quantized".to_owned(),
+            None => format!("{:?}", self.vector_storage.datatype()),
+        }
     }
 
     /// Which points the build may link and score: neither the point nor its vector deleted.

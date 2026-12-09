@@ -17,9 +17,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::{Builder, TempDir};
 
-use super::test_pipnn_build::{
-    ANY_SIZE, DIM, NEVER, POINTS, graph_links, make_segment, make_segment_of, recall,
-};
+use super::test_pipnn_build::{ANY_SIZE, NEVER, POINTS, graph_links, make_segment_dim, recall_dim};
 use crate::common::operation_error::OperationResult;
 use crate::data_types::vectors::DEFAULT_VECTOR_NAME;
 use crate::entry::entry_point::NonAppendableSegmentEntry as _;
@@ -29,12 +27,15 @@ use crate::segment::Segment;
 use crate::segment_constructor::VectorIndexBuildArgs;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{
-    Distance, HnswConfig, HnswGlobalConfig, Memory, QuantizationConfig, ScalarQuantization,
-    ScalarQuantizationConfig, ScalarType, SeqNumberType,
+    Distance, HnswConfig, HnswGlobalConfig, IndexingEffort, Memory, QuantizationConfig,
+    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SeqNumberType,
 };
 use crate::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
 };
+
+/// The fewest dimensions Turbo8 applies to.
+const DIM: usize = 301;
 
 type SharedQuantized = Arc<AtomicRefCell<Option<QuantizedVectors>>>;
 
@@ -63,10 +64,13 @@ fn build(
         stopped,
         &[],
         4,
+        None,
     )
 }
 
-/// As [`build`], on `threads` threads, healing one of `old_indices` if one qualifies.
+/// As [`build`], on `threads` threads, healing one of `old_indices` if one qualifies, with
+/// `indexing_effort`.
+#[expect(clippy::too_many_arguments)]
 fn build_with(
     segment: &Segment,
     quantized: &SharedQuantized,
@@ -75,16 +79,18 @@ fn build_with(
     stopped: &AtomicBool,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
     threads: usize,
+    indexing_effort: Option<IndexingEffort>,
 ) -> (TempDir, OperationResult<HNSWIndex>) {
     let parent = Builder::new().prefix("turbo8_build").tempdir().unwrap();
     let path = parent.path().join("index");
     let hnsw_config = HnswConfig {
         m: 16,
         ef_construct: Some(100),
-        // In KB: about 160 vectors of dimension 16, so that searches use the graph
+        // In KB: about 8 vectors of dimension 301, so that searches use the graph
         full_scan_threshold: 10,
         max_indexing_threads: threads,
         on_disk: Some(false),
+        indexing_effort,
         ..HnswConfig::default()
     };
     let mut rng = StdRng::seed_from_u64(1);
@@ -129,7 +135,7 @@ fn only_index_left(parent: &TempDir) -> bool {
 fn builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usize) {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let segment = make_segment(dir.path(), Distance::Cosine, 42);
+    let segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM);
     let no_stop = AtomicBool::new(false);
     let none = SharedQuantized::default();
 
@@ -145,7 +151,7 @@ fn builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usize) {
     let index = index.unwrap();
 
     assert!(only_index_left(&parent));
-    let (float32_recall, index_recall) = (recall(&float32, 7), recall(&index, 7));
+    let (float32_recall, index_recall) = (recall_dim(&float32, DIM, 7), recall_dim(&index, DIM, 7));
     assert!(
         index_recall >= float32_recall - 0.05,
         "Turbo8 recall {index_recall}, float32 {float32_recall}",
@@ -158,13 +164,59 @@ fn builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usize) {
     }
 }
 
+/// At 300 dimensions the flag builds from float32: the same graph as without it.
+#[test]
+fn float32_at_300_dims() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM - 1);
+    let no_stop = AtomicBool::new(false);
+    let none = SharedQuantized::default();
+
+    let (_float32_parent, float32) =
+        build(&segment, &none, FeatureFlags::default(), ANY_SIZE, &no_stop);
+    let (_parent, with_flag) = build(&segment, &none, turbo8(), ANY_SIZE, &no_stop);
+    assert!(graph_links(&with_flag.unwrap()) == graph_links(&float32.unwrap()));
+}
+
+/// `low` and `medium` effort build from Turbo8, `high` and `xhigh` from float32.
+#[rstest]
+fn effort_selects_turbo8(
+    #[values(IndexingEffort::Low, IndexingEffort::High, IndexingEffort::XHigh)]
+    effort: IndexingEffort,
+) {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM);
+    let no_stop = AtomicBool::new(false);
+    let none = SharedQuantized::default();
+
+    let links = |feature_flags| {
+        let (_parent, index) = build_with(
+            &segment,
+            &none,
+            feature_flags,
+            ANY_SIZE,
+            &no_stop,
+            &[],
+            4,
+            Some(effort),
+        );
+        graph_links(&index.unwrap())
+    };
+    assert_eq!(
+        links(turbo8()) != links(FeatureFlags::default()),
+        effort == IndexingEffort::Low,
+    );
+}
+
 /// With quantization the build scores the quantized vectors as without the flag: the same PiPNN
 /// graph.
 #[test]
 fn ignored_with_quantization() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let segment = make_segment(dir.path(), Distance::Cosine, 42);
+    let segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM);
     let no_stop = AtomicBool::new(false);
 
     let quantized_dir = Builder::new().prefix("quantized").tempdir().unwrap();
@@ -209,13 +261,14 @@ fn healing_ignores_turbo8() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     // The old graph has the first 5/6 of the points; healing inserts the rest
-    let old_segment = make_segment_of(
+    let old_segment = make_segment_dim(
         &dir.path().join("old"),
         Distance::Cosine,
         42,
         POINTS * 5 / 6,
+        DIM,
     );
-    let segment = make_segment(&dir.path().join("new"), Distance::Cosine, 42);
+    let segment = make_segment_dim(&dir.path().join("new"), Distance::Cosine, 42, POINTS, DIM);
     let none = SharedQuantized::default();
     let no_stop = AtomicBool::new(false);
     let (_old_parent, old) = build(
@@ -238,6 +291,7 @@ fn healing_ignores_turbo8() {
             &no_stop,
             &old_indices,
             1,
+            None,
         );
         graph_links(&index.unwrap())
     };
@@ -249,7 +303,7 @@ fn healing_ignores_turbo8() {
 fn deleted_points_unlinked_with_turbo8() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let mut segment = make_segment(dir.path(), Distance::Cosine, 42);
+    let mut segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM);
     let deleted_ids = 0..300;
     let deleted: Vec<PointOffsetType> = deleted_ids
         .clone()
@@ -301,7 +355,7 @@ fn empty_segment_with_turbo8() {
 fn stopped_build_leaves_no_build_vectors() {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let segment = make_segment(dir.path(), Distance::Cosine, 42);
+    let segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM);
     let (parent, index) = build(
         &segment,
         &SharedQuantized::default(),
@@ -328,11 +382,20 @@ fn remote_fallback_builds_from_turbo8(#[values(ANY_SIZE, NEVER)] min_points: usi
 
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let segment = make_segment(dir.path(), Distance::Cosine, 42);
+    let segment = make_segment_dim(dir.path(), Distance::Cosine, 42, POINTS, DIM);
     let none = SharedQuantized::default();
     let no_stop = AtomicBool::new(false);
     let build = || {
-        let (parent, index) = build_with(&segment, &none, turbo8(), min_points, &no_stop, &[], 1);
+        let (parent, index) = build_with(
+            &segment,
+            &none,
+            turbo8(),
+            min_points,
+            &no_stop,
+            &[],
+            1,
+            None,
+        );
         (parent, graph_links(&index.unwrap()))
     };
     let (_local_parent, local) = build();
