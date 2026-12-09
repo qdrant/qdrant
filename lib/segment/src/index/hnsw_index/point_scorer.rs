@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::bitmap_scan::BatchedBitmapScan;
@@ -12,6 +13,7 @@ use crate::common::operation_error::{OperationError, OperationResult, check_proc
 use crate::data_types::vectors::QueryVector;
 use crate::index::hnsw_index::chunk_spread::ChunkSpread;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
+use crate::index::query_optimization::point_set::PointSet;
 use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::quantized::quantized_query_scorer::InternalScorerUnsupported;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
@@ -60,6 +62,10 @@ pub struct FilteredScorer<'a> {
 
 pub struct ScorerFilters<'a> {
     filter_context: Option<OptimizedFilter<'a>>,
+    /// The filter as one point set, when it reduces to one: checked directly, without the
+    /// clause logic of [`OptimizedFilter`]. A graph walk checks points one at a time, up to
+    /// tens of thousands per query with ACORN, so the dispatch is a large share of a check.
+    single_set: Option<Arc<PointSet>>,
     deleted: NotDeletedChecker<'a>,
 }
 
@@ -132,8 +138,13 @@ impl<'a> ScorerFilters<'a> {
         filter_context: Option<OptimizedFilter<'a>>,
         deleted: NotDeletedChecker<'a>,
     ) -> Self {
+        let single_set = filter_context
+            .as_ref()
+            .and_then(OptimizedFilter::as_single_point_set)
+            .cloned();
         ScorerFilters {
             filter_context,
+            single_set,
             deleted,
         }
     }
@@ -141,6 +152,9 @@ impl<'a> ScorerFilters<'a> {
     /// Return true if vector satisfies current search context for given point:
     /// exists, not deleted, and satisfies filter context.
     pub fn check_vector(&self, point_id: PointOffsetType) -> bool {
+        if let Some(set) = &self.single_set {
+            return set.contains(point_id) && self.deleted.check_infallible(point_id);
+        }
         self.deleted.check_infallible(point_id)
             && self
                 .filter_context
@@ -173,6 +187,7 @@ impl ConditionChecker for ScorerFilters<'_> {
     ) -> OperationResult<usize> {
         let Self {
             filter_context,
+            single_set: _,
             deleted,
         } = self;
         match select {

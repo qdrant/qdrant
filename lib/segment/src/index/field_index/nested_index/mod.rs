@@ -547,6 +547,10 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         self.inner.is_cold()
     }
 
+    fn posting_entries_per_check(&self) -> usize {
+        self.inner.posting_entries_per_check()
+    }
+
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {
         let telemetry = self.inner.get_telemetry_data()?;
         Ok(PayloadIndexTelemetry {

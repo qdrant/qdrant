@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select};
 use common::iterator_ext::IteratorExt;
 use common::types::PointOffsetType;
@@ -8,6 +10,7 @@ use super::clause_order::{ClauseOrder, Side};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::CardinalityEstimation;
+use crate::index::query_optimization::point_set::PointSet;
 
 /// Ids checked per [`ConditionChecker::check_batched`] call when collecting matches.
 /// Large enough for on-disk indexes to overlap the reads of one batch.
@@ -43,6 +46,28 @@ impl<'a> OptimizedFilter<'a> {
             must,
             must_not,
             order: None,
+        }
+    }
+
+    /// The point set this filter is equivalent to, if it is a single condition read up front:
+    /// one `must` or one `should` condition, and nothing else. Checking the set directly
+    /// skips the clause logic around it.
+    pub fn as_single_point_set(&self) -> Option<&Arc<PointSet>> {
+        let OptimizedFilter {
+            should,
+            min_should,
+            min_should_count: _,
+            must,
+            must_not,
+            order: _,
+        } = self;
+        if !min_should.is_empty() || !must_not.is_empty() {
+            return None;
+        }
+        match (must.as_slice(), should.as_slice()) {
+            ([ConditionCheckerEnum::Points(set)], [])
+            | ([], [ConditionCheckerEnum::Points(set)]) => Some(set),
+            _ => None,
         }
     }
 

@@ -147,6 +147,15 @@ impl PayloadIndexRead for PlainPayloadIndex {
         self.filter_context(filter)
     }
 
+    fn filter_context_for_graph_walk<'a>(
+        &'a self,
+        filter: &'a Filter,
+        _expected_checks: usize,
+    ) -> OperationResult<OptimizedFilter<'a>> {
+        // No field indexes, so no posting lists to read up front.
+        self.filter_context(filter)
+    }
+
     fn for_each_payload_block(
         &self,
         _field: PayloadKeyTypeRef,

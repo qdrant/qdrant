@@ -87,6 +87,18 @@ pub trait PayloadIndexRead {
         filter: &'a Filter,
     ) -> OperationResult<OptimizedFilter<'a>>;
 
+    /// [`Self::filter_context_for_serial_checks`] for a graph walk expected to make about
+    /// `expected_checks` checks: conditions on indexes held in RAM are read into point sets
+    /// too when their posting lists are short next to that (see
+    /// [`ExpectedChecks::GraphWalk`]).
+    ///
+    /// [`ExpectedChecks::GraphWalk`]: crate::index::query_optimization::expected_checks::ExpectedChecks::GraphWalk
+    fn filter_context_for_graph_walk<'a>(
+        &'a self,
+        filter: &'a Filter,
+        expected_checks: usize,
+    ) -> OperationResult<OptimizedFilter<'a>>;
+
     /// Look up a numeric index for the given payload key, if one exists.
     ///
     /// Used by ordered reads to stream values from the index in sort order.

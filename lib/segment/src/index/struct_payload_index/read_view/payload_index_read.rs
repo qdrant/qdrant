@@ -371,6 +371,23 @@ where
         )
     }
 
+    fn filter_context_for_graph_walk<'b>(
+        &'b self,
+        filter: &'b Filter,
+        expected_checks: usize,
+    ) -> OperationResult<OptimizedFilter<'b>> {
+        self.optimized_filter(
+            filter,
+            DeferredBehavior::VisibleOnly,
+            Some(MaterializationHint {
+                expected_checks: ExpectedChecks::GraphWalk {
+                    count: expected_checks,
+                },
+                primary: None,
+            }),
+        )
+    }
+
     fn for_each_payload_block(
         &self,
         field: PayloadKeyTypeRef,
