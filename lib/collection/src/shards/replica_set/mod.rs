@@ -1211,6 +1211,7 @@ impl ShardReplicaSet {
                 next_offset = None;
             }
 
+            // Checking hash ring outside of scroll because it is expensive
             ids.extend(
                 points
                     .into_iter()
