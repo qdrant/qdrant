@@ -1033,12 +1033,16 @@ impl SegmentBuilder {
         let Some(config) = self.segment_config.vector_data.get(vector_name) else {
             return false;
         };
-        if config.storage_type.memory() != Some(Memory::Cold) || config.multivector_config.is_some()
-        {
+        let is_cold = match config.storage_type.memory() {
+            Some(Memory::Cold) => true,
+            Some(Memory::Cached | Memory::Pinned) | None => false,
+        };
+        if !is_cold || config.multivector_config.is_some() {
             return false;
         }
-        let Indexes::Hnsw(hnsw_config) = &config.index else {
-            return false;
+        let hnsw_config = match &config.index {
+            Indexes::Hnsw(hnsw_config) => hnsw_config,
+            Indexes::Plain {} => return false,
         };
         if hnsw_config.inline_storage.unwrap_or(false) {
             return false;
