@@ -327,8 +327,7 @@ impl QuantizedVectorsRead for QuantizedVectors {
     }
 
     fn vector_size_bytes(&self) -> usize {
-        self.get_quantized_vector_layout()
-            .map_or(0, |layout| layout.size())
+        self.storage_impl.point_size_bytes()
     }
 
     fn default_rescoring(&self) -> bool {

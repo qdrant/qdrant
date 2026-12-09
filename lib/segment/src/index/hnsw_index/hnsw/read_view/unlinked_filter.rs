@@ -60,6 +60,8 @@ pub(crate) const EXPANSIONS_PER_EF: f64 = 1.5;
 /// the beam proper. About 150 on a 1M-point segment.
 const APPROACH_EXPANSIONS_PER_LN_POINTS: f64 = 11.0;
 
+use crate::index::hnsw_index::graph_layers::SearchAlgorithm;
+
 // Costs below are in bytes: the time it takes to score that many bytes of vector in RAM.
 
 /// Cost of scoring one vector besides reading its bytes: fetch, call and heap work.
@@ -85,8 +87,8 @@ const COLD_READ_WALK_BYTES: f64 = 36.0 * 1024.0;
 pub(crate) struct UnlinkedWalk {
     /// Links per point on level 0.
     pub m0: usize,
-    /// Whether the walk crosses rejected neighbours (ACORN).
-    pub acorn: bool,
+    /// How the walk treats rejected neighbours: ACORN crosses them.
+    pub algorithm: SearchAlgorithm,
     /// Beam width: `ef`, at least the number of points asked for.
     pub ef: usize,
 }
@@ -96,16 +98,18 @@ impl UnlinkedWalk {
     /// of the rejected direct ones.
     fn reach(&self) -> f64 {
         let m0 = self.m0.max(1) as f64;
-        if self.acorn { m0 * (m0 + 1.0) } else { m0 }
+        match self.algorithm {
+            SearchAlgorithm::Hnsw => m0,
+            SearchAlgorithm::Acorn => m0 * (m0 + 1.0),
+        }
     }
 
     /// Neighbours an expansion checks, the second-hop ones weighted by [`SECOND_HOP_WEIGHT`].
     fn effective_reach(&self) -> f64 {
         let m0 = self.m0.max(1) as f64;
-        if self.acorn {
-            m0 + m0 * m0 * SECOND_HOP_WEIGHT
-        } else {
-            m0
+        match self.algorithm {
+            SearchAlgorithm::Hnsw => m0,
+            SearchAlgorithm::Acorn => m0 + m0 * m0 * SECOND_HOP_WEIGHT,
         }
     }
 }
@@ -115,12 +119,32 @@ impl UnlinkedWalk {
 pub(crate) struct Scoring {
     /// Bytes of one vector as scored: quantized if the search uses quantization.
     pub vector_bytes: usize,
-    /// Whether those vectors are left on disk and paged in on demand.
-    pub cold: bool,
+    /// Where those vectors are read from.
+    pub residence: Residence,
+}
+
+/// Where the scored vectors are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Residence {
+    /// In RAM or the page cache.
+    Warm,
+    /// Left on disk and paged in on demand.
+    Cold,
+}
+
+impl Residence {
+    pub(crate) fn from_is_cold(is_cold: bool) -> Self {
+        if is_cold {
+            Residence::Cold
+        } else {
+            Residence::Warm
+        }
+    }
 }
 
 /// Whether a plain search over `matches` of `available` points beats a filtered walk over a
 /// graph without payload links: because the walk would not hold together, or costs more.
+#[must_use]
 pub(crate) fn prefer_plain(
     matches: usize,
     available: usize,
@@ -137,10 +161,9 @@ pub(crate) fn prefer_plain(
     }
 
     let score = scoring.vector_bytes as f64 + SCORE_OVERHEAD_BYTES;
-    let (plain_read, walk_read) = if scoring.cold {
-        (COLD_READ_PLAIN_BYTES, COLD_READ_WALK_BYTES)
-    } else {
-        (0.0, 0.0)
+    let (plain_read, walk_read) = match scoring.residence {
+        Residence::Warm => (0.0, 0.0),
+        Residence::Cold => (COLD_READ_PLAIN_BYTES, COLD_READ_WALK_BYTES),
     };
 
     let plain = matches as f64 * (score + plain_read + MATCH_ID_BYTES);
@@ -166,17 +189,17 @@ mod tests {
     const N: usize = 1_000_000;
     const WARM_F32_768: Scoring = Scoring {
         vector_bytes: 3072,
-        cold: false,
+        residence: Residence::Warm,
     };
     const COLD_F32_768: Scoring = Scoring {
         vector_bytes: 3072,
-        cold: true,
+        residence: Residence::Cold,
     };
 
     fn acorn(ef: usize) -> UnlinkedWalk {
         UnlinkedWalk {
             m0: 32,
-            acorn: true,
+            algorithm: SearchAlgorithm::Acorn,
             ef,
         }
     }
@@ -184,7 +207,7 @@ mod tests {
     fn plain_walk(ef: usize) -> UnlinkedWalk {
         UnlinkedWalk {
             m0: 32,
-            acorn: false,
+            algorithm: SearchAlgorithm::Hnsw,
             ef,
         }
     }

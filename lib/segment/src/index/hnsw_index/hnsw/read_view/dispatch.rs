@@ -3,7 +3,7 @@ use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
 
 use super::HNSWIndexReadView;
-use super::unlinked_filter::{self, Scoring, UnlinkedWalk};
+use super::unlinked_filter::{self, Residence, Scoring, UnlinkedWalk};
 use crate::common::operation_error::OperationResult;
 use crate::common::operation_time_statistics::ScopeDurationMeasurer;
 use crate::data_types::query_context::VectorQueryContext;
@@ -280,6 +280,7 @@ where
     /// Above it, a graph with payload links walks; a graph without them (`payload_m = 0`) walks
     /// only where the walk holds together and costs less than scoring the matches, see
     /// [`unlinked_filter`].
+    #[must_use]
     pub(super) fn filtered_strategy(
         &self,
         query_cardinality: &CardinalityEstimation,
@@ -292,10 +293,9 @@ where
         }
 
         if !self.has_payload_links() {
-            let algorithm = self.filtered_graph_algorithm(query_cardinality, params);
             let walk = UnlinkedWalk {
                 m0: self.config.m0,
-                acorn: matches!(algorithm, SearchAlgorithm::Acorn),
+                algorithm: self.filtered_graph_algorithm(query_cardinality, params),
                 ef: params
                     .and_then(|params| params.hnsw_ef)
                     .unwrap_or(self.config.ef)
@@ -331,7 +331,7 @@ where
         match self.quantized_vectors {
             Some(quantized) if is_quantized_search(self.quantized_vectors, params) => Scoring {
                 vector_bytes: quantized.vector_size_bytes(),
-                cold: quantized.is_cold(),
+                residence: Residence::from_is_cold(quantized.is_cold()),
             },
             _ => Scoring {
                 vector_bytes: self
@@ -339,7 +339,7 @@ where
                     .size_of_available_vectors_in_bytes()
                     .checked_div(available)
                     .unwrap_or(0),
-                cold: self.vector_storage.is_cold(),
+                residence: Residence::from_is_cold(self.vector_storage.is_cold()),
             },
         }
     }

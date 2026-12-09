@@ -278,3 +278,48 @@ fn load_validates_multivector_offsets(
         );
     }
 }
+
+/// A point's quantized size, as the search planner sees it, is that of all its inner vectors.
+#[rstest]
+fn multivector_point_size_counts_inner_vectors(
+    #[values(Method::Scalar, Method::Product, Method::Binary, Method::Turbo)] method: Method,
+    #[values(Memory::Pinned, Memory::Cached, Memory::Cold)] memory: Memory,
+) {
+    use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
+
+    let _scope = ambient::test_guard();
+    let dir = tempfile::Builder::new()
+        .prefix("quant-multi-size")
+        .tempdir()
+        .unwrap();
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let storage = build_storage(&mut rng);
+    let config = config(method, memory);
+    let stopped = AtomicBool::new(false);
+
+    let created = QuantizedVectors::create(
+        &storage,
+        &config,
+        QuantizedVectorsStorageType::Immutable,
+        dir.path(),
+        1,
+        &stopped,
+    )
+    .unwrap();
+    let inner_vectors: usize = read_offsets(&QuantizedVectors::get_offsets_path(
+        dir.path(),
+        QuantizedVectorsStorageType::Immutable,
+    ))
+    .iter()
+    .map(|offset| offset.count as usize)
+    .sum();
+
+    let size = created.vector_size_bytes();
+    // Every inner vector takes at least a byte, and points hold more than one on average
+    assert!(
+        size >= inner_vectors / NUM_POINTS && inner_vectors > NUM_POINTS,
+        "{method:?} {memory:?}: {size} bytes per point for {inner_vectors} inner vectors",
+    );
+    let read_only = open_read_only(&storage, dir.path()).unwrap();
+    assert_eq!(read_only.vector_size_bytes(), size);
+}

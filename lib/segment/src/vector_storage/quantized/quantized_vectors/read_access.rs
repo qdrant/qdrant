@@ -21,7 +21,7 @@ pub trait QuantizedVectorsRead {
     /// Whether the quantized vectors are left on disk and paged in on demand.
     fn is_cold(&self) -> bool;
 
-    /// Bytes of one quantized vector.
+    /// Bytes of the quantized vectors of one point: the mean over points for multivectors.
     fn vector_size_bytes(&self) -> usize;
 
     fn raw_scorer<'a>(&'a self, query: QueryVector) -> OperationResult<Box<dyn RawScorer + 'a>>;
