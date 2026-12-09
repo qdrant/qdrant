@@ -47,41 +47,21 @@ pub enum GraphLinksResidency {
 }
 
 impl GraphLinks {
-    /// Open options for a links file read in place through its mapping.
+    /// Open options [`Self::load_universal`] uses for `residency`.
     pub(in crate::index::hnsw_index) fn open_options(
         residency: GraphLinksResidency,
     ) -> OpenOptions {
-        let populate = match residency {
+        let (populate, advice) = match residency {
+            GraphLinksResidency::Cold => (Populate::No, Advice::Random),
+            GraphLinksResidency::Cached => (Populate::Blocking, Advice::Random),
             // Pin does not populate because we load into heap later
-            GraphLinksResidency::Cold | GraphLinksResidency::Pinned => Populate::No,
-            GraphLinksResidency::Cached => Populate::Blocking,
+            GraphLinksResidency::Pinned => (Populate::No, Advice::Sequential),
         };
         OpenOptions {
             writeable: false,
             need_sequential: false,
             populate,
-            advice: AdviceSetting::Advice(Advice::Random),
-        }
-    }
-
-    /// Open options [`Self::load_universal`] uses for `residency`.
-    ///
-    /// Pinned links are read once, in full, into the heap (`read_whole`). Read them
-    /// through a sequential mapping, like `OneshotFile` does for pinned quantized
-    /// vectors: copying out of the `MADV_RANDOM` mapping faults one synchronous
-    /// 4 KiB page at a time, which on network block storage loads a 100 MB links
-    /// file at ~4 MB/s.
-    fn load_options(residency: GraphLinksResidency) -> OpenOptions {
-        match residency {
-            GraphLinksResidency::Pinned => OpenOptions {
-                writeable: false,
-                need_sequential: true,
-                populate: Populate::No,
-                advice: AdviceSetting::Advice(Advice::Sequential),
-            },
-            GraphLinksResidency::Cold | GraphLinksResidency::Cached => {
-                Self::open_options(residency)
-            }
+            advice: AdviceSetting::Advice(advice),
         }
     }
 
@@ -90,13 +70,16 @@ impl GraphLinks {
     pub(in crate::index::hnsw_index) fn preopen_options(
         residency: GraphLinksResidency,
     ) -> OpenOptions {
-        let populate = match residency {
-            GraphLinksResidency::Cold => Populate::No,
-            GraphLinksResidency::Cached | GraphLinksResidency::Pinned => Populate::PreferBackground,
+        let (populate, advice) = match residency {
+            GraphLinksResidency::Cold => (Populate::No, Advice::Random),
+            GraphLinksResidency::Cached => (Populate::PreferBackground, Advice::Random),
+            GraphLinksResidency::Pinned => (Populate::PreferBackground, Advice::Sequential),
         };
         OpenOptions {
+            writeable: false,
+            need_sequential: false,
             populate,
-            ..Self::load_options(residency)
+            advice: AdviceSetting::Advice(advice),
         }
     }
 
@@ -110,7 +93,7 @@ impl GraphLinks {
         Fs: UniversalReadFs,
         Fs::File: 'static,
     {
-        let storage = fs.open(path, Self::load_options(residency), Default::default())?;
+        let storage = fs.open(path, Self::open_options(residency), Default::default())?;
 
         let is_in_ram_or_mmap = Fs::File::kind().is_in_ram_or_mmap();
         let read_into_ram = match residency {
