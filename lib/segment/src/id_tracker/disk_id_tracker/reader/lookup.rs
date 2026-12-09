@@ -35,20 +35,14 @@ impl<S: UniversalRead> DiskMappingReader<S> {
         }
     }
 
-    pub(super) fn read_num_block(
-        &self,
-        block: u64,
-    ) -> OperationResult<Vec<(u128, PointOffsetType)>> {
+    fn read_num_block(&self, block: u64) -> OperationResult<Vec<(u128, PointOffsetType)>> {
         let bytes = self
             .e2i
             .read::<_, u8>(self.num_block_range(block), Random)?;
         Ok(decode_num_block(bytes.as_ref()))
     }
 
-    pub(super) fn read_uuid_block(
-        &self,
-        block: u64,
-    ) -> OperationResult<Vec<(u128, PointOffsetType)>> {
+    fn read_uuid_block(&self, block: u64) -> OperationResult<Vec<(u128, PointOffsetType)>> {
         let bytes = self
             .e2i
             .read::<_, u8>(self.uuid_block_range(block), Random)?;
