@@ -542,7 +542,7 @@ mod tests {
     use common::ambient;
     #[cfg(target_os = "linux")]
     use common::universal_io::IoUringFs;
-    use common::universal_io::MmapFs;
+    use common::universal_io::{MmapFile, MmapFs};
     use itertools::Itertools;
     use tempfile::Builder;
 
@@ -650,5 +650,77 @@ mod tests {
             expected.push((large_id, vec![]));
             assert_eq!(reported, expected);
         }
+    }
+
+    /// Points of the corruption tests, each with three values
+    const POINTS: usize = 10;
+
+    /// Build a map of `POINTS` points in a new directory, and return it with the file
+    fn build_u32() -> (tempfile::TempDir, PathBuf) {
+        let dir = Builder::new().prefix("point_to_values").tempdir().unwrap();
+        let values = (0..POINTS as u32).map(|i| [i, i + 1, i + 2]).collect_vec();
+        OnDiskPointToValues::<u32, MmapFile>::build_from_iter(
+            dir.path(),
+            values
+                .iter()
+                .enumerate()
+                .map(|(id, values)| (id as PointOffsetType, values.iter())),
+        )
+        .unwrap();
+        let path = dir.path().join(POINT_TO_VALUES_PATH);
+        (dir, path)
+    }
+
+    fn write_u64(path: &Path, byte_offset: usize, value: u64) {
+        let mut bytes = fs_err::read(path).unwrap();
+        bytes[byte_offset..byte_offset + size_of::<u64>()].copy_from_slice(&value.to_ne_bytes());
+        fs_err::write(path, bytes).unwrap();
+    }
+
+    /// A header with ranges beyond the end of the file, for example from a damaged snapshot, must
+    /// fail to open. Offsets computed from it could overflow.
+    #[rstest::rstest]
+    #[case::ranges_start(0, u64::MAX - 8)]
+    #[case::ranges_start_past_end(0, 1 << 20)]
+    #[case::points_count(8, u64::MAX)]
+    #[case::points_count_past_end(8, 1 << 20)]
+    fn test_open_rejects_ranges_beyond_file(#[case] byte_offset: usize, #[case] value: u64) {
+        let (dir, path) = build_u32();
+        write_u64(&path, byte_offset, value);
+
+        let opened = OnDiskPointToValues::<u32, MmapFile>::open(&MmapFs, dir.path(), Populate::No);
+        assert!(opened.is_err());
+    }
+
+    /// Values ending before they start, for example after part of the file is zeroed, must make
+    /// reading them fail, not panic.
+    #[test]
+    fn test_values_ending_before_start_fail_to_read() {
+        let (dir, path) = build_u32();
+
+        // Point 1 starts at 0, so the values of point 0 end before they start
+        let ranges_start = PADDING_SIZE as u64;
+        write_u64(
+            &path,
+            ranges_start as usize + size_of::<PointValuesRange>(),
+            0,
+        );
+
+        let ptv =
+            OnDiskPointToValues::<u32, MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+        let _scope = ambient::test_guard();
+
+        assert!(ptv.values_iter(0).is_err());
+        assert!(ptv.check_values_any(0, |_| true).is_err());
+        assert!(ptv.for_all_points_values(|_, _| ()).is_err());
+
+        // Others are unaffected
+        let values = ptv
+            .values_iter(5)
+            .unwrap()
+            .unwrap()
+            .map(Cow::into_owned)
+            .collect_vec();
+        assert_eq!(values, [5, 6, 7]);
     }
 }
