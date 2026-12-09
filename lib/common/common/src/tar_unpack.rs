@@ -118,3 +118,65 @@ fn tar_error(message: &str, source: io::Error) -> io::Error {
 
     io::Error::new(kind, message)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use tar::{Builder, Header};
+
+    use super::*;
+
+    #[test]
+    fn test_unpack_ignores_archive_permissions() {
+        let mut builder = Builder::new(Vec::new());
+        // Modes we couldn't delete, or that anyone could write
+        for (mut header, path, kind, mode) in [
+            (Header::new_gnu(), ".", EntryType::Directory, 0o000),
+            (Header::new_gnu(), "dir", EntryType::Directory, 0o000),
+            (Header::new_gnu(), "dir/file", EntryType::Regular, 0o000),
+            (Header::new_old(), "old/", EntryType::Regular, 0o555),
+            (Header::new_gnu(), "old/file", EntryType::Regular, 0o444),
+            (Header::new_gnu(), "open", EntryType::Directory, 0o777),
+            (Header::new_gnu(), "open/file", EntryType::Regular, 0o666),
+        ] {
+            let data: &[u8] = if path.ends_with("file") { b"data" } else { b"" };
+            header.set_entry_type(kind);
+            header.set_mode(mode);
+            header.set_size(data.len() as u64);
+            if path.ends_with('/') {
+                // Trailing slash in an old header: tar unpacks this file entry as directory
+                header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+                header.set_cksum();
+                builder.append(&header, data).unwrap();
+            } else {
+                builder.append_data(&mut header, path, data).unwrap();
+            }
+        }
+        let archive = builder.into_inner().unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        let dst_mode = fs::metadata(dst.path()).unwrap().permissions().mode();
+        tar_unpack_reader(archive.as_slice(), dst.path()).unwrap();
+
+        let mode = |path: &str| {
+            fs::metadata(dst.path().join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+        };
+        assert_eq!(mode(""), dst_mode);
+        assert_eq!(mode("dir") & 0o7777, 0o755);
+        assert_eq!(mode("dir/file") & 0o7777, 0o644);
+        assert_eq!(mode("old") & 0o7777, 0o755);
+        assert_eq!(mode("old/file") & 0o7777, 0o644);
+        assert_eq!(mode("open") & 0o7777, 0o755);
+        assert_eq!(mode("open/file") & 0o7777, 0o644);
+        assert_eq!(fs::read(dst.path().join("dir/file")).unwrap(), b"data");
+
+        // We can delete everything we unpacked
+        fs::remove_dir_all(dst.path().join("dir")).unwrap();
+        fs::remove_dir_all(dst.path().join("old")).unwrap();
+        fs::remove_dir_all(dst.path().join("open")).unwrap();
+    }
+}
