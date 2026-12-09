@@ -81,7 +81,7 @@ impl Collection {
                 ))
             })?;
 
-        let tar = BuilderExt::new_seekable_owned(File::create(snapshot_temp_arc_file.path())?);
+        let tar = BuilderExt::new_file(snapshot_temp_arc_file.path())?;
 
         // Create snapshot of each shard
         let (shard_number, shard_key_mapping) = {

@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use fs_err::File;
 use tap::Tap;
 use tokio::sync::Mutex;
 use tokio::task::JoinError;
+
+use crate::zeros::WriteZerosExt as _;
 
 /// A wrapper around [`tar::Builder`] that:
 /// 1. Usable both in sync and async contexts.
@@ -81,6 +84,17 @@ impl<W: Seek> Seek for FusedWriteSeek<W> {
 }
 
 impl BuilderExt<OwnedOutput> {
+    /// Create a builder that writes the archive to a new file at `path`.
+    ///
+    /// The file is written sparsely: all-zero runs are represented as holes instead of being
+    /// physically written. Snapshot archives contain many preallocated gridstore pages that are
+    /// mostly zeros, so this keeps both the write volume and the on-disk footprint proportional to
+    /// the actual data.
+    pub fn new_file(path: &Path) -> io::Result<Self> {
+        let file = File::create(path)?;
+        Ok(Self::new_seekable_owned(SparseWriter::new(file)))
+    }
+
     pub fn new_seekable_owned(output: impl Write + Seek + Send + 'static) -> Self {
         Self::new(Box::new(output))
     }
@@ -268,6 +282,80 @@ fn join_relative(base: &Path, rel_path: &Path) -> io::Result<PathBuf> {
     }
 
     Ok(base.join(rel_path))
+}
+
+/// [`Write`] wrapper that turns all-zero write buffers into holes with [`Seek`].
+///
+/// This keeps tar archives physically sparse even when the archived files contain dense zero
+/// runs (for example preallocated gridstore pages that have been populated). The logical archive
+/// contents are unchanged: readers still see zeros for every skipped run.
+struct SparseWriter<W: Write + Seek> {
+    output: W,
+    /// Bytes of an all-zero run not yet materialized in `output`.
+    pending_hole: u64,
+    /// False after the output reports [`io::ErrorKind::NotSeekable`]; zeros are then written out.
+    is_seekable: bool,
+}
+
+impl<W: Write + Seek> SparseWriter<W> {
+    fn new(output: W) -> Self {
+        Self {
+            output,
+            pending_hole: 0,
+            is_seekable: true,
+        }
+    }
+
+    fn materialize_pending_hole(&mut self) -> io::Result<()> {
+        match self.pending_hole {
+            0 => Ok(()),
+            // Avoid seeking for small holes.
+            pending @ ..=4096 => {
+                self.pending_hole = 0;
+                self.output.write_zeros(pending as usize)
+            }
+            pending => {
+                self.pending_hole = 0;
+                match self.output.seek(io::SeekFrom::Current(pending as i64 - 1)) {
+                    Ok(_) => self.output.write_all(&[0]),
+                    Err(err) if err.kind() == io::ErrorKind::NotSeekable => {
+                        self.is_seekable = false;
+                        self.output.write_zeros(pending as usize)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+}
+
+impl<W: Write + Seek> Drop for SparseWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.materialize_pending_hole();
+    }
+}
+
+impl<W: Write + Seek> Write for SparseWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.is_seekable && !buf.is_empty() && buf.iter().all(|&byte| byte == 0) {
+            self.pending_hole += buf.len() as u64;
+            return Ok(buf.len());
+        }
+        self.materialize_pending_hole()?;
+        self.output.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.materialize_pending_hole()?;
+        self.output.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for SparseWriter<W> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.materialize_pending_hole()?;
+        self.output.seek(pos)
+    }
 }
 
 /// A wrapper that provides "dummy" [`io::Seek`] implementation to [`io::Write`] stream.
