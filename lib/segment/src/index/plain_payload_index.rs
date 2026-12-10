@@ -207,7 +207,7 @@ impl PayloadIndexRead for PlainPayloadIndex {
         _terms: &[String],
         _context: &TextQueryContext<'_>,
         _params: Bm25Params,
-        _accept: &Bm25Accept<'_>,
+        _accept: &Bm25Accept<'_, '_>,
         _limit: usize,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
         // Plain index has no text index to score with.

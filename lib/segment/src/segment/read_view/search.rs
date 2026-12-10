@@ -487,9 +487,6 @@ where
                 "no text statistics were gathered for field {field}",
             ))
         })?;
-        let filter_context = filter
-            .map(|filter| self.payload_index.filter_context(filter))
-            .transpose()?;
         let (cutoff, deleted, shadowed) = self.id_tracker.point_mappings().visible_scan_masks();
         let deleted = context.deleted_points().unwrap_or(deleted);
         let visible = |point_id: PointOffsetType| {
@@ -498,7 +495,12 @@ where
                 && !deleted.get_bit(bit).unwrap_or(false)
                 && !shadowed.get_bit(bit).unwrap_or(false)
         };
-        let accept = Bm25Accept::new(&visible, filter_context.as_ref());
+        let filter_builder = filter
+            .map(|filter| move || self.payload_index.filter_context_for_serial_checks(filter));
+        let mut accept = Bm25Accept::new(&visible, None);
+        if let Some(filter_builder) = &filter_builder {
+            accept = accept.with_filter_builder(filter_builder);
+        }
 
         let internal_result = self
             .payload_index

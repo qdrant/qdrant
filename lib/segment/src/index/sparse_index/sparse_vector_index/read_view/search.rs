@@ -258,7 +258,9 @@ where
 
         match filter {
             Some(filter) => {
-                let filter_context = self.payload_index.filter_context(filter)?;
+                let filter_context = self
+                    .payload_index
+                    .filter_context_for_serial_checks(filter)?;
                 let matches_filter_condition = |idx: PointOffsetType| -> bool {
                     not_deleted_condition(idx) && filter_context.check_infallible(idx)
                 };
