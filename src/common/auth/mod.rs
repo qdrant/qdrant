@@ -522,8 +522,8 @@ mod tests {
     }
 
     #[test]
-    fn jwt_without_access_claim_gets_manage_access_by_default() {
-        let (keys, _dir) = jwt_keys("secret", None);
+    fn jwt_without_access_claim_gets_manage_access_if_not_required() {
+        let (keys, _dir) = jwt_keys("secret", Some(false));
 
         for claims in [json!({}), json!({ "Access": "r" })] {
             let token = sign_jwt(claims, "secret");
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn jwt_with_null_access_claim_is_rejected() {
-        for require_access in [None, Some(true)] {
+        for require_access in [None, Some(true), Some(false)] {
             let (keys, _dir) = jwt_keys("secret", require_access);
             let token = sign_jwt(json!({ "access": null }), "secret");
             assert!(matches!(
@@ -548,7 +548,8 @@ mod tests {
 
     #[test]
     fn jwt_require_access_claim_rejects_tokens_without_it() {
-        let (keys, _dir) = jwt_keys("secret", Some(true));
+        // Enabled by default
+        let (keys, _dir) = jwt_keys("secret", None);
 
         // A missing or wrongly cased `access` claim is rejected
         for claims in [json!({}), json!({ "Access": "r" })] {
