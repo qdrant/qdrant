@@ -111,7 +111,7 @@ fn create_service() -> (StorageReadService<MmapFile>, TempDir, PathBuf) {
         TableOfContent::new(
             &config,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, None, None),
+            ChannelService::new(6333, false, Default::default()),
             0,
             None,
         )

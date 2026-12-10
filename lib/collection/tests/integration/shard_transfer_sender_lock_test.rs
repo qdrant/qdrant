@@ -124,7 +124,7 @@ async fn test_sender_releases_shard_holder(
         .add_service(ShardSnapshotsServer::new(peer));
     let server_task = AbortOnDropHandle::new(tokio::spawn(server.serve_with_incoming(incoming)));
 
-    let channel_service = ChannelService::new(6333, false, None, None);
+    let channel_service = ChannelService::new(6333, false, Default::default());
     channel_service
         .id_to_address
         .write()
