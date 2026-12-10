@@ -68,6 +68,12 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub jwt_rbac: Option<bool>,
 
+    /// Reject JWTs that have no `access` claim.
+    ///
+    /// Disabled by default, a JWT without an `access` claim then gets manage access.
+    #[serde(default)]
+    pub jwt_require_access_claim: Option<bool>,
+
     /// Enforce API key / JWT authentication on the internal (p2p) gRPC API.
     ///
     /// Enabled by default. Peers forward `api_key` (or `alt_api_key` if
@@ -132,6 +138,10 @@ impl ServiceConfig {
 
     pub fn enforce_internal_auth(&self) -> bool {
         self.enforce_internal_auth.unwrap_or(true)
+    }
+
+    pub fn jwt_require_access_claim(&self) -> bool {
+        self.jwt_require_access_claim.unwrap_or(false)
     }
 
     /// Check whether snapshots may be recovered from the given remote (http/https) URL.

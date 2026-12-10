@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub use api::HTTP_HEADER_API_KEY;
 use chrono::Utc;
@@ -8,6 +9,7 @@ use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use common::ambient::AmbientFutureExt;
 use common::reason::reason;
 use itertools::Itertools;
+use parking_lot::Mutex;
 use segment::types::{WithPayloadInterface, WithVector};
 use shard::scroll::ScrollRequestInternal;
 use storage::audit::{AuditEvent, AuditResult, audit_log, is_audit_enabled};
@@ -44,6 +46,9 @@ pub struct AuthKeys {
 
     /// Alternative JWT parser, based on the alt_read_write key
     alt_jwt_parser: Option<JwtParser>,
+
+    /// Reject JWTs without an `access` claim, instead of giving them manage access
+    jwt_require_access_claim: bool,
 
     /// Table of content, needed to do stateful validation of JWT
     toc: Arc<TableOfContent>,
@@ -88,6 +93,29 @@ pub fn log_denied_auth(
             error: Some(error.to_string()),
         });
     }
+}
+
+/// Log that a JWT without an `access` claim got manage access, at most once per 10 minutes.
+fn warn_missing_access_claim(subject: Option<&str>) {
+    const INTERVAL: Duration = Duration::from_secs(10 * 60);
+    static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+
+    {
+        let mut last_warning = LAST_WARNING.lock();
+        if last_warning.is_some_and(|last| last.elapsed() < INTERVAL) {
+            return;
+        }
+        *last_warning = Some(Instant::now());
+    }
+
+    let subject = subject
+        .map(|s| format!(" (subject: {s})"))
+        .unwrap_or_default();
+    log::warn!(
+        "Accepted a JWT without an `access` claim{subject} and gave it manage access. \
+         Add an `access` claim to the token, or set `service.jwt_require_access_claim` \
+         to reject such tokens",
+    );
 }
 
 impl AuthKeys {
@@ -136,6 +164,7 @@ impl AuthKeys {
                     read_only,
                     jwt_parser,
                     alt_jwt_parser,
+                    jwt_require_access_claim: service_config.jwt_require_access_claim(),
                     toc,
                 })
             }
@@ -202,6 +231,19 @@ impl AuthKeys {
                 self.validate_value_exists(&value_exists, routing_token)
                     .await?;
             }
+
+            let access = match access {
+                Some(access) => access,
+                None if self.jwt_require_access_claim => {
+                    return Err(AuthError::Unauthorized(
+                        "JWT has no `access` claim, which this server requires".to_string(),
+                    ));
+                }
+                None => {
+                    warn_missing_access_claim(subject.as_deref());
+                    Access::full("JWT without an `access` claim")
+                }
+            };
 
             return Ok((access, InferenceToken(sub), AuthType::Jwt, subject));
         }
