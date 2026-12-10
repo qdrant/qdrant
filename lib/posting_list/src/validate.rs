@@ -3,7 +3,7 @@ use common::types::PointOffsetType;
 
 use crate::value_handler::{PostingValue, ValueHandler};
 use crate::view::{PostingListComponents, PostingListView};
-use crate::{BitPackerImpl, CHUNK_LEN};
+use crate::{BitPackerImpl, CHUNK_LEN, PostingChunk};
 
 impl<V: PostingValue> PostingListView<'_, V> {
     /// Check that this posting list is well-formed, as reading it relies on it.
@@ -37,19 +37,8 @@ impl<V: PostingValue> PostingListView<'_, V> {
         let mut last_id: Option<PointOffsetType> = None;
 
         for (chunk_index, chunk) in chunks.iter().enumerate() {
-            // Chunk bytes and bit width, as in `decompress_chunk`
-            let start = chunk.offset.get() as usize;
-            let end = chunks
-                .get(chunk_index + 1)
-                .map_or(id_data.len(), |next| next.offset.get() as usize);
-            let data = id_data
-                .get(start..end)
-                .ok_or("chunk offset out of bounds")?;
-            let bits = u8::try_from(data.len() * u8::BITS as usize / CHUNK_LEN)
-                .ok()
-                .filter(|&bits| u32::from(bits) <= u32::BITS)
-                .filter(|&bits| BitPackerImpl::compressed_block_size(bits) == data.len())
-                .ok_or("chunk size is not a valid bit-packed block")?;
+            let (range, bits) = PostingChunk::compressed_ids(chunks, id_data.len(), chunk_index)?;
+            let data = &id_data[range];
 
             let initial_id = chunk.initial_id.get();
             bitpacker.decompress_sorted(initial_id, data, &mut decompressed, bits);

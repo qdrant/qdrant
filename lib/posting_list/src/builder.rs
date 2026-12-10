@@ -84,15 +84,9 @@ impl<V> PostingBuilder<V> {
         let mut id_data = vec![0u8; id_data_size];
         for (chunk_index, chunk_ids) in ids_chunks.iter().enumerate() {
             let chunk = &chunks[chunk_index];
-            let compressed_size = PostingChunk::get_compressed_size(&chunks, &id_data, chunk_index);
-            let chunk_bits = compressed_size * u8::BITS as usize / CHUNK_LEN;
-            bitpacker.compress_sorted(
-                chunk.initial_id.get(),
-                chunk_ids,
-                &mut id_data
-                    [chunk.offset.get() as usize..chunk.offset.get() as usize + compressed_size],
-                chunk_bits as u8,
-            );
+            let (range, bits) = PostingChunk::compressed_ids(&chunks, id_data.len(), chunk_index)
+                .expect("built chunks are valid bit-packed blocks");
+            bitpacker.compress_sorted(chunk.initial_id.get(), chunk_ids, &mut id_data[range], bits);
         }
 
         let last_id = ids.last().copied();

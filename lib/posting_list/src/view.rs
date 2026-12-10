@@ -104,18 +104,15 @@ impl<'a, V: PostingValue> PostingListView<'a, V> {
         decompressed_chunk: &mut [PointOffsetType; CHUNK_LEN],
     ) {
         let chunk = &self.chunks[chunk_index];
-        let compressed_size =
-            PostingChunk::get_compressed_size(self.chunks, self.id_data, chunk_index);
-        let chunk_bits = compressed_size * u8::BITS as usize / CHUNK_LEN;
-
-        let start_offset = chunk.offset.get() as usize;
-        let end_offset = start_offset + compressed_size;
+        let (range, bits) =
+            PostingChunk::compressed_ids(self.chunks, self.id_data.len(), chunk_index)
+                .unwrap_or_else(|reason| panic!("corrupt posting list: {reason}"));
 
         BitPackerImpl::new().decompress_sorted(
             chunk.initial_id.get(),
-            &self.id_data[start_offset..end_offset],
+            &self.id_data[range],
             decompressed_chunk,
-            chunk_bits as u8,
+            bits,
         );
     }
 
