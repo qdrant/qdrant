@@ -275,7 +275,8 @@ class EdgeShard:
         Get the snapshot manifest.
 
         Returns:
-            Snapshot manifest as a JSON-like value.
+            Snapshot manifest as a JSON-like value, shaped as `{"segments": {...}}`. It's the
+            body of `POST .../snapshot/partial/create` on the leader.
         """
         ...
 

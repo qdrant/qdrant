@@ -12,20 +12,23 @@ use segment::types::SeqNumberType;
 use crate::files::segments_path;
 use crate::generations::ShardGenerations;
 
-mod wire;
+#[cfg(test)]
+mod tests;
 
 /// Segment ids and file versions of a shard, plus the generations they belong to.
 ///
-/// Serialized as `{"generations": [...], "segments": {...}}` when the generations are known, and
-/// as a bare map of segments (the format before generations) when they're not. Both formats are
-/// accepted when parsing. See [`wire`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Serialized as `{"generations": [...], "segments": {...}}`, without `generations` when they're
+/// not known. It's also the request body of `POST .../snapshot/partial/create`. The format before
+/// generations, a bare map of segments, isn't accepted: readers and writers of partial snapshots
+/// are expected to run a version with generations.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotManifest {
     /// Visible generations of the shard the manifest was taken from, judged against
     /// [`Self::max_version`].
     ///
-    /// `None` for manifests from older versions, Edge shards, and manifests loaded from a
-    /// snapshot.
+    /// `None` for manifests of Edge shards, and manifests loaded from a snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     generations: Option<ShardGenerations>,
     segments: HashMap<String, SegmentManifest>,
 }

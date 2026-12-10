@@ -179,10 +179,9 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
     assert_http_not_modified(resp)
 
-    # The manifest format before generations, a bare map of segments, is still accepted: older
-    # read replicas and Edge shards send it
+    # The manifest format before generations, a bare map of segments, isn't accepted
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
-    assert_http_not_modified(resp)
+    assert resp.status_code == 400
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered
