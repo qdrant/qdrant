@@ -266,7 +266,7 @@ async fn recover_from_snapshot(
         if !service_config.enable_snapshot_url_recovery
             && matches!(snapshot_recover.location.scheme(), "http" | "https")
         {
-            return Err(StorageError::forbidden(
+            return Err(StorageError::bad_request(
                 "Snapshot recovery from remote URLs is disabled in the configuration",
             ));
         }
@@ -471,7 +471,7 @@ async fn recover_shard_snapshot(
             && let ShardSnapshotLocation::Url(url) = &request.location
             && matches!(url.scheme(), "http" | "https")
         {
-            return Err(StorageError::forbidden(
+            return Err(StorageError::bad_request(
                 "Snapshot recovery from remote URLs is disabled in the configuration",
             ));
         }
@@ -788,7 +788,7 @@ async fn recover_partial_snapshot_from(
     if !service_config.enable_snapshot_url_recovery && matches!(peer_url.scheme(), "http" | "https")
     {
         return helpers::process_response_error(
-            StorageError::forbidden(
+            StorageError::bad_request(
                 "Snapshot recovery from remote URLs is disabled in the configuration",
             ),
             tokio::time::Instant::now(),

@@ -63,8 +63,8 @@ BLOCKED_ERROR_MESSAGE = "Snapshot recovery from remote URLs is disabled"
 
 
 def assert_url_recovery_blocked(response: requests.Response):
-    assert response.status_code == 403, (
-        f"Expected 403 Forbidden, got {response.status_code}: {response.text}"
+    assert response.status_code == 400, (
+        f"Expected 400 Bad Request, got {response.status_code}: {response.text}"
     )
     error = response.json()["status"]["error"]
     assert BLOCKED_ERROR_MESSAGE in error, (
@@ -75,12 +75,12 @@ def assert_url_recovery_blocked(response: requests.Response):
 # Assert that disabling URL-based snapshot recovery through the
 # `QDRANT__SERVICE__ENABLE_SNAPSHOT_URL_RECOVERY=false` environment variable is
 # actually respected by every snapshot recovery endpoint that accepts a remote
-# URL: the service must reject `http`/`https` locations with a `403 Forbidden`
+# URL: the service must reject `http`/`https` locations with a `400 Bad Request`
 # response before attempting any download.
-def test_disable_url_snapshot_recovery(tmp_path: pathlib.Path):
+def test_disable_url_snapshot_recovery(tmp_path: pathlib.Path, subtests):
     assert_project_root()
 
-    peer_urls, _, _ = start_cluster(
+    peer_urls, peer_dirs, _ = start_cluster(
         tmp_path,
         1,
         extra_env={"QDRANT__SERVICE__ENABLE_SNAPSHOT_URL_RECOVERY": "false"},
@@ -88,6 +88,20 @@ def test_disable_url_snapshot_recovery(tmp_path: pathlib.Path):
     peer_url = peer_urls[0]
 
     create_collection(peer_url, collection=COLLECTION_NAME)
+
+    snapshots_url = f"{peer_url}/collections/{COLLECTION_NAME}/snapshots"
+    recover_url = f"{snapshots_url}/recover"
+
+    response = requests.put(recover_url, json={})
+    assert response.status_code == 400, response.text
+    assert "missing field `location`" in response.json()["status"]["error"]
+
+    response = requests.post(snapshots_url)
+    assert_http_ok(response)
+    snapshot_name = response.json()["result"]["name"]
+    snapshot_path = peer_dirs[0] / "snapshots" / COLLECTION_NAME / snapshot_name
+    response = requests.put(recover_url, json={"location": snapshot_path.as_uri()})
+    assert_http_ok(response)
 
     # Arbitrary remote URLs; the service must reject them up front rather than
     # attempting any network request (the `invalid` TLD never resolves).
@@ -100,27 +114,27 @@ def test_disable_url_snapshot_recovery(tmp_path: pathlib.Path):
 
     # Full collection snapshot recovery
     for location in remote_urls:
-        resp = requests.put(
-            f"{peer_url}/collections/{COLLECTION_NAME}/snapshots/recover",
-            json={"location": location},
-        )
-        assert_url_recovery_blocked(resp)
+        with subtests.test("collection recovery", location=location):
+            resp = requests.put(recover_url, json={"location": location})
+            assert_url_recovery_blocked(resp)
 
     # Shard snapshot recovery
     for location in remote_urls:
-        resp = requests.put(
-            f"{peer_url}/collections/{COLLECTION_NAME}/shards/{shard_id}/snapshots/recover",
-            json={"location": location},
-        )
-        assert_url_recovery_blocked(resp)
+        with subtests.test("shard recovery", location=location):
+            resp = requests.put(
+                f"{peer_url}/collections/{COLLECTION_NAME}/shards/{shard_id}/snapshots/recover",
+                json={"location": location},
+            )
+            assert_url_recovery_blocked(resp)
 
     # Partial shard snapshot recovery from a peer URL
     for peer_recover_url in remote_urls:
-        resp = requests.post(
-            f"{peer_url}/collections/{COLLECTION_NAME}/shards/{shard_id}/snapshot/partial/recover_from",
-            json={"peer_url": peer_recover_url},
-        )
-        assert_url_recovery_blocked(resp)
+        with subtests.test("partial shard recovery", location=peer_recover_url):
+            resp = requests.post(
+                f"{peer_url}/collections/{COLLECTION_NAME}/shards/{shard_id}/snapshot/partial/recover_from",
+                json={"peer_url": peer_recover_url},
+            )
+            assert_url_recovery_blocked(resp)
 
 
 def _local_shard(peer_url: str, shard_id: int):
