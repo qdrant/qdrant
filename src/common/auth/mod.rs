@@ -247,14 +247,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::settings::{ServiceConfig, Settings};
+    use crate::settings::Settings;
 
-    /// Service config from the bundled defaults, with the given API keys set.
-    fn config(api_key: Option<&str>, alt: Option<&str>, read_only: Option<&str>) -> ServiceConfig {
-        let mut cfg = Settings::new(None).unwrap().service;
-        cfg.api_key = api_key.map(String::from);
-        cfg.alt_api_key = alt.map(String::from);
-        cfg.read_only_api_key = read_only.map(String::from);
+    /// Settings from the bundled defaults, with the given API keys set.
+    fn config(api_key: Option<&str>, alt: Option<&str>, read_only: Option<&str>) -> Settings {
+        let mut cfg = Settings::new(None).unwrap();
+        cfg.service.api_key = api_key.map(String::from);
+        cfg.service.alt_api_key = alt.map(String::from);
+        cfg.service.read_only_api_key = read_only.map(String::from);
         cfg
     }
 
@@ -269,7 +269,7 @@ mod tests {
         let toc = TableOfContent::new(
             &cfg,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, None, None),
+            ChannelService::new(6333, false, Default::default()),
             0,
             None,
         )
@@ -277,7 +277,7 @@ mod tests {
         (Arc::new(toc), dir)
     }
 
-    fn auth_keys(cfg: &ServiceConfig, toc: Arc<TableOfContent>) -> Option<AuthKeys> {
+    fn auth_keys(cfg: &Settings, toc: Arc<TableOfContent>) -> Option<AuthKeys> {
         ApiKeyStore::init(cfg)
             .unwrap()
             .map(|keys| AuthKeys::new(keys, toc))
@@ -316,7 +316,7 @@ mod tests {
     fn internal_api_accepts_only_read_write_keys() {
         let (toc, _dir) = test_toc();
         let mut cfg = config(Some("rw"), Some("alt"), Some("ro"));
-        cfg.jwt_rbac = Some(true);
+        cfg.service.jwt_rbac = Some(true);
         let keys = auth_keys(&cfg, toc).unwrap();
 
         let header = |value: &'static str| move |name: &str| (name == "api-key").then_some(value);
@@ -353,7 +353,7 @@ mod tests {
         assert!(matches!(auth_type, AuthType::ApiKey));
     }
 
-    fn jwt_parser_count(cfg: &ServiceConfig) -> usize {
+    fn jwt_parser_count(cfg: &Settings) -> usize {
         ApiKeyStore::init(cfg)
             .unwrap()
             .map_or(0, |keys| keys.current().jwt_parsers().len())
@@ -362,21 +362,21 @@ mod tests {
     #[test]
     fn empty_jwt_secret_is_treated_as_unset() {
         let mut cfg = config(Some(""), Some(""), None);
-        cfg.jwt_rbac = Some(true);
+        cfg.service.jwt_rbac = Some(true);
         assert_eq!(jwt_parser_count(&cfg), 0);
     }
 
     #[test]
     fn empty_jwt_secret_does_not_affect_other_key() {
         let mut cfg = config(Some(""), Some("x"), None);
-        cfg.jwt_rbac = Some(true);
+        cfg.service.jwt_rbac = Some(true);
         assert_eq!(jwt_parser_count(&cfg), 1);
     }
 
     #[test]
     fn single_char_jwt_secret_is_used() {
         let mut cfg = config(Some("x"), None, None);
-        cfg.jwt_rbac = Some(true);
+        cfg.service.jwt_rbac = Some(true);
         assert_eq!(jwt_parser_count(&cfg), 1);
     }
 }

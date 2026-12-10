@@ -12,6 +12,7 @@ use std::{cmp, thread};
 use anyhow::{Context as _, anyhow};
 use api::HTTP_HEADER_API_KEY;
 use api::grpc::dynamic_channel_pool::make_grpc_channel;
+use api::grpc::internal_api_key::InternalApiKey;
 use api::grpc::qdrant::raft_client::RaftClient;
 use api::grpc::qdrant::{AllPeers, PeerId as GrpcPeerId, RaftMessage as GrpcRaftMessage};
 use api::grpc::transport_channel_pool::{
@@ -354,7 +355,7 @@ impl Consensus {
                 tls_config.clone(),
                 &runtime,
                 leader_established_in_ms,
-                channel_service.api_key.as_deref(),
+                &channel_service.internal_api_key,
             )
             .context("Failed to initialize Consensus for new Raft state")?;
         } else {
@@ -365,7 +366,7 @@ impl Consensus {
                     p2p_port,
                     &config,
                     tls_config.clone(),
-                    channel_service.api_key.as_deref(),
+                    &channel_service.internal_api_key,
                 ))
                 .context("Failed to recover Consensus from existing Raft state")?;
 
@@ -422,7 +423,7 @@ impl Consensus {
             config.clone(),
             node.store().clone(),
             channel_service.channel_pool,
-            channel_service.api_key,
+            channel_service.internal_api_key,
         );
 
         let consensus = Self {
@@ -450,7 +451,7 @@ impl Consensus {
         tls_config: Option<ClientTlsConfig>,
         runtime: &Handle,
         leader_established_in_ms: u64,
-        api_key: Option<&str>,
+        api_key: &InternalApiKey,
     ) -> anyhow::Result<()> {
         if let Some(bootstrap_peer) = bootstrap_peer {
             log::debug!("Bootstrapping from peer with address: {bootstrap_peer}");
@@ -489,7 +490,7 @@ impl Consensus {
         p2p_port: u16,
         config: &ConsensusConfig,
         tls_config: Option<ClientTlsConfig>,
-        api_key: Option<&str>,
+        api_key: &InternalApiKey,
     ) -> anyhow::Result<AllPeers> {
         // Use dedicated transport channel for bootstrapping because of specific timeout
         let channel = make_grpc_channel(
@@ -508,10 +509,8 @@ impl Consensus {
             port: Some(u32::from(p2p_port)),
             id: this_peer_id,
         });
-        if let Some(key) = api_key
-            && let Ok(val) = key.parse()
-        {
-            request.metadata_mut().insert(HTTP_HEADER_API_KEY, val);
+        if let Some(key) = api_key.peer_key() {
+            request.metadata_mut().insert(HTTP_HEADER_API_KEY, key);
         }
         let all_peers = client
             .add_peer_to_known(request)
@@ -529,7 +528,7 @@ impl Consensus {
         p2p_port: u16,
         config: &ConsensusConfig,
         tls_config: Option<ClientTlsConfig>,
-        api_key: Option<&str>,
+        api_key: &InternalApiKey,
     ) -> anyhow::Result<()> {
         let this_peer_id = state_ref.this_peer_id();
         let mut peer_to_uri = state_ref
@@ -599,7 +598,7 @@ impl Consensus {
         p2p_port: u16,
         config: &ConsensusConfig,
         tls_config: Option<ClientTlsConfig>,
-        api_key: Option<&str>,
+        api_key: &InternalApiKey,
     ) -> anyhow::Result<()> {
         let this_peer_id = state_ref.this_peer_id();
 
@@ -1284,7 +1283,7 @@ struct RaftMessageBroker {
     consensus_config: Arc<ConsensusConfig>,
     consensus_state: ConsensusStateRef,
     transport_channel_pool: Arc<TransportChannelPool>,
-    api_key: Option<String>,
+    api_key: InternalApiKey,
 }
 
 impl RaftMessageBroker {
@@ -1295,7 +1294,7 @@ impl RaftMessageBroker {
         consensus_config: ConsensusConfig,
         consensus_state: ConsensusStateRef,
         transport_channel_pool: Arc<TransportChannelPool>,
-        api_key: Option<String>,
+        api_key: InternalApiKey,
     ) -> Self {
         Self {
             senders: HashMap::new(),
@@ -1464,7 +1463,7 @@ struct RaftMessageSender {
     consensus_config: Arc<ConsensusConfig>,
     consensus_state: ConsensusStateRef,
     transport_channel_pool: Arc<TransportChannelPool>,
-    api_key: Option<String>,
+    api_key: InternalApiKey,
 }
 
 impl RaftMessageSender {
@@ -1649,10 +1648,8 @@ impl RaftMessageSender {
         .context("Failed to create who-is channel")?;
 
         let mut request = tonic::Request::new(GrpcPeerId { id: peer_id });
-        if let Some(ref key) = self.api_key
-            && let Ok(val) = key.parse()
-        {
-            request.metadata_mut().insert(HTTP_HEADER_API_KEY, val);
+        if let Some(key) = self.api_key.peer_key() {
+            request.metadata_mut().insert(HTTP_HEADER_API_KEY, key);
         }
 
         let uri = RaftClient::new(channel)
@@ -1712,8 +1709,7 @@ mod tests {
             ChannelService::new(
                 settings.service.http_port,
                 settings.service.enable_tls,
-                None,
-                None,
+                Default::default(),
             ),
             persistent_state.this_peer_id(),
             Some(operation_sender.clone()),
@@ -1747,8 +1743,7 @@ mod tests {
             ChannelService::new(
                 settings.service.http_port,
                 settings.service.enable_tls,
-                None,
-                None,
+                Default::default(),
             ),
             handle.clone(),
             false,

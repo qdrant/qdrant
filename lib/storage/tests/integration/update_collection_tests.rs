@@ -272,7 +272,7 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
         TableOfContent::new(
             &config,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, None, None),
+            ChannelService::new(6333, false, Default::default()),
             0,
             Some(propose_operation_sender),
         )

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use api::grpc::qdrant::WaitOnConsensusCommitRequest;
 use api::grpc::qdrant::qdrant_internal_client::QdrantInternalClient;
 use api::grpc::transport_channel_pool::{PoolInterceptor, TransportChannelPool};
@@ -28,11 +29,8 @@ pub struct ChannelService {
     /// Indicates whether the TLS is enabled for the public REST API.
     pub rest_tls_enabled: bool,
 
-    /// Instance wide API key if configured, must be used with care.
-    pub api_key: Option<String>,
-
-    /// Alternative API key, works the same as `api_key`. Intended for rolling key updates.
-    pub alt_api_key: Option<String>,
+    /// The API keys this node uses towards its peers, must be used with care.
+    pub internal_api_key: InternalApiKey,
 }
 
 impl ChannelService {
@@ -40,8 +38,7 @@ impl ChannelService {
     pub fn new(
         current_rest_port: u16,
         rest_tls_enabled: bool,
-        api_key: Option<String>,
-        alt_api_key: Option<String>,
+        internal_api_key: InternalApiKey,
     ) -> Self {
         Self {
             id_to_address: Default::default(),
@@ -49,8 +46,7 @@ impl ChannelService {
             channel_pool: Default::default(),
             current_rest_port,
             rest_tls_enabled,
-            api_key,
-            alt_api_key,
+            internal_api_key,
         }
     }
 
@@ -288,8 +284,7 @@ impl Default for ChannelService {
             channel_pool: Default::default(),
             current_rest_port: 6333,
             rest_tls_enabled: false,
-            api_key: None,
-            alt_api_key: None,
+            internal_api_key: InternalApiKey::default(),
         }
     }
 }

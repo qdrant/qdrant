@@ -29,6 +29,7 @@ use ::common::mmap::MULTI_MMAP_SUPPORT_CHECK_RESULT;
 use ::common::mmap::advice::set_global;
 use ::common::reason::reason;
 use ::tonic::transport::Uri;
+use api::grpc::internal_api_key::InternalApiKey;
 use api::grpc::transport_channel_pool::TransportChannelPool;
 use clap::Parser;
 use collection::profiling::interface::init_requests_profile_collector;
@@ -288,27 +289,12 @@ fn init_channel_service(
     settings: &Settings,
     persistent_consensus_state: &Persistent,
     is_distributed_deployment: bool,
+    internal_api_key: InternalApiKey,
 ) -> anyhow::Result<ChannelService> {
-    // Empty API keys are treated as unset (as in `AuthKeys::try_create`), so they
-    // are not attached to outgoing internal requests as empty `api-key` headers.
-    // Peers accept either key, so `alt_api_key` is forwarded when `api_key` is unset.
-    let alt_api_key = settings
-        .service
-        .alt_api_key
-        .clone()
-        .filter(|k| !k.is_empty());
-    let api_key = settings
-        .service
-        .api_key
-        .clone()
-        .filter(|k| !k.is_empty())
-        .or_else(|| alt_api_key.clone());
-
     let mut channel_service = ChannelService::new(
         settings.service.http_port,
         settings.service.enable_tls,
-        api_key.clone(),
-        alt_api_key,
+        internal_api_key.clone(),
     );
 
     if is_distributed_deployment {
@@ -324,7 +310,7 @@ fn init_channel_service(
             connection_timeout,
             settings.cluster.p2p.connection_pool_size,
             tls_config,
-            api_key,
+            internal_api_key,
             Duration::from_millis(settings.cluster.p2p.keepalive_interval_ms),
             Duration::from_millis(settings.cluster.p2p.keepalive_timeout_ms),
         ));
@@ -489,7 +475,7 @@ fn main() -> anyhow::Result<()> {
     settings.validate_and_warn();
 
     // API keys, shared by the REST, gRPC and internal gRPC servers
-    let api_keys = ApiKeyStore::init(&settings.service)?;
+    let api_keys = ApiKeyStore::init(&settings)?;
 
     //
     // Remote indexing
@@ -565,10 +551,15 @@ fn main() -> anyhow::Result<()> {
 
     // Channel service is used to manage connections between peers.
     // It allocates required number of channels and manages proper reconnection handling.
+    let internal_api_key = api_keys
+        .as_ref()
+        .map(|keys| keys.internal_api_key().clone())
+        .unwrap_or_default();
     let channel_service = init_channel_service(
         &settings,
         &persistent_consensus_state,
         is_distributed_deployment,
+        internal_api_key,
     )?;
 
     //
@@ -869,32 +860,4 @@ fn main() -> anyhow::Result<()> {
     drop(toc_arc);
     drop(settings);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_api_keys_are_not_forwarded_on_internal_requests() {
-        let dir = tempfile::tempdir().unwrap();
-        let persistent = Persistent::load_or_init(dir.path(), true, false, None).unwrap();
-        let mut settings = Settings::new(None).unwrap();
-
-        settings.service.api_key = Some(String::new());
-        settings.service.alt_api_key = Some(String::new());
-        let channel_service = init_channel_service(&settings, &persistent, false).unwrap();
-        assert_eq!(channel_service.api_key, None);
-        assert_eq!(channel_service.alt_api_key, None);
-
-        settings.service.api_key = Some("x".to_string());
-        let channel_service = init_channel_service(&settings, &persistent, false).unwrap();
-        assert_eq!(channel_service.api_key.as_deref(), Some("x"));
-        assert_eq!(channel_service.alt_api_key, None);
-
-        settings.service.api_key = Some(String::new());
-        settings.service.alt_api_key = Some("alt".to_string());
-        let channel_service = init_channel_service(&settings, &persistent, false).unwrap();
-        assert_eq!(channel_service.api_key.as_deref(), Some("alt"));
-    }
 }
