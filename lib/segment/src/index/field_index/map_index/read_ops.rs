@@ -8,6 +8,7 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
+use memchr::memmem::Finder;
 
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
@@ -288,14 +289,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     }
 
     /// Condition checker for [`crate::types::Match::Substring`].
-    fn match_substring_checker(
-        &'a self,
-        substring: impl Borrow<N>,
-    ) -> MapConditionChecker<'a, N, Self> {
+    fn match_substring_checker(&'a self, substring: &str) -> MapConditionChecker<'a, N, Self> {
         MapConditionChecker {
             index: self,
 
-            predicate: MapPredicate::Substring(<N as MapIndexKey>::to_owned(substring.borrow())),
+            // Built once per condition, not once per checked value.
+            predicate: MapPredicate::Substring(Box::new(Finder::new(substring).into_owned())),
         }
     }
 
@@ -614,7 +613,8 @@ enum MapPredicate<N: MapIndexKey + ?Sized> {
     Prefix(<N as MapIndexKey>::Owned),
     /// For [`crate::types::Match::Substring`]; meaningful for string keys only
     /// ([`MapIndexKey::contains`] is constant `false` elsewhere).
-    Substring(<N as MapIndexKey>::Owned),
+    /// Boxed: a `Finder` is a few hundred bytes and would bloat every checker.
+    Substring(Box<Finder<'static>>),
     /// For [`crate::types::Match::Any`] and [`crate::types::Match::Except`],
     /// Linear scan version.
     AnyScan {
@@ -668,7 +668,7 @@ impl<'a, N: MapIndexKey + ?Sized + 'a, T> MapConditionChecker<'a, N, T> {
         match &self.predicate {
             MapPredicate::Value(expected) => value == expected.borrow(),
             MapPredicate::Prefix(prefix) => N::starts_with(value, prefix.borrow()),
-            MapPredicate::Substring(substring) => N::contains(value, substring.borrow()),
+            MapPredicate::Substring(finder) => N::contains(value, finder),
             MapPredicate::AnyScan { list, negate } => {
                 list.iter().any(|key| key.borrow() == value) != *negate
             }
