@@ -1,5 +1,4 @@
 use ordered_float::OrderedFloat;
-use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use shard::query::{ShardPrefetch, ShardQueryRequest};
 
 use crate::requests::query::{Prefetch, QueryRequest};
@@ -16,6 +15,7 @@ impl From<QueryRequest> for ShardQueryRequest {
             params,
             with_vector,
             with_payload,
+            with_prefetch_scores,
         } = request;
         ShardQueryRequest {
             prefetches: prefetches.into_iter().map(ShardPrefetch::from).collect(),
@@ -27,7 +27,7 @@ impl From<QueryRequest> for ShardQueryRequest {
             params,
             with_vector,
             with_payload,
-            with_prefetch_scores: WithPrefetchScores::DISABLED,
+            with_prefetch_scores,
         }
     }
 }
