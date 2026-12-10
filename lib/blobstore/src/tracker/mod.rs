@@ -15,7 +15,6 @@ mod tests;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use ahash::{AHashMap, AHashSet};
 use common::generic_consts::{AccessPattern, Random};
@@ -26,7 +25,7 @@ use common::universal_io::{
 };
 use smallvec::SmallVec;
 
-pub(crate) use self::capture::{Exclusivity, PendingCapture};
+pub(crate) use self::capture::PendingCapture;
 pub use self::iter::{Iter, PointerItem};
 pub(crate) use self::journal::Journal;
 use self::journal::Record;
@@ -357,8 +356,8 @@ pub struct Tracker<S> {
     ///
     /// When flushing, these updates get written into the storage and flushed at once.
     pub(super) pending_updates: AHashMap<PointOffset, PointerUpdates>,
-    /// Number of captures of pending updates that are alive, see [`PendingCapture`].
-    live_captures: Arc<AtomicUsize>,
+    /// Held by the capture of pending updates while it is alive, see [`PendingCapture`].
+    live_capture: Arc<()>,
 
     /// The maximum pointer offset in the tracker (updated in memory).
     next_pointer_offset: PointOffset,
@@ -411,9 +410,11 @@ impl<S> Tracker<S> {
 
     /// Capture the pending updates, to write them to storage with [`Tracker::write_pending`].
     ///
-    /// There must be at most one capture alive at once, see [`PendingCapture`].
-    pub(crate) fn capture_pending(&self) -> PendingCapture {
-        PendingCapture::new(self.pending_updates.clone(), &self.live_captures)
+    /// # Errors
+    ///
+    /// If another capture is alive, there must be at most one at once. See [`PendingCapture`].
+    pub(crate) fn capture_pending(&self) -> Result<PendingCapture> {
+        PendingCapture::new(&self.pending_updates, &self.live_capture)
     }
 }
 
@@ -449,7 +450,7 @@ impl<S: UniversalRead> Tracker<S> {
             header,
             storage,
             pending_updates,
-            live_captures: Arc::new(AtomicUsize::new(0)),
+            live_capture: Arc::default(),
             journal: Some(Arc::new(Journal::new(dir))),
         })
     }
@@ -590,7 +591,7 @@ where
             header,
             storage,
             pending_updates,
-            live_captures: Arc::new(AtomicUsize::new(0)),
+            live_capture: Arc::default(),
             next_pointer_offset: 0,
             journal: Some(Arc::new(journal)),
         };
@@ -634,14 +635,8 @@ where
     /// processed.
     ///
     /// Returns the old pointers that were overwritten, so that they can be freed in the bitmask.
-    ///
-    /// # Errors
-    ///
-    /// Refuses to write a capture taken while another one was alive, see [`PendingCapture`].
     #[must_use = "The old pointers need to be freed in the bitmask"]
     pub fn write_pending(&mut self, capture: &PendingCapture) -> Result<Vec<ValuePointer>> {
-        capture.check_exclusive()?;
-
         let mut old_pointers = Vec::new();
 
         for (&point_offset, updates) in capture.updates() {

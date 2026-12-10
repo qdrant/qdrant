@@ -36,7 +36,7 @@ impl TestTracker {
     }
 
     pub fn write_pending_and_flush_internal(&mut self) -> Result<Vec<ValuePointer>> {
-        let capture = self.capture_pending();
+        let capture = self.capture_pending()?;
         let res = self.write_pending(&capture)?;
         self.storage.flusher()()?;
         Ok(res)
@@ -504,28 +504,23 @@ fn test_get_range() {
     );
 }
 
-/// A capture taken while another one is alive is refused, a dropped one is not alive anymore.
+/// A capture can't be taken while another one is alive, written or not, only once it's dropped.
 #[test]
 fn test_overlapping_capture_is_refused() {
     let file = Builder::new().prefix("test-tracker").tempdir().unwrap();
     let mut tracker = TestTracker::new(&MmapFs, file.path(), None).unwrap();
     tracker.set(0, ValuePointer::new(1, 1, 1));
 
-    let first = tracker.capture_pending();
-    let overlapping = tracker.capture_pending();
-    assert_eq!(overlapping.exclusivity(), Exclusivity::Overlapping);
-    assert!(tracker.write_pending(&overlapping).is_err());
-    assert_eq!(tracker.get_raw(0).unwrap(), None);
-    drop(overlapping);
+    let first = tracker.capture_pending().unwrap();
+    assert!(tracker.capture_pending().is_err());
 
-    assert_eq!(first.exclusivity(), Exclusivity::Exclusive);
     assert!(tracker.write_pending(&first).unwrap().is_empty());
     assert_eq!(
         tracker.get_raw(0).unwrap(),
         Some(ValuePointer::new(1, 1, 1))
     );
+    assert!(tracker.capture_pending().is_err());
     drop(first);
 
-    let next = tracker.capture_pending();
-    assert_eq!(next.exclusivity(), Exclusivity::Exclusive);
+    tracker.capture_pending().unwrap();
 }

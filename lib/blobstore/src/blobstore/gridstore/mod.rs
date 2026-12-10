@@ -25,9 +25,7 @@ use crate::Result;
 use crate::blob::Blob;
 use crate::config::{GridstoreConfig, StorageConfig};
 use crate::error::BlobstoreError;
-use crate::tracker::{
-    BlockOffset, Exclusivity, PageId, PendingCapture, PointOffset, Tracker, ValuePointer,
-};
+use crate::tracker::{BlockOffset, PageId, PendingCapture, PointOffset, Tracker, ValuePointer};
 
 /// Read-write storage for values of type `V`, operating in mutable mode.
 ///
@@ -607,16 +605,15 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
     /// Create flusher that durably persists all pending changes when invoked.
     pub(super) fn flusher(&self) -> Flusher {
-        let pending = self.tracker.read().capture_pending();
-        match pending.exclusivity() {
-            Exclusivity::Exclusive => {}
-            // Flushes are serialized, so this is a bug. The flusher refuses to write, see
-            // `PendingCapture`
-            Exclusivity::Overlapping => {
+        let pending = match self.tracker.read().capture_pending() {
+            Ok(pending) => pending,
+            // Flushes are serialized, so this is a bug. Fail the flush, see `PendingCapture`
+            Err(err) => {
                 debug_assert!(false, "overlapping Gridstore flushers");
                 log::error!("Overlapping Gridstore flushers, this flusher will fail");
+                return Box::new(move || Err(err));
             }
-        }
+        };
 
         let pages = Arc::downgrade(&self.pages);
         let tracker = Arc::downgrade(&self.tracker);
@@ -664,13 +661,9 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
         tracker: &Arc<RwLock<Tracker<S>>>,
         pending: &PendingCapture,
     ) -> crate::Result<Vec<ValuePointer>> {
-        // Don't journal an overlapping capture, opening would replay it
-        pending.check_exclusive()?;
-
-        let journal = tracker.read().journal();
-
         // Journal the pointer writes first, so opening can repair a torn write to the tracker.
         // Not holding the tracker lock during the sync
+        let journal = tracker.read().journal();
         if let Some(journal) = &journal {
             journal.append(pending.updates())?;
         }

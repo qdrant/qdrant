@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ahash::AHashMap;
 
@@ -15,69 +14,42 @@ use crate::error::BlobstoreError;
 /// and frees the pointer the earlier one wrote. Written in reverse order, the earlier one reverts
 /// the pointers of the later one.
 ///
-/// We don't handle that, but detect it: a capture taken while another one is alive is not
-/// exclusive, and [`super::Tracker::write_pending`] refuses to write it.
+/// We don't handle that, but detect it: a capture can't be taken while another one is alive.
 #[derive(Debug)]
 pub(crate) struct PendingCapture {
     updates: AHashMap<PointOffset, PointerUpdates>,
-    exclusive: Exclusivity,
-    _guard: LiveCaptureGuard,
-}
-
-/// Whether a capture was taken while no other capture of the same tracker was alive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Exclusivity {
-    Exclusive,
-    Overlapping,
+    /// Counts this capture as alive until it is dropped, whether it was written or not. A flusher
+    /// that fails or is cancelled, or is dropped without running, drops its capture too.
+    _live: Arc<()>,
 }
 
 impl PendingCapture {
-    /// Capture the given updates, `live_captures` counts the captures alive for the tracker.
+    /// Capture the given updates. Every live capture of the tracker holds a clone of `live`.
+    ///
+    /// # Errors
+    ///
+    /// If another capture of the tracker is alive.
     pub(super) fn new(
-        updates: AHashMap<PointOffset, PointerUpdates>,
-        live_captures: &Arc<AtomicUsize>,
-    ) -> Self {
-        let previously_live = live_captures.fetch_add(1, Ordering::AcqRel);
-        let exclusive = if previously_live == 0 {
-            Exclusivity::Exclusive
-        } else {
-            Exclusivity::Overlapping
-        };
-
-        Self {
-            updates,
-            exclusive,
-            _guard: LiveCaptureGuard(Arc::clone(live_captures)),
+        updates: &AHashMap<PointOffset, PointerUpdates>,
+        live: &Arc<()>,
+    ) -> Result<Self> {
+        // Clone before counting, so of two racing captures at most one succeeds. The tracker holds
+        // the other reference
+        let live = Arc::clone(live);
+        if Arc::strong_count(&live) > 2 {
+            return Err(BlobstoreError::service_error(
+                "Gridstore flusher overlaps with another one, refusing to write its pending \
+                 updates to not corrupt values",
+            ));
         }
+
+        Ok(Self {
+            updates: updates.clone(),
+            _live: live,
+        })
     }
 
     pub(crate) fn updates(&self) -> &AHashMap<PointOffset, PointerUpdates> {
         &self.updates
-    }
-
-    pub(crate) fn exclusivity(&self) -> Exclusivity {
-        self.exclusive
-    }
-
-    /// Error if this capture overlaps with another one, it must not be written then.
-    pub(crate) fn check_exclusive(&self) -> Result<()> {
-        match self.exclusive {
-            Exclusivity::Exclusive => Ok(()),
-            Exclusivity::Overlapping => Err(BlobstoreError::service_error(
-                "Gridstore flusher overlaps with another one, refusing to write its pending \
-                 updates to not corrupt values",
-            )),
-        }
-    }
-}
-
-/// Counts a capture as alive until it is dropped, whether it was written or not. A flusher that
-/// fails or is cancelled, or is dropped without running, drops its capture too.
-#[derive(Debug)]
-struct LiveCaptureGuard(Arc<AtomicUsize>);
-
-impl Drop for LiveCaptureGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
