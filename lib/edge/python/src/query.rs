@@ -9,6 +9,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface, StartFrom};
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::json_path::JsonPath;
@@ -75,7 +76,7 @@ impl PyQueryRequest {
         filter: Option<PyFilter>,
         score_threshold: Option<f32>,
         params: Option<PySearchParams>,
-        with_prefetch_scores: Option<bool>,
+        with_prefetch_scores: Option<PyWithPrefetchScores>,
     ) -> Self {
         Self(QueryRequest {
             prefetches: PyPrefetch::peel_vec(prefetches.unwrap_or_default()),
@@ -89,7 +90,9 @@ impl PyQueryRequest {
             filter: filter.map(Filter::from),
             score_threshold,
             params: params.map(SearchParams::from),
-            with_prefetch_scores: with_prefetch_scores.unwrap_or(false),
+            with_prefetch_scores: with_prefetch_scores
+                .map(WithPrefetchScores::from)
+                .unwrap_or(WithPrefetchScores::DISABLED),
         })
     }
 
@@ -139,8 +142,8 @@ impl PyQueryRequest {
     }
 
     #[getter]
-    pub fn with_prefetch_scores(&self) -> bool {
-        self.0.with_prefetch_scores
+    pub fn with_prefetch_scores(&self) -> &PyWithPrefetchScores {
+        PyWithPrefetchScores::wrap_ref(&self.0.with_prefetch_scores)
     }
 
     pub fn __repr__(&self) -> String {

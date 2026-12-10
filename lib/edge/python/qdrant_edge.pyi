@@ -18,6 +18,8 @@ Payload = Dict[str, Any]
 JsonPath = str
 WithPayloadType = Union[bool, List[str], "PayloadSelector"]
 WithVectorType = Union[bool, List[str]]
+# Only a bool for now, more options may be added later
+WithPrefetchScoresType = bool
 ScoringQueryType = Union["Query", "Fusion", "OrderBy", "Formula", "Sample", "Mmr", "TextQuery"]
 ConditionType = Union[
     "FieldCondition",
@@ -1951,7 +1953,7 @@ class QueryRequest:
         filter: Optional["Filter"] = None,
         score_threshold: Optional[float] = None,
         params: Optional["SearchParams"] = None,
-        with_prefetch_scores: Optional[bool] = None,
+        with_prefetch_scores: Optional[WithPrefetchScoresType] = None,
     ) -> None:
         """
         Create a QueryRequest.
@@ -2017,7 +2019,7 @@ class QueryRequest:
         ...
 
     @property
-    def with_prefetch_scores(self) -> bool:
+    def with_prefetch_scores(self) -> WithPrefetchScoresType:
         """Whether to return the score of each point in every prefetch."""
         ...
 

@@ -11,6 +11,7 @@ use segment::data_types::order_by::{
     Direction as SegmentDirection, OrderBy as SegmentOrderBy, StartFrom as SegmentStartFrom,
 };
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores as SegmentWithPrefetchScores;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::{
     Filter as SegmentFilter, SearchParams as SegmentSearchParams, WithPayloadInterface,
@@ -28,7 +29,7 @@ use crate::EdgeShard;
 use crate::error::Result;
 use crate::filter::Filter;
 use crate::ops::formula::Expression;
-use crate::types::{NamedVector, ScoredPoint, WithPayload, WithVector};
+use crate::types::{NamedVector, ScoredPoint, WithPayload, WithPrefetchScores, WithVector};
 
 #[uniffi::export]
 impl EdgeShard {
@@ -836,8 +837,9 @@ pub struct QueryRequest {
     /// Return the score of each point in every prefetch of the request, in
     /// [`ScoredPoint::prefetch`](crate::types::ScoredPoint::prefetch).
     /// Ignored by queries without `prefetches`.
-    #[uniffi(default = false)]
-    pub with_prefetch_scores: bool,
+    /// Default is not to return them.
+    #[uniffi(default = None)]
+    pub with_prefetch_scores: Option<WithPrefetchScores>,
 }
 
 impl TryFrom<QueryRequest> for edge::QueryRequest {
@@ -874,7 +876,9 @@ impl TryFrom<QueryRequest> for edge::QueryRequest {
             filter: filter.map(SegmentFilter::try_from).transpose()?,
             score_threshold,
             params: params.map(SegmentSearchParams::from),
-            with_prefetch_scores,
+            with_prefetch_scores: with_prefetch_scores
+                .map(SegmentWithPrefetchScores::from)
+                .unwrap_or(SegmentWithPrefetchScores::DISABLED),
         })
     }
 }

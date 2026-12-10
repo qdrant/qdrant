@@ -4,6 +4,7 @@ use segment::data_types::order_by::OrderValue as SegmentOrderValue;
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, VectorInternal, VectorStructInternal,
 };
+use segment::data_types::with_prefetch_scores::WithPrefetchScores as SegmentWithPrefetchScores;
 use segment::types::{
     Payload, PayloadSelector, PayloadSelectorExclude, PointIdType,
     PrefetchResult as SegmentPrefetchResult, PrefetchResults as SegmentPrefetchResults,
@@ -401,6 +402,22 @@ impl From<WithVector> for SegmentWithVector {
         match w {
             WithVector::Bool { enable } => SegmentWithVector::Bool(enable),
             WithVector::Names { names } => SegmentWithVector::Selector(names),
+        }
+    }
+}
+
+/// Controls whether query responses include the score of each point in every
+/// prefetch of the request.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum WithPrefetchScores {
+    /// Return the scores of each prefetch (`enable = true`) or not (`enable = false`).
+    Bool { enable: bool },
+}
+
+impl From<WithPrefetchScores> for SegmentWithPrefetchScores {
+    fn from(w: WithPrefetchScores) -> Self {
+        match w {
+            WithPrefetchScores::Bool { enable } => SegmentWithPrefetchScores::Bool(enable),
         }
     }
 }

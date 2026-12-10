@@ -1,5 +1,6 @@
 use common::types::ScoreType;
 use segment::data_types::load_profile::LoadProfile;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, SearchParams, WithPayloadInterface, WithVector};
 use shard::query::ScoringQuery;
 use shard::query::query_enum::QueryEnum;
@@ -32,7 +33,7 @@ pub struct QueryRequest {
     ///
     /// The results mirror the prefetch tree of the request: element `i` belongs to
     /// `prefetches[i]`, at every nesting level. Ignored by queries without prefetches.
-    pub with_prefetch_scores: bool,
+    pub with_prefetch_scores: WithPrefetchScores,
 }
 
 impl QueryRequest {
@@ -47,7 +48,7 @@ impl QueryRequest {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
-            with_prefetch_scores: false,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }
     }
 

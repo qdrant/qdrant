@@ -1,4 +1,5 @@
 pub mod with_payload;
+pub mod with_prefetch_scores;
 pub mod with_vector;
 
 use std::fmt;
@@ -12,6 +13,7 @@ use segment::vector_storage::query::*;
 use shard::query::query_enum::QueryEnum;
 
 pub use self::with_payload::*;
+pub use self::with_prefetch_scores::*;
 pub use self::with_vector::*;
 use crate::repr::*;
 use crate::types::*;

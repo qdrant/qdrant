@@ -4,6 +4,7 @@
 //! to the target struct forces a compile error here.
 
 use common::types::ScoreType;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, SearchParams, WithPayloadInterface, WithVector};
 use shard::query::ScoringQuery;
 
@@ -24,7 +25,7 @@ pub struct QueryRequestBuilder {
     params: Option<SearchParams>,
     with_vector: WithVector,
     with_payload: WithPayloadInterface,
-    with_prefetch_scores: bool,
+    with_prefetch_scores: WithPrefetchScores,
 }
 
 impl QueryRequestBuilder {
@@ -103,8 +104,11 @@ impl QueryRequestBuilder {
 
     /// Return the score of each point in every prefetch, see
     /// [`QueryRequest::with_prefetch_scores`].
-    pub fn with_prefetch_scores(mut self, with_prefetch_scores: bool) -> Self {
-        self.with_prefetch_scores = with_prefetch_scores;
+    pub fn with_prefetch_scores(
+        mut self,
+        with_prefetch_scores: impl Into<WithPrefetchScores>,
+    ) -> Self {
+        self.with_prefetch_scores = with_prefetch_scores.into();
         self
     }
 
