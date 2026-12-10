@@ -78,6 +78,8 @@ const GRPC_ENDPOINT_WHITELIST: &[&str] = &[
     "/qdrant.Points/UpdateBatch",
     "/qdrant.Points/UpdateVectors",
     "/qdrant.Points/Upsert",
+    "/qdrant.Quotas/Get",
+    "/qdrant.Quotas/Update",
 ];
 
 /// For REST requests, only report timings when having this HTTP response status.

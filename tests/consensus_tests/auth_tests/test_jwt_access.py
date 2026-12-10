@@ -427,8 +427,12 @@ ACTION_ACCESS = {
         False, False, True, "PUT /cluster/settings/shared_indexing"
     ),
     ### Quotas ###
-    "get_quotas": EndpointAccess(True, False, True, "GET /quotas", coll_r=False),
-    "update_quotas": EndpointAccess(False, False, True, "PUT /quotas"),
+    "get_quotas": EndpointAccess(
+        True, False, True, "GET /quotas", "qdrant.Quotas/Get", coll_r=False
+    ),
+    "update_quotas": EndpointAccess(
+        False, False, True, "PUT /quotas", "qdrant.Quotas/Update"
+    ),
     ### Points ###
     "get_point": EndpointAccess(
         True,
@@ -1592,7 +1596,11 @@ def test_get_quotas():
 
 def test_update_quotas():
     # Keep quotas disabled, so an authorized call does not affect other tests
-    check_access("update_quotas", rest_request={"enabled": False})
+    check_access(
+        "update_quotas",
+        rest_request={"enabled": False},
+        grpc_request={"config": {"enabled": False}},
+    )
 
 
 def test_get_point():
