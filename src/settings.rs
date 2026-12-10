@@ -74,6 +74,15 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub jwt_require_access_claim: Option<bool>,
 
+    /// Secret that JWTs are signed with, instead of `api_key`.
+    ///
+    /// If neither this nor `alt_jwt_secret` is set, JWTs are signed with `api_key` or
+    /// `alt_api_key`. If either is set, the API keys no longer verify JWTs.
+    pub jwt_secret: Option<String>,
+
+    /// Same as `jwt_secret`, can be used for rolling secret rotation.
+    pub alt_jwt_secret: Option<String>,
+
     /// Enforce API key / JWT authentication on the internal (p2p) gRPC API.
     ///
     /// Enabled by default. Peers forward `api_key` (or `alt_api_key` if
@@ -142,6 +151,47 @@ impl ServiceConfig {
 
     pub fn jwt_require_access_claim(&self) -> bool {
         self.jwt_require_access_claim.unwrap_or(false)
+    }
+
+    /// Secrets that verify JWTs, with the name of their setting.
+    ///
+    /// `jwt_secret` and `alt_jwt_secret`, or `api_key` and `alt_api_key` if neither is set.
+    /// Empty values count as unset.
+    pub fn jwt_secrets(&self) -> [(&'static str, Option<&str>); 2] {
+        fn non_empty(value: &Option<String>) -> Option<&str> {
+            value.as_deref().filter(|v| !v.is_empty())
+        }
+
+        if self.has_separate_jwt_secret() {
+            [
+                ("jwt_secret", non_empty(&self.jwt_secret)),
+                ("alt_jwt_secret", non_empty(&self.alt_jwt_secret)),
+            ]
+        } else {
+            [
+                ("api_key", non_empty(&self.api_key)),
+                ("alt_api_key", non_empty(&self.alt_api_key)),
+            ]
+        }
+    }
+
+    /// Whether `jwt_secret` or `alt_jwt_secret` is set, so JWTs are not signed with the API keys.
+    pub fn has_separate_jwt_secret(&self) -> bool {
+        [&self.jwt_secret, &self.alt_jwt_secret]
+            .into_iter()
+            .any(|secret| secret.as_deref().is_some_and(|s| !s.is_empty()))
+    }
+
+    /// Whether the Web UI hides its JWT generator.
+    ///
+    /// Always hidden with a separate JWT secret: the Web UI signs tokens with the API key it
+    /// is given, so they would not be valid.
+    pub fn hide_jwt_dashboard(&self) -> Option<bool> {
+        if self.has_separate_jwt_secret() {
+            Some(true)
+        } else {
+            self.hide_jwt_dashboard
+        }
     }
 
     /// Check whether snapshots may be recovered from the given remote (http/https) URL.
@@ -604,26 +654,37 @@ impl Settings {
                 .unwrap_or_default()
                 .is_empty();
 
-        let min_length = [
-            self.service.api_key.as_ref(),
-            self.service.alt_api_key.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|key| key.len())
-        .min()
-        .unwrap_or_default();
+        for (name, secret) in [
+            ("jwt_secret", &self.service.jwt_secret),
+            ("alt_jwt_secret", &self.service.alt_jwt_secret),
+        ] {
+            if secret.as_deref().is_some_and(str::is_empty) {
+                log::warn!("Service {name} is set but empty, it is treated as unset");
+            }
+        }
 
-        let any_api_key_is_short = min_length < JWT_RECOMMENDED_SECRET_LENGTH;
+        // Without any API key no authentication is set up, so JWTs are not checked either
+        let auth_is_disabled = all_keys_are_empty
+            && self
+                .service
+                .read_only_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty();
+        let jwt_secrets = self.service.jwt_secrets();
+        let no_jwt_secret = jwt_secrets.iter().all(|(_, secret)| secret.is_none());
+        let short_jwt_secret = jwt_secrets.iter().find(|(_, secret)| {
+            secret.is_some_and(|secret| secret.len() < JWT_RECOMMENDED_SECRET_LENGTH)
+        });
 
-        // Log if JWT RBAC is enabled but no API key is set
         if self.service.jwt_rbac.unwrap_or_default() {
-            if all_keys_are_empty {
+            // Log if JWT RBAC is enabled but no API key or JWT secret is set
+            if auth_is_disabled || no_jwt_secret {
                 log::warn!("JWT RBAC configured but no API key set, JWT RBAC is not enabled")
-            // Log if JWT RAC is enabled, API key is set but smaller than recommended size for JWT secret
-            } else if any_api_key_is_short {
+            // Log if JWT RBAC is enabled, but a JWT secret is smaller than recommended
+            } else if let Some((name, _)) = short_jwt_secret {
                 log::warn!(
-                    "It is highly recommended to use an API key of {JWT_RECOMMENDED_SECRET_LENGTH} bytes when JWT RBAC is enabled",
+                    "It is highly recommended to make `{name}` at least {JWT_RECOMMENDED_SECRET_LENGTH} bytes long when JWT RBAC is enabled",
                 )
             }
         }

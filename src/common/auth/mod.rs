@@ -41,10 +41,11 @@ pub struct AuthKeys {
     /// A key allowing Read operations
     read_only: Option<String>,
 
-    /// A JWT parser, based on the read_write key
+    /// A JWT parser, based on `jwt_secret`, or the read_write key if no JWT secret is set
     jwt_parser: Option<JwtParser>,
 
-    /// Alternative JWT parser, based on the alt_read_write key
+    /// Alternative JWT parser, based on `alt_jwt_secret`, or the alt_read_write key if no JWT
+    /// secret is set
     alt_jwt_parser: Option<JwtParser>,
 
     /// Reject JWTs without an `access` claim, instead of giving them manage access
@@ -121,9 +122,10 @@ fn warn_missing_access_claim(subject: Option<&str>) {
 impl AuthKeys {
     fn get_jwt_parser(service_config: &ServiceConfig) -> (Option<JwtParser>, Option<JwtParser>) {
         if service_config.jwt_rbac.unwrap_or_default() {
+            let [(config_key, secret), (alt_config_key, alt_secret)] = service_config.jwt_secrets();
             (
-                Self::new_jwt_parser(service_config.api_key.as_deref(), "api_key"),
-                Self::new_jwt_parser(service_config.alt_api_key.as_deref(), "alt_api_key"),
+                Self::new_jwt_parser(secret, config_key),
+                Self::new_jwt_parser(alt_secret, alt_config_key),
             )
         } else {
             (None, None)
