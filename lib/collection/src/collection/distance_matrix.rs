@@ -38,7 +38,7 @@ pub struct CollectionSearchMatrixResponse {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MatrixNeighbor {
     /// Offset of the neighbor in `sample_ids`
-    pub offset: usize,
+    pub offset: u32,
     pub score: ScoreType,
 }
 
@@ -86,7 +86,7 @@ impl From<CollectionSearchMatrixResponse> for SearchMatrixOffsetsResponse {
         for (row_offset, neighbors) in nearests.into_iter().enumerate() {
             for MatrixNeighbor { offset, score } in neighbors {
                 offsets_row.push(row_offset as u64);
-                offsets_col.push(offset as u64);
+                offsets_col.push(u64::from(offset));
                 scores.push(score);
             }
         }
@@ -113,7 +113,7 @@ impl From<CollectionSearchMatrixResponse> for SearchMatrixPairsResponse {
             for MatrixNeighbor { offset, score } in neighbors {
                 pairs.push(SearchMatrixPair {
                     a: *a,
-                    b: sample_ids[offset],
+                    b: sample_ids[offset as usize],
                     score,
                 });
             }
@@ -220,11 +220,16 @@ impl Collection {
         // the searches only look within the sample, so there are no more neighbors than this
         let limit_per_sample = limit_per_sample.min(sampled_point_ids.len() - 1);
 
-        let offset_by_id: AHashMap<PointIdType, usize> = sampled_point_ids
+        let offset_by_id: AHashMap<PointIdType, u32> = sampled_point_ids
             .iter()
             .enumerate()
-            .map(|(offset, id)| (*id, offset))
-            .collect();
+            .map(|(offset, id)| {
+                let offset = u32::try_from(offset).map_err(|_| {
+                    CollectionError::bad_request("distance matrix sample is too large")
+                })?;
+                Ok((*id, offset))
+            })
+            .collect::<CollectionResult<_>>()?;
 
         // filter to only include the sampled points in the search
         // use the same filter for all requests to leverage batch search
@@ -297,7 +302,7 @@ impl Collection {
                         CollectionError::service_error("nearest point is not in the sample")
                     })?;
                     // skip the sampled point itself
-                    if offset != row {
+                    if offset as usize != row {
                         neighbors.push(MatrixNeighbor {
                             offset,
                             score: scored_point.score,
@@ -321,7 +326,7 @@ impl Collection {
 mod tests {
     use super::*;
 
-    fn neighbor(offset: usize, score: f32) -> MatrixNeighbor {
+    fn neighbor(offset: u32, score: f32) -> MatrixNeighbor {
         MatrixNeighbor { offset, score }
     }
 
