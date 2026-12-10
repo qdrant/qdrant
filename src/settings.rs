@@ -70,7 +70,7 @@ pub struct ServiceConfig {
 
     /// Reject JWTs that have no `access` claim.
     ///
-    /// Disabled by default, a JWT without an `access` claim then gets manage access.
+    /// Enabled by default. If disabled, a JWT without an `access` claim gets manage access.
     #[serde(default)]
     pub jwt_require_access_claim: Option<bool>,
 
@@ -141,7 +141,7 @@ impl ServiceConfig {
     }
 
     pub fn jwt_require_access_claim(&self) -> bool {
-        self.jwt_require_access_claim.unwrap_or(false)
+        self.jwt_require_access_claim.unwrap_or(true)
     }
 
     /// Check whether snapshots may be recovered from the given remote (http/https) URL.

@@ -113,7 +113,7 @@ fn warn_missing_access_claim(subject: Option<&str>) {
         .unwrap_or_default();
     log::warn!(
         "Accepted a JWT without an `access` claim{subject} and gave it manage access. \
-         Add an `access` claim to the token, or set `service.jwt_require_access_claim` \
+         Add an `access` claim to the token, or enable `service.jwt_require_access_claim` \
          to reject such tokens",
     );
 }
