@@ -533,6 +533,8 @@ impl From<SegmentScoredPoint> for ScoredPoint {
             shard_key: _,
             // Only meaningful inside the shard that searched the segment.
             location: _,
+            // Prefetch results are not exposed in Qdrant Edge yet.
+            prefetch: _,
         } = p;
         ScoredPoint {
             id: PointId::from(id),

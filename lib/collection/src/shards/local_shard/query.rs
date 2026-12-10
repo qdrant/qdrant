@@ -10,8 +10,10 @@ use ordered_float::OrderedFloat;
 use parking_lot::Mutex;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayloadInterface, WithVector};
 use shard::query::planned_query::RescoreStages;
+use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::text::TextSearchRequestInternal;
 use shard::search::CoreSearchRequestBatch;
 
@@ -171,6 +173,7 @@ impl LocalShard {
             merge_plan,
             with_payload,
             with_vector,
+            with_prefetch_scores,
         } = root_plan;
 
         // resolve merging plan
@@ -181,6 +184,7 @@ impl LocalShard {
                 search_runtime_handle,
                 timeout,
                 0,
+                with_prefetch_scores,
             )
             .await?;
 
@@ -196,6 +200,7 @@ impl LocalShard {
         search_runtime_handle: &'a AdaptiveSearchHandle,
         timeout: Duration,
         depth: usize,
+        with_prefetch_scores: WithPrefetchScores,
     ) -> BoxFuture<'a, CollectionResult<Vec<Vec<ScoredPoint>>>> {
         async move {
             let MergePlan {
@@ -206,6 +211,12 @@ impl LocalShard {
             let start_time = std::time::Instant::now();
             let max_len = plan_sources.len();
             let mut sources = Vec::with_capacity(max_len);
+
+            let sources_score: Vec<SourceScore> = if with_prefetch_scores.is_enabled() {
+                plan_sources.iter().map(Source::source_score).collect()
+            } else {
+                Vec::new()
+            };
 
             // We need to preserve the order of the sources for some fusion strategies
             for source in plan_sources {
@@ -227,6 +238,7 @@ impl LocalShard {
                                 search_runtime_handle,
                                 timeout,
                                 depth + 1,
+                                with_prefetch_scores.clone(),
                             )
                             .await?
                             .into_iter();
@@ -245,13 +257,24 @@ impl LocalShard {
                 } = rescore_stages;
 
                 let rescored = if let Some(rescore_params) = shard_level {
-                    let rescored = self
+                    // Record the results of the points in each source before rescoring them
+                    let prefetch_results = with_prefetch_scores
+                        .is_enabled()
+                        .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
+
+                    let mut rescored = self
                         .rescore(sources, rescore_params, search_runtime_handle, timeout)
                         .await?;
+
+                    if let Some(prefetch_results) = prefetch_results {
+                        prefetch_results.attach(&mut rescored);
+                    }
+
                     vec![rescored]
                 } else {
                     // This re-scoring method requires full knowledge of all sources across all shards,
                     // so we just pass the sources up to the collection level.
+                    // Prefetch results of these sources are attached at the collection level too.
                     debug_assert_eq!(depth, 0);
                     sources
                 };

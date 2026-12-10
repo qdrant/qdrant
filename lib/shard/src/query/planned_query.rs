@@ -2,8 +2,10 @@ use common::types::ScoreType;
 use ordered_float::OrderedFloat;
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, SearchParams, WithPayloadInterface, WithVector};
 
+use super::prefetch_results::SourceScore;
 use super::query_enum::QueryEnum;
 use super::scroll::{QueryScrollRequestInternal, ScrollOrder};
 use super::text::TextSearchRequestInternal;
@@ -37,6 +39,8 @@ pub struct RootPlan {
     pub merge_plan: MergePlan,
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
+    /// Attach the results of each prefetch to the returned points
+    pub with_prefetch_scores: WithPrefetchScores,
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,6 +68,27 @@ pub enum Source {
 
     /// A nested prefetch
     Prefetch(Box<MergePlan>),
+}
+
+impl Source {
+    /// Whether the points of this source carry a meaningful score
+    pub fn source_score(&self) -> SourceScore {
+        match self {
+            Source::SearchesIdx(_) | Source::TextsIdx(_) => SourceScore::Scored,
+            Source::ScrollsIdx(_) => SourceScore::Unscored,
+            Source::Prefetch(merge_plan) => match &merge_plan.rescore_stages {
+                Some(RescoreStages {
+                    shard_level: Some(params),
+                    collection_level: _,
+                }) => SourceScore::from_scoring_query(Some(&params.rescore)),
+                Some(RescoreStages {
+                    shard_level: None,
+                    collection_level: _,
+                })
+                | None => SourceScore::Scored,
+            },
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -132,6 +157,7 @@ impl PlannedQuery {
             with_vector,
             with_payload,
             params,
+            with_prefetch_scores,
         } = request;
 
         // Adjust limit so that we have enough results when we cut off the offset at a higher level.
@@ -151,7 +177,9 @@ impl PlannedQuery {
             Some(ScoringQuery::Mmr(mmr)) => with_vector.merge(&WithVector::from(mmr.using.clone())),
         };
 
-        let root_plan = if prefetches.is_empty() {
+        let has_prefetches = !prefetches.is_empty();
+
+        let mut root_plan = if !has_prefetches {
             self.root_plan_without_prefetches(
                 query,
                 filter,
@@ -172,6 +200,13 @@ impl PlannedQuery {
                 params,
                 limit,
             )?
+        };
+
+        // Prefetch results only exist for queries with prefetches
+        root_plan.with_prefetch_scores = if has_prefetches {
+            with_prefetch_scores
+        } else {
+            WithPrefetchScores::DISABLED
         };
 
         self.root_plans.push(root_plan);
@@ -247,6 +282,7 @@ impl PlannedQuery {
             merge_plan,
             with_vector,
             with_payload,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         })
     }
 
@@ -333,6 +369,7 @@ impl PlannedQuery {
             merge_plan,
             with_vector,
             with_payload,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         })
     }
 

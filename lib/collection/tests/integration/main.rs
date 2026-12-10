@@ -10,6 +10,7 @@ mod lookup_test;
 mod missing_shard_dir_test;
 mod multi_vec_test;
 mod pagination_test;
+mod query_prefetch_results_test;
 mod resharding_abort_deferred_points_test;
 mod resharding_abort_transfer_source_test;
 mod resharding_start_search_test;

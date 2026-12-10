@@ -11,6 +11,7 @@ use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::vectors::VectorStructInternal;
 use segment::types::{Order, ScoredPoint, WithPayloadInterface, WithVector};
 use segment::utils::scored_point_ties::ScoredPointTies;
+use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use tokio::time::Instant;
 
 use super::Collection;
@@ -352,7 +353,7 @@ impl Collection {
         timeout: Option<Duration>,
     ) -> CollectionResult<Vec<ScoredPoint>> {
         let ShardQueryRequest {
-            prefetches: _,
+            prefetches,
             query,
             filter: _,
             score_threshold,
@@ -361,11 +362,22 @@ impl Collection {
             params: _,
             with_vector,
             with_payload: _,
+            with_prefetch_scores,
         } = request;
 
         let result = match query.as_ref() {
             Some(ScoringQuery::Fusion(fusion)) => {
                 // If the root query is a Fusion, the returned results correspond to each the prefetches.
+
+                // Record the results of the points in each prefetch before fusing them
+                let prefetch_results = with_prefetch_scores.is_enabled().then(|| {
+                    let sources_score: Vec<_> = prefetches
+                        .iter()
+                        .map(|prefetch| SourceScore::from_scoring_query(prefetch.query.as_ref()))
+                        .collect();
+                    PrefetchResultsCollector::collect(&mut intermediates, &sources_score)
+                });
+
                 let mut fused = match fusion {
                     FusionInternal::Rrf { k, weights } => {
                         let weights_slice = weights
@@ -387,6 +399,11 @@ impl Collection {
                         .into_iter()
                         .take_while(|point| point.score >= score_threshold.0)
                         .collect();
+                }
+                if let Some(prefetch_results) = prefetch_results {
+                    // Only the returned page needs the results
+                    fused.truncate(limit.saturating_add(*offset));
+                    prefetch_results.attach(&mut fused);
                 }
                 fused
             }

@@ -188,6 +188,7 @@ impl Loggable for PointRequestInternal {
 
 #[cfg(test)]
 mod tests {
+    use segment::data_types::with_prefetch_scores::WithPrefetchScores;
     use segment::types::{Condition, Filter, HasIdCondition, WithPayloadInterface, WithVector};
     use serde_json::json;
 
@@ -235,6 +236,7 @@ mod tests {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         };
         let batch = vec![request; MAX_LOGGED_ARRAY_LEN + 100];
 
