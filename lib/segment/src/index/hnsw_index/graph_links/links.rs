@@ -51,16 +51,17 @@ impl GraphLinks {
     pub(in crate::index::hnsw_index) fn open_options(
         residency: GraphLinksResidency,
     ) -> OpenOptions {
-        let populate = match residency {
+        let (populate, advice) = match residency {
+            GraphLinksResidency::Cold => (Populate::No, Advice::Random),
+            GraphLinksResidency::Cached => (Populate::Blocking, Advice::Random),
             // Pin does not populate because we load into heap later
-            GraphLinksResidency::Cold | GraphLinksResidency::Pinned => Populate::No,
-            GraphLinksResidency::Cached => Populate::Blocking,
+            GraphLinksResidency::Pinned => (Populate::No, Advice::Sequential),
         };
         OpenOptions {
             writeable: false,
             need_sequential: false,
             populate,
-            advice: AdviceSetting::Advice(Advice::Random),
+            advice: AdviceSetting::Advice(advice),
         }
     }
 
@@ -69,15 +70,16 @@ impl GraphLinks {
     pub(in crate::index::hnsw_index) fn preopen_options(
         residency: GraphLinksResidency,
     ) -> OpenOptions {
-        let populate = match residency {
-            GraphLinksResidency::Cold => Populate::No,
-            GraphLinksResidency::Cached | GraphLinksResidency::Pinned => Populate::PreferBackground,
+        let (populate, advice) = match residency {
+            GraphLinksResidency::Cold => (Populate::No, Advice::Random),
+            GraphLinksResidency::Cached => (Populate::PreferBackground, Advice::Random),
+            GraphLinksResidency::Pinned => (Populate::PreferBackground, Advice::Sequential),
         };
         OpenOptions {
             writeable: false,
             need_sequential: false,
             populate,
-            advice: AdviceSetting::Advice(Advice::Random),
+            advice: AdviceSetting::Advice(advice),
         }
     }
 
