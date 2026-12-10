@@ -1187,4 +1187,60 @@ mod tests {
         env::set_current_dir(dir.path()).unwrap();
         Some(dir)
     }
+
+    #[test]
+    fn jwt_secrets_fall_back_to_api_keys() {
+        let config = service_config("service: { api_key: key, alt_api_key: alt }", &[]).unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("api_key", Some("key")), ("alt_api_key", Some("alt"))],
+        );
+        assert!(!config.has_separate_jwt_secret());
+        assert_eq!(config.hide_jwt_dashboard(), None);
+
+        // An empty JWT secret counts as unset
+        let config = service_config("service: { api_key: key, jwt_secret: '' }", &[]).unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("api_key", Some("key")), ("alt_api_key", None)],
+        );
+    }
+
+    #[test]
+    fn jwt_secrets_replace_api_keys() {
+        let config = service_config(
+            "service: { api_key: key, alt_api_key: alt, jwt_secret: jwt }",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("jwt_secret", Some("jwt")), ("alt_jwt_secret", None)],
+        );
+
+        // Setting only the alternative secret also replaces the API keys
+        let config = service_config(
+            "service: { api_key: key }",
+            &[("QDRANT__SERVICE__ALT_JWT_SECRET", "alt-jwt")],
+        )
+        .unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("jwt_secret", None), ("alt_jwt_secret", Some("alt-jwt"))],
+        );
+    }
+
+    #[test]
+    fn separate_jwt_secret_hides_jwt_dashboard() {
+        let config = service_config(
+            "service: { api_key: key, jwt_secret: jwt, hide_jwt_dashboard: false }",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(config.hide_jwt_dashboard(), Some(true));
+
+        let config =
+            service_config("service: { api_key: key, hide_jwt_dashboard: false }", &[]).unwrap();
+        assert_eq!(config.hide_jwt_dashboard(), Some(false));
+    }
 }
