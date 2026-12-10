@@ -7,6 +7,7 @@ use segment::data_types::order_by::OrderBy;
 use segment::data_types::vectors::{
     DEFAULT_VECTOR_NAME, NamedQuery, NamedVectorStruct, VectorInternal,
 };
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::index::query_optimization::rescore_formula::parsed_formula::{
     DecayKind, ParsedFormula,
@@ -49,6 +50,7 @@ impl From<rest::schema::SearchRequestInternal> for ShardQueryRequest {
             params,
             with_vector: with_vector.unwrap_or_default(),
             with_payload: with_payload.unwrap_or_default(),
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }
     }
 }
@@ -68,6 +70,7 @@ impl TryFrom<grpc::QueryShardPoints> for ShardQueryRequest {
             offset,
             with_payload,
             with_vectors,
+            with_prefetch_scores,
         } = value;
 
         let request = Self {
@@ -90,6 +93,9 @@ impl TryFrom<grpc::QueryShardPoints> for ShardQueryRequest {
                 .map(WithPayloadInterface::try_from)
                 .transpose()?
                 .unwrap_or(WithPayloadInterface::Bool(true)),
+            with_prefetch_scores: with_prefetch_scores
+                .map(WithPrefetchScores::from)
+                .unwrap_or(WithPrefetchScores::DISABLED),
         };
 
         Ok(request)
@@ -108,6 +114,7 @@ impl From<ShardQueryRequest> for grpc::QueryShardPoints {
             params,
             with_vector,
             with_payload,
+            with_prefetch_scores,
         } = value;
 
         Self {
@@ -126,6 +133,9 @@ impl From<ShardQueryRequest> for grpc::QueryShardPoints {
             offset: offset as u64,
             with_payload: Some(grpc::WithPayloadSelector::from(with_payload)),
             with_vectors: Some(grpc::WithVectorsSelector::from(with_vector)),
+            with_prefetch_scores: with_prefetch_scores
+                .is_enabled()
+                .then(|| grpc::WithPrefetchScoresSelector::from(with_prefetch_scores)),
         }
     }
 }
@@ -1071,6 +1081,7 @@ mod text_grpc_roundtrip_tests {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         };
         let at_root = ShardQueryRequest {
             prefetches: Vec::new(),

@@ -13,6 +13,7 @@ use collection::operations::universal_query::shard_query::{FusionInternal, Sampl
 use ordered_float::OrderedFloat;
 use segment::data_types::order_by::OrderBy;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, MultiDenseVectorInternal, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, PointIdType, SearchParams};
 use segment::vector_storage::query::{
     ContextPair, ContextQuery, DiscoverQuery, FeedbackItem, RecoQuery,
@@ -126,6 +127,7 @@ pub async fn convert_query_points_from_grpc(
         shard_key_selector: _,
         lookup_from,
         timeout: _,
+        with_prefetch_scores,
     } = query;
 
     let mut batch = BatchAccumGrpc::new();
@@ -174,6 +176,9 @@ pub async fn convert_query_points_from_grpc(
                 .transpose()?
                 .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PAYLOAD),
             lookup_from: lookup_from.map(LookupLocation::try_from).transpose()?,
+            with_prefetch_scores: with_prefetch_scores
+                .map(WithPrefetchScores::from)
+                .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH_SCORES),
         },
         usage.unwrap_or_default().into(),
     ))

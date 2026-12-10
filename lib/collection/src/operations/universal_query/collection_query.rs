@@ -6,6 +6,7 @@ use ordered_float::OrderedFloat;
 use segment::data_types::index::{TextIndexParams, TextScoringType};
 use segment::data_types::order_by::OrderBy;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal, VectorRef};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::json_path::JsonPath;
@@ -48,6 +49,8 @@ pub struct CollectionQueryRequest {
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
     pub lookup_from: Option<LookupLocation>,
+    /// Return the results of each point in every prefetch
+    pub with_prefetch_scores: WithPrefetchScores,
 }
 
 impl CollectionQueryRequest {
@@ -60,6 +63,8 @@ impl CollectionQueryRequest {
     pub const DEFAULT_WITH_VECTOR: WithVector = WithVector::Bool(false);
 
     pub const DEFAULT_WITH_PAYLOAD: WithPayloadInterface = WithPayloadInterface::Bool(false);
+
+    pub const DEFAULT_WITH_PREFETCH_SCORES: WithPrefetchScores = WithPrefetchScores::DISABLED;
 }
 
 /// Lightweight representation of a query request to implement the [`RetrieveRequest`] trait.
@@ -799,6 +804,7 @@ impl CollectionQueryRequest {
             params: self.params,
             with_vector: self.with_vector,
             with_payload: self.with_payload,
+            with_prefetch_scores: self.with_prefetch_scores,
         })
     }
 
@@ -1067,6 +1073,7 @@ mod tests {
                 with_vector: CollectionQueryRequest::DEFAULT_WITH_VECTOR,
                 with_payload: CollectionQueryRequest::DEFAULT_WITH_PAYLOAD,
                 lookup_from: None,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             }
         }
 

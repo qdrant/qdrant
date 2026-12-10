@@ -6,6 +6,7 @@ use api::rest::{
     SearchMatrixRequestInternal,
 };
 use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
     Condition, Filter, HasIdCondition, HasVectorCondition, PointIdType, ScoredPoint, VectorNameBuf,
     WithPayloadInterface, WithVector,
@@ -185,6 +186,7 @@ impl Collection {
             params: None,
             with_vector: WithVector::Selector(vec![using.clone()]), // retrieve the vector
             with_payload: Default::default(),
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         };
 
         let mut sampled_points = self
@@ -241,6 +243,7 @@ impl Collection {
                 with_vector: WithVector::Bool(false),
                 with_payload: WithPayloadInterface::Bool(false),
                 lookup_from: None,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             };
 
             queries.push((query_request, shard_selection.clone()));
@@ -301,6 +304,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch: None,
         }
     }
 

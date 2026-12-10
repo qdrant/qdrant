@@ -37,6 +37,7 @@ fn create_scored_point_with_vector(
         shard_key: None,
         order_value: None,
         location: None,
+        prefetch: None,
     }
 }
 
@@ -51,6 +52,7 @@ fn create_scored_point_without_vector(id: PointIdType) -> ScoredPoint {
         shard_key: None,
         order_value: None,
         location: None,
+        prefetch: None,
     }
 }
 
@@ -77,6 +79,7 @@ fn create_scored_point_with_sparse_vector(
         shard_key: None,
         order_value: None,
         location: None,
+        prefetch: None,
     }
 }
 
@@ -102,6 +105,7 @@ fn create_scored_point_with_multi_vector(
         shard_key: None,
         order_value: None,
         location: None,
+        prefetch: None,
     }
 }
 

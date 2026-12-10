@@ -17,3 +17,4 @@ pub mod tiny_map;
 pub mod update_metering;
 pub mod vector_name_config;
 pub mod vectors;
+pub mod with_prefetch_scores;

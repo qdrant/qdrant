@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use ahash::AHashMap;
 use api::rest::{BaseGroupRequest, SearchGroupsRequestInternal, SearchRequestInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::json_path::JsonPath;
 use segment::types::WithVector;
 use shard::grouping::{GroupByDriver, RequestBudget};
@@ -245,6 +246,7 @@ impl From<CollectionQueryGroupsRequest> for GroupRequest {
             with_vector,
             with_payload,
             lookup_from,
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         };
 
         GroupRequest {
@@ -369,6 +371,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch: None,
         }
     }
 
