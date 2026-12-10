@@ -9,7 +9,6 @@ use common::iterator_ext::IteratorExt;
 use common::types::{DeferredBehavior, PointOffsetType, ScoreType, ScoredPointOffset};
 
 use super::StructPayloadIndexReadView;
-use super::filtering::primary_clauses_match_filter;
 use super::materialization::MaterializationHint;
 use crate::common::operation_error::OperationResult;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
@@ -240,7 +239,7 @@ where
 
             if let Some(primary_iterators) = primary_clause_iterators? {
                 let primary_clauses_match_filter =
-                    primary_clauses_match_filter(filter, query_cardinality);
+                    self.primary_clauses_match_filter(filter, query_cardinality)?;
 
                 // Primary clause iterators come from field indexes and don't go through
                 // the mapping, so deferred filtering must be applied to them explicitly.

@@ -6,7 +6,6 @@
 //! reads overlap.
 
 use super::StructPayloadIndexReadView;
-use super::filtering::primary_clauses_match_filter;
 use super::materialization::reads_posting_list;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::{
@@ -79,7 +78,11 @@ where
             .iter()
             .map(|clause| self.primary_clause_reads(clause))
             .fold(0usize, usize::saturating_add);
-        let index_checks = if primary_clauses_match_filter(filter, estimation) {
+        // An index error only leaves the estimate without the shortcut: the read reports it
+        let index_checks = if self
+            .primary_clauses_match_filter(filter, estimation)
+            .unwrap_or(false)
+        {
             0
         } else {
             self.count_primary_candidates(estimation)

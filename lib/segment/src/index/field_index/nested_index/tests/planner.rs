@@ -84,6 +84,36 @@ fn cold_nested_index_prefers_index_over_serial_checks() {
                 let filter_io = filter_io.expect("checks read a cold index");
                 assert_eq!(filter_io.reads_per_check, 1, "{filter_io:?}");
                 assert_eq!(filter_io.prepare_reads, 1, "{filter_io:?}");
+                // The per-element posting list yields exactly the matching points
+                assert_eq!(filter_io.index_checks, 0, "{filter_io:?}");
+
+                // A second element condition makes the posting list candidates only
+                let candidates_filter: Filter = serde_json::from_value(json!({
+                    "must": [{"nested": {
+                        "key": "offers",
+                        "filter": {
+                            "must": [{"key": "shop", "match": {"value": "rare"}}],
+                            "must_not": [{"key": "shop", "match": {"value": "common_0"}}],
+                        },
+                    }}]
+                }))
+                .unwrap();
+                let estimation = view
+                    .payload_index
+                    .estimate_cardinality(&candidates_filter)
+                    .unwrap();
+                let filter_io = view
+                    .payload_index
+                    .filter_io(&candidates_filter, &estimation)
+                    .expect("checks read a cold index");
+                assert_eq!(
+                    filter_io.index_checks,
+                    view.payload_index
+                        .materialization_cost(&estimation)
+                        .unwrap(),
+                    "{filter_io:?}",
+                );
+                assert_ne!(filter_io.index_checks, 0, "{filter_io:?}");
             } else {
                 assert_eq!(filter_io, None);
             }
