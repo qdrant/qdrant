@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::BufReader;
 use std::path::Path;
 
 use fs_err::File;
@@ -42,12 +42,9 @@ pub(super) fn load_segment_state_v3(segment_path: &Path) -> OperationResult<Segm
 
     let path = segment_path.join(SEGMENT_STATE_FILE);
 
-    let mut contents = String::new();
+    let file = File::open(&path)?;
 
-    let mut file = File::open(&path)?;
-    file.read_to_string(&mut contents)?;
-
-    serde_json::from_str::<SegmentStateV3>(&contents)
+    serde_json::from_reader::<_, SegmentStateV3>(BufReader::new(file))
         .map(|state| {
             // Construct V5 version, then convert into current
             let vector_data = VectorDataConfigV5 {
@@ -88,12 +85,9 @@ pub(super) fn load_segment_state_v5(segment_path: &Path) -> OperationResult<Segm
 
     let path = segment_path.join(SEGMENT_STATE_FILE);
 
-    let mut contents = String::new();
+    let file = File::open(&path)?;
 
-    let mut file = File::open(&path)?;
-    file.read_to_string(&mut contents)?;
-
-    serde_json::from_str::<SegmentStateV5>(&contents)
+    serde_json::from_reader::<_, SegmentStateV5>(BufReader::new(file))
         .map(SegmentStateV5::into)
         .map_err(|err| {
             OperationError::service_error(format!(
