@@ -178,6 +178,9 @@ where
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
             Err(err) => return Err(OperationError::from(err)),
         };
+        // Saturate rather than fail: this is only used as an upper bound on `len`. If the file
+        // holds more bits than a `usize` can count (only possible on 32-bit targets), every `len`
+        // fits in it, and `usize::MAX` makes sure a valid `len` is never lowered.
         Ok(usize::try_from(bytes)
             .unwrap_or(usize::MAX)
             .saturating_mul(u8::BITS as usize))
