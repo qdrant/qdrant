@@ -180,8 +180,7 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     assert_http_not_modified(resp)
 
     # The manifest format before generations, a bare map of segments, is still accepted: older
-    # read replicas send it, and newer ones fall back to it when an older write replica rejects
-    # generations
+    # read replicas and Edge shards send it
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
     assert_http_not_modified(resp)
 

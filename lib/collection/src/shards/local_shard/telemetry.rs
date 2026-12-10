@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use common::types::{DetailsLevel, TelemetryDetail};
 use segment::common::operation_time_statistics::OperationDurationStatistics;
-use segment::types::SizeStats;
+use segment::types::{SeqNumberType, SizeStats};
 use segment::vector_storage::common::get_async_scorer;
 use shard::common::stopping_guard::StoppingGuard;
+use shard::generations::ShardGenerationsInfo;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::operations::types::{CollectionError, CollectionResult, OptimizersStatus};
@@ -80,28 +81,19 @@ impl LocalShard {
         let status = self
             .get_optimization_status(timeout.saturating_sub(start.elapsed()))
             .await?;
+        let (size_stats, version) = self
+            .size_stats_and_version(timeout.saturating_sub(start.elapsed()))
+            .await?;
         let SizeStats {
             num_vectors,
             num_vectors_by_name,
             vectors_size_bytes,
             payloads_size_bytes,
             num_points,
-        } = self
-            .get_size_stats(timeout.saturating_sub(start.elapsed()))
-            .await?;
-
-        // Optional, like in cluster info: a lock timeout leaves the generations out instead of
-        // failing the whole shard's telemetry
-        let generations = match self
-            .generations_info(timeout.saturating_sub(start.elapsed()))
-            .await
-        {
-            Ok(generations) => Some(generations),
-            Err(err) => {
-                log::warn!("Failed to read shard generations for telemetry: {err}");
-                None
-            }
-        };
+        } = size_stats;
+        // Judged against the version read together with the size stats, so the segments are only
+        // locked once
+        let generations = ShardGenerationsInfo::new(&self.generations, version);
 
         Ok(LocalShardTelemetry {
             variant_name: None,
@@ -127,7 +119,7 @@ impl LocalShard {
             indexed_only_excluded_vectors: (!index_only_excluded_vectors.is_empty())
                 .then_some(index_only_excluded_vectors),
             update_queue: Some(self.local_update_queue_info().await),
-            generations,
+            generations: Some(generations),
         })
     }
 
@@ -152,6 +144,15 @@ impl LocalShard {
     }
 
     pub async fn get_size_stats(&self, timeout: Duration) -> CollectionResult<SizeStats> {
+        let (size_stats, _version) = self.size_stats_and_version(timeout).await?;
+        Ok(size_stats)
+    }
+
+    /// Size stats of the shard, and its highest segment version, read under the same locks.
+    async fn size_stats_and_version(
+        &self,
+        timeout: Duration,
+    ) -> CollectionResult<(SizeStats, SeqNumberType)> {
         let segments = self.segments.clone();
 
         let stats = tokio::task::spawn_blocking(move || {
@@ -167,11 +168,15 @@ impl LocalShard {
                 mut vectors_size_bytes,
                 mut payloads_size_bytes,
             } = SizeStats::default();
+            let mut version = 0;
 
             for (_, segment) in segments.iter() {
+                let segment = segment.get();
+                let segment = segment.read();
+                version = version.max(segment.version());
                 // `size_info`, not `info`: only size fields are read here, and it
                 // does not materialize the lazily-built payload index bitmaps.
-                let info = segment.get().read().size_info();
+                let info = segment.size_info();
                 num_points += info.num_points;
                 num_vectors += info.num_vectors;
                 vectors_size_bytes += info.vectors_size_bytes;
@@ -183,13 +188,15 @@ impl LocalShard {
                 }
             }
 
-            Ok(SizeStats {
+            let size_stats = SizeStats {
                 num_vectors,
                 num_vectors_by_name,
                 vectors_size_bytes,
                 payloads_size_bytes,
                 num_points,
-            })
+            };
+
+            Ok((size_stats, version))
         });
         AbortOnDropHandle::new(stats).await?
     }

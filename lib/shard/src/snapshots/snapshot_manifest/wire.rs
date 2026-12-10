@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use segment::data_types::manifest::SegmentManifest;
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::SnapshotManifest;
@@ -22,6 +23,9 @@ use crate::generations::ShardGenerations;
 
 #[cfg(test)]
 mod tests;
+
+const GENERATIONS_KEY: &str = "generations";
+const SEGMENTS_KEY: &str = "segments";
 
 impl Serialize for SnapshotManifest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -43,18 +47,33 @@ impl Serialize for SnapshotManifest {
 
 impl<'de> Deserialize<'de> for SnapshotManifest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let manifest = match SnapshotManifestWire::deserialize(deserializer)? {
-            SnapshotManifestWire::WithGenerations(WithGenerations {
+        // The format is picked by its keys, instead of trying both formats, so that an error says
+        // what's wrong in the format the manifest is in. Segment ids are never `generations` or
+        // `segments`.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let is_with_generations = value.as_object().is_some_and(|object| {
+            object.contains_key(GENERATIONS_KEY) || object.contains_key(SEGMENTS_KEY)
+        });
+
+        let manifest = if is_with_generations {
+            let WithGenerations {
                 generations,
                 segments,
-            }) => Self {
+            } = WithGenerations::deserialize(value).map_err(D::Error::custom)?;
+
+            Self {
                 generations,
                 segments,
-            },
-            SnapshotManifestWire::Segments(segments) => Self {
+            }
+        } else {
+            // Format before generations
+            let segments =
+                HashMap::<String, SegmentManifest>::deserialize(value).map_err(D::Error::custom)?;
+
+            Self {
                 generations: None,
                 segments,
-            },
+            }
         };
 
         Ok(manifest)
@@ -65,16 +84,6 @@ impl<'de> Deserialize<'de> for SnapshotManifest {
 struct WithGenerationsRef<'a> {
     generations: &'a ShardGenerations,
     segments: &'a HashMap<String, SegmentManifest>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SnapshotManifestWire {
-    /// Tried first. Segment ids aren't `generations` or `segments`, so a bare map of segments
-    /// never matches, including an empty one, because `segments` is required.
-    WithGenerations(WithGenerations),
-    /// Format before generations
-    Segments(HashMap<String, SegmentManifest>),
 }
 
 #[derive(Deserialize)]

@@ -74,7 +74,7 @@ impl SnapshotGenerations {
             Err(err) => {
                 log::warn!(
                     "Failed to read snapshot generations from {}, \
-                     the recovered shard starts a new generation: {err}",
+                     the recovered shard gets fresh ones when it's loaded: {err}",
                     path.display(),
                 );
             }
