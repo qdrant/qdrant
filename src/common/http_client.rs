@@ -36,7 +36,7 @@ pub enum ServerCertVerification {
 /// Whether outgoing requests follow HTTP redirects.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Redirects {
-    /// Follow redirects to any URL, up to 10 in a row.
+    /// Follow redirects to any URL, with reqwest's default limit.
     Follow,
     /// Don't follow redirects, a redirect response is returned as is.
     ///
