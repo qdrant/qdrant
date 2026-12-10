@@ -10,7 +10,7 @@ use segment::data_types::index::{validate_integer_index_params, validate_text_in
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use super::qdrant as grpc;
-use crate::rest::schema::validate_non_empty_dense;
+use crate::rest::schema::{validate_finite_vector, validate_non_empty_dense};
 
 const TIMESTAMP_MIN_SECONDS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
 const TIMESTAMP_MAX_SECONDS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
@@ -342,6 +342,8 @@ impl Validate for grpc::Vector {
             vector.validate()?;
         }
 
+        validate_finite_vector(data)?;
+
         match (indices, vectors_count) {
             (Some(_), Some(_)) => {
                 let mut errors = ValidationErrors::new();
@@ -365,9 +367,18 @@ impl Validate for grpc::Vector {
 impl Validate for grpc::vector::Vector {
     fn validate(&self) -> Result<(), ValidationErrors> {
         match self {
-            grpc::vector::Vector::Dense(dense) => validate_non_empty_dense(&dense.data),
-            grpc::vector::Vector::Sparse(sparse) => sparse.validate(),
-            grpc::vector::Vector::MultiDense(multi) => multi.validate(),
+            grpc::vector::Vector::Dense(dense) => {
+                validate_non_empty_dense(&dense.data)?;
+                validate_finite_vector(&dense.data)
+            }
+            grpc::vector::Vector::Sparse(sparse) => {
+                sparse.validate()?;
+                validate_finite_vector(&sparse.values)
+            }
+            grpc::vector::Vector::MultiDense(multi) => {
+                multi.validate()?;
+                validate_finite_vector(multi.vectors.iter().flat_map(|vector| &vector.data))
+            }
             grpc::vector::Vector::Document(_document) => Ok(()),
             grpc::vector::Vector::Image(_image) => Ok(()),
             grpc::vector::Vector::Object(_obj) => Ok(()),
@@ -669,10 +680,10 @@ mod tests {
         CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
         DenseVectorCreationConfig, Expression, FeedbackItem, FeedbackStrategy, FieldCondition,
         Formula, GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius,
-        NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints, RelevanceFeedbackInput,
-        SearchParams, SearchPoints, SparseVector, SumExpression, TextIndexParams, UpdateCollection,
-        VectorInput, create_vector_name_request, expression, feedback_strategy,
-        payload_index_params, query, vector, vector_input,
+        MultiDenseVector, NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints,
+        RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector, SumExpression,
+        TextIndexParams, UpdateCollection, Vector, VectorInput, create_vector_name_request,
+        expression, feedback_strategy, payload_index_params, query, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -689,6 +700,50 @@ mod tests {
         // that assumes non-zero length (see qdrant/qdrant#9045, #7967).
         let empty = vector::Vector::Dense(DenseVector { data: vec![] });
         assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn test_vector_rejects_non_finite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let dense = vector::Vector::Dense(DenseVector {
+                data: vec![1.0, bad],
+            });
+            assert!(dense.validate().is_err(), "dense with {bad}");
+
+            let sparse = vector::Vector::Sparse(SparseVector {
+                indices: vec![1, 2],
+                values: vec![1.0, bad],
+            });
+            assert!(sparse.validate().is_err(), "sparse with {bad}");
+
+            let multi = vector::Vector::MultiDense(MultiDenseVector {
+                vectors: vec![
+                    DenseVector {
+                        data: vec![1.0, 2.0],
+                    },
+                    DenseVector {
+                        data: vec![1.0, bad],
+                    },
+                ],
+            });
+            assert!(multi.validate().is_err(), "multi-dense with {bad}");
+
+            // Deprecated layout: values in `data`
+            #[expect(deprecated)]
+            let legacy = Vector {
+                data: vec![1.0, bad],
+                indices: None,
+                vectors_count: None,
+                vector: None,
+            };
+            assert!(legacy.validate().is_err(), "deprecated data with {bad}");
+        }
+
+        // Large finite values are allowed
+        let large = vector::Vector::Dense(DenseVector {
+            data: vec![f32::MAX, f32::MIN],
+        });
+        assert!(large.validate().is_ok());
     }
 
     #[test]

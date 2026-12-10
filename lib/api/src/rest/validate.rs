@@ -4,7 +4,7 @@ use common::validation::validate_multi_vector;
 use segment::index::query_optimization::rescore_formula::parsed_formula::VariableId;
 use validator::{Validate, ValidationError, ValidationErrors};
 
-use super::schema::validate_non_empty_dense;
+use super::schema::{validate_finite_vector, validate_non_empty_dense};
 use super::{
     Batch, BatchVectorStruct, ContextInput, Expression, FormulaQuery, Fusion, NamedVectorStruct,
     PointVectors, Query, QueryInterface, RecommendInput, RelevanceFeedbackInput, Sample,
@@ -165,12 +165,14 @@ impl Validate for BatchVectorStruct {
             BatchVectorStruct::Single(vectors) => {
                 for vector in vectors {
                     validate_non_empty_dense(vector)?;
+                    validate_finite_vector(vector)?;
                 }
                 Ok(())
             }
             BatchVectorStruct::MultiDense(vectors) => {
                 for vector in vectors {
                     validate_multi_vector(vector)?;
+                    validate_finite_vector(vector.iter().flatten())?;
                 }
                 Ok(())
             }
@@ -323,10 +325,41 @@ pub fn validate_relevance_feedback_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rest::VectorStruct;
     use crate::rest::schema::{
         FeedbackItem, FeedbackStrategy, NaiveFeedbackStrategy, NaiveFeedbackStrategyParams,
         RelevanceFeedbackInput,
     };
+
+    #[test]
+    fn test_vectors_reject_non_finite_values() {
+        // A JSON number out of the f32 range is parsed as an infinity
+        let vectors = [
+            "[1.0, 1e39]",
+            "[[1.0, 2.0], [1.0, -1e39]]",
+            r#"{"dense": [1.0, 1e39]}"#,
+            r#"{"sparse": {"indices": [1, 2], "values": [1.0, 1e39]}}"#,
+            r#"{"multi": [[1.0, 2.0], [1.0, 1e39]]}"#,
+        ];
+        for json in vectors {
+            let vector: VectorStruct = serde_json::from_str(json).unwrap();
+            assert!(vector.validate().is_err(), "{json}");
+        }
+
+        let batches = [
+            r#"{"ids": [1, 2], "vectors": [[1.0, 2.0], [1.0, 1e39]]}"#,
+            r#"{"ids": [1], "vectors": [[[1.0, 2.0], [1.0, 1e39]]]}"#,
+            r#"{"ids": [1], "vectors": {"dense": [[1.0, 1e39]]}}"#,
+        ];
+        for json in batches {
+            let batch: Batch = serde_json::from_str(json).unwrap();
+            assert!(batch.validate().is_err(), "{json}");
+        }
+
+        // Large finite values are allowed
+        let vector: VectorStruct = serde_json::from_str("[3.4e38, -3.4e38]").unwrap();
+        assert!(vector.validate().is_ok());
+    }
 
     fn feedback_input_with_len(len: usize) -> RelevanceFeedbackInput {
         RelevanceFeedbackInput {
