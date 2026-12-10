@@ -14,13 +14,13 @@ use common::universal_io::{CachedReadFs, UniversalKind, UniversalRead, Universal
 use common::universal_io::{IoUringFile, IoUringFs};
 use itertools::Itertools as _;
 
-use super::GraphWithVectorsScorers;
 use super::entry_points::{EntryPoint, EntryPoints};
 use super::graph_layers::{GraphLayers, SearchAlgorithm, SearchEntry};
 use super::graph_layers_batched::GraphLayersBatched;
 use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksFormat, GraphLinksResidency};
 use super::hnsw::{LINK_COMPRESSION_CONVERT_EXISTING, graph_residency};
 use super::point_scorer::FilteredScorer;
+use super::{GraphWithVectorsScorers, streaming};
 use crate::common::io_uring::{IoUringFallback, use_io_uring};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::types::{IoBackend, Memory};
@@ -212,8 +212,24 @@ impl<S: UniversalRead> HnswGraph<S> {
             (HnswGraph::Batched(graph), SearchScorers::Regular(scorer)) => {
                 graph.search(top, ef, algorithm, scorer, &entry, batch_size, is_stopped)
             }
-            (HnswGraph::Batched(graph), SearchScorers::WithVectors(scorers)) => graph
-                .search_with_vectors(top, ef, algorithm, *scorers, &entry, batch_size, is_stopped),
+            (HnswGraph::Batched(graph), SearchScorers::WithVectors(scorers)) => {
+                if let SearchEntry::Point(entry_point) = entry
+                    && streaming::is_used_for(S::kind())
+                {
+                    return streaming::search_with_vectors(
+                        graph,
+                        top,
+                        ef,
+                        *scorers,
+                        entry_point,
+                        streaming::WINDOW,
+                        is_stopped,
+                    );
+                }
+                graph.search_with_vectors(
+                    top, ef, algorithm, *scorers, &entry, batch_size, is_stopped,
+                )
+            }
         }
     }
 

@@ -88,6 +88,7 @@ mod tests;
 
 pub use format::{GraphLinksFormat, GraphLinksFormatParam};
 pub use links::{GraphLinks, GraphLinksResidency};
+pub(crate) use links_file::EntryRequest;
 pub use links_file::GraphLinksFile;
 pub use serializer::serialize_graph_links;
 pub use vectors::{GraphLinksVectors, GraphLinksVectorsLayout, StorageGraphLinksVectors};
