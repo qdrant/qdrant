@@ -23,7 +23,7 @@ impl SnapshotManifest {
     /// - Full: the reader shares no history with the source, so the manifest is empty, and the
     ///   source sends everything.
     ///
-    /// A reader whose history is unknown, with an empty visible list of generations,
+    /// A reader whose history is unknown, with an empty visible list,
     /// keeps its manifest as is, like before generations existed. Its sync is only as safe as
     /// the caller's choice of source. The returned [`SyncKind`] is `None` then.
     ///
