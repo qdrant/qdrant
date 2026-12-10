@@ -109,6 +109,24 @@ fn test_parse_rejects_invalid() {
     );
 }
 
+/// Errors say what's wrong in the format the manifest is in
+#[test]
+fn test_parse_error_names_the_problem() {
+    let decreasing = json!({
+        "generations": [
+            { "id": "00000000-0000-0000-0000-00000000000a", "start": 10 },
+            { "id": "00000000-0000-0000-0000-00000000000b", "start": 5 },
+        ],
+        "segments": {},
+    });
+    let err = serde_json::from_value::<SnapshotManifest>(decreasing).unwrap_err();
+    assert!(err.to_string().contains("must not decrease"), "{err}");
+
+    let missing_segments = json!({ "generations": [] });
+    let err = serde_json::from_value::<SnapshotManifest>(missing_segments).unwrap_err();
+    assert!(err.to_string().contains("segments"), "{err}");
+}
+
 /// The format a peer before generations parses: every key must be a segment manifest
 #[test]
 fn test_segments_parse_as_old_format() {

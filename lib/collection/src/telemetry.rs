@@ -834,9 +834,15 @@ mod internal_conversions {
                     },
                 ),
                 update_queue: None, // Not included in grpc
-                generations: generations
-                    .map(ShardGenerationsInfo::try_from)
-                    .transpose()?,
+                // Optional: generations a peer reports but this version doesn't accept are left
+                // out, instead of failing the shard's whole telemetry
+                generations: generations.and_then(|generations| {
+                    ShardGenerationsInfo::try_from(generations)
+                        .inspect_err(|err| {
+                            log::debug!("Ignoring shard generations reported by a peer: {err}");
+                        })
+                        .ok()
+                }),
             })
         }
     }

@@ -52,17 +52,17 @@ fn test_visible() {
 fn test_load_or_start() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
 
-    let started = ShardGenerations::load_or_start(dir.path(), 42).unwrap();
+    let started = ShardGenerations::load_or_start(dir.path(), 42);
     assert!(started.generations().is_empty());
     assert!(generations_path(dir.path()).exists());
 
     // Loads the saved generations, ignoring the version
-    let loaded = ShardGenerations::load_or_start(dir.path(), 100).unwrap();
+    let loaded = ShardGenerations::load_or_start(dir.path(), 100);
     assert_eq!(loaded, started);
 
     let saved = list(&[(A, 0), (B, 100)]);
     saved.save(dir.path()).unwrap();
-    let loaded = ShardGenerations::load_or_start(dir.path(), 100).unwrap();
+    let loaded = ShardGenerations::load_or_start(dir.path(), 100);
     assert_eq!(loaded, saved);
 }
 
@@ -73,12 +73,23 @@ fn test_load_or_start_replaces_unreadable() {
     for content in ["not json", "[]"] {
         fs::write(generations_path(dir.path()), content).unwrap();
 
-        let generations = ShardGenerations::load_or_start(dir.path(), 7).unwrap();
+        let generations = ShardGenerations::load_or_start(dir.path(), 7);
         assert!(generations.generations().is_empty());
 
-        let loaded = ShardGenerations::load_or_start(dir.path(), 8).unwrap();
+        let loaded = ShardGenerations::load_or_start(dir.path(), 8);
         assert_eq!(loaded, generations);
     }
+}
+
+/// A shard whose list can't be saved still loads
+#[test]
+fn test_load_or_start_without_saving() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+    let missing = dir.path().join("missing");
+
+    let generations = ShardGenerations::load_or_start(&missing, 7);
+    assert!(generations.generations().is_empty());
+    assert!(!generations_path(&missing).exists());
 }
 
 #[test]

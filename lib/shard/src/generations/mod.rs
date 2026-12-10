@@ -131,12 +131,15 @@ impl ShardGenerations {
     ///
     /// A shard without the file, or with a file that can't be read, gets an empty list, which is
     /// saved. `version` is the shard's current version.
-    pub fn load_or_start(shard_path: &Path, _version: SeqNumberType) -> std::io::Result<Self> {
+    ///
+    /// Never fails: if the list can't be saved, the shard still loads with it, and the next load
+    /// tries again.
+    pub fn load_or_start(shard_path: &Path, _version: SeqNumberType) -> Self {
         let path = generations_path(shard_path);
 
         if path.exists() {
             match common::fs::read_json::<Self>(&path) {
-                Ok(generations) => return Ok(generations),
+                Ok(generations) => return generations,
                 Err(err) => {
                     log::warn!(
                         "Failed to load shard generations from {}, starting an empty list: {err}",
@@ -147,8 +150,13 @@ impl ShardGenerations {
         }
 
         let generations = Self::default();
-        generations.save(shard_path)?;
-        Ok(generations)
+        if let Err(err) = generations.save(shard_path) {
+            log::warn!(
+                "Failed to save shard generations to {}, the shard loads without saving them: {err}",
+                path.display(),
+            );
+        }
+        generations
     }
 
     /// Saves the generations of the shard at `shard_path`, replacing any existing ones.

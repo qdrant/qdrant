@@ -480,8 +480,9 @@ impl ShardReplicaSet {
 
         match reader.read(timeout).await {
             Ok(info) => Some(info),
+            // Optional, and cluster info is polled often: don't flood the log on lock timeouts
             Err(err) => {
-                log::warn!(
+                log::debug!(
                     "Failed to read generations of local shard {}: {err}",
                     self.shard_id,
                 );
