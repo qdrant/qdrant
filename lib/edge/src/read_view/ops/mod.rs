@@ -6,6 +6,8 @@ mod facet;
 mod grouping;
 mod info;
 mod matrix;
+#[cfg(test)]
+mod prefetch_scores_tests;
 mod query;
 mod retrieve;
 mod scroll;

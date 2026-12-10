@@ -4,8 +4,10 @@ use segment::data_types::order_by::OrderValue as SegmentOrderValue;
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, VectorInternal, VectorStructInternal,
 };
+use segment::data_types::with_prefetch_scores::WithPrefetchScores as SegmentWithPrefetchScores;
 use segment::types::{
     Payload, PayloadSelector, PayloadSelectorExclude, PointIdType,
+    PrefetchResult as SegmentPrefetchResult, PrefetchResults as SegmentPrefetchResults,
     ScoredPoint as SegmentScoredPoint, WithPayloadInterface, WithVector as SegmentWithVector,
 };
 use shard::operations::point_ops::{PointStructPersisted, VectorPersisted, VectorStructPersisted};
@@ -404,6 +406,22 @@ impl From<WithVector> for SegmentWithVector {
     }
 }
 
+/// Controls whether query responses include the score of each point in every
+/// prefetch of the request.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum WithPrefetchScores {
+    /// Return the scores of each prefetch (`enable = true`) or not (`enable = false`).
+    Bool { enable: bool },
+}
+
+impl From<WithPrefetchScores> for SegmentWithPrefetchScores {
+    fn from(w: WithPrefetchScores) -> Self {
+        match w {
+            WithPrefetchScores::Bool { enable } => SegmentWithPrefetchScores::Bool(enable),
+        }
+    }
+}
+
 // ── Point ───────────────────────────────────────────────────────────────────
 
 /// A point to be upserted into a shard.
@@ -517,6 +535,43 @@ pub struct ScoredPoint {
     /// to resume ordered pagination.
     #[uniffi(default = None)]
     pub order_value: Option<OrderValue>,
+    /// The results of this hit in each prefetch of the request, if the query
+    /// set `with_prefetch_scores`; `None` otherwise. Element `i` belongs to
+    /// `prefetches[i]` of the request, and is `None` if the hit did not come
+    /// out of that prefetch.
+    #[uniffi(default = None)]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+/// The result of a [`ScoredPoint`] in a single prefetch of a query.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct PrefetchResult {
+    /// The score the point had in this prefetch, before its parent fused or
+    /// rescored it. `None` if the prefetch does not produce a score (no query,
+    /// `order_by`, `sample`).
+    #[uniffi(default = None)]
+    pub score: Option<f32>,
+    /// The results of this prefetch's own prefetches, in request order.
+    /// `None` if this prefetch has no inner prefetches.
+    #[uniffi(default = None)]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+impl From<SegmentPrefetchResult> for PrefetchResult {
+    fn from(result: SegmentPrefetchResult) -> Self {
+        let SegmentPrefetchResult { score, prefetch } = result;
+        PrefetchResult {
+            score,
+            prefetch: prefetch.map(prefetch_results_from_segment),
+        }
+    }
+}
+
+fn prefetch_results_from_segment(results: SegmentPrefetchResults) -> Vec<Option<PrefetchResult>> {
+    results
+        .into_iter()
+        .map(|result| result.map(PrefetchResult::from))
+        .collect()
 }
 
 impl From<SegmentScoredPoint> for ScoredPoint {
@@ -533,8 +588,7 @@ impl From<SegmentScoredPoint> for ScoredPoint {
             shard_key: _,
             // Only meaningful inside the shard that searched the segment.
             location: _,
-            // Prefetch results are not exposed in Qdrant Edge yet.
-            prefetch: _,
+            prefetch,
         } = p;
         ScoredPoint {
             id: PointId::from(id),
@@ -543,6 +597,7 @@ impl From<SegmentScoredPoint> for ScoredPoint {
             payload: payload.map(|p| payload_to_json(&p)),
             vector: vector.as_ref().map(vector_struct_internal_to_json),
             order_value: order_value.map(OrderValue::from),
+            prefetch: prefetch.map(prefetch_results_from_segment),
         }
     }
 }
