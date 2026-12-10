@@ -756,6 +756,7 @@ fn assert_equal(flat: &Segment, nested: &Segment) {
                         .unwrap();
                     // Ties are in no particular order
                     points.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    assert!(points.iter().tuple_windows().all(|(a, b)| a != b));
                     points
                 };
                 assert_eq!(read(flat), read(nested), "order by {order_by:?}");

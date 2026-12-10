@@ -568,7 +568,7 @@ async fn test_ordered_scroll_api_with_shards(shard_number: u32) {
         payload_map.insert(PRICE_INT_KEY.to_string(), (value as i64).into());
         payload_map.insert(
             MULTI_VALUE_KEY.to_string(),
-            vec![value, value + 20.0].into(),
+            vec![value, value, value + 20.0].into(),
         );
         Some(Payload(payload_map))
     };
@@ -849,6 +849,30 @@ async fn test_ordered_scroll_api_with_shards(shard_number: u32) {
             .values()
             .all(|&x| x == 2),
     );
+
+    // A selective filter reads the matches from the index: a point is listed once per distinct value
+    let result_filtered = collection
+        .scroll_by(
+            ScrollRequestInternal {
+                offset: None,
+                limit: Some(6),
+                filter: Some(Filter::new_must(Condition::HasId(HasIdCondition::from(
+                    AHashSet::from([0, 1, 2].map(PointIdType::from)),
+                )))),
+                with_payload: Some(WithPayloadInterface::Bool(false)),
+                with_vector: false.into(),
+                order_by: Some(OrderByInterface::Key(MULTI_VALUE_KEY.parse().unwrap())),
+            },
+            None,
+            None,
+            &ShardSelectorInternal::All,
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    let ids = result_filtered.points.iter().map(|x| x.id).collect_vec();
+    assert_eq!(ids, [2, 1, 0, 2, 1, 0].map(u64::into));
 }
 
 #[tokio::test(flavor = "multi_thread")]

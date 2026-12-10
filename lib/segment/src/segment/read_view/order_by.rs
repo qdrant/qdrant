@@ -51,28 +51,36 @@ where
                 is_stopped,
                 deferred_behavior,
             )?
-            .map(|internal_id| {
-                let values = numeric_index.get_ordering_values(internal_id)?;
-                Ok((internal_id, values))
+            .filter_map(|internal_id| {
+                let external_id = self.id_tracker.external_id(internal_id)?;
+                let values = numeric_index.get_ordering_values(internal_id);
+                Some(values.map(|values| (external_id, values)))
             });
 
-        points_values.process_results(|points_values| {
-            let values_ids_iterator = points_values
-                .flat_map(|(internal_id, values)| {
-                    // Repeat a point for as many values as it has.
-                    values
-                        // But only those which start from `start_from`.
-                        .filter(|value| match order_by.direction() {
-                            Direction::Asc => value >= &start_from,
-                            Direction::Desc => value <= &start_from,
-                        })
-                        .map(move |ordering_value| (ordering_value, internal_id))
-                })
-                .filter_map(|(value, internal_id)| {
-                    self.id_tracker
-                        .external_id(internal_id)
-                        .map(|external_id| (value, external_id))
-                });
+        points_values.process_results(|mut points_values| {
+            // The distinct values of the current point, not listed yet
+            let mut point_values = Vec::new();
+            let mut point_id = None;
+            let values_ids_iterator = std::iter::from_fn(|| {
+                loop {
+                    if let Some(value) = point_values.pop() {
+                        return Some((value, point_id?));
+                    }
+                    let (external_id, values) = points_values.next()?;
+                    point_id = Some(external_id);
+                    // Repeat a point for as many distinct values as it has.
+                    point_values.extend(
+                        values
+                            // But only those which start from `start_from`.
+                            .filter(|value| match order_by.direction() {
+                                Direction::Asc => value >= &start_from,
+                                Direction::Desc => value <= &start_from,
+                            }),
+                    );
+                    point_values.sort_unstable();
+                    point_values.dedup();
+                }
+            });
 
             match order_by.direction() {
                 Direction::Asc => {
