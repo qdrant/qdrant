@@ -217,6 +217,7 @@ fn check_index<T: Serialize>(
             // Sanity check: `check()` is the same as `expected`
             let checker = index.condition_checker(condition);
             let checker = checker.unwrap().unwrap();
+            assert_cold(&checker, memory == Memory::Cold);
             for (id, &(_, _, _, expected)) in (0u32..).zip(points) {
                 assert_eq!(checker.check(id).unwrap(), expected, "{id}");
             }
@@ -228,8 +229,9 @@ fn check_index<T: Serialize>(
             let index =
                 ReadOnlyFieldIndex::open(&MmapFs, dir, &field, schema, &r#type, n, &deleted, None);
             let index = index.unwrap().unwrap();
-            let checker = index.condition_checker(condition);
-            assert_congruence(&checker.unwrap().unwrap(), n as _, &mut rng);
+            let checker = index.condition_checker(condition).unwrap().unwrap();
+            assert_cold(&checker, memory == Memory::Cold);
+            assert_congruence(&checker, n as _, &mut rng);
 
             // Same files through the disk cache: boxed checkers
             let local = tempfile::tempdir().unwrap();
@@ -249,13 +251,16 @@ fn check_index<T: Serialize>(
                 let index = index.unwrap().unwrap();
                 let checker = index.condition_checker(condition).unwrap().unwrap();
                 // `Pinned` builds a heap index; `Blocking` opens a `Cold` build cached
-                let cold = memory == Memory::Cold && populate.is_none();
-                // full-text with unseen tokens is `Constant`
-                if !matches!(checker, ConditionCheckerEnum::Constant(_)) {
-                    assert_eq!(checker.reads_cold_index(), cold, "{memory:?} {populate:?}");
-                }
+                assert_cold(&checker, memory == Memory::Cold && populate.is_none());
                 assert_congruence(&checker, n, &mut rng);
             }
         }
+    }
+}
+
+fn assert_cold(checker: &ConditionCheckerEnum, cold: bool) {
+    // full-text with unseen tokens is `Constant`
+    if !matches!(checker, ConditionCheckerEnum::Constant(_)) {
+        assert_eq!(checker.reads_cold_index(), cold);
     }
 }
