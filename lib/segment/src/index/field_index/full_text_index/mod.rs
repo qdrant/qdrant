@@ -10,6 +10,7 @@ use crate::data_types::index::TextIndexParams;
 pub mod bm25_embedder;
 pub mod full_text_index_read;
 pub use inverted_index::bm25::{Bm25Accept, Bm25Params, Bm25Query, Bm25Term};
+pub(crate) use inverted_index::on_disk_inverted_index::validate_postings;
 mod immutable_text_index;
 mod inverted_index;
 mod lifecycle;
