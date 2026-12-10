@@ -172,17 +172,16 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     # updates of its own since: it shares the write peer's visible generations
     read_manifest = get_snapshot_manifest(read_peer)
     write_manifest = get_snapshot_manifest(write_peer)
-    assert len(read_manifest["generations"]) == 0
-    assert read_manifest["generations"] == write_manifest["generations"]
+    assert len(read_manifest.get("generations", [])) == 0
+    assert read_manifest.get("generations", []) == write_manifest.get("generations", [])
 
     # Ensure that both replicas are in sync (because of collection snapshot) and new partial snapshots are empty
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
     assert_http_not_modified(resp)
 
-    # The manifest format before generations, a bare map of segments, is still accepted: older
-    # read replicas and Edge shards send it
+    # The manifest format before generations, a bare map of segments, isn't accepted
     resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
-    assert_http_not_modified(resp)
+    assert resp.status_code == 400
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered

@@ -79,8 +79,9 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
     )
     assert response.ok
     manifest = response.json()['result']
-    # The manifest of a local shard carries its visible generations, none yet
-    assert manifest['generations'] == []
+    # The manifest of a local shard carries its visible generations, none yet, and an empty list
+    # is left out
+    assert 'generations' not in manifest
     vector_file_versions = [
         version
         for segment in manifest['segments'].values()
@@ -119,7 +120,7 @@ def get_generations(collection_name, shard_id=0):
         headers=qdrant_host_headers(),
     )
     assert response.ok
-    assert response.json()['result']['generations'] == info['generations']
+    assert response.json()['result'].get('generations', []) == info['generations']
 
     return info
 

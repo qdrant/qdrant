@@ -13,7 +13,7 @@ fn segment_manifest() -> SegmentManifest {
     }
 }
 
-fn manifest(generations: Option<ShardGenerations>) -> SnapshotManifest {
+fn manifest(generations: ShardGenerations) -> SnapshotManifest {
     let mut manifest = SnapshotManifest::default();
     manifest.add(segment_manifest());
     manifest.set_generations(generations);
@@ -35,11 +35,12 @@ fn segments_json() -> serde_json::Value {
     json!({ segment_manifest().segment_id: segment_manifest() })
 }
 
+/// An empty list, as from an Edge shard, is left out
 #[test]
-fn test_without_generations_serializes_as_bare_map() {
-    let manifest = manifest(None);
+fn test_empty_generations_serializes_segments_only() {
+    let manifest = manifest(ShardGenerations::default());
     let json = serde_json::to_value(&manifest).unwrap();
-    assert_eq!(json, segments_json());
+    assert_eq!(json, json!({ "segments": segments_json() }));
 
     let parsed: SnapshotManifest = serde_json::from_value(json).unwrap();
     assert_eq!(parsed, manifest);
@@ -47,7 +48,7 @@ fn test_without_generations_serializes_as_bare_map() {
 
 #[test]
 fn test_with_generations_roundtrip() {
-    let manifest = manifest(Some(generations()));
+    let manifest = manifest(generations());
     let json = serde_json::to_value(&manifest).unwrap();
     assert_eq!(
         json,
@@ -58,33 +59,19 @@ fn test_with_generations_roundtrip() {
     assert_eq!(parsed, manifest);
 }
 
-/// A shard without visible generations still has a known history: none in common with anyone
+/// The format before generations, a bare map of segments, isn't accepted
 #[test]
-fn test_empty_generations_roundtrip() {
-    let manifest = manifest(Some(ShardGenerations::default()));
-    let json = serde_json::to_value(&manifest).unwrap();
-    assert_eq!(json["generations"], json!([]));
-
-    let parsed: SnapshotManifest = serde_json::from_value(json).unwrap();
-    assert_eq!(parsed, manifest);
-}
-
-#[test]
-fn test_parse_old_format() {
-    let parsed: SnapshotManifest = serde_json::from_value(segments_json()).unwrap();
-    assert_eq!(parsed, manifest(None));
+fn test_parse_rejects_old_format() {
+    assert!(serde_json::from_value::<SnapshotManifest>(segments_json()).is_err());
 }
 
 #[test]
 fn test_parse_empty() {
-    let parsed: SnapshotManifest = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(parsed, SnapshotManifest::default());
-
     let parsed: SnapshotManifest = serde_json::from_value(json!({ "segments": {} })).unwrap();
     assert_eq!(parsed, SnapshotManifest::default());
 
     let parsed: SnapshotManifest =
-        serde_json::from_value(json!({ "generations": null, "segments": {} })).unwrap();
+        serde_json::from_value(json!({ "generations": [], "segments": {} })).unwrap();
     assert_eq!(parsed, SnapshotManifest::default());
 }
 
@@ -92,24 +79,29 @@ fn test_parse_empty() {
 fn test_parse_new_format_without_generations() {
     let parsed: SnapshotManifest =
         serde_json::from_value(json!({ "segments": segments_json() })).unwrap();
-    assert_eq!(parsed, manifest(None));
+    assert_eq!(parsed, manifest(ShardGenerations::default()));
 }
 
 #[test]
 fn test_parse_rejects_invalid() {
-    // Not a segment manifest, and not the new format
+    // Segments are required, even when empty
+    assert!(serde_json::from_value::<SnapshotManifest>(json!({})).is_err());
     assert!(serde_json::from_value::<SnapshotManifest>(json!({ "generations": [] })).is_err());
-    assert!(
-        serde_json::from_value::<SnapshotManifest>(json!({
-            "generations": [],
-            "segments": {},
-            "extra": 1,
-        }))
-        .is_err()
-    );
 }
 
-/// Errors say what's wrong in the format the manifest is in
+/// Unknown fields are ignored, so that newer peers can add fields
+#[test]
+fn test_parse_ignores_unknown_fields() {
+    let parsed: SnapshotManifest = serde_json::from_value(json!({
+        "generations": generations_json(),
+        "segments": segments_json(),
+        "extra": 1,
+    }))
+    .unwrap();
+    assert_eq!(parsed, manifest(generations()));
+}
+
+/// Errors name the problem
 #[test]
 fn test_parse_error_names_the_problem() {
     let decreasing = json!({
@@ -127,23 +119,15 @@ fn test_parse_error_names_the_problem() {
     assert!(err.to_string().contains("segments"), "{err}");
 }
 
-/// The format a peer before generations parses: every key must be a segment manifest
-#[test]
-fn test_segments_parse_as_old_format() {
-    let manifest = manifest(Some(generations()));
-    let json = serde_json::to_value(manifest.segments()).unwrap();
-    let old: HashMap<String, SegmentManifest> = serde_json::from_value(json).unwrap();
-    assert_eq!(&old, manifest.segments());
-}
-
 #[test]
 fn test_same_segments_ignores_generations() {
-    assert!(manifest(Some(generations())).same_segments(&manifest(None)));
-    assert_ne!(manifest(Some(generations())), manifest(None));
+    let without_generations = manifest(ShardGenerations::default());
+    assert!(manifest(generations()).same_segments(&without_generations));
+    assert_ne!(manifest(generations()), without_generations);
 }
 
 #[test]
 fn test_max_version() {
     assert_eq!(SnapshotManifest::default().max_version(), 0);
-    assert_eq!(manifest(None).max_version(), 5);
+    assert_eq!(manifest(ShardGenerations::default()).max_version(), 5);
 }

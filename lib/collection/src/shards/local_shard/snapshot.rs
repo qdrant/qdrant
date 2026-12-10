@@ -42,7 +42,7 @@ impl LocalShard {
         let mut manifest = task.await??;
         // Judged against the manifest's own versions, so they describe exactly these files
         let generations = self.generations.visible(manifest.max_version());
-        manifest.set_generations(Some(generations));
+        manifest.set_generations(generations);
         Ok(manifest)
     }
 

@@ -92,6 +92,10 @@ impl ShardGenerations {
         &self.generations
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.generations.is_empty()
+    }
+
     pub fn last(&self) -> Option<&Generation> {
         self.generations.last()
     }
