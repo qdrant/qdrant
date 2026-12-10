@@ -913,6 +913,27 @@ impl LocalShard {
                 newest_clocks.advance_clock(clock_tag);
             }
 
+            // Don't build a payload index that the collection no longer has. Its `CreateIndex`
+            // stays in the WAL until the segments are flushed past it, while dropping the index
+            // in recovery mode only removes it from the collection's payload index schema (the
+            // shard is a dummy there). Replaying it would build the index again, and if that
+            // build does not fit in memory, the node dies on every start.
+            if let Some(field_name) = update.operation.created_field_index()
+                && !self
+                    .payload_index_schema
+                    .read()
+                    .schema
+                    .contains_key(field_name)
+            {
+                log::warn!(
+                    "Recovering shard {}: skipped WAL operation {op_num}: \
+                     payload index on {field_name} is not in the collection schema",
+                    self.path.display(),
+                );
+                bar.inc(1);
+                continue;
+            }
+
             // A historical `CreateVectorName` makes its name valid for every operation that
             // follows it in the WAL; track it before stripping so those references survive.
             if let Some(name) = update.operation.created_vector_name() {
