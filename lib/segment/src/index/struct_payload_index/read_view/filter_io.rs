@@ -52,7 +52,20 @@ where
             return None;
         }
 
-        if estimation.primary_clauses.is_empty() {
+        // `HasVector` clauses aren't read through an index (`query_field` gives none), so the
+        // index path falls back to checking every point, see `iter_filtered_points_first`
+        let has_unreadable_clause =
+            estimation
+                .primary_clauses
+                .iter()
+                .any(|PrimaryClause { condition, exp: _ }| match condition {
+                    PrimaryCondition::HasVector(_) => true,
+                    PrimaryCondition::Condition(_)
+                    | PrimaryCondition::Ids(_)
+                    | PrimaryCondition::Points(_) => false,
+                });
+
+        if estimation.primary_clauses.is_empty() || has_unreadable_clause {
             // A full scan: every point is checked against the filter
             return Some(FilterIo {
                 prepare_reads: 0,

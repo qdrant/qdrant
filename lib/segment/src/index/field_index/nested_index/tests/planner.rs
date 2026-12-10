@@ -96,3 +96,88 @@ fn cold_nested_index_prefers_index_over_serial_checks() {
         });
     }
 }
+
+/// A `HasVector` primary clause isn't read through an index: the index path falls back to
+/// checking every point, so the planner must price it as a full scan, not as the posting
+/// lists of the other primary clauses. With most points matching, a short scroll streams.
+#[test]
+fn cold_has_vector_should_prices_index_path_as_full_scan() {
+    let _scope = ambient::test_guard();
+    let num_points = 400u64;
+    let rare_points = [7u64, 300];
+
+    let dir = Builder::new()
+        .prefix("has_vector_planner")
+        .tempdir()
+        .unwrap();
+    let mut segment = build_simple_segment(&dir.path().join("source"), 2, Distance::Dot).unwrap();
+    for id in 0..num_points {
+        let shop = if rare_points.contains(&id) {
+            "rare".to_string()
+        } else {
+            format!("common_{}", id % 4)
+        };
+        segment
+            .upsert_point(id + 1, id.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        segment
+            .set_full_payload(
+                id + 1,
+                id.into(),
+                &serde_json::from_value(json!({ "shop": shop })).unwrap(),
+            )
+            .unwrap();
+    }
+    segment
+        .create_field_index(
+            num_points + 1,
+            &JsonPath::from_str("shop").unwrap(),
+            Some(&schema(
+                PayloadSchemaType::Keyword,
+                false,
+                Some(Memory::Cold),
+            )),
+        )
+        .unwrap();
+    // Indexes of sealed segments are opened in their configured memory mode
+    let segment = optimize(&segment, &dir.path().join("optimized"));
+
+    let filter: Filter = serde_json::from_value(json!({
+        "should": [
+            {"has_vector": DEFAULT_VECTOR_NAME},
+            {"key": "shop", "match": {"value": "rare"}},
+        ]
+    }))
+    .unwrap();
+
+    let limit = Some(10);
+    let matches = segment
+        .read_filtered(
+            None,
+            limit,
+            Some(&filter),
+            &AtomicBool::new(false),
+            DeferredBehavior::WithDeferred,
+        )
+        .unwrap();
+    assert_eq!(matches.len(), 10);
+
+    segment.with_view(|view| {
+        let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
+        // Both conditions are primary clauses, and together they mean the filter
+        assert_eq!(estimation.primary_clauses.len(), 2, "{estimation:?}");
+
+        let filter_io = view
+            .payload_index
+            .filter_io(&filter, &estimation)
+            .expect("checks read a cold index");
+        let available = view.id_tracker.available_point_count();
+        assert_eq!(filter_io.prepare_reads, 0, "{filter_io:?}");
+        assert_eq!(filter_io.index_checks, available, "{filter_io:?}");
+
+        assert!(
+            !view.should_pre_filter(&filter, &estimation, limit),
+            "a short scroll streams instead of scanning the segment: {estimation:?}",
+        );
+    });
+}
