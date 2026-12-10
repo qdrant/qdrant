@@ -14,6 +14,7 @@ pub struct HttpClient {
     tls_config: Option<TlsConfig>,
     verify_https_client_certificate: bool,
     server_cert_verification: ServerCertVerification,
+    redirects: Redirects,
 }
 
 /// How to verify the server certificate of outgoing HTTPS requests.
@@ -32,10 +33,23 @@ pub enum ServerCertVerification {
     SkipForPeersWithoutCaCert,
 }
 
+/// Whether outgoing requests follow HTTP redirects.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Redirects {
+    /// Follow redirects to any URL, with reqwest's default limit.
+    Follow,
+    /// Don't follow redirects, a redirect response is returned as is.
+    ///
+    /// Use this if the request URL is checked against what is allowed. A redirect is not checked,
+    /// and could point anywhere.
+    Refuse,
+}
+
 impl HttpClient {
     pub fn from_settings(
         settings: &Settings,
         server_cert_verification: ServerCertVerification,
+        redirects: Redirects,
     ) -> Result<Self> {
         let tls_config = if settings.service.enable_tls {
             let Some(tls_config) = settings.tls.clone() else {
@@ -53,6 +67,7 @@ impl HttpClient {
             tls_config,
             verify_https_client_certificate,
             server_cert_verification,
+            redirects,
         };
 
         Ok(http_client)
@@ -76,6 +91,7 @@ impl HttpClient {
             self.tls_config.as_ref(),
             self.verify_https_client_certificate,
             self.server_cert_verification,
+            self.redirects,
         )
     }
 }
@@ -85,8 +101,14 @@ fn https_client(
     tls_config: Option<&TlsConfig>,
     verify_https_client_certificate: bool,
     server_cert_verification: ServerCertVerification,
+    redirects: Redirects,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().user_agent(APP_USER_AGENT.as_str());
+
+    match redirects {
+        Redirects::Follow => {}
+        Redirects::Refuse => builder = builder.redirect(reqwest::redirect::Policy::none()),
+    }
 
     // Configure TLS root certificate and validation
     if let Some(tls_config) = tls_config {
