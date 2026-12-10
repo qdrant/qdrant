@@ -1849,6 +1849,30 @@ fn test_quantization_of_vector_missing_from_all_points(
     }
 }
 
+/// Quantized storage of a vector that no point has must not grow with points × dim.
+#[test]
+fn test_quantized_vector_missing_from_all_points_takes_no_space() {
+    init_logger();
+    let dim = 4096;
+    let num_missing = 1_000;
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let quant_dir = Builder::new().prefix("quant_dir").tempdir().unwrap();
+    let segment = segment_with_missing_vectors(dir.path(), dim, false, num_missing, &[]);
+    let quantized_vectors =
+        quantize_vector1(&segment, &quantization_case("scalar"), quant_dir.path());
+
+    let bytes: u64 = quantized_vectors
+        .files()
+        .iter()
+        .map(|file| fs::metadata(file).unwrap().len())
+        .sum();
+    // Encoding every slot takes dim + 4 bytes per point, about 4 MB here.
+    assert!(
+        bytes < num_missing * dim as u64 / 10,
+        "{bytes} bytes of quantized storage for a vector no point has",
+    );
+}
+
 /// TurboQuant dense raw round-trip: the encoded TQ blob must be ingested
 /// verbatim — byte-identical after `upsert_point_raw` → `retrieve_raw`, with
 /// no dequantize/requantize drift (destination decodes exactly like the
