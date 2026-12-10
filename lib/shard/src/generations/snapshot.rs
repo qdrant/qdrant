@@ -69,7 +69,7 @@ impl SnapshotGenerations {
                 version,
                 generations,
             }) => {
-                ShardGenerations::recovered(Some(&generations), version).save(snapshot_path)?;
+                ShardGenerations::recovered(&generations, version).save(snapshot_path)?;
             }
             Err(err) => {
                 log::warn!(
