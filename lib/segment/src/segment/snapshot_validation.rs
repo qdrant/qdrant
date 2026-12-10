@@ -28,6 +28,17 @@ use crate::types::{PayloadFieldSchema, PayloadSchemaParams, VectorName, VectorSt
 pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<()> {
     let _scope = ambient::unmeasured_guard(reason("Validating a segment restored from a snapshot"));
 
+    // Payload indexes don't depend on the segment state, so validate them whatever its version.
+    // Loading a legacy segment only migrates its state, and opens payload indexes as usual.
+    let payload_index_path = get_payload_index_path(segment_path);
+    let payload_config_path = PayloadConfig::get_config_path(&payload_index_path);
+    // A payload config that fails to load fails loading the segment, leave that to the load
+    if let Ok(Some(payload_config)) = PayloadConfig::load_universal(&MmapFs, &payload_config_path) {
+        for (field, index) in payload_config.indices.iter() {
+            validate_full_text_index(field, &index.schema, &payload_index_path)?;
+        }
+    }
+
     // Legacy segment states predate sparse vectors, see `load_segment`
     if let Some(version) = SegmentVersion::load_universal(&MmapFs, segment_path)?
         && version.major == 0
@@ -40,15 +51,6 @@ pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<
     for (vector_name, sparse_config) in &state.config.sparse_vector_data {
         let index_path = get_vector_index_path(segment_path, vector_name);
         validate_sparse_vector_index(vector_name, &sparse_config.index, &index_path)?;
-    }
-
-    let payload_index_path = get_payload_index_path(segment_path);
-    let payload_config_path = PayloadConfig::get_config_path(&payload_index_path);
-    // A payload config that fails to load fails loading the segment, leave that to the load
-    if let Ok(Some(payload_config)) = PayloadConfig::load_universal(&MmapFs, &payload_config_path) {
-        for (field, index) in payload_config.indices.iter() {
-            validate_full_text_index(field, &index.schema, &payload_index_path)?;
-        }
     }
 
     Ok(())

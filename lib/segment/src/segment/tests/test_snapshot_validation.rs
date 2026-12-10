@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use common::flags::FeatureFlags;
+use common::storage_version::VERSION_FILE;
 use common::types::DeferredBehavior;
 use half::f16;
 use posting_list::CHUNK_LEN;
@@ -32,7 +33,7 @@ use crate::index::payload_config::PayloadIndexType;
 use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
 use crate::json_path::JsonPath;
 use crate::payload_json;
-use crate::segment::Segment;
+use crate::segment::{SEGMENT_STATE_FILE, Segment};
 use crate::segment_constructor::segment_builder::SegmentBuilder;
 use crate::segment_constructor::{
     build_segment, get_payload_index_path, get_vector_index_path, load_segment,
@@ -350,4 +351,56 @@ fn test_restore_validates_full_text_index(
         postings_path.exists(),
         "rebuilt full-text index must be kept"
     );
+}
+
+/// Rewrite the segment as a legacy v0.5 segment, as a snapshot may claim. Loading it only
+/// migrates its state, see `load_segment`, so the rest of the segment stays as is.
+fn downgrade_to_v5(segment_path: &Path) {
+    let state_path = segment_path.join(SEGMENT_STATE_FILE);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs_err::read(&state_path).unwrap()).unwrap();
+    let state_v5 = serde_json::json!({
+        "version": state["version"],
+        "config": {
+            "vector_data": {
+                DEFAULT_VECTOR_NAME: { "size": 1, "distance": "Dot", "on_disk": true },
+            },
+            "index": { "type": "plain", "options": {} },
+            "storage_type": { "type": "mmap" },
+            "payload_storage_type": state["config"]["payload_storage_type"],
+        },
+    });
+    fs_err::write(&state_path, serde_json::to_vec(&state_v5).unwrap()).unwrap();
+    fs_err::write(segment_path.join(VERSION_FILE), "0.5.0").unwrap();
+}
+
+#[rstest]
+fn test_restore_validates_full_text_index_of_legacy_segment(
+    #[values(Corruption::PostingOffset, Corruption::ChunkOffset)] corruption: Corruption,
+) {
+    let _scope = ambient::test_guard();
+    let segments_dir = Builder::new().prefix("segments").tempdir().unwrap();
+    let params = TextIndexParams {
+        memory: Some(Memory::Cold),
+        ..Default::default()
+    };
+    let segment_path = build_text_indexed_segment(segments_dir.path(), params);
+    downgrade_to_v5(&segment_path);
+
+    // A sound index is kept
+    Segment::restore_snapshot_in_place(&segment_path).unwrap();
+    assert!(text_index_path(&segment_path).join("postings.dat").exists());
+
+    corrupt_text_postings(&segment_path, false, corruption);
+
+    // The legacy version doesn't skip validating the full-text index
+    Segment::restore_snapshot_in_place(&segment_path).unwrap();
+    assert!(
+        !text_index_path(&segment_path).exists(),
+        "invalid full-text index of a legacy segment must be removed",
+    );
+
+    // Loading migrates the segment and rebuilds a sound index
+    let segment = load(&segment_path);
+    assert_eq!(read_common(&segment), TEXT_POINTS as usize);
 }
