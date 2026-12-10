@@ -74,7 +74,12 @@ where
             .unwrap_or(default_rescoring);
     if rescore {
         let oversampled_top = get_oversampled_top(quantized_vectors, params, top);
-        if oversampled_top > top && matches!(vector, QueryVector::Nearest(_)) {
+        // Stopping early needs a list long enough to stop in: each extra scoring call is one
+        // more round of reads in sequence, which costs latency when nothing is saved.
+        if top >= ADAPTIVE_RESCORE_MIN_TOP
+            && oversampled_top >= 2 * top
+            && matches!(vector, QueryVector::Nearest(_))
+        {
             return rescore_adaptive::<V, Q>(
                 search_result,
                 point_deleted,
@@ -108,6 +113,8 @@ const ADAPTIVE_RESCORE_WIDTH: f64 = 3.0;
 const ADAPTIVE_RESCORE_MIN_SAMPLES: usize = 8;
 /// Smallest rescoring batch after the first one.
 const ADAPTIVE_RESCORE_MIN_BATCH: usize = 16;
+/// Adaptive rescoring is used only for at least this many results.
+const ADAPTIVE_RESCORE_MIN_TOP: usize = 32;
 
 /// Running statistics of the quantization error (`exact - quantized`) of rescored candidates.
 #[derive(Default, Debug, Clone, Copy)]

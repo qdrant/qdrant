@@ -113,30 +113,35 @@ fn execute_batch_search(
     // `hnsw_ef` must widen the graph beam only, not the number of points returned and read: each
     // segment returns its Poisson share of the limit. Segments whose share turns out too small are
     // searched again without sampling (`search.rs`).
-    let top = if rescoring {
-        sampling_limit(
-            search_params.top,
-            Some(0),
-            segment_points,
-            segment_query_context.available_point_count(),
-        )
-        .min(unsampled_top)
-    } else {
-        unsampled_top
-    };
-
+    let oversampling = search_params
+        .params
+        .and_then(|p| p.quantization)
+        .and_then(|q| q.oversampling)
+        .unwrap_or(1.0)
+        .max(1.0);
     // Rescoring budget of a sampled segment: `2 * oversampling` times its share, never more than
-    // the `oversampling * unsampled_top` it would read without this. The segment rescores
-    // adaptively within it.
+    // the `oversampling * unsampled_top` it would rescore without this. Applied only where it at
+    // least halves that: otherwise the smaller share saves nothing and only risks re-runs.
+    let sampled = rescoring
+        .then(|| {
+            let share = sampling_limit(
+                search_params.top,
+                Some(0),
+                segment_points,
+                segment_query_context.available_point_count(),
+            )
+            .min(unsampled_top);
+            (share, rescore_budget(share, unsampled_top, oversampling))
+        })
+        .filter(|&(_, budget)| {
+            budget as f64 * MIN_RESCORE_SAVING <= oversampling * unsampled_top as f64
+        });
+    let top = sampled.map_or(unsampled_top, |(share, _)| share);
+
     let budget_params;
-    let params = if rescoring && top < unsampled_top {
-        let oversampling = search_params
-            .params
-            .and_then(|p| p.quantization)
-            .and_then(|q| q.oversampling)
-            .unwrap_or(1.0)
-            .max(1.0);
-        let budget = rescore_budget(top, unsampled_top, oversampling);
+    let params = if let Some((_, budget)) = sampled
+        && top < unsampled_top
+    {
         let mut params = search_params.params.cloned().unwrap_or_default();
         let quantization = params.quantization.unwrap_or_default();
         params.quantization = Some(QuantizationSearchParams {
@@ -172,6 +177,8 @@ fn execute_batch_search(
 
 /// Rescoring budget of a sampled segment, in multiples of `oversampling * share`.
 const SAMPLED_RESCORE_FACTOR: f64 = 2.0;
+/// The sampled budget is used only if it is at most this fraction of the unsampled one (1/2).
+const MIN_RESCORE_SAVING: f64 = 2.0;
 
 /// Rescoring budget of a segment that returns `share` points instead of `unsampled_top`:
 /// `2 * oversampling * share`, at most the `oversampling * unsampled_top` it would rescore
