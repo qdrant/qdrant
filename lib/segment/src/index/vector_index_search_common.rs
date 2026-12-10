@@ -103,7 +103,7 @@ where
 
 /// Margin, in standard deviations of the measured quantization error, that an unread candidate's
 /// estimated exact score must clear to be read.
-const ADAPTIVE_RESCORE_WIDTH: f64 = 2.0;
+const ADAPTIVE_RESCORE_WIDTH: f64 = 3.0;
 /// Quantization errors measured before the margin is trusted.
 const ADAPTIVE_RESCORE_MIN_SAMPLES: usize = 8;
 /// Smallest rescoring batch after the first one.
@@ -115,17 +115,22 @@ pub(crate) struct ResidualStats {
     n: usize,
     sum: f64,
     sum_sq: f64,
+    max: f64,
 }
 
 impl ResidualStats {
     pub(crate) fn add(&mut self, exact: ScoreType, quantized: ScoreType) {
         let r = f64::from(exact) - f64::from(quantized);
+        if self.n == 0 || r > self.max {
+            self.max = r;
+        }
         self.n += 1;
         self.sum += r;
         self.sum_sq += r * r;
     }
 
-    /// Upper estimate of `exact - quantized` for an unread candidate, once enough errors are known.
+    /// Upper estimate of `exact - quantized` for an unread candidate, once enough errors are known:
+    /// the larger of `mean + width * std` and the largest error seen so far.
     pub(crate) fn margin(&self, width: f64) -> Option<f64> {
         if self.n < ADAPTIVE_RESCORE_MIN_SAMPLES {
             return None;
@@ -133,7 +138,7 @@ impl ResidualStats {
         let n = self.n as f64;
         let mean = self.sum / n;
         let var = (self.sum_sq / n - mean * mean).max(0.0);
-        Some(mean + width * var.sqrt())
+        Some((mean + width * var.sqrt()).max(self.max))
     }
 }
 
@@ -246,6 +251,12 @@ mod adaptive_rescore_tests {
         }
         let margin = stats.margin(2.0).unwrap();
         assert!((margin - 0.2).abs() < 1e-6, "{margin}");
+        // never below the largest error seen
+        let mut skewed = ResidualStats::default();
+        for i in 0..100 {
+            skewed.add(if i == 0 { 2.0 } else { 1.0 }, 1.0);
+        }
+        assert!((skewed.margin(3.0).unwrap() - 1.0).abs() < 1e-6);
         // 0.75 + 0.2 < 1.0: cannot reach the bar
         assert!(can_stop_rescoring(0.75, Some(1.0), &stats, 2.0));
         // 0.85 + 0.2 >= 1.0: might
