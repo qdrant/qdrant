@@ -1456,6 +1456,7 @@ dependencies = [
  "io-uring",
  "itertools 0.15.0",
  "log",
+ "memchr",
  "memmap2",
  "nix 0.32.0",
  "num-traits",
