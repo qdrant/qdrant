@@ -198,3 +198,90 @@ def test_payload_io_read_is_within_limit(tmp_path: pathlib.Path, test_item):
     payload_io_read = res.json().get('usage', {}).get('hardware', {}).get('payload_io_read')
     assert payload_io_read is not None, "payload_io_read is not found in usage.hardware"
     assert payload_io_read < 300, f"payload_io_read={payload_io_read} is not within limit"
+
+
+def test_fusion_reads_payload_only_for_final_page(tmp_path: pathlib.Path):
+    assert_project_root()
+    peer_api_uris, peer_dirs, bootstrap_uri = start_cluster(
+        tmp_path,
+        N_PEERS,
+        extra_env={"QDRANT__SERVICE__HARDWARE_REPORTING": "true"},
+    )
+    create_collection(
+        peer_api_uris[0],
+        shard_number=N_SHARDS,
+        on_disk_payload=True,
+        sparse_vectors=False,
+    )
+    wait_collection_exists_and_active_on_all_peers(
+        collection_name="test_collection", peer_api_uris=peer_api_uris,
+    )
+    upsert_random_points(
+        peer_api_uris[0],
+        600,
+        batch_size=100,
+        with_sparse_vector=False,
+        extra_payload={"text": "x" * 1024},
+    )
+    wait_collection_green(peer_api_uris[0], "test_collection")
+
+    query_url = f"{peer_api_uris[0]}/collections/test_collection/points/query"
+    prefetch = [
+        {"query": point_id, "limit": 100, "params": {"exact": True}}
+        for point_id in (123, 456)
+    ]
+
+    for fusion, with_payload, with_vector in (
+        ("rrf", True, False),
+        ("dbsf", {"include": ["text"]}, True),
+    ):
+        request = {
+            "prefetch": prefetch,
+            "query": {"fusion": fusion},
+            "limit": 10,
+            "offset": 3,
+            "with_payload": with_payload,
+            "with_vector": with_vector,
+        }
+        response = requests.post(query_url, json=request)
+        assert_http_ok(response)
+        points = response.json()["result"]["points"]
+        assert len(points) == 10
+        assert all(len(point["payload"]["text"]) == 1024 for point in points)
+        if with_payload is not True:
+            assert all(set(point["payload"]) == {"text"} for point in points)
+        if with_vector:
+            assert all(point["vector"] is not None for point in points)
+
+        payload_io_read = response.json()["usage"]["hardware"]["payload_io_read"]
+        assert 0 < payload_io_read < 20 * 1024, payload_io_read
+
+        without_payload = requests.post(
+            query_url,
+            json={**request, "with_payload": False, "with_vector": False},
+        )
+        assert_http_ok(without_payload)
+        bare_points = without_payload.json()["result"]["points"]
+        assert [point["score"] for point in points] == pytest.approx(
+            [point["score"] for point in bare_points]
+        )
+        if fusion == "dbsf":
+            assert [point["id"] for point in points] == [
+                point["id"] for point in bare_points
+            ]
+
+    # A metadata-free request in the same batch must not disable deferral for fusion.
+    batch_response = requests.post(
+        f"{query_url}/batch",
+        json={"searches": [
+            {"query": 123, "limit": 3, "with_payload": False},
+            {"prefetch": prefetch, "query": {"fusion": "rrf"},
+             "limit": 10, "with_payload": True},
+        ]},
+    )
+    assert_http_ok(batch_response)
+    batch_points = batch_response.json()["result"][1]["points"]
+    assert len(batch_points) == 10
+    assert all(point["payload"] is not None for point in batch_points)
+    batch_payload_io_read = batch_response.json()["usage"]["hardware"]["payload_io_read"]
+    assert 0 < batch_payload_io_read < 20 * 1024, batch_payload_io_read
