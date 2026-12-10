@@ -26,10 +26,10 @@ use crate::vector_storage::RawScorer;
 use crate::vector_storage::query_scorer::QueryScorerBytes;
 
 pub struct GraphLayersBatched<S: UniversalRead> {
-    hnsw_m: HnswM,
+    pub(super) hnsw_m: HnswM,
     pub(super) links: GraphLinksFile<S>,
     pub(super) entry_points: EntryPoints,
-    visited_pool: VisitedPool,
+    pub(super) visited_pool: VisitedPool,
     pub(super) residency: GraphLinksResidency,
 }
 

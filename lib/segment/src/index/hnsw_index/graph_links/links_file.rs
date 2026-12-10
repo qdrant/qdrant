@@ -379,6 +379,93 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             self.reindex_offset + u64::from(point_id) * size_of::<PointOffsetType>() as u64;
         ReadRange::one(offset)
     }
+
+    /// Position of the given point in the reindex table.
+    fn reindexed(&self, point_id: PointOffsetType) -> OperationResult<PointOffsetType> {
+        let range = self.reindex_range(point_id);
+        Ok(self.file.read::<_, PointOffsetType>(range, Random)?[0])
+    }
+
+    /// Where to read the entry (links + inline vectors) of `point_id` at
+    /// `level` from. Links with vectors only.
+    ///
+    /// Used by the streaming search, which schedules reads itself.
+    pub(crate) fn entry_request(
+        &self,
+        point_id: PointOffsetType,
+        level: usize,
+    ) -> OperationResult<EntryRequest> {
+        let CompressionInfo::CompressedWithVectors {
+            base_vector_layout,
+            link_vector_size: _,
+            link_vector_alignment,
+        } = self.compression
+        else {
+            return Err(OperationError::service_error(
+                "Entry requests are only supported for graph links with vectors",
+            ));
+        };
+        let index = if level == 0 {
+            point_id as usize
+        } else {
+            self.level_offsets[level] as usize + self.reindexed(point_id)? as usize
+        };
+        let (start, end) = self
+            .offsets()
+            .read_pair(index)
+            .ok_or_else(|| OperationError::service_error("Offset out of bounds"))?;
+        Ok(EntryRequest {
+            range: self.neighbors_offset + start..self.neighbors_offset + end,
+            start,
+            level,
+            align: std::cmp::max(base_vector_layout.align(), link_vector_alignment as usize),
+        })
+    }
+
+    /// Parse an entry read according to [`Self::entry_request`]:
+    /// base vector (level 0 only), links, and link vectors.
+    pub(crate) fn parse_entry<'d>(
+        &self,
+        data: &'d [u8],
+        request: &EntryRequest,
+    ) -> (
+        &'d [u8],
+        PackedLinksIterator<'d>,
+        std::slice::ChunksExact<'d, u8>,
+    ) {
+        let CompressionInfo::CompressedWithVectors {
+            base_vector_layout,
+            link_vector_size,
+            link_vector_alignment,
+        } = self.compression
+        else {
+            unreachable!("EntryRequest is only created for graph links with vectors")
+        };
+        parse_links_with_vectors(
+            data,
+            request.start as usize,
+            (request.level == 0).then_some(base_vector_layout),
+            self.bits_per_unsorted,
+            self.hnsw_m.level_m(request.level),
+            link_vector_size,
+            link_vector_alignment,
+        )
+    }
+
+    pub(crate) fn file(&self) -> &S {
+        &self.file
+    }
+}
+
+/// See [`GraphLinksFile::entry_request`].
+#[derive(Debug, Clone)]
+pub(crate) struct EntryRequest {
+    /// Byte range within the file.
+    pub range: std::ops::Range<u64>,
+    /// Absolute offset of the entry within the neighbors data.
+    start: u64,
+    level: usize,
+    pub align: usize,
 }
 
 impl<S: UniversalReadAsync> GraphLinksFile<S> {
