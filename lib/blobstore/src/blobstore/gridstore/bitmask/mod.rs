@@ -257,6 +257,12 @@ impl<S: UniversalWrite> Bitmask<S> {
         Ok(all_bits[range_of_page].trailing_zeros())
     }
 
+    /// The number of blocks marked as used.
+    #[cfg(test)]
+    pub(crate) fn used_blocks(&self) -> Result<usize> {
+        Ok(self.bitslice.count_ones()?)
+    }
+
     pub(crate) fn find_available_blocks(
         &self,
         num_blocks: u32,

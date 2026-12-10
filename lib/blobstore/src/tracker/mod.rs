@@ -1,4 +1,5 @@
 pub(crate) mod append_only;
+mod capture;
 // Only read by the storages yet, nothing writes it
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod compacted;
@@ -24,6 +25,7 @@ use common::universal_io::{
 };
 use smallvec::SmallVec;
 
+pub(crate) use self::capture::PendingCapture;
 pub use self::iter::{Iter, PointerItem};
 pub(crate) use self::journal::Journal;
 use self::journal::Record;
@@ -354,6 +356,8 @@ pub struct Tracker<S> {
     ///
     /// When flushing, these updates get written into the storage and flushed at once.
     pub(super) pending_updates: AHashMap<PointOffset, PointerUpdates>,
+    /// Held by the capture of pending updates while it is alive, see [`PendingCapture`].
+    live_capture: Arc<()>,
 
     /// The maximum pointer offset in the tracker (updated in memory).
     next_pointer_offset: PointOffset,
@@ -403,6 +407,15 @@ impl<S> Tracker<S> {
     pub fn pointer_count(&self) -> u32 {
         self.next_pointer_offset
     }
+
+    /// Capture the pending updates, to write them to storage with [`Tracker::write_pending`].
+    ///
+    /// # Errors
+    ///
+    /// If another capture is alive, there must be at most one at once. See [`PendingCapture`].
+    pub(crate) fn capture_pending(&self) -> Result<PendingCapture> {
+        PendingCapture::new(&self.pending_updates, &self.live_capture)
+    }
 }
 
 // Read operations -- only require UniversalRead
@@ -437,6 +450,7 @@ impl<S: UniversalRead> Tracker<S> {
             header,
             storage,
             pending_updates,
+            live_capture: Arc::default(),
             journal: Some(Arc::new(Journal::new(dir))),
         })
     }
@@ -577,6 +591,7 @@ where
             header,
             storage,
             pending_updates,
+            live_capture: Arc::default(),
             next_pointer_offset: 0,
             journal: Some(Arc::new(journal)),
         };
@@ -611,43 +626,38 @@ where
         journal.remove()
     }
 
-    /// Writes the accumulated pending updates to storage and flushes it
+    /// Writes captured pending updates to storage, see [`Tracker::capture_pending`].
     ///
-    /// Changes should be captured from [`self.pending_updates`]. This method may therefore flush
-    /// an earlier version of changes.
+    /// New changes may come in between capturing and writing, so this may write an earlier version
+    /// of the changes.
     ///
     /// This updates the list of pending updates inside this tracker for each given update that is
     /// processed.
     ///
     /// Returns the old pointers that were overwritten, so that they can be freed in the bitmask.
     #[must_use = "The old pointers need to be freed in the bitmask"]
-    pub fn write_pending(
-        &mut self,
-        pending_updates: AHashMap<PointOffset, PointerUpdates>,
-    ) -> Result<Vec<ValuePointer>> {
+    pub fn write_pending(&mut self, capture: &PendingCapture) -> Result<Vec<ValuePointer>> {
         let mut old_pointers = Vec::new();
 
-        for (point_offset, updates) in pending_updates {
-            match updates.current {
-                // Write to store a new pointer
-                Some(new_pointer) => {
-                    // Mark any existing pointer for removal to free its blocks
-                    if let Some(old_pointer) = self.get_raw(point_offset)? {
-                        old_pointers.push(old_pointer);
-                    }
-
-                    self.persist_pointer(point_offset, Some(new_pointer))?;
-                }
-                // Write to empty the pointer
-                None => self.persist_pointer(point_offset, None)?,
+        for (&point_offset, updates) in capture.updates() {
+            // Free the pointer we overwrite, also when deleting
+            if let Some(old_pointer) = self.get_raw(point_offset)? {
+                debug_assert_ne!(
+                    Some(old_pointer),
+                    updates.current,
+                    "must not write the same pointer twice, it would be freed while in use",
+                );
+                old_pointers.push(old_pointer);
             }
+
+            self.persist_pointer(point_offset, updates.current)?;
 
             // Mark all old pointers for removal to free its blocks
             old_pointers.extend(&updates.to_free);
 
             // Remove all persisted updates from the latest updates, drop if no changes are left
             if let Some(latest_updates) = self.pending_updates.get_mut(&point_offset) {
-                let is_empty = latest_updates.drain_persisted(&updates);
+                let is_empty = latest_updates.drain_persisted(updates);
                 if is_empty {
                     let prev = self.pending_updates.remove(&point_offset);
                     if let Some(prev) = prev {

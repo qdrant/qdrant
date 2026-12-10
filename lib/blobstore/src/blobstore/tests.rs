@@ -1363,21 +1363,6 @@ fn test_deferred_flush_with_delete() {
     put_payload(&mut storage, "value 5", 1);
     assert_eq!(get_payload(&storage).unwrap(), "value 5");
 
-    let flusher_1_value_5 = storage.flusher();
-
-    storage.delete_value(0).unwrap();
-    assert!(get_payload(&storage).is_none());
-
-    let flusher_2_delete = storage.flusher();
-
-    put_payload(&mut storage, "value 6", 3);
-    assert_eq!(get_payload(&storage).unwrap(), "value 6");
-
-    let flusher_3_value_6 = storage.flusher();
-
-    put_payload(&mut storage, "value 7", 4);
-    assert_eq!(get_payload(&storage).unwrap(), "value 7");
-
     // Read the payload from disk. Read-only, a writable open would replay and remove the journal
     // of the storage we keep open
     let get_disk_payload = || {
@@ -1393,6 +1378,13 @@ fn test_deferred_flush_with_delete() {
         )
     };
 
+    // Flushes are serialized, each flusher runs before the next one is captured. Updates in
+    // between capturing and running a flusher are not flushed by it
+    let flusher_1_value_5 = storage.flusher();
+
+    storage.delete_value(0).unwrap();
+    assert!(get_payload(&storage).is_none());
+
     // Not flushed, still expect to read value 4
     assert_eq!(get_disk_payload().unwrap(), "value 4");
 
@@ -1400,9 +1392,21 @@ fn test_deferred_flush_with_delete() {
     flusher_1_value_5().unwrap();
     assert_eq!(get_disk_payload().unwrap(), "value 5");
 
+    let flusher_2_delete = storage.flusher();
+
+    // Reuses the blocks of value 4, freed by the first flusher
+    put_payload(&mut storage, "value 6", 0);
+    assert_eq!(get_payload(&storage).unwrap(), "value 6");
+
     // Second flusher flushed, expect point to be missing if we load from disk
     flusher_2_delete().unwrap();
     assert!(get_disk_payload().is_none());
+
+    let flusher_3_value_6 = storage.flusher();
+
+    // Reuses the blocks of value 5, freed by the second flusher
+    put_payload(&mut storage, "value 7", 1);
+    assert_eq!(get_payload(&storage).unwrap(), "value 7");
 
     // Third flusher flushed, expect to read value 6 if we load from disk
     flusher_3_value_6().unwrap();
@@ -2592,4 +2596,33 @@ fn test_iter_batch_in_order() {
     .unwrap();
     assert!(!should_continue);
     assert_eq!(visited, [(8, 'd')]);
+}
+
+/// Flushes are serialized, overlapping Gridstore flushers are a bug.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "overlapping Gridstore flushers")]
+fn test_overlapping_flushers_panic() {
+    let (_dir, mut storage) = empty_storage();
+    let _scope = ambient::test_guard();
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+
+    let _flusher_1 = storage.flusher();
+    let _flusher_2 = storage.flusher();
+}
+
+/// Deleting a value that was replaced since the last flush must free the persisted value too.
+#[test]
+fn test_delete_frees_replaced_persisted_value() {
+    let (_dir, mut storage) = empty_storage();
+    let _scope = ambient::test_guard();
+
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+    storage.flusher()().unwrap();
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+    storage.delete_value(0).unwrap();
+    storage.flusher()().unwrap();
+
+    let used_blocks = storage.as_gridstore().bitmask.read().used_blocks().unwrap();
+    assert_eq!(used_blocks, 0, "all blocks must be free");
 }
