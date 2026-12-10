@@ -365,6 +365,7 @@ impl AuthKeys {
 mod tests {
     use collection::shards::channel_service::ChannelService;
     use common::budget::ResourceBudget;
+    use serde_json::json;
     use storage::rbac::AccessRequirements;
     use tempfile::TempDir;
 
@@ -492,5 +493,82 @@ mod tests {
         let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
         assert!(parser.is_some());
         assert!(alt_parser.is_none());
+    }
+
+    /// Sign `claims` as an HS256 JWT, like a client would.
+    fn sign_jwt(claims: serde_json::Value, secret: &str) -> String {
+        let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap();
+        jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key).unwrap()
+    }
+
+    /// Validate a request that carries `token` as bearer token, and return its access.
+    fn validate_bearer(keys: &AuthKeys, token: &str) -> Result<Access, AuthError> {
+        let header = format!("Bearer {token}");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(
+                keys.validate_request(|name| (name == "authorization").then_some(header.as_str())),
+            )
+            .map(|(access, _, _, _)| access)
+    }
+
+    /// JWT RBAC keys with `secret` as API key and `require_access` as `jwt_require_access_claim`.
+    fn jwt_keys(secret: &str, require_access: Option<bool>) -> (AuthKeys, TempDir) {
+        let (toc, dir) = test_toc();
+        let mut cfg = config(Some(secret), None, None);
+        cfg.jwt_rbac = Some(true);
+        cfg.jwt_require_access_claim = require_access;
+        (AuthKeys::try_create(&cfg, toc).unwrap(), dir)
+    }
+
+    #[test]
+    fn jwt_without_access_claim_gets_manage_access_by_default() {
+        let (keys, _dir) = jwt_keys("secret", None);
+
+        for claims in [json!({}), json!({ "acess": "r" })] {
+            let token = sign_jwt(claims, "secret");
+            assert_eq!(
+                validate_bearer(&keys, &token).unwrap(),
+                Access::full("Test"),
+            );
+        }
+    }
+
+    #[test]
+    fn jwt_with_null_access_claim_is_rejected() {
+        for require_access in [None, Some(true)] {
+            let (keys, _dir) = jwt_keys("secret", require_access);
+            let token = sign_jwt(json!({ "access": null }), "secret");
+            assert!(matches!(
+                validate_bearer(&keys, &token),
+                Err(AuthError::Unauthorized(_)),
+            ));
+        }
+    }
+
+    #[test]
+    fn jwt_require_access_claim_rejects_tokens_without_it() {
+        let (keys, _dir) = jwt_keys("secret", Some(true));
+
+        // A missing or misspelled `access` claim is rejected
+        for claims in [json!({}), json!({ "acess": "r" })] {
+            let token = sign_jwt(claims, "secret");
+            assert!(matches!(
+                validate_bearer(&keys, &token),
+                Err(AuthError::Unauthorized(_)),
+            ));
+        }
+
+        let token = sign_jwt(json!({ "access": "r" }), "secret");
+        assert_eq!(
+            validate_bearer(&keys, &token).unwrap(),
+            Access::full_ro("Test"),
+        );
+
+        let token = sign_jwt(json!({ "access": "m" }), "secret");
+        assert_eq!(
+            validate_bearer(&keys, &token).unwrap(),
+            Access::full("Test"),
+        );
     }
 }
