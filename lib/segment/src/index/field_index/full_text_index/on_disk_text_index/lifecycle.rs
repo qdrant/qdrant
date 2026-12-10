@@ -39,6 +39,8 @@ impl<S: UniversalRead> OnDiskFullTextIndex<S> {
         populate: Populate,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        // Restoring a snapshot validates the postings loaded here, keep `has_positions` in sync
+        // with `validate_postings`
         let has_positions = config.phrase_matching == Some(true);
         let tokenizer = Tokenizer::new_from_text_index_params(&config);
 

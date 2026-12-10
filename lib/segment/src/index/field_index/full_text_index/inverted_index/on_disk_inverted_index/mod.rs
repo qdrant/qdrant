@@ -937,6 +937,7 @@ pub(crate) fn validate_postings(
     config: &TextIndexParams,
     memory: Memory,
 ) -> OperationResult<()> {
+    // As in `ImmutableFullTextIndex::open` and `OnDiskFullTextIndex::open`
     let has_positions = config.phrase_matching == Some(true);
     let options = open_options(Populate::No, AdviceSetting::Advice(Advice::Sequential));
     let Some(postings) = open_postings(&MmapFs, path, has_positions, options)? else {
@@ -954,6 +955,10 @@ pub(crate) fn validate_postings(
 }
 
 /// `None` when the postings file is absent, which means there is no index.
+///
+/// Restoring a snapshot validates the postings opened here, see [`validate_postings`]. Every load
+/// of a full-text index must open its postings through this function, so that what is validated
+/// is what is read.
 pub(super) fn open_postings<S: UniversalRead>(
     fs: &impl UniversalReadFs<File = S>,
     path: &Path,
