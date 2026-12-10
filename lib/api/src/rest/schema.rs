@@ -38,6 +38,25 @@ pub(crate) fn validate_non_empty_dense(vector: &[f32]) -> Result<(), ValidationE
     Ok(())
 }
 
+/// Reject NaN and infinite values in a vector given for storage.
+///
+/// Every score with such a vector is meaningless. Over REST, a number too large for an f32, such
+/// as `1e39`, is parsed as an infinity.
+pub(crate) fn validate_finite_vector<'a>(
+    values: impl IntoIterator<Item = &'a f32>,
+) -> Result<(), ValidationErrors> {
+    if values.into_iter().all(|value| value.is_finite()) {
+        return Ok(());
+    }
+    let mut err = ValidationError::new("non_finite_vector");
+    err.message = Some(Cow::Borrowed(
+        "vector values must be finite numbers within the f32 range",
+    ));
+    let mut errors = ValidationErrors::new();
+    errors.add("vector", err);
+    Err(errors)
+}
+
 /// Vector Data
 /// Vectors can be described directly with values
 /// Or specified with source "objects" for inference
@@ -64,9 +83,18 @@ pub enum VectorOutput {
 impl Validate for Vector {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
         match self {
-            Vector::Dense(v) => validate_non_empty_dense(v),
-            Vector::Sparse(v) => v.validate(),
-            Vector::MultiDense(m) => validate_multi_vector(m),
+            Vector::Dense(v) => {
+                validate_non_empty_dense(v)?;
+                validate_finite_vector(v)
+            }
+            Vector::Sparse(v) => {
+                v.validate()?;
+                validate_finite_vector(&v.values)
+            }
+            Vector::MultiDense(m) => {
+                validate_multi_vector(m)?;
+                validate_finite_vector(m.iter().flatten())
+            }
             Vector::Document(_) => Ok(()),
             Vector::Image(_) => Ok(()),
             Vector::Object(_) => Ok(()),
@@ -146,8 +174,14 @@ impl VectorStruct {
 impl Validate for VectorStruct {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
         match self {
-            VectorStruct::Single(v) => validate_non_empty_dense(v),
-            VectorStruct::MultiDense(v) => validate_multi_vector(v),
+            VectorStruct::Single(v) => {
+                validate_non_empty_dense(v)?;
+                validate_finite_vector(v)
+            }
+            VectorStruct::MultiDense(v) => {
+                validate_multi_vector(v)?;
+                validate_finite_vector(v.iter().flatten())
+            }
             VectorStruct::Named(v) => common::validation::validate_iter(v.values()),
             VectorStruct::Document(_) => Ok(()),
             VectorStruct::Image(_) => Ok(()),
