@@ -164,12 +164,19 @@ where
         let Some(indexes) = self.field_indexes.get(key) else {
             return Ok(None);
         };
-        let mut facet_indexes = indexes
-            .iter()
-            .filter_map(|index| index.as_facet_index())
-            .filter(|facet_index| facet_index.supports_group_keys())
-            .peekable();
-        if facet_indexes.peek().is_none() {
+        let mut supported_indexes = Vec::new();
+        let mut unsupported_indexes = Vec::new();
+        for index in indexes {
+            let Some(facet_index) = index.as_facet_index() else {
+                continue;
+            };
+            if facet_index.supports_group_keys() {
+                supported_indexes.push(facet_index);
+            } else {
+                unsupported_indexes.push(facet_index);
+            }
+        }
+        if supported_indexes.is_empty() {
             return Ok(None);
         }
 
@@ -177,11 +184,18 @@ where
             PointOffsetType,
             Vec<crate::data_types::facets::FacetValue>,
         > = AHashMap::with_capacity(points.len());
-        for facet_index in facet_indexes {
+        for facet_index in supported_indexes {
             facet_index.for_points_values(points.iter().copied(), |point_id, values| {
                 let entry = values_by_point.entry(point_id).or_default();
                 for value in values {
                     entry.push(value.to_owned());
+                }
+            })?;
+        }
+        for facet_index in unsupported_indexes {
+            facet_index.for_points_values(points.iter().copied(), |point_id, values| {
+                if values.next().is_some() {
+                    values_by_point.remove(&point_id);
                 }
             })?;
         }

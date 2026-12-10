@@ -24,9 +24,9 @@ use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{
-    ExtendedPointId, Filter, Payload, PayloadKeyTypeRef, PayloadSelector, PointAtOffset,
-    PointIdType, RawPayload, ScoredPoint, ScoredPointLocation, SearchParams, VectorName,
-    VectorNameBuf, WithPayload, WithVector,
+    ExtendedPointId, Filter, Payload, PayloadContainer, PayloadKeyTypeRef, PayloadSelector,
+    PointAtOffset, PointIdType, RawPayload, ScoredPoint, ScoredPointLocation, SearchParams,
+    VectorName, VectorNameBuf, WithPayload, WithVector,
 };
 
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
@@ -261,6 +261,8 @@ where
             return Ok(payloads);
         }
 
+        let group_by_key = single_wildcard_group_key(with_payload);
+
         let mut payloads = Vec::with_capacity(resolved_ids.len());
         let point_offsets = resolved_keys(resolved_ids, resolved_offsets, is_stopped);
 
@@ -269,6 +271,10 @@ where
 
             let payload = match &with_payload.payload_selector {
                 Some(selector) => selector.process(payload),
+                None => payload,
+            };
+            let payload = match group_by_key {
+                Some(key) => canonicalize_group_payload(key, payload),
                 None => payload,
             };
 
@@ -290,20 +296,12 @@ where
         with_payload: &WithPayload,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Option<Vec<(ExtendedPointId, Payload)>>> {
-        if !with_payload.from_index {
-            return Ok(None);
-        }
-        let Some(payload_selector @ PayloadSelector::Include(include)) =
-            &with_payload.payload_selector
-        else {
+        let Some(key) = single_wildcard_group_key(with_payload) else {
             return Ok(None);
         };
-        let [key] = include.include.as_slice() else {
+        let Some(payload_selector) = &with_payload.payload_selector else {
             return Ok(None);
         };
-        if *key != key.wildcard_indices() {
-            return Ok(None);
-        }
         let Some(values_by_point) = self
             .payload_index
             .read_facet_values(key, resolved_offsets)?
@@ -313,23 +311,27 @@ where
 
         let mut payloads = Vec::with_capacity(resolved_ids.len());
         let mut fallback = Vec::new();
-        for (&point_id, &offset) in resolved_ids.iter().zip(resolved_offsets) {
-            check_stopped(is_stopped)?;
+        for (point_id, offset) in resolved_keys(resolved_ids, resolved_offsets, is_stopped) {
             if let Some(values) = values_by_point
                 .get(&offset)
                 .filter(|values| !values.is_empty())
             {
-                payloads.push((point_id, build_payload_for_path(key, values)));
+                payloads.push((point_id, build_payload_for_path(key, values.clone())));
             } else {
                 fallback.push((point_id, offset));
             }
         }
         if !fallback.is_empty() {
-            self.read_payloads::<Random, _>(fallback.into_iter(), |point_id, payload| {
-                check_stopped(is_stopped)?;
-                payloads.push((point_id, payload_selector.process(payload)));
-                Ok(())
-            })?;
+            self.read_payloads::<Random, _>(
+                fallback.into_iter().stop_if(is_stopped),
+                |point_id, payload| {
+                    check_stopped(is_stopped)?;
+                    let payload =
+                        canonicalize_group_payload(key, payload_selector.process(payload));
+                    payloads.push((point_id, payload));
+                    Ok(())
+                },
+            )?;
         }
 
         Ok(Some(payloads))
@@ -635,6 +637,58 @@ fn resolved_keys<'a>(
         .stop_if(is_stopped)
 }
 
+fn single_wildcard_group_key(with_payload: &WithPayload) -> Option<&JsonPath> {
+    if !with_payload.from_index {
+        return None;
+    }
+    let Some(PayloadSelector::Include(include)) = &with_payload.payload_selector else {
+        return None;
+    };
+    let [key] = include.include.as_slice() else {
+        return None;
+    };
+    (*key == key.wildcard_indices()).then_some(key)
+}
+
+fn json_value_to_group_facet(value: &serde_json::Value) -> Option<FacetValue> {
+    match value {
+        serde_json::Value::String(s) => Some(FacetValue::Keyword(s.clone())),
+        serde_json::Value::Number(n) => n.as_i64().map(FacetValue::Int),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => None,
+    }
+}
+
+fn extract_group_facets(key: &JsonPath, payload: &Payload) -> Option<Vec<FacetValue>> {
+    let mut values = Vec::new();
+    for raw_value in payload.get_value(key) {
+        match raw_value {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    values.push(json_value_to_group_facet(item)?);
+                }
+            }
+            other @ (serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_)
+            | serde_json::Value::Object(_)) => values.push(json_value_to_group_facet(other)?),
+        }
+    }
+    (!values.is_empty()).then_some(values)
+}
+
+/// Normalizes a storage-read `group_by` candidate payload to match [`build_payload_for_path`]
+/// so indexed and unindexed replicas return identical payloads under `read_consistency: All`.
+fn canonicalize_group_payload(key: &JsonPath, payload: Payload) -> Payload {
+    match extract_group_facets(key, &payload) {
+        Some(values) => build_payload_for_path(key, values),
+        None => payload,
+    }
+}
+
 fn facet_value_to_json(value: &FacetValue) -> serde_json::Value {
     match value {
         FacetValue::Keyword(s) => serde_json::Value::String(s.clone()),
@@ -644,9 +698,12 @@ fn facet_value_to_json(value: &FacetValue) -> serde_json::Value {
     }
 }
 
-/// Builds a minimal `Payload` holding `values` at `key` (`key` must already have wildcard indices).
-fn build_payload_for_path(key: &JsonPath, values: &[FacetValue]) -> Payload {
+/// Builds a minimal `Payload` holding sorted, deduplicated `values` at `key`
+/// (`key` must already have wildcard indices).
+fn build_payload_for_path(key: &JsonPath, mut values: Vec<FacetValue>) -> Payload {
     debug_assert!(!values.is_empty());
+    values.sort_unstable();
+    values.dedup();
     let mut json_values: Vec<serde_json::Value> = values.iter().map(facet_value_to_json).collect();
 
     let (rest, mut current) = if key.rest.last() == Some(&JsonPathItem::WildcardIndex) {
@@ -698,12 +755,17 @@ mod tests {
     use crate::data_types::named_vectors::NamedVectors;
     use crate::data_types::segment_record::SegmentRecordRaw;
     use crate::data_types::vectors::VectorInternal;
-    use crate::entry::entry_point::{ReadSegmentEntry as _, SegmentEntry as _};
+    use crate::entry::entry_point::{
+        NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
+    };
     use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
+    use crate::json_path::JsonPath;
     use crate::segment::Segment;
+    use crate::segment::read_view::SegmentReadView;
     use crate::segment_constructor::build_segment;
     use crate::types::{
-        Distance, Indexes, Payload, SegmentConfig, SparseVectorDataConfig, SparseVectorStorageType,
+        Distance, Indexes, Payload, PayloadFieldSchema, PayloadSchemaType, PayloadSelector,
+        PayloadSelectorInclude, SegmentConfig, SparseVectorDataConfig, SparseVectorStorageType,
         VectorDataConfig, VectorStorageType, WithPayload, WithVector,
     };
     use crate::vector_storage::sparse::StoredSparseVector;
@@ -1425,6 +1487,167 @@ mod tests {
                     flatten(got_vals),
                     flatten(expected_vals),
                     "value mismatch for field {field} on point {pid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_retrieve_from_index_stopped_before_iteration_returns_empty() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let (mut segment, _) = build_two_point_segment(dir.path());
+        let _scope = ambient::test_guard();
+
+        let p1: Payload = serde_json::from_str(r#"{"tag": "alpha"}"#).unwrap();
+        segment.set_full_payload(200, 1.into(), &p1).unwrap();
+        segment
+            .create_field_index(
+                201,
+                &JsonPath::new("tag"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+
+        let with_payload_index = WithPayload {
+            enable: true,
+            payload_selector: Some(PayloadSelector::Include(PayloadSelectorInclude::new(vec![
+                JsonPath::new("tag"),
+            ]))),
+            from_index: true,
+        };
+        let with_payload_storage = WithPayload {
+            from_index: false,
+            ..with_payload_index.clone()
+        };
+        let is_stopped = AtomicBool::new(true);
+        let id_tracker = segment.id_tracker.borrow();
+        let payload_index = segment.payload_index.borrow();
+        let payload_storage = segment.payload_storage.borrow();
+
+        payload_index.with_view(|index_view| {
+            let view = SegmentReadView {
+                id_tracker: &*id_tracker,
+                payload_index: &index_view,
+                payload_storage: &*payload_storage,
+                vector_data: &segment.vector_data,
+                segment_config: &segment.segment_config,
+                appendable_flag: segment.appendable_flag,
+                segment_uuid: segment.segment_uuid(),
+            };
+            let indexed_res = view
+                .retrieve(
+                    &[1.into()],
+                    &with_payload_index,
+                    &WithVector::Bool(false),
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap();
+            let storage_res = view
+                .retrieve(
+                    &[1.into()],
+                    &with_payload_storage,
+                    &WithVector::Bool(false),
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap();
+            assert_eq!(indexed_res.len(), 1);
+            assert!(indexed_res[&1.into()].payload.is_none());
+            assert_eq!(storage_res.len(), 1);
+            assert!(storage_res[&1.into()].payload.is_none());
+        });
+    }
+
+    #[test]
+    fn test_retrieve_from_index_matches_unindexed_payload_shape_and_mixed_facet_fallback() {
+        let indexed_dir = Builder::new().prefix("indexed").tempdir().unwrap();
+        let unindexed_dir = Builder::new().prefix("unindexed").tempdir().unwrap();
+        let (mut indexed_seg, _) = build_two_point_segment(indexed_dir.path());
+        let (mut unindexed_seg, _) = build_two_point_segment(unindexed_dir.path());
+        let _scope = ambient::test_guard();
+
+        let p1: Payload = serde_json::from_str(
+            r#"{
+                "tag": ["alpha"],
+                "arr": ["b", "a", "b"],
+                "mixed_idx": ["a", true]
+            }"#,
+        )
+        .unwrap();
+        let p2: Payload = serde_json::from_str(
+            r#"{
+                "tag": "beta",
+                "arr": ["c"],
+                "mixed_idx": "only_kw"
+            }"#,
+        )
+        .unwrap();
+
+        for (seg, p1, p2) in [(&mut indexed_seg, &p1, &p2), (&mut unindexed_seg, &p1, &p2)] {
+            seg.set_full_payload(200, 1.into(), p1).unwrap();
+            seg.set_full_payload(201, 2.into(), p2).unwrap();
+        }
+        indexed_seg
+            .create_field_index(
+                202,
+                &JsonPath::new("tag"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+        indexed_seg
+            .create_field_index(
+                203,
+                &JsonPath::new("arr"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+        indexed_seg
+            .create_field_index(
+                204,
+                &JsonPath::new("mixed_idx"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+        indexed_seg
+            .create_field_index(
+                205,
+                &JsonPath::new("mixed_idx"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)),
+            )
+            .unwrap();
+
+        let is_stopped = AtomicBool::new(false);
+        for field in ["tag", "arr", "mixed_idx"] {
+            let with_payload = WithPayload {
+                enable: true,
+                payload_selector: Some(PayloadSelector::Include(PayloadSelectorInclude::new(
+                    vec![JsonPath::new(field)],
+                ))),
+                from_index: true,
+            };
+            let indexed_res = indexed_seg
+                .retrieve(
+                    &[1.into(), 2.into()],
+                    &with_payload,
+                    &WithVector::Bool(false),
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap();
+            let unindexed_res = unindexed_seg
+                .retrieve(
+                    &[1.into(), 2.into()],
+                    &with_payload,
+                    &WithVector::Bool(false),
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap();
+            for pid in [1.into(), 2.into()] {
+                assert_eq!(
+                    indexed_res[&pid].payload, unindexed_res[&pid].payload,
+                    "replica payload shape mismatch for field {field} point {pid:?}"
                 );
             }
         }
