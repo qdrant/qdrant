@@ -42,7 +42,7 @@ use tonic::{Request, Response, Status};
 
 use crate::common::auth::AuthKeys;
 use crate::common::helpers;
-use crate::common::http_client::{HttpClient, ServerCertVerification};
+use crate::common::http_client::{HttpClient, Redirects, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_ops::requests_telemetry::TonicTelemetryCollector;
 use crate::settings::Settings;
@@ -265,8 +265,19 @@ pub fn init_internal(
     use crate::tonic::api::raft_api::RaftService;
 
     // Only used to download shard snapshots from other peers during shard transfers
-    let http_client =
-        HttpClient::from_settings(&settings, ServerCertVerification::SkipForPeersWithoutCaCert)?;
+    //
+    // With URL recovery disabled, we only download from peers. A redirect could point anywhere,
+    // so don't follow it. Peers never redirect.
+    let redirects = if settings.service.enable_snapshot_url_recovery {
+        Redirects::Follow
+    } else {
+        Redirects::Refuse
+    };
+    let http_client = HttpClient::from_settings(
+        &settings,
+        ServerCertVerification::SkipForPeersWithoutCaCert,
+        redirects,
+    )?;
 
     runtime
         .block_on(async {
