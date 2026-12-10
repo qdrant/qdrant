@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rand::RngExt;
+use rand::rngs::StdRng;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::EncodingError;
+use crate::{EncodingError, training_rng};
 
 pub fn kmeans(
     data: &[f32],
@@ -26,6 +27,7 @@ pub fn kmeans(
     // initial centroids positions are some vectors from data
     let mut centroids = data[0..centroids_count * dim].to_vec();
     let mut centroid_indexes = vec![0u32; data.len() / dim];
+    let mut rng = training_rng();
 
     for _ in 0..max_iterations {
         if stopped.load(Ordering::Relaxed) {
@@ -40,6 +42,7 @@ pub fn kmeans(
             &mut centroids,
             max_threads,
             accuracy,
+            &mut rng,
         ) {
             break;
         }
@@ -55,6 +58,7 @@ fn update_centroids(
     centroids: &mut [f32],
     max_threads: usize,
     accuracy: f32,
+    rng: &mut StdRng,
 ) -> bool {
     struct CentroidsCounter {
         counter: Vec<usize>,
@@ -112,7 +116,7 @@ fn update_centroids(
     for (centroid_index, centroid_data) in counter.acc.chunks_exact_mut(dim).enumerate() {
         if counter.counter[centroid_index] == 0 {
             // the cluster is empty, so we take random vector as centroid
-            let data_index = rand::rng().random_range(0..centroid_indexes.len());
+            let data_index = rng.random_range(0..centroid_indexes.len());
             let vector = &data[dim * data_index..dim * (data_index + 1)];
             centroid_data
                 .iter_mut()
