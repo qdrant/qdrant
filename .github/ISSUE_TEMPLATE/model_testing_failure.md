@@ -5,7 +5,7 @@ labels: bug, model testing
 
 ## Last failure
 
-The nightly model testing job failed.
+The nightly model testing job failed or was cancelled.
 
 - Seed: `{{ env.SEED }}`
 - Failed: {{ env.FAILED_PASSES }}
