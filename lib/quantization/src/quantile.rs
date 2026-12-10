@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use crate::EncodingError;
 use crate::p_square::P2Quantile;
+use crate::{EncodingError, training_rng};
 
 pub const SAMPLE_SIZE: usize = 5_000;
 /// P-square marker count. Original Jain & Chlamtac (1985) algorithm uses
@@ -156,11 +156,10 @@ where
 
     // Random sample of `R` indices in `[0, count)`, sorted ascending so
     // the iterator can step through them with monotonic `nth(skip)`
-    // calls. Seeded from the thread RNG, so the sample differs between
-    // runs.
+    // calls.
     let actual_sample = sample_size.min(count);
     let mut indices: Vec<usize> =
-        rand::seq::index::sample(&mut rand::rng(), count, actual_sample).into_vec();
+        rand::seq::index::sample(&mut training_rng(), count, actual_sample).into_vec();
     indices.sort_unstable();
 
     // One pair of P-square estimators per coord. The interleaved
@@ -287,7 +286,7 @@ fn take_random_vectors<'a>(
 ) -> Result<Vec<impl AsRef<[f32]> + 'a>, EncodingError> {
     let slice_size = std::cmp::min(count, sample_size);
     let mut selected_vectors: Vec<usize> =
-        rand::seq::index::sample(&mut rand::rng(), count, slice_size).into_vec();
+        rand::seq::index::sample(&mut training_rng(), count, slice_size).into_vec();
     selected_vectors.sort_unstable();
 
     let mut data_slice = Vec::with_capacity(slice_size);
