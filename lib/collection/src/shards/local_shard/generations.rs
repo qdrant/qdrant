@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::{ShardGenerations, ShardGenerationsInfo};
+use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -14,7 +15,33 @@ impl LocalShard {
         &self,
         timeout: Duration,
     ) -> CollectionResult<ShardGenerationsInfo> {
-        let segments = self.segments.clone();
+        self.generations_info_reader().read(timeout).await
+    }
+
+    /// What reading [`Self::generations_info`] needs, without borrowing the shard.
+    ///
+    /// Lets a caller release the lock it holds the shard with before waiting on segment locks.
+    pub fn generations_info_reader(&self) -> GenerationsInfoReader {
+        GenerationsInfoReader {
+            segments: self.segments.clone(),
+            generations: self.generations.clone(),
+        }
+    }
+}
+
+/// Reads the generations info of a local shard, see [`LocalShard::generations_info_reader`].
+pub struct GenerationsInfoReader {
+    segments: LockedSegmentHolder,
+    generations: ShardGenerations,
+}
+
+impl GenerationsInfoReader {
+    /// See [`LocalShard::generations_info`].
+    pub async fn read(self, timeout: Duration) -> CollectionResult<ShardGenerationsInfo> {
+        let Self {
+            segments,
+            generations,
+        } = self;
 
         let version = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + timeout;
@@ -38,6 +65,6 @@ impl LocalShard {
         });
         let version = AbortOnDropHandle::new(version).await??;
 
-        Ok(ShardGenerationsInfo::new(&self.generations, version))
+        Ok(ShardGenerationsInfo::new(&generations, version))
     }
 }
