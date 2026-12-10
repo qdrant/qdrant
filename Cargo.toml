@@ -77,6 +77,7 @@ uuid = { workspace = true }
 sysinfo = { workspace = true }
 ordered-float = { workspace = true }
 ahash = { workspace = true }
+url = { workspace = true }
 urlencoding = { workspace = true }
 
 config = { version = "0.15.22", default-features = false, features = ["yaml"] }

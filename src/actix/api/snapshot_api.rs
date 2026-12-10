@@ -263,12 +263,8 @@ async fn recover_from_snapshot(
     let future = async move {
         let snapshot_recover = request.into_inner();
 
-        if !service_config.enable_snapshot_url_recovery
-            && matches!(snapshot_recover.location.scheme(), "http" | "https")
-        {
-            return Err(StorageError::forbidden(
-                "Snapshot recovery from remote URLs is disabled in the configuration",
-            ));
+        if matches!(snapshot_recover.location.scheme(), "http" | "https") {
+            service_config.check_snapshot_url_recovery(&snapshot_recover.location)?;
         }
 
         let http_client = http_client.client(snapshot_recover.api_key.as_deref())?;
@@ -467,13 +463,10 @@ async fn recover_shard_snapshot(
     let pass = new_unchecked_verification_pass();
 
     let future = async move {
-        if !service_config.enable_snapshot_url_recovery
-            && let ShardSnapshotLocation::Url(url) = &request.location
+        if let ShardSnapshotLocation::Url(url) = &request.location
             && matches!(url.scheme(), "http" | "https")
         {
-            return Err(StorageError::forbidden(
-                "Snapshot recovery from remote URLs is disabled in the configuration",
-            ));
+            service_config.check_snapshot_url_recovery(url)?;
         }
 
         let CollectionShardPath {
@@ -785,15 +778,11 @@ async fn recover_partial_snapshot_from(
     let PartialSnapshotRecoverFrom { peer_url, api_key } = request;
     let SnapshottingParam { wait } = query.into_inner();
 
-    if !service_config.enable_snapshot_url_recovery && matches!(peer_url.scheme(), "http" | "https")
+    // The partial snapshot is requested from a path below the peer URL
+    if matches!(peer_url.scheme(), "http" | "https")
+        && let Err(err) = service_config.check_snapshot_url_recovery(&peer_url)
     {
-        return helpers::process_response_error(
-            StorageError::forbidden(
-                "Snapshot recovery from remote URLs is disabled in the configuration",
-            ),
-            tokio::time::Instant::now(),
-            None,
-        );
+        return helpers::process_response_error(err, tokio::time::Instant::now(), None);
     }
 
     // nothing to verify

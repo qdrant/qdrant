@@ -491,6 +491,47 @@ service:
   # Default: true
   # enable_snapshot_url_recovery: true
 
+  # Restrict snapshot recovery from remote HTTP/HTTPS URLs to a list of allowed targets.
+  # Use this if untrusted users can call the snapshot recovery API, and the Qdrant node
+  # can reach resources they should not be able to reach.
+  #
+  # Each entry has the format `scheme://host[:port][/path/prefix]`. A URL is allowed if
+  # it matches at least one entry, all of these must be the same:
+  # - scheme: `http` or `https`
+  # - host: exact match, case insensitive. Subdomains do not match.
+  #   Host names are not resolved, a host name does not match its IP address.
+  # - port: if not set, the default port of the scheme (80 or 443)
+  # - path: the URL path must be the path of the entry or below it, `/snapshots` matches
+  #   `/snapshots` and `/snapshots/a.snapshot` but not `/snapshots-other`. Case sensitive.
+  #   Without a path all paths are allowed. With a path, URLs with an encoded slash or
+  #   backslash (`%2F`, `%5C`) in their path are rejected.
+  # Credentials (`user:password@`), query string and fragment of a URL are ignored.
+  #
+  # The host and the path may contain `*` as wildcard, the scheme and the port may not:
+  # - in a host it matches any number of characters, including dots. `*.example.com`
+  #   matches `a.example.com` and `a.b.example.com`, but not `example.com`.
+  #   Be careful with a wildcard that is not next to a dot: `*example.com` also matches
+  #   `other-example.com`, and `example.*` also matches `example.com.other.net`.
+  # - a host with wildcards that otherwise has only digits and dots, like `10.0.*`, only
+  #   matches IPv4 addresses. Any other host with wildcards only matches host names.
+  #   Wildcards are not supported in IPv6 addresses.
+  # - in a path it matches any number of characters within one path segment, not a `/`.
+  #
+  # Redirects are only followed to URLs that also match an entry.
+  # An empty list allows no remote URLs at all.
+  # Snapshot shard transfers between cluster peers keep working. Recovering a partial
+  # snapshot from a peer through the REST API requires the REST URL of that peer in this list.
+  # Recovery from local files (`file://`) is not affected.
+  #
+  # Can be set as comma separated list in an environment variable:
+  # QDRANT__SERVICE__SNAPSHOT_URL_RECOVERY_ALLOWLIST=https://a.example.com,https://b.example.com
+  #
+  # Default: not set, all remote URLs are allowed
+  # snapshot_url_recovery_allowlist:
+  #   - https://snapshots.example.com
+  #   - https://storage.example.com:9000/my-bucket/snapshots
+  #   - https://*.storage.example.com/snapshots-*
+
 cluster:
   # Use `enabled: true` to run Qdrant in distributed deployment mode
   enabled: false
