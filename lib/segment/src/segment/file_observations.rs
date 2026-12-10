@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use common::fs::MMAP_UPDATES_MTIME_CHECK_RESULT;
 use parking_lot::Mutex;
 
 use crate::types::SeqNumberType;
@@ -15,6 +17,30 @@ use crate::types::SeqNumberType;
 /// and lands in the same clock tick leaves both unchanged. A file modified less than this long
 /// ago could still change that way, so it is not remembered.
 const RACY_WINDOW: Duration = Duration::from_secs(1);
+
+/// Whether file observations are used at all.
+///
+/// Storages write through mmap, and a file's modification time must change on such writes for
+/// observations to see the change. Windows doesn't update it, and the storage file system is
+/// checked at startup. Without that check, as in tests, observations are used.
+static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+    if cfg!(windows) {
+        return false;
+    }
+
+    let mmap_updates_mtime = MMAP_UPDATES_MTIME_CHECK_RESULT
+        .get()
+        .copied()
+        .unwrap_or(true);
+    if !mmap_updates_mtime {
+        log::warn!(
+            "Writes through mmap don't update file modification times on the storage file system, \
+             partial snapshots will send every file of a changed storage",
+        );
+    }
+
+    mmap_updates_mtime
+});
 
 /// Remembers when each file of a segment was last seen changing.
 ///
@@ -46,17 +72,14 @@ impl FileObservations {
     /// it is recorded as changed now, at `current_version`, which is returned.
     ///
     /// Returns `None` if the file's metadata can't be read, e.g. because it doesn't exist, and
-    /// always on Windows.
+    /// always when observations are disabled, see [`ENABLED`].
     pub fn version(
         &self,
         key: &Path,
         path: &Path,
         current_version: SeqNumberType,
     ) -> Option<SeqNumberType> {
-        // Windows doesn't update a file's modification time on writes through a memory-mapped
-        // view, and storages write through mmap, so a changed file can keep its size and
-        // modification time
-        if cfg!(windows) {
+        if !*ENABLED {
             return None;
         }
 
