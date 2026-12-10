@@ -17,13 +17,27 @@ use sparse::index::inverted_index::inverted_index_compressed_mmap::InvertedIndex
 
 use super::{Segment, SegmentVersion};
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::field_index::full_text_index;
+use crate::index::payload_config::{PayloadConfig, PayloadIndexType};
 use crate::index::sparse_index::sparse_index_config::SparseIndexConfig;
-use crate::segment_constructor::get_vector_index_path;
-use crate::types::{VectorName, VectorStorageDatatype};
+use crate::json_path::JsonPath;
+use crate::segment_constructor::{get_payload_index_path, get_vector_index_path};
+use crate::types::{PayloadFieldSchema, PayloadSchemaParams, VectorName, VectorStorageDatatype};
 
 /// Validate a segment restored from a snapshot, before it is loaded.
 pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<()> {
     let _scope = ambient::unmeasured_guard(reason("Validating a segment restored from a snapshot"));
+
+    // Payload indexes don't depend on the segment state, so validate them whatever its version.
+    // Loading a legacy segment only migrates its state, and opens payload indexes as usual.
+    let payload_index_path = get_payload_index_path(segment_path);
+    let payload_config_path = PayloadConfig::get_config_path(&payload_index_path);
+    // A payload config that fails to load fails loading the segment, leave that to the load
+    if let Ok(Some(payload_config)) = PayloadConfig::load_universal(&MmapFs, &payload_config_path) {
+        for (field, index) in payload_config.indices.iter() {
+            validate_full_text_index(field, &index.schema, &payload_index_path)?;
+        }
+    }
 
     // Legacy segment states predate sparse vectors, see `load_segment`
     if let Some(version) = SegmentVersion::load_universal(&MmapFs, segment_path)?
@@ -78,6 +92,34 @@ fn validate_sparse_vector_index(
             "Sparse vector index {vector_name:?} from snapshot is invalid, removing it to rebuild on load: {err}",
         );
         fs::remove_dir_all(path)?;
+    }
+
+    Ok(())
+}
+
+/// Validate the posting lists of a persisted full-text index. Remove an invalid index, so loading
+/// the segment rebuilds it from the payload storage. Read-only segments can't rebuild it, and load
+/// without it instead.
+///
+/// Validates the posting lists as loaded, see `IndexSelector::text_new` and, for read-only
+/// segments, `ReadOnlyFullTextIndex::open_immutable`.
+fn validate_full_text_index(
+    field: &JsonPath,
+    schema: &PayloadFieldSchema,
+    payload_index_path: &Path,
+) -> OperationResult<()> {
+    let params = schema.expand();
+    let PayloadSchemaParams::Text(config) = params.as_ref() else {
+        // Only full-text indexes have posting lists
+        return Ok(());
+    };
+
+    let path = PayloadIndexType::FullTextIndex.storage_dir(payload_index_path, field);
+    if let Err(err) = full_text_index::validate_postings(&path, config, schema.memory_placement()) {
+        log::warn!(
+            "Full-text index of payload field {field} from snapshot is invalid, removing it to rebuild on load: {err}",
+        );
+        fs::remove_dir_all(&path)?;
     }
 
     Ok(())

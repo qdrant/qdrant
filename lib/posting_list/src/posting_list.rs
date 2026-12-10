@@ -1,6 +1,8 @@
 use std::borrow::Borrow;
 use std::marker::PhantomData;
+use std::ops::Range;
 
+use bitpacking::BitPacker as _;
 use common::types::PointOffsetType;
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -9,7 +11,7 @@ use crate::iterator::PostingIterator;
 use crate::value_handler::PostingValue;
 use crate::view::PostingListView;
 use crate::visitor::PostingVisitor;
-use crate::{CHUNK_LEN, PostingBuilder, SizedTypeFor};
+use crate::{BitPackerImpl, CHUNK_LEN, PostingBuilder, SizedTypeFor};
 
 /// Generic compressed posting list.
 ///
@@ -76,19 +78,40 @@ pub struct PostingChunk<S: Sized> {
 }
 
 impl<S: Sized> PostingChunk<S> {
-    /// Get byte size of the compressed ids chunk.
-    pub(crate) fn get_compressed_size(
+    /// Byte range and bit width of the compressed ids of chunk `chunk_index` within `ids_data_len`
+    /// bytes of id data.
+    ///
+    /// A chunk's ids go from its offset to the next chunk's offset, or to the end of the id data for
+    /// the last chunk. The bit width follows from the byte size.
+    ///
+    /// Fails if the range is out of bounds or its size is not a valid bit-packed block, which only
+    /// happens for a corrupt posting list. Shared by reading, building and
+    /// [`PostingListView::validate`](crate::PostingListView::validate), so they can't disagree.
+    pub(crate) fn compressed_ids(
         chunks: &[PostingChunk<S>],
-        ids_data: &[u8],
+        ids_data_len: usize,
         chunk_index: usize,
-    ) -> usize {
-        if chunk_index + 1 < chunks.len() {
-            chunks[chunk_index + 1].offset.get() as usize
-                - chunks[chunk_index].offset.get() as usize
-        } else {
-            // Last chunk
-            ids_data.len() - chunks[chunk_index].offset.get() as usize
+    ) -> Result<(Range<usize>, u8), &'static str> {
+        let start = chunks
+            .get(chunk_index)
+            .ok_or("chunk index out of bounds")?
+            .offset
+            .get() as usize;
+        let end = chunks
+            .get(chunk_index + 1)
+            .map_or(ids_data_len, |next| next.offset.get() as usize);
+        if start > end || end > ids_data_len {
+            return Err("chunk offset out of bounds");
         }
+
+        let size = end - start;
+        let bits = u8::try_from(size * u8::BITS as usize / CHUNK_LEN)
+            .ok()
+            .filter(|&bits| u32::from(bits) <= u32::BITS)
+            .filter(|&bits| BitPackerImpl::compressed_block_size(bits) == size)
+            .ok_or("chunk size is not a valid bit-packed block")?;
+
+        Ok((start..end, bits))
     }
 }
 

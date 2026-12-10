@@ -27,6 +27,14 @@ impl<S: UniversalRead> OnDiskPostingsEnum<S> {
         }
     }
 
+    /// Check that every posting list is well-formed, see [`OnDiskPostings::validate`].
+    pub fn validate(&self) -> OperationResult<()> {
+        match self {
+            OnDiskPostingsEnum::Ids(postings) => postings.validate(),
+            OnDiskPostingsEnum::WithPositions(postings) => postings.validate(),
+        }
+    }
+
     pub fn total_tokens(&self) -> u64 {
         match self {
             OnDiskPostingsEnum::Ids(postings) => postings.total_tokens(),

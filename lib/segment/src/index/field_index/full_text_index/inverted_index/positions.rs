@@ -1,5 +1,5 @@
 use posting_list::{PostingValue, UnsizedHandler, UnsizedValue};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::IntoBytes;
 
 use crate::index::field_index::full_text_index::inverted_index::{Document, TokenId};
 
@@ -44,9 +44,10 @@ impl UnsizedValue for Positions {
     }
 
     fn from_bytes(data: &[u8]) -> Self {
-        let positions =
-            <[u32]>::ref_from_bytes(data).expect("write_len should provide correct length");
-        Positions(positions.to_vec())
+        // Corrupt bytes must not panic, see `UnsizedValue::from_bytes`. Read unaligned, and ignore
+        // a trailing partial position.
+        let (positions, _) = data.as_chunks::<{ size_of::<u32>() }>();
+        Positions(positions.iter().copied().map(u32::from_ne_bytes).collect())
     }
 }
 

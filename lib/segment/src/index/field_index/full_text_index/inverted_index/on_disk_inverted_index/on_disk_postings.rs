@@ -10,7 +10,7 @@ use common::universal_io::{
 use posting_list::{PostingList, PostingListView};
 use zerocopy::FromBytes;
 
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::full_text_index::inverted_index::TokenId;
 use crate::index::field_index::full_text_index::inverted_index::on_disk_inverted_index::raw_posting_list::RawPostingList;
 use crate::index::field_index::full_text_index::inverted_index::on_disk_inverted_index::types::{
@@ -225,6 +225,15 @@ impl<V: ZerocopyPostingValue, S: UniversalRead> OnDiskPostings<V, S> {
                         byte_offset: header.offset,
                         length: header.posting_size::<V>() as u64,
                     };
+                    // A corrupt header must not overflow the end of the range
+                    if header.offset.checked_add(range.length).is_none() {
+                        header_err.set(Some(UniversalIoError::OutOfBounds {
+                            start: header.offset,
+                            end: u64::MAX,
+                            elements: 0,
+                        }));
+                        return None;
+                    }
                     Some(((token_id, header), range))
                 }
                 Err(err) => {
@@ -283,6 +292,39 @@ impl<V: ZerocopyPostingValue, S: UniversalRead> OnDiskPostings<V, S> {
         let HeadersBatch { headers, .. } = self.headers_iter(token_ids)?;
 
         self.with_posting_views(headers, token_ids.len(), callback)
+    }
+
+    /// Check that every posting list is well-formed, see [`PostingListView::validate`].
+    ///
+    /// Reads the whole file, in batches of posting lists.
+    pub fn validate(&self) -> OperationResult<()> {
+        const BATCH_SIZE: usize = 1024;
+
+        // Headers past the end of the file fail to read
+        let posting_count = TokenId::try_from(self.header.posting_count).map_err(|_| {
+            OperationError::validation_error("posting count of postings file overflows")
+        })?;
+
+        let mut token_ids = Vec::with_capacity(BATCH_SIZE);
+        for start in (0..posting_count).step_by(BATCH_SIZE) {
+            let end = start
+                .saturating_add(BATCH_SIZE as TokenId)
+                .min(posting_count);
+            token_ids.clear();
+            token_ids.extend(start..end);
+            self.with_existing_postings(&token_ids, |views| {
+                for (token_id, view) in views {
+                    view.validate().map_err(|reason| {
+                        OperationError::validation_error(format!(
+                            "posting list of token {token_id} is invalid: {reason}",
+                        ))
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(())
     }
 
     pub fn all_postings(&self) -> OperationResult<Vec<PostingList<V>>> {

@@ -27,8 +27,7 @@ impl UnsizedValue for TestString {
     }
 
     fn from_bytes(data: &[u8]) -> Self {
-        let s = String::from_utf8(data.to_vec()).expect("Failed to convert bytes to string");
-        TestString(s)
+        TestString(String::from_utf8_lossy(data).into_owned())
     }
 }
 
