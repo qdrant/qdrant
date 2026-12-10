@@ -78,7 +78,7 @@ pub struct Generation {
 /// working shard never changes its list, see `LocalShard::generations` in the `collection` crate.
 /// Before adding a method that changes a list in place, move the shard's list into a
 /// `SaveOnDisk`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<Generation>", into = "Vec<Generation>")]
 pub struct ShardGenerations {
     generations: Vec<Generation>,
@@ -159,19 +159,16 @@ impl ShardGenerations {
     /// A source's empty last generation is never kept: the recovered shard would then write under
     /// the same id as the source, and their diverged data would look like one history.
     ///
-    /// `source` is `None` for a snapshot without a list, from an older version. The recovered
-    /// shard then starts a fresh list.
+    /// A snapshot without a list, from an older version, doesn't come here: the recovered shard
+    /// starts a fresh list when it's loaded, see [`Self::load_or_start`].
     #[must_use]
-    pub fn recovered(source: Option<&Self>, version: SeqNumberType) -> Self {
-        let mut generations = match source {
-            Some(source) => source
-                .generations
-                .iter()
-                .copied()
-                .filter(|generation| generation.start < version)
-                .collect(),
-            None => Vec::new(),
-        };
+    pub fn recovered(source: &Self, version: SeqNumberType) -> Self {
+        let mut generations: Vec<_> = source
+            .generations
+            .iter()
+            .copied()
+            .filter(|generation| generation.start < version)
+            .collect();
 
         generations.push(Generation {
             id: GenerationId::random(),
@@ -186,9 +183,13 @@ impl ShardGenerations {
 
     /// Loads the generations of the shard at `shard_path`.
     ///
-    /// A shard without the file, with a file that can't be read, or with an empty list gets a
-    /// fresh generation starting at its current `version`. A fresh generation is always safe: at
-    /// worst, the next partial snapshot sync copies the whole shard.
+    /// A shard without the file, with a file that can't be parsed, or with an empty list gets a
+    /// fresh generation starting at its current `version`, which is saved. A fresh generation is
+    /// always safe: at worst, the next partial snapshot sync copies the whole shard.
+    ///
+    /// A file that exists but can't be read, for example because of a permission or IO error, is
+    /// kept on disk: the shard loads with a fresh generation that isn't saved, and the next load
+    /// tries the file again.
     ///
     /// Never fails: if the list can't be saved, the shard still loads with it, and the next load
     /// tries again.
@@ -196,7 +197,18 @@ impl ShardGenerations {
         let path = generations_path(shard_path);
 
         if path.exists() {
-            match common::fs::read_json::<Self>(&path) {
+            let bytes = match fs_err::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    log::error!(
+                        "Failed to read shard generations, keeping the file and loading with a \
+                         new generation that isn't saved: {err}",
+                    );
+                    return Self::starting_at(version);
+                }
+            };
+
+            match serde_json::from_slice::<Self>(&bytes) {
                 Ok(generations) if !generations.generations.is_empty() => return generations,
                 Ok(_) => {
                     log::warn!(
@@ -206,7 +218,7 @@ impl ShardGenerations {
                 }
                 Err(err) => {
                     log::warn!(
-                        "Failed to load shard generations from {}, starting a new generation: {err}",
+                        "Failed to parse shard generations from {}, starting a new generation: {err}",
                         path.display(),
                     );
                 }

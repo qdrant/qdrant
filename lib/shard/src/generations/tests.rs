@@ -60,7 +60,7 @@ fn test_visible() {
 
 #[test]
 fn test_recovered() {
-    let recovered = ShardGenerations::recovered(Some(&list(&[(A, 0), (B, 100)])), 130);
+    let recovered = ShardGenerations::recovered(&list(&[(A, 0), (B, 100)]), 130);
     assert_eq!(
         &recovered.generations()[..2],
         list(&[(A, 0), (B, 100)]).generations()
@@ -69,7 +69,7 @@ fn test_recovered() {
     assert_eq!(recovered.generations()[2].start, 130);
 
     // Each recovery gets a new id
-    let again = ShardGenerations::recovered(Some(&list(&[(A, 0), (B, 100)])), 130);
+    let again = ShardGenerations::recovered(&list(&[(A, 0), (B, 100)]), 130);
     assert_ne!(recovered.last().unwrap().id, again.last().unwrap().id);
 }
 
@@ -77,7 +77,7 @@ fn test_recovered() {
 fn test_recovered_drops_empty_source_generation() {
     // The source recovered at 100 and has no updates of its own yet. The recovered shard must not
     // write under the source's id.
-    let recovered = ShardGenerations::recovered(Some(&list(&[(A, 0), (B, 100)])), 100);
+    let recovered = ShardGenerations::recovered(&list(&[(A, 0), (B, 100)]), 100);
     assert_eq!(recovered.generations().len(), 2);
     assert_eq!(recovered.generations()[0], generation(A, 0));
     assert_ne!(
@@ -85,13 +85,6 @@ fn test_recovered_drops_empty_source_generation() {
         GenerationId(Uuid::from_u128(B))
     );
     assert_eq!(recovered.generations()[1].start, 100);
-}
-
-#[test]
-fn test_recovered_without_source_list() {
-    let recovered = ShardGenerations::recovered(None, 42);
-    assert_eq!(recovered.generations().len(), 1);
-    assert_eq!(recovered.generations()[0].start, 42);
 }
 
 #[test]
@@ -103,7 +96,7 @@ fn test_recovered_keeps_last_generations() {
     };
 
     let version = MAX_GENERATIONS as SeqNumberType * 10;
-    let recovered = ShardGenerations::recovered(Some(&source), version);
+    let recovered = ShardGenerations::recovered(&source, version);
 
     assert_eq!(recovered.generations().len(), MAX_GENERATIONS);
     assert_eq!(
@@ -126,7 +119,7 @@ fn test_load_or_start() {
     let loaded = ShardGenerations::load_or_start(dir.path(), 100);
     assert_eq!(loaded, started);
 
-    let recovered = ShardGenerations::recovered(Some(&loaded), 100);
+    let recovered = ShardGenerations::recovered(&loaded, 100);
     recovered.save(dir.path()).unwrap();
     let loaded = ShardGenerations::load_or_start(dir.path(), 100);
     assert_eq!(loaded, recovered);
