@@ -581,7 +581,7 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
     target.stop_gracefully().await;
 }
 
-/// The plan's example: W2 is created from a snapshot of W1, and both apply different updates.
+/// Two writers diverge: W2 is created from a snapshot of W1, and both apply different updates.
 /// A reader that followed W1 past the fork then syncs from W2 with a partial snapshot, and must
 /// end up with W2's data, not a mix of both.
 #[tokio::test(flavor = "multi_thread")]

@@ -180,7 +180,8 @@ impl LocalShard {
                         "Partial snapshot of shard at version {source_version}: {}",
                         match sync_kind {
                             Some(sync_kind) => format!("{sync_kind:?}"),
-                            None => "reader's history is unknown, its manifest is kept".to_string(),
+                            None => "reader has no visible generations, its manifest is kept"
+                                .to_string(),
                         },
                     );
                     manifest

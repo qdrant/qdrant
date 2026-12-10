@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use collection::collection::Collection;
@@ -94,9 +95,9 @@ pub async fn stream_shard_snapshot(
                 let (_, old_manifest) = old_manifest
                     .clone()
                     .for_partial_snapshot(generations, current_manifest.max_version());
-                old_manifest
+                Cow::Owned(old_manifest)
             }
-            None => old_manifest.clone(),
+            None => Cow::Borrowed(old_manifest),
         };
 
         if old_manifest.same_segments(&current_manifest) {

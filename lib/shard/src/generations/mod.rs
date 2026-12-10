@@ -116,8 +116,8 @@ impl From<ShardGenerations> for Vec<Generation> {
 /// How a reader syncs from a source with a partial snapshot, see [`ShardGenerations::sync_kind`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncKind {
-    /// The reader is at or before the fork point: send the files that changed after the reader's
-    /// versions.
+    /// The reader is at the fork point: send the files that changed after the reader's versions.
+    /// `fork_point` is always the reader's version.
     Forward { fork_point: SeqNumberType },
     /// The reader is past the fork point: its files with versions above the fork point must be
     /// sent again.

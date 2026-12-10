@@ -23,7 +23,7 @@ fn list(generations: &[(u128, SeqNumberType)]) -> ShardGenerations {
     ShardGenerations::try_from(generations).unwrap()
 }
 
-/// W2 from the plan: created from a snapshot of W1 at version 100, now at version 110
+/// A source W2, created from a snapshot of another writer W1 at version 100, now at version 110
 fn source() -> (ShardGenerations, SeqNumberType) {
     (list(&[(A, 0), (B, 100)]), 110)
 }
@@ -55,7 +55,7 @@ fn manifest(
     manifest
 }
 
-/// A reader at version 120 on the plan's example: segments with files from before the fork, at
+/// A reader that followed W1 up to version 120: segments with files from before the fork, at
 /// the fork point, and after it, versioned and not
 fn reader_segments() -> Vec<SegmentManifest> {
     vec![
