@@ -18,6 +18,9 @@
 //! [`EntryStream`], so it does not depend on how the reads are awaited.
 //! [`LinksStream`] is the synchronous implementation: it blocks the search
 //! thread in [`ReadPipeline::wait`](common::universal_io::ReadPipeline::wait).
+//! [`AsyncLinksStream`] is the asynchronous one: it frees the thread while
+//! reads are in flight. It is not used by the search path yet, only by the
+//! experiment hooks in [`bench`].
 //!
 //! Used only when all of these hold (see [`HnswGraph::search`]); every other
 //! search takes the existing paths unchanged:
@@ -31,6 +34,8 @@
 //! [`HnswGraph::Batched`]: super::graph::HnswGraph::Batched
 //! [`SearchScorers::WithVectors`]: super::graph::SearchScorers::WithVectors
 
+mod async_stream;
+mod bench;
 mod entry_stream;
 mod search;
 #[cfg(test)]
@@ -38,9 +43,11 @@ mod tests;
 
 use std::sync::atomic::AtomicBool;
 
-use common::types::ScoredPointOffset;
-use common::universal_io::{UniversalKind, UniversalRead};
+pub(super) use async_stream::AsyncLinksStream;
+use common::types::{ScoreType, ScoredPointOffset};
+use common::universal_io::{UniversalKind, UniversalRead, UniversalReadAsync};
 pub(super) use entry_stream::{EntryStream, LinksStream};
+use tokio::sync::Semaphore;
 
 use super::GraphWithVectorsScorers;
 use super::entry_points::EntryPoint;
@@ -95,4 +102,36 @@ pub(super) fn search_with_vectors<S: UniversalRead>(
         stream,
         entry_score,
     ))
+}
+
+/// Streaming search with the asynchronous driver: the thread is free while
+/// reads are in flight.
+///
+/// Doesn't score the entry point itself (that is a blocking read of its
+/// quantized vector): `entry_score` is used instead.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_with_vectors_async<S: UniversalReadAsync>(
+    graph: &GraphLayersBatched<S>,
+    top: usize,
+    ef: usize,
+    scorers: GraphWithVectorsScorers<'_>,
+    entry_point: EntryPoint,
+    entry_score: ScoreType,
+    window: usize,
+    inflight_limit: Option<&Semaphore>,
+    is_stopped: &AtomicBool,
+) -> OperationResult<Vec<ScoredPointOffset>> {
+    let stream = AsyncLinksStream::new(&graph.links, inflight_limit);
+    search::search_core(
+        graph,
+        top,
+        ef,
+        scorers,
+        entry_point,
+        window,
+        is_stopped,
+        stream,
+        || Ok(entry_score),
+    )
+    .await
 }

@@ -16,6 +16,13 @@ edge = { path = "../..", features = ["serverless"] }
 common = { path = "../../../common/common" }
 io_bridge_object_store = { path = "../../../common/io_bridge_object_store" }
 io_bridge_uio_grpc = { path = "../../../common/io_bridge_uio_grpc" }
+segment = { path = "../../../segment", default-features = false }
+
+atomic_refcell = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+tokio = { workspace = true }
 
 fs-err = { workspace = true }
 object_store = { workspace = true }

@@ -1,10 +1,11 @@
 use common::ambient;
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
-use common::types::{PointOffsetType, ScoredPointOffset};
-use common::universal_io::{MmapFs, UniversalKind, UniversalRead};
+use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
+use common::universal_io::{MmapFs, UniversalKind, UniversalRead as _, UniversalReadAsync};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tempfile::Builder;
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::data_types::vectors::VectorElementType;
@@ -20,9 +21,10 @@ const TOP: usize = 5;
 const EF: usize = 64;
 const DISTANCE: Distance = Distance::Cosine;
 
-/// The streaming search finds the exact top on a small graph, for windows
-/// smaller and larger than the pipeline queue of the backend: local mmap, and
-/// a disk cache over a blob store (the cold read-only setup).
+/// The streaming search, with both drivers, finds the exact top on a small
+/// graph, for windows smaller and larger than the pipeline queue of the
+/// backend: local mmap, and a disk cache over a blob store (the cold
+/// read-only setup).
 #[test]
 fn test_streaming_with_vectors_finds_exact_top() {
     let _scope = ambient::test_guard();
@@ -49,7 +51,7 @@ fn test_streaming_with_vectors_finds_exact_top() {
     check_exact_top(&graph, &vector_holder, &mut rng);
 }
 
-fn check_exact_top<S: UniversalRead>(
+fn check_exact_top<S: UniversalReadAsync>(
     graph: &GraphLayersBatched<S>,
     vector_holder: &TestRawScorerProducer,
     rng: &mut StdRng,
@@ -86,6 +88,31 @@ fn check_exact_top<S: UniversalRead>(
                 search_with_vectors(graph, TOP, EF, scorers, entry, window, &DEFAULT_STOPPED)
                     .unwrap();
             assert_eq!(result, reference, "window={window}");
+
+            for inflight_limit in [None, Some(Semaphore::new(2))] {
+                // Inside a runtime, as in production: blocking IO would panic here.
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let result = runtime
+                    .block_on(search_with_vectors_async(
+                        graph,
+                        TOP,
+                        EF,
+                        scorers,
+                        entry,
+                        ScoreType::MIN,
+                        window,
+                        inflight_limit.as_ref(),
+                        &DEFAULT_STOPPED,
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    result, reference,
+                    "async, window={window}, inflight_limit={inflight_limit:?}"
+                );
+            }
         }
     }
 }

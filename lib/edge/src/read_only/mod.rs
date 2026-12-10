@@ -133,4 +133,12 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     pub fn segments_count(&self) -> usize {
         self.segments.read().len()
     }
+
+    /// Experiment hook: handles of the currently open segments.
+    pub fn bench_segment_handles(
+        &self,
+    ) -> Vec<std::sync::Arc<parking_lot::RwLock<segment::segment::read_only::ReadOnlySegment<S>>>>
+    {
+        self.segments.read().read_handles()
+    }
 }

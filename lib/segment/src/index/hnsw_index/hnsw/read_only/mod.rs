@@ -2,6 +2,7 @@
 // handled here for backward compatibility with the new `memory` parameter
 #![allow(deprecated)]
 
+mod bench;
 mod read;
 
 use std::path::{Path, PathBuf};

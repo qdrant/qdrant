@@ -395,6 +395,21 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         point_id: PointOffsetType,
         level: usize,
     ) -> OperationResult<EntryRequest> {
+        let reindexed = match level {
+            0 => None,
+            _ => Some(self.reindexed(point_id)?),
+        };
+        self.entry_request_with(point_id, level, reindexed)
+    }
+
+    /// [`Self::entry_request`] with the reindex lookup already done
+    /// (`reindexed` is required for levels > 0).
+    fn entry_request_with(
+        &self,
+        point_id: PointOffsetType,
+        level: usize,
+        reindexed: Option<PointOffsetType>,
+    ) -> OperationResult<EntryRequest> {
         let CompressionInfo::CompressedWithVectors {
             base_vector_layout,
             link_vector_size: _,
@@ -405,10 +420,14 @@ impl<S: UniversalRead> GraphLinksFile<S> {
                 "Entry requests are only supported for graph links with vectors",
             ));
         };
-        let index = if level == 0 {
-            point_id as usize
-        } else {
-            self.level_offsets[level] as usize + self.reindexed(point_id)? as usize
+        let index = match (level, reindexed) {
+            (0, _) => point_id as usize,
+            (_, Some(reindexed)) => self.level_offsets[level] as usize + reindexed as usize,
+            (_, None) => {
+                return Err(OperationError::service_error(
+                    "Reindex lookup is required for levels > 0",
+                ));
+            }
         };
         let (start, end) = self
             .offsets()
@@ -469,6 +488,29 @@ pub(crate) struct EntryRequest {
 }
 
 impl<S: UniversalReadAsync> GraphLinksFile<S> {
+    /// [`Self::entry_request`] without blocking: the reindex lookup
+    /// (levels > 0) is awaited.
+    pub(crate) async fn entry_request_async(
+        &self,
+        point_id: PointOffsetType,
+        level: usize,
+    ) -> OperationResult<EntryRequest> {
+        let reindexed = match level {
+            0 => None,
+            _ => {
+                let range = self
+                    .reindex_range(point_id)
+                    .into_byte_range::<PointOffsetType>();
+                let bytes = self
+                    .file
+                    .read_bytes_async(range, Random, align_of::<PointOffsetType>())
+                    .await?;
+                Some(bytemuck::pod_read_unaligned::<PointOffsetType>(&bytes))
+            }
+        };
+        self.entry_request_with(point_id, level, reindexed)
+    }
+
     pub async fn preload_offsets(file: S, format: GraphLinksFormat) -> UioResult<S> {
         let prefetch = async {
             let header_len = (HEADER_MAX_SIZE as u64).min(file.len::<u8>()?);
