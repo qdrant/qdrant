@@ -49,6 +49,7 @@ use crate::actix::api::vector_name_api::config_vector_name_api;
 use crate::actix::auth::{AuthTransform, WhitelistItem};
 use crate::actix::web_ui::{WEB_UI_PATH, web_ui_factory, web_ui_folder};
 use crate::common::auth::AuthKeys;
+use crate::common::auth::api_keys::ApiKeyStore;
 use crate::common::debugger::DebuggerState;
 use crate::common::health;
 use crate::common::http_client::{HttpClient, Redirects, ServerCertVerification};
@@ -66,6 +67,7 @@ pub fn init(
     telemetry_collector: Arc<TelemetryCollector>,
     health_checker: Option<Arc<health::HealthChecker>>,
     settings: Settings,
+    api_keys: Option<ApiKeyStore>,
     logger_handle: LoggerHandle,
 ) -> io::Result<()> {
     actix_web::rt::System::new().block_on(async {
@@ -73,7 +75,7 @@ pub fn init(
         let pass = new_unchecked_verification_pass();
         let auth = Auth::new_internal(Access::full("Service initialization"));
         let auth_keys =
-            AuthKeys::try_create(&settings.service, dispatcher.toc(&auth, &pass).clone());
+            api_keys.map(|keys| AuthKeys::new(keys, dispatcher.toc(&auth, &pass).clone()));
         let upload_dir = dispatcher.toc(&auth, &pass).upload_dir().unwrap();
         let dispatcher_data = web::Data::from(dispatcher);
         let actix_telemetry_collector = telemetry_collector.actix_telemetry_collector.clone();
