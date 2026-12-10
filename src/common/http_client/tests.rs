@@ -86,6 +86,7 @@ impl TestServer {
             verify_https_client_certificate,
             server_cert_verification,
             Redirects::Follow,
+            None,
         )
         .unwrap()
         .get(&self.url)
@@ -151,6 +152,7 @@ fn start_http_server(response: String) -> (String, Arc<AtomicUsize>) {
 /// Server that redirects to a target server, both count the requests they received
 struct RedirectServers {
     redirect_url: String,
+    target_url: String,
     redirect_requests: Arc<AtomicUsize>,
     target_requests: Arc<AtomicUsize>,
 }
@@ -166,19 +168,27 @@ impl RedirectServers {
 
         Self {
             redirect_url,
+            target_url,
             redirect_requests,
             target_requests,
         }
     }
 
     async fn get(&self, redirects: Redirects) -> reqwest::Response {
-        https_client(None, None, false, ServerCertVerification::Strict, redirects)
-            .unwrap()
-            .get(&self.redirect_url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .unwrap()
+        https_client(
+            None,
+            None,
+            false,
+            ServerCertVerification::Strict,
+            redirects,
+            None,
+        )
+        .unwrap()
+        .get(&self.redirect_url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
     }
 }
 
@@ -311,6 +321,142 @@ async fn test_refuse_redirects() {
     let servers = RedirectServers::start();
 
     let response = servers.get(Redirects::Refuse).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+
+    assert_eq!(servers.redirect_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(servers.target_requests.load(Ordering::SeqCst), 0);
+}
+
+fn allowlist(entries: &[String]) -> SnapshotUrlAllowlist {
+    serde_json::from_value(serde_json::json!(entries)).unwrap()
+}
+
+async fn get_with_redirect_allowlist(
+    url: &str,
+    redirect_allowlist: Option<&SnapshotUrlAllowlist>,
+) -> reqwest::Result<reqwest::Response> {
+    https_client(
+        None,
+        None,
+        false,
+        ServerCertVerification::Strict,
+        Redirects::Follow,
+        redirect_allowlist,
+    )
+    .unwrap()
+    .get(url)
+    .timeout(Duration::from_secs(10))
+    .send()
+    .await
+}
+
+/// With an allowlist, redirects are only followed to URLs that match it
+#[tokio::test]
+async fn test_redirect_allowlist() {
+    let mut source = mockito::Server::new_async().await;
+    let mut target = mockito::Server::new_async().await;
+
+    let redirect = source
+        .mock("GET", "/redirect")
+        .with_status(302)
+        .with_header("location", &format!("{}/snapshots/a", target.url()))
+        .expect(4)
+        .create_async()
+        .await;
+    let snapshot = target
+        .mock("GET", "/snapshots/a")
+        .with_status(200)
+        // Without allowlist, with allowlist for the host, and with allowlist for the path
+        .expect(3)
+        .create_async()
+        .await;
+
+    let url = format!("{}/redirect", source.url());
+
+    // Without allowlist, follow any redirect
+    let response = get_with_redirect_allowlist(&url, None).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    // Redirect target is allowed
+    for target_entry in [target.url(), format!("{}/snapshots", target.url())] {
+        let allowlist = allowlist(&[source.url(), target_entry]);
+        let response = get_with_redirect_allowlist(&url, Some(&allowlist))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    // Redirect target is not allowed, it must not receive a request. The servers only differ
+    // in their port.
+    let allowlist = allowlist(&[source.url(), format!("{}/other", target.url())]);
+    let err = get_with_redirect_allowlist(&url, Some(&allowlist))
+        .await
+        .unwrap_err();
+    assert!(err.is_redirect(), "unexpected error: {err:?}");
+
+    redirect.assert_async().await;
+    snapshot.assert_async().await;
+}
+
+/// With an allowlist, each hop of a redirect chain is checked
+#[tokio::test]
+async fn test_redirect_allowlist_chain() {
+    let mut source = mockito::Server::new_async().await;
+    let mut allowed = mockito::Server::new_async().await;
+    let mut denied = mockito::Server::new_async().await;
+
+    let first = source
+        .mock("GET", "/redirect")
+        .with_status(307)
+        .with_header("location", &format!("{}/redirect", allowed.url()))
+        .expect(1)
+        .create_async()
+        .await;
+    let second = allowed
+        .mock("GET", "/redirect")
+        .with_status(307)
+        .with_header("location", &format!("{}/snapshot", denied.url()))
+        .expect(1)
+        .create_async()
+        .await;
+    let snapshot = denied
+        .mock("GET", "/snapshot")
+        .with_status(200)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let allowlist = allowlist(&[source.url(), allowed.url()]);
+    let err = get_with_redirect_allowlist(&format!("{}/redirect", source.url()), Some(&allowlist))
+        .await
+        .unwrap_err();
+    assert!(err.is_redirect(), "unexpected error: {err:?}");
+
+    first.assert_async().await;
+    second.assert_async().await;
+    snapshot.assert_async().await;
+}
+
+/// Refusing redirects wins over an allowlist that would allow the redirect target
+#[tokio::test]
+async fn test_refuse_redirects_with_allowlist() {
+    let servers = RedirectServers::start();
+    let allowlist = allowlist(&[servers.redirect_url.clone(), servers.target_url.clone()]);
+
+    let response = https_client(
+        None,
+        None,
+        false,
+        ServerCertVerification::Strict,
+        Redirects::Refuse,
+        Some(&allowlist),
+    )
+    .unwrap()
+    .get(&servers.redirect_url)
+    .timeout(Duration::from_secs(10))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::FOUND);
 
     assert_eq!(servers.redirect_requests.load(Ordering::SeqCst), 1);

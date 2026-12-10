@@ -11,12 +11,15 @@ use collection::shards::shard::PeerId;
 use common::flags::FeatureFlags;
 use config::{Config, ConfigError, Environment, File, FileFormat, Source};
 use serde::Deserialize;
+use storage::content_manager::errors::StorageError;
 use storage::types::StorageConfig;
+use url::Url;
 use validator::{Validate, ValidationError};
 
 use crate::common::audit::AuditConfig;
 use crate::common::debugger::DebuggerConfig;
 use crate::common::inference::config::InferenceConfig;
+use crate::common::snapshot_url_allowlist::SnapshotUrlAllowlist;
 use crate::tracing;
 
 const MAX_PEER_ID: u64 = (1 << 53) - 1;
@@ -107,6 +110,14 @@ pub struct ServiceConfig {
     #[serde(default = "default_snapshot_url_recovery")]
     pub enable_snapshot_url_recovery: bool,
 
+    /// Remote targets that snapshots may be recovered from, as `scheme://host[:port][/path]`.
+    /// The host and the path may contain `*` as wildcard.
+    /// If not set, snapshots can be recovered from any remote URL.
+    /// If set, a remote URL must match one of the entries, and redirects must stay within them.
+    /// Snapshot shard transfers between cluster peers keep working.
+    #[serde(default)]
+    pub snapshot_url_recovery_allowlist: Option<SnapshotUrlAllowlist>,
+
     /// Whether to enable `PATCH /cluster/consensus_state`, which changes consensus state
     /// of a single peer without going through consensus.
     /// Last resort tool to repair broken clusters. Disabled by default.
@@ -121,6 +132,28 @@ impl ServiceConfig {
 
     pub fn enforce_internal_auth(&self) -> bool {
         self.enforce_internal_auth.unwrap_or(true)
+    }
+
+    /// Check whether snapshots may be recovered from the given remote (http/https) URL.
+    ///
+    /// Must be checked before connecting to a URL a user provided.
+    pub fn check_snapshot_url_recovery(&self, url: &Url) -> Result<(), StorageError> {
+        if !self.enable_snapshot_url_recovery {
+            return Err(StorageError::forbidden(
+                "Snapshot recovery from remote URLs is disabled in the configuration",
+            ));
+        }
+
+        if let Some(allowlist) = &self.snapshot_url_recovery_allowlist
+            && !allowlist.is_allowed(url)
+        {
+            return Err(StorageError::forbidden(
+                "Snapshot recovery from this remote URL is not allowed, \
+                 it does not match service.snapshot_url_recovery_allowlist in the configuration",
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -795,6 +828,91 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    fn service_config(config: &str, env: &[(&str, &str)]) -> Result<ServiceConfig, ConfigError> {
+        let env = env
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let settings = Config::builder()
+            .add_source(File::from_str(DEFAULT_CONFIG, FileFormat::Yaml))
+            .add_source(File::from_str(config, FileFormat::Yaml))
+            .add_source(
+                Environment::with_prefix("QDRANT")
+                    .separator("__")
+                    .source(Some(env)),
+            )
+            .build()?
+            .try_deserialize::<Settings>()?;
+        Ok(settings.service)
+    }
+
+    #[test]
+    fn test_snapshot_url_recovery_allowlist() {
+        let allowed = Url::parse("https://snapshots.example.com/a.snapshot").unwrap();
+        let wildcard = Url::parse("https://a.storage.example.com/a.snapshot").unwrap();
+        let denied = Url::parse("https://other.example.com/a.snapshot").unwrap();
+
+        // Not set by default, all URLs are allowed
+        let service = service_config("", &[]).unwrap();
+        assert_eq!(service.snapshot_url_recovery_allowlist, None);
+        for url in [&allowed, &wildcard, &denied] {
+            assert!(service.check_snapshot_url_recovery(url).is_ok());
+        }
+
+        // Set in the config file, or as comma separated list in the environment
+        let from_file = service_config(
+            "service:\n\
+             \x20 snapshot_url_recovery_allowlist:\n\
+             \x20   - https://snapshots.example.com\n\
+             \x20   - https://*.storage.example.com\n",
+            &[],
+        )
+        .unwrap();
+        let from_env = service_config(
+            "",
+            &[(
+                "QDRANT__SERVICE__SNAPSHOT_URL_RECOVERY_ALLOWLIST",
+                "https://snapshots.example.com,https://*.storage.example.com",
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            from_file.snapshot_url_recovery_allowlist,
+            from_env.snapshot_url_recovery_allowlist,
+        );
+        for service in [from_file, from_env] {
+            assert!(service.check_snapshot_url_recovery(&allowed).is_ok());
+            assert!(service.check_snapshot_url_recovery(&wildcard).is_ok());
+            assert!(matches!(
+                service.check_snapshot_url_recovery(&denied),
+                Err(StorageError::Forbidden { .. }),
+            ));
+        }
+
+        // Empty list allows nothing
+        let service =
+            service_config("service:\n  snapshot_url_recovery_allowlist: []\n", &[]).unwrap();
+        assert!(service.check_snapshot_url_recovery(&allowed).is_err());
+
+        // Disabled URL recovery wins over the allowlist
+        let service = service_config(
+            "service:\n\
+             \x20 enable_snapshot_url_recovery: false\n\
+             \x20 snapshot_url_recovery_allowlist:\n\
+             \x20   - https://snapshots.example.com\n",
+            &[],
+        )
+        .unwrap();
+        assert!(service.check_snapshot_url_recovery(&allowed).is_err());
+
+        // Invalid entry must fail to load, rather than be ignored
+        let result = service_config(
+            "service:\n  snapshot_url_recovery_allowlist: [snapshots.example.com]\n",
+            &[],
+        );
+        assert!(result.is_err());
+    }
 
     /// The commented `indexing_service` example in the default configuration parses, and its
     /// values are the defaults it states.

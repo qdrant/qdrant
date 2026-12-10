@@ -16,7 +16,6 @@ use collection::operations::snapshot_ops::{
     ShardSnapshotLocation, SnapshotDescription, SnapshotPriority,
 };
 use collection::operations::verification::new_unchecked_verification_pass;
-use storage::content_manager::errors::StorageError;
 use storage::content_manager::snapshots::{
     do_create_full_snapshot, do_delete_collection_snapshot, do_delete_full_snapshot,
     do_list_full_snapshots,
@@ -295,10 +294,8 @@ impl ShardSnapshots for ShardSnapshotsService {
         let snapshot_priority = SnapshotPriority::try_from(snapshot_priority)?;
 
         // In a snapshot shard transfer, the receiver downloads the snapshot from the REST API of
-        // the source peer. If URL recovery is disabled, allow only that.
-        if !self.service_config.enable_snapshot_url_recovery
-            && let ShardSnapshotLocation::Url(url) = &snapshot_location
-        {
+        // the source peer. That is always allowed, other URLs only if the configuration allows it.
+        if let ShardSnapshotLocation::Url(url) = &snapshot_location {
             let is_shard_transfer = match snapshot_priority {
                 SnapshotPriority::ShardTransfer => true,
                 SnapshotPriority::NoSync
@@ -312,10 +309,7 @@ impl ShardSnapshots for ShardSnapshotsService {
                     .get_channel_service()
                     .is_peer_host(url, from_peer_id)
             {
-                return Err(Status::from(StorageError::forbidden(
-                    "Snapshot recovery from remote URLs is disabled in the configuration, \
-                     except for shard transfers from cluster peers",
-                )));
+                self.service_config.check_snapshot_url_recovery(url)?;
             }
         }
 
