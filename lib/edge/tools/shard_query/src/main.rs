@@ -99,6 +99,7 @@
 //! scenario.
 
 mod backend;
+mod bench;
 mod cli;
 mod parse;
 mod phases;
@@ -187,6 +188,16 @@ where
     let result = trace::span!("prepare").enter(|| request.fill_random_vector(&shard));
     phases.finish("prepare", before_prepare)?;
     result?;
+
+    if let cli::Command::Search(args) = &cli.command
+        && args.bench_clients.is_some()
+    {
+        let before_bench = phases.start();
+        let result = trace::span!("bench")
+            .enter(|| bench::run_bench(&shard, &shard.with(&current_scope()), &request, args));
+        phases.finish("bench", before_bench)?;
+        return result;
+    }
 
     let before_query = phases.start();
     let result = trace::span!("query").enter(|| request.run(&shard.with(&current_scope())));

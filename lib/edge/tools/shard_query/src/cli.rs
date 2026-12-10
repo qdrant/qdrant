@@ -9,6 +9,17 @@ use edge::Filter;
 
 use crate::parse::{build_kv_filter, parse_filter_arg};
 
+/// Execution model for `search --bench-clients`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum BenchMode {
+    /// Full shard search path (`ReadOnlyEdgeShard::search`, current code).
+    Shard,
+    /// Streaming HNSW per segment, sync IO driver on a rayon pool of `--bench-threads`.
+    Sync,
+    /// Streaming HNSW per segment, async IO driver on `--bench-threads` single-threaded executors.
+    Async,
+}
+
 /// Storage backend to read the shard from.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Backend {
@@ -289,6 +300,40 @@ pub struct SearchArgs {
     /// the shard config after the shard opens.
     #[arg(long)]
     pub vector: Option<String>,
+
+    /// Benchmark mode: run this many concurrent clients, each issuing
+    /// `--bench-queries-per-client` searches with distinct random vectors, and
+    /// report QPS and latency percentiles instead of printing results.
+    #[arg(long)]
+    pub bench_clients: Option<usize>,
+
+    /// Searches per benchmark client (run back to back).
+    #[arg(long, default_value_t = 1)]
+    pub bench_queries_per_client: usize,
+
+    /// How segment searches are executed in benchmark mode.
+    #[arg(long, value_enum, default_value = "sync")]
+    pub bench_mode: BenchMode,
+
+    /// Worker threads executing segment searches (sync: rayon pool size;
+    /// async: number of single-threaded executors). Ignored by `shard` mode,
+    /// which uses the shard's own search pool (`--search-threads`).
+    #[arg(long, default_value_t = 8)]
+    pub bench_threads: usize,
+
+    /// Streaming window (reads in flight per segment search).
+    #[arg(long, default_value_t = 16)]
+    pub bench_window: usize,
+
+    /// `async` mode: cap on link reads in flight across all searches. Without
+    /// a cap, many concurrent async searches flood the object-store client
+    /// (at 128 clients, requests time out).
+    #[arg(long)]
+    pub bench_max_inflight: Option<usize>,
+
+    /// Seed for the benchmark query vectors.
+    #[arg(long, default_value_t = 42)]
+    pub bench_seed: u64,
 
     /// Name of the vector to search (for collections with named vectors). Omit
     /// to use the default/unnamed vector.

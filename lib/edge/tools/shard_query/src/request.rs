@@ -267,6 +267,33 @@ impl PreparedRequest {
         }
     }
 
+    /// A copy of this search request with the dense query vector replaced (bench).
+    pub fn search_with_vector(&self, vector: Vec<f32>) -> Option<Self> {
+        let Self::Search(request) = self else {
+            return None;
+        };
+        let mut request = request.clone();
+        let QueryEnum::Nearest(named) = &mut request.query else {
+            return None;
+        };
+        named.query = VectorInternal::Dense(vector);
+        Some(Self::Search(request))
+    }
+
+    /// Dimension of the dense query vector, if this is a dense search (bench).
+    pub fn dense_dim(&self) -> Option<usize> {
+        let Self::Search(request) = self else {
+            return None;
+        };
+        let QueryEnum::Nearest(named) = &request.query else {
+            return None;
+        };
+        let VectorInternal::Dense(vector) = &named.query else {
+            return None;
+        };
+        Some(vector.len())
+    }
+
     /// Replace an omitted `--vector` (the empty placeholder from
     /// [`build`](Self::build)) with a random one, its dimension read from the
     /// now-open shard's config. No-op for scroll/text/count/facet and explicit vectors.

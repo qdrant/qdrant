@@ -2396,17 +2396,23 @@ name = "edge-shard-query"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atomic_refcell",
  "clap",
  "common",
  "edge",
  "env_logger",
  "fs-err",
+ "futures",
  "io_bridge_object_store",
  "io_bridge_uio_grpc",
  "log",
  "object_store",
+ "parking_lot 0.13.0",
  "rand 0.10.4",
+ "rayon",
+ "segment",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
