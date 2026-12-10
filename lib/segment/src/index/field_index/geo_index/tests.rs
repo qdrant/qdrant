@@ -1377,13 +1377,14 @@ fn test_on_disk_filter_reports_unreadable_values() {
     }
     drop(builder.finalize().unwrap());
 
-    // Keep the header but cut off the per-point ranges and values, so every
-    // per-point read runs past the end of the file.
+    // Keep the header and the per-point ranges, 16 bytes for each of the 3
+    // points after the 4096 byte header, but cut off the values. So the index
+    // opens, and every per-point read runs past the end of the file.
     fs_err::OpenOptions::new()
         .write(true)
         .open(temp_dir.path().join("point_to_values.bin"))
         .unwrap()
-        .set_len(4096)
+        .set_len(4096 + 3 * 16)
         .unwrap();
 
     let index = reload_index(IndexType::OnDisk, &temp_dir, &empty_deleted());
