@@ -1133,21 +1133,35 @@ fn test_uuid_except_filter(#[case] index_type: IndexType) {
     let temp_dir = Builder::new().prefix("uuid_except_dir").tempdir().unwrap();
     let into_value = |uuid: &UuidIntType| Value::String(Uuid::from_u128(*uuid).to_string());
     save_map_index::<UuidIntType>(&data, temp_dir.path(), index_type, into_value);
-    let index = load_map_index::<UuidIntType>(&data, temp_dir.path(), index_type);
+    let mut index = load_map_index::<UuidIntType>(&data, temp_dir.path(), index_type);
+    // Point 2 would match; a deleted point must not be returned.
+    index.remove_point(2).unwrap();
 
-    let excluded = Uuid::from_u128(uuids[0]).to_string();
-    let condition = FieldCondition::new_match(
-        PayloadKeyType::new("test"),
-        Match::new_except(AnyVariants::Strings([excluded].into_iter().collect())),
-    );
-    let points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
+    // The second set excludes most postings.
+    for excluded in [vec![uuids[0]], vec![uuids[0], uuids[2], uuids[3]]] {
+        let condition = FieldCondition::new_match(
+            PayloadKeyType::new("test"),
+            Match::new_except(AnyVariants::Strings(
+                excluded
+                    .iter()
+                    .map(|uuid| Uuid::from_u128(*uuid).to_string())
+                    .collect(),
+            )),
+        );
+        let points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
 
-    let unique: HashSet<PointOffsetType> = points.iter().copied().collect();
-    assert_eq!(unique.len(), points.len(), "a point is returned twice");
-    let expected: HashSet<PointOffsetType> = (0..data.len() as PointOffsetType)
-        .filter(|&point| data[point as usize].iter().any(|uuid| *uuid != uuids[0]))
-        .collect();
-    assert_eq!(unique, expected);
+        let unique: HashSet<PointOffsetType> = points.iter().copied().collect();
+        assert_eq!(unique.len(), points.len(), "a point is returned twice");
+        let expected: HashSet<PointOffsetType> = (0..data.len() as PointOffsetType)
+            .filter(|&point| {
+                point != 2
+                    && data[point as usize]
+                        .iter()
+                        .any(|uuid| !excluded.contains(uuid))
+            })
+            .collect();
+        assert_eq!(unique, expected);
+    }
 }
 
 #[rstest]
