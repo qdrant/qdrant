@@ -13,6 +13,7 @@ use crate::index::condition_checker::TestBitOfId;
 use crate::index::field_index::bool_index::{
     BoolConditionChecker, ImmutableBoolIndex, MutableBoolIndex, ReadOnlyBoolIndex,
 };
+use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead as _;
 use crate::index::field_index::full_text_index::{
     FullTextConditionChecker, FullTextIndex, ReadOnlyFullTextIndex,
 };
@@ -106,8 +107,9 @@ pub enum ConditionCheckerEnum<'a> {
 impl ConditionCheckerEnum<'_> {
     /// Whether checking a point reads its values from a cold on-disk index.
     ///
-    /// Such indexes pay one synchronous page fault per point when checked one by
-    /// one; [`ConditionChecker::check_batched`] lets them prefetch a whole batch.
+    /// Such indexes pay synchronous disk reads per point when checked one by one;
+    /// [`ConditionChecker::check_batched`] lets them amortize those reads over a
+    /// whole batch, by prefetching or skipping them.
     /// Every other checker answers from memory, so batching it gains nothing.
     pub fn reads_cold_index(&self) -> bool {
         match self {
@@ -118,7 +120,8 @@ impl ConditionCheckerEnum<'_> {
             Self::Plain(_) | Self::TestBitOfId(_) => false,
             Self::BoolImmutable(_) | Self::BoolMutable(_) | Self::BoolRoMmap(_) => false,
             Self::NullImmutable(_) | Self::NullMutable(_) | Self::NullRoMmap(_) => false,
-            Self::FullTextWritable(_) | Self::FullTextRoMmap(_) => false,
+            Self::FullTextWritable(c) => c.index().is_cold(),
+            Self::FullTextRoMmap(c) => c.index().is_cold(),
             Self::GeoRadiusWritable(c) => c.index().is_cold(),
             Self::GeoBoundingBoxWritable(c) => c.index().is_cold(),
             Self::GeoPolygonWritable(c) => c.index().is_cold(),
