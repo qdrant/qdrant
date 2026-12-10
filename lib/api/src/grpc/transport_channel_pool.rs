@@ -6,6 +6,7 @@ use std::time::Duration;
 use rand::{RngExt, rng};
 use tokio::select;
 use tonic::codegen::InterceptedService;
+use tonic::metadata::AsciiMetadataValue;
 use tonic::service::Interceptor;
 use tonic::transport::{Channel, ClientTlsConfig, Error as TonicError, Uri};
 use tonic::{Code, Request, Status};
@@ -13,6 +14,7 @@ use tonic::{Code, Request, Status};
 use crate::HTTP_HEADER_API_KEY;
 use crate::grpc::dynamic_channel_pool::DynamicChannelPool;
 use crate::grpc::dynamic_pool::CountedItem;
+use crate::grpc::internal_api_key::InternalApiKey;
 use crate::grpc::qdrant::HealthCheckRequest;
 use crate::grpc::qdrant::qdrant_client::QdrantClient;
 use crate::grpc::timeout_status::classify_timeout;
@@ -82,20 +84,14 @@ enum RequestFailure {
 /// Adds a default timeout and optionally injects an API key for cluster authentication.
 pub struct PoolInterceptor {
     default_timeout: Duration,
-    api_key: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
+    api_key: Option<AsciiMetadataValue>,
 }
 
 impl PoolInterceptor {
-    fn new(default_timeout: Duration, api_key: Option<String>) -> Self {
+    fn new(default_timeout: Duration, api_key: Option<AsciiMetadataValue>) -> Self {
         Self {
             default_timeout,
-            api_key: api_key.map(|k| {
-                let mut value: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = k
-                    .parse()
-                    .expect("API key contains invalid characters for gRPC metadata");
-                value.set_sensitive(true);
-                value
-            }),
+            api_key,
         }
     }
 }
@@ -125,7 +121,7 @@ pub struct TransportChannelPool {
     grpc_timeout: Duration,
     connection_timeout: Duration,
     tls_config: Option<ClientTlsConfig>,
-    api_key: Option<String>,
+    api_key: InternalApiKey,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
 }
@@ -138,7 +134,7 @@ impl Default for TransportChannelPool {
             grpc_timeout: DEFAULT_GRPC_TIMEOUT,
             connection_timeout: DEFAULT_CONNECT_TIMEOUT,
             tls_config: None,
-            api_key: None,
+            api_key: InternalApiKey::default(),
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_timeout: DEFAULT_KEEPALIVE_TIMEOUT,
         }
@@ -152,7 +148,7 @@ impl TransportChannelPool {
         connection_timeout: Duration,
         pool_size: usize,
         tls_config: Option<ClientTlsConfig>,
-        api_key: Option<String>,
+        api_key: InternalApiKey,
         keepalive_interval: Duration,
         keepalive_timeout: Duration,
     ) -> Self {
@@ -288,7 +284,8 @@ impl TransportChannelPool {
 
         let intercepted_channel = InterceptedService::new(
             channel.item().clone(),
-            PoolInterceptor::new(timeout, self.api_key.clone()),
+            // Load the key per request, so a rotated key is used right away
+            PoolInterceptor::new(timeout, self.api_key.peer_key()),
         );
 
         let result: RequestFailure = select! {
