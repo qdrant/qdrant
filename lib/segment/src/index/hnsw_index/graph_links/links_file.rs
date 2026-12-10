@@ -38,9 +38,21 @@ pub struct GraphLinksFile<S: UniversalRead> {
     /// Decoder for [`Self::offsets_data`].
     offsets_reader: bitpacking_ordered::Reader,
     offsets_data: Vec<u8>,
+    /// Preloaded reindex table: [`PointOffsetType`] per point.
+    ///
+    /// Kept in RAM (4 bytes per point) so that reading links on levels > 0
+    /// doesn't need an extra round trip to look up the reindexed position.
+    reindex_data: Vec<PointOffsetType>,
     hnsw_m: HnswM,
     bits_per_unsorted: u8,
     compression: CompressionInfo,
+}
+
+/// Which part of the file a preload read is for.
+#[derive(Debug, Clone, Copy)]
+enum PreloadPart {
+    Offsets,
+    Reindex,
 }
 
 #[derive(Debug)]
@@ -145,8 +157,36 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         level_offsets.extend_from_slice(&file.read::<_, u64>(range, Random)?);
         level_offsets.push(last_offset_idx(offsets_parameters.length.get())?);
 
-        // Preload offsets once.
-        let offsets_data = file.read_bytes(offsets, Sequential, 1)?.to_vec();
+        // Preload offsets and the reindex table once, concurrently.
+        let reindex_range =
+            reindex_offset..reindex_offset + point_count * size_of::<PointOffsetType>() as u64;
+        let mut offsets_data = Vec::new();
+        let mut reindex_data = Vec::new();
+        let items = [
+            ReadBytesItem {
+                user_data: PreloadPart::Offsets,
+                range: offsets,
+                align: 1,
+            },
+            ReadBytesItem {
+                user_data: PreloadPart::Reindex,
+                range: reindex_range,
+                align: align_of::<PointOffsetType>(),
+            },
+        ];
+        for result in file.read_bytes_iter(items, Sequential)? {
+            let (part, data) = result?;
+            match part {
+                PreloadPart::Offsets => offsets_data = data.to_vec(),
+                PreloadPart::Reindex => reindex_data = bytemuck::pod_collect_to_vec(&data),
+            }
+        }
+        if reindex_data.len() as u64 != point_count {
+            return Err(OperationError::service_error(format!(
+                "Graph links reindex table has {} entries, expected {point_count}",
+                reindex_data.len(),
+            )));
+        }
 
         Ok(Self {
             file,
@@ -157,6 +197,7 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             offsets_offset,
             offsets_reader: offsets_parameters.validate()?,
             offsets_data,
+            reindex_data,
             hnsw_m,
             bits_per_unsorted: bits_per_unsorted(point_count)?,
             compression,
@@ -193,8 +234,7 @@ impl<S: UniversalRead> GraphLinksFile<S> {
 
     /// See [`super::view::GraphLinksView::point_level`].
     pub fn point_level(&self, point_id: PointOffsetType) -> OperationResult<usize> {
-        let range = self.reindex_range(point_id);
-        let reindexed = self.file.read::<_, PointOffsetType>(range, Random)?[0];
+        let reindexed = self.reindexed(point_id)?;
         Ok(find_level(u64::from(reindexed), &self.level_offsets))
     }
 
@@ -333,16 +373,12 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         let offset_indices = if level == 0 {
             arena.alloc_slice_fill_iter(point_ids.iter().map(|&id| id as usize))
         } else {
-            // Read the reindex
+            // Look up the preloaded reindex
             let level_offset = self.level_offsets[level] as usize;
             let indices = arena.alloc_slice_fill_default(point_ids.len());
-            let ranges = std::iter::zip(point_ids, &mut *indices)
-                .map(|(&id, out)| (out, self.reindex_range(id)));
-            self.file
-                .read_batch(ranges, Random, |out, reindexed: &[PointOffsetType]| {
-                    *out = level_offset + reindexed[0] as usize;
-                    OperationResult::Ok(())
-                })?;
+            for (&id, out) in std::iter::zip(point_ids, &mut *indices) {
+                *out = level_offset + self.reindexed(id)? as usize;
+            }
             indices
         };
 
@@ -373,11 +409,12 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             .unwrap()
     }
 
-    /// Byte range of the reindex table entry for the given point.
-    fn reindex_range(&self, point_id: PointOffsetType) -> ReadRange {
-        let offset =
-            self.reindex_offset + u64::from(point_id) * size_of::<PointOffsetType>() as u64;
-        ReadRange::one(offset)
+    /// Position of the given point in the reindex table.
+    fn reindexed(&self, point_id: PointOffsetType) -> OperationResult<PointOffsetType> {
+        self.reindex_data
+            .get(point_id as usize)
+            .copied()
+            .ok_or_else(|| OperationError::service_error("Point id out of reindex bounds"))
     }
 }
 
@@ -388,8 +425,15 @@ impl<S: UniversalReadAsync> GraphLinksFile<S> {
             let bytes = file
                 .read_bytes_async(0..header_len, Random, align_of::<Header>())
                 .await?;
-            let offsets = Header::parse(&bytes, format)?.offsets_range()?;
-            file.populate_range_async(offsets).await?;
+            let header = Header::parse(&bytes, format)?;
+            let offsets = header.offsets_range()?;
+            // Both the offsets and the reindex table are preloaded by `open`.
+            let (offsets_res, reindex_res) = futures::join!(
+                file.populate_range_async(offsets),
+                file.populate_range_async(0..header.reindex_end()),
+            );
+            offsets_res?;
+            reindex_res?;
             OperationResult::Ok(())
         };
         if let Err(err) = prefetch.await {
