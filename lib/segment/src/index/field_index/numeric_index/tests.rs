@@ -1,9 +1,12 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use blobstore::Blob;
 use common::ambient;
 use common::bitvec::{BitSlice, BitVec};
 use common::types::PointOffsetType;
+use io_bridge_object_store::{AsyncRead, BlobFile, BlobFs, BridgeRuntime};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
@@ -14,6 +17,7 @@ use tempfile::{Builder, TempDir};
 
 use super::*;
 use crate::common::operation_error::OperationResult;
+use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
 };
@@ -395,20 +399,37 @@ fn test_on_disk_numeric_index_reports_unreadable_values() {
     }
     drop(index_builder.finalize().unwrap());
 
-    // Keep the header but cut off the per-point ranges and values, so every
-    // per-point read runs past the end of the file.
-    let point_to_values = temp_dir.path().join("point_to_values.bin");
-    fs_err::OpenOptions::new()
-        .write(true)
-        .open(&point_to_values)
-        .unwrap()
-        .set_len(4096)
-        .unwrap();
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let deleted = empty_deleted();
+    let index = ReadOnlyNumericIndex::<
+        FloatPayloadType,
+        FloatPayloadType,
+        BlobFile<FlakyLocalSource>,
+    >::open_immutable(&fs, temp_dir.path(), Memory::Cold, &deleted)
+    .unwrap()
+    .unwrap();
 
-    let index = open_index_from_disk(temp_dir.path(), IndexType::Mmap, &empty_deleted());
-    assert!(index.get_values(0).is_err());
-    assert!(index.values_count(0).is_err());
-    assert!(index.values_is_empty(0).is_err());
+    let check_healthy = || {
+        let values = index.get_values(3).unwrap().unwrap().collect_vec();
+        assert_eq!(values, vec![3.0]);
+        assert_eq!(index.values_count(3).unwrap(), Some(1));
+        assert!(!index.values_is_empty(3).unwrap());
+    };
+
+    check_healthy();
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(index.get_values(3).map(|_| ()), "get_values");
+    assert_injected(index.values_count(3), "values_count");
+    assert_injected(index.values_is_empty(3), "values_is_empty");
+
+    // The failure was transient: nothing was cached as "no values".
+    fail_reads.store(false, Ordering::Relaxed);
+    check_healthy();
 }
 
 #[rstest]

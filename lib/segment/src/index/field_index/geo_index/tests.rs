@@ -1412,9 +1412,7 @@ fn test_on_disk_index_reports_unreadable_values() {
     use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 
     use super::read_only::ReadOnlyGeoIndex;
-    use crate::index::field_index::map_index::read_only::io_error_tests::{
-        FlakyLocalSource, assert_injected,
-    };
+    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 
     let (mut builder, temp_dir, _db) = create_builder(IndexType::OnDisk);
     let payload = json!({ "lon": BERLIN.lon, "lat": BERLIN.lat });

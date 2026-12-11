@@ -942,9 +942,7 @@ fn test_on_disk_index_reports_unreadable_values() {
     use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 
     use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
-    use crate::index::field_index::map_index::read_only::io_error_tests::{
-        FlakyLocalSource, assert_injected,
-    };
+    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 
     let _scope = ambient::test_guard();
     let temp_dir = Builder::new().prefix("mmap_unreadable").tempdir().unwrap();
