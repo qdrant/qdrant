@@ -11,6 +11,12 @@ use crate::index::UniversalReadExt;
 use crate::types::{IntPayloadType, UuidIntType};
 
 pub trait FacetIndex {
+    /// Whether this index stores exact payload values usable for `group_by`
+    /// reconstruction without normalizing or coercing non-string/int types.
+    fn supports_group_keys(&self) -> bool {
+        false
+    }
+
     /// Number of distinct values currently indexed.
     ///
     /// Used by the facet read path to decide between the full-scan and the
@@ -120,6 +126,16 @@ pub enum FacetIndexEnum<'a, S: UniversalReadExt = MmapFile> {
 }
 
 impl<'a, S: UniversalReadExt> FacetIndex for FacetIndexEnum<'a, S> {
+    fn supports_group_keys(&self) -> bool {
+        matches!(
+            self,
+            FacetIndexEnum::Keyword(_)
+                | FacetIndexEnum::Int(_)
+                | FacetIndexEnum::KeywordReadOnly(_)
+                | FacetIndexEnum::IntReadOnly(_)
+        )
+    }
+
     fn unique_values_count(&self) -> usize {
         match self {
             FacetIndexEnum::Keyword(index) => FacetIndex::unique_values_count(*index),

@@ -2147,6 +2147,7 @@ fn test_vector_compatibility_checks() {
                 &WithPayload {
                     enable: false,
                     payload_selector: None,
+                    from_index: false,
                 },
                 &WithVector::Bool(true),
                 None,
@@ -2164,6 +2165,7 @@ fn test_vector_compatibility_checks() {
                 &WithPayload {
                     enable: false,
                     payload_selector: None,
+                    from_index: false,
                 },
                 &WithVector::Bool(true),
                 None,
@@ -2780,6 +2782,7 @@ fn test_deferred_point_with_deferred_reads() {
             &WithPayload {
                 enable: true,
                 payload_selector: None,
+                from_index: false,
             },
             &WithVector::Bool(true),
             &AtomicBool::new(false),

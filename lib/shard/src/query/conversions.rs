@@ -51,6 +51,7 @@ impl From<rest::schema::SearchRequestInternal> for ShardQueryRequest {
             with_vector: with_vector.unwrap_or_default(),
             with_payload: with_payload.unwrap_or_default(),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         }
     }
 }
@@ -71,6 +72,7 @@ impl TryFrom<grpc::QueryShardPoints> for ShardQueryRequest {
             with_payload,
             with_vectors,
             with_prefetch_scores,
+            payload_from_index,
         } = value;
 
         let request = Self {
@@ -96,6 +98,7 @@ impl TryFrom<grpc::QueryShardPoints> for ShardQueryRequest {
             with_prefetch_scores: with_prefetch_scores
                 .map(WithPrefetchScores::from)
                 .unwrap_or(WithPrefetchScores::DISABLED),
+            payload_from_index: payload_from_index.unwrap_or(false),
         };
 
         Ok(request)
@@ -115,6 +118,7 @@ impl From<ShardQueryRequest> for grpc::QueryShardPoints {
             with_vector,
             with_payload,
             with_prefetch_scores,
+            payload_from_index,
         } = value;
 
         Self {
@@ -136,6 +140,7 @@ impl From<ShardQueryRequest> for grpc::QueryShardPoints {
             with_prefetch_scores: with_prefetch_scores
                 .is_enabled()
                 .then(|| grpc::WithPrefetchScoresSelector::from(with_prefetch_scores)),
+            payload_from_index: payload_from_index.then_some(true),
         }
     }
 }
@@ -1082,6 +1087,7 @@ mod text_grpc_roundtrip_tests {
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         };
         let at_root = ShardQueryRequest {
             prefetches: Vec::new(),

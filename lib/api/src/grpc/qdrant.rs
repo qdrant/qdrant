@@ -14284,6 +14284,8 @@ pub struct QueryShardPoints {
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
     #[prost(message, optional, tag = "11")]
     pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
+    #[prost(bool, optional, tag = "12")]
+    pub payload_from_index: ::core::option::Option<bool>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {
