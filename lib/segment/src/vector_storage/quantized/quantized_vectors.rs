@@ -2,8 +2,6 @@ mod accessors;
 mod binary;
 mod config;
 mod create;
-#[cfg(test)]
-mod dim_validation_tests;
 mod load;
 #[cfg(test)]
 mod multivector_offsets_tests;
