@@ -34,7 +34,7 @@ const INJECTED: &str = "injected remote read failure";
 /// Local files behind [`BlobFile`], like an object store, with a switch that
 /// makes every data read fail.
 #[derive(Clone)]
-struct FlakyLocalSource {
+pub(crate) struct FlakyLocalSource {
     fail_reads: Arc<AtomicBool>,
 }
 
@@ -116,7 +116,7 @@ impl AsyncRead for FlakyLocalSource {
 }
 
 #[track_caller]
-fn assert_injected<T>(result: OperationResult<T>, what: &str) {
+pub(crate) fn assert_injected<T>(result: OperationResult<T>, what: &str) {
     match result {
         Ok(_) => panic!("{what}: the injected read failure was swallowed"),
         Err(err) => assert!(

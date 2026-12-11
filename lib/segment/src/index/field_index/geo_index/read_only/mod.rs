@@ -48,7 +48,11 @@ impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
     /// JSON `Value`s. Mirrors `GeoIndex::value_retriever`.
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             GeoIndexRead::get_values(self, point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .filter_map(|v| serde_json::to_value(v).ok())
@@ -142,7 +146,7 @@ mod tests {
         assert_eq!(GeoIndexRead::points_count(&index), 3);
         assert_eq!(GeoIndexRead::points_values_count(&index), 4);
         assert_eq!(GeoIndexRead::max_values_per_point(&index), 2);
-        assert_eq!(GeoIndexRead::values_count(&index, 0), 1);
-        assert_eq!(GeoIndexRead::values_count(&index, 2), 2);
+        assert_eq!(GeoIndexRead::values_count(&index, 0).unwrap(), 1);
+        assert_eq!(GeoIndexRead::values_count(&index, 2).unwrap(), 2);
     }
 }
