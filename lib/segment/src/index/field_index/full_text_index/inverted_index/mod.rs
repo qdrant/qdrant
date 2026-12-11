@@ -393,9 +393,9 @@ pub trait InvertedIndex {
         point_id: PointOffsetType,
     ) -> OperationResult<bool>;
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool;
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool>;
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize;
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;
 
     fn points_count(&self) -> usize;
 

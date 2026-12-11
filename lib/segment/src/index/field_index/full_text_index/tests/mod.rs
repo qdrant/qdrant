@@ -928,3 +928,57 @@ fn test_cold_open_without_doc_len_sidecar() {
     .expect("the index is on disk");
     assert_eq!(index.document_count(), 2);
 }
+
+/// A token-count read that fails under the on-disk index must surface as an
+/// error, not as a point without values.
+#[test]
+fn test_on_disk_index_reports_unreadable_values() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
+
+    use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
+    use crate::index::field_index::map_index::read_only::io_error_tests::{
+        FlakyLocalSource, assert_injected,
+    };
+
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("mmap_unreadable").tempdir().unwrap();
+    drop(two_document_mmap_index(temp_dir.path().to_path_buf(), true));
+
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let config = TextIndexParams {
+        tokenizer: TokenizerType::Whitespace,
+        lowercase: Some(true),
+        phrase_matching: Some(false),
+        ..TextIndexParams::default()
+    };
+    let index = ReadOnlyFullTextIndex::<BlobFile<FlakyLocalSource>>::open_immutable(
+        &fs,
+        temp_dir.path().to_path_buf(),
+        config,
+        Memory::Cold,
+        &BitVec::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let ReadOnlyFullTextIndex::OnDisk(_) = &index else {
+        panic!("a cold immutable text index must be served from storage");
+    };
+
+    assert_eq!(index.values_count(0).unwrap(), 3);
+    assert!(!index.values_is_empty(0).unwrap());
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(index.values_count(0), "values_count");
+    assert_injected(index.values_is_empty(0), "values_is_empty");
+
+    // The failure was transient.
+    fail_reads.store(false, Ordering::Relaxed);
+    assert_eq!(index.values_count(0).unwrap(), 3);
+}

@@ -179,13 +179,19 @@ impl ImmutableInvertedIndex {
         }
     }
 
+    fn has_no_tokens(&self, point_id: PointOffsetType) -> bool {
+        self.point_to_tokens_count
+            .get(point_id as usize)
+            .is_none_or(|count| *count == 0)
+    }
+
     fn check_has_subset(&self, tokens: &TokenSet, point_id: PointOffsetType) -> bool {
         if tokens.is_empty() {
             return false;
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.has_no_tokens(point_id) {
             return false;
         }
 
@@ -226,7 +232,7 @@ impl ImmutableInvertedIndex {
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.has_no_tokens(point_id) {
             return false;
         }
 
@@ -326,7 +332,7 @@ impl InvertedIndex for ImmutableInvertedIndex {
     }
 
     fn remove(&mut self, idx: PointOffsetType) -> bool {
-        if self.values_is_empty(idx) {
+        if self.has_no_tokens(idx) {
             return false; // Already removed or never actually existed
         }
         self.point_to_tokens_count[idx as usize] = 0;
@@ -454,16 +460,15 @@ impl InvertedIndex for ImmutableInvertedIndex {
         Ok(matched)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
-        self.point_to_tokens_count
-            .get(point_id as usize)
-            .is_none_or(|count| *count == 0)
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.has_no_tokens(point_id))
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
-        self.point_to_tokens_count
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
+        Ok(self
+            .point_to_tokens_count
             .get(point_id as usize)
-            .map_or(0, |&count| count as usize)
+            .map_or(0, |&count| count as usize))
     }
 
     fn points_count(&self) -> usize {
