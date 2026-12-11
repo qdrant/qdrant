@@ -1059,6 +1059,162 @@ fn nested_estimation_ignores_elements_without_field() {
     assert!((18..=20).contains(&estimation.exp), "{estimation:?}");
 }
 
+/// Conditions that match different elements of the same points must be estimated per
+/// element. Otherwise each condition looks like it selects every point, and a small
+/// filtered scroll decides to scan the whole segment instead of using the index.
+#[test]
+fn nested_and_on_same_element_uses_element_estimation_for_small_limit() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new()
+        .prefix("nested_estimation")
+        .tempdir()
+        .unwrap();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+
+    // Every point has both fields in every element, so each condition covers all points.
+    // `left = a` and `right = y` are on different elements except for every 25th point.
+    let num_elements = 50;
+    for id in 0..100u64 {
+        let offers: Vec<_> = (0..num_elements)
+            .map(|element| {
+                let (left, right) = match element {
+                    0 => ("a".to_string(), format!("r{element}")),
+                    1 => (format!("l{element}"), "y".to_string()),
+                    2 if id.is_multiple_of(25) => ("a".to_string(), "y".to_string()),
+                    _ => (format!("l{element}"), format!("r{element}")),
+                };
+                json!({"left": left, "right": right})
+            })
+            .collect();
+        let payload = json!({ "offers": offers });
+        segment
+            .upsert_point(id + 1, id.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        segment
+            .set_full_payload(id + 1, id.into(), &serde_json::from_value(payload).unwrap())
+            .unwrap();
+    }
+    for (op_num, field) in ["offers[].left", "offers[].right"].into_iter().enumerate() {
+        segment
+            .create_field_index(
+                100 + op_num as u64,
+                &JsonPath::from_str(field).unwrap(),
+                Some(&schema(PayloadSchemaType::Keyword, true, None)),
+            )
+            .unwrap();
+    }
+
+    let filter: Filter = serde_json::from_value(json!({
+        "must": [{"nested": {
+            "key": "offers",
+            "filter": {"must": [
+                {"key": "left", "match": {"value": "a"}},
+                {"key": "right", "match": {"value": "y"}},
+            ]},
+        }}]
+    }))
+    .unwrap();
+
+    let matches = segment
+        .read_filtered(
+            None,
+            None,
+            Some(&filter),
+            &AtomicBool::new(false),
+            DeferredBehavior::WithDeferred,
+        )
+        .unwrap();
+    let expected: Vec<_> = [0u64, 25, 50, 75].into_iter().map(Into::into).collect();
+    assert_eq!(matches, expected);
+
+    segment.with_view(|view| {
+        let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
+        assert!(
+            estimation.exp < 10,
+            "same-element AND must use the element estimate: {estimation:?}",
+        );
+        assert!(
+            view.should_pre_filter(&estimation, Some(10)),
+            "a rare nested filter with limit 10 must use the index: {estimation:?}",
+        );
+    });
+}
+
+#[test]
+fn whole_nested_filter_estimation_uses_array_bounds() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new()
+        .prefix("nested_estimation")
+        .tempdir()
+        .unwrap();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    let num_points = 20u64;
+
+    // Each indexed field covers at most half the points, but the two fields together
+    // cover the entire array. The unrelated index has no values at all.
+    for id in 0..num_points {
+        let offer = if id.is_multiple_of(2) {
+            json!({"left": "a"})
+        } else {
+            json!({"right": "y"})
+        };
+        segment
+            .upsert_point(id + 1, id.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload = serde_json::from_value(json!({"offers": [offer]})).unwrap();
+        segment
+            .set_full_payload(id + 1, id.into(), &payload)
+            .unwrap();
+    }
+    for (op_num, field) in ["offers[].left", "offers[].right", "offers[].unrelated"]
+        .into_iter()
+        .enumerate()
+    {
+        segment
+            .create_field_index(
+                num_points + op_num as u64 + 1,
+                &JsonPath::from_str(field).unwrap(),
+                Some(&schema(PayloadSchemaType::Keyword, true, None)),
+            )
+            .unwrap();
+    }
+
+    for (clause, left_value, right_value) in
+        [("should", "a", "y"), ("must_not", "missing", "missing")]
+    {
+        let filter: Filter = serde_json::from_value(json!({
+            "must": [{"nested": {
+                "key": "offers",
+                "filter": {(clause): [
+                    {"key": "left", "match": {"value": left_value}},
+                    {"key": "right", "match": {"value": right_value}},
+                ]},
+            }}]
+        }))
+        .unwrap();
+
+        let matches = segment
+            .read_filtered(
+                None,
+                None,
+                Some(&filter),
+                &AtomicBool::new(false),
+                DeferredBehavior::WithDeferred,
+            )
+            .unwrap();
+        assert_eq!(matches.len(), num_points as usize, "{clause}");
+
+        segment.with_view(|view| {
+            let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
+            assert_eq!(estimation.max, matches.len(), "{clause}: {estimation:?}");
+            assert!(
+                estimation.exp > matches.len() / 2,
+                "{clause}: {estimation:?}"
+            );
+        });
+    }
+}
+
 /// Directories of the element maps of the per-element indexes of `field`.
 fn element_map_dirs(segment: &Segment, field: &str) -> Vec<std::path::PathBuf> {
     let field = JsonPath::from_str(field).unwrap();

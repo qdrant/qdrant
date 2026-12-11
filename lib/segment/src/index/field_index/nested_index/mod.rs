@@ -277,13 +277,6 @@ impl<I: NestedInnerIndex, M: ElementMapRead> NestedFieldIndex<I, M> {
         estimation: CardinalityEstimation,
         map: &M,
     ) -> OperationResult<CardinalityEstimation> {
-        let CardinalityEstimation {
-            primary_clauses,
-            min,
-            exp,
-            max,
-        } = estimation;
-
         // The elements the inner index can match, and an upper bound on the points owning
         // them. A value index matches elements with values, the null index any element.
         let (elements, points) = match self.inner.get_full_index_type().index_type {
@@ -309,8 +302,28 @@ impl<I: NestedInnerIndex, M: ElementMapRead> NestedFieldIndex<I, M> {
                 (elements, map.points_upper_bound().min(elements))
             }
         };
+        Ok(Self::convert_element_estimation(
+            estimation,
+            elements,
+            points,
+            map.max_elements_per_point(),
+        ))
+    }
+
+    fn convert_element_estimation(
+        estimation: CardinalityEstimation,
+        elements: usize,
+        points: usize,
+        max_elements_per_point: usize,
+    ) -> CardinalityEstimation {
+        let CardinalityEstimation {
+            primary_clauses,
+            min,
+            exp,
+            max,
+        } = estimation;
         let max = max.min(points);
-        let min = min.div_ceil(map.max_elements_per_point()).min(max);
+        let min = min.div_ceil(max_elements_per_point).min(max);
         let exp = if points == 0 {
             0
         } else {
@@ -319,13 +332,13 @@ impl<I: NestedInnerIndex, M: ElementMapRead> NestedFieldIndex<I, M> {
                 as usize
         };
 
-        Ok(CardinalityEstimation {
-            // Field conditions resolve through this index, so they select points too
+        CardinalityEstimation {
+            // Indexed field conditions select points owning the matching elements.
             primary_clauses,
             min,
             exp: exp.clamp(min, max),
             max,
-        })
+        }
     }
 }
 
@@ -443,6 +456,36 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
         Ok(Some(
             self.to_points_estimation(estimation, &self.element_map)?,
         ))
+    }
+
+    fn estimate_element_cardinality(
+        &self,
+        condition: &FieldCondition,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        self.inner.estimate_cardinality(condition)
+    }
+
+    fn nested_array_key(&self) -> Option<&JsonPath> {
+        Some(&self.array_key)
+    }
+
+    fn nested_element_count(&self) -> Option<usize> {
+        Some(self.element_map.elements_count())
+    }
+
+    fn element_estimation_to_points(
+        &self,
+        estimation: CardinalityEstimation,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        // A whole filter can match elements without a value for this index's field.
+        let map = &self.element_map;
+        let elements = map.elements_count();
+        Ok(Some(Self::convert_element_estimation(
+            estimation,
+            elements,
+            map.points_upper_bound().min(elements),
+            map.max_elements_per_point(),
+        )))
     }
 
     fn for_each_payload_block(
