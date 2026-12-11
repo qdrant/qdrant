@@ -1,20 +1,28 @@
 //! The API keys of this node: the keys it accepts, and the key it sends to its peers.
 
+mod dir_loader;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "used once key directories are configurable")
 )]
-mod dir_loader;
-#[expect(dead_code, reason = "used once key directories are configurable")]
 mod key_dirs;
 mod key_set;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used once key directories are configurable")
+)]
+mod watcher;
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use api::grpc::internal_api_key::InternalApiKey;
 use arc_swap::{ArcSwap, Guard};
 
+use self::key_dirs::{KeyDirs, PRIMARY_KEY_NAME};
 pub use self::key_set::ApiKeySet;
+use self::key_set::JwtRbac;
+use self::watcher::{KeyWatcher, PrimaryKey};
 use crate::settings::Settings;
 
 /// The API keys of this node, shared by the REST, gRPC and internal gRPC servers, and by
@@ -61,6 +69,53 @@ impl ApiKeyStore {
             keys: Arc::new(ArcSwap::from_pointee(keys)),
             internal_api_key,
         }))
+    }
+
+    /// Load the keys in the key directories, and the watcher that keeps them up to date.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used once key directories are configurable")
+    )]
+    fn from_key_dirs(settings: &Settings, dirs: KeyDirs) -> anyhow::Result<(Self, KeyWatcher)> {
+        let jwt_rbac = JwtRbac::from_config(&settings.service);
+        let loaded = dirs.read().context("failed to read API keys")?;
+        let keys = loaded.key_set(jwt_rbac).map_err(anyhow::Error::msg)?;
+
+        // In cluster mode this node must send a key its peers accept
+        let primary_key = match dirs.read_write() {
+            Some(dir) if settings.cluster.enabled => {
+                if loaded.primary().is_none() {
+                    anyhow::bail!(
+                        "no `{PRIMARY_KEY_NAME}` API key in {}, in cluster mode it is needed to \
+                         authenticate to peers",
+                        dir.display(),
+                    );
+                }
+                PrimaryKey::Required
+            }
+            Some(_) | None => PrimaryKey::Optional,
+        };
+
+        let peer_key = loaded.primary().map(|key| key.value.clone());
+        let callback_key = loaded.callback().map(|key| key.value.as_str());
+        let internal_api_key = InternalApiKey::new(peer_key.as_deref(), callback_key)?;
+
+        loaded.log(&dirs, jwt_rbac);
+
+        let store = Self {
+            keys: Arc::new(ArcSwap::from_pointee(keys)),
+            internal_api_key,
+        };
+        let watcher = KeyWatcher {
+            dirs,
+            jwt_rbac,
+            primary_key,
+            store: store.clone(),
+            loaded,
+            peer_key,
+        };
+
+        Ok((store, watcher))
     }
 
     /// The keys this node uses towards its peers.
@@ -123,5 +178,234 @@ mod tests {
 
         settings.cluster.enabled = true;
         assert!(ApiKeyStore::init(&settings).is_err());
+    }
+
+    /// A key directory with the given files.
+    struct KeyDir {
+        dir: tempfile::TempDir,
+    }
+
+    impl KeyDir {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let key_dir = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            key_dir.write(files);
+            key_dir
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.dir.path().to_path_buf()
+        }
+
+        fn write(&self, files: &[(&str, &str)]) {
+            for entry in fs_err::read_dir(self.dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    fs_err::remove_dir_all(path).unwrap();
+                } else {
+                    fs_err::remove_file(path).unwrap();
+                }
+            }
+            for (name, key) in files {
+                fs_err::write(self.dir.path().join(name), key).unwrap();
+            }
+        }
+    }
+
+    fn load(
+        settings: &Settings,
+        read_write: Option<&KeyDir>,
+        read_only: Option<&KeyDir>,
+    ) -> anyhow::Result<(ApiKeyStore, KeyWatcher)> {
+        let dirs = KeyDirs::new(read_write.map(KeyDir::path), read_only.map(KeyDir::path));
+        ApiKeyStore::from_key_dirs(settings, dirs.unwrap())
+    }
+
+    fn cluster_settings() -> Settings {
+        let mut settings = Settings::new(None).unwrap();
+        settings.cluster.enabled = true;
+        settings
+    }
+
+    fn peer_key(store: &ApiKeyStore) -> Option<String> {
+        store
+            .internal_api_key()
+            .peer_key()
+            .map(|key| key.to_str().unwrap().to_string())
+    }
+
+    fn accepts(store: &ApiKeyStore, key: &str) -> Option<String> {
+        store.current().match_read_write(key).map(str::to_string)
+    }
+
+    #[test]
+    fn missing_key_dir_fails_startup() {
+        let dir = KeyDir::new(&[]);
+        let dirs = KeyDirs::new(Some(dir.path().join("missing")), None).unwrap();
+        let settings = Settings::new(None).unwrap();
+        assert!(ApiKeyStore::from_key_dirs(&settings, dirs).is_err());
+    }
+
+    #[test]
+    fn cluster_mode_needs_primary_key() {
+        let dir = KeyDir::new(&[("next", "secret")]);
+
+        let mut settings = Settings::new(None).unwrap();
+        settings.cluster.enabled = false;
+        let (store, _) = load(&settings, Some(&dir), None).unwrap();
+        assert_eq!(peer_key(&store), None);
+        assert_eq!(
+            store.internal_api_key().callback_key().as_deref(),
+            Some("secret")
+        );
+
+        let settings = cluster_settings();
+        assert!(load(&settings, Some(&dir), None).is_err());
+
+        // Read-only keys are never sent to peers
+        assert!(load(&settings, None, Some(&dir)).is_ok());
+    }
+
+    #[test]
+    fn empty_key_dir_rejects_everything() {
+        let dir = KeyDir::new(&[]);
+        let settings = Settings::new(None).unwrap();
+        let (store, _) = load(&settings, Some(&dir), Some(&dir)).unwrap();
+        let keys = store.current();
+        assert_eq!(keys.match_read_write(""), None);
+        assert_eq!(keys.match_read_only(""), None);
+        assert!(keys.jwt_parsers().is_empty());
+        assert_eq!(peer_key(&store), None);
+    }
+
+    #[test]
+    fn rotate_keys() {
+        let dir = KeyDir::new(&[("primary", "key-1")]);
+        let (store, mut watcher) = load(&cluster_settings(), Some(&dir), None).unwrap();
+        assert_eq!(accepts(&store, "key-1").as_deref(), Some("primary"));
+        assert_eq!(peer_key(&store).as_deref(), Some("key-1"));
+
+        // 1. Add the new key, accepted but not sent yet
+        dir.write(&[("primary", "key-1"), ("next", "key-2")]);
+        watcher.reload();
+        assert_eq!(accepts(&store, "key-1").as_deref(), Some("primary"));
+        assert_eq!(accepts(&store, "key-2").as_deref(), Some("next"));
+        assert_eq!(peer_key(&store).as_deref(), Some("key-1"));
+
+        // 2. Send the new key, still accept the old one
+        dir.write(&[("primary", "key-2"), ("previous", "key-1")]);
+        watcher.reload();
+        assert_eq!(accepts(&store, "key-1").as_deref(), Some("previous"));
+        assert_eq!(accepts(&store, "key-2").as_deref(), Some("primary"));
+        assert_eq!(peer_key(&store).as_deref(), Some("key-2"));
+        assert_eq!(
+            store.internal_api_key().callback_key().as_deref(),
+            Some("key-2")
+        );
+
+        // 3. Remove the old key
+        dir.write(&[("primary", "key-2")]);
+        watcher.reload();
+        assert_eq!(accepts(&store, "key-1"), None);
+        assert_eq!(accepts(&store, "key-2").as_deref(), Some("primary"));
+        assert_eq!(peer_key(&store).as_deref(), Some("key-2"));
+    }
+
+    #[test]
+    fn failed_reload_keeps_keys() {
+        let dir = KeyDir::new(&[("primary", "key-1")]);
+        let settings = Settings::new(None).unwrap();
+        let (store, mut watcher) = load(&settings, Some(&dir), None).unwrap();
+
+        let path = dir.path();
+        fs_err::rename(&path, path.with_extension("moved")).unwrap();
+        watcher.reload();
+        assert_eq!(accepts(&store, "key-1").as_deref(), Some("primary"));
+        assert_eq!(peer_key(&store).as_deref(), Some("key-1"));
+        fs_err::rename(path.with_extension("moved"), &path).unwrap();
+
+        // An empty directory is read fine, and rejects everything
+        dir.write(&[]);
+        watcher.reload();
+        assert_eq!(accepts(&store, "key-1"), None);
+    }
+
+    #[test]
+    fn removed_primary_key_is_still_sent() {
+        let dir = KeyDir::new(&[("primary", "key-1"), ("other", "key-2")]);
+        let (store, mut watcher) = load(&cluster_settings(), Some(&dir), None).unwrap();
+
+        dir.write(&[("other", "key-2")]);
+        watcher.reload();
+        assert_eq!(accepts(&store, "key-1"), None);
+        assert_eq!(peer_key(&store).as_deref(), Some("key-1"));
+        // Peers must call back with a key this node accepts
+        assert_eq!(
+            store.internal_api_key().callback_key().as_deref(),
+            Some("key-2")
+        );
+    }
+
+    #[test]
+    fn read_only_keys_from_dir() {
+        let rw_dir = KeyDir::new(&[("primary", "rw")]);
+        let ro_dir = KeyDir::new(&[("reader", "ro"), ("both", "rw")]);
+        let settings = Settings::new(None).unwrap();
+        let (store, _) = load(&settings, Some(&rw_dir), Some(&ro_dir)).unwrap();
+        let keys = store.current();
+        assert_eq!(keys.match_read_only("ro"), Some("reader"));
+        assert_eq!(keys.match_read_write("ro"), None);
+        // A key in both directories grants read-write access
+        assert_eq!(keys.match_read_write("rw"), Some("primary"));
+    }
+
+    /// Kubernetes updates a mounted secret by swapping the `..data` link to a new directory.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_picks_up_kubernetes_secret_update() {
+        use std::time::{Duration, Instant};
+
+        use fs_err::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mount = |version: &str, files: &[(&str, &str)]| {
+            let version_dir = dir.path().join(version);
+            fs_err::create_dir(&version_dir).unwrap();
+            for (name, key) in files {
+                fs_err::write(version_dir.join(name), key).unwrap();
+                let link = dir.path().join(name);
+                if !link.exists() {
+                    symlink(format!("..data/{name}"), link).unwrap();
+                }
+            }
+            // Swap atomically, like Kubernetes
+            let tmp = dir.path().join("..data_tmp");
+            symlink(version, &tmp).unwrap();
+            fs_err::rename(&tmp, dir.path().join("..data")).unwrap();
+        };
+
+        mount("..v1", &[("primary", "key-1")]);
+        let dirs = KeyDirs::new(Some(dir.path().to_path_buf()), None).unwrap();
+        let settings = Settings::new(None).unwrap();
+        let (store, watcher) = ApiKeyStore::from_key_dirs(&settings, dirs).unwrap();
+        watcher.spawn().unwrap();
+        assert_eq!(accepts(&store, "key-1").as_deref(), Some("primary"));
+
+        // Let the watcher start, so it has to notice the change below
+        std::thread::sleep(Duration::from_millis(500));
+        mount("..v2", &[("primary", "key-2"), ("previous", "key-1")]);
+
+        // Far less than the poll interval, so this is the file watcher. A read during the
+        // update may see part of it, the events that follow trigger another read. New keys
+        // are accepted just before the new primary key is sent, so wait for both.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while accepts(&store, "key-2").as_deref() != Some("primary")
+            || accepts(&store, "key-1").as_deref() != Some("previous")
+            || peer_key(&store).as_deref() != Some("key-2")
+        {
+            assert!(Instant::now() < deadline, "key change not picked up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

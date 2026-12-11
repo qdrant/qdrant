@@ -31,6 +31,16 @@ impl KeyDirs {
         })
     }
 
+    pub fn read_write(&self) -> Option<&Path> {
+        self.read_write.as_deref()
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        [self.read_write.as_deref(), self.read_only.as_deref()]
+            .into_iter()
+            .flatten()
+    }
+
     /// Read the keys in every configured directory.
     pub fn read(&self) -> io::Result<LoadedKeys> {
         let read = |dir: Option<&Path>| -> io::Result<DirKeys> {
@@ -169,5 +179,6 @@ mod tests {
         let loaded = dirs.read().unwrap();
         assert_eq!(loaded.read_write.names(), ["primary"]);
         assert_eq!(loaded.read_only, DirKeys::default());
+        assert_eq!(dirs.paths().count(), 1);
     }
 }
