@@ -23,7 +23,7 @@ use segment::entry::{NonAppendableSegmentEntry, ReadSegmentEntry};
 use segment::index::field_index::full_text_index::full_text_index_read::score_bm25;
 use segment::index::field_index::full_text_index::tokenizers::Tokenizer;
 use segment::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
-use segment::index::field_index::{FieldIndex, PrimaryCondition};
+use segment::index::field_index::{FieldIndex, PrimaryClause, PrimaryCondition};
 use segment::index::{FilterCandidates, PayloadIndexRead};
 use segment::json_path::JsonPath;
 use segment::payload_json;
@@ -724,7 +724,10 @@ fn correlated_text_filter_lists_at_most_the_budget() {
         assert!(
             matches!(
                 estimation.primary_clauses.as_slice(),
-                [PrimaryCondition::Condition(condition)] if condition.key == tags,
+                [PrimaryClause {
+                    condition: PrimaryCondition::Condition(condition),
+                    exp: _,
+                }] if condition.key == tags,
             ),
             "the text match must be the primary clause: {estimation:?}",
         );
