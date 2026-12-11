@@ -932,7 +932,12 @@ async fn io_errors_do_not_disclose_server_path() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.code(), Code::Internal, "{}", err.message());
+    // Windows refuses to open a directory as a file with access denied
+    #[cfg(windows)]
+    let expected_code = Code::PermissionDenied;
+    #[cfg(not(windows))]
+    let expected_code = Code::Internal;
+    assert_eq!(err.code(), expected_code, "{}", err.message());
     assert_names_storage_relative_path(&err, path, storage_dir.path());
 
     drop_service(service, storage_dir).await;
