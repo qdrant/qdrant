@@ -78,6 +78,7 @@ use crate::shards::conversions::{
 };
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::shard::{PeerId, ShardId};
+use crate::shards::shard_holder::cleanup_marker::TransferCleanup;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::shards::telemetry::RemoteShardTelemetry;
 
@@ -238,6 +239,7 @@ impl RemoteShard {
     pub async fn initiate_transfer(
         &self,
         from_peer_id: PeerId,
+        cleanup: TransferCleanup,
     ) -> CollectionResult<CollectionOperationResponse> {
         let res = self
             .with_collections_client(|mut client| async move {
@@ -246,6 +248,7 @@ impl RemoteShard {
                         collection_name: self.collection_id.clone(),
                         shard_id: self.id,
                         from_peer_id: Some(from_peer_id),
+                        cleanup_required: Some(cleanup.as_flag()),
                     })
                     .await
             })

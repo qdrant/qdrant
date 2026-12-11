@@ -360,6 +360,7 @@ impl TableOfContent {
                     // disabling, so requests cannot reach them between these steps.
                     let mut collections = self.collections.write().await;
                     collections.validate_collection_not_exists(id)?;
+                    self.start_scale_down_cleaner_if_started(&existing_collection);
                     collections.insert(id.clone(), existing_collection);
                 }
 

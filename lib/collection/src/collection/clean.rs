@@ -17,6 +17,7 @@ use super::Collection;
 use crate::operations::point_ops::PointOperations;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
+use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::ShardId;
 use crate::shards::shard_holder::{SharedShardHolder, WeakShardHolder};
 use crate::shards::shard_trait::WaitUntil;
@@ -38,7 +39,7 @@ const CLEAN_BATCH_SIZE: usize = 5_000;
 /// These tasks are not persisted in any way and are lost on restart. In case of resharding,
 /// cluster manager will take care of calling the task again and again until it eventually
 /// completes. Once it completes it does not have to be run again on restart.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ShardCleanTasks {
     tasks: Arc<RwLock<AHashMap<ShardId, ShardCleanTask>>>,
 }
@@ -82,7 +83,7 @@ impl ShardCleanTasks {
 
         // Create and await new task
         let receiver = tasks.with_upgraded(|tasks| {
-            let task = ShardCleanTask::new(shards_holder, shard_id);
+            let task = ShardCleanTask::new(shards_holder, shard_id, CleanMode::Requested);
             let receiver = task.status.clone();
             tasks.insert(shard_id, task);
             receiver
@@ -90,6 +91,53 @@ impl ShardCleanTasks {
         drop(tasks);
 
         Self::await_task(receiver, wait, timeout).await
+    }
+
+    /// Clean a shard marked for cleanup with a fresh task, and await the result
+    ///
+    /// Returns `false` if a requested clean of the shard is running, or if the task stopped early
+    /// because a transfer or resharding started.
+    pub(super) async fn clean_marked(
+        &self,
+        shards_holder: &SharedShardHolder,
+        shard_id: ShardId,
+    ) -> CollectionResult<bool> {
+        let (mut receiver, replaced) = {
+            let mut tasks = self.tasks.write();
+            // Don't cancel a clean that cluster manager waits for, try again once it's over
+            if tasks
+                .get(&shard_id)
+                .is_some_and(|task| task.mode == CleanMode::Requested && task.is_running())
+            {
+                return Ok(false);
+            }
+            // Never join an earlier task, it may have finished before the shard was marked
+            let task = ShardCleanTask::new(shards_holder, shard_id, CleanMode::Marker);
+            let receiver = task.status.clone();
+            let replaced = tasks.insert(shard_id, task).map(ShardCleanTask::abort);
+            (receiver, replaced)
+        };
+        if let Some(handle) = replaced
+            && let Err(err) = handle.await
+        {
+            log::error!("Failed to join shard clean task: {err}");
+        }
+
+        loop {
+            match receiver.borrow_and_update().deref() {
+                ShardCleanStatus::Started | ShardCleanStatus::Progress { .. } => {}
+                ShardCleanStatus::Done => return Ok(true),
+                ShardCleanStatus::Cancelled => return Ok(false),
+                ShardCleanStatus::Failed { reason } => {
+                    return Err(CollectionError::service_error(format!(
+                        "Failed to clean shard points: {reason}",
+                    )));
+                }
+            }
+            if receiver.changed().await.is_err() {
+                return Ok(false);
+            }
+        }
     }
 
     /// Await for an ongoing task to finish by its status receiver
@@ -197,21 +245,30 @@ pub(super) struct ShardCleanTask {
     status: Receiver<ShardCleanStatus>,
     /// Cancellation token drop guard, cancels the task if this is dropped
     cancel: DropGuard,
+    /// Who started the task
+    mode: CleanMode,
 }
 
 impl ShardCleanTask {
     /// Create a new shard clean task and immediately execute it
-    pub fn new(shards_holder: &SharedShardHolder, shard_id: ShardId) -> Self {
+    pub fn new(shards_holder: &SharedShardHolder, shard_id: ShardId, mode: CleanMode) -> Self {
         let (sender, receiver) = tokio::sync::watch::channel(ShardCleanStatus::Started);
         let shard_holder = shards_holder.downgrade();
         let cancel = CancellationToken::default();
 
-        let task = tokio::task::spawn(Self::task(shard_holder, shard_id, sender, cancel.clone()));
+        let task = tokio::task::spawn(Self::task(
+            shard_holder,
+            shard_id,
+            mode,
+            sender,
+            cancel.clone(),
+        ));
 
         ShardCleanTask {
             handle: task,
             status: receiver,
             cancel: cancel.drop_guard(),
+            mode,
         }
     }
 
@@ -220,6 +277,15 @@ impl ShardCleanTask {
             self.status.borrow().deref(),
             ShardCleanStatus::Cancelled | ShardCleanStatus::Failed { .. }
         )
+    }
+
+    fn is_running(&self) -> bool {
+        match self.status.borrow().deref() {
+            ShardCleanStatus::Started | ShardCleanStatus::Progress { .. } => true,
+            ShardCleanStatus::Done
+            | ShardCleanStatus::Cancelled
+            | ShardCleanStatus::Failed { .. } => false,
+        }
     }
 
     fn abort(self) -> JoinHandle<()> {
@@ -231,14 +297,21 @@ impl ShardCleanTask {
     async fn task(
         shard_holder: WeakShardHolder,
         shard_id: ShardId,
+        mode: CleanMode,
         sender: Sender<ShardCleanStatus>,
         cancel: CancellationToken,
     ) {
-        let task = clean_task(shard_holder, shard_id, sender.clone());
+        let task = clean_task(shard_holder, shard_id, mode, sender.clone());
         let status = match cancel.run_until_cancelled(task).await {
-            Some(Ok(())) => {
+            Some(Ok(CleanEnd::Done)) => {
                 log::trace!("Background task to clean shard {shard_id} is completed");
                 ShardCleanStatus::Done
+            }
+            Some(Ok(CleanEnd::Stopped)) => {
+                log::debug!(
+                    "Background task to clean shard {shard_id} stopped for a transfer or resharding"
+                );
+                ShardCleanStatus::Cancelled
             }
             Some(Err(err)) => {
                 log::error!("Background task to clean shard {shard_id} failed: {err}");
@@ -263,11 +336,12 @@ impl ShardCleanTask {
 /// `WaitUntil::Visible` every operation queued before it has also been
 /// applied to segments. This is used as a barrier to flush pending
 /// operations before we read segment state directly (e.g. via scroll).
+/// Returns `false` if the replica state rejected the barrier
 async fn drain_update_queue(
     shard_holder: &WeakShardHolder,
     shard_id: ShardId,
-) -> CollectionResult<()> {
-    let shard = {
+) -> CollectionResult<bool> {
+    let shard: Arc<ShardReplicaSet> = {
         let Some(shard_holder) = shard_holder.upgrade() else {
             return Err(CollectionError::not_found("Shard holder dropped"));
         };
@@ -286,11 +360,15 @@ async fn drain_update_queue(
         shard.clone()
     };
 
+    drain_shard_update_queue(&shard).await
+}
+
+async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<bool> {
     // Use empty delete points as plunger
     let barrier = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::DeletePoints { ids: vec![] },
     ));
-    shard
+    let result = shard
         .update_local(barrier, WaitUntil::Visible, None, false)
         .unmeasured(reason("Internal operation"))
         .await
@@ -300,14 +378,33 @@ async fn drain_update_queue(
             ))
         })?;
 
-    Ok(())
+    Ok(result.is_some())
+}
+
+/// Who asked for a clean task
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanMode {
+    /// The cleanup endpoint, for example cluster manager after a resharding
+    Requested,
+    /// The background cleaner, for a shard marked by an aborted scale-down
+    ///
+    /// Stops when a transfer or a resharding of the shard key starts. Their points must not be
+    /// filtered with the current hash ring.
+    Marker,
+}
+
+/// How a clean task ended without error
+enum CleanEnd {
+    Done,
+    Stopped,
 }
 
 async fn clean_task(
-    shard_holder: WeakShardHolder,
+    weak_shard_holder: WeakShardHolder,
     shard_id: ShardId,
+    mode: CleanMode,
     sender: Sender<ShardCleanStatus>,
-) -> CollectionResult<()> {
+) -> CollectionResult<CleanEnd> {
     // Do not measure the hardware usage of these deletes as clean the shard is always considered an internal operation
     // users should not be billed for.
 
@@ -321,22 +418,29 @@ async fn clean_task(
     // The write hash ring must be committed before cleanup is invoked, so
     // any operation queued *after* this barrier is routed via the new
     // hash ring and will not land on this shard.
-    drain_update_queue(&shard_holder, shard_id).await?;
+    let applied = drain_update_queue(&weak_shard_holder, shard_id).await?;
+    if mode == CleanMode::Marker && !applied {
+        return Ok(CleanEnd::Stopped);
+    }
 
     let mut offset = None;
     let mut deleted_points = 0;
 
-    loop {
+    let last_shard = loop {
         // Get shard
-        let Some(shard_holder) = shard_holder.upgrade() else {
+        let Some(shard_holder) = weak_shard_holder.upgrade() else {
             return Err(CollectionError::not_found("Shard holder dropped"));
         };
+        // Held until the batch is in the WAL, so the ring can't change in between
         let shard_holder = shard_holder.read().await;
         let Some(shard) = shard_holder.get_shard(shard_id) else {
             return Err(CollectionError::not_found(format!(
                 "Shard {shard_id} not found",
             )));
         };
+        if mode == CleanMode::Marker && shard_holder.marker_clean_blocked(shard_id).await {
+            return Ok(CleanEnd::Stopped);
+        }
         if !shard.is_local().await {
             return Err(CollectionError::not_found(format!(
                 "Shard {shard_id} is not a local shard",
@@ -390,27 +494,42 @@ async fn clean_task(
             .filter(|id| !hashring.is_in_shard(id, shard_id))
             .collect();
 
-        // Delete points from local shard
+        // Delete points from local shard, only wait for the WAL while holding the lock
         let delete_operation = OperationWithClockTag::from(
             CollectionUpdateOperations::PointOperation(PointOperations::DeletePoints { ids }),
         );
-        if let Err(err) = shard
-            .update_local(delete_operation, WaitUntil::from(last_batch), None, false)
+        let applied = match shard
+            .update_local(delete_operation, WaitUntil::Wal, None, false)
             .unmeasured(reason("Internal operation"))
             .await
         {
-            return Err(CollectionError::service_error(format!(
-                "Failed to delete points from shard: {err}",
-            )));
+            Ok(result) => result.is_some(),
+            Err(err) => {
+                return Err(CollectionError::service_error(format!(
+                    "Failed to delete points from shard: {err}",
+                )));
+            }
+        };
+        // A replica in a state that rejects updates skips the delete, keep the marker
+        if mode == CleanMode::Marker && !applied {
+            return Ok(CleanEnd::Stopped);
         }
 
         let _ = sender.send(ShardCleanStatus::Progress { deleted_points });
 
-        // Finish if this was the last batch
         if last_batch {
-            return Ok(());
+            break shard.clone();
         }
+    };
+
+    // Wait until all deletes are visible, without holding the shard holder lock. A transfer may
+    // proxy the shard meanwhile, the proxy still applies the barrier to the local shard.
+    let applied = drain_shard_update_queue(&last_shard).await?;
+    if mode == CleanMode::Marker && !applied {
+        return Ok(CleanEnd::Stopped);
     }
+
+    Ok(CleanEnd::Done)
 }
 
 impl Collection {
@@ -464,12 +583,32 @@ impl Collection {
         self.shard_clean_tasks.invalidate(shard_ids).await;
     }
 
-    pub fn clean_local_shards_statuses(&self) -> HashMap<ShardId, ShardCleanStatusTelemetry> {
-        self.shard_clean_tasks
+    pub async fn clean_local_shards_statuses(&self) -> HashMap<ShardId, ShardCleanStatusTelemetry> {
+        let mut statuses: HashMap<_, _> = self
+            .shard_clean_tasks
             .statuses()
             .into_iter()
-            .map(|(shard_id, status)| (shard_id, status.into()))
-            .collect()
+            .map(|(shard_id, status)| (shard_id, ShardCleanStatusTelemetry::from(status)))
+            .collect();
+
+        // A marked shard is not clean, whatever an earlier task reported. Report it as started
+        // while its cleaner waits, so cluster manager doesn't take it for clean.
+        let marked = self.shards_holder.read().await.marked_shards();
+        for (shard_id, _, _) in marked {
+            let status = statuses
+                .entry(shard_id)
+                .or_insert(ShardCleanStatusTelemetry::Started);
+            match status {
+                ShardCleanStatusTelemetry::Started
+                | ShardCleanStatusTelemetry::Progress(_)
+                | ShardCleanStatusTelemetry::Failed(_) => {}
+                ShardCleanStatusTelemetry::Done | ShardCleanStatusTelemetry::Cancelled => {
+                    *status = ShardCleanStatusTelemetry::Started;
+                }
+            }
+        }
+
+        statuses
     }
 }
 
@@ -505,13 +644,15 @@ mod invalidation_tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::config::ShardingMethod;
+    use crate::shards::shard_holder::ShardHolder;
 
     #[tokio::test]
     async fn invalidate_clean_local_shards_replay() {
         let tasks = ShardCleanTasks::default();
-        let (first, mut first_stopped) = pending_clean_task();
-        let (unrelated, mut unrelated_stopped) = pending_clean_task();
-        let (third, mut third_stopped) = pending_clean_task();
+        let (first, mut first_stopped) = pending_clean_task(CleanMode::Requested);
+        let (unrelated, mut unrelated_stopped) = pending_clean_task(CleanMode::Requested);
+        let (third, mut third_stopped) = pending_clean_task(CleanMode::Requested);
         {
             let mut entries = tasks.tasks.write();
             entries.insert(1, first);
@@ -537,7 +678,26 @@ mod invalidation_tests {
         tasks.invalidate([2]).await;
     }
 
-    fn pending_clean_task() -> (ShardCleanTask, oneshot::Receiver<()>) {
+    #[tokio::test]
+    async fn clean_marked_keeps_requested_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder =
+            SharedShardHolder::new(ShardHolder::new(dir.path(), ShardingMethod::Auto).unwrap());
+        let tasks = ShardCleanTasks::default();
+        let (requested, mut stopped) = pending_clean_task(CleanMode::Requested);
+        tasks.tasks.write().insert(1, requested);
+
+        // Cluster manager waits for this clean, the cleaner must try again later
+        assert!(!tasks.clean_marked(&holder, 1).await.unwrap());
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty),
+        ));
+
+        tasks.invalidate([1]).await;
+    }
+
+    fn pending_clean_task(mode: CleanMode) -> (ShardCleanTask, oneshot::Receiver<()>) {
         let (sender, status) = tokio::sync::watch::channel(ShardCleanStatus::Started);
         let (stopped, receiver) = oneshot::channel();
         let cancel = CancellationToken::new();
@@ -551,6 +711,7 @@ mod invalidation_tests {
             handle,
             status,
             cancel: cancel.drop_guard(),
+            mode,
         };
 
         (task, receiver)

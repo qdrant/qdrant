@@ -20,6 +20,15 @@ use storage::rbac::Access;
 use storage::types::PeerAddressById;
 use tokio::{runtime, sync, time};
 
+/// Cluster commit as seen by the other peers
+enum ClusterCommit {
+    /// This peer is the only member
+    SinglePeer,
+    /// No peer answered
+    Unreachable,
+    Index(u64),
+}
+
 const READY_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 const GET_CONSENSUS_COMMITS_RETRIES: usize = 2;
 
@@ -35,6 +44,9 @@ pub struct HealthChecker {
     // Signal to the health checker task, that the API was called.
     // Used to drive the health checker task and avoid constant polling.
     check_ready_signal: Arc<sync::Notify>,
+    // Set once a peer confirms this peer reached the cluster commit, even if shards are unhealthy.
+    // Once set to `true`, it should not change back to `false`.
+    caught_up: Arc<AtomicBool>,
     _cancel: cancel::DropGuard,
 }
 
@@ -51,6 +63,7 @@ impl HealthChecker {
             is_ready: Default::default(),
             is_ready_signal: Default::default(),
             check_ready_signal: Default::default(),
+            caught_up: Default::default(),
             cancel: Default::default(),
             wait_for_bootstrap,
         };
@@ -59,6 +72,7 @@ impl HealthChecker {
             is_ready: task.is_ready.clone(),
             is_ready_signal: task.is_ready_signal.clone(),
             check_ready_signal: task.check_ready_signal.clone(),
+            caught_up: task.caught_up.clone(),
             _cancel: task.cancel.clone().drop_guard(),
         };
 
@@ -79,6 +93,11 @@ impl HealthChecker {
 
     pub fn is_ready(&self) -> bool {
         self.is_ready.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this peer reached the cluster commit, even if some local shards are still unhealthy
+    pub fn is_caught_up(&self) -> bool {
+        self.caught_up.load(atomic::Ordering::Acquire)
     }
 
     pub fn notify_task(&self) {
@@ -110,6 +129,8 @@ pub struct Task {
     // Once received, the task should proceed with an attempt to check the state.
     // Usually comes from the API call, but can be triggered by the task itself.
     check_ready_signal: Arc<sync::Notify>,
+    // Shared with the health checker, see `HealthChecker::caught_up`
+    caught_up: Arc<AtomicBool>,
     cancel: cancel::CancellationToken,
     wait_for_bootstrap: bool,
 }
@@ -155,9 +176,15 @@ impl Task {
         self.check_ready_signal.notify_one();
 
         // Get estimate of current cluster commit so we can wait for it
-        let Some(mut cluster_commit_index) = self.cluster_commit_index(true).await else {
-            self.set_ready();
-            return;
+        let mut cluster_commit_index = match self.cluster_commit_index(true).await {
+            ClusterCommit::SinglePeer => {
+                self.set_caught_up();
+                self.set_ready();
+                return;
+            }
+            // Readiness doesn't wait for unreachable peers
+            ClusterCommit::Unreachable => 0,
+            ClusterCommit::Index(index) => index,
         };
 
         // Wait until local peer has reached cluster commit
@@ -168,6 +195,7 @@ impl Task {
 
                 // Ensure we're not the only peer left
                 if self.member_peer_addresses().len() <= 1 {
+                    self.set_caught_up();
                     self.set_ready();
                     return;
                 }
@@ -175,11 +203,18 @@ impl Task {
 
             match self.cluster_commit_index(false).await {
                 // If cluster commit is still the same, we caught up and we're done
-                Some(new_index) if cluster_commit_index == new_index => break,
+                ClusterCommit::Index(new_index) if cluster_commit_index == new_index => {
+                    self.set_caught_up();
+                    break;
+                }
                 // Cluster commit is newer, update it and wait again
-                Some(new_index) => cluster_commit_index = new_index,
-                // Failed to get cluster commit, assume we're done
-                None => break,
+                ClusterCommit::Index(new_index) => cluster_commit_index = new_index,
+                ClusterCommit::SinglePeer => {
+                    self.set_caught_up();
+                    break;
+                }
+                // Failed to get cluster commit, assume we're done, but don't report a catch-up
+                ClusterCommit::Unreachable => break,
             }
         }
 
@@ -193,6 +228,8 @@ impl Task {
             // - Wait for `/readyz` signal
             self.check_ready_signal.notified().await;
 
+            self.try_catch_up().await;
+
             // - Refresh "unhealthy" shards list
             let current_unhealthy_shards = self.unhealthy_shards().await;
 
@@ -201,21 +238,43 @@ impl Task {
         }
 
         self.set_ready();
+
+        // Scale-down cleaners need a catch-up confirmed by a peer, keep asking
+        while !self.caught_up.load(atomic::Ordering::Acquire) {
+            self.check_ready_signal.notified().await;
+            self.try_catch_up().await;
+        }
     }
 
-    /// Get the highest consensus commit across cluster peers
+    /// Set `caught_up` if a peer confirms this peer reached the cluster commit
+    async fn try_catch_up(&self) {
+        if self.caught_up.load(atomic::Ordering::Acquire) {
+            return;
+        }
+        match self.fetch_cluster_commit_index(false).await {
+            ClusterCommit::SinglePeer => self.set_caught_up(),
+            ClusterCommit::Index(index) if self.commit_index() >= index => self.set_caught_up(),
+            ClusterCommit::Index(_) | ClusterCommit::Unreachable => {}
+        }
+    }
+
+    /// Get the highest consensus commit across cluster peers, after the next `/readyz` signal
     ///
     /// If `one_peer` is true the first fetched commit is returned. It may not necessarily be the
     /// latest commit.
-    async fn cluster_commit_index(&self, one_peer: bool) -> Option<u64> {
+    async fn cluster_commit_index(&self, one_peer: bool) -> ClusterCommit {
         // Wait for `/readyz` signal
         self.check_ready_signal.notified().await;
 
+        self.fetch_cluster_commit_index(one_peer).await
+    }
+
+    async fn fetch_cluster_commit_index(&self, one_peer: bool) -> ClusterCommit {
         let peer_address_by_id = self.member_peer_addresses();
 
         // Check if there is only 1 node in the cluster
         if peer_address_by_id.len() <= 1 {
-            return None;
+            return ClusterCommit::SinglePeer;
         }
 
         // Get *cluster* commit index
@@ -285,13 +344,14 @@ impl Task {
         // other nodes are unavailable or they don't support `GetConsensusCommit` gRPC API).
         //
         // So this check is not 100% reliable and can give a false-positive result!
-        let cluster_commit_index = commit_indices
+        match commit_indices
             .into_iter()
             .map(|resp| resp.into_inner().commit)
             .max()
-            .unwrap_or(0);
-
-        Some(cluster_commit_index as _)
+        {
+            Some(index) => ClusterCommit::Index(index as _),
+            None => ClusterCommit::Unreachable,
+        }
     }
 
     fn commit_index(&self) -> u64 {
@@ -375,6 +435,10 @@ impl Task {
         }
 
         unhealthy_shards
+    }
+
+    fn set_caught_up(&self) {
+        self.caught_up.store(true, atomic::Ordering::Release);
     }
 
     fn set_ready(&self) {

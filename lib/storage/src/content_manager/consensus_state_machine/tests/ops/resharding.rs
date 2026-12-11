@@ -477,7 +477,7 @@ fn resharding_abort_down_reverts_replicas() {
                 state: ReplicaState::Active,
                 ..
             },
-            Action::DeleteMigratedPoints { .. },
+            Action::MarkScaleDownReceivers { .. },
             Action::RevertHashRing { .. },
             Action::SetReshardingState { state: None, .. },
         ]
@@ -549,7 +549,7 @@ fn resharding_abort_down_without_key_matches_unmapped_shards() {
                 state: ReplicaState::Active,
                 ..
             },
-            Action::DeleteMigratedPoints { .. },
+            Action::MarkScaleDownReceivers { .. },
             Action::RevertHashRing { .. },
             Action::SetReshardingState { state: None, .. },
         ]

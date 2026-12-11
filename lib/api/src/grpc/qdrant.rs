@@ -4482,6 +4482,9 @@ pub struct InitiateShardTransferRequest {
     /// Peer ID of the transfer source, checked against the registered shard transfer
     #[prost(uint64, optional, tag = "3")]
     pub from_peer_id: ::core::option::Option<u64>,
+    /// The source shard is marked for cleanup, so the target must be marked too
+    #[prost(bool, optional, tag = "4")]
+    pub cleanup_required: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
