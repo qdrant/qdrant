@@ -336,10 +336,11 @@ impl ShardCleanTask {
 /// `WaitUntil::Visible` every operation queued before it has also been
 /// applied to segments. This is used as a barrier to flush pending
 /// operations before we read segment state directly (e.g. via scroll).
+/// Returns `false` if the replica state rejected the barrier
 async fn drain_update_queue(
     shard_holder: &WeakShardHolder,
     shard_id: ShardId,
-) -> CollectionResult<()> {
+) -> CollectionResult<bool> {
     let shard: Arc<ShardReplicaSet> = {
         let Some(shard_holder) = shard_holder.upgrade() else {
             return Err(CollectionError::not_found("Shard holder dropped"));
@@ -362,12 +363,12 @@ async fn drain_update_queue(
     drain_shard_update_queue(&shard).await
 }
 
-async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<()> {
+async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<bool> {
     // Use empty delete points as plunger
     let barrier = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::DeletePoints { ids: vec![] },
     ));
-    shard
+    let result = shard
         .update_local(barrier, WaitUntil::Visible, None, false)
         .unmeasured(reason("Internal operation"))
         .await
@@ -377,7 +378,7 @@ async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<(
             ))
         })?;
 
-    Ok(())
+    Ok(result.is_some())
 }
 
 /// Who asked for a clean task
@@ -417,7 +418,10 @@ async fn clean_task(
     // The write hash ring must be committed before cleanup is invoked, so
     // any operation queued *after* this barrier is routed via the new
     // hash ring and will not land on this shard.
-    drain_update_queue(&weak_shard_holder, shard_id).await?;
+    let applied = drain_update_queue(&weak_shard_holder, shard_id).await?;
+    if mode == CleanMode::Marker && !applied {
+        return Ok(CleanEnd::Stopped);
+    }
 
     let mut offset = None;
     let mut deleted_points = 0;
@@ -494,14 +498,21 @@ async fn clean_task(
         let delete_operation = OperationWithClockTag::from(
             CollectionUpdateOperations::PointOperation(PointOperations::DeletePoints { ids }),
         );
-        if let Err(err) = shard
+        let applied = match shard
             .update_local(delete_operation, WaitUntil::Wal, None, false)
             .unmeasured(reason("Internal operation"))
             .await
         {
-            return Err(CollectionError::service_error(format!(
-                "Failed to delete points from shard: {err}",
-            )));
+            Ok(result) => result.is_some(),
+            Err(err) => {
+                return Err(CollectionError::service_error(format!(
+                    "Failed to delete points from shard: {err}",
+                )));
+            }
+        };
+        // A replica in a state that rejects updates skips the delete, keep the marker
+        if mode == CleanMode::Marker && !applied {
+            return Ok(CleanEnd::Stopped);
         }
 
         let _ = sender.send(ShardCleanStatus::Progress { deleted_points });
@@ -513,7 +524,10 @@ async fn clean_task(
 
     // Wait until all deletes are visible, without holding the shard holder lock. A transfer may
     // proxy the shard meanwhile, the proxy still applies the barrier to the local shard.
-    drain_shard_update_queue(&last_shard).await?;
+    let applied = drain_shard_update_queue(&last_shard).await?;
+    if mode == CleanMode::Marker && !applied {
+        return Ok(CleanEnd::Stopped);
+    }
 
     Ok(CleanEnd::Done)
 }

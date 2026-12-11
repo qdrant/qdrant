@@ -13,7 +13,7 @@ use super::transfer_tasks_pool::TransferTaskProgress;
 use super::wal_delta::transfer_wal_delta;
 use super::{ShardTransfer, ShardTransferConsensus, ShardTransferMethod, TransferStage};
 use crate::common::stoppable_task_async::{CancellableAsyncTaskHandle, spawn_async_cancellable};
-use crate::operations::types::CollectionResult;
+use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::channel_service::ChannelService;
 use crate::shards::remote_shard::RemoteShard;
 use crate::shards::shard::ShardId;
@@ -56,18 +56,7 @@ pub async fn transfer_shard(
         channel_service.clone(),
     );
 
-    // A marked source may still hold stray points, mark the target so it cleans them too.
-    // Resharding transfers move points by the new ring, they carry no stray points.
-    let cleanup = if !transfer_config.is_resharding()
-        && shard_holder
-            .read()
-            .await
-            .is_marked_for_cleanup(local_shard_id)
-    {
-        TransferCleanup::Required
-    } else {
-        TransferCleanup::NotRequired
-    };
+    let cleanup = source_cleanup(&shard_holder, &transfer_config).await;
 
     // Prepare the remote for receiving the shard, waits for the correct state on the remote
     remote_shard
@@ -78,7 +67,7 @@ pub async fn transfer_shard(
         // Transfer shard record in batches
         ShardTransferMethod::StreamRecords => {
             transfer_stream_records(
-                transfer_config,
+                transfer_config.clone(),
                 shard_holder.clone(),
                 progress.clone(),
                 local_shard_id,
@@ -105,8 +94,8 @@ pub async fn transfer_shard(
         // Transfer shard as snapshot
         ShardTransferMethod::Snapshot => {
             transfer_snapshot(
-                transfer_config,
-                shard_holder,
+                transfer_config.clone(),
+                shard_holder.clone(),
                 progress.clone(),
                 local_shard_id,
                 remote_shard,
@@ -123,7 +112,7 @@ pub async fn transfer_shard(
         ShardTransferMethod::WalDelta => {
             let result = transfer_wal_delta(
                 transfer_config.clone(),
-                shard_holder,
+                shard_holder.clone(),
                 progress.clone(),
                 local_shard_id,
                 remote_shard,
@@ -150,6 +139,21 @@ pub async fn transfer_shard(
         }
     }
 
+    // An abort may have marked the source after the target was initiated, then the target holds
+    // stray points without a marker. Fail, the retry marks the target.
+    match (
+        cleanup,
+        source_cleanup(&shard_holder, &transfer_config).await,
+    ) {
+        (TransferCleanup::NotRequired, TransferCleanup::Required) => {
+            return Err(CollectionError::service_error(format!(
+                "Shard {local_shard_id} was marked for cleanup during the transfer, retry to mark the target",
+            )));
+        }
+        (TransferCleanup::NotRequired, TransferCleanup::NotRequired)
+        | (TransferCleanup::Required, _) => {}
+    }
+
     // Synchronize all nodes
     // Ensure all peers have reached a state where they'll start sending incoming updates to the
     // remote shard. A lagging peer must not still have the target shard in dead/recovery state.
@@ -158,6 +162,26 @@ pub async fn transfer_shard(
     await_consensus_sync(consensus, &channel_service).await;
 
     Ok(true)
+}
+
+/// Whether the target must be marked for cleanup, because the source is
+///
+/// A marked source may still hold stray points. Resharding transfers move points by the new ring,
+/// they carry no stray points.
+async fn source_cleanup(
+    shard_holder: &SharedShardHolder,
+    transfer_config: &ShardTransfer,
+) -> TransferCleanup {
+    if !transfer_config.is_resharding()
+        && shard_holder
+            .read()
+            .await
+            .is_marked_for_cleanup(transfer_config.shard_id)
+    {
+        TransferCleanup::Required
+    } else {
+        TransferCleanup::NotRequired
+    }
 }
 
 /// While in a shard transfer, fall back to the default shard transfer method
