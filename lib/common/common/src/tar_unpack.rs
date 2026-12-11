@@ -15,7 +15,7 @@ pub fn tar_unpack_file(path: &Path, dst: &Path) -> Result<(), io::Error> {
 /// Same as [`Archive::new()`] followed by [`Archive::unpack()`], but checks
 /// that we don't unpack something beyond regular files and directories.
 ///
-/// Permission bits from the archive are not kept, see [`normalize_permissions`].
+/// Permission bits from the archive are restricted, see [`normalize_permissions`].
 ///
 /// Accepts a reader and returns the same reader.
 pub fn tar_unpack_reader<R: io::Read>(reader: R, dst: &Path) -> Result<R, io::Error> {
@@ -67,11 +67,15 @@ fn unpacked_path(dst: &Path, entry_path: &Path) -> Option<PathBuf> {
     (path != dst).then_some(path)
 }
 
-/// Replace the permission bits the tar crate took from the archive with our own.
+/// Fix up the permission bits the tar crate took from the archive.
 ///
 /// The tar crate always applies the mode from the archive, even with
 /// [`Archive::set_preserve_permissions(false)`](Archive::set_preserve_permissions). A directory
 /// without owner write or execute bits can't be emptied, so its data could never be deleted.
+///
+/// Always grants the owner full access, and never grants group or others more than `0o755` for
+/// directories or `0o644` for files. Stricter modes, such as from a node with a strict umask,
+/// are kept.
 ///
 /// Must run right after unpacking each entry, so that the next entries can be unpacked into a
 /// directory, and so that a failed unpack can still be cleaned up.
@@ -79,12 +83,17 @@ fn unpacked_path(dst: &Path, entry_path: &Path) -> Option<PathBuf> {
 fn normalize_permissions(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
+    let metadata = fs::symlink_metadata(path)?;
+    let current = metadata.permissions().mode();
     // Check the file system rather than the entry type, tar unpacks some file entries as directory
-    let mode = if fs::symlink_metadata(path)?.is_dir() {
-        0o755
+    let mode = if metadata.is_dir() {
+        (current | 0o700) & 0o755
     } else {
-        0o644
+        (current | 0o600) & 0o644
     };
+    if current & 0o7777 == mode {
+        return Ok(());
+    }
     fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
@@ -128,10 +137,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_unpack_ignores_archive_permissions() {
+    fn test_unpack_normalizes_archive_permissions() {
         let mut builder = Builder::new(Vec::new());
-        // Modes we couldn't delete, or that anyone could write
         for (mut header, path, kind, mode) in [
+            // Modes we couldn't delete, or that anyone could write
             (Header::new_gnu(), ".", EntryType::Directory, 0o000),
             (Header::new_gnu(), "dir", EntryType::Directory, 0o000),
             (Header::new_gnu(), "dir/file", EntryType::Regular, 0o000),
@@ -139,6 +148,11 @@ mod tests {
             (Header::new_gnu(), "old/file", EntryType::Regular, 0o444),
             (Header::new_gnu(), "open", EntryType::Directory, 0o777),
             (Header::new_gnu(), "open/file", EntryType::Regular, 0o666),
+            // Stricter modes, such as from a node with a strict umask, are kept
+            (Header::new_gnu(), "private", EntryType::Directory, 0o700),
+            (Header::new_gnu(), "private/file", EntryType::Regular, 0o600),
+            (Header::new_gnu(), "group", EntryType::Directory, 0o750),
+            (Header::new_gnu(), "group/file", EntryType::Regular, 0o640),
         ] {
             let data: &[u8] = if path.ends_with("file") { b"data" } else { b"" };
             header.set_entry_type(kind);
@@ -166,17 +180,23 @@ mod tests {
                 .mode()
         };
         assert_eq!(mode(""), dst_mode);
-        assert_eq!(mode("dir") & 0o7777, 0o755);
-        assert_eq!(mode("dir/file") & 0o7777, 0o644);
+        assert_eq!(mode("dir") & 0o7777, 0o700);
+        assert_eq!(mode("dir/file") & 0o7777, 0o600);
         assert_eq!(mode("old") & 0o7777, 0o755);
         assert_eq!(mode("old/file") & 0o7777, 0o644);
         assert_eq!(mode("open") & 0o7777, 0o755);
         assert_eq!(mode("open/file") & 0o7777, 0o644);
+        assert_eq!(mode("private") & 0o7777, 0o700);
+        assert_eq!(mode("private/file") & 0o7777, 0o600);
+        assert_eq!(mode("group") & 0o7777, 0o750);
+        assert_eq!(mode("group/file") & 0o7777, 0o640);
         assert_eq!(fs::read(dst.path().join("dir/file")).unwrap(), b"data");
 
         // We can delete everything we unpacked
         fs::remove_dir_all(dst.path().join("dir")).unwrap();
         fs::remove_dir_all(dst.path().join("old")).unwrap();
         fs::remove_dir_all(dst.path().join("open")).unwrap();
+        fs::remove_dir_all(dst.path().join("private")).unwrap();
+        fs::remove_dir_all(dst.path().join("group")).unwrap();
     }
 }
