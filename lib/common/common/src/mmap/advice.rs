@@ -456,12 +456,16 @@ fn get_page_size() -> Result<usize, String> {
     Ok(page_size)
 }
 
-/// Ask the kernel to back `[ptr, ptr + len)` with transparent huge pages (`MADV_HUGEPAGE`).
+/// Ask the kernel to back `memory` with transparent huge pages (`MADV_HUGEPAGE`).
 ///
 /// Only the 2 MiB-aligned interior of the range is advised. Call it before the memory is first
 /// written: pages already faulted in are only collapsed later by `khugepaged`. Best effort: a
 /// kernel without THP, or `transparent_hugepage=never`, makes this a no-op.
-pub fn advise_huge_pages(ptr: *const u8, len: usize) {
+pub fn advise_huge_pages<T>(memory: &[T]) {
+    advise_huge_pages_raw(memory.as_ptr().cast(), size_of_val(memory));
+}
+
+fn advise_huge_pages_raw(ptr: *const u8, len: usize) {
     #[cfg(target_os = "linux")]
     {
         const HUGE_PAGE: usize = 2 * 1024 * 1024;
@@ -470,7 +474,7 @@ pub fn advise_huge_pages(ptr: *const u8, len: usize) {
         if end <= start {
             return;
         }
-        // SAFETY: advisory call on a range inside a live allocation of the caller
+        // SAFETY: `MADV_HUGEPAGE` changes neither the contents nor the validity of a mapping
         let res =
             unsafe { nix::libc::madvise(start as *mut _, end - start, nix::libc::MADV_HUGEPAGE) };
         if res != 0 {
@@ -494,10 +498,10 @@ mod huge_pages_tests {
     #[test]
     fn advise_huge_pages_any_range() {
         let buf = vec![0u8; 8 * 1024 * 1024];
-        advise_huge_pages(buf.as_ptr(), 0);
-        advise_huge_pages(buf.as_ptr(), 4096);
-        advise_huge_pages(buf[1..].as_ptr(), buf.len() - 1);
-        advise_huge_pages(buf.as_ptr(), buf.len());
+        advise_huge_pages(&buf[..0]);
+        advise_huge_pages(&buf[..4096]);
+        advise_huge_pages(&buf[1..]);
+        advise_huge_pages(&buf);
         assert!(buf.iter().all(|&b| b == 0));
     }
 }

@@ -64,16 +64,13 @@ impl<T: Copy + Clone + Default> VolatileChunkedVectors<T> {
         self.try_set_capacity_exact(chunks * self.chunk_capacity)
     }
 
-    /// Advise the kernel to back the chunks' allocated capacity with huge pages.
+    /// Advise the kernel to back the chunks' spare capacity with huge pages.
     /// Effective for memory not written yet, so call it after reserving capacity and
     /// before filling the chunks. Randomly accessed vectors (e.g. quantized codes during
     /// HNSW search) otherwise miss the TLB on almost every access with 4 KiB pages.
-    pub fn advise_huge_pages(&self) {
-        for chunk in &self.chunks {
-            common::mmap::advice::advise_huge_pages(
-                chunk.as_ptr().cast(),
-                chunk.capacity() * mem::size_of::<T>(),
-            );
+    pub fn advise_huge_pages(&mut self) {
+        for chunk in &mut self.chunks {
+            common::mmap::advice::advise_huge_pages(chunk.spare_capacity_mut());
         }
     }
 
