@@ -2373,6 +2373,32 @@ fn test_pointer_to_invalid_bytes_returns_error(
     assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
 }
 
+/// A pointer whose block offset lies beyond the end of its page, for example because of a bit
+/// flip in the block offset or a corrupt tracker in a snapshot.
+///
+/// Reading it must return an error instead: this used to panic on asserting the offset is within
+/// the page.
+#[rstest]
+fn test_pointer_block_offset_beyond_page_returns_error(
+    #[values(DEFAULT_REGION_SIZE_BLOCKS as u32, u32::MAX)] block_offset: u32,
+) {
+    let (dir, payloads) = stored_small_payloads(Compression::None);
+
+    let corrupt_offset = 1;
+    overwrite_tracker_field(
+        &dir,
+        corrupt_offset,
+        TRACKER_BLOCK_OFFSET_FIELD,
+        block_offset,
+    );
+    remove_tracker_journal(&dir);
+
+    let storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+
+    assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
+}
+
 /// Deleting a value only drops its pointer, it doesn't read the value. So deleting a value that
 /// can't be read (see `test_pointer_to_invalid_bytes_returns_error`) must succeed, and the value
 /// must read as absent afterwards, also once flushed and reopened. This is how a corrupt point gets
@@ -2625,4 +2651,106 @@ fn test_delete_frees_replaced_persisted_value() {
 
     let used_blocks = storage.as_gridstore().bitmask.read().used_blocks().unwrap();
     assert_eq!(used_blocks, 0, "all blocks must be free");
+}
+
+/// Regions are read from the bitmask as whole 64 bit words, so opening a storage whose config has
+/// another region size must fail, not panic.
+#[rstest]
+fn test_open_rejects_region_size_not_multiple_of_64(#[values(1, 32)] region_size_blocks: usize) {
+    let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+
+    {
+        let config = default_config(Mode::Mutable);
+        let storage = Blobstore::<Payload>::new(MmapFs, path.clone(), config).unwrap();
+        storage.flusher()().unwrap();
+    }
+
+    let config_path = path.join("config.json");
+    let config_json = fs::read_to_string(&config_path).unwrap();
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&config_json).unwrap();
+    config.insert("region_size_blocks".to_string(), region_size_blocks.into());
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    assert!(Blobstore::<Payload>::open(MmapFs, path.clone(), Populate::No).is_err());
+    assert!(BlobstoreReader::<Payload, MmapFile>::open(&MmapFs, path, Populate::No).is_err());
+}
+
+/// Deleting a value whose corrupt pointer starts beyond its page must not free the blocks it
+/// points at. They belong to a value on the next page, which the next write would overwrite.
+#[test]
+fn test_flush_keeps_blocks_of_pointer_beyond_page() {
+    const TRACKER_PAGE_ID_FIELD: usize = 4;
+    let blocks_per_page = (CORRUPT_POINTER_PAGE_SIZE / DEFAULT_BLOCK_SIZE_BYTES) as u32;
+
+    // Values of 79 blocks, so 104 fill the first page and the rest go to the second
+    let payload = |i: usize| {
+        let mut map = serde_json::Map::new();
+        map.insert("text".to_string(), format!("{i:0>10000}").into());
+        Payload(map)
+    };
+    let count = 150;
+
+    let (dir, mut storage) = empty_storage_sized(CORRUPT_POINTER_PAGE_SIZE, Compression::None);
+    {
+        let _scope = ambient::test_guard();
+        for offset in 0..count {
+            storage
+                .put_value(offset as PointOffset, &payload(offset), WRITE)
+                .unwrap();
+        }
+        storage.flusher()().unwrap();
+    }
+    drop(storage);
+
+    // The value at the start of the second page
+    let tracker_bytes = fs::read(dir.path().join("tracker.dat")).unwrap();
+    let field = |offset: usize, field: usize| {
+        let start = TRACKER_HEADER_BYTES + offset * TRACKER_RECORD_BYTES + field;
+        u32::from_le_bytes(tracker_bytes[start..start + 4].try_into().unwrap())
+    };
+    let victim = (0..count)
+        .filter(|&offset| field(offset, TRACKER_PAGE_ID_FIELD) == 1)
+        .min_by_key(|&offset| field(offset, TRACKER_BLOCK_OFFSET_FIELD))
+        .expect("values must continue on the second page");
+    let victim_block = field(victim, TRACKER_BLOCK_OFFSET_FIELD);
+
+    // Point a value of the first page at it, as seen from the first page
+    let corrupt_offset = 0;
+    assert_eq!(field(corrupt_offset, TRACKER_PAGE_ID_FIELD), 0);
+    overwrite_tracker_field(
+        &dir,
+        corrupt_offset,
+        TRACKER_BLOCK_OFFSET_FIELD,
+        blocks_per_page + victim_block,
+    );
+    remove_tracker_journal(&dir);
+
+    let mut storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+    let _scope = ambient::test_guard();
+
+    assert!(storage.delete_value(corrupt_offset as PointOffset).unwrap());
+    storage.flusher()().unwrap();
+
+    // A value of the same size takes the first free blocks
+    storage
+        .put_value(count as PointOffset, &payload(count), WRITE)
+        .unwrap();
+    storage.flusher()().unwrap();
+
+    assert_eq!(
+        storage
+            .get_value::<Random>(victim as PointOffset, READ)
+            .unwrap(),
+        Some(payload(victim)),
+        "value at the start of the second page must be intact",
+    );
+    assert_eq!(
+        storage
+            .get_value::<Random>(count as PointOffset, READ)
+            .unwrap(),
+        Some(payload(count)),
+    );
 }
