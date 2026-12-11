@@ -142,14 +142,13 @@ struct Args {
 // Helpers
 //
 
-/// Install `ring` as the default rustls CryptoProvider.
+/// Install `aws-lc-rs` as the default rustls CryptoProvider.
 ///
-/// reqwest 0.13 "rustls" feature pulls in aws-lc-rs; we install ring
-/// explicitly to use the same provider as before.
-// TODO: switch to the aws-lc-rs provider; rustls 0.23.48 deprecates ring (no post-quantum key exchange)
-#[expect(deprecated)]
+/// Installed explicitly so that all TLS users (actix, tonic, reqwest) share the same
+/// provider. Unlike `ring`, `aws-lc-rs` supports post-quantum key exchange
+/// (X25519MLKEM768), which rustls prefers by default.
 fn install_default_crypto_provider() {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default CryptoProvider");
 }
