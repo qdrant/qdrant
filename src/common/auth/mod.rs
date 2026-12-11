@@ -525,7 +525,7 @@ mod tests {
     fn jwt_without_access_claim_gets_manage_access_by_default() {
         let (keys, _dir) = jwt_keys("secret", None);
 
-        for claims in [json!({}), json!({ "acess": "r" })] {
+        for claims in [json!({}), json!({ "Access": "r" })] {
             let token = sign_jwt(claims, "secret");
             assert_eq!(
                 validate_bearer(&keys, &token).unwrap(),
@@ -550,8 +550,8 @@ mod tests {
     fn jwt_require_access_claim_rejects_tokens_without_it() {
         let (keys, _dir) = jwt_keys("secret", Some(true));
 
-        // A missing or misspelled `access` claim is rejected
-        for claims in [json!({}), json!({ "acess": "r" })] {
+        // A missing or wrongly cased `access` claim is rejected
+        for claims in [json!({}), json!({ "Access": "r" })] {
             let token = sign_jwt(claims, "secret");
             assert!(matches!(
                 validate_bearer(&keys, &token),
