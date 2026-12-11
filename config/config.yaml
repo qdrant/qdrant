@@ -479,6 +479,17 @@ service:
   # Uncomment to enable.
   # jwt_require_access_claim: true
 
+  # Secret to sign JWT tokens with, instead of `api_key`.
+  # If set, tokens signed with `api_key` or `alt_api_key` are no longer valid,
+  # and the Web UI hides its token generator.
+  # To rotate it, first set the new secret as `alt_jwt_secret` on every node,
+  # then swap the two. To keep existing tokens working while you replace them,
+  # set `alt_jwt_secret` to the API key they were signed with.
+  #
+  # Uncomment to enable.
+  # jwt_secret: your_secret_jwt_signing_key_here
+  # alt_jwt_secret: your_other_secret_jwt_signing_key_here
+
   # Enforce API key authentication on the internal (p2p) gRPC API.
   # Only `api_key` and `alt_api_key` are accepted there; the read-only key
   # and JWT tokens are rejected, since peers joining consensus and moving
