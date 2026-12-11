@@ -593,6 +593,9 @@ message WithLookup {
   optional WithPayloadSelector with_payload = 2;
   // Options for specifying which vectors to include (or not)
   optional WithVectorsSelector with_vectors = 3;
+  // Specify in which shards of the lookup collection to look for the points.
+  // If not specified - use the same shard key selector as the main request.
+  optional ShardKeySelector shard_key_selector = 4;
 }
 
 message SearchPointGroups {

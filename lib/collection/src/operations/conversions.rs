@@ -1184,6 +1184,7 @@ impl TryFrom<api::grpc::qdrant::WithLookup> for WithLookup {
             collection,
             with_payload,
             with_vectors,
+            shard_key_selector,
         } = value;
         Ok(Self {
             collection_name: collection,
@@ -1192,6 +1193,9 @@ impl TryFrom<api::grpc::qdrant::WithLookup> for WithLookup {
                 .transpose()?
                 .or_else(with_default_payload),
             with_vectors: with_vectors.map(Into::into),
+            shard_key: shard_key_selector
+                .map(ShardKeySelector::try_from)
+                .transpose()?,
         })
     }
 }

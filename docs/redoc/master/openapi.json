@@ -16847,6 +16847,17 @@
                 "nullable": true
               }
             ]
+          },
+          "shard_key": {
+            "description": "Specify in which shards of the lookup collection to look for the points. If not specified - use the same shard key selector as the main request.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShardKeySelector"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },

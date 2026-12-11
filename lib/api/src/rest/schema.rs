@@ -1354,6 +1354,11 @@ pub struct WithLookup {
     #[serde(alias = "with_vector")]
     #[serde(default)]
     pub with_vectors: Option<WithVector>,
+
+    /// Specify in which shards of the lookup collection to look for the points.
+    /// If not specified - use the same shard key selector as the main request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_key: Option<ShardKeySelector>,
 }
 
 #[allow(clippy::unnecessary_wraps)] // Used as serde default
