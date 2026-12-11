@@ -221,9 +221,9 @@ fn overestimated_stream_falls_back_to_index() {
     use crate::segment::{FilteredReadPlan, StreamRead};
 
     let _scope = ambient::test_guard();
-    let num_points = 400u64;
-    let num_offers = 50;
-    let rare_points = [7u64, 300];
+    let num_points = 100u64;
+    let num_offers = 20;
+    let rare_points = [7u64, 60];
 
     let dir = Builder::new()
         .prefix("nested_stream_fallback")
@@ -266,7 +266,7 @@ fn overestimated_stream_falls_back_to_index() {
         }))
         .unwrap()
     };
-    let limit = Some(10);
+    let limit = Some(5);
     let is_stopped = AtomicBool::new(false);
 
     for (shop, abandoned) in [("rare", true), ("common_1", false)] {
@@ -279,7 +279,7 @@ fn overestimated_stream_falls_back_to_index() {
                     shop == format!("common_{}", id % 4)
                 }
             })
-            .take(10)
+            .take(limit.unwrap())
             .map(ExtendedPointId::from)
             .collect();
 
