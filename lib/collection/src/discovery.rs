@@ -2,25 +2,44 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::Future;
-use itertools::Itertools;
-use segment::data_types::vectors::NamedQuery;
-use segment::types::{Condition, Filter, HasIdCondition, ScoredPoint};
+use segment::data_types::vectors::{NamedQuery, VectorInternal};
+use segment::types::{Condition, Filter, HasIdCondition, ScoredPoint, VectorName};
 use segment::vector_storage::query::{ContextPair, ContextQuery, DiscoverQuery};
 use shard::query::query_enum::QueryEnum;
 use shard::search::CoreSearchRequestBatch;
 
 use crate::collection::Collection;
 use crate::common::batching::{batch_requests, empty_batch_results};
-use crate::common::fetch_vectors::{
-    ReferencedVectors, convert_to_vectors, resolve_referenced_vectors_batch,
-};
+use crate::common::fetch_vectors::{ReferencedVectors, resolve_referenced_vectors_batch};
 use crate::common::retrieve_request_trait::RetrieveRequest;
 use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::routing::RoutingToken;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::{
-    CollectionError, CollectionResult, CoreSearchRequest, DiscoverRequestInternal,
+    CollectionError, CollectionResult, CoreSearchRequest, DiscoverRequestInternal, RecommendExample,
 };
+
+/// Resolve an example into a vector. Fails if the referenced point doesn't have the vector.
+fn example_to_vector(
+    example: &RecommendExample,
+    all_vectors_records_map: &ReferencedVectors,
+    vector_name: &VectorName,
+    collection_name: Option<&String>,
+) -> CollectionResult<VectorInternal> {
+    match example {
+        RecommendExample::Dense(vector) => Ok(VectorInternal::from(vector.clone())),
+        RecommendExample::Sparse(vector) => Ok(VectorInternal::from(vector.clone())),
+        RecommendExample::PointId(point_id) => all_vectors_records_map
+            .get(collection_name, *point_id)
+            .and_then(|record| record.get_vector_by_name(vector_name))
+            .map(|vector| vector.to_owned())
+            .ok_or_else(|| {
+                CollectionError::bad_request(format!(
+                    "Point {point_id} does not have vector {vector_name:?}"
+                ))
+            }),
+    }
+}
 
 fn discover_into_core_search(
     collection_name: &str,
@@ -47,35 +66,28 @@ fn discover_into_core_search(
         }
     }
 
-    let target = convert_to_vectors(
-        request.target.iter(),
-        all_vectors_records_map,
-        &lookup_vector_name,
-        lookup_collection_name,
-    )
-    .next()
-    .map(|v| v.to_owned());
+    let to_vector = |example: &RecommendExample| {
+        example_to_vector(
+            example,
+            all_vectors_records_map,
+            &lookup_vector_name,
+            lookup_collection_name,
+        )
+    };
+
+    let target = request.target.as_ref().map(to_vector).transpose()?;
 
     let context_pairs = request
         .context
         .iter()
         .flatten()
         .map(|pair| {
-            let mut vector_pair = convert_to_vectors(
-                pair.iter(),
-                all_vectors_records_map,
-                &lookup_vector_name,
-                lookup_collection_name,
-            )
-            .map(|v| v.to_owned());
-
-            ContextPair {
-                // SAFETY: we know there are two elements in the iterator
-                positive: vector_pair.next().unwrap(),
-                negative: vector_pair.next().unwrap(),
-            }
+            Ok(ContextPair {
+                positive: to_vector(&pair.positive)?,
+                negative: to_vector(&pair.negative)?,
+            })
         })
-        .collect_vec();
+        .collect::<CollectionResult<Vec<_>>>()?;
 
     let query: QueryEnum = match (target, context_pairs) {
         // Target with/without pairs => Discover
