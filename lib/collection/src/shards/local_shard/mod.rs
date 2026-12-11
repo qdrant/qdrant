@@ -322,18 +322,18 @@ impl LocalShard {
             mpsc::channel(shared_storage_config.update_queue_size);
         update_handler.run_workers(update_receiver);
 
-        let read_rate_limiter = config.strict_mode_config.as_ref().and_then(|strict_mode| {
-            strict_mode
-                .read_rate_limit
-                .map(RateLimiter::new_per_minute)
-                .map(ParkingMutex::new)
-        });
-        let write_rate_limiter = config.strict_mode_config.as_ref().and_then(|strict_mode| {
-            strict_mode
-                .write_rate_limit
-                .map(RateLimiter::new_per_minute)
-                .map(ParkingMutex::new)
-        });
+        let strict_mode = config
+            .strict_mode_config
+            .as_ref()
+            .filter(|cfg| cfg.enabled == Some(true));
+        let read_rate_limiter = strict_mode
+            .and_then(|cfg| cfg.read_rate_limit)
+            .map(RateLimiter::new_per_minute)
+            .map(ParkingMutex::new);
+        let write_rate_limiter = strict_mode
+            .and_then(|cfg| cfg.write_rate_limit)
+            .map(RateLimiter::new_per_minute)
+            .map(ParkingMutex::new);
 
         drop(config); // release `shared_config` from borrow checker
 
