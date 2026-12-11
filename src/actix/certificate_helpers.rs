@@ -135,7 +135,8 @@ fn load_certified_key(tls_config: &TlsConfig) -> Result<Arc<CertifiedKey>> {
         Item::Sec1Key(pkey) => rustls_pki_types::PrivateKeyDer::from(pkey),
         _ => return Err(Error::InvalidPrivateKey),
     };
-    let signing_key = crypto::ring::sign::any_supported_type(&private_key).map_err(Error::Sign)?;
+    let signing_key =
+        crypto::aws_lc_rs::sign::any_supported_type(&private_key).map_err(Error::Sign)?;
 
     // Construct certified key
     let certified_key = CertifiedKey::new(certs, signing_key);
