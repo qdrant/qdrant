@@ -25,6 +25,13 @@ use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::vector_storage::query::DiscoverQuery;
 use crate::vector_storage::{RawScorerBuilder, VectorStorageRead};
 
+/// Filter checks of an ACORN walk per unit of `ef * m0`. Its 2-hop expansion could check up
+/// to `m0 * (m0 + 1)` points per expanded node, but skips the visited ones and stops once it has
+/// enough candidates: measured 6k-28k checks per query at `ef` 32-128 and `m0 = 32` on 1M-point
+/// segments, about 8 * `ef` * `m0` (filters of 1-10% on keyword, integer, range and full-text
+/// indexes).
+const ACORN_CHECKS_PER_EF_M0: usize = 8;
+
 impl<'a, I, V, Q, P, S> HNSWIndexReadView<'a, I, V, Q, P, S>
 where
     I: IdTrackerRead,
@@ -81,7 +88,9 @@ where
                 vector.to_owned(),
                 self.vector_storage,
                 Some(quantized_vectors),
-                filter.map(|f| self.graph_filter_context(f)).transpose()?,
+                filter
+                    .map(|f| self.graph_filter_context(f, SearchAlgorithm::Hnsw, ef))
+                    .transpose()?,
                 deleted_points,
             )?;
             let Some(link_scorer_filtered_bytes) = link_scorer_filtered.scorer_bytes() else {
@@ -113,7 +122,9 @@ where
 
         let regular_search = || -> OperationResult<Vec<ScoredPointOffset>> {
             trace::mark!("filter_context begin");
-            let filter_context = filter.map(|f| self.graph_filter_context(f)).transpose()?;
+            let filter_context = filter
+                .map(|f| self.graph_filter_context(f, algorithm, ef))
+                .transpose()?;
             trace::mark!("search_scorer begin");
             let points_scorer = construct_search_scorer(
                 vector,
@@ -311,11 +322,28 @@ where
 
     /// Filter context for a graph search. The walk checks one point at a time and can't
     /// go on until the check returns, so conditions on cold indexes are read up front.
+    ///
+    /// A plain filtered walk checks about the points it scores, so a check through an index
+    /// held in RAM is cheap next to the scoring around it. ACORN also checks the neighbours of
+    /// the rejected neighbours it crosses, [`ACORN_CHECKS_PER_EF_M0`] times more, and most of
+    /// them are rejected unscored: there, conditions on indexes in RAM are read up front too
+    /// when their posting lists are short next to the expected checks.
     fn graph_filter_context<'f>(
         &'f self,
         filter: &'f Filter,
+        algorithm: SearchAlgorithm,
+        ef: usize,
     ) -> OperationResult<OptimizedFilter<'f>> {
-        self.payload_index.filter_context_for_serial_checks(filter)
+        match algorithm {
+            SearchAlgorithm::Hnsw => self.payload_index.filter_context_for_serial_checks(filter),
+            SearchAlgorithm::Acorn => {
+                let expected_checks = ef
+                    .saturating_mul(self.config.m0.max(1))
+                    .saturating_mul(ACORN_CHECKS_PER_EF_M0);
+                self.payload_index
+                    .filter_context_for_graph_walk(filter, expected_checks)
+            }
+        }
     }
 
     /// The first `n` points matching `filter`, in payload index order.

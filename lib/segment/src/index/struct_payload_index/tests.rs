@@ -23,7 +23,7 @@ use crate::segment::Segment;
 use crate::segment_constructor::load_segment;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{
-    Condition, Distance, FieldCondition, Filter, HasIdCondition, Match, Payload,
+    AnyVariants, Condition, Distance, FieldCondition, Filter, HasIdCondition, Match, Payload,
     PayloadFieldSchema, PayloadSchemaType, PointIdType, ValueVariants,
 };
 
@@ -786,9 +786,17 @@ fn materialized_conditions_match_per_point_checks() {
             let per_point = view
                 .optimized_filter(filter, DeferredBehavior::VisibleOnly, None)
                 .unwrap();
-            for primary in [None, Some(&estimation)] {
+            let hints = [
+                (ExpectedChecks::Batched { count: 66 }, None),
+                (ExpectedChecks::Batched { count: 66 }, Some(&estimation)),
+                // A graph walk with many checks reads every condition on these in-RAM indexes
+                (ExpectedChecks::GraphWalk { count: 1_000_000 }, None),
+                // ... and with few, none
+                (ExpectedChecks::GraphWalk { count: 1 }, None),
+            ];
+            for (expected_checks, primary) in hints {
                 let hint = MaterializationHint {
-                    expected_checks: ExpectedChecks::Batched { count: 66 },
+                    expected_checks,
                     primary,
                 };
                 let materialized = view
@@ -798,7 +806,7 @@ fn materialized_conditions_match_per_point_checks() {
                     assert_eq!(
                         per_point.check(point).unwrap(),
                         materialized.check(point).unwrap(),
-                        "case {case}, primary {}, point {point}",
+                        "case {case}, {expected_checks:?}, primary {}, point {point}",
                         primary.is_some(),
                     );
                 }
@@ -1014,5 +1022,66 @@ fn must_not_checks_most_probable_condition_first() {
         let filter = view.filter_context(&filter).unwrap();
         // Point 10 is only in the larger set.
         assert!(filter.must_not()[0].check(10).unwrap());
+    });
+}
+
+/// A graph walk reads a single condition on an index held in RAM into one point set when the
+/// walk makes enough checks for its posting list (see `ExpectedChecks::GraphWalk`), and the
+/// filter then reduces to that set.
+#[test]
+fn graph_walk_reads_short_postings_into_one_set() {
+    let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let key = JsonPath::from_str("color").unwrap();
+    let num_points = 1000u64;
+
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    for i in 0..num_points {
+        segment
+            .upsert_point(0, i.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload: Payload = serde_json::from_value(serde_json::json!({
+            "color": format!("c{}", i % 10),
+        }))
+        .unwrap();
+        segment.set_full_payload(0, i.into(), &payload).unwrap();
+    }
+    let schema = PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword);
+    segment.create_field_index(0, &key, Some(&schema)).unwrap();
+
+    // "c3" holds 100 points; a keyword map is worth 4 posting entries per check
+    let filter = name_filter(&key, "c3");
+    segment.payload_index.borrow().with_view(|view| {
+        let per_point = view.filter_context_for_serial_checks(&filter).unwrap();
+        assert!(per_point.as_single_point_set().is_none());
+
+        let few = view.filter_context_for_graph_walk(&filter, 24).unwrap();
+        assert!(few.as_single_point_set().is_none(), "100 > 24 * 4");
+
+        let enough = view.filter_context_for_graph_walk(&filter, 25).unwrap();
+        let set = enough.as_single_point_set().expect("100 <= 25 * 4");
+        for point in 0..num_points as u32 {
+            assert_eq!(
+                set.contains(point),
+                per_point.check(point).unwrap(),
+                "{point}"
+            );
+        }
+
+        // `match any` merges several posting lists: 4 times the read cost, so the ~200 points
+        // of "c3" or "c4" (the estimate is ~190) need ~200 checks rather than ~50
+        let any = Filter::new_must(Condition::Field(FieldCondition::new_match(
+            key.clone(),
+            Match::new_any(AnyVariants::Strings(
+                ["c3".to_string(), "c4".to_string()].into_iter().collect(),
+            )),
+        )));
+        let few = view.filter_context_for_graph_walk(&any, 100).unwrap();
+        assert!(few.as_single_point_set().is_none(), "~200 > 100 * 4 / 4");
+        let enough = view.filter_context_for_graph_walk(&any, 250).unwrap();
+        assert!(
+            enough.as_single_point_set().is_some(),
+            "~200 <= 250 * 4 / 4"
+        );
     });
 }

@@ -170,6 +170,23 @@ impl PayloadFieldIndexRead for FieldIndex {
 }
 
 impl FieldIndexRead for FieldIndex {
+    fn posting_entries_per_check(&self) -> usize {
+        match self {
+            FieldIndex::IntIndex(_)
+            | FieldIndex::DatetimeIndex(_)
+            | FieldIndex::FloatIndex(_)
+            | FieldIndex::UuidIndex(_)
+            | FieldIndex::BoolIndex(_)
+            | FieldIndex::GeoIndex(_)
+            | FieldIndex::NullIndex(_) => 2,
+            FieldIndex::IntMapIndex(_)
+            | FieldIndex::KeywordIndex(_)
+            | FieldIndex::UuidMapIndex(_) => 4,
+            FieldIndex::FullTextIndex(_) => 8,
+            FieldIndex::Nested(index) => index.posting_entries_per_check(),
+        }
+    }
+
     fn is_cold(&self) -> bool {
         match self {
             FieldIndex::IntIndex(index) => index.is_cold(),

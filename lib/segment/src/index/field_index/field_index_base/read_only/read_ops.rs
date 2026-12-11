@@ -198,6 +198,23 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyFieldIndex<S> {
 }
 
 impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
+    fn posting_entries_per_check(&self) -> usize {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(_)
+            | ReadOnlyFieldIndex::DatetimeIndex(_)
+            | ReadOnlyFieldIndex::FloatIndex(_)
+            | ReadOnlyFieldIndex::UuidIndex(_)
+            | ReadOnlyFieldIndex::BoolIndex(_)
+            | ReadOnlyFieldIndex::GeoIndex(_)
+            | ReadOnlyFieldIndex::NullIndex(_) => 2,
+            ReadOnlyFieldIndex::IntMapIndex(_)
+            | ReadOnlyFieldIndex::KeywordIndex(_)
+            | ReadOnlyFieldIndex::UuidMapIndex(_) => 4,
+            ReadOnlyFieldIndex::FullTextIndex(_) => 8,
+            ReadOnlyFieldIndex::Nested(index) => index.posting_entries_per_check(),
+        }
+    }
+
     fn is_cold(&self) -> bool {
         match self {
             ReadOnlyFieldIndex::IntMapIndex(index) => index.is_cold(),

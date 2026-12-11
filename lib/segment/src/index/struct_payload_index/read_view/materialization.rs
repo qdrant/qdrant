@@ -11,7 +11,7 @@ use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::point_set::{PointSet, PointSetContext};
-use crate::types::{Condition, FieldCondition};
+use crate::types::{Condition, FieldCondition, Match};
 
 /// What the caller of `optimize_filter` knows about how the filter will be used.
 #[derive(Debug, Clone, Copy)]
@@ -105,4 +105,22 @@ pub(super) fn reads_posting_list(condition: &FieldCondition) -> bool {
         && values_count.is_none()
         && is_empty.is_none()
         && is_null.is_none()
+}
+
+/// How many times more it costs to read the posting list of `condition` into a set than a
+/// posting list of one value of the same length. `match any` and `except` merge the posting
+/// lists of several values: measured ~26 ns per entry for 10 values, against ~4.5 ns.
+pub(super) fn posting_read_cost(condition: &FieldCondition) -> usize {
+    match &condition.r#match {
+        Some(Match::Any(_) | Match::Except(_)) => 4,
+        Some(
+            Match::Value(_)
+            | Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_)
+            | Match::Prefix(_)
+            | Match::Substring(_),
+        )
+        | None => 1,
+    }
 }
