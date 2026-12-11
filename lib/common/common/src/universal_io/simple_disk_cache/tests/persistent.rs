@@ -4,7 +4,7 @@ use crate::universal_io::simple_disk_cache::fs::DiskCacheFsOpenExtra;
 use crate::universal_io::simple_disk_cache::meta;
 use crate::universal_io::{OpenExtra, UniversalReadFsAsync};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum OpenPath {
     Sync,
     Async,
@@ -181,17 +181,23 @@ fn whole_prefill_keeps_the_blocks_of_a_partial_mirror() {
     let _scope = ambient::test_guard();
     for path in [OpenPath::Sync, OpenPath::Async] {
         for populate in [Populate::Blocking, Populate::PreferBackground] {
-            let mut scn = Scenario::persistent(BLOCK_SIZE * 3);
-            let original_block = scn.data[..BLOCK_SIZE].to_vec();
+            let mut scn = Scenario::persistent(BLOCK_SIZE * 4);
+            let block = |data: &[u8], block: usize| {
+                data[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE].to_vec()
+            };
+            let (original_0, original_2) = (block(&scn.data, 0), block(&scn.data, 2));
 
             let first = scn.open_kept(Populate::No, "v1", path);
             read_block(&first, 0);
+            read_block(&first, 2);
             drop(first);
 
             scn.rewrite_remote();
             let second = scn.open_kept(populate, "v1", path);
-            assert_eq!(read_block(&second, 0), original_block);
-            assert_eq!(read_block(&second, 2), scn.data[2 * BLOCK_SIZE..]);
+            assert_eq!(read_block(&second, 0), original_0);
+            assert_eq!(read_block(&second, 1), block(&scn.data, 1));
+            assert_eq!(read_block(&second, 2), original_2, "{path:?} {populate:?}");
+            assert_eq!(read_block(&second, 3), block(&scn.data, 3));
         }
     }
 }
