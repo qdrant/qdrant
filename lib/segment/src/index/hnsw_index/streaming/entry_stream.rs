@@ -27,31 +27,9 @@ impl<U, R, F> EntryCallback<U, R> for F where
 {
 }
 
-/// Reader of link entries: reads are scheduled one by one, and their results
-/// are consumed in completion order.
-#[allow(async_fn_in_trait)] // Only used with concrete types in this crate.
-pub trait EntryStream<U> {
-    /// Schedule reading the entry of `point_id` at `level`.
-    fn schedule(
-        &mut self,
-        user_data: U,
-        point_id: PointOffsetType,
-        level: usize,
-    ) -> OperationResult<()>;
-
-    /// Number of scheduled reads not consumed yet.
-    fn in_flight(&self) -> usize;
-
-    /// Wait for any scheduled read and pass it to `callback`.
-    /// Returns `None` if nothing is in flight.
-    async fn wait_with_vectors<R>(
-        &mut self,
-        callback: impl EntryCallback<U, R>,
-    ) -> OperationResult<Option<R>>;
-}
-
-/// Synchronous [`EntryStream`] over [`UniversalRead::ReadPipeline`]: waiting
-/// blocks the calling thread.
+/// Reader of link entries over [`UniversalRead::ReadPipeline`]: reads are
+/// scheduled one by one, and their results are consumed in completion order.
+/// Waiting blocks the calling thread.
 pub struct LinksStream<'a, S: UniversalRead + 'a, U: UserData> {
     links: &'a GraphLinksFile<S>,
     pipeline: S::ReadPipeline<'a, (U, EntryRequest)>,
@@ -86,10 +64,9 @@ impl<'a, S: UniversalRead + 'a, U: UserData> LinksStream<'a, S, U> {
         }
         Ok(())
     }
-}
 
-impl<'a, S: UniversalRead + 'a, U: UserData> EntryStream<U> for LinksStream<'a, S, U> {
-    fn schedule(
+    /// Schedule reading the entry of `point_id` at `level`.
+    pub fn schedule(
         &mut self,
         user_data: U,
         point_id: PointOffsetType,
@@ -100,11 +77,14 @@ impl<'a, S: UniversalRead + 'a, U: UserData> EntryStream<U> for LinksStream<'a, 
         self.flush()
     }
 
-    fn in_flight(&self) -> usize {
+    /// Number of scheduled reads not consumed yet.
+    pub fn in_flight(&self) -> usize {
         self.in_flight
     }
 
-    async fn wait_with_vectors<R>(
+    /// Wait for any scheduled read and pass it to `callback`.
+    /// Returns `None` if nothing is in flight.
+    pub fn wait_with_vectors<R>(
         &mut self,
         callback: impl EntryCallback<U, R>,
     ) -> OperationResult<Option<R>> {
