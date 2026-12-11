@@ -81,12 +81,14 @@ mod tests {
         let claims = Claims {
             sub: None,
             exp: Some(exp),
-            access: Access::Collection(CollectionAccessList(vec![CollectionAccess {
-                collection: "collection".to_string(),
-                access: CollectionAccessMode::ReadWrite,
-                #[expect(deprecated)]
-                payload: None,
-            }])),
+            access: Some(Access::Collection(CollectionAccessList(vec![
+                CollectionAccess {
+                    collection: "collection".to_string(),
+                    access: CollectionAccessMode::ReadWrite,
+                    #[expect(deprecated)]
+                    payload: None,
+                },
+            ]))),
             value_exists: None,
             subject: None,
         };
@@ -108,16 +110,18 @@ mod tests {
         let claims = Claims {
             sub: None,
             exp: Some(exp),
-            access: Access::Collection(CollectionAccessList(vec![CollectionAccess {
-                collection: "collection".to_string(),
-                access: CollectionAccessMode::ReadWrite,
-                #[expect(deprecated)]
-                payload: Some(json!({
-                    "field1": "value",
-                    "field2": 42,
-                    "field3": true,
-                })),
-            }])),
+            access: Some(Access::Collection(CollectionAccessList(vec![
+                CollectionAccess {
+                    collection: "collection".to_string(),
+                    access: CollectionAccessMode::ReadWrite,
+                    #[expect(deprecated)]
+                    payload: Some(json!({
+                        "field1": "value",
+                        "field2": 42,
+                        "field3": true,
+                    })),
+                },
+            ]))),
             value_exists: None,
             subject: None,
         };
@@ -139,7 +143,7 @@ mod tests {
         let mut claims = Claims {
             sub: None,
             exp: Some(exp),
-            access: Access::Global(GlobalAccessMode::Read),
+            access: Some(Access::Global(GlobalAccessMode::Read)),
             value_exists: None,
             subject: None,
         };
@@ -164,7 +168,7 @@ mod tests {
         let claims = Claims {
             sub: None,
             exp: None,
-            access: Access::Global(GlobalAccessMode::Read),
+            access: Some(Access::Global(GlobalAccessMode::Read)),
             value_exists: None,
             subject: None,
         };
@@ -182,7 +186,7 @@ mod tests {
         let claims = Claims {
             sub: None,
             exp: None,
-            access: Access::Global(GlobalAccessMode::Read),
+            access: Some(Access::Global(GlobalAccessMode::Read)),
             value_exists: None,
             subject: None,
         };
