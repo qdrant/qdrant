@@ -2575,7 +2575,11 @@ fn invalidate_clean_local_shards_action_replay() {
         .block_on(collection.cleanup_local_shard(0, true, Some(Duration::from_secs(5))))
         .unwrap();
     assert_eq!(result.status, UpdateStatus::Completed);
-    assert!(collection.clean_local_shards_statuses().contains_key(&0));
+    assert!(
+        handle
+            .block_on(collection.clean_local_shards_statuses())
+            .contains_key(&0)
+    );
     let initial_state = toc.collection_state("test").unwrap();
     let action = Action::InvalidateCleanLocalShards {
         collection: "test".into(),
@@ -2585,7 +2589,11 @@ fn invalidate_clean_local_shards_action_replay() {
     toc.apply_action(action.clone()).unwrap();
     toc.apply_action(action).unwrap();
 
-    assert!(collection.clean_local_shards_statuses().is_empty());
+    assert!(
+        handle
+            .block_on(collection.clean_local_shards_statuses())
+            .is_empty()
+    );
     assert_eq!(toc.collection_state("test").unwrap(), initial_state);
 }
 

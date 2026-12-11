@@ -569,12 +569,32 @@ impl Collection {
         self.shard_clean_tasks.invalidate(shard_ids).await;
     }
 
-    pub fn clean_local_shards_statuses(&self) -> HashMap<ShardId, ShardCleanStatusTelemetry> {
-        self.shard_clean_tasks
+    pub async fn clean_local_shards_statuses(&self) -> HashMap<ShardId, ShardCleanStatusTelemetry> {
+        let mut statuses: HashMap<_, _> = self
+            .shard_clean_tasks
             .statuses()
             .into_iter()
-            .map(|(shard_id, status)| (shard_id, status.into()))
-            .collect()
+            .map(|(shard_id, status)| (shard_id, ShardCleanStatusTelemetry::from(status)))
+            .collect();
+
+        // A marked shard is not clean, whatever an earlier task reported. Report it as started
+        // while its cleaner waits, so cluster manager doesn't take it for clean.
+        let marked = self.shards_holder.read().await.marked_shards();
+        for (shard_id, _, _) in marked {
+            let status = statuses
+                .entry(shard_id)
+                .or_insert(ShardCleanStatusTelemetry::Started);
+            match status {
+                ShardCleanStatusTelemetry::Started
+                | ShardCleanStatusTelemetry::Progress(_)
+                | ShardCleanStatusTelemetry::Failed(_) => {}
+                ShardCleanStatusTelemetry::Done | ShardCleanStatusTelemetry::Cancelled => {
+                    *status = ShardCleanStatusTelemetry::Started;
+                }
+            }
+        }
+
+        statuses
     }
 }
 
