@@ -159,7 +159,14 @@ pub struct LocalShard {
 
     /// Generation history of this shard, see [`ShardGenerations`].
     ///
-    /// Changes only when the shard is recovered from a snapshot, before it's loaded.
+    /// Fixed for the lifetime of this `LocalShard`. A new list is written to disk before a shard
+    /// is built or loaded, and snapshot recovery replaces the whole `LocalShard` with one loaded
+    /// from the recovered files. So the field is a plain value, read without locks, and isn't kept
+    /// in a `SaveOnDisk`.
+    ///
+    /// Code that changes the list of a working shard breaks this assumption, and must keep the
+    /// list in a `common::save_on_disk::SaveOnDisk`, so that the file and the memory stay in step
+    /// and concurrent changes take turns.
     generations: ShardGenerations,
 }
 
