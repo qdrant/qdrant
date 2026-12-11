@@ -243,6 +243,7 @@ fn test_multivector_quantization_hnsw(
         let quantized_vectors = QuantizedVectors::load(
             &quantization_config,
             &vector_storage.vector_storage.borrow(),
+            dim,
             quantized_data_path,
             &stopped,
         )

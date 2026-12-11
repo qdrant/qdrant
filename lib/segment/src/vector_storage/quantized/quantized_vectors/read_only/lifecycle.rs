@@ -166,9 +166,9 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
     /// chunked format (the latter only produced by Binary/TurboQuant). Unlike
     /// [`QuantizedVectors::load`], this never creates or quantizes anything.
     ///
-    /// `distance`, `datatype`, `multivector_config`, `cold_vector_storage` and `points_count`
-    /// describe the original (source) vector storage this quantization was built for.
-    /// `points_count` is only used to validate immutable multivector offsets.
+    /// `distance`, `datatype`, `vector_dim`, `multivector_config`, `cold_vector_storage` and
+    /// `points_count` describe the original (source) vector storage this quantization was built
+    /// for. `vector_dim` and `points_count` are only used for validation.
     /// `populate_override` mirrors [`preopen`](Self::preopen): it demotes the effective
     /// placement — a demoted pinned placement opens the lazy mmap loaders over the same
     /// flat files instead of the RAM ones, and a demoted cached placement skips the
@@ -179,6 +179,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         path: &Path,
         distance: Distance,
         datatype: VectorStorageDatatype,
+        vector_dim: usize,
         multivector_config: Option<&MultiVectorConfig>,
         cold_vector_storage: bool,
         points_count: usize,
@@ -190,6 +191,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         let Some(config) = config else {
             return Ok(None);
         };
+        config.validate_dim(vector_dim)?;
 
         let memory_placement = config
             .memory_placement(cold_vector_storage)

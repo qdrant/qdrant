@@ -959,7 +959,7 @@ mod tests {
         let quantization_files = quantized_vectors.files();
 
         // test save-load
-        let quantized_vectors = QuantizedVectors::load(&config, &storage, dir.path(), &stopped)
+        let quantized_vectors = QuantizedVectors::load(&config, &storage, 4, dir.path(), &stopped)
             .unwrap()
             .unwrap();
         assert_eq!(files, storage.files());
