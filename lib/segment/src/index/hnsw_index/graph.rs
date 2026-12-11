@@ -207,14 +207,13 @@ impl<S: UniversalRead> HnswGraph<S> {
                 Ok(graph.search(top, ef, algorithm, scorer, &entry, is_stopped)?)
             }
             (HnswGraph::Direct(graph), SearchScorers::WithVectors(scorers)) => {
-                Ok(graph.search_with_vectors(top, ef, *scorers, &entry, is_stopped)?)
+                Ok(graph.search_with_vectors(top, ef, algorithm, *scorers, &entry, is_stopped)?)
             }
             (HnswGraph::Batched(graph), SearchScorers::Regular(scorer)) => {
                 graph.search(top, ef, algorithm, scorer, &entry, batch_size, is_stopped)
             }
-            (HnswGraph::Batched(graph), SearchScorers::WithVectors(scorers)) => {
-                graph.search_with_vectors(top, ef, *scorers, &entry, batch_size, is_stopped)
-            }
+            (HnswGraph::Batched(graph), SearchScorers::WithVectors(scorers)) => graph
+                .search_with_vectors(top, ef, algorithm, *scorers, &entry, batch_size, is_stopped),
         }
     }
 
