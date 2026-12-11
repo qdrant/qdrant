@@ -1,12 +1,31 @@
+use std::collections::HashSet;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fs_err as fs;
+use parking_lot::Mutex;
 
 use crate::universal_io::{UioResult, UniversalIoError};
 
 /// Suffix appended to every local cache file so local mirrors can't be
 /// mistaken for the "real" (remote) copy.
 const LOCAL_FILE_SUFFIX: &str = ".partial";
+
+/// Held by the one [`MirrorMode::Persistent`] config of a `local_dir`, across processes too.
+const PERSISTENT_LOCK_FILE: &str = ".persistent.lock";
+
+/// What happens to a local mirror once its [`DiskCache`](super::DiskCache) is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorMode {
+    /// Every open gets its own mirror, removed on drop.
+    PerOpen,
+    /// The mirror stays on disk after drop, and a later open of the same
+    /// remote file reuses its blocks if the remote's etag and length still match.
+    /// Nothing bounds the disk use: the caller deletes mirrors it no longer wants.
+    /// A second config on the same `local_dir` stays [`MirrorMode::PerOpen`].
+    Persistent,
+}
 
 /// Configuration for [`DiskCache`](super::DiskCache).
 ///
@@ -16,6 +35,11 @@ const LOCAL_FILE_SUFFIX: &str = ".partial";
 pub struct DiskCacheConfig {
     remote_dir: PathBuf,
     local_dir: PathBuf,
+    mirror_mode: MirrorMode,
+    /// Stable mirror paths held by a live [`DiskCache`](super::DiskCache).
+    claims: Mutex<HashSet<PathBuf>>,
+    /// Never unlocked or deleted while held: the OS releases it with the process.
+    _dir_lock: Option<fs::File>,
 }
 
 impl DiskCacheConfig {
@@ -28,11 +52,56 @@ impl DiskCacheConfig {
         Ok(Self {
             remote_dir: canonicalize_remote(&remote_dir),
             local_dir,
+            mirror_mode: MirrorMode::PerOpen,
+            claims: Mutex::new(HashSet::new()),
+            _dir_lock: None,
+        })
+    }
+
+    pub fn with_mirror_mode(self, mirror_mode: MirrorMode) -> UioResult<Self> {
+        let Self {
+            remote_dir,
+            local_dir,
+            mirror_mode: _,
+            claims,
+            _dir_lock: held_lock,
+        } = self;
+        let dir_lock = match (mirror_mode, held_lock) {
+            (MirrorMode::PerOpen, Some(_) | None) => None,
+            (MirrorMode::Persistent, Some(lock)) => Some(lock),
+            (MirrorMode::Persistent, None) => lock_dir(&local_dir)?,
+        };
+        let mirror_mode = match dir_lock {
+            Some(_) => mirror_mode,
+            None => MirrorMode::PerOpen,
+        };
+        Ok(Self {
+            remote_dir,
+            local_dir,
+            mirror_mode,
+            claims,
+            _dir_lock: dir_lock,
         })
     }
 
     pub fn local_dir(&self) -> &Path {
         &self.local_dir
+    }
+
+    pub fn mirror_mode(&self) -> MirrorMode {
+        self.mirror_mode
+    }
+
+    /// Claim the stable mirror `path` for one live instance; `None` while
+    /// another instance holds it.
+    pub(super) fn claim(self: &Arc<Self>, path: PathBuf) -> Option<MirrorClaim> {
+        if !self.claims.lock().insert(path.clone()) {
+            return None;
+        }
+        Some(MirrorClaim {
+            config: Arc::clone(self),
+            path,
+        })
     }
 
     /// Maps a remote path to its local mirror (`<local_dir>/<rel>` + `.partial`);
@@ -49,6 +118,39 @@ impl DiskCacheConfig {
         let mut local = self.local_dir.join(rel);
         local.as_mut_os_string().push(LOCAL_FILE_SUFFIX);
         Ok(local)
+    }
+}
+
+/// Exclusive use of a stable mirror path, released on drop.
+#[derive(Debug)]
+pub(super) struct MirrorClaim {
+    config: Arc<DiskCacheConfig>,
+    path: PathBuf,
+}
+
+impl Drop for MirrorClaim {
+    fn drop(&mut self) {
+        self.config.claims.lock().remove(&self.path);
+    }
+}
+
+/// `None` if another config, in this process or another, already keeps mirrors in `local_dir`.
+fn lock_dir(local_dir: &Path) -> UioResult<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(local_dir.join(PERSISTENT_LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => {
+            log::warn!(
+                "{} already keeps persistent mirrors, falling back to per-open mirrors",
+                local_dir.display(),
+            );
+            Ok(None)
+        }
+        Err(TryLockError::Error(err)) => Err(err.into()),
     }
 }
 
