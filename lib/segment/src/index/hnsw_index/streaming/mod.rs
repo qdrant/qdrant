@@ -16,10 +16,9 @@
 //! starts from seeds (filtered points, if no entry point passes the filter),
 //! level 0 starts from all of them at once.
 //!
-//! The algorithm ([`search::search_core`]) is written against
-//! [`EntryStream`], so it does not depend on how the reads are awaited.
-//! [`LinksStream`] is the synchronous implementation: it blocks the search
-//! thread in [`ReadPipeline::wait`](common::universal_io::ReadPipeline::wait).
+//! The algorithm ([`search::search_core`]) reads entries through
+//! [`LinksStream`], which blocks the search thread in
+//! [`ReadPipeline::wait`](common::universal_io::ReadPipeline::wait).
 //!
 //! Used only when all of these hold (see [`HnswGraph::search`]); every other
 //! search takes the existing paths unchanged:
@@ -41,7 +40,7 @@ use std::sync::atomic::AtomicBool;
 
 use common::types::ScoredPointOffset;
 use common::universal_io::{UniversalKind, UniversalRead};
-pub(super) use entry_stream::{EntryStream, LinksStream};
+pub(super) use entry_stream::LinksStream;
 
 use super::GraphWithVectorsScorers;
 use super::graph_layers::SearchEntry;
@@ -69,8 +68,7 @@ pub(super) fn is_used_for(kind: UniversalKind) -> bool {
     }
 }
 
-/// Streaming search with the synchronous driver: blocks the calling thread
-/// while reads are in flight.
+/// Streaming search: blocks the calling thread while reads are in flight.
 pub(super) fn search_with_vectors<S: UniversalRead>(
     graph: &GraphLayersBatched<S>,
     top: usize,
@@ -83,9 +81,7 @@ pub(super) fn search_with_vectors<S: UniversalRead>(
     let stream = LinksStream::new(&graph.links)?;
     // Scored after the first reads are scheduled, so it overlaps with them.
     let entry_score = |point_id| scorers.links.raw_scorer().score_point(point_id);
-    // `LinksStream` never yields: its futures are always ready, so a trivial
-    // executor is enough. It doesn't enter any async runtime context.
-    futures::executor::block_on(search::search_core(
+    search::search_core(
         graph,
         top,
         ef,
@@ -95,5 +91,5 @@ pub(super) fn search_with_vectors<S: UniversalRead>(
         is_stopped,
         stream,
         entry_score,
-    ))
+    )
 }

@@ -1,4 +1,4 @@
-//! The streaming search algorithm, independent of how reads are awaited.
+//! The streaming search algorithm.
 //! See the [module docs](super).
 
 use std::cmp::max;
@@ -11,7 +11,7 @@ use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
 use common::universal_io::UniversalRead;
 use itertools::Itertools;
 
-use super::EntryStream;
+use super::LinksStream;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::GraphWithVectorsScorers;
 use crate::index::hnsw_index::entry_points::EntryPoint;
@@ -37,8 +37,8 @@ pub(super) struct Req {
     point: PointOffsetType,
 }
 
-fn schedule_all<St: EntryStream<Req>>(
-    stream: &mut St,
+fn schedule_all<S: UniversalRead>(
+    stream: &mut LinksStream<'_, S, Req>,
     generation: u32,
     point: PointOffsetType,
     from_level: usize,
@@ -72,7 +72,7 @@ enum Prefetched {
 /// - [`SearchEntry::Seeds`]: level 0 from all seeds at once (`entry_score` is
 ///   not called).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
+pub(super) fn search_core<S: UniversalRead>(
     graph: &GraphLayersBatched<S>,
     top: usize,
     ef: usize,
@@ -80,7 +80,7 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
     entry: &SearchEntry,
     window: usize,
     is_stopped: &AtomicBool,
-    mut stream: St,
+    mut stream: LinksStream<'_, S, Req>,
     entry_score: impl FnOnce(PointOffsetType) -> OperationResult<ScoreType>,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
     let ef = max(ef, top);
@@ -96,8 +96,7 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
                 &mut stream,
                 entry_score,
                 &mut links_buf,
-            )
-            .await?;
+            )?;
             (vec![current], Some((current.idx, prefetched)))
         }
         SearchEntry::Seeds(seeds) => {
@@ -118,19 +117,18 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
         &mut stream,
         &mut links_buf,
     )
-    .await
 }
 
 /// Greedy descent over the upper levels, from `entry_point` down to level 1.
 ///
 /// Returns the point to start level 0 from and the state of its level-0
 /// entry, which is always requested during the descent.
-async fn descend<S: UniversalRead, St: EntryStream<Req>>(
+fn descend<S: UniversalRead>(
     graph: &GraphLayersBatched<S>,
     scorers: GraphWithVectorsScorers<'_>,
     entry_point: EntryPoint,
     is_stopped: &AtomicBool,
-    stream: &mut St,
+    stream: &mut LinksStream<'_, S, Req>,
     entry_score: impl FnOnce(PointOffsetType) -> OperationResult<ScoreType>,
     links_buf: &mut Vec<Link>,
 ) -> OperationResult<(ScoredPointOffset, Prefetched)> {
@@ -162,8 +160,8 @@ async fn descend<S: UniversalRead, St: EntryStream<Req>>(
     while level > 0 {
         check_process_stopped(is_stopped)?;
         while best_at[level].is_none() {
-            let arrived = stream
-                .wait_with_vectors(|req, base_vector, links_iter, link_vectors| match req.tag {
+            let arrived = stream.wait_with_vectors(
+                |req, base_vector, links_iter, link_vectors| match req.tag {
                     Tag::Entry {
                         generation: g,
                         level: l,
@@ -193,8 +191,8 @@ async fn descend<S: UniversalRead, St: EntryStream<Req>>(
                         Ok(None)
                     }
                     Tag::Entry { .. } | Tag::Level0 => Ok(None),
-                })
-                .await?;
+                },
+            )?;
             match arrived {
                 None => unreachable!("entry read for the current point must be in flight"),
                 Some(None) => {}
@@ -229,7 +227,7 @@ async fn descend<S: UniversalRead, St: EntryStream<Req>>(
 /// `prefetched`: the level-0 entry of this point (one of `entries`) was
 /// already requested by the descent, so it is not scheduled again.
 #[allow(clippy::too_many_arguments)]
-async fn search_level0<S: UniversalRead, St: EntryStream<Req>>(
+fn search_level0<S: UniversalRead>(
     graph: &GraphLayersBatched<S>,
     top: usize,
     ef: usize,
@@ -238,7 +236,7 @@ async fn search_level0<S: UniversalRead, St: EntryStream<Req>>(
     prefetched: Option<(PointOffsetType, Prefetched)>,
     window: usize,
     is_stopped: &AtomicBool,
-    stream: &mut St,
+    stream: &mut LinksStream<'_, S, Req>,
     links_buf: &mut Vec<Link>,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
     let links_scorer = scorers.links_bytes;
@@ -305,33 +303,31 @@ async fn search_level0<S: UniversalRead, St: EntryStream<Req>>(
             break;
         }
 
-        let arrived = stream
-            .wait_with_vectors(|req, base_vector, links_iter, link_vectors| {
-                let is_useful = match req.tag {
-                    Tag::Level0 => true,
-                    Tag::Entry { generation, level } => {
-                        Some(generation) == prefetched_generation && level == 0
-                    }
-                };
-                if !is_useful {
-                    return Ok(false);
+        let arrived = stream.wait_with_vectors(|req, base_vector, links_iter, link_vectors| {
+            let is_useful = match req.tag {
+                Tag::Level0 => true,
+                Tag::Entry { generation, level } => {
+                    Some(generation) == prefetched_generation && level == 0
                 }
-                expand(
-                    req.point,
-                    base_vector,
-                    links_iter,
-                    &link_vectors,
-                    links_scorer,
-                    base_scorer,
-                    member_limit,
-                    &mut visited_list,
-                    &mut links_ctx,
-                    &mut base_ctx,
-                    links_buf,
-                )?;
-                Ok(true)
-            })
-            .await?;
+            };
+            if !is_useful {
+                return Ok(false);
+            }
+            expand(
+                req.point,
+                base_vector,
+                links_iter,
+                &link_vectors,
+                links_scorer,
+                base_scorer,
+                member_limit,
+                &mut visited_list,
+                &mut links_ctx,
+                &mut base_ctx,
+                links_buf,
+            )?;
+            Ok(true)
+        })?;
         match arrived {
             Some(true) => useful_in_flight -= 1,
             Some(false) => {}
