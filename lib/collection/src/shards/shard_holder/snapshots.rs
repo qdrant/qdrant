@@ -7,7 +7,6 @@ use std::time::Duration;
 use common::tar_ext::BuilderExt;
 use common::tar_unpack::tar_unpack_file;
 use fs_err as fs;
-use fs_err::File;
 use futures::{Future, TryStreamExt as _};
 use segment::types::SnapshotFormat;
 use segment::utils::fs::move_all;
@@ -87,7 +86,7 @@ impl ShardHolder {
         let snapshots_path = snapshots_path.to_path_buf();
         let snapshot_manager = shard.get_snapshots_storage_manager()?;
 
-        let tar = BuilderExt::new_seekable_owned(File::create(temp_file.path())?);
+        let tar = BuilderExt::new_file(temp_file.path())?;
 
         let snapshot_creator = shard
             .create_snapshot(

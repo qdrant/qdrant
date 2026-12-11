@@ -180,3 +180,115 @@ async fn test_snapshot_collection_listener() {
     init_logger();
     _test_snapshot_collection(NodeType::Listener).await;
 }
+
+/// Snapshot archives must not materialize long all-zero runs from preallocated storage files.
+///
+/// Before this was fixed, extending a snapshot-included gridstore page with dense zeros made the
+/// archive as large as the zeros themselves. On the CI tmpfs that doubles the collection's disk
+/// usage while a background snapshot runs, which is what exhausted the mount in
+/// `model_testing::tests::harness_no_optimizer_snapshots`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_archive_does_not_materialize_zero_pages() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
+
+    use fs_err as fs;
+
+    use crate::operations::point_ops::WriteOrdering;
+    use crate::shards::replica_set::replica_set_state::ReplicaState;
+    use crate::tests::fixtures::{create_collection_config, upsert_operation};
+
+    fn find_gridstore_page(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in fs::read_dir(dir).ok()? {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                if let Some(page) = find_gridstore_page(&path) {
+                    return Some(page);
+                }
+            } else if path.file_name().is_some_and(|name| name == "page_0.dat") {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    let _scope = ambient::async_test_guard();
+    init_logger();
+
+    let config = create_collection_config();
+    let snapshots_path = Builder::new().prefix("test_snapshots").tempdir().unwrap();
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let this_peer_id = 1;
+
+    let collection = Collection::new(
+        "test".to_string(),
+        this_peer_id,
+        collection_dir.path(),
+        snapshots_path.path(),
+        &config,
+        Arc::new(SharedStorageConfig::default()),
+        CollectionShardDistribution::all_local(
+            Some(config.params.shard_number.into()),
+            this_peer_id,
+        ),
+        None,
+        ChannelService::default(),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    collection
+        .set_shard_replica_state(0, this_peer_id, ReplicaState::Active, None)
+        .await
+        .unwrap();
+    collection
+        .update_from_client_simple(upsert_operation(), true, None, WriteOrdering::default())
+        .await
+        .unwrap();
+
+    let page = find_gridstore_page(&collection_dir.path().join("0").join("segments"))
+        .expect("collection has no gridstore page to extend");
+    let page_len = fs::metadata(&page).unwrap().len();
+    let zero_len: u64 = 8 * 1024 * 1024;
+    let mut file = fs::OpenOptions::new().write(true).open(&page).unwrap();
+    file.seek(SeekFrom::Start(page_len)).unwrap();
+    let zeros = vec![0_u8; 64 * 1024];
+    let mut remaining = zero_len;
+    while remaining > 0 {
+        let chunk = remaining.min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..chunk]).unwrap();
+        remaining -= chunk as u64;
+    }
+    file.sync_all().unwrap();
+    drop(file);
+
+    let temp_dir = Builder::new().prefix("temp_dir").tempdir().unwrap();
+    let description = collection
+        .create_snapshot(temp_dir.path(), this_peer_id)
+        .await
+        .unwrap();
+
+    let archive = snapshots_path.path().join(&description.name);
+    let metadata = fs::metadata(&archive).unwrap();
+    assert!(
+        metadata.len() > zero_len,
+        "snapshot archive does not contain the appended zero region: {} <= {zero_len}",
+        metadata.len(),
+    );
+
+    let physical = metadata.blocks() * 512;
+    assert!(
+        physical < zero_len / 4,
+        "snapshot archive materialized the zero pages: {physical} physical bytes for a \
+         {zero_len}-byte zero run (archive length {})",
+        metadata.len(),
+    );
+}
