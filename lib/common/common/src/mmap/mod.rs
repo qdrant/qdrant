@@ -1,9 +1,17 @@
 pub mod advice;
+#[cfg(target_os = "linux")]
+mod huge_allocator;
 mod mmap_readonly;
 mod mmap_rw;
 mod ops;
 
+/// 🤖 Transparent huge pages are Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub use std::alloc::Global as HugeAllocator;
+
 pub use advice::{Advice, AdviceSetting, Madviseable};
+#[cfg(target_os = "linux")]
+pub use huge_allocator::HugeAllocator;
 pub use mmap_readonly::{MmapSliceReadOnly, MmapTypeReadOnly};
 pub use mmap_rw::{Error, Flusher, MmapBitSlice, MmapSlice, MmapType};
 pub use ops::{

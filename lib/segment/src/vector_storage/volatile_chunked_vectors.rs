@@ -3,6 +3,8 @@ use std::cmp::max;
 use std::collections::TryReserveError;
 use std::mem;
 
+use common::mmap::HugeAllocator;
+
 use crate::common::vector_utils::{TrySetCapacity, TrySetCapacityExact};
 use crate::vector_storage::VectorOffsetType;
 use crate::vector_storage::common::CHUNK_SIZE;
@@ -17,7 +19,7 @@ pub struct VolatileChunkedVectors<T> {
     len: usize,
     /// Maximum number of vectors in each chunk.
     chunk_capacity: usize,
-    chunks: Vec<Vec<T>>,
+    chunks: Vec<Vec<T, HugeAllocator>>,
 }
 
 impl<T: Copy + Clone + Default> VolatileChunkedVectors<T> {
@@ -53,24 +55,6 @@ impl<T: Copy + Clone + Default> VolatileChunkedVectors<T> {
     pub fn shrink_last_chunk(&mut self) {
         if let Some(last) = self.chunks.last_mut() {
             last.shrink_to_fit();
-        }
-    }
-
-    /// Reserve whole chunks for `count` vectors, so that filling them does not reallocate any
-    /// chunk: [`Self::insert_many`] grows every chunk but the first to a full chunk on first use.
-    /// Call [`Self::shrink_last_chunk`] after filling to release the unused tail.
-    pub fn try_reserve_full_chunks(&mut self, count: usize) -> Result<(), TryReserveError> {
-        let chunks = count.div_ceil(self.chunk_capacity);
-        self.try_set_capacity_exact(chunks * self.chunk_capacity)
-    }
-
-    /// Advise the kernel to back the chunks' spare capacity with huge pages.
-    /// Effective for memory not written yet, so call it after reserving capacity and
-    /// before filling the chunks. Randomly accessed vectors (e.g. quantized codes during
-    /// HNSW search) otherwise miss the TLB on almost every access with 4 KiB pages.
-    pub fn advise_huge_pages(&mut self) {
-        for chunk in &mut self.chunks {
-            common::mmap::advice::advise_huge_pages(chunk.spare_capacity_mut());
         }
     }
 
@@ -182,14 +166,14 @@ impl<T: Copy + Clone + Default> VolatileChunkedVectors<T> {
 
             // All skipped chunks should be fully allocated.
             for _ in 0..skipped_chunks {
-                let mut chunk = Vec::new();
+                let mut chunk = Vec::new_in(HugeAllocator);
                 chunk.try_set_capacity_exact(desired_capacity)?;
                 chunk.resize_with(desired_capacity, T::default);
                 self.chunks.push(chunk);
             }
 
             // Add new chunk with lower capacity.
-            self.chunks.push(Default::default());
+            self.chunks.push(Vec::new_in(HugeAllocator));
             assert_eq!(self.chunks.len(), chunks_len);
         }
 
@@ -253,7 +237,8 @@ impl<T: Clone> TrySetCapacityExact for VolatileChunkedVectors<T> {
         let num_chunks = capacity.div_ceil(self.chunk_capacity);
         let last_chunk_idx = num_chunks.saturating_sub(1);
         self.chunks.try_set_capacity_exact(num_chunks)?;
-        self.chunks.resize_with(num_chunks, Vec::new);
+        self.chunks
+            .resize_with(num_chunks, || Vec::new_in(HugeAllocator));
         for chunk_idx in 0..num_chunks {
             if chunk_idx == last_chunk_idx {
                 let remainder = capacity % self.chunk_capacity;
@@ -329,47 +314,5 @@ mod tests {
         assert_eq!(vectors.chunks.len(), 2);
         assert_eq!(vectors.chunks[0].capacity(), chunk_capacity * dim);
         assert_eq!(vectors.chunks[1].capacity(), chunk_capacity * dim);
-    }
-
-    /// Reserving whole chunks, advising huge pages and then filling them keeps the data and
-    /// does not reallocate any chunk: the advice must stay on the memory that ends up holding
-    /// the vectors.
-    #[test]
-    fn test_reserve_advise_then_extend() {
-        let dim = 1028;
-        let count = 3 * (CHUNK_SIZE / dim) + 17;
-        let data: Vec<u8> = (0..count * dim).map(|i| (i % 251) as u8).collect();
-
-        let mut vectors = VolatileChunkedVectors::<u8>::new(dim);
-        vectors.try_reserve_full_chunks(count).unwrap();
-        vectors.advise_huge_pages();
-        let before: Vec<_> = vectors
-            .chunks
-            .iter()
-            .map(|chunk| (chunk.as_ptr(), chunk.capacity()))
-            .collect();
-        assert_eq!(before.len(), 4);
-
-        vectors.extend(&data).unwrap();
-        let after: Vec<_> = vectors
-            .chunks
-            .iter()
-            .map(|chunk| (chunk.as_ptr(), chunk.capacity()))
-            .collect();
-        assert_eq!(
-            before, after,
-            "filling reserved chunks must not reallocate them"
-        );
-
-        assert_eq!(vectors.len(), count);
-        for key in [
-            0,
-            1,
-            CHUNK_SIZE / dim,
-            2 * (CHUNK_SIZE / dim) + 5,
-            count - 1,
-        ] {
-            assert_eq!(vectors.get(key), &data[key * dim..(key + 1) * dim]);
-        }
     }
 }

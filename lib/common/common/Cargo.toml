@@ -33,7 +33,7 @@ humantime = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
 memmap2 = { workspace = true }
-nix = { workspace = true }
+nix = { workspace = true, features = ["mman"] }
 num-traits = { workspace = true }
 num_cpus = { workspace = true }
 ordered-float = { workspace = true }
