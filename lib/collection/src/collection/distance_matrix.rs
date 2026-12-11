@@ -1,14 +1,15 @@
 use std::time::Duration;
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use api::rest::{
     SearchMatrixOffsetsResponse, SearchMatrixPair, SearchMatrixPairsResponse,
     SearchMatrixRequestInternal,
 };
+use common::types::ScoreType;
 use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
 use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
-    Condition, Filter, HasIdCondition, HasVectorCondition, PointIdType, ScoredPoint, VectorNameBuf,
+    Condition, Filter, HasIdCondition, HasVectorCondition, PointIdType, VectorNameBuf,
     WithPayloadInterface, WithVector,
 };
 
@@ -16,7 +17,7 @@ use crate::collection::Collection;
 use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::routing::RoutingToken;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
-use crate::operations::types::CollectionResult;
+use crate::operations::types::{CollectionError, CollectionResult};
 use crate::operations::universal_query::collection_query::{
     CollectionQueryRequest, Query, VectorInputInternal, VectorQuery,
 };
@@ -24,10 +25,21 @@ use crate::operations::universal_query::shard_query::{
     SampleInternal, ScoringQuery, ShardQueryRequest,
 };
 
+/// Most search results to hold at once as full `ScoredPoint`s, before compacting them.
+const MAX_RESULTS_PER_QUERY_BATCH: usize = 100_000;
+
 #[derive(Debug, Default)]
 pub struct CollectionSearchMatrixResponse {
-    pub sample_ids: Vec<PointIdType>,    // sampled point ids
-    pub nearests: Vec<Vec<ScoredPoint>>, // nearest points for each sampled point
+    pub sample_ids: Vec<PointIdType>,       // sampled point ids
+    pub nearests: Vec<Vec<MatrixNeighbor>>, // nearest sampled points for each sampled point
+}
+
+/// One of the nearest sampled points of a sampled point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatrixNeighbor {
+    /// Offset of the neighbor in `sample_ids`
+    pub offset: u32,
+    pub score: ScoreType,
 }
 
 /// Internal representation of the distance matrix request, used to convert from REST and gRPC.
@@ -67,23 +79,17 @@ impl From<CollectionSearchMatrixResponse> for SearchMatrixOffsetsResponse {
             sample_ids,
             nearests,
         } = response;
-        let offset_by_id = sample_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id, i))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut offsets_row = Vec::with_capacity(sample_ids.len());
-        let mut offsets_col = Vec::with_capacity(sample_ids.len());
-        for (row_offset, scored_points) in nearests.iter().enumerate() {
-            for p in scored_points {
+        let pairs_len = nearests.iter().map(Vec::len).sum();
+        let mut offsets_row = Vec::with_capacity(pairs_len);
+        let mut offsets_col = Vec::with_capacity(pairs_len);
+        let mut scores = Vec::with_capacity(pairs_len);
+        for (row_offset, neighbors) in nearests.into_iter().enumerate() {
+            for MatrixNeighbor { offset, score } in neighbors {
                 offsets_row.push(row_offset as u64);
-                offsets_col.push(offset_by_id[&p.id] as u64);
+                offsets_col.push(u64::from(offset));
+                scores.push(score);
             }
         }
-        let scores = nearests
-            .into_iter()
-            .flat_map(|row| row.into_iter().map(|p| p.score))
-            .collect();
         Self {
             offsets_row,
             offsets_col,
@@ -103,12 +109,12 @@ impl From<CollectionSearchMatrixResponse> for SearchMatrixPairsResponse {
         let pairs_len = nearests.iter().map(|n| n.len()).sum();
         let mut pairs = Vec::with_capacity(pairs_len);
 
-        for (a, scored_points) in sample_ids.into_iter().zip(nearests) {
-            for scored_point in scored_points {
+        for (a, neighbors) in sample_ids.iter().zip(nearests) {
+            for MatrixNeighbor { offset, score } in neighbors {
                 pairs.push(SearchMatrixPair {
-                    a,
-                    b: scored_point.id,
-                    score: scored_point.score,
+                    a: *a,
+                    b: sample_ids[offset as usize],
+                    score,
                 });
             }
         }
@@ -211,101 +217,117 @@ impl Collection {
         // collect the sampled point ids in the same order
         let sampled_point_ids: Vec<_> = sampled_points.iter().map(|p| p.id).collect();
 
+        // the searches only look within the sample, so there are no more neighbors than this
+        let limit_per_sample = limit_per_sample.min(sampled_point_ids.len() - 1);
+
+        let offset_by_id: AHashMap<PointIdType, u32> = sampled_point_ids
+            .iter()
+            .enumerate()
+            .map(|(offset, id)| {
+                let offset = u32::try_from(offset).map_err(|_| {
+                    CollectionError::bad_request("distance matrix sample is too large")
+                })?;
+                Ok((*id, offset))
+            })
+            .collect::<CollectionResult<_>>()?;
+
         // filter to only include the sampled points in the search
         // use the same filter for all requests to leverage batch search
         let filter = Filter::new_must(Condition::HasId(HasIdCondition::from(
             sampled_point_ids.iter().copied().collect::<AHashSet<_>>(),
         )));
 
-        // Perform nearest neighbor search for each sampled point
-        let mut queries = Vec::with_capacity(sampled_points.len());
-
-        for point in sampled_points {
-            let vector = point
-                .vector
-                .as_ref()
-                .and_then(|v| v.get(&using))
-                .map(|v| v.to_owned())
-                .expect("Vector not found in the point");
-
-            // nearest query on the sample vector
-            let query = Query::Vector(VectorQuery::Nearest(VectorInputInternal::Vector(vector)));
-
-            let query_request = CollectionQueryRequest {
-                prefetch: vec![],
-                query: Some(query),
-                using: using.clone(),
-                filter: Some(filter.clone()),
-                score_threshold: None,
-                limit: limit_per_sample + 1, // +1 to exclude the point itself afterward
-                offset: 0,
-                params: None,
-                with_vector: WithVector::Bool(false),
-                with_payload: WithPayloadInterface::Bool(false),
-                lookup_from: None,
-                with_prefetch_scores: WithPrefetchScores::DISABLED,
-            };
-
-            queries.push((query_request, shard_selection.clone()));
-        }
-
-        // update timeout
-        let timeout = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
-
         // We know by construction that lookup_from is not used in the queries
         // so can use placeholder closure here
         let collection_by_name = |_name: String| async move { None };
 
-        // run batch search request
-        let mut nearest = self
-            .query_batch(
-                queries,
-                collection_by_name,
-                read_consistency,
-                routing_token,
-                timeout,
-            )
-            .await?;
+        // Perform nearest neighbor search for each sampled point, in batches. Keep only the
+        // offset and score of each result: a `ScoredPoint` is many times larger, and there can be
+        // `sample * limit` of them.
+        let queries_per_batch = (MAX_RESULTS_PER_QUERY_BATCH / (limit_per_sample + 1)).max(1);
+        let mut nearests = Vec::with_capacity(sampled_points.len());
 
-        // postprocess the results to account for overlapping samples
-        for (scores, sample_id) in nearest.iter_mut().zip(sampled_point_ids.iter()) {
-            // need to remove the sample_id from the results
-            if let Some(sample_pos) = scores.iter().position(|p| p.id == *sample_id) {
-                scores.remove(sample_pos);
-            } else {
-                // if not found pop lowest score
-                if scores.len() == limit_per_sample + 1 {
-                    // if we have enough results, remove the last one
-                    scores.pop();
+        for batch in sampled_points.chunks(queries_per_batch) {
+            let queries = batch
+                .iter()
+                .map(|point| {
+                    let vector = point
+                        .vector
+                        .as_ref()
+                        .and_then(|v| v.get(&using))
+                        .map(|v| v.to_owned())
+                        .expect("Vector not found in the point");
+
+                    // nearest query on the sample vector
+                    let query =
+                        Query::Vector(VectorQuery::Nearest(VectorInputInternal::Vector(vector)));
+
+                    let query_request = CollectionQueryRequest {
+                        prefetch: vec![],
+                        query: Some(query),
+                        using: using.clone(),
+                        filter: Some(filter.clone()),
+                        score_threshold: None,
+                        limit: limit_per_sample + 1, // +1 to exclude the point itself afterward
+                        offset: 0,
+                        params: None,
+                        with_vector: WithVector::Bool(false),
+                        with_payload: WithPayloadInterface::Bool(false),
+                        lookup_from: None,
+                        with_prefetch_scores: WithPrefetchScores::DISABLED,
+                    };
+
+                    (query_request, shard_selection.clone())
+                })
+                .collect();
+
+            // update timeout
+            let timeout = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+
+            let results = self
+                .query_batch(
+                    queries,
+                    collection_by_name,
+                    read_consistency,
+                    routing_token,
+                    timeout,
+                )
+                .await?;
+
+            for scored_points in results {
+                let row = nearests.len();
+                let mut neighbors = Vec::with_capacity(scored_points.len());
+                for scored_point in scored_points {
+                    let offset = *offset_by_id.get(&scored_point.id).ok_or_else(|| {
+                        CollectionError::service_error("nearest point is not in the sample")
+                    })?;
+                    // skip the sampled point itself
+                    if offset as usize != row {
+                        neighbors.push(MatrixNeighbor {
+                            offset,
+                            score: scored_point.score,
+                        });
+                    }
                 }
+                // if the point itself was not found, drop the lowest score
+                neighbors.truncate(limit_per_sample);
+                nearests.push(neighbors);
             }
         }
 
         Ok(CollectionSearchMatrixResponse {
             sample_ids: sampled_point_ids,
-            nearests: nearest,
+            nearests,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use segment::types::ScoredPoint;
-
     use super::*;
 
-    fn make_scored_point(id: u64, score: f32) -> ScoredPoint {
-        ScoredPoint {
-            id: id.into(),
-            version: 0,
-            score,
-            payload: None,
-            vector: None,
-            shard_key: None,
-            order_value: None,
-            location: None,
-            prefetch: None,
-        }
+    fn neighbor(offset: u32, score: f32) -> MatrixNeighbor {
+        MatrixNeighbor { offset, score }
     }
 
     // 3 samples, 2 results per sample
@@ -313,9 +335,9 @@ mod tests {
         CollectionSearchMatrixResponse {
             sample_ids: vec![1.into(), 2.into(), 3.into()],
             nearests: vec![
-                vec![make_scored_point(1, 0.2), make_scored_point(2, 0.1)],
-                vec![make_scored_point(2, 0.4), make_scored_point(3, 0.3)],
-                vec![make_scored_point(1, 0.6), make_scored_point(3, 0.5)],
+                vec![neighbor(0, 0.2), neighbor(1, 0.1)],
+                vec![neighbor(1, 0.4), neighbor(2, 0.3)],
+                vec![neighbor(0, 0.6), neighbor(2, 0.5)],
             ],
         }
     }
