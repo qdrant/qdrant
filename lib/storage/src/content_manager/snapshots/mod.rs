@@ -148,6 +148,9 @@ async fn _do_create_full_snapshot(
 
     let config_path = snapshot_dir.join(format!("config-{current_time}.json"));
 
+    // Make sure config file is removed when done, also in case of error
+    let _config_path_file = TempPath::try_from_path(&config_path)?;
+
     {
         let snapshot_config = SnapshotConfig {
             collections_mapping: collection_name_to_snapshot_path,
@@ -174,8 +177,10 @@ async fn _do_create_full_snapshot(
 
     let config_path_clone = config_path.clone();
 
-    // (tempfile_with_snapshot, snapshot_name)
-    let mut temp_collection_snapshots = vec![];
+    // (local_file_with_snapshot, snapshot_name)
+    let mut collection_snapshot_files = vec![];
+    // Stored collection snapshots, only made for this full snapshot
+    let mut collection_snapshot_paths = vec![];
 
     let temp_storage_path = toc.optional_temp_or_storage_temp_path()?;
     let snapshot_manager = toc.get_snapshots_storage_manager()?;
@@ -185,18 +190,12 @@ async fn _do_create_full_snapshot(
             .join(collection_name)
             .join(&snapshot_details.name);
 
-        let local_temp_collection_snapshot = temp_storage_path
-            .join(collection_name)
-            .join(&snapshot_details.name);
-
-        snapshot_manager
-            .get_stored_file(&snapshot_path, &local_temp_collection_snapshot)
+        let snapshot_file = snapshot_manager
+            .get_snapshot_file(&snapshot_path, &temp_storage_path)
             .await?;
 
-        temp_collection_snapshots.push((
-            TempPath::try_from_path(local_temp_collection_snapshot)?,
-            snapshot_details.name.clone(),
-        ));
+        collection_snapshot_files.push((snapshot_file, snapshot_details.name.clone()));
+        collection_snapshot_paths.push(snapshot_path);
     }
 
     let full_snapshot_path_clone = temp_full_snapshot_path.clone();
@@ -205,8 +204,8 @@ async fn _do_create_full_snapshot(
         let mut file = BufWriter::new(fs::File::create(&full_snapshot_path_clone)?);
         let mut builder = TarBuilder::new(&mut file);
         builder.sparse(true);
-        for (temp_file, snapshot_name) in temp_collection_snapshots {
-            builder.append_path_with_name(&temp_file, &snapshot_name)?;
+        for (snapshot_file, snapshot_name) in collection_snapshot_files {
+            builder.append_path_with_name(&*snapshot_file, &snapshot_name)?;
         }
         builder.append_path_with_name(&config_path_clone, "config.json")?;
         builder.finish()?;
@@ -217,11 +216,20 @@ async fn _do_create_full_snapshot(
 
         Ok::<(), StorageError>(())
     });
-    AbortOnDropHandle::new(archiving).await??;
+    let archived = AbortOnDropHandle::new(archiving).await;
+
+    // Remove the collection snapshots from storage, whether archiving succeeded or not.
+    // On local storage this also removes their checksum files.
+    for snapshot_path in &collection_snapshot_paths {
+        if let Err(err) = snapshot_manager.delete_snapshot(snapshot_path).await {
+            log::warn!("Failed to delete collection snapshot {snapshot_path:?}, ignoring: {err}");
+        }
+    }
+
+    archived??;
 
     let snapshot_description = snapshot_manager
         .store_file(&temp_full_snapshot_path, &full_snapshot_path)
         .await?;
-    tokio_fs::remove_file(&config_path).await?;
     Ok(snapshot_description)
 }
