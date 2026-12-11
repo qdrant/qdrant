@@ -41,9 +41,7 @@ impl TestServer {
     /// Start the server on the given local IP address, the URL uses that address as host
     fn start_on(host: &str) -> Self {
         // Same provider as in main
-        // TODO: switch to the aws-lc-rs provider; rustls 0.23.48 deprecates ring (no post-quantum key exchange)
-        #[expect(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let certs = CertificateDer::pem_file_iter(cert_path("cert.pem"))
             .unwrap()
