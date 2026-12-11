@@ -266,7 +266,7 @@ fn overestimated_stream_falls_back_to_index() {
         }))
         .unwrap()
     };
-    let limit = Some(5);
+    let limit = 5;
     let is_stopped = AtomicBool::new(false);
 
     for (shop, abandoned) in [("rare", true), ("common_1", false)] {
@@ -279,14 +279,14 @@ fn overestimated_stream_falls_back_to_index() {
                     shop == format!("common_{}", id % 4)
                 }
             })
-            .take(limit.unwrap())
+            .take(limit)
             .map(ExtendedPointId::from)
             .collect();
 
         let matches = segment
             .read_filtered(
                 None,
-                limit,
+                Some(limit),
                 Some(&filter),
                 &is_stopped,
                 DeferredBehavior::WithDeferred,
@@ -298,7 +298,7 @@ fn overestimated_stream_falls_back_to_index() {
             let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
             let FilteredReadPlan::Stream {
                 fallback: Some(fallback),
-            } = view.plan_filtered_read(&filter, &estimation, limit)
+            } = view.plan_filtered_read(&filter, &estimation, Some(limit))
             else {
                 panic!("{shop}: the planner streams: {estimation:?}");
             };
@@ -306,7 +306,7 @@ fn overestimated_stream_falls_back_to_index() {
             let read = view
                 .filtered_read_by_id_stream_with_fallback(
                     None,
-                    limit,
+                    Some(limit),
                     &filter,
                     Some(&fallback),
                     &is_stopped,
