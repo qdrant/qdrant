@@ -5,6 +5,7 @@ use collection::collection::Collection;
 use collection::shards::shard::PeerId;
 use common::fs::safe_delete_in_tmp;
 use common::tar_unpack::tar_unpack_file;
+use common::validation::validate_collection_name_legacy;
 use fs_err as fs;
 use fs_err::File;
 use log::info;
@@ -37,8 +38,35 @@ impl SnapshotMapping {
             "Collection name must not contain slashes: {snapshot_params}",
         );
 
+        Self::new(PathBuf::from(path), collection_name)
+    }
+
+    /// Mapping from the `config.json` of a full snapshot unpacked into `unpack_dir`
+    ///
+    /// Both names come from the archive. The snapshot file must be a plain file name, so it
+    /// cannot point outside `unpack_dir`.
+    fn from_full_snapshot_config(
+        unpack_dir: &Path,
+        collection_name: &str,
+        snapshot_file: &str,
+    ) -> Self {
+        assert!(
+            Path::new(snapshot_file).file_name() == Some(snapshot_file.as_ref()),
+            "Snapshot file of collection {collection_name:?} must be a plain file name: {snapshot_file:?}",
+        );
+
+        Self::new(unpack_dir.join(snapshot_file), collection_name)
+    }
+
+    /// The collection name is used as a directory name in the storage directory. Validate it
+    /// like the API does for existing collections, so it stays a plain directory name.
+    fn new(snapshot_path: PathBuf, collection_name: &str) -> Self {
+        if let Err(err) = validate_collection_name_legacy(collection_name) {
+            panic!("Invalid collection name {collection_name:?}: {err}");
+        }
+
         Self {
-            snapshot_path: PathBuf::from(path),
+            snapshot_path,
             collection_name: collection_name.to_string(),
         }
     }
@@ -62,9 +90,11 @@ pub fn recover_snapshots(
     this_peer_id: PeerId,
     is_distributed: bool,
 ) -> Vec<String> {
-    let mappings = mapping
+    // Validate all mappings before recovering any
+    let mappings: Vec<_> = mapping
         .iter()
-        .map(|snapshot_params| SnapshotMapping::from_cli_arg(snapshot_params));
+        .map(|snapshot_params| SnapshotMapping::from_cli_arg(snapshot_params))
+        .collect();
 
     recover_snapshot_mappings(
         mappings,
@@ -155,14 +185,18 @@ pub fn recover_full_snapshot(
     let config_file = BufReader::new(File::open(config_path).unwrap());
     let config_json: SnapshotConfig = serde_json::from_reader(config_file).unwrap();
 
-    // Create mapping from the configuration file
-    let mapping = config_json
+    // Create mapping from the configuration file, validate all before recovering any
+    let mapping: Vec<_> = config_json
         .collections_mapping
         .iter()
-        .map(|(collection_name, snapshot_file)| SnapshotMapping {
-            snapshot_path: snapshot_temp_path.join(snapshot_file),
-            collection_name: collection_name.clone(),
-        });
+        .map(|(collection_name, snapshot_file)| {
+            SnapshotMapping::from_full_snapshot_config(
+                &snapshot_temp_path,
+                collection_name,
+                snapshot_file,
+            )
+        })
+        .collect();
 
     // Launch regular recovery of snapshots
     let recovered_collection = recover_snapshot_mappings(
@@ -191,7 +225,7 @@ pub fn recover_full_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::SnapshotMapping;
 
@@ -263,5 +297,70 @@ mod tests {
     )]
     fn snapshot_mapping_rejects_windows_path_without_collection_name() {
         SnapshotMapping::from_cli_arg(r"C:\tmp\collection.snapshot");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid collection name \"..\"")]
+    fn snapshot_mapping_rejects_dot_segment_collection_name() {
+        SnapshotMapping::from_cli_arg("collection.snapshot:..");
+    }
+
+    #[test]
+    fn full_snapshot_mapping_accepts_plain_names() {
+        let unpack_dir = Path::new("/storage/snapshots_recovery_tmp");
+
+        let mapping = SnapshotMapping::from_full_snapshot_config(
+            unpack_dir,
+            "test_collection",
+            "test_collection-1234-2026-12-09-12-00-00.snapshot",
+        );
+        assert_eq!(
+            mapping.snapshot_path,
+            unpack_dir.join("test_collection-1234-2026-12-09-12-00-00.snapshot"),
+        );
+        assert_eq!(mapping.collection_name, "test_collection");
+
+        // Collections created before Qdrant 1.5 may use characters new collections cannot
+        let mapping =
+            SnapshotMapping::from_full_snapshot_config(unpack_dir, "legacy:name?", "a.snapshot");
+        assert_eq!(mapping.collection_name, "legacy:name?");
+    }
+
+    #[test]
+    fn full_snapshot_mapping_rejects_collection_name_paths() {
+        for collection_name in ["", ".", "..", "../../x", "a/b", "/tmp/x", "x\0"] {
+            let result = std::panic::catch_unwind(|| {
+                SnapshotMapping::from_full_snapshot_config(
+                    Path::new("/unpack"),
+                    collection_name,
+                    "a.snapshot",
+                )
+            });
+            assert!(
+                result.is_err(),
+                "accepted collection name {collection_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_snapshot_mapping_rejects_snapshot_file_paths() {
+        for snapshot_file in [
+            "",
+            ".",
+            "..",
+            "../a.snapshot",
+            "sub/a.snapshot",
+            "/etc/passwd",
+        ] {
+            let result = std::panic::catch_unwind(|| {
+                SnapshotMapping::from_full_snapshot_config(
+                    Path::new("/unpack"),
+                    "test_collection",
+                    snapshot_file,
+                )
+            });
+            assert!(result.is_err(), "accepted snapshot file {snapshot_file:?}");
+        }
     }
 }
