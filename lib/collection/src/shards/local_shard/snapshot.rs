@@ -169,6 +169,24 @@ impl LocalShard {
                     })?;
                 }
 
+                // Compare the reader's manifest with this shard's files only as far as both share
+                // a history. The version is read before snapshotting: if updates arrive
+                // meanwhile, the fork point can only come out lower, and more files are sent.
+                let manifest = manifest.map(|manifest| {
+                    let source_version = segments.read().max_segment_version();
+                    let (sync_kind, manifest) =
+                        manifest.for_partial_snapshot(&generations, source_version);
+                    log::debug!(
+                        "Partial snapshot of shard at version {source_version}: {}",
+                        match sync_kind {
+                            Some(sync_kind) => format!("{sync_kind:?}"),
+                            None => "reader has no visible generations, its manifest is kept"
+                                .to_string(),
+                        },
+                    );
+                    manifest
+                });
+
                 let snapshot_version = snapshot_all_segments(
                     segments.clone(),
                     &segments_path,

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use collection::collection::Collection;
@@ -86,6 +87,19 @@ pub async fn stream_shard_snapshot(
         // exactly the same, but resulting partial snapshot will still be "empty", but:
         // - it should *not* happen in practice currently
         // - we intentionally use exact equality as the most "conservative" comparison, just in case
+        //
+        // Equal versions only mean equal files as far as both shards share a history, so the
+        // reader's manifest is compared as the snapshot will compare it.
+        let old_manifest = match current_manifest.generations() {
+            Some(generations) => {
+                let (_, old_manifest) = old_manifest
+                    .clone()
+                    .for_partial_snapshot(generations, current_manifest.max_version());
+                Cow::Owned(old_manifest)
+            }
+            None => Cow::Borrowed(old_manifest),
+        };
+
         if old_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
