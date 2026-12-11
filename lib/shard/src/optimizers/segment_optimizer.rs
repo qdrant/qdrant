@@ -27,7 +27,7 @@ use crate::locked_segment::LockedSegment;
 use crate::operations::optimization::OptimizerThresholds;
 use crate::optimize::{OptimizationPaths, OptimizationStrategy, execute_optimization};
 use crate::segment_holder::locked::LockedSegmentHolder;
-use crate::segment_holder::{SegmentHolder, SegmentId};
+use crate::segment_holder::{SegmentHolder, SegmentId, TmpSegmentAbsorbLimits};
 use crate::segment_manifest::NewSegmentToken;
 
 const BYTES_IN_KB: usize = 1024;
@@ -414,6 +414,12 @@ pub trait SegmentOptimizer: Sync {
             self.get_telemetry_counter(),
             &optimization_strategy,
             on_successful_start,
+            TmpSegmentAbsorbLimits {
+                max_points: self
+                    .segment_optimizer_config()
+                    .temp_segment_absorb_max_points,
+                indexing_threshold_kb: self.threshold_config().indexing_threshold_kb,
+            },
         )?;
 
         Ok(result.points_count)
