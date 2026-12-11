@@ -1,6 +1,6 @@
 use segment::json_path::JsonPath;
 use segment::types::{Condition, FieldCondition, Filter, Match, ValueVariants};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use storage::rbac::Access;
 use validator::{Validate, ValidationErrors};
 
@@ -13,8 +13,14 @@ pub struct Claims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp: Option<u64>,
 
-    #[serde(default = "default_access")]
-    pub access: Access,
+    /// Access level of the token.
+    /// Without it the token gets manage access, unless `service.jwt_require_access_claim` is set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_access",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub access: Option<Access>,
 
     /// Validate this token by looking for a value inside a collection.
     pub value_exists: Option<ValueExists>,
@@ -45,8 +51,12 @@ pub struct ValueExists {
     matches: Vec<KeyValuePair>,
 }
 
-fn default_access() -> Access {
-    Access::full("Give full access when the access field is not present")
+/// Only an absent `access` claim is `None`: `"access": null` fails like any other invalid value.
+fn deserialize_present_access<'de, D>(deserializer: D) -> Result<Option<Access>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Access::deserialize(deserializer).map(Some)
 }
 
 impl ValueExists {
@@ -72,6 +82,9 @@ impl ValueExists {
 
 impl Validate for Claims {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        ValidationErrors::merge_all(Ok(()), "access", self.access.validate())
+        match &self.access {
+            Some(access) => ValidationErrors::merge_all(Ok(()), "access", access.validate()),
+            None => Ok(()),
+        }
     }
 }
