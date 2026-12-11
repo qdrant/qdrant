@@ -31,7 +31,7 @@ rand_distr = { workspace = true }
 rstest = { workspace = true }
 serde_cbor = { workspace = true }
 tar = { workspace = true }
-approx = "0.5.1"
+approx = "0.7.0"
 collection = { path = ".", features = ["testing"] }
 common = { path = "../common/common", features = ["testing"] }
 segment = { path = "../segment", default-features = false, features = ["testing"] }
