@@ -137,7 +137,7 @@ async fn test_wal_less_snapshot_clocks_not_ahead_of_data() {
         }),
         CollectionShardDistribution::all_local(Some(1), PEER_ID),
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, Default::default()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),

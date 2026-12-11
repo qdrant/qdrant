@@ -124,6 +124,10 @@ impl ApiKeySet {
     pub fn jwt_parsers(&self) -> &[JwtParser] {
         &self.jwt_parsers
     }
+
+    pub fn read_write(&self) -> &[NamedKey] {
+        &self.read_write
+    }
 }
 
 /// Name of the key in `keys` equal to `key`, if any.

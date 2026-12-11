@@ -2726,7 +2726,7 @@ fn proxy_action_replay(action: Action, queue: bool) {
         0,
         "test".into(),
         1,
-        ChannelService::new(6333, false, None, None),
+        ChannelService::new(6333, false, Default::default()),
     );
     let context = AmbientContext::request("test", toc.get_collection_hw_metrics("test".into()));
     let point = PointStructPersisted {
