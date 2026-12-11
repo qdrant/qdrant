@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aligned_vec::{AVec, RuntimeAlign};
 use futures::FutureExt;
@@ -77,26 +77,9 @@ where
     ///
     /// [`live_preload`]: UniversalRead::live_preload
     etag: Mutex<Option<String>>,
-    /// Set when this instance holds a stable mirror that may outlive it.
-    kept: Option<KeptMirror>,
-}
-
-/// A claimed [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror,
-/// kept on drop if its remote's etag never moved while it was open.
-#[derive(Debug)]
-pub(crate) struct KeptMirror {
-    /// Released on drop, after the mirror was kept or removed.
-    _claim: MirrorClaim,
-    opened_etag: Option<String>,
-}
-
-impl KeptMirror {
-    pub(super) fn new(claim: MirrorClaim, opened_etag: Option<String>) -> Self {
-        Self {
-            _claim: claim,
-            opened_etag,
-        }
-    }
+    /// Set when this instance holds a stable mirror that may outlive it. The
+    /// last holder keeps the mirror on drop if no holder saw the remote's etag move.
+    kept: Option<Arc<MirrorClaim>>,
 }
 
 /// The lifecycle of a [`DiskCache`]'s local mirror, from "not yet materialized"
@@ -239,9 +222,12 @@ where
         options: OpenOptions,
         state: State<R>,
         etag: Option<String>,
-        kept: Option<KeptMirror>,
+        kept: Option<Arc<MirrorClaim>>,
     ) -> Self {
         let is_ready = state.is_ready();
+        if let (Some(kept), State::Ready { local, .. }) = (&kept, &state) {
+            kept.publish(&local.fetched);
+        }
         Self {
             remote_fs: fs.remote_fs.clone(),
             remote_extra,
@@ -280,10 +266,21 @@ where
     R: UniversalRead + 'static,
 {
     fn drop(&mut self) {
-        let kept = self.kept.take();
-        let stored = kept.as_ref().is_some_and(|kept| self.store_meta(kept));
-        if !stored {
+        let Some(kept) = self.kept.take() else {
             // Absent (`Err`) when the state never materialized a local mirror.
+            let _ = fs_err::remove_file(&self.local_path);
+            return;
+        };
+        // A moved etag means the remote changed under this instance, so its
+        // blocks may match neither version.
+        if self.etag.get_mut().as_ref() != kept.opened_etag.as_ref() {
+            kept.mark_etag_moved();
+        }
+        // The other holders still map the mirror; the last one decides.
+        let Some(kept) = Arc::into_inner(kept) else {
+            return;
+        };
+        if !self.store_meta(&kept) {
             let _ = fs_err::remove_file(&self.local_path);
         }
         // Only now may another instance claim the path.
@@ -295,19 +292,12 @@ impl<R> DiskCache<R>
 where
     R: UniversalRead + 'static,
 {
-    fn store_meta(&mut self, kept: &KeptMirror) -> bool {
-        let KeptMirror {
-            _claim: _,
-            opened_etag,
-        } = kept;
-        let Some(opened_etag) = opened_etag else {
+    fn store_meta(&mut self, kept: &MirrorClaim) -> bool {
+        let (Some(opened_etag), false) =
+            (&kept.opened_etag, kept.etag_moved.load(Ordering::Relaxed))
+        else {
             return false;
         };
-        // A moved etag means the remote changed under this instance, so its
-        // blocks may match neither version.
-        if self.etag.get_mut().as_ref() != Some(opened_etag) {
-            return false;
-        }
         let local = match self.state.get_mut() {
             State::Ready {
                 remote: _,

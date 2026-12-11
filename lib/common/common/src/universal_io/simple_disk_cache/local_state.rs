@@ -23,8 +23,9 @@ pub(crate) struct LocalState {
     /// UnsafeCell so that we can write to it under non-mut reference.
     /// Such as when the pipeline reads from remote first.
     pub mmap: UnsafeCell<MmapFile>,
-    /// Bitmask to know which blocks have been fetched so far.
-    pub fetched: Mutex<RoaringBitmap>,
+    /// Bitmask to know which blocks have been fetched so far, shared by the
+    /// instances mapping the same mirror.
+    pub fetched: Arc<Mutex<RoaringBitmap>>,
     /// Fast-path flag: when true, the mmap is fully populated and the
     /// `fetched` bitmap can be skipped on the read hot path.
     pub fully_populated: AtomicBool,
@@ -72,7 +73,7 @@ impl LocalState {
 
         Ok(LocalState {
             mmap: UnsafeCell::new(mmap),
-            fetched: Mutex::new(RoaringBitmap::new()),
+            fetched: Arc::new(Mutex::new(RoaringBitmap::new())),
             fully_populated: AtomicBool::new(false),
             placeholders: Arc::new(PlaceholderRegistry::new()),
         })
@@ -84,6 +85,17 @@ impl LocalState {
         local_path: impl AsRef<Path>,
         len: u64,
         fetched: RoaringBitmap,
+        options: OpenOptions,
+    ) -> UioResult<Option<Self>> {
+        Self::attach(local_path, len, Arc::new(Mutex::new(fetched)), options)
+    }
+
+    /// Map a mirror another live instance fills too, sharing its `fetched` blocks.
+    /// `None` if the file is gone or not `len` bytes long.
+    pub(super) fn attach(
+        local_path: impl AsRef<Path>,
+        len: u64,
+        fetched: Arc<Mutex<RoaringBitmap>>,
         options: OpenOptions,
     ) -> UioResult<Option<Self>> {
         let OpenOptions {
@@ -111,11 +123,10 @@ impl LocalState {
             (),
         )?;
 
-        let total_blocks = len.div_ceil(BLOCK_SIZE as u64);
-        let fully_populated = fetched.len() == total_blocks;
+        let fully_populated = covers_all(&fetched.lock(), len);
         Ok(Some(LocalState {
             mmap: UnsafeCell::new(mmap),
-            fetched: Mutex::new(fetched),
+            fetched,
             fully_populated: AtomicBool::new(fully_populated),
             placeholders: Arc::new(PlaceholderRegistry::new()),
         }))
@@ -143,7 +154,10 @@ impl LocalState {
             .create(false)
             .open(local_path.as_ref())?;
 
-        file.set_len(new_len)?;
+        // Another instance sharing the mirror may have grown it further already.
+        if file.metadata()?.len() < new_len {
+            file.set_len(new_len)?;
+        }
 
         // We just sized the file ourselves — no need for a full `reopen`
         // that stats it again.
@@ -170,8 +184,8 @@ impl LocalState {
     }
 
     pub(super) fn write_unfetched_at(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
-        let fetched = self.fetched.get_mut();
-        write_unfetched(self.mmap.get_mut(), fetched, offset, bytes)
+        let fetched = self.fetched.lock();
+        write_unfetched(self.mmap.get_mut(), &fetched, offset, bytes)
     }
 
     pub(super) fn first_unfetched_byte(&self) -> Option<u64> {
@@ -264,11 +278,8 @@ impl LocalState {
         fetched.insert_range(blocks_range);
 
         // If every block is now populated, turn `fully_populated` on.
-        let total_blocks = mmap
-            .len::<u8>()
-            .expect("MmapFile::len is infallible")
-            .div_ceil(BLOCK_SIZE as u64);
-        if fetched.len() == total_blocks {
+        let len = mmap.len::<u8>().expect("MmapFile::len is infallible");
+        if covers_all(&fetched, len) {
             self.fully_populated.store(true, Ordering::Release);
         }
     }
@@ -294,4 +305,12 @@ fn write_unfetched(
         pos = next;
     }
     Ok(())
+}
+
+/// Whether `fetched` holds every block of a `len`-byte mirror. A sharing
+/// instance of a longer mirror may hold blocks past it, so counting is not enough.
+fn covers_all(fetched: &RoaringBitmap, len: u64) -> bool {
+    let blocks = u32::try_from(len.div_ceil(BLOCK_SIZE as u64))
+        .expect("file too large for block cache (>70 TiB)");
+    fetched.contains_range(0..blocks)
 }
