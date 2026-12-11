@@ -176,10 +176,15 @@ fn test_save_load(
     })
     .unwrap();
 
-    let cmp_links =
-        GraphLinks::load_universal(&MmapFs, &links_file, format, GraphLinksResidency::Cold)
-            .unwrap();
-    check_links(links, &cmp_links, &vectors);
+    for residency in [
+        GraphLinksResidency::Cold,
+        GraphLinksResidency::Cached,
+        GraphLinksResidency::Pinned,
+    ] {
+        let cmp_links =
+            GraphLinks::load_universal(&MmapFs, &links_file, format, residency).unwrap();
+        check_links(links.clone(), &cmp_links, &vectors);
+    }
 }
 
 /// Test that [`GraphLinksFile`] returns the same links as the ones passed to
