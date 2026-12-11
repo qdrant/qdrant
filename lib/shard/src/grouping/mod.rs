@@ -87,17 +87,56 @@ fn increase_limit_for_group(shard_prefetch: &mut ShardPrefetch, group_size: usiz
     });
 }
 
-/// Uses the set of values to create Match::Except's, if possible
-fn except_on(path: &JsonPath, values: &[Value]) -> Vec<Condition> {
-    values_to_any_variants(values)
-        .into_iter()
-        .map(|v| {
+/// Builds a condition that keeps points with at least one group key not in `values`,
+/// so requests after the first skip groups that are already full.
+///
+/// `Match::Except` only matches values of its own type: `except` over integers
+/// is false for a point whose key is a string, and the other way round. Group
+/// keys can be integers or strings, so this is the union of
+/// - one `except` per key type that has full groups, for points with a key
+///   of that type outside the full groups (also when the point has several keys);
+/// - "no key in a full group", for points whose keys are of a type with no full
+///   groups.
+///
+/// Returns `None` if `values` holds no integer or string keys.
+fn except_on(path: &JsonPath, values: &[Value]) -> Option<Condition> {
+    let any_variants = values_to_any_variants(values);
+    if any_variants.is_empty() {
+        return None;
+    }
+
+    let in_full_groups = any_variants
+        .iter()
+        .map(|any_variants| {
             Condition::Field(FieldCondition::new_match(
                 path.clone(),
-                Match::new_except(v),
+                Match::new_any(any_variants.clone()),
             ))
         })
-        .collect()
+        .collect();
+
+    let mut should: Vec<Condition> = any_variants
+        .into_iter()
+        .map(|any_variants| {
+            Condition::Field(FieldCondition::new_match(
+                path.clone(),
+                Match::new_except(any_variants),
+            ))
+        })
+        .collect();
+    should.push(Condition::Filter(Filter {
+        should: None,
+        min_should: None,
+        must: None,
+        must_not: Some(in_full_groups),
+    }));
+
+    Some(Condition::Filter(Filter {
+        should: Some(should),
+        min_should: None,
+        must: None,
+        must_not: None,
+    }))
 }
 
 /// Uses the set of values to create Match::Any's, if possible
@@ -134,4 +173,86 @@ fn values_to_any_variants(values: &[Value]) -> Vec<AnyVariants> {
     }
 
     any_variants
+}
+
+#[cfg(test)]
+mod tests {
+    use segment::payload_storage::condition_checker::ValueChecker;
+    use segment::payload_storage::query_checker::check_filter;
+    use serde_json::json;
+
+    use super::*;
+
+    /// Whether `payload` passes the filter built by [`except_on`], evaluated
+    /// with the payload check (no index).
+    fn passes(full_groups: &[Value], payload: Value) -> bool {
+        let path: JsonPath = "g".parse().unwrap();
+        let Some(condition) = except_on(&path, full_groups) else {
+            return true;
+        };
+        let payload = json!({ "g": payload });
+        let payload = payload.as_object().unwrap();
+        let checker = |condition: &Condition| match condition {
+            Condition::Field(field) => {
+                let values = field.key.value_get(payload);
+                if values.is_empty() {
+                    field.check_empty()
+                } else {
+                    values.iter().any(|value| field.check(value))
+                }
+            }
+            other @ (Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::Nested(_)
+            | Condition::Filter(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_)) => panic!("unexpected condition {other:?}"),
+        };
+        check_filter(&checker, &Filter::new_must(condition))
+    }
+
+    #[test]
+    fn except_on_single_type() {
+        let full = [json!(1), json!(2)];
+        assert!(!passes(&full, json!(1)));
+        assert!(!passes(&full, json!([1, 2])));
+        assert!(passes(&full, json!(3)));
+        assert!(passes(&full, json!([1, 3])));
+
+        let full = [json!("a")];
+        assert!(!passes(&full, json!("a")));
+        assert!(passes(&full, json!("b")));
+        assert!(passes(&full, json!(["a", "b"])));
+    }
+
+    /// Keys of a type with no full group must not be excluded, now that
+    /// `except` over one type never matches values of the other (#11750).
+    #[test]
+    fn except_on_mixed_types() {
+        let full = [json!(1)];
+        assert!(passes(&full, json!("a")));
+        assert!(passes(&full, json!(2)));
+        assert!(!passes(&full, json!(1)));
+
+        let full = [json!("a")];
+        assert!(passes(&full, json!(1)));
+        assert!(!passes(&full, json!("a")));
+
+        let full = [json!(1), json!("a")];
+        assert!(!passes(&full, json!(1)));
+        assert!(!passes(&full, json!("a")));
+        assert!(!passes(&full, json!([1, "a"])));
+        assert!(passes(&full, json!(2)));
+        assert!(passes(&full, json!("b")));
+        assert!(passes(&full, json!([1, "b"])));
+        assert!(passes(&full, json!(["a", 2])));
+    }
+
+    #[test]
+    fn except_on_no_keys() {
+        assert!(except_on(&"g".parse().unwrap(), &[json!(true)]).is_none());
+    }
 }
