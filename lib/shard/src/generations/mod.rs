@@ -69,6 +69,11 @@ pub struct Generation {
 ///
 /// Starts are non-decreasing, and there are at most [`MAX_GENERATIONS`]. A list can be empty only
 /// after [`Self::visible`] dropped its only generation.
+///
+/// An immutable value: every change makes a new list, and there are no `&mut self` methods. A
+/// working shard never changes its list, see `LocalShard::generations` in the `collection` crate.
+/// Before adding a method that changes a list in place, move the shard's list into a
+/// `SaveOnDisk`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<Generation>", into = "Vec<Generation>")]
 pub struct ShardGenerations {
