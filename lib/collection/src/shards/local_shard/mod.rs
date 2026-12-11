@@ -476,10 +476,16 @@ impl LocalShard {
                     // registered once this segment has joined the holder, below.
                     // Skipped when loading a mirror of another writer's segment files, such as a
                     // recovered partial snapshot, which must not diverge from the writer's.
-                    let recovered = segment::pending_changes::recover_pending_changes(
-                        &mut segment,
-                        persisted_proxy_changes,
-                    )?;
+                    // Don't build a payload index that the collection no longer has, for the
+                    // same reason as in WAL replay, see `load_from_wal`.
+                    let recovered =
+                        segment::pending_changes::recover_pending_changes_with_index_filter(
+                            &mut segment,
+                            persisted_proxy_changes,
+                            |field_name| {
+                                payload_index_schema.read().schema.contains_key(field_name)
+                            },
+                        )?;
 
                     if rebuild_payload_index {
                         segment.update_all_field_indices(
