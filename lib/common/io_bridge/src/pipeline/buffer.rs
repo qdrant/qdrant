@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use aligned_vec::{AVec, RuntimeAlign};
 use common::ambient::trace::Op;
-use common::universal_io::{ChunkSink, IsNotFound as _, UioResult, UniversalIoError};
+use common::universal_io::{IsNotFound as _, UioResult, UniversalIoError};
 use futures::StreamExt as _;
 
 use crate::file::BlobFile;
@@ -70,25 +70,27 @@ pub fn read_from_into_byte_buffer<A: AsyncRead + Clone>(
 
 /// Stream the object behind `file` from byte offset `from` into a sink with a single request
 /// (see [`AsyncRead::read_from`]): `init` builds the sink from the object's total length, then
-/// every chunk is handed to it at its absolute file offset the moment it arrives. A tail at or
-/// past EOF builds the sink and writes nothing (see [`read_tail`]). Yields the sink and the
+/// `write` gets it with every chunk at its absolute file offset the moment it arrives. A tail at
+/// or past EOF builds the sink and writes nothing (see [`read_tail`]). Yields the sink and the
 /// number of tail bytes read.
-pub fn read_from_into_sink<A, W, I>(
+pub fn read_from_into_sink<A, Sink, I, W>(
     file: &BlobFile<A>,
     from: u64,
     init: I,
-) -> impl Future<Output = UioResult<(W, u64)>> + Send + 'static
+    write: W,
+) -> impl Future<Output = UioResult<(Sink, u64)>> + Send + 'static
 where
     A: AsyncRead + Clone,
-    I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-    W: ChunkSink + Send + 'static,
+    Sink: Send + 'static,
+    I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+    W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
 {
     let tail = read_tail(file, from);
     async move {
         let (mut request, tail) = tail.await;
         let (size, stream) = tail?;
         let result = match stream {
-            Some(stream) => stream_into_sink(stream, size, from, init).await,
+            Some(stream) => stream_into_sink(stream, size, from, init, write).await,
             None => init(size),
         };
         request.set_result(&result);
@@ -147,15 +149,16 @@ fn read_tail<A: AsyncRead + Clone>(
 
 /// Hand every chunk of the `size`-byte `stream` starting at `from` to the sink `init` builds,
 /// checking the chunks stay within `size` and add up to the expected length.
-async fn stream_into_sink<W, I>(
+async fn stream_into_sink<Sink, I, W>(
     mut stream: OffsetByteStream,
     size: u64,
     from: u64,
     init: I,
-) -> UioResult<W>
+    mut write: W,
+) -> UioResult<Sink>
 where
-    I: FnOnce(u64) -> UioResult<W>,
-    W: ChunkSink,
+    I: FnOnce(u64) -> UioResult<Sink>,
+    W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()>,
 {
     let mut sink = init(size)?;
     let mut written = 0;
@@ -170,7 +173,7 @@ where
                     .into(),
             });
         }
-        sink.write_chunk(file_offset, &bytes)?;
+        write(&mut sink, file_offset, &bytes)?;
         written += bytes.len() as u64;
     }
     let expected_len = size.saturating_sub(from);

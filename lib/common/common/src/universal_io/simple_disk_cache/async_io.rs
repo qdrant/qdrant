@@ -18,7 +18,7 @@ use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::traits::read_from_via_read_bytes;
 use crate::universal_io::{
-    ChunkSink, ListedFile, OpenExtra, OpenOptions, Populate, UioResult, UniversalReadAsync,
+    ListedFile, OpenExtra, OpenOptions, Populate, UioResult, UniversalReadAsync,
     UniversalReadFsAsync,
 };
 
@@ -59,10 +59,14 @@ where
                     // from `known_len` when the file was replaced since it was observed.
                     let mirror_path = local_path.clone();
                     let MirrorWriter(local, mut file) = remote
-                        .read_from_into_async(0, move |len| {
-                            let file = TempPath::try_from_path(mirror_path)?;
-                            Ok(MirrorWriter(LocalState::new(&file, len, options)?, file))
-                        })
+                        .read_from_into_async(
+                            0,
+                            move |len| {
+                                let file = TempPath::try_from_path(mirror_path)?;
+                                Ok(MirrorWriter(LocalState::new(&file, len, options)?, file))
+                            },
+                            |mirror, offset, bytes| mirror.0.write_at(offset, bytes),
+                        )
                         .await?;
                     // The `DiskCache` removes the mirror from here on.
                     file.disable_cleanup(true);
@@ -123,12 +127,6 @@ where
 /// order, so the mirror is unmapped before its file is removed, as Windows requires.
 struct MirrorWriter(LocalState, TempPath);
 
-impl ChunkSink for MirrorWriter {
-    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
-        self.0.write_at(offset, bytes)
-    }
-}
-
 impl<R> UniversalReadAsync for DiskCache<R>
 where
     R: DiskCacheRemote,
@@ -146,16 +144,18 @@ where
         Ok(ACow::Borrowed(bytes))
     }
 
-    fn read_from_into_async<W, I>(
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static,
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
     {
-        read_from_via_read_bytes(self, from, init)
+        read_from_via_read_bytes(self, from, init, write)
     }
 
     async fn populate_range_async(&self, range: Range<u64>) -> UioResult<()> {

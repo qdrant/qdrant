@@ -1324,8 +1324,8 @@ mod tests_async {
     use crate::generic_consts::AccessPattern;
     use crate::universal_io::traits::read_from_via_read_bytes;
     use crate::universal_io::{
-        ChunkSink, ListedFile, MmapFs, UioResult, UniversalKind, UniversalReadAsync,
-        UniversalReadFsAsync, UserData,
+        ListedFile, MmapFs, UioResult, UniversalKind, UniversalReadAsync, UniversalReadFsAsync,
+        UserData,
     };
 
     fn sync_read_error() -> UniversalIoError {
@@ -1505,16 +1505,18 @@ mod tests_async {
             Ok(())
         }
 
-        fn read_from_into_async<W, I>(
+        fn read_from_into_async<Sink, I, W>(
             &self,
             from: u64,
             init: I,
-        ) -> impl Future<Output = UioResult<W>> + Send
+            write: W,
+        ) -> impl Future<Output = UioResult<Sink>> + Send
         where
-            I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-            W: ChunkSink + Send + 'static,
+            Sink: Send + 'static,
+            I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+            W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
         {
-            read_from_via_read_bytes(self, from, init)
+            read_from_via_read_bytes(self, from, init, write)
         }
     }
 
