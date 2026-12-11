@@ -100,19 +100,21 @@ impl DiskCacheConfig {
     pub(super) fn claim(self: &Arc<Self>, path: PathBuf, etag: Option<&str>) -> Claim {
         let mut claims = self.claims.lock();
         if let Some(live) = claims.get(&path) {
-            return match live.upgrade() {
+            let live = live.upgrade();
+            let claim = match &live {
                 Some(live) if etag.is_some() && live.opened_etag.as_deref() == etag => {
                     match live.fetched.get() {
-                        Some(fetched) => {
-                            let fetched = Arc::clone(fetched);
-                            Claim::Shared(live, fetched)
-                        }
+                        Some(fetched) => Claim::Shared(Arc::clone(live), Arc::clone(fetched)),
                         None => Claim::Busy,
                     }
                 }
                 // Dropping, or opened at another etag.
                 Some(_) | None => Claim::Busy,
             };
+            // `live` may have become the last reference, and its drop locks `claims`.
+            drop(claims);
+            drop(live);
+            return claim;
         }
         let claim = Arc::new(MirrorClaim {
             config: Arc::clone(self),
