@@ -45,6 +45,8 @@ message InitiateShardTransferRequest {
   uint32 shard_id = 2;
   // Peer ID of the transfer source, checked against the registered shard transfer
   optional uint64 from_peer_id = 3;
+  // The source shard is marked for cleanup, so the target must be marked too
+  optional bool cleanup_required = 4;
 }
 
 message WaitForShardStateRequest {

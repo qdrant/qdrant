@@ -11,6 +11,7 @@ use crate::collection::Collection;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::collection_state::{ShardInfo, State};
 use crate::config::{CollectionConfigInternal, CollectionParams};
+use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::resharding::ReshardState;
@@ -60,6 +61,10 @@ impl Collection {
         self.apply_config(config).await?;
         self.apply_shard_transfers(transfers, this_peer_id, abort_transfer)
             .await?;
+        self.mark_receivers_of_missed_abort(resharding.as_ref(), &shards)
+            .await?;
+        let resharding_cleared =
+            resharding.is_none() && self.shards_holder.read().await.resharding_state().is_some();
         self.apply_reshard_state(resharding).await?;
         self.apply_shard_info(shards, shards_key_mapping, target_shard_number)
             .await?;
@@ -69,7 +74,43 @@ impl Collection {
         // This ensures segments have the correct vector storages after a Raft snapshot.
         self.apply_vector_name_schema(old_collection_config, &new_config)
             .await?;
+        // A marked shard skipped during the resharding may be cleaned now, the rings are rebuilt
+        if resharding_cleared {
+            self.cleanup_notify.notify_one();
+        }
         Ok(())
+    }
+
+    /// Mark receivers of a scale-down that consensus aborted while this peer was behind
+    ///
+    /// The regular abort marks them, but a Raft snapshot skips it.
+    async fn mark_receivers_of_missed_abort(
+        &self,
+        new_resharding: Option<&ReshardState>,
+        new_shards: &AHashMap<ShardId, ShardInfo>,
+    ) -> CollectionResult<()> {
+        let shard_holder = self.shards_holder.read().await;
+        let Some(old) = shard_holder.resharding_state() else {
+            return Ok(());
+        };
+        if old.direction != ReshardingDirection::Down
+            || new_resharding.is_some_and(|new| new.uuid == old.uuid)
+        {
+            return Ok(());
+        }
+        // The leaving shard is gone if the scale-down finished
+        if !new_shards.contains_key(&old.shard_id) {
+            return Ok(());
+        }
+
+        log::info!(
+            "Marking shards of collection {} for cleanup, consensus aborted resharding {} while this peer was behind",
+            self.id,
+            old.uuid,
+        );
+        shard_holder
+            .mark_receivers(old.shard_key.as_ref(), old.shard_id)
+            .await
     }
 
     async fn apply_shard_transfers(

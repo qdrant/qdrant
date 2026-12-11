@@ -35,6 +35,9 @@ pub struct HealthChecker {
     // Signal to the health checker task, that the API was called.
     // Used to drive the health checker task and avoid constant polling.
     check_ready_signal: Arc<sync::Notify>,
+    // Set once this peer reached the cluster commit, before waiting for shards to heal.
+    // Once set to `true`, it should not change back to `false`.
+    caught_up: Arc<AtomicBool>,
     _cancel: cancel::DropGuard,
 }
 
@@ -51,6 +54,7 @@ impl HealthChecker {
             is_ready: Default::default(),
             is_ready_signal: Default::default(),
             check_ready_signal: Default::default(),
+            caught_up: Default::default(),
             cancel: Default::default(),
             wait_for_bootstrap,
         };
@@ -59,6 +63,7 @@ impl HealthChecker {
             is_ready: task.is_ready.clone(),
             is_ready_signal: task.is_ready_signal.clone(),
             check_ready_signal: task.check_ready_signal.clone(),
+            caught_up: task.caught_up.clone(),
             _cancel: task.cancel.clone().drop_guard(),
         };
 
@@ -79,6 +84,11 @@ impl HealthChecker {
 
     pub fn is_ready(&self) -> bool {
         self.is_ready.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this peer reached the cluster commit, even if some local shards are still unhealthy
+    pub fn is_caught_up(&self) -> bool {
+        self.caught_up.load(atomic::Ordering::Acquire)
     }
 
     pub fn notify_task(&self) {
@@ -110,6 +120,8 @@ pub struct Task {
     // Once received, the task should proceed with an attempt to check the state.
     // Usually comes from the API call, but can be triggered by the task itself.
     check_ready_signal: Arc<sync::Notify>,
+    // Shared with the health checker, see `HealthChecker::caught_up`
+    caught_up: Arc<AtomicBool>,
     cancel: cancel::CancellationToken,
     wait_for_bootstrap: bool,
 }
@@ -182,6 +194,8 @@ impl Task {
                 None => break,
             }
         }
+
+        self.caught_up.store(true, atomic::Ordering::Release);
 
         // Collect "unhealthy" shards list
         let mut unhealthy_shards = self.unhealthy_shards().await;
@@ -378,6 +392,7 @@ impl Task {
     }
 
     fn set_ready(&self) {
+        self.caught_up.store(true, atomic::Ordering::Release);
         self.is_ready.store(true, atomic::Ordering::Relaxed);
         self.is_ready_signal.notify_waiters();
     }

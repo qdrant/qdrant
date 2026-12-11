@@ -17,6 +17,7 @@ use crate::shards::local_shard::LocalShard;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_holder::ShardHolder;
+use crate::shards::shard_holder::cleanup_marker::TransferCleanup;
 use crate::shards::transfer;
 use crate::shards::transfer::transfer_tasks_pool::{
     TaskResult, TransferTaskItem, TransferTaskProgress,
@@ -730,6 +731,7 @@ impl Collection {
         &self,
         shard_id: ShardId,
         from_peer_id: Option<PeerId>,
+        cleanup: TransferCleanup,
     ) -> impl Future<Output = CollectionResult<()>> + 'static {
         let shards_holder = self.shards_holder.clone();
         let collection_path = self.path.clone();
@@ -894,6 +896,15 @@ impl Collection {
                 // Also removes the initializing flag. We can do this without waiting for the
                 // transfer to finish, because if the transfer fails in between, Qdrant will retry it.
                 replica_set.init_empty_local_shard(&collection_path).await?;
+            }
+
+            // After the reset above, the marker lives outside the shard data files, so the
+            // transferred data and snapshot restores keep it
+            match cleanup {
+                TransferCleanup::Required => {
+                    shard_holder.cleanup_markers.mark(&replica_set.shard_path)?;
+                }
+                TransferCleanup::NotRequired => {}
             }
 
             Ok(())

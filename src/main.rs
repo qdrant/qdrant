@@ -663,6 +663,21 @@ fn main() -> anyhow::Result<()> {
 
         handles.push(handle);
 
+        // Scale-down cleaners need an up-to-date hash ring, start them once this peer caught up.
+        // Don't wait for readiness, a shard that never heals would keep every cleaner off.
+        let toc_arc_clone = toc_arc.clone();
+        let health_checker_clone = health_checker.clone();
+        let _scale_down_cleaners_handle = runtime_handle.spawn(async move {
+            if let Some(health_checker) = health_checker_clone {
+                while !health_checker.is_caught_up() {
+                    // Drives the health checker task, which otherwise only runs on `/readyz` calls
+                    health_checker.notify_task();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+            toc_arc_clone.start_scale_down_cleaners().await;
+        });
+
         let toc_arc_clone = toc_arc.clone();
         let consensus_state_clone = consensus_state.clone();
         let _cancel_transfer_handle = runtime_handle.spawn(async move {
@@ -717,6 +732,8 @@ fn main() -> anyhow::Result<()> {
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
         telemetry_collector = Arc::new(telemetry);
         health_checker = None;
+
+        runtime_handle.block_on(toc_arc.start_scale_down_cleaners());
     };
 
     //

@@ -1,17 +1,9 @@
 //! Regression test: aborting a scale-down resharding must not wait for
 //! deferred points to become visible.
 //!
-//! `abort_resharding` holds the shard-holder write lock while
-//! `scale_down_cleanup_points` deletes the points that were migrated into the
-//! remaining shards. If that delete waits for *visibility*
-//! (`WaitUntil::Visible`, no timeout) and `prevent_unoptimized` is enabled,
-//! it only resolves once an optimization has cleared every deferred point of
-//! the shard. When the optimizer cannot make progress, the write lock is held
-//! indefinitely: every shard-holder reader (REST/gRPC handlers, searches,
-//! telemetry) hangs behind it, and in a cluster the consensus apply thread —
-//! which drives this abort on `SetShardReplicaState(Dead)` for a
-//! `ReshardingScaleDown` replica, e.g. after killing that peer — wedges the
-//! whole node.
+//! `abort_resharding` holds the shard-holder write lock. A cleanup inside it
+//! that waits for visibility hangs while the optimizer can't clear deferred
+//! points, and blocks every shard-holder reader and the consensus thread.
 
 use std::time::Duration;
 

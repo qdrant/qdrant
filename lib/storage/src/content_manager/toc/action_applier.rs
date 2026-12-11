@@ -417,28 +417,13 @@ impl TableOfContent {
                 Ok(())
             }
 
-            Action::DeleteMigratedPoints { collection, key } => {
+            Action::MarkScaleDownReceivers { collection, key } => {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder
                     .read()
                     .await
-                    .scale_down_cleanup_points(key)
-                    .await?;
-
-                Ok(())
-            }
-
-            Action::ScaleDownCleanupAfterTransfer {
-                collection,
-                transfer,
-            } => {
-                let collection = self.get_collection_unchecked(collection).await?;
-                let shard_holder = collection.shards_holder();
-                shard_holder
-                    .read()
-                    .await
-                    .retry_scale_down_cleanup(Some(transfer))
+                    .mark_scale_down_receivers(key)
                     .await?;
 
                 Ok(())
@@ -610,10 +595,11 @@ impl TableOfContent {
             .await?;
             collection.print_warnings().await;
             let collection = Arc::new(collection);
-            self.collections
-                .write()
-                .await
-                .insert(name.to_string(), collection.clone());
+            let mut collections = self.collections.write().await;
+            // Under the lock, so `start_scale_down_cleaners` either finds it or has set the flag already
+            self.start_scale_down_cleaner_if_started(&collection);
+            collections.insert(name.to_string(), collection.clone());
+            drop(collections);
             self.telemetry.init_snapshot_telemetry(name);
             collection
         };
