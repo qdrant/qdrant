@@ -5,9 +5,9 @@ use itertools::Itertools;
 use segment::data_types::query_context::SegmentQueryContext;
 use segment::data_types::vectors::QueryVector;
 use segment::entry::entry_point::ReadSegmentEntry;
-use segment::types::{Indexes, ScoredPoint, SegmentConfig, VectorName};
+use segment::types::{Indexes, QuantizationSearchParams, ScoredPoint, SegmentConfig, VectorName};
 use shard::search::{
-    BatchSearchParams, CoreSearchRequestBatch, SearchBatchGroup, group_search_batches,
+    BatchSearchParams, CoreSearchRequestBatch, SearchBatchGroup, SearchType, group_search_batches,
 };
 use shard::search_shared_filter::share_group_filters;
 
@@ -90,7 +90,11 @@ fn execute_batch_search(
     let segment_points = read_segment.available_point_count_without_deferred();
     let segment_config = read_segment.config();
 
-    let top = if use_sampling {
+    let rescoring = use_sampling && rescores_quantized(search_params, segment_config);
+
+    // Per-segment limit as it has always been computed: the Poisson share of the limit, raised to
+    // `hnsw_ef` (the graph search finds that many candidates anyway), at most the limit.
+    let unsampled_top = if use_sampling {
         let ef_limit = search_params
             .params
             .and_then(|p| p.hnsw_ef)
@@ -105,6 +109,52 @@ fn execute_batch_search(
         search_params.top
     };
 
+    // With rescoring, every point a segment returns is read back from the original vectors, so
+    // `hnsw_ef` must widen the graph beam only, not the number of points returned and read: each
+    // segment returns its Poisson share of the limit. Segments whose share turns out too small are
+    // searched again without sampling (`search.rs`).
+    let oversampling = search_params
+        .params
+        .and_then(|p| p.quantization)
+        .and_then(|q| q.oversampling)
+        .unwrap_or(1.0)
+        .max(1.0);
+    // Rescoring budget of a sampled segment: `2 * oversampling` times its share, never more than
+    // the `oversampling * unsampled_top` it would rescore without this. Applied only where it at
+    // least halves that: otherwise the smaller share saves nothing and only risks re-runs.
+    let sampled = rescoring
+        .then(|| {
+            let share = sampling_limit(
+                search_params.top,
+                Some(0),
+                segment_points,
+                segment_query_context.available_point_count(),
+            )
+            .min(unsampled_top);
+            (share, rescore_budget(share, unsampled_top, oversampling))
+        })
+        .filter(|&(_, budget)| {
+            budget as f64 * MIN_RESCORE_SAVING <= oversampling * unsampled_top as f64
+        });
+    let top = sampled.map_or(unsampled_top, |(share, _)| share);
+
+    let budget_params;
+    let params = if let Some((_, budget)) = sampled
+        && top < unsampled_top
+    {
+        let mut params = search_params.params.cloned().unwrap_or_default();
+        let quantization = params.quantization.unwrap_or_default();
+        params.quantization = Some(QuantizationSearchParams {
+            // `get_oversampled_top` floors `oversampling * top`
+            oversampling: Some((budget as f64 + 0.5) / top as f64),
+            ..quantization
+        });
+        budget_params = params;
+        Some(&budget_params)
+    } else {
+        search_params.params
+    };
+
     let vectors_batch = &vectors_batch.iter().collect_vec();
     let res = read_segment.search_batch(
         search_params.vector_name,
@@ -113,7 +163,7 @@ fn execute_batch_search(
         &search_params.with_vector,
         search_params.filter,
         top,
-        search_params.params,
+        params,
         segment_query_context,
     )?;
 
@@ -123,6 +173,46 @@ fn execute_batch_search(
         .collect();
 
     Ok((res, further_results))
+}
+
+/// Rescoring budget of a sampled segment, in multiples of `oversampling * share`.
+const SAMPLED_RESCORE_FACTOR: f64 = 2.0;
+/// The sampled budget is used only if it is at most this fraction of the unsampled one (1/2).
+const MIN_RESCORE_SAVING: f64 = 2.0;
+
+/// Rescoring budget of a segment that returns `share` points instead of `unsampled_top`:
+/// `2 * oversampling * share`, at most the `oversampling * unsampled_top` it would rescore
+/// without sampling.
+fn rescore_budget(share: usize, unsampled_top: usize, oversampling: f64) -> usize {
+    let sampled = (SAMPLED_RESCORE_FACTOR * oversampling * share as f64).ceil() as usize;
+    let unsampled = (oversampling * unsampled_top as f64) as usize;
+    sampled.min(unsampled).max(share)
+}
+
+/// Whether a nearest-neighbour search over this segment rescores quantized results with the
+/// original vectors, explicitly or by the quantization's default.
+fn rescores_quantized(search_params: &BatchSearchParams, segment_config: &SegmentConfig) -> bool {
+    if !matches!(search_params.search_type, SearchType::Nearest) {
+        return false;
+    }
+    let params = search_params.params;
+    if params.is_some_and(|p| p.exact) {
+        return false;
+    }
+    let quantization = params.and_then(|p| p.quantization);
+    if quantization.is_some_and(|q| q.ignore) {
+        return false;
+    }
+    let Some(config) = segment_config
+        .vector_data
+        .get(search_params.vector_name)
+        .and_then(|v| v.quantization_config.as_ref())
+    else {
+        return false;
+    };
+    quantization
+        .and_then(|q| q.rescore)
+        .unwrap_or_else(|| config.rescores_by_default())
 }
 
 /// Find the HNSW ef_construct for a named vector
@@ -137,4 +227,24 @@ fn get_hnsw_ef_construct(config: &SegmentConfig, vector_name: &VectorName) -> Op
             Indexes::Hnsw(hnsw) => Some(hnsw),
         })
         .map(|hnsw| hnsw.ef_construct())
+}
+
+#[cfg(test)]
+mod rescore_budget_tests {
+    use super::rescore_budget;
+
+    #[test]
+    fn budget_scales_with_oversampling_but_never_exceeds_unsampled() {
+        // 9 segments, limit 1000, share 140: 2x share instead of 1000
+        assert_eq!(rescore_budget(140, 1000, 1.0), 280);
+        // oversampling keeps its effect
+        assert_eq!(rescore_budget(140, 1000, 2.0), 560);
+        assert_eq!(rescore_budget(140, 1000, 4.0), 1120);
+        // capped by what the segment would rescore without sampling (hnsw_ef < limit, small k)
+        assert_eq!(rescore_budget(40, 64, 1.0), 64);
+        assert_eq!(rescore_budget(8, 10, 1.0), 10);
+        assert_eq!(rescore_budget(8, 10, 2.0), 20);
+        // never below the share itself
+        assert_eq!(rescore_budget(5, 5, 1.0), 5);
+    }
 }
