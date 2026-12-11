@@ -165,7 +165,7 @@ pub struct GridstoreConfig {
 
     /// Number of blocks in a region
     ///
-    /// Must fit in 16 bits (less than 65536)
+    /// Must fit in 16 bits (less than 65536), and be a multiple of 64
     pub region_size_blocks: usize,
 
     /// Use compression
@@ -197,6 +197,14 @@ impl GridstoreConfig {
         if self.region_size_blocks > usize::from(u16::MAX) {
             return Err(format!(
                 "region size must fit in 16 bits, got {}",
+                self.region_size_blocks,
+            ));
+        }
+
+        // The bitmask computes the gaps of a region from whole 64 bit words
+        if !self.region_size_blocks.is_multiple_of(u64::BITS as usize) {
+            return Err(format!(
+                "region size must be a multiple of 64, got {}",
                 self.region_size_blocks,
             ));
         }
