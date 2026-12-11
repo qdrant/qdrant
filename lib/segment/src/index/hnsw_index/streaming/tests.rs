@@ -2,14 +2,15 @@ use common::ambient;
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::{MmapFs, UniversalKind, UniversalRead};
-use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rand::{RngExt as _, SeedableRng};
 use tempfile::Builder;
 
 use super::*;
 use crate::data_types::vectors::VectorElementType;
 use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::fixtures::index_fixtures::{TestRawScorerProducer, random_vector};
+use crate::index::hnsw_index::graph_layers::SearchEntry;
 use crate::index::hnsw_index::graph_links::{GraphLinksFormat, GraphLinksResidency};
 use crate::index::hnsw_index::tests::create_graph_layer_builder_fixture;
 use crate::types::Distance;
@@ -20,7 +21,8 @@ const TOP: usize = 5;
 const EF: usize = 64;
 const DISTANCE: Distance = Distance::Cosine;
 
-/// The streaming search finds the exact top on a small graph, for windows
+/// The streaming search finds the exact top on a small graph, from an entry
+/// point and from seeds, for windows
 /// smaller and larger than the pipeline queue of the backend: local mmap, and
 /// a disk cache over a blob store (the cold read-only setup).
 #[test]
@@ -81,11 +83,23 @@ fn check_exact_top<S: UniversalRead>(
         }
         let reference = reference_top.into_sorted_vec();
 
-        for window in [1, 4, 16, 64] {
-            let result =
-                search_with_vectors(graph, TOP, EF, scorers, entry, window, &DEFAULT_STOPPED)
-                    .unwrap();
-            assert_eq!(result, reference, "window={window}");
+        // Seeds, as `HnswGraph::get_entry_point` makes them from filtered
+        // points: a few arbitrary points, scored by the links scorer.
+        let seeds = (0..3)
+            .map(|_| {
+                let idx = rng.random_range(0..graph.num_points() as PointOffsetType);
+                let score = links_scorer.score_point(idx).unwrap();
+                ScoredPointOffset { idx, score }
+            })
+            .collect();
+
+        for entry in [SearchEntry::Point(entry), SearchEntry::Seeds(seeds)] {
+            for window in [1, 4, 16, 64] {
+                let result =
+                    search_with_vectors(graph, TOP, EF, scorers, &entry, window, &DEFAULT_STOPPED)
+                        .unwrap();
+                assert_eq!(result, reference, "entry={entry:?}, window={window}");
+            }
         }
     }
 }

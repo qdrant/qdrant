@@ -15,6 +15,7 @@ use super::EntryStream;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::GraphWithVectorsScorers;
 use crate::index::hnsw_index::entry_points::EntryPoint;
+use crate::index::hnsw_index::graph_layers::SearchEntry;
 use crate::index::hnsw_index::graph_layers_batched::GraphLayersBatched;
 use crate::index::hnsw_index::point_scorer::FilteredBytesScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
@@ -49,49 +50,105 @@ fn schedule_all<St: EntryStream<Req>>(
     Ok(())
 }
 
-/// Streaming search from `entry_point` down to level 0, reading entries
-/// through `stream` with up to `window` level-0 reads in flight.
+/// Level-0 entry of the point the upper-level descent ended at.
+enum Prefetched {
+    /// Still in flight, scheduled in this descent generation.
+    InFlight { generation: u32 },
+    /// Already arrived during the descent: base score and scored filtered
+    /// neighbors.
+    Arrived {
+        base_score: ScoreType,
+        neighbors: Vec<ScoredPointOffset>,
+    },
+}
+
+/// Streaming search from `entry` down to level 0, reading entries through
+/// `stream` with up to `window` level-0 reads in flight.
 ///
-/// `entry_score` is called after the first reads are scheduled, so a blocking
-/// score lookup overlaps with them.
+/// - [`SearchEntry::Point`]: greedy descent over the upper levels, then
+///   level 0 from the point it ends at. `entry_score` is called with the
+///   entry point after its first reads are scheduled, so a blocking score
+///   lookup overlaps with them.
+/// - [`SearchEntry::Seeds`]: level 0 from all seeds at once (`entry_score` is
+///   not called).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
     graph: &GraphLayersBatched<S>,
     top: usize,
     ef: usize,
     scorers: GraphWithVectorsScorers<'_>,
-    entry_point: EntryPoint,
+    entry: &SearchEntry,
     window: usize,
     is_stopped: &AtomicBool,
     mut stream: St,
-    entry_score: impl FnOnce() -> OperationResult<ScoreType>,
+    entry_score: impl FnOnce(PointOffsetType) -> OperationResult<ScoreType>,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
     let ef = max(ef, top);
+    let mut links_buf: Vec<Link> = Vec::with_capacity(2 * graph.hnsw_m.level_m(0));
+
+    let (entries, prefetched) = match entry {
+        SearchEntry::Point(entry_point) => {
+            let (current, prefetched) = descend(
+                graph,
+                scorers,
+                *entry_point,
+                is_stopped,
+                &mut stream,
+                entry_score,
+                &mut links_buf,
+            )
+            .await?;
+            (vec![current], Some((current.idx, prefetched)))
+        }
+        SearchEntry::Seeds(seeds) => {
+            trace::mark!("stream seeds ({} points)", seeds.len());
+            (seeds.clone(), None)
+        }
+    };
+
+    search_level0(
+        graph,
+        top,
+        ef,
+        scorers,
+        &entries,
+        prefetched,
+        window,
+        is_stopped,
+        &mut stream,
+        &mut links_buf,
+    )
+    .await
+}
+
+/// Greedy descent over the upper levels, from `entry_point` down to level 1.
+///
+/// Returns the point to start level 0 from and the state of its level-0
+/// entry, which is always requested during the descent.
+async fn descend<S: UniversalRead, St: EntryStream<Req>>(
+    graph: &GraphLayersBatched<S>,
+    scorers: GraphWithVectorsScorers<'_>,
+    entry_point: EntryPoint,
+    is_stopped: &AtomicBool,
+    stream: &mut St,
+    entry_score: impl FnOnce(PointOffsetType) -> OperationResult<ScoreType>,
+    links_buf: &mut Vec<Link>,
+) -> OperationResult<(ScoredPointOffset, Prefetched)> {
     let links_scorer = scorers.links_bytes;
     let base_scorer = scorers.base;
 
-    // ---- Upper levels: greedy descent ----------------------------------
-    trace::mark!(
-        "stream entry begin (from level {}, window={window})",
-        entry_point.level
-    );
+    trace::mark!("stream entry begin (from level {})", entry_point.level);
     let mut generation = 0u32;
-    schedule_all(
-        &mut stream,
-        generation,
-        entry_point.point_id,
-        entry_point.level,
-    )?;
+    schedule_all(stream, generation, entry_point.point_id, entry_point.level)?;
 
     // Overlaps with the reads scheduled above.
     let mut current = ScoredPointOffset {
         idx: entry_point.point_id,
-        score: entry_score()?,
+        score: entry_score(entry_point.point_id)?,
     };
 
     // Best neighbor (upper levels) of the current point, per level.
     let mut best_at: Vec<Option<Option<ScoredPointOffset>>> = vec![None; entry_point.level + 1];
-    let mut links_buf: Vec<Link> = Vec::with_capacity(2 * graph.hnsw_m.level_m(0));
 
     let member_limit = match graph.hnsw_m.level_m(0) {
         0 => usize::MAX,
@@ -116,7 +173,7 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
                             graph.hnsw_m.level_m(l),
                             links_iter,
                             &link_vectors,
-                            &mut links_buf,
+                            links_buf,
                         )?;
                         Ok(Some((l, best)))
                     }
@@ -130,7 +187,7 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
                             member_limit,
                             links_iter,
                             &link_vectors,
-                            &mut links_buf,
+                            links_buf,
                         )?;
                         level0_ready = Some((g, base_score, neighbors));
                         Ok(None)
@@ -151,35 +208,77 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
                 current = best;
                 generation += 1;
                 best_at.iter_mut().for_each(|b| *b = None);
-                schedule_all(&mut stream, generation, current.idx, level)?;
+                schedule_all(stream, generation, current.idx, level)?;
             }
             _ => level -= 1,
         }
     }
 
-    // ---- Level 0: streaming beam search --------------------------------
+    let prefetched = match level0_ready {
+        Some((g, base_score, neighbors)) if g == generation => Prefetched::Arrived {
+            base_score,
+            neighbors,
+        },
+        Some(_) | None => Prefetched::InFlight { generation },
+    };
+    Ok((current, prefetched))
+}
+
+/// Streaming beam search on level 0 from `entries`.
+///
+/// `prefetched`: the level-0 entry of this point (one of `entries`) was
+/// already requested by the descent, so it is not scheduled again.
+#[allow(clippy::too_many_arguments)]
+async fn search_level0<S: UniversalRead, St: EntryStream<Req>>(
+    graph: &GraphLayersBatched<S>,
+    top: usize,
+    ef: usize,
+    scorers: GraphWithVectorsScorers<'_>,
+    entries: &[ScoredPointOffset],
+    prefetched: Option<(PointOffsetType, Prefetched)>,
+    window: usize,
+    is_stopped: &AtomicBool,
+    stream: &mut St,
+    links_buf: &mut Vec<Link>,
+) -> OperationResult<Vec<ScoredPointOffset>> {
+    let links_scorer = scorers.links_bytes;
+    let base_scorer = scorers.base;
+    let member_limit = match graph.hnsw_m.level_m(0) {
+        0 => usize::MAX,
+        m => m,
+    };
+
     trace::mark!("stream level0 begin (window={window})");
-    let final_generation = generation;
     let mut visited_list = graph.visited_pool.get(graph.num_points());
-    let mut links_ctx = SearchContext::with_entries(ef, &[current], &mut visited_list);
+    let mut links_ctx = SearchContext::with_entries(ef, entries, &mut visited_list);
     let mut base_ctx = SearchContext::new(ef);
-    // The level-0 entry of `current` is already in flight (or arrived).
-    let popped = links_ctx.candidates.pop();
-    debug_assert_eq!(popped.map(|p| p.idx), Some(current.idx));
-    let mut useful_in_flight = 1usize;
-    if let Some((g, base_score, neighbors)) = level0_ready.take()
-        && g == final_generation
-    {
-        base_ctx.process_candidate(ScoredPointOffset {
-            idx: current.idx,
-            score: base_score,
-        });
-        for n in neighbors {
-            if !visited_list.check_and_update_visited(n.idx) {
-                links_ctx.process_candidate(n);
+
+    let mut useful_in_flight = 0usize;
+    // Generation of the descent read that is still useful on level 0.
+    let mut prefetched_generation = None;
+    if let Some((point, prefetched)) = prefetched {
+        let popped = links_ctx.candidates.pop();
+        debug_assert_eq!(popped.map(|p| p.idx), Some(point));
+        match prefetched {
+            Prefetched::InFlight { generation } => {
+                useful_in_flight = 1;
+                prefetched_generation = Some(generation);
+            }
+            Prefetched::Arrived {
+                base_score,
+                neighbors,
+            } => {
+                base_ctx.process_candidate(ScoredPointOffset {
+                    idx: point,
+                    score: base_score,
+                });
+                for n in neighbors {
+                    if !visited_list.check_and_update_visited(n.idx) {
+                        links_ctx.process_candidate(n);
+                    }
+                }
             }
         }
-        useful_in_flight = 0;
     }
 
     loop {
@@ -211,7 +310,7 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
                 let is_useful = match req.tag {
                     Tag::Level0 => true,
                     Tag::Entry { generation, level } => {
-                        generation == final_generation && level == 0
+                        Some(generation) == prefetched_generation && level == 0
                     }
                 };
                 if !is_useful {
@@ -228,7 +327,7 @@ pub(super) async fn search_core<S: UniversalRead, St: EntryStream<Req>>(
                     &mut visited_list,
                     &mut links_ctx,
                     &mut base_ctx,
-                    &mut links_buf,
+                    links_buf,
                 )?;
                 Ok(true)
             })
