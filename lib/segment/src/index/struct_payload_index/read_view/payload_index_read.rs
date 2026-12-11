@@ -320,7 +320,7 @@ where
             .primary_clauses
             .iter()
             // Read lazily: the listing stops after `max_points + 1` candidates
-            .map(|clause| self.query_field(clause, Some(max_points.saturating_add(1))))
+            .map(|clause| self.query_field(&clause.condition, Some(max_points.saturating_add(1))))
             .collect::<OperationResult<_>>()?;
         let Some(primary_iterators) = primary_iterators else {
             return Ok(None);
