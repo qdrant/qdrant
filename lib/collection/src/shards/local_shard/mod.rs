@@ -476,10 +476,16 @@ impl LocalShard {
                     // registered once this segment has joined the holder, below.
                     // Skipped when loading a mirror of another writer's segment files, such as a
                     // recovered partial snapshot, which must not diverge from the writer's.
-                    let recovered = segment::pending_changes::recover_pending_changes(
-                        &mut segment,
-                        persisted_proxy_changes,
-                    )?;
+                    // Don't build a payload index that the collection no longer has, for the
+                    // same reason as in WAL replay, see `load_from_wal`.
+                    let recovered =
+                        segment::pending_changes::recover_pending_changes_with_index_filter(
+                            &mut segment,
+                            persisted_proxy_changes,
+                            |field_name| {
+                                payload_index_schema.read().schema.contains_key(field_name)
+                            },
+                        )?;
 
                     if rebuild_payload_index {
                         segment.update_all_field_indices(
@@ -911,6 +917,27 @@ impl LocalShard {
             })?;
             if let Some(clock_tag) = update.clock_tag {
                 newest_clocks.advance_clock(clock_tag);
+            }
+
+            // Don't build a payload index that the collection no longer has. Its `CreateIndex`
+            // stays in the WAL until the segments are flushed past it, while dropping the index
+            // in recovery mode only removes it from the collection's payload index schema (the
+            // shard is a dummy there). Replaying it would build the index again, and if that
+            // build does not fit in memory, the node dies on every start.
+            if let Some(field_name) = update.operation.created_field_index()
+                && !self
+                    .payload_index_schema
+                    .read()
+                    .schema
+                    .contains_key(field_name)
+            {
+                log::warn!(
+                    "Recovering shard {}: skipped WAL operation {op_num}: \
+                     payload index on {field_name} is not in the collection schema",
+                    self.path.display(),
+                );
+                bar.inc(1);
+                continue;
             }
 
             // A historical `CreateVectorName` makes its name valid for every operation that

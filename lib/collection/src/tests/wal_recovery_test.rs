@@ -11,11 +11,11 @@ use segment::types::{
     Distance, MultiVectorConfig, PayloadFieldSchema, PayloadSchemaType, PointIdType, RawPayload,
     WithPayload, WithVector,
 };
-use shard::operations::CollectionUpdateOperations;
 use shard::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, PointStructRawPersisted,
     VectorPersisted, VectorStructPersisted,
 };
+use shard::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use shard::segment_holder::FlushMode;
 use shard::wal::{SerdeWal, WalRawRecord};
 use sparse::common::sparse_vector::SparseVector;
@@ -1991,4 +1991,255 @@ async fn test_proxy_pending_changes_crash_recovery() {
 
     // Recovery replayed and removed the pending changes logs
     assert!(!has_pending_changes_log(&segments_path));
+}
+
+/// Load a shard whose WAL ends with a `CreateIndex` on `location` that was never applied, as
+/// after a node died while building that index. Building indexes from the payload index schema
+/// on segment load is off, so only WAL replay can create the index.
+///
+/// Returns whether the shard has the index after the load.
+async fn has_index_after_replaying_unapplied_create_index(field_in_schema: bool) -> bool {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+
+    let config = create_collection_config();
+
+    let collection_name = "test".to_string();
+
+    let update_runtime = Handle::current();
+    let current_runtime: AdaptiveSearchHandle = AdaptiveSearchHandle::current_for_tests();
+
+    let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+    let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+    let payload_index_schema =
+        Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+    let shard = LocalShard::build(
+        0,
+        collection_name.clone(),
+        collection_dir.path(),
+        Arc::new(RwLock::new(config.clone())),
+        Arc::new(Default::default()),
+        payload_index_schema.clone(),
+        update_runtime.clone(),
+        current_runtime.clone(),
+        ResourceBudget::default(),
+        config.optimizer_config.clone(),
+    )
+    .await
+    .unwrap();
+
+    shard
+        .update(upsert_operation().into(), WaitUntil::Visible, None)
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    shard.stop_gracefully().await;
+
+    // Write the `CreateIndex` to the WAL without applying it
+    {
+        let wal_path = LocalShard::wal_path(collection_dir.path());
+        let mut wal: SerdeWal<OperationWithClockTag> =
+            SerdeWal::new(&wal_path, (&config.wal_config).into()).unwrap();
+        let operation = OperationWithClockTag::from(create_payload_index_operation());
+        wal.write(&WalRawRecord::new(&operation).unwrap()).unwrap();
+    }
+
+    if field_in_schema {
+        payload_index_schema
+            .write(|schema| {
+                schema.schema.insert(
+                    "location".parse().unwrap(),
+                    PayloadFieldSchema::FieldType(PayloadSchemaType::Geo),
+                );
+            })
+            .unwrap();
+    }
+
+    let shard = LocalShard::load(
+        0,
+        collection_name,
+        collection_dir.path(),
+        Arc::new(RwLock::new(config.clone())),
+        config.optimizer_config.clone(),
+        Arc::new(Default::default()),
+        payload_index_schema,
+        false,
+        PersistedProxyChanges::Replay,
+        update_runtime,
+        current_runtime,
+        ResourceBudget::default(),
+    )
+    .await
+    .unwrap();
+
+    let has_index = shard
+        .info()
+        .await
+        .unwrap()
+        .payload_schema
+        .contains_key(&"location".parse().unwrap());
+
+    shard.stop_gracefully().await;
+
+    has_index
+}
+
+/// A replayed `CreateIndex` for a field in the payload index schema builds the index.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_wal_replay_creates_index_in_schema() {
+    let _scope = ambient::async_test_guard();
+    assert!(
+        has_index_after_replaying_unapplied_create_index(true).await,
+        "replaying a CreateIndex for a field in the schema must build the index",
+    );
+}
+
+/// A replayed `CreateIndex` for a field that is no longer in the payload index schema is
+/// skipped. Dropping an index in recovery mode only removes it from the schema, and building it
+/// again on every start keeps a node that runs out of memory on the build in a crash loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_wal_replay_skips_create_index_not_in_schema() {
+    let _scope = ambient::async_test_guard();
+    assert!(
+        !has_index_after_replaying_unapplied_create_index(false).await,
+        "replaying a CreateIndex for a field not in the schema must not build the index",
+    );
+}
+
+/// Like `test_wal_replay_skips_create_index_not_in_schema`, but the `CreateIndex` lands in the
+/// WAL tail that `load_from_wal` hands to the update worker under `prevent_unoptimized`. The
+/// worker must skip it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_wal_tail_skips_create_index_not_in_schema() {
+    let _scope = ambient::async_test_guard();
+    let _ = env_logger::builder().is_test(true).try_init();
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+
+    let config = create_collection_config_with_prevent_unoptimized();
+
+    let collection_name = "test".to_string();
+
+    let update_runtime = Handle::current();
+    let current_runtime: AdaptiveSearchHandle = AdaptiveSearchHandle::current_for_tests();
+
+    let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+    let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+    let payload_index_schema =
+        Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+    let shared_storage_config = Arc::new(SharedStorageConfig {
+        update_queue_size: 10_000,
+        ..Default::default()
+    });
+
+    // We need WAL length > applied_seq + 65 to trigger the queue loading path
+    let total_ops = 500u64;
+
+    let shard = LocalShard::build(
+        0,
+        collection_name.clone(),
+        collection_dir.path(),
+        Arc::new(RwLock::new(config.clone())),
+        shared_storage_config.clone(),
+        payload_index_schema.clone(),
+        update_runtime.clone(),
+        current_runtime.clone(),
+        ResourceBudget::default(),
+        config.optimizer_config.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Stop flush worker to prevent automatic WAL truncation.
+    shard.stop_flush_worker().await;
+
+    for i in 0..total_ops {
+        let point = PointStructPersisted {
+            id: i.into(),
+            vector: VectorStructInternal::from(vec![1.0, 2.0, 3.0, 4.0]).into(),
+            payload: None,
+        };
+        let op = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(vec![point]),
+        ));
+        shard
+            .update(op.into(), WaitUntil::Visible, None)
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+    }
+
+    shard.stop_gracefully().await;
+
+    // Lower applied_seq (as in `test_wal_replay_loads_pending_to_queue`) so the last entries are
+    // deferred to the update queue instead of replayed synchronously.
+    let applied_seq_handler = AppliedSeqHandler::load_or_init(collection_dir.path(), total_ops);
+    let current_applied_seq = applied_seq_handler.op_num().unwrap_or(0);
+    let low_applied_seq = total_ops.saturating_sub(100);
+    if current_applied_seq > low_applied_seq {
+        applied_seq_handler
+            .force_set_and_persist(low_applied_seq)
+            .unwrap();
+    }
+
+    // Write the `CreateIndex` to the end of the WAL without applying it. The field is not in the
+    // payload index schema.
+    {
+        let wal_path = LocalShard::wal_path(collection_dir.path());
+        let mut wal: SerdeWal<OperationWithClockTag> =
+            SerdeWal::new(&wal_path, (&config.wal_config).into()).unwrap();
+        let operation = OperationWithClockTag::from(create_payload_index_operation());
+        wal.write(&WalRawRecord::new(&operation).unwrap()).unwrap();
+    }
+
+    let shard = LocalShard::load(
+        0,
+        collection_name,
+        collection_dir.path(),
+        Arc::new(RwLock::new(config.clone())),
+        config.optimizer_config.clone(),
+        shared_storage_config,
+        payload_index_schema,
+        false,
+        PersistedProxyChanges::Replay,
+        update_runtime.clone(),
+        current_runtime.clone(),
+        ResourceBudget::default(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        shard.local_update_queue_info().await.length > 0,
+        "update queue should have pending operations after WAL replay",
+    );
+
+    let timeout = std::time::Duration::from_secs(2);
+    let start = std::time::Instant::now();
+    let poll_interval = std::time::Duration::from_millis(10);
+
+    while shard.local_update_queue_info().await.length > 0 {
+        assert!(
+            start.elapsed() <= timeout,
+            "Timeout waiting for update queue to empty"
+        );
+        tokio::time::sleep(poll_interval).await;
+    }
+
+    // Channel length reaching zero only means the last operation was received,
+    // not that it finished applying; wait for the worker to go idle.
+    shard.plunge_async().await.unwrap().await.unwrap();
+
+    let info = shard.info().await.unwrap();
+    assert_eq!(info.points_count.unwrap_or(0), total_ops as usize);
+    assert!(
+        !info
+            .payload_schema
+            .contains_key(&"location".parse().unwrap()),
+        "the update worker must not build an index for a field not in the schema",
+    );
+
+    shard.stop_gracefully().await;
 }

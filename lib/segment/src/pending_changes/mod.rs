@@ -465,6 +465,21 @@ pub fn recover_pending_changes(
     segment: &mut Segment,
     persisted_proxy_changes: PersistedProxyChanges,
 ) -> OperationResult<RecoveredPendingChanges> {
+    recover_pending_changes_with_index_filter(segment, persisted_proxy_changes, |_| true)
+}
+
+/// Like [`recover_pending_changes`], but skips creating a payload index on a field for which
+/// `keep_index` returns `false`.
+///
+/// Used to not build a payload index that the collection dropped after the change was logged.
+/// Dropping an index in recovery mode only removes it from the collection's payload index schema,
+/// so replaying the logged change would build it again on every start.
+#[must_use = "should clean up log files after segment flush"]
+pub fn recover_pending_changes_with_index_filter(
+    segment: &mut Segment,
+    persisted_proxy_changes: PersistedProxyChanges,
+    keep_index: impl Fn(&PayloadKeyType) -> bool,
+) -> OperationResult<RecoveredPendingChanges> {
     let log_files = list_pending_changes_log_files(&segment.segment_path);
     if log_files.is_empty() {
         return Ok(RecoveredPendingChanges::default());
@@ -522,6 +537,16 @@ pub fn recover_pending_changes(
     );
     for (_, _, path, changes) in &files {
         for change in changes {
+            if let Some(field_name) = change.created_field_index()
+                && !keep_index(field_name)
+            {
+                log::warn!(
+                    "Skipped pending proxy change from {}: payload index on {field_name} is not \
+                     wanted anymore",
+                    path.display(),
+                );
+                continue;
+            }
             apply_change(segment, change).map_err(|err| {
                 OperationError::service_error(format!(
                     "Failed to replay pending change from {}: {err}",

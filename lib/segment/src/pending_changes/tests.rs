@@ -517,6 +517,51 @@ fn test_recover_pending_changes() {
     assert!(!segment.delete_point(segment_version + 1, 2.into()).unwrap());
 }
 
+/// A logged index creation is skipped if the filter rejects its field, as when the collection
+/// dropped that index after the change was logged. The other changes are still replayed.
+#[test]
+fn test_recover_skips_index_create_rejected_by_filter() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut segment = build_segment(dir.path());
+    let segment_dir = segment.data_path();
+    let segment_version = segment.version();
+
+    let mut pending_changes = PendingChanges::new(&segment_dir, 0).unwrap();
+    pending_changes.register_delete_point(
+        2.into(),
+        ProxyDeletedPoint {
+            local_version: 2,
+            operation_version: segment_version + 1,
+        },
+    );
+    pending_changes.register_index_change(
+        field("color"),
+        ProxyIndexChange::Create(keyword_schema(), segment_version + 2),
+    );
+    pending_changes.register_index_change(
+        field("price"),
+        ProxyIndexChange::Create(integer_schema(), segment_version + 3),
+    );
+    pending_changes.flusher(segment_version + 3, None).unwrap()().unwrap();
+    drop(pending_changes);
+
+    let recovered = recover_pending_changes_with_index_filter(
+        &mut segment,
+        PersistedProxyChanges::Replay,
+        |field_name| *field_name != field("color"),
+    )
+    .unwrap();
+
+    assert!(!segment.has_point(2.into(), DeferredBehavior::VisibleOnly));
+    let indexed_fields = segment.get_indexed_fields();
+    assert!(!indexed_fields.contains_key(&field("color")));
+    assert!(indexed_fields.contains_key(&field("price")));
+    assert_eq!(
+        list_pending_changes_log_files(&segment_dir),
+        recovered.log_files,
+    );
+}
+
 #[test]
 fn test_recover_ignore_leaves_log_untouched() {
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
