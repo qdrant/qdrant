@@ -19,6 +19,9 @@
 //! - [`GraphLayersWithVectors::search_on_level_with_vectors`]
 //!   Like `search_on_level`, but for graphs with [inline storage].
 //!
+//! - [`GraphLayersWithVectors::search_on_level_acorn_with_vectors`]
+//!   Like `search_on_level_acorn`, but for graphs with [inline storage].
+//!
 //! - [`GraphLayersWithVectors::search_entry_on_level_with_vectors`]
 //!   Like `search_entry_on_level`, but for graphs with [inline storage].
 //!
@@ -180,6 +183,7 @@ impl GraphLayers {
         &self,
         top: usize,
         ef: usize,
+        algorithm: SearchAlgorithm,
         scorers: GraphWithVectorsScorers,
         entry: &SearchEntry,
         is_stopped: &AtomicBool,
@@ -195,14 +199,25 @@ impl GraphLayers {
             )?],
             SearchEntry::Seeds(seeds) => seeds,
         };
-        let nearest = self.search_on_level_with_vectors(
-            level_entries,
-            0,
-            max(top, ef),
-            scorers.links_bytes,
-            scorers.base,
-            is_stopped,
-        )?;
+        let ef = max(top, ef);
+        let nearest = match algorithm {
+            SearchAlgorithm::Hnsw => self.search_on_level_with_vectors(
+                level_entries,
+                0,
+                ef,
+                scorers.links_bytes,
+                scorers.base,
+                is_stopped,
+            ),
+            SearchAlgorithm::Acorn => self.search_on_level_acorn_with_vectors(
+                level_entries,
+                0,
+                ef,
+                scorers.links_bytes,
+                scorers.base,
+                is_stopped,
+            ),
+        }?;
         Ok(nearest.into_iter_sorted().take(top).collect_vec())
     }
 
