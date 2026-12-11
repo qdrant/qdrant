@@ -11,7 +11,8 @@ use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
 use crate::payload_storage::PayloadStorageRead;
-use crate::segment::read_view::SegmentReadView;
+use crate::segment::read_view::stream_fallback::collect_filtered_stream;
+use crate::segment::read_view::{FilteredReadPlan, SegmentReadView, StreamFallback, StreamRead};
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{Filter, PointIdType};
 
@@ -71,27 +72,54 @@ where
             .collect()
     }
 
+    /// Like [`Self::filtered_read_by_random_stream`], but abandons the stream when `fallback`
+    /// says the index has become cheaper, see [`StreamFallback`].
+    pub fn filtered_read_by_random_stream_with_fallback(
+        &self,
+        limit: usize,
+        condition: &Filter,
+        fallback: Option<&StreamFallback>,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<StreamRead> {
+        let filter_context = self.payload_index.filter_context(condition)?;
+        let points = self
+            .id_tracker
+            .point_mappings()
+            .iter_random_visible()
+            .stop_if(is_stopped);
+        collect_filtered_stream(
+            points,
+            Some(limit),
+            |internal_id| filter_context.check(internal_id),
+            fallback,
+        )
+    }
+
     pub fn read_random_filtered(
         &self,
         limit: usize,
         filter: Option<&Filter>,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<PointIdType>> {
-        match filter {
-            None => Ok(self.read_by_random_id(limit)),
-            Some(condition) => {
-                let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-                if self.should_pre_filter(condition, &cardinality_estimation, Some(limit)) {
-                    self.filtered_read_by_index_shuffled(
-                        limit,
-                        condition,
-                        &cardinality_estimation,
-                        is_stopped,
-                    )
-                } else {
-                    self.filtered_read_by_random_stream(limit, condition, is_stopped)
+        let Some(condition) = filter else {
+            return Ok(self.read_by_random_id(limit));
+        };
+        let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
+        match self.plan_filtered_read(condition, &cardinality_estimation, Some(limit)) {
+            FilteredReadPlan::Index => {}
+            FilteredReadPlan::Stream { fallback } => {
+                match self.filtered_read_by_random_stream_with_fallback(
+                    limit,
+                    condition,
+                    fallback.as_ref(),
+                    is_stopped,
+                )? {
+                    StreamRead::Complete(points) => return Ok(points),
+                    // The filter is more selective than estimated: read the index instead
+                    StreamRead::Abandoned { checks: _ } => {}
                 }
             }
         }
+        self.filtered_read_by_index_shuffled(limit, condition, &cardinality_estimation, is_stopped)
     }
 }
