@@ -7,8 +7,9 @@ mod tests {
     use common::typelevel::True;
     use quantization::encoded_storage::{TestEncodedStorage, TestEncodedStorageBuilder};
     use quantization::encoded_vectors::{DistanceType, EncodedVectors, VectorParameters};
-    use quantization::encoded_vectors_u8;
+    use quantization::encoded_vectors_binary::{EncodedVectorsBin, Encoding, QueryEncoding};
     use quantization::encoded_vectors_u8::{EncodedVectorsU8, ScalarQuantizationMethod};
+    use quantization::{encoded_vectors_binary, encoded_vectors_u8};
     use tempfile::Builder;
 
     /// Scoring checks that each encoded vector is at least as large as the metadata expects.
@@ -211,5 +212,133 @@ mod tests {
                 "scoring a {len} byte record must panic, expected {quantized_vector_size} bytes",
             );
         }
+    }
+
+    /// Scoring reads `actual_dim` elements of the encoded query, which only holds the padded
+    /// query dimension. Metadata whose dimension is smaller than its `actual_dim` must be
+    /// rejected at load time, even if the storage matches `actual_dim`.
+    #[test]
+    fn load_rejects_actual_dim_not_matching_dim() {
+        let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
+
+        let vectors_count = 4;
+        let vector_dim = 128;
+        let vector_parameters = VectorParameters {
+            dim: vector_dim,
+            deprecated_count: None,
+            distance_type: DistanceType::Dot,
+            invert: false,
+        };
+        let vector_data: Vec<Vec<f32>> = (0..vectors_count)
+            .map(|i| vec![i as f32; vector_dim])
+            .collect();
+
+        let data_path = dir.path().join("data.bin");
+        let meta_path = dir.path().join("quantized.meta.json");
+        let quantized_vector_size =
+            encoded_vectors_u8::get_quantized_vector_size(&vector_parameters);
+        EncodedVectorsU8::encode(
+            vector_data.iter(),
+            std::iter::repeat_n(true, vectors_count),
+            TestEncodedStorageBuilder::new(Some(data_path.as_path()), quantized_vector_size),
+            &vector_parameters,
+            None,
+            ScalarQuantizationMethod::Int8,
+            Some(meta_path.as_path()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let load = || {
+            EncodedVectorsU8::<TestEncodedStorage>::load(
+                &common::universal_io::MmapFs,
+                TestEncodedStorage::from_file(data_path.as_path(), quantized_vector_size).unwrap(),
+                meta_path.as_path(),
+            )
+        };
+        load().unwrap();
+
+        // Shrink the dimension only, so `actual_dim` and the storage still match.
+        let contents = fs_err::read_to_string(&meta_path).unwrap();
+        let mut metadata: serde_json::Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(metadata["actual_dim"].as_u64(), Some(vector_dim as u64));
+        metadata["vector_parameters"]["dim"] = serde_json::Value::from(vector_dim / 2);
+        fs_err::write(&meta_path, serde_json::to_string(&metadata).unwrap()).unwrap();
+
+        match load() {
+            Ok(_) => panic!("metadata with dimension smaller than its actual dim was accepted"),
+            Err(err) => assert!(
+                matches!(&err, common::universal_io::UniversalIoError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData),
+                "unexpected error: {err:?}",
+            ),
+        }
+    }
+
+    /// Scoring reads `actual_dim` elements of the encoded query, so encoding a query with a
+    /// dimension other than the one the vectors were encoded with must panic.
+    #[test]
+    #[should_panic(expected = "query dimension does not match the scalar quantized vectors")]
+    fn scalar_encode_query_rejects_wrong_dimension() {
+        let vector_dim = 128;
+        let vector_parameters = VectorParameters {
+            dim: vector_dim,
+            deprecated_count: None,
+            distance_type: DistanceType::Dot,
+            invert: false,
+        };
+        let vector_data: Vec<Vec<f32>> = (0..2).map(|i| vec![i as f32; vector_dim]).collect();
+
+        let encoded = EncodedVectorsU8::encode(
+            vector_data.iter(),
+            std::iter::repeat_n(true, vector_data.len()),
+            TestEncodedStorageBuilder::new(
+                None,
+                encoded_vectors_u8::get_quantized_vector_size(&vector_parameters),
+            ),
+            &vector_parameters,
+            None,
+            ScalarQuantizationMethod::Int8,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        encoded.encode_query(&vec![0.5; vector_dim / 2]);
+    }
+
+    /// Binary scoring reads the encoded query as far as a stored vector reaches, so encoding a
+    /// query with a dimension other than the one the vectors were encoded with must panic, in
+    /// release builds too.
+    #[test]
+    #[should_panic(expected = "query dimension does not match the binary quantized vectors")]
+    fn binary_encode_query_rejects_wrong_dimension() {
+        let vector_dim = 128;
+        let vector_parameters = VectorParameters {
+            dim: vector_dim,
+            deprecated_count: None,
+            distance_type: DistanceType::Dot,
+            invert: false,
+        };
+        let vector_data: Vec<Vec<f32>> = (0..2).map(|i| vec![i as f32; vector_dim]).collect();
+
+        let encoded = EncodedVectorsBin::<u128, _>::encode(
+            vector_data.iter(),
+            std::iter::repeat_n(true, vector_data.len()),
+            TestEncodedStorageBuilder::new(
+                None,
+                encoded_vectors_binary::get_quantized_vector_size_from_params::<u128>(
+                    vector_dim,
+                    Encoding::OneBit,
+                ),
+            ),
+            &vector_parameters,
+            Encoding::OneBit,
+            QueryEncoding::SameAsStorage,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        encoded.encode_query(&vec![0.5; vector_dim / 2]);
     }
 }

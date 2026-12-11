@@ -614,6 +614,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
                 &vector_storage_path,
                 distance,
                 datatype,
+                vector_config.size,
                 vector_config.multivector_config.as_ref(),
                 on_disk,
                 points_count,

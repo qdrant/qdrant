@@ -23,16 +23,23 @@ use crate::vector_storage::quantized::quantized_storage::QuantizedStorage;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 impl QuantizedVectors {
+    /// Load the quantized vectors of `vector_storage`, whose vectors have `vector_dim` dimensions.
     pub fn load(
         quantization_config: &QuantizationConfig,
         vector_storage: &VectorStorageEnum,
+        vector_dim: usize,
         path: &Path,
         stopped: &AtomicBool,
     ) -> OperationResult<Option<Self>> {
         let config_path = Self::get_config_path(path);
         if config_path.exists() {
             let config: QuantizedVectorsConfig = read_json(&config_path)?;
-            return Ok(Some(Self::load_impl(config, vector_storage, path)?));
+            return Ok(Some(Self::load_impl(
+                config,
+                vector_storage,
+                vector_dim,
+                path,
+            )?));
         }
 
         // If we don't have an appendable quantization feature, do not create a new one.
@@ -68,8 +75,11 @@ impl QuantizedVectors {
     pub fn load_impl(
         config: QuantizedVectorsConfig,
         vector_storage: &VectorStorageEnum,
+        vector_dim: usize,
         path: &Path,
     ) -> OperationResult<Self> {
+        config.validate_dim(vector_dim)?;
+
         let cold_vector_storage = vector_storage.is_cold();
         let quantized_store = match vector_storage.try_multi_vector_config() {
             Some(multivector_config) => Self::load_multi(

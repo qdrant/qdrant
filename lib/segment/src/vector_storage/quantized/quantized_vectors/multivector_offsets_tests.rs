@@ -123,6 +123,7 @@ fn open_read_only(
         path,
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         storage.is_cold(),
         storage.total_vector_count(),
@@ -213,7 +214,7 @@ fn load_validates_multivector_offsets(
     );
 
     // Offsets written by Qdrant itself load, and the storage scores as before
-    let loaded = QuantizedVectors::load(&config, &storage, dir.path(), &stopped)
+    let loaded = QuantizedVectors::load(&config, &storage, DIMS, dir.path(), &stopped)
         .unwrap()
         .unwrap();
     assert!(is_expected_variant(&loaded.storage_impl, method, memory));
@@ -260,7 +261,7 @@ fn load_validates_multivector_offsets(
         fs_err::write(&offsets_path, &original).unwrap();
         corruption.apply(&offsets_path);
 
-        let result = QuantizedVectors::load(&config, &storage, dir.path(), &stopped);
+        let result = QuantizedVectors::load(&config, &storage, DIMS, dir.path(), &stopped);
         let Err(err) = result else {
             panic!("{method:?} {memory:?} loaded offsets corrupted with {corruption:?}");
         };
