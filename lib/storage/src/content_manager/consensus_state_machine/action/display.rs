@@ -170,19 +170,10 @@ impl fmt::Display for Action {
                 TransferKeyDisplay(key),
             ),
 
-            Action::DeleteMigratedPoints { collection, key } => write!(
+            Action::MarkScaleDownReceivers { collection, key } => write!(
                 f,
-                "DeleteMigratedPoints(collection={collection}, {})",
+                "MarkScaleDownReceivers(collection={collection}, {})",
                 ReshardKeyDisplay(key),
-            ),
-
-            Action::ScaleDownCleanupAfterTransfer {
-                collection,
-                transfer,
-            } => write!(
-                f,
-                "ScaleDownCleanupAfterTransfer(collection={collection}, {})",
-                TransferDisplay(transfer),
             ),
 
             Action::RevertHashRing { collection, key } => write!(

@@ -64,8 +64,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             | Action::SetReshardingState { .. }
             | Action::SetReshardingStage { .. }
             | Action::RevertHashRing { .. }
-            | Action::ScaleDownCleanupAfterTransfer { .. }
-            | Action::DeleteMigratedPoints { .. }
+            | Action::MarkScaleDownReceivers { .. }
             | Action::InvalidateCleanLocalShards { .. }
             | Action::SpawnTransferDriver { .. }
             | Action::UnregisterTransfer { .. }

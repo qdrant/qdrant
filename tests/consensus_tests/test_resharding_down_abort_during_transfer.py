@@ -54,9 +54,12 @@ def test_resharding_down_abort_during_transfer(tmp_path: pathlib.Path):
 
     for uri in peer_uris:
         wait_for_collection_shard_transfers_count(uri, COLLECTION, 0)
+    # Both peers clean in the background once the transfer ended
     for peer in (source, target):
-        copies = count_local_points(uri_of[peer], RECEIVER, REMOVED, collection=COLLECTION)
-        assert copies == 0, f"peer {peer} keeps {copies} copies in shard {RECEIVER}"
+        wait_for(
+            lambda: count_local_points(uri_of[peer], RECEIVER, REMOVED, collection=COLLECTION) == 0,
+            wait_for_timeout=60,
+        )
 
     ids = list(range(COPIES))
     assert_http_ok(requests.post(

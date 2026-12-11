@@ -380,9 +380,10 @@ impl Collection {
             }
         }
 
-        // 3. Scale-down: delete points transferred from target shard during resharding
+        // 3. Scale-down: mark the shards that received points from the target shard, the
+        //    background cleaner deletes them
         shard_holder
-            .scale_down_cleanup_points(&resharding_key)
+            .mark_scale_down_receivers(&resharding_key)
             .await?;
 
         // 4. Roll hash ring back

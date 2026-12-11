@@ -17,6 +17,7 @@ use crate::operations::types::CollectionResult;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::remote_shard::RemoteShard;
 use crate::shards::shard::ShardId;
+use crate::shards::shard_holder::cleanup_marker::TransferCleanup;
 use crate::shards::shard_holder::{ShardHolder, SharedShardHolder};
 use crate::shards::{CollectionId, await_consensus_sync};
 
@@ -55,8 +56,23 @@ pub async fn transfer_shard(
         channel_service.clone(),
     );
 
+    // A marked source may still hold stray points, mark the target so it cleans them too.
+    // Resharding transfers move points by the new ring, they carry no stray points.
+    let cleanup = if !transfer_config.is_resharding()
+        && shard_holder
+            .read()
+            .await
+            .is_marked_for_cleanup(local_shard_id)
+    {
+        TransferCleanup::Required
+    } else {
+        TransferCleanup::NotRequired
+    };
+
     // Prepare the remote for receiving the shard, waits for the correct state on the remote
-    remote_shard.initiate_transfer(transfer_config.from).await?;
+    remote_shard
+        .initiate_transfer(transfer_config.from, cleanup)
+        .await?;
 
     match transfer_config.method.unwrap_or(fallback_method) {
         // Transfer shard record in batches

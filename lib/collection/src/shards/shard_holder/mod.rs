@@ -1,3 +1,4 @@
+pub mod cleanup_marker;
 pub mod recovery_guard;
 mod resharding;
 mod routing;
@@ -13,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ahash::AHashMap;
+use cleanup_marker::CleanupMarkers;
 use common::save_on_disk::SaveOnDisk;
 use futures::{StreamExt, stream};
 use segment::json_path::JsonPath;
@@ -49,8 +51,8 @@ pub struct ShardHolder {
     pub(crate) shard_transfers: Arc<SaveOnDisk<HashSet<ShardTransfer>>>,
     pub(crate) shard_transfer_changes: broadcast::Sender<ShardTransferChange>,
     pub(crate) resharding_state: SaveOnDisk<Option<ReshardState>>,
-    /// Replicas to clean again when their incoming transfer ends
-    pending_scale_down_cleanup: parking_lot::Mutex<HashSet<ShardId>>,
+    /// Marker files of local shards the background cleaner must clean
+    pub(crate) cleanup_markers: CleanupMarkers,
     /// Hash rings per shard key
     ///
     /// In case of auto sharding, this only hash a `None` hash ring. In case of custom sharding,
@@ -103,7 +105,7 @@ impl ShardHolder {
             shard_transfers,
             shard_transfer_changes,
             resharding_state,
-            pending_scale_down_cleanup: Default::default(),
+            cleanup_markers: CleanupMarkers::default(),
             rings,
             key_mapping,
             shard_id_to_key_mapping,
@@ -359,7 +361,7 @@ common::impl_send_sync_checked!(ShardHolder {
     shard_transfers,
     shard_transfer_changes,
     resharding_state,
-    pending_scale_down_cleanup,
+    cleanup_markers,
     rings,
     key_mapping,
     shard_id_to_key_mapping,

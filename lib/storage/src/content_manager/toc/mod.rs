@@ -17,6 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use api::rest::models::HardwareUsage;
@@ -28,6 +29,7 @@ use collection::shards::channel_service::ChannelService;
 use collection::shards::replica_set::AbortShardTransfer;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId};
+use collection::shards::shard_holder::cleanup_marker::TransferCleanup;
 use collection::shards::{CollectionId, replica_set};
 use common::ambient::hw::{HwMetric, HwSharedDrain};
 use common::budget::ResourceBudget;
@@ -117,9 +119,32 @@ pub struct TableOfContent {
     shared_indexing: SharedIndexingSwitch,
     /// Collections changed outside consensus since the last state machine resync
     dirty_collections: parking_lot::Mutex<BTreeSet<CollectionId>>,
+    /// Set once this peer caught up with consensus, then every collection runs its scale-down cleaner
+    scale_down_cleaners_started: AtomicBool,
 }
 
 impl TableOfContent {
+    /// Start scale-down cleaners of all collections, now and for collections added later
+    ///
+    /// Call once this peer caught up with consensus, or at once in single node mode.
+    pub async fn start_scale_down_cleaners(&self) {
+        self.scale_down_cleaners_started
+            .store(true, std::sync::atomic::Ordering::Release);
+        for collection in self.collections.read().await.values() {
+            collection.start_scale_down_cleaner();
+        }
+    }
+
+    /// Start the scale-down cleaner of a newly added collection, if cleaners already run
+    pub(crate) fn start_scale_down_cleaner_if_started(&self, collection: &Collection) {
+        if self
+            .scale_down_cleaners_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            collection.start_scale_down_cleaner();
+        }
+    }
+
     /// PeerId does not change during execution so it is ok to copy it here.
     pub fn new(
         storage_config: &StorageConfig,
@@ -311,6 +336,7 @@ impl TableOfContent {
             quota_manager,
             shared_indexing,
             dirty_collections: Default::default(),
+            scale_down_cleaners_started: AtomicBool::new(false),
         })
     }
 
@@ -684,12 +710,13 @@ impl TableOfContent {
         collection_name: String,
         shard_id: ShardId,
         from_peer_id: Option<PeerId>,
+        cleanup: TransferCleanup,
     ) -> Result<(), StorageError> {
         log::info!("Initiating receiving shard {collection_name}:{shard_id}");
 
         self.get_collection_unchecked(&collection_name)
             .await?
-            .initiate_shard_transfer(shard_id, from_peer_id)
+            .initiate_shard_transfer(shard_id, from_peer_id, cleanup)
             .await?;
 
         Ok(())
@@ -1029,4 +1056,5 @@ common::impl_send_sync_checked!(TableOfContent {
     quota_manager,
     shared_indexing,
     dirty_collections,
+    scale_down_cleaners_started,
 });

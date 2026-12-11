@@ -267,8 +267,7 @@ impl ClusterState {
             }
 
             // These actions only affect data or node-local runtime state
-            Action::DeleteMigratedPoints { .. }
-            | Action::ScaleDownCleanupAfterTransfer { .. }
+            Action::MarkScaleDownReceivers { .. }
             | Action::RevertHashRing { .. }
             | Action::StopTransferDriver { .. }
             | Action::RevertProxyShard { .. }
