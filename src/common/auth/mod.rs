@@ -41,10 +41,11 @@ pub struct AuthKeys {
     /// A key allowing Read operations
     read_only: Option<String>,
 
-    /// A JWT parser, based on the read_write key
+    /// A JWT parser, based on `jwt_secret`, or the read_write key if no JWT secret is set
     jwt_parser: Option<JwtParser>,
 
-    /// Alternative JWT parser, based on the alt_read_write key
+    /// Alternative JWT parser, based on `alt_jwt_secret`, or the alt_read_write key if no JWT
+    /// secret is set
     alt_jwt_parser: Option<JwtParser>,
 
     /// Reject JWTs without an `access` claim, instead of giving them manage access
@@ -121,9 +122,10 @@ fn warn_missing_access_claim(subject: Option<&str>) {
 impl AuthKeys {
     fn get_jwt_parser(service_config: &ServiceConfig) -> (Option<JwtParser>, Option<JwtParser>) {
         if service_config.jwt_rbac.unwrap_or_default() {
+            let [(config_key, secret), (alt_config_key, alt_secret)] = service_config.jwt_secrets();
             (
-                Self::new_jwt_parser(service_config.api_key.as_deref(), "api_key"),
-                Self::new_jwt_parser(service_config.alt_api_key.as_deref(), "alt_api_key"),
+                Self::new_jwt_parser(secret, config_key),
+                Self::new_jwt_parser(alt_secret, alt_config_key),
             )
         } else {
             (None, None)
@@ -501,6 +503,11 @@ mod tests {
         jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key).unwrap()
     }
 
+    /// Sign a read-only JWT with `secret`, like a client would.
+    fn sign_ro_jwt(secret: &str) -> String {
+        sign_jwt(json!({ "access": "r" }), secret)
+    }
+
     /// Validate a request that carries `token` as bearer token, and return its access.
     fn validate_bearer(keys: &AuthKeys, token: &str) -> Result<Access, AuthError> {
         let header = format!("Bearer {token}");
@@ -518,6 +525,19 @@ mod tests {
         let mut cfg = config(Some(secret), None, None);
         cfg.jwt_rbac = Some(true);
         cfg.jwt_require_access_claim = require_access;
+        (AuthKeys::try_create(&cfg, toc).unwrap(), dir)
+    }
+
+    /// JWT RBAC keys with API key `key` and the given JWT secrets.
+    fn jwt_secret_keys(
+        jwt_secret: Option<&str>,
+        alt_jwt_secret: Option<&str>,
+    ) -> (AuthKeys, TempDir) {
+        let (toc, dir) = test_toc();
+        let mut cfg = config(Some("key"), None, None);
+        cfg.jwt_rbac = Some(true);
+        cfg.jwt_secret = jwt_secret.map(String::from);
+        cfg.alt_jwt_secret = alt_jwt_secret.map(String::from);
         (AuthKeys::try_create(&cfg, toc).unwrap(), dir)
     }
 
@@ -570,5 +590,50 @@ mod tests {
             validate_bearer(&keys, &token).unwrap(),
             Access::full("Test"),
         );
+    }
+
+    #[test]
+    fn jwt_secret_replaces_api_key_for_jwts() {
+        let (keys, _dir) = jwt_secret_keys(Some("jwt"), None);
+
+        assert_eq!(
+            validate_bearer(&keys, &sign_ro_jwt("jwt")).unwrap(),
+            Access::full_ro("Test"),
+        );
+        assert!(matches!(
+            validate_bearer(&keys, &sign_ro_jwt("key")),
+            Err(AuthError::Forbidden(_)),
+        ));
+
+        // The API key itself still works
+        assert_eq!(validate_bearer(&keys, "key").unwrap(), Access::full("Test"),);
+    }
+
+    #[test]
+    fn alt_jwt_secret_verifies_jwts() {
+        let (keys, _dir) = jwt_secret_keys(Some("jwt"), Some("alt-jwt"));
+        for secret in ["jwt", "alt-jwt"] {
+            assert_eq!(
+                validate_bearer(&keys, &sign_ro_jwt(secret)).unwrap(),
+                Access::full_ro("Test"),
+            );
+        }
+        assert!(validate_bearer(&keys, &sign_ro_jwt("key")).is_err());
+
+        // Only the alternative secret set
+        let (keys, _dir) = jwt_secret_keys(None, Some("alt-jwt"));
+        assert!(validate_bearer(&keys, &sign_ro_jwt("alt-jwt")).is_ok());
+        assert!(validate_bearer(&keys, &sign_ro_jwt("key")).is_err());
+    }
+
+    #[test]
+    fn jwts_are_signed_with_api_key_without_jwt_secret() {
+        for jwt_secret in [None, Some("")] {
+            let (keys, _dir) = jwt_secret_keys(jwt_secret, None);
+            assert_eq!(
+                validate_bearer(&keys, &sign_ro_jwt("key")).unwrap(),
+                Access::full_ro("Test"),
+            );
+        }
     }
 }
