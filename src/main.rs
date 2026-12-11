@@ -146,6 +146,8 @@ struct Args {
 ///
 /// reqwest 0.13 "rustls" feature pulls in aws-lc-rs; we install ring
 /// explicitly to use the same provider as before.
+// TODO: switch to the aws-lc-rs provider; rustls 0.23.48 deprecates ring (no post-quantum key exchange)
+#[expect(deprecated)]
 fn install_default_crypto_provider() {
     rustls::crypto::ring::default_provider()
         .install_default()
