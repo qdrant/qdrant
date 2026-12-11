@@ -148,7 +148,6 @@ tracing-log = { version = "0.2", default-features = false, features = [
     "std",
 ] }
 tracing-tracy = { version = "0.12.0", features = ["ondemand"], optional = true }
-actix-web-extras = "0.1.0"
 
 # Only usable with `--cfg tokio_unstable`, see `src/tracing/mod.rs`
 [target.'cfg(tokio_unstable)'.dependencies]
@@ -206,7 +205,19 @@ private_intra_doc_links = "allow"
 
 [workspace.dependencies]
 actix-web-validator = "7.0.0"
-actix-web = { version = "4.13.0", features = ["rustls-0_23", "actix-tls"] }
+# All default features except `cookies`, which we don't use
+actix-web = { version = "4.13.0", default-features = false, features = [
+    "macros",
+    "compress-brotli",
+    "compress-gzip",
+    "compress-zstd",
+    "http2",
+    "unicode",
+    "compat",
+    "ws",
+    "rustls-0_23",
+    "actix-tls",
+] }
 actix-files = "0.7.0"
 ahash = { version = "0.8.12", features = ["serde"] }
 anyhow = "1.0.102"
