@@ -192,6 +192,32 @@ mod tests {
     }
 
     #[test]
+    fn jwt_signed_with_any_read_write_key_is_accepted() {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+
+        let set = ApiKeySet::new(
+            vec![key("a", "secret-a"), key("b", "secret-b")],
+            vec![key("r", "secret-r")],
+            JwtRbac::Enabled,
+        )
+        .unwrap();
+        let token = |secret: &str| {
+            let key = EncodingKey::from_secret(secret.as_bytes()).unwrap();
+            encode(&Header::new(Algorithm::HS256), &serde_json::json!({}), &key).unwrap()
+        };
+        let accepted = |token: &str| {
+            set.jwt_parsers()
+                .iter()
+                .any(|parser| parser.decode(token).is_some_and(|claims| claims.is_ok()))
+        };
+
+        assert!(accepted(&token("secret-a")));
+        assert!(accepted(&token("secret-b")));
+        assert!(!accepted(&token("secret-r")));
+        assert!(!accepted(&token("unknown")));
+    }
+
+    #[test]
     fn debug_does_not_print_key() {
         let debug = format!("{:?}", key("name", "very-secret"));
         assert!(debug.contains("name"));

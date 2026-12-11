@@ -1,0 +1,211 @@
+//! Read API keys from a directory, one key per file, the way Kubernetes and Vault mount
+//! secrets.
+
+use std::io;
+use std::path::Path;
+
+use super::key_set::NamedKey;
+
+/// Files larger than this are not a key.
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+/// The keys read from a directory, and the files that were skipped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirKeys {
+    /// Keys, sorted by name.
+    pub keys: Vec<NamedKey>,
+
+    /// File names that are not a key, with the reason, sorted by name.
+    pub skipped: Vec<(String, &'static str)>,
+}
+
+impl DirKeys {
+    pub fn get(&self, name: &str) -> Option<&NamedKey> {
+        self.keys.iter().find(|key| key.name == name)
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.keys.iter().map(|key| key.name.as_str()).collect()
+    }
+}
+
+/// Read every key in `dir`.
+///
+/// Every file is a key named after the file, with surrounding whitespace trimmed. Hidden files
+/// are ignored, such as the `..data` link Kubernetes swaps to update a secret. Symlinks are
+/// followed.
+///
+/// # Errors
+///
+/// If the directory or a file in it can't be read. A file that is gone by the time it is read
+/// is not an error: it was removed while reading.
+pub fn read_key_dir(dir: &Path) -> io::Result<DirKeys> {
+    let mut keys = Vec::new();
+    let mut skipped = Vec::new();
+
+    for entry in fs_err::read_dir(dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            skipped.push((
+                file_name.to_string_lossy().into_owned(),
+                "file name is not valid UTF-8",
+            ));
+            continue;
+        };
+
+        if name.starts_with('.') {
+            continue;
+        }
+
+        match read_key_file(&entry.path()) {
+            Ok(Ok(value)) => keys.push(NamedKey {
+                name: name.to_string(),
+                value,
+            }),
+            Ok(Err(reason)) => skipped.push((name.to_string(), reason)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    keys.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    skipped.sort_unstable();
+
+    Ok(DirKeys { keys, skipped })
+}
+
+/// The key in a file, or why the file is not a key.
+fn read_key_file(path: &Path) -> io::Result<Result<String, &'static str>> {
+    // Follows symlinks: Kubernetes links every key into a versioned directory
+    let metadata = fs_err::metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(Err("not a file"));
+    }
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Ok(Err("larger than 64 KiB"));
+    }
+
+    let bytes = fs_err::read(path)?;
+    // The file may have grown since reading its size
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Ok(Err("larger than 64 KiB"));
+    }
+
+    // Must be sent as an HTTP header and gRPC metadata value
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(Err("not printable ASCII"));
+    };
+    let value = text.trim();
+    if value.is_empty() {
+        return Ok(Err("empty"));
+    }
+    if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Ok(Err("not printable ASCII"));
+    }
+
+    Ok(Ok(value.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use fs_err as fs;
+
+    use super::*;
+
+    fn names(keys: &DirKeys) -> Vec<(&str, &str)> {
+        keys.keys
+            .iter()
+            .map(|key| (key.name.as_str(), key.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn reads_one_key_per_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("primary"), "secret-1\n").unwrap();
+        fs::write(dir.path().join("next"), "  secret-2  ").unwrap();
+        fs::write(dir.path().join("with space"), "a b").unwrap();
+
+        let keys = read_key_dir(dir.path()).unwrap();
+        assert_eq!(
+            names(&keys),
+            [
+                ("next", "secret-2"),
+                ("primary", "secret-1"),
+                ("with space", "a b"),
+            ],
+        );
+        assert!(keys.skipped.is_empty());
+        assert_eq!(keys.get("primary").unwrap().value, "secret-1");
+        assert!(keys.get("missing").is_none());
+    }
+
+    #[test]
+    fn skips_files_that_are_not_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".hidden"), "secret").unwrap();
+        fs::write(dir.path().join("empty"), " \n").unwrap();
+        fs::write(dir.path().join("newline"), "a\nb").unwrap();
+        fs::write(dir.path().join("unicode"), "sécret").unwrap();
+        fs::write(dir.path().join("binary"), [0xff, 0xfe]).unwrap();
+        fs::write(
+            dir.path().join("large"),
+            vec![b'a'; MAX_KEY_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("subdir")).unwrap();
+        fs::write(dir.path().join("key"), "secret").unwrap();
+
+        let keys = read_key_dir(dir.path()).unwrap();
+        assert_eq!(names(&keys), [("key", "secret")]);
+        assert_eq!(
+            keys.skipped,
+            [
+                ("binary".to_string(), "not printable ASCII"),
+                ("empty".to_string(), "empty"),
+                ("large".to_string(), "larger than 64 KiB"),
+                ("newline".to_string(), "not printable ASCII"),
+                ("subdir".to_string(), "not a file"),
+                ("unicode".to_string(), "not printable ASCII"),
+            ],
+        );
+    }
+
+    #[test]
+    fn empty_dir_has_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_key_dir(dir.path()).unwrap(), DirKeys::default());
+    }
+
+    #[test]
+    fn missing_dir_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_key_dir(&dir.path().join("missing")).is_err());
+    }
+
+    /// Kubernetes mounts a secret as links to a versioned directory, through `..data`.
+    #[cfg(unix)]
+    #[test]
+    fn reads_kubernetes_secret_layout() {
+        use fs_err::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("..2026_12_10_12_00_00.000000000");
+        fs::create_dir(&version).unwrap();
+        fs::write(version.join("primary"), "secret-1").unwrap();
+        fs::write(version.join("previous"), "secret-0").unwrap();
+        symlink("..2026_12_10_12_00_00.000000000", dir.path().join("..data")).unwrap();
+        symlink("..data/primary", dir.path().join("primary")).unwrap();
+        symlink("..data/previous", dir.path().join("previous")).unwrap();
+        // A key removed from the secret, whose link is not cleaned up yet
+        symlink("..data/removed", dir.path().join("removed")).unwrap();
+
+        let keys = read_key_dir(dir.path()).unwrap();
+        assert_eq!(
+            names(&keys),
+            [("previous", "secret-0"), ("primary", "secret-1")],
+        );
+        assert!(keys.skipped.is_empty());
+    }
+}
