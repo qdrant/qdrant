@@ -113,16 +113,71 @@ fn partial_prefill_completes_a_kept_mirror() {
     }
 }
 
-/// A live-reload opens a fresh handle while the old one still serves.
+/// An upgrade opens a second handle of the same file while the first still serves.
 #[test]
-fn second_live_instance_gets_its_own_mirror() {
+fn second_live_instance_shares_the_mirror() {
+    let _scope = ambient::test_guard();
+    for path in [OpenPath::Sync, OpenPath::Async] {
+        for populate in [Populate::No, Populate::Blocking] {
+            let mut scn = Scenario::persistent(BLOCK_SIZE * 3);
+            let stable = scn.local_path_base();
+            let original_block = scn.data[..BLOCK_SIZE].to_vec();
+
+            let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+            read_block(&first, 0);
+            scn.rewrite_remote();
+            let second = scn.open_kept(populate, "v1", path);
+            assert_eq!(second.local_path, stable, "{path:?} {populate:?}");
+            assert_eq!(read_block(&second, 0), original_block);
+
+            let fetched_by_second = read_block(&second, 1);
+            scn.rewrite_remote();
+            assert_eq!(read_block(&first, 1), fetched_by_second);
+
+            drop(first);
+            assert!(stable.exists());
+            assert!(!meta::meta_path(&stable).exists());
+            drop(second);
+            assert!(meta::meta_path(&stable).exists());
+        }
+    }
+}
+
+#[test]
+fn holders_of_different_lengths_share_one_mirror() {
+    let _scope = ambient::test_guard();
+    let mut scn = Scenario::persistent(BLOCK_SIZE * 2);
+    let mut first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    let mut second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    assert_eq!(second.local_path, first.local_path);
+
+    scn.grow_remote(BLOCK_SIZE);
+    drop(
+        second
+            .live_preload(scn.snapshot_file_info::<MmapFile>())
+            .unwrap(),
+    );
+    let grown = scn.grow_remote(BLOCK_SIZE);
+    first.live_reload().unwrap();
+    // `second` applies the shorter length it staged before the last growth.
+    second.live_reload().unwrap();
+    assert_eq!(read_block(&first, 3), grown[3 * BLOCK_SIZE..]);
+
+    // Block 3 lies past `second`'s end on Linux, so three fetched blocks are not all of `second`'s.
+    read_block(&second, 1);
+    read_block(&second, 2);
+    assert_eq!(read_block(&second, 0), grown[..BLOCK_SIZE]);
+}
+
+#[test]
+fn second_live_instance_of_another_etag_gets_its_own_mirror() {
     let _scope = ambient::test_guard();
     let scn = Scenario::persistent(BLOCK_SIZE * 2);
     let stable = scn.local_path_base();
 
     let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     read_block(&first, 0);
-    let second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    let second = scn.open_kept(Populate::No, "v2", OpenPath::Sync);
     assert_eq!(first.local_path, stable);
     assert_ne!(second.local_path, stable);
 
@@ -135,6 +190,23 @@ fn second_live_instance_gets_its_own_mirror() {
     drop(first);
     let third = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     assert_eq!(third.local_path, stable);
+}
+
+#[test]
+fn shared_mirror_is_removed_when_any_holder_saw_the_etag_move() {
+    let _scope = ambient::test_guard();
+    let scn = Scenario::persistent(BLOCK_SIZE * 2);
+    let stable = scn.local_path_base();
+
+    let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    let second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&second, 0);
+    second.set_etag(Some("v2".to_string()));
+    drop(second);
+    drop(first);
+
+    assert!(!stable.exists());
+    assert!(!meta::meta_path(&stable).exists());
 }
 
 #[test]
