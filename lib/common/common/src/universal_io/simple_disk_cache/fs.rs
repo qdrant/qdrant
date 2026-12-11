@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::config::{DiskCacheConfig, MirrorMode};
-use super::file::{DiskCache, KeptMirror, State};
+use super::config::{Claim, DiskCacheConfig, MirrorClaim, MirrorMode};
+use super::file::{DiskCache, State};
 use super::pipeline::REMOTE_READ_ALIGNMENT;
 use super::{DiskCacheRemote, meta, missing_fetch};
 use crate::generic_consts::Sequential;
@@ -126,7 +126,7 @@ impl<R: UniversalRead> DiskCacheFs<R> {
 /// Where an open mirrors its file, and what a previous instance left there.
 pub(super) struct PreparedMirror {
     pub local_path: PathBuf,
-    pub kept: Option<KeptMirror>,
+    pub kept: Option<Arc<MirrorClaim>>,
     /// The blocks of a [`MirrorMode::Persistent`] mirror whose meta matches the
     /// remote's etag and length.
     pub reused: Option<LocalState>,
@@ -140,17 +140,35 @@ impl<R: UniversalRead> DiskCacheFs<R> {
         options: OpenOptions,
     ) -> UioResult<PreparedMirror> {
         let stable_path = self.config.local_path_for(path)?;
-        let claim = match self.config.mirror_mode() {
-            MirrorMode::PerOpen => None,
-            // A second live instance falls back to its own mirror.
-            MirrorMode::Persistent => self.config.claim(stable_path.clone()),
+        let own_mirror = |stable_path| PreparedMirror {
+            local_path: unique_local_path(stable_path),
+            kept: None,
+            reused: None,
         };
-        let Some(claim) = claim else {
-            return Ok(PreparedMirror {
-                local_path: unique_local_path(stable_path),
-                kept: None,
-                reused: None,
-            });
+        let claim = match self.config.mirror_mode() {
+            MirrorMode::PerOpen => Claim::Busy,
+            MirrorMode::Persistent => self
+                .config
+                .claim(stable_path.clone(), extra.known_etag.as_deref()),
+        };
+        let claim = match claim {
+            Claim::New(claim) => claim,
+            Claim::Shared(claim, fetched) => {
+                let attached = match extra.known_len {
+                    Some(len) => LocalState::attach(&stable_path, len, fetched, options)?,
+                    None => None,
+                };
+                return Ok(match attached {
+                    Some(local) => PreparedMirror {
+                        local_path: stable_path,
+                        kept: Some(claim),
+                        reused: Some(local),
+                    },
+                    None => own_mirror(stable_path),
+                });
+            }
+            // A second live instance falls back to its own mirror.
+            Claim::Busy => return Ok(own_mirror(stable_path)),
         };
 
         let meta = match meta::take(&stable_path) {
@@ -160,11 +178,7 @@ impl<R: UniversalRead> DiskCacheFs<R> {
                     "Cannot invalidate the meta of {}: {err}",
                     stable_path.display()
                 );
-                return Ok(PreparedMirror {
-                    local_path: unique_local_path(stable_path),
-                    kept: None,
-                    reused: None,
-                });
+                return Ok(own_mirror(stable_path));
             }
         };
         let reused = match (meta, extra.known_len, &extra.known_etag) {
@@ -176,7 +190,7 @@ impl<R: UniversalRead> DiskCacheFs<R> {
 
         Ok(PreparedMirror {
             local_path: stable_path,
-            kept: Some(KeptMirror::new(claim, extra.known_etag.clone())),
+            kept: Some(claim),
             reused,
         })
     }

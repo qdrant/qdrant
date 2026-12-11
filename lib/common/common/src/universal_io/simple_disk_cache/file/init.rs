@@ -88,6 +88,9 @@ where
             }
         };
 
+        if let Some(kept) = &self.kept {
+            kept.publish(&local.fetched);
+        }
         *state = State::ready(remote, local);
         self.is_ready.store(true, Ordering::Release);
 

@@ -1,10 +1,12 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use fs_err as fs;
 use parking_lot::Mutex;
+use roaring::RoaringBitmap;
 
 use crate::universal_io::{UioResult, UniversalIoError};
 
@@ -22,6 +24,7 @@ pub enum MirrorMode {
     PerOpen,
     /// The mirror stays on disk after drop, and a later open of the same
     /// remote file reuses its blocks if the remote's etag and length still match.
+    /// Live instances opened at the same etag share it, and the last one to drop keeps it.
     /// Nothing bounds the disk use: the caller deletes mirrors it no longer wants.
     /// A second config on the same `local_dir` stays [`MirrorMode::PerOpen`].
     Persistent,
@@ -36,8 +39,8 @@ pub struct DiskCacheConfig {
     remote_dir: PathBuf,
     local_dir: PathBuf,
     mirror_mode: MirrorMode,
-    /// Stable mirror paths held by a live [`DiskCache`](super::DiskCache).
-    claims: Mutex<HashSet<PathBuf>>,
+    /// Stable mirror paths held by live [`DiskCache`](super::DiskCache)s.
+    claims: Mutex<HashMap<PathBuf, Weak<MirrorClaim>>>,
     /// Never unlocked or deleted while held: the OS releases it with the process.
     _dir_lock: Option<fs::File>,
 }
@@ -53,7 +56,7 @@ impl DiskCacheConfig {
             remote_dir: canonicalize_remote(&remote_dir),
             local_dir,
             mirror_mode: MirrorMode::PerOpen,
-            claims: Mutex::new(HashSet::new()),
+            claims: Mutex::new(HashMap::new()),
             _dir_lock: None,
         })
     }
@@ -92,16 +95,34 @@ impl DiskCacheConfig {
         self.mirror_mode
     }
 
-    /// Claim the stable mirror `path` for one live instance; `None` while
-    /// another instance holds it.
-    pub(super) fn claim(self: &Arc<Self>, path: PathBuf) -> Option<MirrorClaim> {
-        if !self.claims.lock().insert(path.clone()) {
-            return None;
+    /// Claim the stable mirror `path` for an open of the remote at `etag`. A live claim
+    /// opened at the same etag is shared once its mirror is materialized.
+    pub(super) fn claim(self: &Arc<Self>, path: PathBuf, etag: Option<&str>) -> Claim {
+        let mut claims = self.claims.lock();
+        if let Some(live) = claims.get(&path) {
+            return match live.upgrade() {
+                Some(live) if etag.is_some() && live.opened_etag.as_deref() == etag => {
+                    match live.fetched.get() {
+                        Some(fetched) => {
+                            let fetched = Arc::clone(fetched);
+                            Claim::Shared(live, fetched)
+                        }
+                        None => Claim::Busy,
+                    }
+                }
+                // Dropping, or opened at another etag.
+                Some(_) | None => Claim::Busy,
+            };
         }
-        Some(MirrorClaim {
+        let claim = Arc::new(MirrorClaim {
             config: Arc::clone(self),
-            path,
-        })
+            path: path.clone(),
+            opened_etag: etag.map(str::to_owned),
+            etag_moved: AtomicBool::new(false),
+            fetched: OnceLock::new(),
+        });
+        claims.insert(path, Arc::downgrade(&claim));
+        Claim::New(claim)
     }
 
     /// Maps a remote path to its local mirror (`<local_dir>/<rel>` + `.partial`);
@@ -121,11 +142,34 @@ impl DiskCacheConfig {
     }
 }
 
-/// Exclusive use of a stable mirror path, released on drop.
+pub(super) enum Claim {
+    New(Arc<MirrorClaim>),
+    /// A live mirror of the same remote version, with its fetched blocks.
+    Shared(Arc<MirrorClaim>, Arc<Mutex<RoaringBitmap>>),
+    /// Held by an instance that cannot share it.
+    Busy,
+}
+
+/// A stable mirror path and the instances sharing it, released when the last one drops.
 #[derive(Debug)]
 pub(super) struct MirrorClaim {
     config: Arc<DiskCacheConfig>,
     path: PathBuf,
+    pub opened_etag: Option<String>,
+    /// Set by any holder that saw the remote change, so the last one removes the mirror.
+    pub etag_moved: AtomicBool,
+    /// The fetched blocks, once the first holder materialized the mirror.
+    fetched: OnceLock<Arc<Mutex<RoaringBitmap>>>,
+}
+
+impl MirrorClaim {
+    pub(super) fn publish(&self, fetched: &Arc<Mutex<RoaringBitmap>>) {
+        let _ = self.fetched.set(Arc::clone(fetched));
+    }
+
+    pub(super) fn mark_etag_moved(&self) {
+        self.etag_moved.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for MirrorClaim {
