@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use prometheus::proto::{Metric, MetricType};
 use segment::common::operation_time_statistics::OperationDurationStatistics;
 
@@ -7,12 +9,13 @@ use crate::common::telemetry_ops::requests_telemetry::{
     GrpcTelemetry, RequestsTelemetry, WebApiTelemetry,
 };
 
-/// Whitelist for REST endpoints in metrics output.
+/// REST endpoints with detailed metrics (timings and non-200 response counts).
 ///
 /// Contains selection of search, recommend, scroll and upsert endpoints.
 ///
 /// This array *must* be sorted.
 const REST_ENDPOINT_WHITELIST: &[&str] = &[
+    "/collections/{collection_name}/facet",
     "/collections/{collection_name}/index",
     "/collections/{collection_name}/index/{field_name}",
     "/collections/{collection_name}/points",
@@ -21,7 +24,6 @@ const REST_ENDPOINT_WHITELIST: &[&str] = &[
     "/collections/{collection_name}/points/delete",
     "/collections/{collection_name}/points/discover",
     "/collections/{collection_name}/points/discover/batch",
-    "/collections/{collection_name}/points/facet",
     "/collections/{collection_name}/points/payload",
     "/collections/{collection_name}/points/payload/clear",
     "/collections/{collection_name}/points/payload/delete",
@@ -95,56 +97,19 @@ impl MetricsProvider for WebApiTelemetry {
         // Mode decision: when `per_collection_responses` is populated (i.e. per_collection
         // was requested via query parameter), we render per-collection metrics with a
         // `collection` label and skip global ones.
+        let mut builder = OperationDurationMetricsBuilder::default();
         if self.per_collection_responses.is_empty() {
-            // Global mode: render global metrics as before
-            let mut builder = OperationDurationMetricsBuilder::default();
-            for (endpoint, responses) in &self.responses {
-                let Some((method, endpoint)) = endpoint.split_once(' ') else {
-                    continue;
-                };
-                if REST_ENDPOINT_WHITELIST.binary_search(&endpoint).is_err() {
-                    continue;
-                }
-                for (status, stats) in responses {
-                    builder.add(
-                        stats,
-                        &[
-                            ("method", method),
-                            ("endpoint", endpoint),
-                            ("status", &status.to_string()),
-                        ],
-                        *status == REST_TIMINGS_FOR_STATUS,
-                    );
-                }
+            for (key, responses) in &self.responses {
+                builder.add_rest_endpoint(key, responses, None);
             }
-            builder.build(prefix, "rest", metrics);
         } else {
-            // Per-collection mode: render per-collection metrics with `collection` label
-            let mut builder = OperationDurationMetricsBuilder::default();
             for (collection, methods) in &self.per_collection_responses {
-                for (endpoint, responses) in methods {
-                    let Some((method, endpoint)) = endpoint.split_once(' ') else {
-                        continue;
-                    };
-                    if REST_ENDPOINT_WHITELIST.binary_search(&endpoint).is_err() {
-                        continue;
-                    }
-                    for (status, stats) in responses {
-                        builder.add(
-                            stats,
-                            &[
-                                ("method", method),
-                                ("endpoint", endpoint),
-                                ("status", &status.to_string()),
-                                ("collection", collection),
-                            ],
-                            *status == REST_TIMINGS_FOR_STATUS,
-                        );
-                    }
+                for (key, responses) in methods {
+                    builder.add_rest_endpoint(key, responses, Some(collection));
                 }
             }
-            builder.build(prefix, "rest", metrics);
         }
+        builder.build(prefix, "rest", metrics);
     }
 }
 
@@ -214,6 +179,38 @@ struct OperationDurationMetricsBuilder {
 }
 
 impl OperationDurationMetricsBuilder {
+    fn add_rest_endpoint(
+        &mut self,
+        key: &str,
+        responses: &HashMap<u16, OperationDurationStatistics>,
+        collection: Option<&str>,
+    ) {
+        let Some((method, endpoint)) = key.split_once(' ') else {
+            return;
+        };
+        // Actix records "unknown" when no route template matched.
+        if endpoint == "unknown" {
+            return;
+        }
+        let detailed = REST_ENDPOINT_WHITELIST.binary_search(&endpoint).is_ok();
+        for (&status, stats) in responses {
+            let ok = status == REST_TIMINGS_FOR_STATUS;
+            if !detailed && !ok {
+                continue;
+            }
+            let status = status.to_string();
+            let mut labels = vec![
+                ("method", method),
+                ("endpoint", endpoint),
+                ("status", status.as_str()),
+            ];
+            if let Some(collection) = collection {
+                labels.push(("collection", collection));
+            }
+            self.add(stats, &labels, detailed && ok);
+        }
+    }
+
     /// Add metrics for the provided statistics.
     /// If `add_timings` is `false`, only the total and fail_total counters will be added.
     pub fn add(
@@ -462,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn test_per_collection_skips_non_whitelisted() {
+    fn test_per_collection_skips_non_whitelisted_errors_and_unmatched_requests() {
         use std::collections::HashMap;
 
         use segment::common::operation_time_statistics::OperationDurationStatistics;
@@ -473,7 +470,7 @@ mod tests {
         let mut methods = HashMap::new();
         let mut status_map = HashMap::new();
         status_map.insert(
-            200u16,
+            404u16,
             OperationDurationStatistics {
                 count: 3,
                 ..Default::default()
@@ -481,6 +478,18 @@ mod tests {
         );
         // This endpoint is NOT in the whitelist
         methods.insert("GET /collections".to_string(), status_map);
+        for key in ["GET unknown", "malformed"] {
+            methods.insert(
+                key.to_string(),
+                HashMap::from([(
+                    200,
+                    OperationDurationStatistics {
+                        count: 1,
+                        ..Default::default()
+                    },
+                )]),
+            );
+        }
         per_collection.insert("col".to_string(), methods);
 
         let telemetry = WebApiTelemetry {
@@ -492,7 +501,7 @@ mod tests {
         telemetry.add_metrics(&mut metrics, None);
         let output = metrics.format_metrics();
 
-        // Non-whitelisted endpoints should not appear
+        // Errors on endpoints without detailed metrics should not appear
         assert!(
             !output.contains("collection=\"col\""),
             "Non-whitelisted endpoint should not appear:\n{output}"
