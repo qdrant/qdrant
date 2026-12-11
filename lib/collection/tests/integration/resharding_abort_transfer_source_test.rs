@@ -18,6 +18,7 @@ use collection::shards::shard::ShardId;
 use collection::shards::shard_trait::WaitUntil;
 use collection::shards::transfer::transfer_tasks_pool::TransferTaskProgress;
 use collection::shards::transfer::{ShardTransfer, ShardTransferMethod};
+use collection::telemetry::ShardCleanStatusTelemetry;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::types::DeferredBehavior;
 use parking_lot::Mutex;
@@ -223,6 +224,14 @@ async fn test_abort_resharding_down_cleans_after_restart() {
     .measured(AmbientContext::new())
     .await;
     assert!(is_marked(&collection, RECEIVER).await);
+    // Cluster manager must not take a marked shard for clean while no cleaner runs
+    assert!(matches!(
+        collection
+            .clean_local_shards_statuses()
+            .await
+            .get(&RECEIVER),
+        Some(ShardCleanStatusTelemetry::Started),
+    ));
 
     collection.start_scale_down_cleaner();
     wait_for_total(&collection, POINTS, QUICK).await;

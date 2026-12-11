@@ -33,7 +33,7 @@ impl Collection {
             }
         };
 
-        let shard_clean_tasks = self.clean_local_shards_statuses();
+        let shard_clean_tasks = self.clean_local_shards_statuses().await;
 
         Ok(CollectionTelemetry {
             id: self.name().to_string(),
