@@ -60,8 +60,6 @@ where
             Populate::PreferBackground | Populate::Blocking => {
                 let remote = self.open_remote(&path, remote_extra.clone())?;
                 let local = if let (Some(local), Some(len)) = (reused, extra.known_len) {
-                    // A reused mirror streams the tail from its first missing block, like a
-                    // fresh one streams the whole file, and keeps the blocks it already has.
                     match local.first_unfetched_byte() {
                         Some(from) => {
                             let ReusedMirror(local) = remote
@@ -167,7 +165,6 @@ where
 /// order, so the mirror is unmapped before its file is removed, as Windows requires.
 struct MirrorWriter(LocalState, TempPath);
 
-/// Fills the blocks a reused mirror lacks from a tail read.
 struct ReusedMirror(LocalState);
 
 impl<R> UniversalReadAsync for DiskCache<R>

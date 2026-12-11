@@ -305,7 +305,6 @@ where
 
                 State::ready(remote, local)
             }
-            // A reused mirror fetches only the blocks it lacks.
             (Some(len), Populate::Blocking | Populate::PreferBackground) if reused.is_some() => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
                 prefill_missing(remote, reused, 0..len, len, &local_path, options)?
