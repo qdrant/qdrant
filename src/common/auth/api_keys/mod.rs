@@ -1,5 +1,12 @@
 //! The API keys of this node: the keys it accepts, and the key it sends to its peers.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used once key directories are configurable")
+)]
+mod dir_loader;
+#[expect(dead_code, reason = "used once key directories are configurable")]
+mod key_dirs;
 mod key_set;
 
 use std::sync::Arc;
