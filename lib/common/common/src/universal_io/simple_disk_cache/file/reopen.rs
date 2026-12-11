@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
 
-use aligned_vec::{AVec, RuntimeAlign};
+use aligned_vec::AVec;
 use futures::FutureExt;
 
 use super::{DiskCache, ScheduledReopen, SharedFetch, State};
@@ -19,7 +19,7 @@ use crate::universal_io::simple_disk_cache::pipeline::REMOTE_READ_ALIGNMENT;
 use crate::universal_io::simple_disk_cache::{
     BLOCK_SIZE, DiskCacheRemote, block_aligned_fetch, to_block_range,
 };
-use crate::universal_io::{ChunkSink, Populate, UioResult, UniversalIoError, UniversalRead};
+use crate::universal_io::{Populate, UioResult, UniversalIoError, UniversalRead};
 
 impl<R> DiskCache<R>
 where
@@ -274,19 +274,22 @@ where
         let future = {
             async move {
                 let fetch = || async {
-                    let collector = new_remote
-                        .read_from_into_async(from, move |total_len| {
-                            let tail_len = (total_len.saturating_sub(from)) as usize;
-                            let mut buffer = AVec::new(REMOTE_READ_ALIGNMENT);
-                            buffer.resize(tail_len, 0);
-                            Ok(TailCollector {
-                                from,
-                                total_len,
-                                buffer,
-                            })
-                        })
+                    let (total_len, buffer) = new_remote
+                        .read_from_into_async(
+                            from,
+                            move |total_len| {
+                                let mut buffer = AVec::new(REMOTE_READ_ALIGNMENT);
+                                buffer.resize(total_len.saturating_sub(from) as usize, 0);
+                                Ok((total_len, buffer))
+                            },
+                            move |(_, buffer), offset, bytes| {
+                                let start = (offset - from) as usize;
+                                buffer[start..start + bytes.len()].copy_from_slice(bytes);
+                                Ok(())
+                            },
+                        )
                         .await?;
-                    Ok((new_remote, collector.total_len, collector.buffer))
+                    Ok((new_remote, total_len, buffer))
                 };
                 let result = fetch().await;
                 let outcome = fetch_outcome(&result);
@@ -312,28 +315,6 @@ fn fetch_outcome<T>(result: &UioResult<T>) -> Result<(), Arc<UniversalIoError>> 
     match result {
         Ok(_) => Ok(()),
         Err(err) => Err(Arc::new(err.duplicate())),
-    }
-}
-
-struct TailCollector {
-    from: u64,
-    total_len: u64,
-    buffer: AVec<u8, RuntimeAlign>,
-}
-
-impl ChunkSink for TailCollector {
-    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
-        let Some(dst_start) = offset.checked_sub(self.from) else {
-            return Ok(());
-        };
-        let dst_start = dst_start as usize;
-        let dst_end = dst_start + bytes.len();
-
-        if dst_end <= self.buffer.len() {
-            self.buffer[dst_start..dst_end].copy_from_slice(bytes);
-        }
-
-        Ok(())
     }
 }
 
