@@ -2,6 +2,11 @@
 resolver = "3"
 members = [ "examples", "qdrant-edge" ]
 
+# This workspace does not inherit patches from the repository root Cargo.toml.
+[patch.crates-io]
+# TODO: drop together with the root patch once https://github.com/composefs/tar-rs/pull/481 is released
+tar = { git = "https://github.com/ttys3/tar-rs", branch = "archive-max-metadata-size" }
+
 # This is a separate workspace, so it does not inherit profiles from the
 # repository root Cargo.toml. Without this override, every example binary
 # statically links qdrant-edge with full debug info (~700 MB per binary),

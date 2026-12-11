@@ -331,7 +331,7 @@ zstd = "0.14"
 
 [patch.crates-io]
 tonic = { git = "https://github.com/qdrant/tonic", branch = "v0.14.6-qdrant" }
-# TODO: drop and bump tar once https://github.com/composefs/tar-rs/pull/481 is released
+# TODO: drop and bump tar once https://github.com/composefs/tar-rs/pull/481 is released, also in lib/edge/publish/Cargo.toml
 tar = { git = "https://github.com/ttys3/tar-rs", branch = "archive-max-metadata-size" }
 
 [[bin]]
