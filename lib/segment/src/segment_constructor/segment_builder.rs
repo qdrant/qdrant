@@ -452,28 +452,12 @@ impl SegmentBuilder {
                 other_vector_storages.iter().map(|s| &**s).collect();
 
             // Points are read in external-id order, which can be a random pattern in case of
-            // appendable segments with UUIDs. Populate storage first, but only if the sources can
-            // stay in the page cache until they are copied: sources larger than memory are evicted
-            // while they are populated, so populating them just reads them twice.
-            // Only dense storages know their size; sparse ones are always populated.
-            let is_dense = self.segment_config.vector_data.contains_key(vector_name);
-            let source_bytes: usize = if is_dense {
-                source_refs
-                    .iter()
-                    .map(|source| source.size_of_available_vectors_in_bytes())
-                    .sum()
-            } else {
-                0
-            };
-            if source_bytes as u64 <= total_memory_bytes() / 2 {
+            // appendable segments with UUIDs. Populate storage first.
+            if populate_fits_in_memory(&self.segment_config, vector_name, &source_refs) {
                 for source in &source_refs {
                     check_process_stopped(stopped)?;
                     source.populate()?;
                 }
-            } else {
-                log::debug!(
-                    "Not populating {source_bytes} bytes of source vectors {vector_name}: more than half of the memory",
-                );
             }
 
             let internal_range = merge_from(
@@ -981,6 +965,11 @@ impl SegmentBuilder {
                     max_threads,
                     stopped,
                 )?;
+                debug_assert!(
+                    vector_info.vector_storage.total_vector_count() == 0
+                        || quantized_vectors.builds_from_codes(0)
+                            == quantization_config.builds_from_codes(),
+                );
 
                 quantized_vectors_map.insert(vector_name.to_owned(), quantized_vectors);
 
@@ -999,36 +988,15 @@ impl SegmentBuilder {
                 );
                 continue;
             }
-            // A storage larger than memory is evicted while it is populated: the readahead
-            // requested by `populate` is dropped before it is used and the populate falls back to
-            // one 4 KiB read at a time, which only costs IO.
-            // Only dense storages know their size; sparse ones are always populated.
-            let is_dense = self.segment_config.vector_data.contains_key(vector_name);
-            let storage_bytes = if is_dense {
-                vector_data
-                    .vector_storage
-                    .size_of_available_vectors_in_bytes()
-            } else {
-                0
-            };
-            if storage_bytes as u64 > total_memory_bytes() / 2 {
-                log::debug!(
-                    "Not populating {storage_bytes} bytes of vector storage {vector_name}: more than half of the memory",
-                );
-                continue;
+            let storage = &vector_data.vector_storage;
+            if populate_fits_in_memory(&self.segment_config, vector_name, &[storage]) {
+                storage.populate()?;
             }
-            vector_data.vector_storage.populate()?;
         }
         Ok(())
     }
 
     /// Whether the HNSW build of `vector_name` never reads its original vectors.
-    ///
-    /// With SQ, BQ or TQ the graph is built from the codes alone: an inserted point's query is encoded
-    /// from its own code (`EncodedVectors::encode_internal_vector`), so the original vectors are not
-    /// read. Populating a cold (on-disk) storage then only costs IO and evicts the page cache, and for a
-    /// large segment the file may not even fit in RAM. PQ cannot encode an internal query, multivectors
-    /// and inline storage read the originals, so those keep the populate.
     fn index_build_reads_only_quantized(&self, vector_name: &VectorNameBuf) -> bool {
         let Some(config) = self.segment_config.vector_data.get(vector_name) else {
             return false;
@@ -1047,13 +1015,35 @@ impl SegmentBuilder {
         if hnsw_config.inline_storage.unwrap_or(false) {
             return false;
         }
-        match &config.quantization_config {
-            Some(QuantizationConfig::Scalar(_))
-            | Some(QuantizationConfig::Binary(_))
-            | Some(QuantizationConfig::Turbo(_)) => true,
-            Some(QuantizationConfig::Product(_)) | None => false,
-        }
+        config
+            .quantization_config
+            .as_ref()
+            .is_some_and(QuantizationConfig::builds_from_codes)
     }
+}
+
+/// 🤖 Whether `storages` of `vector_name` stay in the page cache once populated. Larger ones are
+/// 🤖 evicted while they are populated, which only costs IO.
+fn populate_fits_in_memory(
+    segment_config: &SegmentConfig,
+    vector_name: &VectorNameBuf,
+    storages: &[&VectorStorageEnum],
+) -> bool {
+    // 🤖 sparse storages don't know their size
+    if !segment_config.vector_data.contains_key(vector_name) {
+        return true;
+    }
+    let bytes: usize = storages
+        .iter()
+        .map(|storage| storage.size_of_available_vectors_in_bytes())
+        .sum();
+    let fits = bytes as u64 <= total_memory_bytes() / 2;
+    if !fits {
+        log::debug!(
+            "Not populating {bytes} bytes of vector storage {vector_name}: more than half of the memory",
+        );
+    }
+    fits
 }
 
 fn uuid_hash<I>(hash: &mut u64, ids: I)

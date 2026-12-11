@@ -1274,6 +1274,16 @@ impl QuantizationConfig {
         )
     }
 
+    /// 🤖 Whether an HNSW build scores from the codes alone, without reading original vectors.
+    pub fn builds_from_codes(&self) -> bool {
+        match self {
+            QuantizationConfig::Scalar(_)
+            | QuantizationConfig::Binary(_)
+            | QuantizationConfig::Turbo(_) => true,
+            QuantizationConfig::Product(_) => false,
+        }
+    }
+
     pub fn always_ram(&self) -> bool {
         match self {
             QuantizationConfig::Scalar(s) => s.scalar.always_ram == Some(true),
