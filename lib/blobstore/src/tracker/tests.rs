@@ -37,7 +37,7 @@ impl TestTracker {
 
     pub fn write_pending_and_flush_internal(&mut self) -> Result<Vec<ValuePointer>> {
         let capture = self.capture_pending()?;
-        let res = self.write_pending(&capture)?;
+        let res = self.write_pending(&MmapFs, &capture)?;
         self.storage.flusher()()?;
         Ok(res)
     }
@@ -514,7 +514,7 @@ fn test_overlapping_capture_is_refused() {
     let first = tracker.capture_pending().unwrap();
     assert!(tracker.capture_pending().is_err());
 
-    assert!(tracker.write_pending(&first).unwrap().is_empty());
+    assert!(tracker.write_pending(&MmapFs, &first).unwrap().is_empty());
     assert_eq!(
         tracker.get_raw(0).unwrap(),
         Some(ValuePointer::new(1, 1, 1))
