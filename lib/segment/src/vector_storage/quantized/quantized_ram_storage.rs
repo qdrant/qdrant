@@ -64,6 +64,16 @@ impl QuantizedRamStorage {
         }
 
         let mut vectors = VolatileChunkedVectors::<u8>::new(quantized_vector_size);
+        // Reserve every chunk up front and advise huge pages before the codes are copied in,
+        // so the pages are faulted in as huge pages. `shrink_last_chunk` trims the tail below.
+        vectors
+            .try_reserve_full_chunks(len / quantized_vector_size)
+            .map_err(|err| {
+                OperationError::service_error(format!(
+                    "Failed to reserve RAM for quantized vectors: {err}"
+                ))
+            })?;
+        vectors.advise_huge_pages();
         vectors.extend(&data).map_err(|err| {
             OperationError::service_error(format!(
                 "Failed to load quantized vectors into RAM: {err}"
