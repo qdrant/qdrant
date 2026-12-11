@@ -225,8 +225,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
             ValueVariants::String(keyword) => {
                 let mut estimation = index.match_cardinality(keyword.as_str())?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Integer(_) => None,

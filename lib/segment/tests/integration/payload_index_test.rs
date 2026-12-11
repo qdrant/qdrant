@@ -898,7 +898,7 @@ fn test_root_nested_array_filter_cardinality_estimation() {
         "some value".to_owned().into(),
     );
 
-    match primary_clause {
+    match &primary_clause.condition {
         PrimaryCondition::Condition(field_condition) => {
             assert_eq!(**field_condition, expected_primary_clause);
         }
@@ -967,7 +967,7 @@ fn test_nesting_nested_array_filter_cardinality_estimation() {
         "some value".to_owned().into(),
     );
 
-    match primary_clause {
+    match &primary_clause.condition {
         PrimaryCondition::Condition(field_condition) => {
             assert_eq!(**field_condition, expected_primary_clause);
         }
@@ -1526,7 +1526,7 @@ fn test_any_matcher_cardinality_estimation(test_segments: &TestSegments) -> Resu
     for clause in estimation.primary_clauses.iter() {
         let expected_primary_clause = any_match.clone();
 
-        match clause {
+        match &clause.condition {
             PrimaryCondition::Condition(field_condition) => {
                 ensure!(**field_condition == expected_primary_clause);
             }

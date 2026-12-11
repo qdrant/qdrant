@@ -21,6 +21,7 @@ use crate::index::field_index::{
 };
 use crate::index::query_estimator::estimate_filter;
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
@@ -57,7 +58,11 @@ where
             // A full scan: every point is checked against the filter
             return Ok(self.available_point_count());
         }
-        self.count_primary_candidates(estimation)
+        Ok(self.count_primary_candidates(estimation))
+    }
+
+    fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo> {
+        self.estimate_filter_io(filter, estimation)
     }
 
     fn estimate_nested_cardinality(
@@ -229,49 +234,12 @@ where
             let primary_clause_iterators: OperationResult<Option<Vec<_>>> = query_cardinality
                 .primary_clauses
                 .iter()
-                .map(|clause| self.query_field(clause, first))
+                .map(|clause| self.query_field(&clause.condition, first))
                 .collect();
 
             if let Some(primary_iterators) = primary_clause_iterators? {
-                // Whether the primary clauses yield exactly the points matching the filter, so
-                // that no candidate needs checking against it.
-                //
-                // Primary clauses only come from positive conditions, so they never cover a
-                // `must_not` condition, even one equal to a primary clause. E.g. a proxy segment
-                // reads `HasId` of its deleted points as `must: HasId(ids), must_not: HasId(ids)`.
-                //
-                // With `min_count > 1`, the primary clauses of `min_should` are the smallest
-                // condition of each combination: candidates, not the matching points. E.g.
-                // `min_should: [A, B, A], min_count: 2` makes both A and B primary, but means A.
-                //
-                // The primary clauses come from one group only (`must`, `should` or
-                // `min_should`), but a condition of another group is still primary if it equals
-                // one of them. E.g. `should: [A, B], min_should: [A]` can take `[A, B]` from
-                // `should`, which also makes the `min_should` condition primary, but means A.
-                let positive_groups = [
-                    filter.must.as_deref(),
-                    filter.should.as_deref(),
-                    filter
-                        .min_should
-                        .as_ref()
-                        .map(|min_should| min_should.conditions.as_slice()),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|conditions| !conditions.is_empty())
-                .count();
-                let primary_clauses_match_filter = positive_groups <= 1
-                    && filter
-                        .must_not
-                        .as_ref()
-                        .is_none_or(|conditions| conditions.is_empty())
-                    && filter
-                        .min_should
-                        .as_ref()
-                        .is_none_or(|min_should| min_should.min_count <= 1)
-                    && filter
-                        .iter_conditions()
-                        .all(|condition| query_cardinality.is_primary(condition));
+                let primary_clauses_match_filter =
+                    self.primary_clauses_match_filter(filter, query_cardinality)?;
 
                 // Primary clause iterators come from field indexes and don't go through
                 // the mapping, so deferred filtering must be applied to them explicitly.
@@ -295,7 +263,7 @@ where
                     // conditions themselves are not read up front again.
                     let materialization = MaterializationHint {
                         expected_checks: ExpectedChecks::Batched {
-                            count: self.count_primary_candidates(query_cardinality)?,
+                            count: self.count_primary_candidates(query_cardinality),
                         },
                         primary: Some(query_cardinality),
                     };

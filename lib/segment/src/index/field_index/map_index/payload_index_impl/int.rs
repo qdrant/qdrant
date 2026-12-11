@@ -174,8 +174,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
             ValueVariants::Integer(integer) => {
                 let mut estimation = index.match_cardinality(integer)?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Bool(_) => None,
