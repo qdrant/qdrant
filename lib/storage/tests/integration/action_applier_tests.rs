@@ -210,6 +210,39 @@ fn create_collection_action_starts_scale_down_cleaner() {
     };
 
     handle.block_on(async {
+        // Points of both shards in shard 0, as a scale-down of shard 1 leaves them
+        let ids: Vec<u64> = (0..20).collect();
+        let own = {
+            let holder = collection.shards_holder();
+            let holder = holder.read().await;
+            let ring = holder.hash_ring_router(0).unwrap();
+            ids.iter()
+                .filter(|&&id| ring.is_in_shard(&segment::types::ExtendedPointId::from(id), 0))
+                .count()
+        };
+        assert!(own < ids.len());
+        let operation = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(
+                ids.iter()
+                    .map(|&id| PointStructPersisted {
+                        id: id.into(),
+                        vector: VectorStructPersisted::Single(vec![1.0; 10]),
+                        payload: None,
+                    })
+                    .collect(),
+            ),
+        ));
+        collection
+            .shards_holder()
+            .read()
+            .await
+            .get_shard(0)
+            .unwrap()
+            .update_local(operation.into(), WaitUntil::Visible, None, false)
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
         collection
             .shards_holder()
             .write()
@@ -221,21 +254,31 @@ fn create_collection_action_starts_scale_down_cleaner() {
             .abort_resharding(key, false, Default::default())
             .await
             .unwrap();
-        assert!(
-            collection
-                .shards_holder()
-                .read()
-                .await
-                .is_marked_for_cleanup(0)
-        );
 
         tokio::time::timeout(Duration::from_secs(15), async {
-            while collection
-                .shards_holder()
-                .read()
-                .await
-                .is_marked_for_cleanup(0)
-            {
+            loop {
+                let holder = collection.shards_holder();
+                let holder = holder.read().await;
+                let count = holder
+                    .get_shard(0)
+                    .unwrap()
+                    .count_local(
+                        Arc::new(CountRequestInternal {
+                            filter: None,
+                            exact: true,
+                        }),
+                        None,
+                        DeferredBehavior::WithDeferred,
+                    )
+                    .measured(AmbientContext::new())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .count;
+                if count == own && !holder.is_marked_for_cleanup(0) {
+                    break;
+                }
+                drop(holder);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
