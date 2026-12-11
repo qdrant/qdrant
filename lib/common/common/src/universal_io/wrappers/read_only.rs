@@ -151,6 +151,16 @@ where
     }
 
     #[inline]
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        self.0.read_whole_into(init, write)
+    }
+
+    #[inline]
     fn read_batch<P, T, U, E>(
         &self,
         ranges: impl IntoIterator<Item = (U, ReadRange)>,

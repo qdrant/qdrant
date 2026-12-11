@@ -28,11 +28,7 @@ pub trait UniversalReadAsync: UniversalRead {
     fn populate_range_async(&self, range: Range<u64>)
     -> impl Future<Output = UioResult<()>> + Send;
 
-    /// Read the file from byte `from` to its end into a sink: `init` receives the total length
-    /// of the file as read and returns the sink, then `write` gets the sink and the bytes from
-    /// `from` onwards as `(offset, bytes)` chunks at their absolute file offsets as they
-    /// arrive, each byte exactly once. `from == 0` reads the whole file; `from` at or past the
-    /// end builds the sink and writes nothing. Yields the sink once every byte was written.
+    /// Async [`UniversalRead::read_whole_into`] that skips the bytes before `from`.
     fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,

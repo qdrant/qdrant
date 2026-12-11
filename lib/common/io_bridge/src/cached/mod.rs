@@ -207,6 +207,15 @@ where
         self.cache.read_whole()
     }
 
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        self.cache.read_whole_into(init, write)
+    }
+
     fn len<T>(&self) -> UioResult<u64> {
         self.cache.len::<T>()
     }
