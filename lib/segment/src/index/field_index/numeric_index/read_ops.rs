@@ -23,7 +23,7 @@ pub trait StreamRange<T> {
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_>;
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>;
 }
 
 impl<T: Encodable + Numericable> Range<T> {

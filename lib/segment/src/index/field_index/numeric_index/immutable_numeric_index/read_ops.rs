@@ -90,11 +90,12 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         Ok(self
             .map
             .values_range(start_bound, end_bound)
-            .map(|Point { val, idx, .. }| (val, idx)))
+            .map(|Point { val, idx, .. }| Ok((val, idx))))
     }
 
     /// Cheap `O(log n)` boundary search over the precomputed sorted vector.

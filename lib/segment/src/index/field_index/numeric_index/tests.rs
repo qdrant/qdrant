@@ -33,7 +33,7 @@ fn empty_deleted() -> BitVec {
 }
 
 /// Deletion bitslice with specific points marked as deleted.
-fn deleted_with(points: &[PointOffsetType]) -> BitVec {
+pub(super) fn deleted_with(points: &[PointOffsetType]) -> BitVec {
     let mut v = empty_deleted();
     for &p in points {
         v.set(p as usize, true);
@@ -42,7 +42,7 @@ fn deleted_with(points: &[PointOffsetType]) -> BitVec {
 }
 
 #[derive(Clone, Copy)]
-enum IndexType {
+pub(super) enum IndexType {
     MutableGridstore,
     Mmap,
     RamMmap,
@@ -98,7 +98,7 @@ fn get_index_builder(index_type: IndexType) -> (TempDir, IndexBuilder) {
     (temp_dir, builder)
 }
 
-fn open_index_from_disk(
+pub(super) fn open_index_from_disk(
     temp_dir: &Path,
     index_type: IndexType,
     deleted: &BitSlice,
@@ -116,7 +116,7 @@ fn open_index_from_disk(
     }
 }
 
-fn random_index(
+pub(super) fn random_index(
     num_points: usize,
     values_per_point: usize,
     index_type: IndexType,
