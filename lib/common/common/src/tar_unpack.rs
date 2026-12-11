@@ -86,6 +86,7 @@ fn normalize_permissions(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     let current = metadata.permissions().mode();
     // Check the file system rather than the entry type, tar unpacks some file entries as directory
+    // Owner must be able to delete it, others must not write it, and stricter modes are kept
     let mode = if metadata.is_dir() {
         (current | 0o700) & 0o755
     } else {
