@@ -22,7 +22,10 @@ use ::common::ambient;
 use ::common::budget::{ResourceBudget, get_io_budget};
 use ::common::cpu::get_cpu_budget;
 use ::common::flags::{feature_flags, init_feature_flags};
-use ::common::fs::{FsCheckResult, check_fs_info, check_mmap_functionality};
+use ::common::fs::{
+    FsCheckResult, MMAP_UPDATES_MTIME_CHECK_RESULT, check_fs_info, check_mmap_functionality,
+    check_mmap_updates_mtime,
+};
 use ::common::low_memory::init_low_memory_mode;
 use ::common::memory_usage::set_resident_bytes_reader;
 use ::common::mmap::MULTI_MMAP_SUPPORT_CHECK_RESULT;
@@ -501,6 +504,16 @@ fn main() -> anyhow::Result<()> {
 
     let mmaps_working = check_filesystem_compatibility(&settings.storage.storage_path);
     let _ = MULTI_MMAP_SUPPORT_CHECK_RESULT.set(mmaps_working);
+
+    let mmap_updates_mtime = check_mmap_updates_mtime(&settings.storage.storage_path)
+        .unwrap_or_else(|err| {
+            log::warn!(
+                "Unable to check whether writes through mmap update file modification times for storage path {}: {err}",
+                settings.storage.storage_path.display(),
+            );
+            false
+        });
+    let _ = MMAP_UPDATES_MTIME_CHECK_RESULT.set(mmap_updates_mtime);
 
     // Report feature flags that are enabled for easier debugging
     let flags = feature_flags();

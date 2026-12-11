@@ -211,9 +211,27 @@ impl Segment {
                 self.segment_path.display(),
             );
 
-            let path = strip_prefix(&path, &self.segment_path)?;
-            let _ = file_versions.insert(path.to_path_buf(), version);
+            let relative_path = strip_prefix(&path, &self.segment_path)?;
+
+            // The versions above cover a whole storage. If this file kept its size and
+            // modification time since it was last seen changing, the version it was seen at
+            // bounds its last change too, and may be lower.
+            let observed_version =
+                self.file_observations
+                    .version(relative_path, &path, segment_version);
+            let version = match observed_version {
+                Some(observed) if observed < version.or_segment_version(segment_version) => {
+                    FileVersion::from(observed)
+                }
+                Some(_) | None => version,
+            };
+
+            let _ = file_versions.insert(relative_path.to_path_buf(), version);
         }
+
+        // Forget the files the segment no longer has
+        self.file_observations
+            .retain(|path| file_versions.contains_key(path));
 
         Ok(SegmentManifest {
             segment_id,
