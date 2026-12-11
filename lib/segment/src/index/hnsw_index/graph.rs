@@ -213,15 +213,13 @@ impl<S: UniversalRead> HnswGraph<S> {
                 graph.search(top, ef, algorithm, scorer, &entry, batch_size, is_stopped)
             }
             (HnswGraph::Batched(graph), SearchScorers::WithVectors(scorers)) => {
-                if let SearchEntry::Point(entry_point) = entry
-                    && streaming::is_used_for(S::kind())
-                {
+                if streaming::is_used_for(S::kind()) {
                     return streaming::search_with_vectors(
                         graph,
                         top,
                         ef,
                         *scorers,
-                        entry_point,
+                        &entry,
                         streaming::WINDOW,
                         is_stopped,
                     );

@@ -12,7 +12,9 @@
 //! scored with the inline link vectors, and the best eligible candidate is
 //! scheduled right away. During the upper-level descent, the entries of the
 //! current point at *all* levels below are requested at once, so going down a
-//! level, and starting level 0, costs no extra round trip.
+//! level, and starting level 0, costs no extra round trip. When the search
+//! starts from seeds (filtered points, if no entry point passes the filter),
+//! level 0 starts from all of them at once.
 //!
 //! The algorithm ([`search::search_core`]) is written against
 //! [`EntryStream`], so it does not depend on how the reads are awaited.
@@ -23,8 +25,7 @@
 //! search takes the existing paths unchanged:
 //! - the graph is read through UIO ([`HnswGraph::Batched`]),
 //! - the links have inline vectors ([`SearchScorers::WithVectors`]),
-//! - the backend is network-based ([`is_used_for`]),
-//! - the search starts from a single entry point.
+//! - the backend is network-based ([`is_used_for`]).
 //!
 //! [`GraphLayersBatched::search_with_vectors`]: super::graph_layers_batched::GraphLayersBatched::search_with_vectors
 //! [`HnswGraph::search`]: super::graph::HnswGraph::search
@@ -43,7 +44,7 @@ use common::universal_io::{UniversalKind, UniversalRead};
 pub(super) use entry_stream::{EntryStream, LinksStream};
 
 use super::GraphWithVectorsScorers;
-use super::entry_points::EntryPoint;
+use super::graph_layers::SearchEntry;
 use super::graph_layers_batched::GraphLayersBatched;
 use crate::common::operation_error::OperationResult;
 
@@ -75,13 +76,13 @@ pub(super) fn search_with_vectors<S: UniversalRead>(
     top: usize,
     ef: usize,
     scorers: GraphWithVectorsScorers,
-    entry_point: EntryPoint,
+    entry: &SearchEntry,
     window: usize,
     is_stopped: &AtomicBool,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
     let stream = LinksStream::new(&graph.links)?;
     // Scored after the first reads are scheduled, so it overlaps with them.
-    let entry_score = || scorers.links.raw_scorer().score_point(entry_point.point_id);
+    let entry_score = |point_id| scorers.links.raw_scorer().score_point(point_id);
     // `LinksStream` never yields: its futures are always ready, so a trivial
     // executor is enough. It doesn't enter any async runtime context.
     futures::executor::block_on(search::search_core(
@@ -89,7 +90,7 @@ pub(super) fn search_with_vectors<S: UniversalRead>(
         top,
         ef,
         scorers,
-        entry_point,
+        entry,
         window,
         is_stopped,
         stream,
