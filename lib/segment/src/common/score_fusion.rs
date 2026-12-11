@@ -16,6 +16,12 @@ pub struct ScoreFusion {
     pub weights: Vec<f32>,
     /// Final ordering of the results
     pub order: Order,
+    /// Ordering of the scores in each list, as its query produced them.
+    ///
+    /// A list scored by a distance (Euclid, Manhattan) ranks smaller scores first: its scores
+    /// are negated before they are normalized, so that a better point always gets a larger
+    /// normalized score. Lists without a corresponding order are `LargeBetter`.
+    pub source_orders: Vec<Order>,
 }
 
 impl ScoreFusion {
@@ -33,6 +39,15 @@ impl ScoreFusion {
             norm: Normalization::Distr,
             weights,
             order: Order::LargeBetter,
+            source_orders: vec![],
+        }
+    }
+
+    /// The same params, with the ordering of the scores of each list.
+    pub fn with_source_orders(self, source_orders: Vec<Order>) -> Self {
+        Self {
+            source_orders,
+            ..self
         }
     }
 }
@@ -59,12 +74,24 @@ pub fn score_fusion(
         norm,
         weights,
         order,
+        source_orders,
     } = params;
 
     let weights = weights.into_iter().chain(iter::repeat(1.0));
+    let source_orders = source_orders
+        .into_iter()
+        .chain(iter::repeat(Order::LargeBetter));
 
     all_results
         .into_iter()
+        // make larger scores better in every list
+        .zip(source_orders)
+        .map(|(mut points, source_order)| {
+            if source_order == Order::SmallBetter {
+                points.iter_mut().for_each(|p| p.score = -p.score);
+            }
+            points
+        })
         // normalize
         .map(|points| match norm {
             Normalization::MinMax => min_max_norm(points),
@@ -203,6 +230,31 @@ mod tests {
             diff <= tolerance,
             "{a} is not close to {b}: difference {diff} exceeds tolerance {tolerance}"
         );
+    }
+
+    #[test]
+    fn dbsf_ranks_the_closest_points_of_a_distance_list_first() {
+        // Euclid distances, closest first, as a distance-scored query returns them.
+        let distances = vec![point(1, 0.0), point(2, 1.0), point(4, 2.0), point(3, 5.0)];
+
+        let fused = score_fusion(
+            [distances.clone(), distances.clone()],
+            ScoreFusion::dbsf().with_source_orders(vec![Order::SmallBetter, Order::SmallBetter]),
+        );
+        let ids: Vec<_> = fused.iter().map(|p| p.id).collect();
+        let expected: Vec<PointIdType> = [1, 2, 4, 3].into_iter().map(PointIdType::NumId).collect();
+        assert_eq!(ids, expected);
+
+        // Negating a list before normalizing it mirrors its normalized scores around 0.5.
+        let larger_better = score_fusion([distances.clone()], ScoreFusion::dbsf());
+        let smaller_better = score_fusion(
+            [distances],
+            ScoreFusion::dbsf().with_source_orders(vec![Order::SmallBetter]),
+        );
+        for p in &larger_better {
+            let q = smaller_better.iter().find(|q| q.id == p.id).unwrap();
+            assert_close(p.score + q.score, 1.0);
+        }
     }
 
     proptest! {
