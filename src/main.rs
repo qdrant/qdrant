@@ -619,8 +619,12 @@ fn main() -> anyhow::Result<()> {
         dispatcher_arc = Arc::new(dispatcher);
 
         // Monitoring and telemetry.
-        let telemetry =
-            TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
+        let telemetry = TelemetryCollector::new(
+            settings.clone(),
+            api_keys.clone(),
+            dispatcher_arc.clone(),
+            reporting_id,
+        );
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
 
         telemetry_collector = Arc::new(telemetry);
@@ -706,8 +710,12 @@ fn main() -> anyhow::Result<()> {
         dispatcher_arc = Arc::new(dispatcher);
 
         // Monitoring and telemetry.
-        let telemetry =
-            TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
+        let telemetry = TelemetryCollector::new(
+            settings.clone(),
+            api_keys.clone(),
+            dispatcher_arc.clone(),
+            reporting_id,
+        );
 
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
         telemetry_collector = Arc::new(telemetry);

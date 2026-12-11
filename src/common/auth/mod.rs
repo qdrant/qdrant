@@ -84,7 +84,8 @@ impl AuthKeys {
 
     /// Validate that the specified request is allowed for given keys.
     ///
-    /// Returns `(Access, InferenceToken, AuthType, Option<subject>)`.
+    /// Returns `(Access, InferenceToken, AuthType, Option<subject>)`. The subject is the name of
+    /// the API key, or the `subject` claim of the JWT.
     pub async fn validate_request<'a>(
         &self,
         get_header: impl Fn(&'a str) -> Option<&'a str>,
@@ -98,21 +99,22 @@ impl AuthKeys {
         let claims = {
             let keys = self.keys.current();
 
-            if keys.match_read_write(key).is_some() {
+            // The key name is the subject in the audit log
+            if let Some(name) = keys.match_read_write(key) {
                 return Ok((
                     Access::full("Read-write access by key"),
                     InferenceToken(None),
                     AuthType::ApiKey,
-                    None,
+                    Some(name.to_string()),
                 ));
             }
 
-            if keys.match_read_only(key).is_some() {
+            if let Some(name) = keys.match_read_only(key) {
                 return Ok((
                     Access::full_ro("Read-only access by key"),
                     InferenceToken(None),
                     AuthType::ApiKey,
-                    None,
+                    Some(name.to_string()),
                 ));
             }
 
@@ -351,6 +353,27 @@ mod tests {
                 .is_ok()
         );
         assert!(matches!(auth_type, AuthType::ApiKey));
+    }
+
+    #[test]
+    fn key_name_is_the_audit_subject() {
+        let (toc, _dir) = test_toc();
+        let keys = auth_keys(&config(Some("rw"), Some("alt"), Some("ro")), toc).unwrap();
+        let header = |value: &'static str| move |name: &str| (name == "api-key").then_some(value);
+
+        // API keys are checked without touching storage, so no runtime is needed
+        for (key, name) in [
+            ("rw", "api_key"),
+            ("alt", "alt_api_key"),
+            ("ro", "read_only_api_key"),
+        ] {
+            let (_, _, auth_type, subject) =
+                futures::executor::block_on(keys.validate_request(header(key))).unwrap();
+            assert!(matches!(auth_type, AuthType::ApiKey));
+            assert_eq!(subject.as_deref(), Some(name));
+        }
+
+        assert!(futures::executor::block_on(keys.validate_request(header("unknown"))).is_err());
     }
 
     fn jwt_parser_count(cfg: &Settings) -> usize {

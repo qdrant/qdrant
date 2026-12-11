@@ -12126,6 +12126,17 @@
                 "nullable": true
               }
             ]
+          },
+          "auth": {
+            "description": "API keys of this node, by name. Absent if no API key is configured, or for a token without manage access.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthTelemetry"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -14346,6 +14357,86 @@
           },
           "disk_usage": {
             "type": "boolean",
+            "nullable": true
+          }
+        }
+      },
+      "AuthTelemetry": {
+        "description": "The API keys of this node, by name. Never the keys themselves.",
+        "type": "object",
+        "required": [
+          "peer_key",
+          "read_only_keys",
+          "read_write_keys",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/ApiKeySource"
+          },
+          "read_write_keys": {
+            "description": "Names of the accepted read-write keys.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "read_only_keys": {
+            "description": "Names of the accepted read-only keys.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "peer_key": {
+            "description": "Whether this node has a key to send to its peers.",
+            "type": "boolean"
+          },
+          "last_reload": {
+            "description": "The last time the key directories were read.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KeyReloadTelemetry"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          }
+        }
+      },
+      "ApiKeySource": {
+        "description": "Where the API keys of this node come from.",
+        "oneOf": [
+          {
+            "description": "`service.api_key`, `service.alt_api_key` and `service.read_only_api_key`.",
+            "type": "string",
+            "enum": [
+              "config"
+            ]
+          },
+          {
+            "description": "`service.api_key_dir` and `service.read_only_api_key_dir`, reloaded when they change.",
+            "type": "string",
+            "enum": [
+              "directory"
+            ]
+          }
+        ]
+      },
+      "KeyReloadTelemetry": {
+        "type": "object",
+        "required": [
+          "time"
+        ],
+        "properties": {
+          "time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "description": "Why reading the key directories failed. The keys read before are still used then.",
+            "type": "string",
             "nullable": true
           }
         }

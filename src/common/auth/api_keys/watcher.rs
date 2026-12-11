@@ -118,6 +118,7 @@ impl KeyWatcher {
             Ok(loaded) => loaded,
             Err(err) => {
                 log::error!("Failed to reload API keys, keeping the current keys: {err}");
+                self.store.record_reload(Some(err.to_string()));
                 return;
             }
         };
@@ -127,6 +128,7 @@ impl KeyWatcher {
                 Ok(keys) => keys,
                 Err(err) => {
                     log::error!("Failed to reload API keys, keeping the current keys: {err}");
+                    self.store.record_reload(Some(err));
                     return;
                 }
             };
@@ -150,6 +152,8 @@ impl KeyWatcher {
             loaded.log(&self.dirs, self.jwt_rbac);
             self.loaded = loaded;
         }
+
+        self.store.record_reload(None);
 
         match self.primary_key {
             PrimaryKey::Required if self.loaded.primary().is_none() => {

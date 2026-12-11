@@ -22,7 +22,9 @@ use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 use uuid::Uuid;
 
+use crate::common::auth::api_keys::ApiKeyStore;
 use crate::common::telemetry_ops::app_telemetry::{AppBuildTelemetry, AppBuildTelemetryCollector};
+use crate::common::telemetry_ops::auth_telemetry::AuthTelemetry;
 use crate::common::telemetry_ops::cluster_telemetry::ClusterTelemetry;
 use crate::common::telemetry_ops::collections_telemetry::{
     CollectionTelemetryEnum, CollectionsTelemetry,
@@ -41,6 +43,7 @@ const DEFAULT_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct TelemetryCollector {
     process_id: Uuid,
     settings: Settings,
+    api_keys: Option<ApiKeyStore>,
     dispatcher: Arc<Dispatcher>,
     pub app_telemetry_collector: AppBuildTelemetryCollector,
     pub actix_telemetry_collector: Arc<Mutex<ActixTelemetryCollector>>,
@@ -73,6 +76,10 @@ pub struct TelemetryData {
     #[anonymize(false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) quota: Option<QuotaTelemetry>,
+    /// API keys of this node, by name. Absent if no API key is configured, or for a token
+    /// without manage access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auth: Option<AuthTelemetry>,
 }
 
 impl TelemetryCollector {
@@ -80,10 +87,16 @@ impl TelemetryCollector {
         Uuid::new_v4()
     }
 
-    pub fn new(settings: Settings, dispatcher: Arc<Dispatcher>, id: Uuid) -> Self {
+    pub fn new(
+        settings: Settings,
+        api_keys: Option<ApiKeyStore>,
+        dispatcher: Arc<Dispatcher>,
+        id: Uuid,
+    ) -> Self {
         Self {
             process_id: id,
             settings,
+            api_keys,
             dispatcher,
             app_telemetry_collector: AppBuildTelemetryCollector::new(),
             actix_telemetry_collector: Arc::new(Mutex::new(ActixTelemetryCollector {
@@ -160,6 +173,16 @@ impl TelemetryCollector {
                 }
             });
 
+        let auth_telemetry = self
+            .api_keys
+            .as_ref()
+            .filter(|_| {
+                access
+                    .check_global_access(AccessRequirements::new().manage())
+                    .is_ok()
+            })
+            .map(AuthTelemetry::collect);
+
         Ok(TelemetryData {
             id: self.process_id.to_string(),
             collections: collections_telemetry,
@@ -187,6 +210,7 @@ impl TelemetryCollector {
                 )
             }),
             quota,
+            auth: auth_telemetry,
         })
     }
 }
@@ -230,6 +254,7 @@ impl TryFrom<grpc::PeerTelemetry> for TelemetryData {
             search_pool: None,
             // Not carried by `PeerTelemetry`; each peer reports its own quota.
             quota: None,
+            auth: None,
         })
     }
 }
@@ -248,6 +273,7 @@ impl TryFrom<TelemetryData> for grpc::PeerTelemetry {
             hardware: _,
             search_pool: _,
             quota: _,
+            auth: _,
         } = telemetry_data;
 
         let app = app.map(grpc::AppTelemetry::from);
