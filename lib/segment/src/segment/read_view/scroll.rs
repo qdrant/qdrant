@@ -15,6 +15,9 @@ use crate::index::query_optimization::expected_checks::COLD_SERIAL_TO_BATCHED_CH
 use crate::index::query_optimization::filter_io::FilterIo;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
+use crate::segment::read_view::stream_fallback::{
+    StreamFallback, StreamRead, collect_filtered_stream,
+};
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{Filter, PointIdType};
 
@@ -29,6 +32,23 @@ where
     /// checking each against it, versus getting all filtered points from the index and then
     /// sorting them afterwards. Returns true if the index is cheaper.
     ///
+    /// See [`Self::plan_filtered_read`].
+    pub fn should_pre_filter(
+        &self,
+        filter: &Filter,
+        query_cardinality: &CardinalityEstimation,
+        limit: Option<usize>,
+    ) -> bool {
+        match self.plan_filtered_read(filter, query_cardinality, limit) {
+            FilteredReadPlan::Index => true,
+            FilteredReadPlan::Stream { fallback: _ } => false,
+        }
+    }
+
+    /// Chooses between streaming points and checking each against `filter` until `limit` of
+    /// them match, and getting all filtered points from the index and then sorting them
+    /// afterwards.
+    ///
     /// When the checks read no cold field index, both costs are counted in checks of one
     /// point, which cost about the same on either path: the expected number of points the
     /// stream advances through until `limit` of them match, against the filter's `max`
@@ -38,31 +58,51 @@ where
     /// [`FilterIo`]: the stream checks points one at a time, each waiting for the round trips
     /// of every cold index it reads, while the index path reads posting lists sequentially and
     /// checks its candidates in batches, whose reads overlap.
-    pub fn should_pre_filter(
+    ///
+    /// A stream with a `limit` carries the same costs as a [`StreamFallback`], to switch to the
+    /// index if the filter turns out more selective than estimated.
+    pub fn plan_filtered_read(
         &self,
         filter: &Filter,
         query_cardinality: &CardinalityEstimation,
         limit: Option<usize>,
-    ) -> bool {
+    ) -> FilteredReadPlan {
         // ToDo: Add telemetry for this heuristics
 
         // Calculate expected number of condition checks required for
         // this scroll request with stream strategy.
-        let available_points = self.id_tracker.available_point_count() + 1 /* + 1 for division-by-zero */;
+        let stream_len = self.id_tracker.available_point_count();
+        let available_points = stream_len + 1 /* + 1 for division-by-zero */;
         // Expected number of successful checks per point
         let check_probability =
             (query_cardinality.exp as f64 + 1.0/* protect from zero */) / available_points as f64;
         let exp_stream_checks =
             (limit.unwrap_or(available_points) as f64 / check_probability) as usize;
 
-        match self.payload_index.filter_io(filter, query_cardinality) {
-            Some(filter_io) => cold_index_is_cheaper(&filter_io, exp_stream_checks),
-            None => {
+        let ReadCosts {
+            check_cost,
+            index_cost,
+        } = match self.payload_index.filter_io(filter, query_cardinality) {
+            Some(filter_io) => ReadCosts::cold(&filter_io),
+            None => ReadCosts {
+                check_cost: 1,
                 // Assume it would require about `query cardinality` checks.
-                let exp_index_checks = query_cardinality.max;
-                exp_stream_checks > exp_index_checks
-            }
+                index_cost: query_cardinality.max,
+            },
+        };
+
+        if exp_stream_checks.saturating_mul(check_cost) > index_cost {
+            return FilteredReadPlan::Index;
         }
+        // Without a limit the stream goes through every point whatever the selectivity, so
+        // nothing it observes changes its cost
+        let fallback = limit.map(|limit| StreamFallback {
+            check_cost,
+            index_cost,
+            limit,
+            stream_len,
+        });
+        FilteredReadPlan::Stream { fallback }
     }
 
     pub fn read_by_id_stream(
@@ -152,6 +192,31 @@ where
             .collect()
     }
 
+    /// Like [`Self::filtered_read_by_id_stream`], but abandons the stream when `fallback` says
+    /// the index has become cheaper, see [`StreamFallback`].
+    pub fn filtered_read_by_id_stream_with_fallback(
+        &self,
+        offset: Option<PointIdType>,
+        limit: Option<usize>,
+        condition: &Filter,
+        fallback: Option<&StreamFallback>,
+        is_stopped: &AtomicBool,
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<StreamRead> {
+        let filter_context = self.payload_index.filter_context(condition)?;
+        let points = self
+            .id_tracker
+            .point_mappings()
+            .iter_from_with_behavior(offset, deferred_behavior)
+            .stop_if(is_stopped);
+        collect_filtered_stream(
+            points,
+            limit,
+            |internal_id| filter_context.check(internal_id),
+            fallback,
+        )
+    }
+
     pub fn read_filtered<'a>(
         &'a self,
         offset: Option<PointIdType>,
@@ -160,29 +225,77 @@ where
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Vec<PointIdType>> {
-        match filter {
-            None => Ok(self.read_by_id_stream(offset, limit, deferred_behavior)),
-            Some(condition) => {
-                let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-                if self.should_pre_filter(condition, &cardinality_estimation, limit) {
-                    self.filtered_read_by_index(
-                        offset,
-                        limit,
-                        condition,
-                        &cardinality_estimation,
-                        is_stopped,
-                        deferred_behavior,
-                    )
-                } else {
-                    self.filtered_read_by_id_stream(
-                        offset,
-                        limit,
-                        condition,
-                        is_stopped,
-                        deferred_behavior,
-                    )
+        let Some(condition) = filter else {
+            return Ok(self.read_by_id_stream(offset, limit, deferred_behavior));
+        };
+        let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
+        match self.plan_filtered_read(condition, &cardinality_estimation, limit) {
+            FilteredReadPlan::Index => {}
+            FilteredReadPlan::Stream { fallback } => {
+                match self.filtered_read_by_id_stream_with_fallback(
+                    offset,
+                    limit,
+                    condition,
+                    fallback.as_ref(),
+                    is_stopped,
+                    deferred_behavior,
+                )? {
+                    StreamRead::Complete(points) => return Ok(points),
+                    // The filter is more selective than estimated: read the index instead
+                    StreamRead::Abandoned { checks: _ } => {}
                 }
             }
+        }
+        self.filtered_read_by_index(
+            offset,
+            limit,
+            condition,
+            &cardinality_estimation,
+            is_stopped,
+            deferred_behavior,
+        )
+    }
+}
+
+/// How the planner reads the points matching a filter, see
+/// [`SegmentReadView::plan_filtered_read`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilteredReadPlan {
+    /// Read the matching points from the payload index.
+    Index,
+    /// Stream points and check each against the filter, switching to the index as `fallback`
+    /// says, if any.
+    Stream { fallback: Option<StreamFallback> },
+}
+
+/// Costs of the two read paths, in the planner's units, see
+/// [`SegmentReadView::plan_filtered_read`].
+struct ReadCosts {
+    /// Cost of checking one streamed point.
+    check_cost: usize,
+    /// Cost of reading the matching points through the index.
+    index_cost: usize,
+}
+
+impl ReadCosts {
+    /// Costs on a filter whose checks read cold field indexes, in batched reads.
+    ///
+    /// The stream waits for every read of every check in turn. The index path pays its
+    /// preparation, then checks its candidates in batches, whose reads overlap: a batched read
+    /// costs [`COLD_SERIAL_TO_BATCHED_CHECKS_RATIO`] times less than a serial one. Both sides
+    /// are counted in batched reads, to avoid rounding small batches to whole round trips.
+    fn cold(filter_io: &FilterIo) -> Self {
+        let FilterIo {
+            prepare_reads,
+            reads_per_check,
+            index_checks,
+        } = *filter_io;
+        let ratio = COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
+        Self {
+            check_cost: reads_per_check.saturating_mul(ratio),
+            index_cost: prepare_reads
+                .saturating_mul(ratio)
+                .saturating_add(index_checks.saturating_mul(reads_per_check)),
         }
     }
 }
@@ -190,25 +303,13 @@ where
 /// Whether reading candidates from the index costs less disk IO than streaming points and
 /// checking them one at a time, `stream_checks` times, on a filter whose checks read cold
 /// field indexes.
-///
-/// The stream waits for every read of every check in turn. The index path pays its
-/// preparation, then checks its candidates in batches, whose reads overlap: a batched read
-/// costs [`COLD_SERIAL_TO_BATCHED_CHECKS_RATIO`] times less than a serial one.
+#[cfg(test)]
 fn cold_index_is_cheaper(filter_io: &FilterIo, stream_checks: usize) -> bool {
-    let FilterIo {
-        prepare_reads,
-        reads_per_check,
-        index_checks,
-    } = *filter_io;
-    // Both sides in batched reads, to avoid rounding small batches to whole round trips
-    let ratio = COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
-    let stream_cost = stream_checks
-        .saturating_mul(reads_per_check)
-        .saturating_mul(ratio);
-    let index_cost = prepare_reads
-        .saturating_mul(ratio)
-        .saturating_add(index_checks.saturating_mul(reads_per_check));
-    stream_cost > index_cost
+    let ReadCosts {
+        check_cost,
+        index_cost,
+    } = ReadCosts::cold(filter_io);
+    stream_checks.saturating_mul(check_cost) > index_cost
 }
 
 #[cfg(test)]
