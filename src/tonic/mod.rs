@@ -41,6 +41,7 @@ use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 use crate::common::auth::AuthKeys;
+use crate::common::auth::api_keys::ApiKeyStore;
 use crate::common::helpers;
 use crate::common::http_client::{HttpClient, Redirects, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
@@ -123,6 +124,7 @@ pub fn init(
     dispatcher: Arc<Dispatcher>,
     telemetry_collector: Arc<parking_lot::Mutex<TonicTelemetryCollector>>,
     settings: Settings,
+    api_keys: Option<ApiKeyStore>,
     grpc_port: u16,
     runtime: Handle,
 ) -> io::Result<()> {
@@ -175,15 +177,12 @@ pub fn init(
             .layer(tonic_telemetry::TonicTelemetryLayer::new(
                 telemetry_collector,
             ))
-            .option_layer({
-                AuthKeys::try_create(
-                    &settings.service,
-                    dispatcher
-                        .toc(&auth, &new_unchecked_verification_pass())
-                        .clone(),
-                )
-                .map(auth::AuthLayer::new)
-            })
+            .option_layer(api_keys.map(|keys| {
+                let toc = dispatcher
+                    .toc(&auth, &new_unchecked_verification_pass())
+                    .clone();
+                auth::AuthLayer::new(AuthKeys::new(keys, toc))
+            }))
             .into_inner();
 
         server
@@ -254,6 +253,7 @@ pub fn init_internal(
     telemetry_collector: Arc<TelemetryCollector>,
     tonic_telemetry_collector: Arc<parking_lot::Mutex<TonicTelemetryCollector>>,
     settings: Settings,
+    api_keys: Option<ApiKeyStore>,
     host: String,
     internal_grpc_port: u16,
     tls_config: Option<ServerTlsConfig>,
@@ -286,8 +286,7 @@ pub fn init_internal(
             // The internal layer accepts read-write keys only: a read-only key
             // or a JWT must not be able to join consensus or move shards.
             let internal_auth_layer = if settings.service.enforce_internal_auth() {
-                AuthKeys::try_create(&settings.service, toc.clone())
-                    .map(auth::AuthLayer::new_internal)
+                api_keys.map(|keys| auth::AuthLayer::new_internal(AuthKeys::new(keys, toc.clone())))
             } else {
                 None
             };
