@@ -172,7 +172,7 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     # updates of its own since: it shares the write peer's visible generations
     read_manifest = get_snapshot_manifest(read_peer)
     write_manifest = get_snapshot_manifest(write_peer)
-    assert len(read_manifest["generations"]) == 0
+    assert len(read_manifest["generations"]) == 1
     assert read_manifest["generations"] == write_manifest["generations"]
 
     # Ensure that both replicas are in sync (because of collection snapshot) and new partial snapshots are empty

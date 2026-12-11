@@ -61,7 +61,7 @@ fn test_with_generations_roundtrip() {
 /// A shard without visible generations still has a known history: none in common with anyone
 #[test]
 fn test_empty_generations_roundtrip() {
-    let manifest = manifest(Some(ShardGenerations::default()));
+    let manifest = manifest(Some(ShardGenerations::try_from(Vec::new()).unwrap()));
     let json = serde_json::to_value(&manifest).unwrap();
     assert_eq!(json["generations"], json!([]));
 
