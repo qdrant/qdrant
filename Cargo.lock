@@ -10156,8 +10156,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "tonic"
-version = "0.14.6"
-source = "git+https://github.com/qdrant/tonic?branch=v0.14.6-qdrant#a40343f9359c4380fa8fe7c10f8c8b9f4d8a8e08"
