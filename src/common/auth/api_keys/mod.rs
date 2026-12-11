@@ -1,16 +1,12 @@
 //! The API keys of this node: the keys it accepts, and the key it sends to its peers.
+//!
+//! The keys come from the static `service.api_key`, `service.alt_api_key` and
+//! `service.read_only_api_key`, or from key directories (`service.api_key_dir` and
+//! `service.read_only_api_key_dir`) which are reloaded when their files change.
 
 mod dir_loader;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used once key directories are configurable")
-)]
 mod key_dirs;
 mod key_set;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used once key directories are configurable")
-)]
 mod watcher;
 
 use std::sync::Arc;
@@ -25,7 +21,7 @@ use self::key_dirs::{KeyDirs, PRIMARY_KEY_NAME};
 use self::key_set::JwtRbac;
 pub use self::key_set::{ApiKeySet, NamedKey};
 use self::watcher::{KeyWatcher, PrimaryKey};
-use crate::settings::Settings;
+use crate::settings::{ServiceConfig, Settings};
 
 /// The API keys of this node, shared by the REST, gRPC and internal gRPC servers, and by
 /// everything that talks to peers.
@@ -51,7 +47,8 @@ pub struct KeyReload {
 }
 
 impl ApiKeyStore {
-    /// Load the configured API keys.
+    /// Load the configured API keys. Keys from key directories are reloaded on a background
+    /// thread when the files change.
     ///
     /// Returns `None` if no key is configured, then authentication is disabled.
     ///
@@ -59,6 +56,18 @@ impl ApiKeyStore {
     ///
     /// If the configured keys can't be used, Qdrant must not start.
     pub fn init(settings: &Settings) -> anyhow::Result<Option<Self>> {
+        let Some(dirs) = KeyDirs::from_config(&settings.service) else {
+            return Self::from_static_config(settings);
+        };
+
+        let (store, watcher) = Self::from_key_dirs(settings, dirs)?;
+        watcher
+            .spawn()
+            .context("failed to start the API key watcher")?;
+        Ok(Some(store))
+    }
+
+    fn from_static_config(settings: &Settings) -> anyhow::Result<Option<Self>> {
         let Some(keys) =
             ApiKeySet::from_static_config(&settings.service).map_err(anyhow::Error::msg)?
         else {
@@ -87,11 +96,9 @@ impl ApiKeyStore {
     }
 
     /// Load the keys in the key directories, and the watcher that keeps them up to date.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used once key directories are configurable")
-    )]
     fn from_key_dirs(settings: &Settings, dirs: KeyDirs) -> anyhow::Result<(Self, KeyWatcher)> {
+        check_no_static_keys(&settings.service)?;
+
         let jwt_rbac = JwtRbac::from_config(&settings.service);
         let loaded = dirs.read().context("failed to read API keys")?;
         let keys = loaded.key_set(jwt_rbac).map_err(anyhow::Error::msg)?;
@@ -162,6 +169,29 @@ impl ApiKeyStore {
     pub fn current(&self) -> Guard<Arc<ApiKeySet>> {
         self.keys.load()
     }
+}
+
+/// Keys from key directories replace the static keys, so both must not be set.
+fn check_no_static_keys(service_config: &ServiceConfig) -> anyhow::Result<()> {
+    let static_keys: Vec<_> = [
+        ("api_key", &service_config.api_key),
+        ("alt_api_key", &service_config.alt_api_key),
+        ("read_only_api_key", &service_config.read_only_api_key),
+    ]
+    .into_iter()
+    .filter(|(_, key)| key.as_deref().is_some_and(|key| !key.is_empty()))
+    .map(|(name, _)| format!("`service.{name}`"))
+    .collect();
+
+    if !static_keys.is_empty() {
+        anyhow::bail!(
+            "{} can't be set together with `service.api_key_dir` or \
+             `service.read_only_api_key_dir`, remove it to use the keys from the key directories",
+            static_keys.join(", "),
+        );
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -272,6 +302,26 @@ mod tests {
 
     fn accepts(store: &ApiKeyStore, key: &str) -> Option<String> {
         store.current().match_read_write(key).map(str::to_string)
+    }
+
+    #[test]
+    fn key_dirs_refuse_static_keys() {
+        let dir = KeyDir::new(&[("primary", "secret")]);
+        for set_static_key in [
+            |settings: &mut Settings| settings.service.api_key = Some("x".to_string()),
+            |settings: &mut Settings| settings.service.alt_api_key = Some("x".to_string()),
+            |settings: &mut Settings| settings.service.read_only_api_key = Some("x".to_string()),
+        ] {
+            let mut settings = Settings::new(None).unwrap();
+            set_static_key(&mut settings);
+            assert!(load(&settings, Some(&dir), None).is_err());
+            assert!(load(&settings, None, Some(&dir)).is_err());
+        }
+
+        // Empty is unset
+        let mut settings = Settings::new(None).unwrap();
+        settings.service.api_key = Some(String::new());
+        assert!(load(&settings, Some(&dir), None).is_ok());
     }
 
     #[test]

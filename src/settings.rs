@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::{env, io};
 
 use api::grpc::transport_channel_pool::{
@@ -65,6 +66,19 @@ pub struct ServiceConfig {
     pub alt_api_key: Option<String>,
 
     pub read_only_api_key: Option<String>,
+
+    /// Directory with read-write API keys, one key per file, named after the file. Reloaded
+    /// when the files change, so keys can be rotated without a restart. The key in the file
+    /// `primary` is sent to peers.
+    ///
+    /// Replaces `api_key`, `alt_api_key` and `read_only_api_key`, which must not be set.
+    #[serde(default)]
+    pub api_key_dir: Option<PathBuf>,
+
+    /// Directory with read-only API keys, like `api_key_dir`.
+    #[serde(default)]
+    pub read_only_api_key_dir: Option<PathBuf>,
+
     #[serde(default)]
     pub jwt_rbac: Option<bool>,
 
@@ -558,7 +572,7 @@ impl Settings {
         //
         // API keys
         //
-        // An empty key is treated as unset (see `AuthKeys::try_create`), so a key
+        // An empty key is treated as unset (see `ApiKeySet::from_static_config`), so a key
         // that unexpectedly resolves to an empty string (e.g. an unset environment
         // variable or a secret that resolved to nothing) silently disables that
         // credential rather than enforcing it. Warn so the misconfiguration is visible.
@@ -581,12 +595,16 @@ impl Settings {
         // Using HMAC-SHA256, recommended secret size is 32 bytes
         const JWT_RECOMMENDED_SECRET_LENGTH: usize = 256 / 8;
 
-        let all_keys_are_empty = self
-            .service
-            .api_key
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty()
+        // Keys in `api_key_dir` are checked when they're loaded
+        let key_dir_set = self.service.api_key_dir.is_some();
+
+        let all_keys_are_empty = !key_dir_set
+            && self
+                .service
+                .api_key
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
             && self
                 .service
                 .alt_api_key
@@ -604,7 +622,7 @@ impl Settings {
         .min()
         .unwrap_or_default();
 
-        let any_api_key_is_short = min_length < JWT_RECOMMENDED_SECRET_LENGTH;
+        let any_api_key_is_short = !key_dir_set && min_length < JWT_RECOMMENDED_SECRET_LENGTH;
 
         // Log if JWT RBAC is enabled but no API key is set
         if self.service.jwt_rbac.unwrap_or_default() {
@@ -625,29 +643,29 @@ impl Settings {
         // requests, and the receiving side accepts `api_key` or `alt_api_key`
         // only. Warn about every configuration that leaves the internal API
         // open, or that enforces auth without a key for peers to send.
-        let read_only_key_set = !self
-            .service
-            .read_only_api_key
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty();
+        let read_only_key_set = self.service.read_only_api_key_dir.is_some()
+            || !self
+                .service
+                .read_only_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty();
         let enforce_internal_auth = self.service.enforce_internal_auth();
         if self.cluster.enabled {
             if all_keys_are_empty && enforce_internal_auth && read_only_key_set {
                 log::warn!(
-                    "`service.enforce_internal_auth` is enabled with only \
-                     `read_only_api_key` configured. The internal (p2p) gRPC API \
-                     accepts `api_key` or `alt_api_key` only, so peers will not be \
-                     able to reach each other. Configure `api_key`, or disable \
-                     `enforce_internal_auth`.",
+                    "`service.enforce_internal_auth` is enabled with only read-only \
+                     API keys configured. The internal (p2p) gRPC API accepts read-write \
+                     keys only, so peers will not be able to reach each other. Configure \
+                     `api_key` or `api_key_dir`, or disable `enforce_internal_auth`.",
                 );
             } else if all_keys_are_empty {
                 log::warn!(
                     "Running in distributed mode without an API key. The internal \
                      (p2p) gRPC API is not authenticated, and \
                      `service.enforce_internal_auth` has no effect without \
-                     `service.api_key`. Restrict the internal port to cluster \
-                     nodes and configure an API key.",
+                     `service.api_key` or `service.api_key_dir`. Restrict the internal \
+                     port to cluster nodes and configure an API key.",
                 );
             } else if !enforce_internal_auth {
                 log::warn!(

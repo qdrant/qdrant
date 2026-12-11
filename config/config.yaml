@@ -467,6 +467,32 @@ service:
   # Uncomment to enable.
   # read_only_api_key: your_secret_read_only_api_key_here
 
+  # Read API keys from a directory instead, one key per file, the way
+  # Kubernetes and Vault mount secrets. The file name is the name of the key,
+  # shown in the audit log and telemetry. Hidden files are ignored.
+  #
+  # Every key in the directory is accepted. The key in the file `primary` is
+  # the one this node sends to its peers, which is required in cluster mode.
+  #
+  # The directory is watched, and read again every 30 seconds, so keys can be
+  # changed without a restart. To rotate a key on a cluster:
+  #   1. Add the new key under another name, e.g. `next`.
+  #   2. Once every node has it, make it `primary`, and keep the old key under
+  #      another name, e.g. `previous`.
+  #   3. Once every node has that, remove the old key.
+  # Telemetry shows which keys each node has loaded, under `auth`.
+  #
+  # Can't be combined with `api_key`, `alt_api_key` or `read_only_api_key`.
+  # A directory without keys rejects every request.
+  #
+  # Uncomment to enable.
+  # api_key_dir: /run/secrets/qdrant-api-keys
+
+  # Read read-only API keys from a directory, like `api_key_dir`.
+  #
+  # Uncomment to enable.
+  # read_only_api_key_dir: /run/secrets/qdrant-read-only-api-keys
+
   # Uncomment to enable JWT Role Based Access Control (RBAC).
   # If enabled, you can generate JWT tokens with fine-grained rules for access control.
   # Use generated token instead of API key.
@@ -480,7 +506,7 @@ service:
   # Peers forward `api_key` (or `alt_api_key` if `api_key` is unset) on
   # internal requests, so every node must accept the key the others send.
   # To rotate it, first set the new key as `alt_api_key` on every node, then
-  # swap the two.
+  # swap the two. Or use `api_key_dir` to rotate keys without a restart.
   # Enabled by default, has no effect without an API key.
   #
   # Uncomment to disable.
