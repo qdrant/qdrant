@@ -24,6 +24,9 @@ pub const ALIGNMENT: usize = 16;
 // Each encoded vector stores an additional f32 at the beginning. Define it's size here.
 const ADDITIONAL_CONSTANT_SIZE: usize = std::mem::size_of::<f32>();
 
+/// Largest `alpha` for which the score multiplier, up to `2 * alpha * alpha`, is finite in f32.
+const MAX_ALPHA: f32 = 1e19;
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum ScalarQuantizationMethod {
     Int8,
@@ -702,7 +705,13 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
     }
 
     fn alpha_offset_from_min_max(min: f32, max: f32) -> (f32, f32) {
-        let alpha = (max - min) / 127.0;
+        // No finite value, see `find_min_max_from_iter`
+        if min > max {
+            return (0.0, 0.0);
+        }
+        // Clamped, because the metadata is stored as JSON, which cannot hold an infinity: a
+        // range that overflows f32, or a multiplier (up to `2 * alpha * alpha`) that would.
+        let alpha = ((max - min) / 127.0).min(MAX_ALPHA);
         let offset = min;
         (alpha, offset)
     }
