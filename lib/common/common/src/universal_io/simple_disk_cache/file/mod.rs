@@ -18,7 +18,8 @@ use super::meta::{self, MirrorMeta};
 use super::{DiskCacheFs, DiskCacheRemote};
 use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::{
-    OpenOptions, OwnedPipeline, UioResult, UniversalIoError, UniversalRead, UniversalReadFs,
+    OpenOptions, OwnedPipeline, UioResult, UniversalFlush, UniversalIoError, UniversalRead,
+    UniversalReadFs,
 };
 
 mod init;
@@ -321,6 +322,11 @@ where
         let Ok(len) = local.mmap().len::<u8>() else {
             return false;
         };
+        // The blocks reach the disk before the meta listing them, so a machine crash
+        // cannot leave a meta that vouches for unwritten blocks.
+        if local.mmap().flusher()().is_err() {
+            return false;
+        }
         let meta = MirrorMeta {
             etag: opened_etag.clone(),
             len,

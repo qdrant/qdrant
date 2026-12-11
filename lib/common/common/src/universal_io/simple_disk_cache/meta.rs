@@ -68,7 +68,7 @@ fn decode(bytes: &[u8]) -> Option<MirrorMeta> {
 }
 
 /// Write the meta of `mirror` through a temp file and a rename, so a reader
-/// never sees a torn one. Not fsynced: neither is the mirror it describes.
+/// never sees a torn one. Not fsynced: a meta lost in a crash only costs a refetch.
 pub(super) fn store(mirror: &Path, meta: &MirrorMeta) -> UioResult<()> {
     let MirrorMeta { etag, len, fetched } = meta;
     let mut serialized_fetched = Vec::with_capacity(fetched.serialized_size());
