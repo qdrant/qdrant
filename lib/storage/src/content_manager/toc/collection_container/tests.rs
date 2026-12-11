@@ -25,7 +25,7 @@ use crate::content_manager::consensus::operation_sender::OperationSender;
 use crate::content_manager::errors::StorageError;
 use crate::dispatcher::Dispatcher;
 use crate::rbac::{Access, AccessRequirements, Auth};
-use crate::types::{PerformanceConfig, StorageConfig};
+use crate::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOVED_PEER_ID: u64 = 1;
@@ -531,6 +531,10 @@ fn new_toc() -> (TempDir, Arc<TableOfContent>) {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        limits: LimitsConfig {
+            max_shard_number: None,
+            max_named_vectors: None,
+        },
         quotas: Default::default(),
     };
 
