@@ -86,4 +86,20 @@ mod tests {
         let json = serde_json::to_string(&telemetry).unwrap();
         assert!(!json.contains("secret"));
     }
+
+    #[test]
+    fn key_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("primary"), "secret").unwrap();
+        let mut settings = Settings::new(None).unwrap();
+        settings.service.api_key_dir = Some(dir.path().to_path_buf());
+        let api_keys = ApiKeyStore::init(&settings).unwrap().unwrap();
+
+        let telemetry = AuthTelemetry::collect(&api_keys);
+        assert!(matches!(telemetry.source, ApiKeySource::Directory));
+        assert_eq!(telemetry.read_write_keys, ["primary"]);
+        assert!(telemetry.read_only_keys.is_empty());
+        assert!(telemetry.peer_key);
+        assert!(telemetry.last_reload.unwrap().error.is_none());
+    }
 }
