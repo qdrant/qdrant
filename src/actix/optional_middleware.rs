@@ -86,3 +86,46 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use actix_web::middleware::DefaultHeaders;
+    use actix_web::test::{self, TestRequest};
+    use actix_web::{App, web};
+
+    use super::OptionalMiddleware;
+
+    const HEADER: &str = "x-optional-middleware";
+
+    /// Send one request through an app wrapped in the optional middleware, return the value of
+    /// the header the middleware sets, and check the body is passed through.
+    async fn header_after_request(transform: Option<DefaultHeaders>) -> Option<String> {
+        let app = test::init_service(
+            App::new()
+                .wrap(OptionalMiddleware::new(transform))
+                .route("/", web::get().to(|| async { "body" })),
+        )
+        .await;
+        let res = test::call_service(&app, TestRequest::default().to_request()).await;
+        assert!(res.status().is_success());
+        let header = res
+            .headers()
+            .get(HEADER)
+            .map(|value| value.to_str().unwrap().to_string());
+        assert_eq!(test::read_body(res).await, "body");
+        header
+    }
+
+    #[actix_web::test]
+    async fn test_configured_middleware_is_applied() {
+        let transform = DefaultHeaders::new().add((HEADER, "applied"));
+        let header = header_after_request(Some(transform)).await;
+        assert_eq!(header.as_deref(), Some("applied"));
+    }
+
+    #[actix_web::test]
+    async fn test_missing_middleware_is_skipped() {
+        let header = header_after_request(None).await;
+        assert_eq!(header, None);
+    }
+}
