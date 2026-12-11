@@ -186,6 +186,12 @@ mod tests {
             let ec = ec.expect("TQ+ reference requires error correction metadata");
             return score_angular_reference(data_v1, extra_v1, data_v2, extra_v2, ec);
         }
+        if let (TQMode::Plus, TQBits::Bits2 | TQBits::Bits4, DistanceType::L2) =
+            (mode, bits, distance)
+        {
+            let ec = ec.expect("TQ+ reference requires error correction metadata");
+            return score_radial_reference(data_v1, extra_v1, data_v2, extra_v2, bits, ec);
+        }
         let raw_dot = match (mode, bits) {
             (TQMode::Plus, TQBits::Bits2) => {
                 let ec = ec.expect("TQ+ reference requires error correction metadata");
@@ -250,6 +256,38 @@ mod tests {
         let l2_a = read_f32(extra_v1, size_of::<f32>());
         let l2_b = read_f32(extra_v2, size_of::<f32>());
         l2_a * l2_a + l2_b * l2_b - 2.0 * l2_a * l2_b / d * rescaled_dot
+    }
+
+    /// TQ+ 2 and 4 bits for Euclid: the dot of the vectors as rescaled to length `sqrt(d)` is
+    /// `‖X_a − M‖ · ‖X_b − M‖ · cos θ + xm_a + xm_b − ⟨M, M⟩`, with `θ` the angle between the
+    /// folded codes and `‖X − M‖² = d − 2·xm + ⟨M, M⟩`.
+    fn score_radial_reference(
+        data_v1: &[u8],
+        extra_v1: &[u8],
+        data_v2: &[u8],
+        extra_v2: &[u8],
+        bits: TQBits,
+        ec: &ErrorCorrectionMetadata,
+    ) -> f32 {
+        let (factors, _) = tq_plus_factors(ec);
+        let folded = |a: &[u8], b: &[u8]| match bits {
+            TQBits::Bits2 => score_2bit_internal_folded_scalar(a, b, &factors),
+            TQBits::Bits4 => score_4bit_internal_folded_scalar(a, b, &factors),
+            TQBits::Bits1 | TQBits::Bits1_5 | TQBits::Bits8 | TQBits::Bits16 => unreachable!(),
+        } as f64;
+        let cos =
+            folded(data_v1, data_v2) / (folded(data_v1, data_v1) * folded(data_v2, data_v2)).sqrt();
+        let d = ec.shift.len() as f64;
+        let mm: f64 = ec.shift.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let (xm_a, xm_b) = (
+            f64::from(ec_correction(extra_v1)),
+            f64::from(ec_correction(extra_v2)),
+        );
+        let radius = |xm: f64| (d - 2.0 * xm + mm).max(0.0).sqrt();
+        let rescaled_dot = radius(xm_a) * radius(xm_b) * cos + xm_a + xm_b - mm;
+        let l2_a = f64::from(read_f32(extra_v1, size_of::<f32>()));
+        let l2_b = f64::from(read_f32(extra_v2, size_of::<f32>()));
+        (l2_a * l2_a + l2_b * l2_b - 2.0 * l2_a * l2_b / d * rescaled_dot) as f32
     }
 
     #[test]
@@ -1314,6 +1352,87 @@ mod tests {
         assert!(
             plus >= normal - 0.02,
             "bits={bits:?}: Plus recall regressed (Normal={normal:.3}, Plus={plus:.3})"
+        );
+    }
+
+    /// Euclid recall of `score_internal` against the asymmetric score, on data that is off
+    /// center in clusters: the centered part of each vector is small next to the shared offset.
+    /// A symmetric score that takes the centered dot from the codes but the norms from the
+    /// stored `xm` puts the codes' norm noise on the cross term, and near neighbors come out
+    /// far; it found half of what the asymmetric score finds here. Scored with the code
+    /// cosine, the two stay close.
+    #[rstest::rstest]
+    #[case::bits2(TQBits::Bits2)]
+    #[case::bits4(TQBits::Bits4)]
+    fn recall_l2_internal_off_center_clusters(#[case] bits: TQBits) {
+        use rand::prelude::StdRng;
+        use rand_distr::{Distribution, StandardNormal};
+        let dim = 128;
+        let n = 2000;
+        let n_queries = 100;
+        let topk = 10;
+        let mut rng = StdRng::seed_from_u64(42);
+        let gauss = |rng: &mut StdRng| -> f32 {
+            let x: f64 = StandardNormal.sample(rng);
+            x as f32
+        };
+        let offset: Vec<f32> = (0..dim).map(|_| rng.random_range(3.0..4.0)).collect();
+        let centers: Vec<Vec<f32>> = (0..40)
+            .map(|_| offset.iter().map(|&o| o + gauss(&mut rng)).collect())
+            .collect();
+        let vectors: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                centers[i % centers.len()]
+                    .iter()
+                    .map(|&c| c + 0.5 * gauss(&mut rng))
+                    .collect()
+            })
+            .collect();
+
+        let vp = VectorParameters {
+            dim,
+            distance_type: DistanceType::L2,
+            invert: false,
+            deprecated_count: None,
+        };
+        let qsize = encoded_vectors_tq::get_quantized_vector_size(&vp, bits, TQMode::Plus);
+        let encoded = EncodedVectorsTQ::encode(
+            vectors.iter(),
+            std::iter::repeat_n(true, n),
+            TestEncodedStorageBuilder::new(None, qsize),
+            &vp,
+            bits,
+            TQMode::Plus,
+            TQRotation::Padded,
+            false,
+            1,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _scope = ambient::test_guard();
+        let nearest = |query: usize, score: &dyn Fn(usize) -> f32| -> Vec<usize> {
+            let mut scores: Vec<(usize, f32)> = (0..n)
+                .filter(|&i| i != query)
+                .map(|i| (i, score(i)))
+                .collect();
+            scores.sort_by(|a, b| a.1.total_cmp(&b.1));
+            scores.iter().take(topk).map(|x| x.0).collect()
+        };
+        let (mut symmetric, mut asymmetric) = (0, 0);
+        for query in 0..n_queries {
+            let truth = nearest(query, &|i| l2_similarity(&vectors[query], &vectors[i]));
+            let internal = nearest(query, &|i| encoded.score_internal(query as u32, i as u32));
+            let encoded_query = encoded.encode_query(&vectors[query]);
+            let precomputed = nearest(query, &|i| encoded.score_point(&encoded_query, i as u32));
+            symmetric += truth.iter().filter(|i| internal.contains(i)).count();
+            asymmetric += truth.iter().filter(|i| precomputed.contains(i)).count();
+        }
+        let total = (n_queries * topk) as f32;
+        let (symmetric, asymmetric) = (symmetric as f32 / total, asymmetric as f32 / total);
+        assert!(
+            symmetric >= asymmetric - 0.12,
+            "bits={bits:?}: symmetric recall {symmetric:.3} far below asymmetric {asymmetric:.3}"
         );
     }
 

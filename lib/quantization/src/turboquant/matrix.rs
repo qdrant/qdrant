@@ -26,6 +26,7 @@ use crate::turboquant::angular::AngularCorrection;
 use crate::turboquant::quantization::{
     SymmetricCorrection, SymmetricValues, TurboQuantizer, symmetric_score,
 };
+use crate::turboquant::radial::RadialCorrection;
 use crate::turboquant::simd::{query1bit, query2bit, query4bit};
 
 /// Whether [`TurboMatrixOperands::new`] decodes the Normal 2, 4, and 8 bits and the folded TQ+
@@ -109,6 +110,8 @@ enum CentroidDot<'a> {
     Grid(Grid),
     /// TQ+ 2 and 4 bits: the sum of the folded values, which carries `D'²`.
     Corrected(SymmetricCorrection),
+    /// TQ+ 2 and 4 bits for Euclid: the sum of the folded values, as [`Radial`] scores it.
+    Radial(Radial),
 }
 
 impl CombineDispatch for TurboCombine<'_> {
@@ -121,6 +124,7 @@ impl CombineDispatch for TurboCombine<'_> {
             CentroidDot::Codebook4(step) => f.call(self.with(step)),
             CentroidDot::Grid(step) => f.call(self.with(step)),
             CentroidDot::Corrected(step) => f.call(self.with(step)),
+            CentroidDot::Radial(step) => f.call(self.with(step)),
         }
     }
 }
@@ -148,8 +152,7 @@ impl<D: ToCentroidDot> Combine for FixedTurboCombine<D> {
     #[inline(always)]
     fn score(self, dot: f32, aux_a: &Aux, aux_b: &Aux) -> f32 {
         let (values_a, values_b) = (from_aux(aux_a), from_aux(aux_b));
-        let raw = self.centroid_dot.to_centroid_dot(dot, &values_a, &values_b);
-        let score = symmetric_score(self.l2, raw, &values_a, &values_b);
+        let score = self.centroid_dot.score(self.l2, dot, &values_a, &values_b);
         if self.invert { -score } else { score }
     }
 }
@@ -162,6 +165,19 @@ trait ToCentroidDot: Copy + Send + Sync {
         values_a: &SymmetricValues,
         values_b: &SymmetricValues,
     ) -> f32;
+
+    /// The score of two vectors from the kernels' `dot`, as `score_symmetric` gives it.
+    #[inline(always)]
+    fn score(
+        self,
+        l2: bool,
+        dot: f32,
+        values_a: &SymmetricValues,
+        values_b: &SymmetricValues,
+    ) -> f32 {
+        let raw = self.to_centroid_dot(dot, values_a, values_b);
+        symmetric_score(l2, raw, values_a, values_b)
+    }
 }
 
 /// The number of differing sign bits, out of `bits`.
@@ -238,6 +254,30 @@ impl ToCentroidDot for SymmetricCorrection {
         values_b: &SymmetricValues,
     ) -> f32 {
         self.centroid_dot(dot, values_a, values_b)
+    }
+}
+
+/// The sum of the folded values for Euclid, with each vector's `scale` divided by the norm of
+/// its folded values: the code cosine, scaled. See [`RadialCorrection`].
+#[derive(Clone, Copy, Debug)]
+struct Radial;
+
+impl ToCentroidDot for Radial {
+    #[inline(always)]
+    fn to_centroid_dot(self, dot: f32, _: &SymmetricValues, _: &SymmetricValues) -> f32 {
+        dot
+    }
+
+    #[inline(always)]
+    fn score(
+        self,
+        l2: bool,
+        dot: f32,
+        values_a: &SymmetricValues,
+        values_b: &SymmetricValues,
+    ) -> f32 {
+        debug_assert!(l2, "TQ+ scores 2 and 4 bits radially for Euclid only");
+        RadialCorrection::distance(dot, values_a, values_b)
     }
 }
 
@@ -407,7 +447,11 @@ impl<'a, S: TurboSource> TurboMatrixOperands<'a, S> {
             }
             None => {}
             Some(ec) => {
-                let combine = combine(CentroidDot::Corrected(ec.symmetric(quantizer.bits)));
+                let centroid_dot = match quantizer.radial {
+                    Some(_) => CentroidDot::Radial(Radial),
+                    None => CentroidDot::Corrected(ec.symmetric(quantizer.bits)),
+                };
+                let combine = combine(centroid_dot);
                 let decode = Decode::Folded {
                     fold,
                     factors: ec.d_prime_q15.clone(),
@@ -505,7 +549,7 @@ impl<'a, S: TurboSource, E: KernelElem> TurboOperands<'a, S, E> {
         self.source.for_each_batch(ids, |i, vector| {
             let (codes, extras) = self.quantizer.split_vector(vector);
             decode(codes, &mut out[i * depth..(i + 1) * depth]);
-            aux[i] = to_aux(self.quantizer.symmetric_values(&extras));
+            aux[i] = to_aux(self.quantizer.matrix_values(codes, &extras));
         })
     }
 }
