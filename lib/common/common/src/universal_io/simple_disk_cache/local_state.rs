@@ -121,7 +121,6 @@ impl LocalState {
         }))
     }
 
-    /// The populated blocks, for a mirror that outlives this instance.
     pub(super) fn fetched_blocks(&self) -> RoaringBitmap {
         self.fetched.lock().clone()
     }
@@ -170,13 +169,11 @@ impl LocalState {
         self.mmap.get_mut().write(offset, bytes)
     }
 
-    /// [`Self::write_at`], skipping the blocks already fetched.
     pub(super) fn write_unfetched_at(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
         let fetched = self.fetched.get_mut();
         write_unfetched(self.mmap.get_mut(), fetched, offset, bytes)
     }
 
-    /// Byte offset of the first block not fetched yet, if any.
     pub(super) fn first_unfetched_byte(&self) -> Option<u64> {
         let len = self
             .mmap()
@@ -277,7 +274,6 @@ impl LocalState {
     }
 }
 
-/// Write `bytes` at byte `offset` of `mmap`, skipping the blocks in `fetched`.
 fn write_unfetched(
     mmap: &mut MmapFile,
     fetched: &RoaringBitmap,

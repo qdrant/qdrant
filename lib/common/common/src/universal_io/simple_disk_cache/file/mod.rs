@@ -283,7 +283,6 @@ where
         let kept = self.kept.take();
         let stored = kept.as_ref().is_some_and(|kept| self.store_meta(kept));
         if !stored {
-            // Best-effort cleanup: nothing would ever reuse this mirror.
             // Absent (`Err`) when the state never materialized a local mirror.
             let _ = fs_err::remove_file(&self.local_path);
         }
