@@ -12,7 +12,7 @@ use std::fmt::Debug;
 use std::io::Cursor;
 use std::path::Path;
 
-use common::mmap::{Advice, AdviceSetting};
+use common::mmap::{Advice, AdviceSetting, HugeAllocator};
 use common::types::PointOffsetType;
 use common::universal_io::{OpenOptions, Populate, UniversalRead, UniversalReadFs};
 
@@ -103,7 +103,17 @@ impl GraphLinks {
         };
 
         let owner = if read_into_ram {
-            let bytes = storage.read_whole::<u8>()?.into_owned();
+            let bytes = storage.read_whole_into(
+                |len| {
+                    let mut bytes = Vec::with_capacity_in(len as usize, HugeAllocator);
+                    bytes.resize(len as usize, 0);
+                    Ok(bytes)
+                },
+                |bytes, offset, chunk| {
+                    bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                    Ok(())
+                },
+            )?;
             storage.clear_ram_cache()?;
             GraphLinksEnum::Ram(bytes)
         } else {
@@ -118,7 +128,7 @@ impl GraphLinks {
         format_param: GraphLinksFormatParam<'_>,
         hnsw_m: HnswM,
     ) -> OperationResult<Self> {
-        let mut cursor = Cursor::new(Vec::<u8>::new());
+        let mut cursor = Cursor::new(Vec::new_in(HugeAllocator));
         serialize_graph_links(edges, format_param, hnsw_m, &mut cursor)?;
         let mut bytes = cursor.into_inner();
         bytes.shrink_to_fit();
@@ -298,7 +308,7 @@ impl<S: UniversalRead> GraphLinksStorage for S {
 #[derive(Debug)]
 pub(super) enum GraphLinksEnum {
     /// Links built in memory (e.g. freshly serialized from edges).
-    Ram(Vec<u8>),
+    Ram(Vec<u8, HugeAllocator>),
     /// Links backed by a (type-erased) universal-IO storage handle.
     Universal(Box<dyn GraphLinksStorage>),
 }
