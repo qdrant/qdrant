@@ -130,6 +130,36 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
         self.read(range, Sequential)
     }
 
+    /// Read the whole file into a sink, so the caller chooses the memory the bytes land in.
+    /// `init` gets the file length and builds the sink; `write` gets `(offset, bytes)` chunks
+    /// at absolute file offsets, each byte exactly once.
+    /// Override it alongside [`Self::read_whole`]: the default starts with `len()` too.
+    fn read_whole_into<Sink, I, W>(&self, init: I, mut write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        // Pipelined 1 MiB chunks: in-flight memory is bounded by the pipeline depth.
+        const CHUNK_BYTES: u64 = 1024 * 1024;
+
+        let len = self.len::<u8>()?;
+        let mut sink = init(len)?;
+        let chunks = (0..len.div_ceil(CHUNK_BYTES)).map(|i| {
+            let start = i * CHUNK_BYTES;
+            ReadBytesItem {
+                user_data: start,
+                range: start..len.min(start + CHUNK_BYTES),
+                align: 1,
+            }
+        });
+        for chunk in self.read_bytes_iter(chunks, Sequential)? {
+            let (offset, bytes) = chunk?;
+            write(&mut sink, offset, &bytes)?;
+        }
+        Ok(sink)
+    }
+
     fn read_batch<P, T, U, E>(
         &self,
         ranges: impl IntoIterator<Item = (U, ReadRange)>,

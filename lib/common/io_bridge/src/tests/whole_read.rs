@@ -172,6 +172,29 @@ fn blob_file_read_whole_uses_single_get_without_head() {
 }
 
 #[test]
+fn blob_file_read_whole_into_uses_single_get_without_head() {
+    let _scope = ambient::test_guard();
+    let source = CountingSource::new(DATA);
+    let counters = source.counters.clone();
+    let file = BlobFile::new(source, BridgeRuntime::global(), "obj");
+
+    let bytes = file
+        .read_whole_into(
+            |len| Ok(vec![0u8; len as usize]),
+            |bytes, offset, chunk| {
+                bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert_eq!(bytes, DATA);
+    assert_eq!(counters.whole.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.len.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.range.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn owned_pipeline_tail_read_uses_single_get_without_head() {
     let _scope = ambient::test_guard();
     let source = CountingSource::new(DATA);
@@ -241,17 +264,16 @@ fn disk_cache_read_whole_skips_remote_len() {
     })
     .unwrap();
 
-    let file = fs
-        .open(
-            Path::new("bucket/data.bin"),
-            OpenOptions {
-                writeable: false,
-                populate: Populate::No,
-                ..OpenOptions::new_for_test()
-            },
-            Default::default(),
-        )
-        .unwrap();
+    let open = || {
+        let options = OpenOptions {
+            writeable: false,
+            populate: Populate::No,
+            ..OpenOptions::new_for_test()
+        };
+        fs.open(Path::new("bucket/data.bin"), options, Default::default())
+            .unwrap()
+    };
+    let file = open();
 
     let bytes = file.read_whole::<u8>().expect("read_whole");
     assert_eq!(&bytes[..], DATA);
@@ -271,6 +293,22 @@ fn disk_cache_read_whole_skips_remote_len() {
         .expect("local read");
     assert_eq!(&again[..], DATA);
     assert_eq!(counters.whole.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.range.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.len.load(Ordering::Relaxed), 0);
+
+    // `read_whole_into` on another cold mirror: likewise a single GET, no HEAD.
+    let file = open();
+    let bytes = file
+        .read_whole_into(
+            |len| Ok(vec![0u8; len as usize]),
+            |bytes, offset, chunk| {
+                bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes, DATA);
+    assert_eq!(counters.whole.load(Ordering::Relaxed), 2);
     assert_eq!(counters.range.load(Ordering::Relaxed), 0);
     assert_eq!(counters.len.load(Ordering::Relaxed), 0);
 }
