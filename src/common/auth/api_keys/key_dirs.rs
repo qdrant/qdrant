@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::dir_loader::{DirKeys, read_key_dir};
 use super::key_set::{ApiKeySet, JwtRbac, NamedKey};
+use crate::settings::ServiceConfig;
 
 /// Name of the read-write key this node sends to its peers.
 pub const PRIMARY_KEY_NAME: &str = "primary";
@@ -20,6 +21,15 @@ pub struct KeyDirs {
 }
 
 impl KeyDirs {
+    /// `service.api_key_dir` and `service.read_only_api_key_dir`. Returns `None` if neither is
+    /// configured.
+    pub fn from_config(service_config: &ServiceConfig) -> Option<Self> {
+        Self::new(
+            service_config.api_key_dir.clone(),
+            service_config.read_only_api_key_dir.clone(),
+        )
+    }
+
     /// Returns `None` if neither directory is given.
     pub fn new(read_write: Option<PathBuf>, read_only: Option<PathBuf>) -> Option<Self> {
         if read_write.is_none() && read_only.is_none() {
