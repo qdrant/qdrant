@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::generic_consts::Random;
@@ -233,19 +233,9 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
     ) -> OperationResult<impl DoubleEndedIterator<Item = Point<T>> + '_> {
-        let (start_pos, end_pos) = self.values_range_bounds(start_bound, end_bound)?;
-        let count = end_pos - start_pos;
-
-        let iter = if count > 0 {
-            match self.storage.pairs.read(
-                ReadRange::new((start_pos * size_of::<Point<T>>()) as u64, count as u64),
-                Random,
-            )? {
-                Cow::Borrowed(slice) => Either::Left(slice.iter().copied()),
-                Cow::Owned(vec) => Either::Right(vec.into_iter()),
-            }
-        } else {
-            Either::Right(Vec::new().into_iter())
+        let iter = match self.read_pairs_in_range(start_bound, end_bound)? {
+            Cow::Borrowed(slice) => Either::Left(slice.iter().copied()),
+            Cow::Owned(vec) => Either::Right(vec.into_iter()),
         };
 
         let deleted = &self.storage.deleted;
@@ -253,7 +243,79 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         Ok(iter.filter(move |point| deleted.is_active(point.idx)))
     }
 
+    /// Reads the pairs within the given bounds.
+    ///
+    /// With a block index, the blocks holding both bounds are known without
+    /// any read, so a single request covers them and everything in between,
+    /// and the bounds are then located in RAM. Without one, each bound is
+    /// searched in storage before the range itself is read.
+    fn read_pairs_in_range(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+    ) -> OperationResult<Cow<'_, [Point<T>]>> {
+        let Some(block_index) = &self.storage.pairs_block_index else {
+            let (start_pos, end_pos) = self.values_range_bounds(start_bound, end_bound)?;
+            return self.read_pairs(start_pos..end_pos);
+        };
+
+        let covering_start = match &start_bound {
+            Bound::Included(bound) | Bound::Excluded(bound) => {
+                block_index.find_block(|elem| elem.cmp(bound)).start
+            }
+            Bound::Unbounded => 0,
+        };
+        let covering_end = match &end_bound {
+            Bound::Included(bound) | Bound::Excluded(bound) => {
+                block_index.find_block(|elem| elem.cmp(bound)).end
+            }
+            Bound::Unbounded => self.storage.pairs.len()? as usize,
+        };
+        if covering_start >= covering_end {
+            return Ok(Cow::Borrowed(&[]));
+        }
+
+        let pairs = self.read_pairs(covering_start..covering_end)?;
+        let start = match &start_bound {
+            Bound::Included(bound) => pairs.partition_point(|pair| pair < bound),
+            Bound::Excluded(bound) => pairs.partition_point(|pair| pair <= bound),
+            Bound::Unbounded => 0,
+        };
+        let end = match &end_bound {
+            Bound::Included(bound) => pairs.partition_point(|pair| pair <= bound),
+            Bound::Excluded(bound) => pairs.partition_point(|pair| pair < bound),
+            Bound::Unbounded => pairs.len(),
+        };
+        Ok(subslice(pairs, start..end.max(start)))
+    }
+
+    /// Reads the pairs at positions `range`.
+    fn read_pairs(&self, range: Range<usize>) -> OperationResult<Cow<'_, [Point<T>]>> {
+        if range.is_empty() {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        Ok(self.storage.pairs.read(
+            ReadRange::new(
+                (range.start * size_of::<Point<T>>()) as u64,
+                range.len() as u64,
+            ),
+            Random,
+        )?)
+    }
+
     pub fn is_cold(&self) -> bool {
         self.cold
+    }
+}
+
+/// The part of `items` at positions `range`, without copying borrowed data.
+fn subslice<T: Clone>(items: Cow<'_, [T]>, range: Range<usize>) -> Cow<'_, [T]> {
+    match items {
+        Cow::Borrowed(slice) => Cow::Borrowed(&slice[range]),
+        Cow::Owned(mut vec) => {
+            vec.truncate(range.end);
+            vec.drain(..range.start);
+            Cow::Owned(vec)
+        }
     }
 }

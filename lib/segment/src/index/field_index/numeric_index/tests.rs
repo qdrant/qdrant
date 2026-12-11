@@ -874,6 +874,12 @@ fn test_block_index_fallback_equivalence() {
 
     // 3000 points x 2 values = 6000 pairs, several 16KiB blocks.
     let (temp_dir, index) = random_index(3000, 2, IndexType::Mmap);
+    // Stored values, so that some bounds fall exactly on a pair, including
+    // pairs at the edges of a block.
+    let stored_values = (0..3000)
+        .step_by(97)
+        .flat_map(|idx| index.get_values(idx).into_iter().flatten())
+        .collect_vec();
     drop(index);
 
     let block_index_path = temp_dir
@@ -898,6 +904,26 @@ fn test_block_index_fallback_equivalence() {
             lte: None,
         });
         queries.push(Range::from_bounds(lo..=lo));
+        // One-sided ranges
+        queries.push(Range {
+            lt: None,
+            gt: Some(lo),
+            gte: None,
+            lte: None,
+        });
+        queries.push(Range::from_bounds(..=hi));
+    }
+    for &value in &stored_values {
+        let value = OrderedFloat(value);
+        for (lt, gt, gte, lte) in [
+            (None, None, Some(value), Some(value)),
+            (Some(value), None, None, None),
+            (None, Some(value), None, None),
+            (None, None, Some(value), None),
+            (None, None, None, Some(value)),
+        ] {
+            queries.push(Range { lt, gt, gte, lte });
+        }
     }
 
     let deleted = empty_deleted();
