@@ -103,7 +103,7 @@ pub struct MmapFile {
     /// Its page cache is its only storage, so there is nothing to read ahead or populate.
     /// Populating would only cost time and, on tmpfs, allocate zero-filled pages for the
     /// file's holes, which then stay in the file and use memory.
-    in_ram: bool,
+    on_ram_fs: bool,
     #[cfg_attr(target_os = "linux", expect(dead_code))]
     advice: AdviceSetting,
 
@@ -186,8 +186,8 @@ impl MmapFile {
         };
 
         let (file, file_id) = open_file(path.as_ref(), writeable)?;
-        let in_ram = is_on_ram_fs(&file);
-        let mmap = map_file(&file, writeable, populate && !in_ram, advice)?;
+        let on_ram_fs = is_on_ram_fs(&file);
+        let mmap = map_file(&file, writeable, populate && !on_ram_fs, advice)?;
         let ptr = SendSyncPtr(mmap.as_mut_ptr());
 
         let (mmap_seq, len, ptr_seq) = if need_sequential && *MULTI_MMAP_IS_SUPPORTED {
@@ -204,7 +204,7 @@ impl MmapFile {
             path: path.as_ref().into(),
             writeable,
             resident: AtomicBool::new(populate),
-            in_ram,
+            on_ram_fs,
             advice,
             append_file: Arc::new(OnceLock::new()),
             mmap: Arc::new(Mutex::new(mmap)),
@@ -217,7 +217,7 @@ impl MmapFile {
 
         // `MADV_WILLNEED` reads the range ahead in a few large I/Os, even under `MADV_RANDOM`
         if let Some(range) = populate_range
-            && !in_ram
+            && !on_ram_fs
             && !crate::low_memory::low_memory_mode().skip_populate()
         {
             let bytes = mmap.as_bytes::<Random>();
@@ -317,7 +317,7 @@ impl UniversalRead for MmapFile {
     }
 
     fn populate(&self) -> UioResult<()> {
-        if !self.in_ram {
+        if !self.on_ram_fs {
             self.mmap.lock().populate();
         }
         self.resident.store(true, Ordering::Relaxed);
@@ -329,7 +329,7 @@ impl UniversalRead for MmapFile {
     }
 
     fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
-        if self.in_ram || self.resident.load(Ordering::Relaxed) {
+        if self.on_ram_fs || self.resident.load(Ordering::Relaxed) {
             // Already in RAM
             return;
         }
@@ -523,8 +523,12 @@ impl MmapFile {
                 // Map both before replacing either: on error the handle stays untouched,
                 // instead of `ptr`/`ptr_seq` pointing into a dropped mapping.
                 let (file, file_id) = open_file(self.path(), self.writeable)?;
-                let new_mmap =
-                    map_file(&file, self.writeable, populate && !self.in_ram, self.advice)?;
+                let new_mmap = map_file(
+                    &file,
+                    self.writeable,
+                    populate && !self.on_ram_fs,
+                    self.advice,
+                )?;
                 let new_mmap_seq = mmap_seq
                     .as_mut()
                     .map(|mmap_seq| map_file_sequential(&file).map(|new| (mmap_seq, new)))
@@ -872,7 +876,7 @@ mod tests {
             advice: AdviceSetting::Global,
         };
         let mmap = MmapFs.open(&path, options, ()).unwrap();
-        assert!(mmap.in_ram);
+        assert!(mmap.on_ram_fs);
         assert_eq!(allocated(), 0, "populated at open");
 
         mmap.populate().unwrap();
