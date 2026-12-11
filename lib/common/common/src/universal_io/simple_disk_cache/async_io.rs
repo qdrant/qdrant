@@ -60,17 +60,29 @@ where
             Populate::PreferBackground | Populate::Blocking => {
                 let remote = self.open_remote(&path, remote_extra.clone())?;
                 let local = if let (Some(local), Some(len)) = (reused, extra.known_len) {
-                    // A reused mirror fetches only the blocks it lacks.
-                    if let Some((block_range, fetch_range)) =
-                        missing_fetch(Some(&local), 0..len, len)
-                    {
-                        let content = remote
-                            .read_bytes_async(fetch_range, Sequential, REMOTE_READ_ALIGNMENT)
-                            .await?;
-                        // SAFETY: `content` is the remote content of `block_range`, clamped to EOF.
-                        unsafe { local.write_mmap_bytes(&content, block_range) };
+                    // A reused mirror streams the tail from its first missing block, like a
+                    // fresh one streams the whole file, and keeps the blocks it already has.
+                    match local.first_unfetched_byte() {
+                        Some(from) => {
+                            let ReusedMirror(local) = remote
+                                .read_from_into_async(
+                                    from,
+                                    move |remote_len| {
+                                        if remote_len != len {
+                                            return Err(std::io::Error::other(format!(
+                                                "remote length {remote_len} differs from the kept mirror's {len}"
+                                            ))
+                                            .into());
+                                        }
+                                        Ok(ReusedMirror(local))
+                                    },
+                                    |mirror, offset, bytes| mirror.0.write_unfetched_at(offset, bytes),
+                                )
+                                .await?;
+                            local
+                        }
+                        None => local,
                     }
-                    local
                 } else if extra.known_len == Some(0) {
                     LocalState::new(&local_path, 0, options)?
                 } else {
@@ -154,6 +166,9 @@ where
 /// before that, on a failed or abandoned read, it removes the mirror file. The fields drop in
 /// order, so the mirror is unmapped before its file is removed, as Windows requires.
 struct MirrorWriter(LocalState, TempPath);
+
+/// Fills the blocks a reused mirror lacks from a tail read.
+struct ReusedMirror(LocalState);
 
 impl<R> UniversalReadAsync for DiskCache<R>
 where
