@@ -68,7 +68,7 @@ jobs:
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
       - name: Install cross-compilation tools
-        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
+        uses: taiki-e/setup-cross-toolchain-action@926f9eb3af2b3f41b71e29cebb5615c3114be767 # v1.44.0
         with:
           target: x86_64-unknown-linux-musl
       - name: Setup sccache
