@@ -204,8 +204,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 };
                 let mut estimation = index.match_cardinality(&uuid.as_u128())?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Integer(_) => None,

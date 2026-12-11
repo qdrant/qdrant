@@ -45,6 +45,7 @@ use crate::types::{
     VectorDataConfig, VectorStorageType,
 };
 
+mod planner;
 mod read_only;
 mod update_only;
 
@@ -200,6 +201,16 @@ fn nested_filters() -> Vec<(Filter, bool)> {
         nested(json!({"should": [shop, {"has_id": [1, 2, 3]}]})),
         nested(json!({"must": [price], "must_not": [{"has_vector": ""}]})),
         nested(json!({"must": [cheap, {"slice": {"total": 2, "index": 0}}]})),
+        // A single positive field condition: the per-element posting list yields exactly
+        // the matching points, so the read takes them without checking each one
+        nested(json!({"must": [shop]})),
+        nested(json!({"should": [shops]})),
+        nested(json!({"must": [not_shops]})),
+        nested(json!({"must": [price]})),
+        nested(json!({"must": [rating]})),
+        nested(json!({"must": [available]})),
+        nested(json!({"must": [tag]})),
+        nested(json!({"must": [near]})),
     ];
     let not_covered = [
         // Values counts, emptiness and unindexed fields are checked in the payload
@@ -222,6 +233,24 @@ fn nested_filters() -> Vec<(Filter, bool)> {
         .map(|(filter, covered)| (serde_json::from_value(filter).unwrap(), covered))
         .collect();
 
+    // Single-condition nested filters as the alternatives of `should` and `min_should`
+    filters.push((
+        serde_json::from_value(json!({
+            "should": [nested(json!({"must": [shop]})), nested(json!({"must": [price]}))],
+        }))
+        .unwrap(),
+        true,
+    ));
+    filters.push((
+        serde_json::from_value(json!({
+            "min_should": {
+                "conditions": [nested(json!({"must": [shop]})), nested(json!({"must": [tag]}))],
+                "min_count": 1,
+            },
+        }))
+        .unwrap(),
+        true,
+    ));
     // Next to other conditions, and negated
     filters.push((
         serde_json::from_value(json!({

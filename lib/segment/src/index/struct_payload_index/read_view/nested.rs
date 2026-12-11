@@ -23,8 +23,10 @@ use super::StructPayloadIndexReadView;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::condition_checker::ConditionCheckerEnum;
-use crate::index::field_index::FieldIndexRead;
 use crate::index::field_index::nested_index::{ElementConditionChecker, ElementMapRead};
+use crate::index::field_index::{
+    CardinalityEstimation, FieldIndexRead, PrimaryClause, PrimaryCondition,
+};
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
@@ -90,6 +92,89 @@ where
         Ok(Some(ConditionCheckerEnum::Dyn(Box::new(
             NestedElementChecker { input_map, filter },
         ))))
+    }
+
+    /// Whether the primary clauses of `estimation` yield exactly the points matching `nested`.
+    ///
+    /// That holds when the nested filter is a single positive field condition, and the index
+    /// that estimated it, which also serves its primary clause, is a per-element index of the
+    /// array: its posting list holds the elements matching the condition, and a point matches
+    /// the nested filter iff one of its elements does. A regular index of the same path
+    /// flattens the values of all elements, which only coincides for some conditions, so it
+    /// doesn't count.
+    pub(super) fn nested_matches_primary_clause(
+        &self,
+        nested: &NestedCondition,
+        estimation: &CardinalityEstimation,
+    ) -> OperationResult<bool> {
+        let Filter {
+            should,
+            min_should,
+            must,
+            must_not,
+        } = nested.filter();
+        if min_should.is_some() || must_not.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Ok(false);
+        }
+        let ((Some([condition]), None) | (None, Some([condition]))) =
+            (must.as_deref(), should.as_deref())
+        else {
+            return Ok(false);
+        };
+        let field_condition = match condition {
+            Condition::Field(field_condition) => field_condition,
+            Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::Nested(_)
+            | Condition::Filter(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_) => return Ok(false),
+        };
+        // No index counts the values of an element, see `element_field_checker`
+        if field_condition.values_count.is_some() {
+            return Ok(false);
+        }
+
+        let array_key = nested.array_key();
+        let full_condition = FieldCondition {
+            key: array_key.extend(&field_condition.key),
+            ..field_condition.clone()
+        };
+        let is_clause = estimation.primary_clauses.iter().any(
+            |PrimaryClause {
+                 condition: clause,
+                 exp: _,
+             }| match clause {
+                PrimaryCondition::Condition(clause) => clause.as_ref() == &full_condition,
+                PrimaryCondition::Ids(_)
+                | PrimaryCondition::HasVector(_)
+                | PrimaryCondition::Points(_) => false,
+            },
+        );
+        if !is_clause {
+            return Ok(false);
+        }
+
+        let Some(indexes) = self.field_indexes.get(&full_condition.key) else {
+            return Ok(false);
+        };
+        // The first index serving the condition estimated it, see `estimate_field_condition`,
+        // and also reads its points, see `query_field`
+        for index in indexes {
+            if index
+                .element_condition_checker(&array_key, &full_condition)?
+                .is_some()
+            {
+                return Ok(true);
+            }
+            if index.estimate_cardinality(&full_condition)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(false)
     }
 
     /// `filter` over element offsets of `input_map`, which is set to the map of the first

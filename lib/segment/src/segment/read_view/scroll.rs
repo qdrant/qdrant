@@ -11,6 +11,8 @@ use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
+use crate::index::query_optimization::expected_checks::COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -23,14 +25,22 @@ where
     TPS: PayloadStorageRead,
     TVD: VectorDataRead,
 {
-    /// Estimates how many checks it would need for getting `limit` amount of points by streaming
-    /// and then filtering, versus getting all filtered points from the index and then sorting them
-    /// afterwards.
+    /// Estimates the cost of getting `limit` points matching `filter` by streaming points and
+    /// checking each against it, versus getting all filtered points from the index and then
+    /// sorting them afterwards. Returns true if the index is cheaper.
     ///
-    /// If the filter is restrictive enough to yield fewer points than the amount of points a
-    /// streaming approach would need to advance, it returns true.
+    /// When the checks read no cold field index, both costs are counted in checks of one
+    /// point, which cost about the same on either path: the expected number of points the
+    /// stream advances through until `limit` of them match, against the filter's `max`
+    /// cardinality.
+    ///
+    /// When they read cold field indexes (`memory: cold`), the paths differ in disk IO, see
+    /// [`FilterIo`]: the stream checks points one at a time, each waiting for the round trips
+    /// of every cold index it reads, while the index path reads posting lists sequentially and
+    /// checks its candidates in batches, whose reads overlap.
     pub fn should_pre_filter(
         &self,
+        filter: &Filter,
         query_cardinality: &CardinalityEstimation,
         limit: Option<usize>,
     ) -> bool {
@@ -45,10 +55,14 @@ where
         let exp_stream_checks =
             (limit.unwrap_or(available_points) as f64 / check_probability) as usize;
 
-        // Assume it would require about `query cardinality` checks.
-        let exp_index_checks = query_cardinality.max;
-
-        exp_stream_checks > exp_index_checks
+        match self.payload_index.filter_io(filter, query_cardinality) {
+            Some(filter_io) => cold_index_is_cheaper(&filter_io, exp_stream_checks),
+            None => {
+                // Assume it would require about `query cardinality` checks.
+                let exp_index_checks = query_cardinality.max;
+                exp_stream_checks > exp_index_checks
+            }
+        }
     }
 
     pub fn read_by_id_stream(
@@ -150,7 +164,7 @@ where
             None => Ok(self.read_by_id_stream(offset, limit, deferred_behavior)),
             Some(condition) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-                if self.should_pre_filter(&cardinality_estimation, limit) {
+                if self.should_pre_filter(condition, &cardinality_estimation, limit) {
                     self.filtered_read_by_index(
                         offset,
                         limit,
@@ -170,5 +184,58 @@ where
                 }
             }
         }
+    }
+}
+
+/// Whether reading candidates from the index costs less disk IO than streaming points and
+/// checking them one at a time, `stream_checks` times, on a filter whose checks read cold
+/// field indexes.
+///
+/// The stream waits for every read of every check in turn. The index path pays its
+/// preparation, then checks its candidates in batches, whose reads overlap: a batched read
+/// costs [`COLD_SERIAL_TO_BATCHED_CHECKS_RATIO`] times less than a serial one.
+fn cold_index_is_cheaper(filter_io: &FilterIo, stream_checks: usize) -> bool {
+    let FilterIo {
+        prepare_reads,
+        reads_per_check,
+        index_checks,
+    } = *filter_io;
+    // Both sides in batched reads, to avoid rounding small batches to whole round trips
+    let ratio = COLD_SERIAL_TO_BATCHED_CHECKS_RATIO;
+    let stream_cost = stream_checks
+        .saturating_mul(reads_per_check)
+        .saturating_mul(ratio);
+    let index_cost = prepare_reads
+        .saturating_mul(ratio)
+        .saturating_add(index_checks.saturating_mul(reads_per_check));
+    stream_cost > index_cost
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io(prepare_reads: usize, reads_per_check: usize, index_checks: usize) -> FilterIo {
+        FilterIo {
+            prepare_reads,
+            reads_per_check,
+            index_checks,
+        }
+    }
+
+    #[test]
+    fn test_serial_check_costs_a_batch_of_batched_checks() {
+        // 67 serial checks vs 440 batched ones: the per-segment numbers of #11941
+        assert!(cold_index_is_cheaper(&io(1, 1, 440), 67));
+        // One serial check is worth 16 batched ones
+        assert!(!cold_index_is_cheaper(&io(0, 1, 16), 1));
+        assert!(cold_index_is_cheaper(&io(0, 1, 15), 1));
+    }
+
+    #[test]
+    fn test_more_cold_fields_per_check_favor_the_index() {
+        // The preparation is paid once, the reads per check on every check
+        assert!(!cold_index_is_cheaper(&io(100, 1, 0), 50));
+        assert!(cold_index_is_cheaper(&io(100, 3, 0), 50));
     }
 }

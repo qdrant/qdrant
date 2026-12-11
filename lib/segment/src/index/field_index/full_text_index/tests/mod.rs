@@ -838,7 +838,7 @@ fn test_code_tokenizer_phrases() {
 /// (empty) index result instead of scanning every point.
 #[test]
 fn test_unseen_token_estimation_is_primary() {
-    use crate::index::field_index::PrimaryCondition;
+    use crate::index::field_index::{PrimaryClause, PrimaryCondition};
     use crate::types::{FieldCondition, Match, MatchPhrase};
 
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
@@ -886,7 +886,10 @@ fn test_unseen_token_estimation_is_primary() {
         assert_eq!(estimation.max, 0, "{condition:?}");
         assert_eq!(
             estimation.primary_clauses,
-            vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            vec![PrimaryClause {
+                condition: PrimaryCondition::Condition(Box::new(condition.clone())),
+                exp: 0,
+            }],
             "{condition:?}",
         );
 
