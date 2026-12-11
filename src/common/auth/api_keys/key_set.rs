@@ -128,6 +128,10 @@ impl ApiKeySet {
     pub fn read_write(&self) -> &[NamedKey] {
         &self.read_write
     }
+
+    pub fn read_only(&self) -> &[NamedKey] {
+        &self.read_only
+    }
 }
 
 /// Name of the key in `keys` equal to `key`, if any.
