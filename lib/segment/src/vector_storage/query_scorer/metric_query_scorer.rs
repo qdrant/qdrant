@@ -22,7 +22,7 @@ pub struct MetricQueryScorer<
 > {
     hw: HwScale,
     vector_storage: &'a TVectorStorage,
-    query: TypedDenseVector<TElement>,
+    query: Cow<'a, [TElement]>,
     metric: PhantomData<TMetric>,
 }
 
@@ -37,9 +37,21 @@ impl<
         query: TypedDenseVector<VectorElementType>,
         vector_storage: &'a TVectorStorage,
     ) -> Self {
-        let dim = query.len();
         let preprocessed_vector = TMetric::preprocess(query);
+        let query = TElement::slice_from_float_cow(Cow::Owned(preprocessed_vector));
+        Self::with_query(query, vector_storage)
+    }
 
+    /// Scores the stored vector of `point_id` against the others using its stored lanes directly,
+    /// matching [`Self::score_internal`] under `OrderedFloat` equality without re-running
+    /// `TMetric::preprocess`.
+    pub fn stored(point_id: PointOffsetType, vector_storage: &'a TVectorStorage) -> Self {
+        let query = vector_storage.get_dense::<Random>(point_id);
+        Self::with_query(query, vector_storage)
+    }
+
+    fn with_query(query: Cow<'a, [TElement]>, vector_storage: &'a TVectorStorage) -> Self {
+        let dim = query.len();
         Self {
             hw: HwScale {
                 cpu: dim * size_of::<TElement>(),
@@ -49,9 +61,7 @@ impl<
                     0
                 },
             },
-            query: TypedDenseVector::from(TElement::slice_from_float_cow(Cow::from(
-                preprocessed_vector,
-            ))),
+            query,
             vector_storage,
             metric: PhantomData,
         }

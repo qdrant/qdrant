@@ -851,6 +851,7 @@ impl<TStorage: EncodedStorage> SymmetricVectors for EncodedVectorsU8<TStorage> {
 
 impl<TStorage: EncodedStorage> EncodedVectors for EncodedVectorsU8<TStorage> {
     type EncodedQuery = EncodedQueryU8;
+    const INTERNAL_SCORER_MATCHES_PAIR_SCORE: bool = true;
 
     fn is_in_ram_or_mmap() -> bool {
         TStorage::is_in_ram_or_mmap()

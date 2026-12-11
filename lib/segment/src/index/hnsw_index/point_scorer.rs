@@ -16,7 +16,9 @@ use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::quantized::quantized_query_scorer::InternalScorerUnsupported;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::vector_storage::query_scorer::QueryScorerBytes;
-use crate::vector_storage::{NotDeletedChecker, RawScorer, RawScorerBuilder, VectorStorageRead};
+use crate::vector_storage::{
+    InternalScoreEquivalence, NotDeletedChecker, RawScorer, RawScorerBuilder, VectorStorageRead,
+};
 #[cfg(feature = "testing")]
 use crate::vector_storage::{VectorStorageEnum, new_raw_scorer};
 
@@ -124,6 +126,10 @@ impl RawScorer for RemappedRawScorer<'_> {
     fn scorer_bytes(&self) -> Option<&dyn QueryScorerBytes> {
         // Graph building scores by id only.
         None
+    }
+
+    fn internal_score_equivalence(&self) -> InternalScoreEquivalence {
+        self.inner.internal_score_equivalence()
     }
 }
 
@@ -330,6 +336,13 @@ impl<'a> FilteredScorer<'a> {
 
     pub fn raw_scorer(&self) -> &dyn RawScorer {
         self.raw_scorer.as_ref()
+    }
+
+    /// Contract on whether `score_point` / `score_points` match `score_internal(point_id, other)`
+    /// under `OrderedFloat` equality for the internal point this scorer was created for.
+    #[must_use]
+    pub fn internal_score_equivalence(&self) -> InternalScoreEquivalence {
+        self.raw_scorer.internal_score_equivalence()
     }
 
     pub fn filters(&self) -> &ScorerFilters<'a> {
@@ -958,6 +971,10 @@ mod tests {
                 storage.not_deleted_checker(&deleted),
             )
             .unwrap();
+            assert_eq!(
+                scorer.internal_score_equivalence(),
+                InternalScoreEquivalence::Equivalent,
+            );
             let mut scores = vec![0.0; POINTS];
             scorer.raw_scorer.score_points(&ids, &mut scores).unwrap();
             for (&id, &score) in ids.iter().zip(&scores) {
@@ -969,5 +986,297 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn internal_scorer_matches_score_internal_for_stored_vectors() {
+        use crate::spaces::metric::Metric;
+        use crate::spaces::simple::CosineMetric;
+        use crate::types::{
+            BinaryQuantizationConfig, CompressionRatio, Memory, ProductQuantizationConfig,
+            ScalarQuantizationConfig, ScalarType,
+        };
+        use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_byte_vector_storage;
+        use crate::vector_storage::multi_dense::volatile_multi_dense_vector_storage::new_volatile_multi_dense_vector_storage_half;
+
+        let _scope = ambient::test_guard();
+        let dir = tempfile::tempdir().unwrap();
+
+        let assert_internal_parity =
+            |storage: &VectorStorageEnum, quantized: Option<&QuantizedVectors>, label: &str| {
+                let count = storage.total_vector_count();
+                let deleted = BitVec::repeat(false, count);
+                let ids: Vec<PointOffsetType> = (0..count as PointOffsetType).collect();
+                for &point in &ids {
+                    let scorer = FilteredScorer::new_internal(
+                        point,
+                        storage,
+                        quantized,
+                        None,
+                        storage.not_deleted_checker(&deleted),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        scorer.internal_score_equivalence(),
+                        InternalScoreEquivalence::Equivalent,
+                        "{label}: expected Equivalent",
+                    );
+                    let mut scores = vec![0.0; count];
+                    scorer.raw_scorer.score_points(&ids, &mut scores).unwrap();
+                    for (&id, &score) in ids.iter().zip(&scores) {
+                        let internal = scorer.raw_scorer.score_internal(point, id);
+                        assert!(
+                            score == internal,
+                            "{label}: point {point}, id {id}: {score} != {internal}",
+                        );
+                    }
+                }
+            };
+
+        // 1. Unquantized dense Float32 + Cosine:
+        //    - 1,536-D AVX re-normalization counterexample (`1.5` at index 0, `0.00035` at
+        //      subsequent multiples of 32, normalized once via `CosineMetric::preprocess`),
+        //    - a non-unit vector inserted directly without normalization,
+        //    - and reference vectors to score against.
+        let mut avx_drift = vec![0.0f32; 1536];
+        avx_drift[0] = 1.5;
+        for idx in (32..1536).step_by(32) {
+            avx_drift[idx] = 0.00035;
+        }
+        let avx_drift = <CosineMetric as Metric<f32>>::preprocess(avx_drift);
+        let mut non_unit = vec![0.0f32; 1536];
+        non_unit[0] = 3.0;
+        non_unit[32] = 4.0;
+        let mut basis_0 = vec![0.0f32; 1536];
+        basis_0[0] = 1.0;
+        let mut basis_32 = vec![0.0f32; 1536];
+        basis_32[32] = 1.0;
+
+        let mut f32_dense = new_volatile_dense_vector_storage(1536, Distance::Cosine);
+        f32_dense
+            .insert_vector(0, VectorRef::from(&avx_drift))
+            .unwrap();
+        f32_dense
+            .insert_vector(1, VectorRef::from(&non_unit))
+            .unwrap();
+        f32_dense
+            .insert_vector(2, VectorRef::from(&basis_0))
+            .unwrap();
+        f32_dense
+            .insert_vector(3, VectorRef::from(&basis_32))
+            .unwrap();
+        assert_internal_parity(&f32_dense, None, "dense f32 cosine");
+
+        // External `FilteredScorer::new` must report Divergent conservatively.
+        let deleted_4 = BitVec::repeat(false, 4);
+        let external_scorer = FilteredScorer::new(
+            QueryVector::from(avx_drift.clone()),
+            &f32_dense,
+            None::<&QuantizedVectors>,
+            None,
+            &deleted_4,
+        )
+        .unwrap();
+        assert_eq!(
+            external_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Divergent,
+        );
+
+        // `new_block_scorer` with a non-identity `to_global` mapping must forward `Equivalent`
+        // and preserve local-ID batch `score_points == score_internal` parity.
+        let to_global: [PointOffsetType; 3] = [3, 0, 1];
+        let block_deleted = BitVec::repeat(false, to_global.len());
+        let local_ids: Vec<PointOffsetType> = (0..to_global.len() as PointOffsetType).collect();
+        for (local_idx, &global_id) in to_global.iter().enumerate() {
+            let block_scorer = FilteredScorer::new_block_scorer(
+                global_id,
+                &to_global,
+                &f32_dense,
+                None::<&QuantizedVectors>,
+                &block_deleted,
+            )
+            .unwrap();
+            assert_eq!(
+                block_scorer.internal_score_equivalence(),
+                InternalScoreEquivalence::Equivalent,
+            );
+            let mut scores = vec![0.0; local_ids.len()];
+            block_scorer
+                .raw_scorer
+                .score_points(&local_ids, &mut scores)
+                .unwrap();
+            for (&local_other, &score) in local_ids.iter().zip(&scores) {
+                let internal = block_scorer
+                    .raw_scorer
+                    .score_internal(local_idx as PointOffsetType, local_other);
+                assert!(
+                    score == internal,
+                    "block f32 cosine: local {local_idx} (global {global_id}), other {local_other}: {score} != {internal}",
+                );
+            }
+        }
+
+        // 2. Unquantized multi-dense Float32 + Cosine (1,536-D AVX drift row + orthogonal row)
+        let mut f32_multi = new_volatile_multi_dense_vector_storage(
+            1536,
+            Distance::Cosine,
+            MultiVectorConfig::default(),
+        );
+        let m_avx = MultiDenseVectorInternal::try_from(vec![avx_drift, basis_32.clone()]).unwrap();
+        let m_ref = MultiDenseVectorInternal::try_from(vec![basis_0, basis_32]).unwrap();
+        f32_multi.insert_vector(0, VectorRef::from(&m_avx)).unwrap();
+        f32_multi.insert_vector(1, VectorRef::from(&m_ref)).unwrap();
+        assert_internal_parity(&f32_multi, None, "multi-dense f32 cosine");
+
+        // 3. In-memory multi-dense Float16 + Cosine with known f16 lane-shift vector
+        let a = 0.50023f32;
+        let b = (1.0f32 - 3.0 * a * a).sqrt();
+        let v0 = vec![a, a, a, b];
+        let v1 = vec![0.0, 0.0, 0.0, 1.0];
+        let mut f16_multi = new_volatile_multi_dense_vector_storage_half(
+            4,
+            Distance::Cosine,
+            MultiVectorConfig::default(),
+        );
+        let mf16_0 =
+            MultiDenseVectorInternal::try_from(vec![v0, vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        let mf16_1 = MultiDenseVectorInternal::try_from(vec![v1]).unwrap();
+        f16_multi
+            .insert_vector(0, VectorRef::from(&mf16_0))
+            .unwrap();
+        f16_multi
+            .insert_vector(1, VectorRef::from(&mf16_1))
+            .unwrap();
+        assert_internal_parity(&f16_multi, None, "multi-dense f16 cosine");
+
+        // 4. Unquantized Uint8 + Cosine
+        let mut u8_dense = new_volatile_dense_byte_vector_storage(4, Distance::Cosine);
+        u8_dense
+            .insert_vector(0, VectorRef::from(&[10.0, 20.0, 30.0, 40.0][..]))
+            .unwrap();
+        u8_dense
+            .insert_vector(1, VectorRef::from(&[5.0, 15.0, 25.0, 35.0][..]))
+            .unwrap();
+        u8_dense
+            .insert_vector(2, VectorRef::from(&[255.0, 0.0, 128.0, 64.0][..]))
+            .unwrap();
+        assert_internal_parity(&u8_dense, None, "dense u8 cosine");
+
+        // 5. Quantized SQ8, BQ, and PQ over dense Float32 + Cosine
+        const Q_DIM: usize = 32;
+        const Q_POINTS: usize = 32;
+        let mut rng = StdRng::seed_from_u64(123);
+        let mut q_storage = new_volatile_dense_vector_storage(Q_DIM, Distance::Cosine);
+        for id in 0..Q_POINTS as PointOffsetType {
+            let v: Vec<f32> = (0..Q_DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+            let v = Distance::Cosine.preprocess_vector::<VectorElementType>(v);
+            q_storage.insert_vector(id, VectorRef::from(&v)).unwrap();
+        }
+
+        #[expect(deprecated, reason = "always_ram")]
+        let sq8_config = QuantizationConfig::from(ScalarQuantizationConfig {
+            r#type: ScalarType::Int8,
+            quantile: Some(0.99),
+            always_ram: None,
+            memory: Some(Memory::Pinned),
+        });
+        let sq8 = QuantizedVectors::create(
+            &q_storage,
+            &sq8_config,
+            QuantizedVectorsStorageType::Immutable,
+            &dir.path().join("sq8"),
+            1,
+            &DEFAULT_STOPPED,
+        )
+        .unwrap();
+        assert_internal_parity(&q_storage, Some(&sq8), "quantized SQ8");
+
+        // Also verify `new_block_scorer` with non-identity `to_global` on certified SQ8
+        let q_to_global: [PointOffsetType; 4] = [17, 3, 29, 0];
+        let q_block_deleted = BitVec::repeat(false, q_to_global.len());
+        let q_local_ids: Vec<PointOffsetType> = (0..q_to_global.len() as PointOffsetType).collect();
+        let sq8_block_scorer = FilteredScorer::new_block_scorer(
+            q_to_global[0],
+            &q_to_global,
+            &q_storage,
+            Some(&sq8),
+            &q_block_deleted,
+        )
+        .unwrap();
+        assert_eq!(
+            sq8_block_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Equivalent,
+        );
+        let mut sq8_block_scores = vec![0.0; q_local_ids.len()];
+        sq8_block_scorer
+            .raw_scorer
+            .score_points(&q_local_ids, &mut sq8_block_scores)
+            .unwrap();
+        for (&local_other, &score) in q_local_ids.iter().zip(&sq8_block_scores) {
+            let internal = sq8_block_scorer.raw_scorer.score_internal(0, local_other);
+            assert!(
+                score == internal,
+                "block SQ8: local 0, other {local_other}: {score} != {internal}",
+            );
+        }
+
+        #[expect(deprecated, reason = "always_ram")]
+        let bq_config = QuantizationConfig::from(BinaryQuantizationConfig {
+            always_ram: None,
+            memory: Some(Memory::Pinned),
+            encoding: None,
+            query_encoding: None,
+        });
+        let bq = QuantizedVectors::create(
+            &q_storage,
+            &bq_config,
+            QuantizedVectorsStorageType::Immutable,
+            &dir.path().join("bq"),
+            1,
+            &DEFAULT_STOPPED,
+        )
+        .unwrap();
+        assert_internal_parity(&q_storage, Some(&bq), "quantized BQ");
+
+        #[expect(deprecated, reason = "always_ram")]
+        let pq_config = QuantizationConfig::from(ProductQuantizationConfig {
+            compression: CompressionRatio::X4,
+            always_ram: None,
+            memory: Some(Memory::Pinned),
+        });
+        let pq = QuantizedVectors::create(
+            &q_storage,
+            &pq_config,
+            QuantizedVectorsStorageType::Immutable,
+            &dir.path().join("pq"),
+            1,
+            &DEFAULT_STOPPED,
+        )
+        .unwrap();
+        let q_deleted = BitVec::repeat(false, Q_POINTS);
+        let pq_internal_scorer = FilteredScorer::new_internal(
+            0,
+            &q_storage,
+            Some(&pq),
+            None,
+            q_storage.not_deleted_checker(&q_deleted),
+        )
+        .unwrap();
+        assert_eq!(
+            pq_internal_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Divergent,
+        );
+        let pq_block_scorer = FilteredScorer::new_block_scorer(
+            q_to_global[0],
+            &q_to_global,
+            &q_storage,
+            Some(&pq),
+            &q_block_deleted,
+        )
+        .unwrap();
+        assert_eq!(
+            pq_block_scorer.internal_score_equivalence(),
+            InternalScoreEquivalence::Divergent,
+        );
     }
 }

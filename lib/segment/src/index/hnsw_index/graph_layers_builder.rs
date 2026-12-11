@@ -26,6 +26,7 @@ use crate::index::hnsw_index::graph_layers::{GraphLayers, GraphLayersBase};
 use crate::index::hnsw_index::graph_links::{GraphLinksResidency, serialize_graph_links};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::visited_pool::{VisitedListHandle, VisitedPool};
+use crate::vector_storage::InternalScoreEquivalence;
 
 pub type LockedLinkContainer = RwLock<LinksContainer>;
 pub type LockedLayersContainer = Vec<LockedLinkContainer>;
@@ -624,6 +625,10 @@ impl GraphLayersBuilder {
             let iter = nearest.into_iter_sorted();
             let mut existing_links = self.links_layers[point_id as usize][curr_level].write();
             existing_links.fill_from_sorted_with_heuristic(iter, level_m, scorer);
+            match points_scorer.internal_score_equivalence() {
+                InternalScoreEquivalence::Equivalent => {}
+                InternalScoreEquivalence::Divergent => existing_links.invalidate_heuristic_cache(),
+            }
             existing_links.links().to_vec()
         };
 
@@ -1148,5 +1153,105 @@ mod tests {
         handle
             .join()
             .expect("subgraph_connectivity thread panicked");
+    }
+
+    #[test]
+    fn test_link_new_point_with_pq_invalidates_stale_prefix() {
+        use crate::data_types::vectors::VectorRef;
+        use crate::types::{
+            CompressionRatio, Memory, ProductQuantizationConfig, QuantizationConfig,
+        };
+        use crate::vector_storage::VectorStorage as _;
+        use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
+        use crate::vector_storage::quantized::quantized_vectors::{
+            QuantizedVectors, QuantizedVectorsStorageType,
+        };
+
+        let _scope = ambient::test_guard();
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut storage = new_volatile_dense_vector_storage(2, Distance::Euclid);
+        storage
+            .insert_vector(0, VectorRef::from(&[0.0f32, 0.0][..]))
+            .unwrap();
+        storage
+            .insert_vector(1, VectorRef::from(&[1.0f32, 1.0][..]))
+            .unwrap();
+        storage
+            .insert_vector(2, VectorRef::from(&[3.0f32, 0.0][..]))
+            .unwrap();
+        storage
+            .insert_vector(3, VectorRef::from(&[0.0f32, -4.0][..]))
+            .unwrap();
+        storage
+            .insert_vector(4, VectorRef::from(&[1.25f32, -0.5][..]))
+            .unwrap();
+
+        // Delete point 4 before calibrating PQ so exact centroids come from {0, 1, 2, 3}
+        // while all 5 vectors are encoded (4 snaps strictly to centroid (0, 0)).
+        storage.delete_vector(4).unwrap();
+
+        #[expect(deprecated, reason = "always_ram")]
+        let pq_config = QuantizationConfig::from(ProductQuantizationConfig {
+            compression: CompressionRatio::X8,
+            memory: Some(Memory::Pinned),
+            always_ram: None,
+        });
+        let quantized = QuantizedVectors::create(
+            &storage,
+            &pq_config,
+            QuantizedVectorsStorageType::Immutable,
+            dir.path(),
+            1,
+            &DEFAULT_STOPPED,
+        )
+        .unwrap();
+
+        // Re-insert 4 to clear its deleted flag while PQ keeps its centroid (0, 0) encoding.
+        storage
+            .insert_vector(4, VectorRef::from(&[1.25f32, -0.5][..]))
+            .unwrap();
+
+        // Exclude dummy centroid 0 from graph search.
+        let mut point_deleted = BitVec::repeat(false, 5);
+        point_deleted.set(0, true);
+
+        let make_scorer = |point_id: PointOffsetType| {
+            FilteredScorer::new_internal(
+                point_id,
+                &storage,
+                Some(&quantized),
+                None,
+                storage.not_deleted_checker(&point_deleted),
+            )
+            .unwrap()
+        };
+
+        let scorer_4 = make_scorer(4);
+        assert_eq!(
+            scorer_4.internal_score_equivalence(),
+            InternalScoreEquivalence::Divergent,
+        );
+        let adc_4_2 = scorer_4.raw_scorer().score_point(2).unwrap();
+        let sdc_1_2 = scorer_4.score_internal(1, 2);
+        let sdc_4_1 = scorer_4.score_internal(4, 1);
+        let sdc_4_2 = scorer_4.score_internal(4, 2);
+        let sdc_4_3 = scorer_4.score_internal(4, 3);
+        assert_eq!(adc_4_2, -3.3125);
+        assert_eq!(sdc_1_2, -5.0);
+        assert_eq!(sdc_4_1, -2.0);
+        assert_eq!(sdc_4_2, -9.0);
+        assert_eq!(sdc_4_3, -16.0);
+        assert!(adc_4_2 > sdc_1_2 && sdc_1_2 > sdc_4_2);
+        assert!(sdc_4_1 > sdc_4_2 && sdc_4_2 > sdc_4_3);
+
+        let builder = GraphLayersBuilder::new(5, HnswM::new(1, 2), 16, 4, true);
+        builder.link_new_point(1, make_scorer(1));
+        builder.link_new_point(2, make_scorer(2));
+        builder.link_new_point(4, scorer_4);
+        assert_eq!(builder.links(4, 0).links(), &[1, 2]);
+
+        builder.link_new_point(3, make_scorer(3));
+        assert_eq!(builder.links(4, 0).links(), &[1, 3]);
     }
 }
