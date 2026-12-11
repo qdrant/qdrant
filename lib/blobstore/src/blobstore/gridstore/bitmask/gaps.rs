@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use common::mmap::{Advice, AdviceSetting, create_and_ensure_length};
+use common::mmap::{Advice, AdviceSetting};
 use common::universal_io::{
-    Flusher, OpenOptions, Populate, TypedStorage, UniversalReadFs, UniversalWrite,
+    Flusher, OpenOptions, Populate, TypedStorage, UniversalReadFs, UniversalWrite, UniversalWriteFs,
 };
 use itertools::Itertools;
 
@@ -103,7 +103,7 @@ impl<S: UniversalWrite> BitmaskGaps<S> {
 
         let data: Vec<RegionGaps> = iter.collect();
         let length_in_bytes = data.len() * size_of::<RegionGaps>();
-        create_and_ensure_length(&path, length_in_bytes)?;
+        fs.create(&path, length_in_bytes)?;
 
         let options = OpenOptions {
             writeable: true,
@@ -150,7 +150,11 @@ impl<S: UniversalWrite> BitmaskGaps<S> {
     }
 
     /// Extends the file to fit the new regions
-    pub fn extend(&mut self, iter: impl ExactSizeIterator<Item = RegionGaps>) -> Result<()> {
+    pub fn extend(
+        &mut self,
+        fs: &S::Fs,
+        iter: impl ExactSizeIterator<Item = RegionGaps>,
+    ) -> Result<()> {
         let data: Vec<RegionGaps> = iter.collect();
         if data.is_empty() {
             return Ok(());
@@ -164,7 +168,7 @@ impl<S: UniversalWrite> BitmaskGaps<S> {
         let new_slice_len = prev_len + data.len();
         let new_length_in_bytes = new_slice_len * size_of::<RegionGaps>();
 
-        create_and_ensure_length(&self.path, new_length_in_bytes)?;
+        fs.create(&self.path, new_length_in_bytes)?;
 
         self.slice_store.live_reload()?;
 
@@ -727,7 +731,9 @@ mod tests {
             let config = GridstoreConfig::DEFAULT;
             let mut region_gaps: MmapBitmaskGaps =
                 BitmaskGaps::open(&MmapFs, dir_path, config).unwrap();
-            region_gaps.extend(more_gaps.clone().into_iter()).unwrap();
+            region_gaps
+                .extend(&MmapFs, more_gaps.clone().into_iter())
+                .unwrap();
             assert_eq!(region_gaps.len().unwrap(), gaps.len() + more_gaps.len());
             for (i, gap) in gaps.iter().chain(more_gaps.iter()).enumerate() {
                 assert_eq!(region_gaps.get(i).unwrap(), Some(*gap));

@@ -438,7 +438,7 @@ impl<V, S: UniversalWrite + UniversalAppend + 'static> Blobstore<V, S> {
     /// Create flusher that durably persists all pending changes when invoked.
     pub fn flusher(&self) -> Flusher {
         match &self.inner {
-            BlobstoreInner::Gridstore(storage) => storage.flusher(),
+            BlobstoreInner::Gridstore(storage) => storage.flusher(&self.fs),
             BlobstoreInner::Logstore(storage) => storage.flusher(),
         }
     }
