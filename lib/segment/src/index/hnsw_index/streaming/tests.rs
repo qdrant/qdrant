@@ -1,0 +1,113 @@
+use common::ambient;
+use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
+use common::types::{PointOffsetType, ScoredPointOffset};
+use common::universal_io::{MmapFs, UniversalKind, UniversalRead};
+use rand::rngs::StdRng;
+use rand::{RngExt as _, SeedableRng};
+use tempfile::Builder;
+
+use super::*;
+use crate::data_types::vectors::VectorElementType;
+use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
+use crate::fixtures::index_fixtures::{TestRawScorerProducer, random_vector};
+use crate::index::hnsw_index::graph_layers::SearchEntry;
+use crate::index::hnsw_index::graph_links::{GraphLinksFormat, GraphLinksResidency};
+use crate::index::hnsw_index::tests::create_graph_layer_builder_fixture;
+use crate::types::Distance;
+use crate::vector_storage::{DEFAULT_STOPPED, RawScorerBuilder};
+
+const DIM: usize = 8;
+const TOP: usize = 5;
+const EF: usize = 64;
+const DISTANCE: Distance = Distance::Cosine;
+
+/// The streaming search finds the exact top on a small graph, from an entry
+/// point and from seeds, for windows
+/// smaller and larger than the pipeline queue of the backend: local mmap, and
+/// a disk cache over a blob store (the cold read-only setup).
+#[test]
+fn test_streaming_with_vectors_finds_exact_top() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+    let (vector_holder, graph_layers_builder) =
+        create_graph_layer_builder_fixture(1000, 8, DIM, false, true, DISTANCE, &mut rng);
+    let graph_links_vectors = vector_holder.graph_links_vectors();
+    graph_layers_builder
+        .into_graph_layers(
+            dir.path(),
+            GraphLinksFormat::CompressedWithVectors
+                .with_param_for_tests(graph_links_vectors.as_ref()),
+            true,
+        )
+        .unwrap();
+
+    let graph = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+    check_exact_top(&graph, &vector_holder, &mut rng);
+
+    assert!(is_used_for(ColdFile::kind()));
+    let cold = ColdFs::new(dir.path());
+    let graph = GraphLayersBatched::open(&cold.fs, dir.path(), GraphLinksResidency::Cold).unwrap();
+    check_exact_top(&graph, &vector_holder, &mut rng);
+}
+
+fn check_exact_top<S: UniversalRead>(
+    graph: &GraphLayersBatched<S>,
+    vector_holder: &TestRawScorerProducer,
+    rng: &mut StdRng,
+) {
+    let entry = graph.entry_points.get_entry_point(|_| true).unwrap();
+    assert!(entry.level > 0, "test needs an upper-level descent");
+
+    for _ in 0..10 {
+        let query = random_vector(rng, DIM);
+        let query = DISTANCE.preprocess_vector::<VectorElementType>(query);
+        let links_scorer = vector_holder.scorer(query.clone());
+        let links_scorer_bytes = links_scorer.scorer_bytes().unwrap();
+        let base_scorer = vector_holder
+            .storage()
+            .build_raw_scorer(query.clone().into())
+            .unwrap();
+        let scorers = GraphWithVectorsScorers {
+            links: &links_scorer,
+            links_bytes: &links_scorer_bytes,
+            base: base_scorer.scorer_bytes().unwrap(),
+        };
+
+        let mut reference_top = FixedLengthPriorityQueue::new(TOP);
+        for idx in 0..graph.num_points() as PointOffsetType {
+            reference_top.push(ScoredPointOffset {
+                idx,
+                score: base_scorer.score_point(idx).unwrap(),
+            });
+        }
+        let reference = reference_top.into_sorted_vec();
+
+        // Seeds, as `HnswGraph::get_entry_point` makes them from filtered
+        // points: a few arbitrary points, scored by the links scorer.
+        let seeds = (0..3)
+            .map(|_| {
+                let idx = rng.random_range(0..graph.num_points() as PointOffsetType);
+                let score = links_scorer.score_point(idx).unwrap();
+                ScoredPointOffset { idx, score }
+            })
+            .collect();
+
+        for entry in [SearchEntry::Point(entry), SearchEntry::Seeds(seeds)] {
+            for window in [1, 4, 16, 64] {
+                let result =
+                    search_with_vectors(graph, TOP, EF, scorers, &entry, window, &DEFAULT_STOPPED)
+                        .unwrap();
+                assert_eq!(result, reference, "entry={entry:?}, window={window}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_streaming_only_for_network_backends() {
+    assert!(!is_used_for(UniversalKind::Mmap));
+    assert!(!is_used_for(UniversalKind::IoUring));
+    assert!(is_used_for(UniversalKind::CachedBlob));
+    assert!(is_used_for(UniversalKind::S3));
+}
