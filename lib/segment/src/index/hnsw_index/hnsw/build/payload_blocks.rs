@@ -18,7 +18,7 @@ use crate::index::hnsw_index::config::HnswGraphConfig;
 use crate::index::hnsw_index::hnsw::old_index::OldIndex;
 use crate::index::struct_payload_index::StructPayloadIndex;
 use crate::types::Condition::Field;
-use crate::types::{FieldCondition, Filter, PayloadFieldSchema, PayloadKeyType};
+use crate::types::{FieldCondition, Filter, IndexingEffort, PayloadFieldSchema, PayloadKeyType};
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 /// The payload blocks of one indexed field.
@@ -28,6 +28,9 @@ pub(super) struct FieldBlocks<'a> {
     pub progress: ProgressTracker,
     /// Which blocks to skip, besides those too large to build.
     pub skip: BlockSkip,
+    /// The points the blocks may hold in total, see
+    /// [`block_budget`](super::block_budget::block_budget). The blocks over it are left out.
+    pub budget: usize,
     /// The blocks, without their points: `loader` reads those, one block at a time, once the
     /// block is known to be small enough to build.
     pub blocks: Vec<PayloadBlockCondition>,
@@ -92,8 +95,8 @@ pub(super) fn payload_block_fields(
 }
 
 /// The first of `fields` whose payload blocks are too many to build without a main graph, see
-/// [`over_budget_without_main_graph`]. `None` if a build without a main graph can link the
-/// blocks of every field.
+/// [`over_budget_without_main_graph`]. `None` if a build of this `effort` without a main graph
+/// can link the blocks of every field.
 ///
 /// Decided from the cardinalities of the blocks of the payload index, before anything is
 /// built. A build that heals an old graph may link somewhat different blocks of a numeric
@@ -103,12 +106,13 @@ pub(super) fn field_over_budget_without_main_graph<'f>(
     payload_index: &StructPayloadIndex,
     config: &HnswGraphConfig,
     total_vector_count: usize,
+    effort: IndexingEffort,
     stopped: &AtomicBool,
 ) -> OperationResult<Option<&'f PayloadKeyType>> {
     for (field, schema) in fields {
         let blocks = field_payload_blocks(field, schema, payload_index, None, config, stopped)?;
         let cardinalities = blocks.iter().map(|block| block.cardinality);
-        if over_budget_without_main_graph(cardinalities, total_vector_count) {
+        if over_budget_without_main_graph(cardinalities, total_vector_count, effort) {
             return Ok(Some(field));
         }
     }

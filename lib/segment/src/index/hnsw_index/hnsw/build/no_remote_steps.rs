@@ -72,6 +72,7 @@ pub(super) fn start<'f>(
     _payload_index: &StructPayloadIndex,
     _vector_storage: &VectorStorageEnum,
     _config: &HnswGraphConfig,
+    _block_budget: usize,
     _stopped: &AtomicBool,
 ) -> OperationResult<()> {
     Ok(())

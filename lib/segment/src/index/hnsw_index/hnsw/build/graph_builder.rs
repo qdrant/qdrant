@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU64;
 use common::types::PointOffsetType;
 use rand::Rng;
 
-use super::block_budget::{block_budget, retain_within_budget};
+use super::block_budget::retain_within_budget;
 use super::block_filter::BlockSkip;
 use super::build_pool::BuildPool;
 use super::context::GraphBuildContext;
@@ -23,6 +23,7 @@ use crate::index::hnsw_index::graph_algorithm::MainGraphAlgorithm;
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::SINGLE_THREADED_HNSW_BUILD_THRESHOLD;
 use crate::index::hnsw_index::hnsw::old_index::OldIndex;
+#[cfg(feature = "gpu")]
 use crate::vector_storage::VectorStorageRead as _;
 
 /// How the graphs of a vector index get built.
@@ -195,15 +196,11 @@ impl<'a> GraphBuilder<'a> {
             field,
             progress,
             skip,
+            budget,
             mut blocks,
             loader,
         } = field;
         let counter = progress.track_progress(None);
-        let ctx = &self.local().ctx;
-        let budget = block_budget(
-            ctx.vector_storage.total_vector_count(),
-            ctx.has_main_graph(),
-        );
         let over_budget = retain_within_budget(&mut blocks, budget, |cardinality| {
             self.local().fits(cardinality)
         });

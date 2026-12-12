@@ -11,20 +11,31 @@ use std::fmt::Display;
 use log::debug;
 
 use crate::index::field_index::PayloadBlockCondition;
+use crate::types::IndexingEffort;
 
-/// The blocks of one field hold at most this many times the points of the segment, in total.
+/// The blocks of one field hold at most this many times the points of the segment, in total,
+/// in a build of this `effort`.
 ///
 /// Linking a point of a block takes 0.5 to 0.8 of the time of a point of the main graph, as
-/// measured, so the blocks of one field take at most about 6 times as long as the main
-/// graph.
+/// measured, so at `Medium` the blocks of one field take at most about 6 times as long as the
+/// main graph. Every effort above doubles the budget, and with it this bound.
 ///
 /// With one value per point, a field whose blocks do not overlap holds every point once, a
-/// numeric field twice, and an integer field with both lookup and range three times: all far
-/// below the budget. Text fields and fields with many values per point can exceed it, and
-/// then filters on the blocks left out lose recall: this trades build time for it.
-const BLOCK_BUDGET_SEGMENTS: usize = 8;
+/// numeric field twice, and an integer field with both lookup and range three times: below
+/// the budget of every effort. Text fields and fields with many values per point can exceed
+/// it, and then filters on the blocks left out lose recall: this trades build time for it,
+/// as the effort does for the main graph.
+fn budget_segments(effort: IndexingEffort) -> usize {
+    match effort {
+        IndexingEffort::Low => 4,
+        IndexingEffort::Medium => 8,
+        IndexingEffort::High => 16,
+        IndexingEffort::XHigh => 32,
+    }
+}
 
-/// The budget of one field, in points, in a segment of `total_vector_count` points.
+/// The budget of one field, in points, in a segment of `total_vector_count` points built with
+/// `effort`.
 ///
 /// In the units of block cardinality, which counts the points of the segment, with or without
 /// the vector.
@@ -32,20 +43,25 @@ const BLOCK_BUDGET_SEGMENTS: usize = 8;
 /// Without a main graph there is no budget: the blocks are all the links there are, and a
 /// block left out could not be searched at all. A build whose blocks would be over the budget
 /// gets a main graph instead, see [`over_budget_without_main_graph`].
-pub(super) fn block_budget(total_vector_count: usize, has_main_graph: bool) -> usize {
+pub(super) fn block_budget(
+    total_vector_count: usize,
+    has_main_graph: bool,
+    effort: IndexingEffort,
+) -> usize {
     if has_main_graph {
-        budget_with_main_graph(total_vector_count)
+        budget_with_main_graph(total_vector_count, effort)
     } else {
         usize::MAX
     }
 }
 
-fn budget_with_main_graph(total_vector_count: usize) -> usize {
-    total_vector_count.saturating_mul(BLOCK_BUDGET_SEGMENTS)
+fn budget_with_main_graph(total_vector_count: usize, effort: IndexingEffort) -> usize {
+    total_vector_count.saturating_mul(budget_segments(effort))
 }
 
 /// Whether the blocks of one field, of these cardinalities, are too many to build without a
-/// main graph: whether they hold more points in total than the budget the field has with one.
+/// main graph: whether they hold more points in total than the budget the field has with one,
+/// in a build of this `effort`.
 ///
 /// Without a main graph every block is linked, whatever its size, so the cost of the build
 /// follows from the values of its fields, and has no bound. Leaving blocks out is not safe
@@ -58,8 +74,12 @@ fn budget_with_main_graph(total_vector_count: usize) -> usize {
 pub(super) fn over_budget_without_main_graph(
     cardinalities: impl IntoIterator<Item = usize>,
     total_vector_count: usize,
+    effort: IndexingEffort,
 ) -> bool {
-    exceeds_budget(cardinalities, budget_with_main_graph(total_vector_count))
+    exceeds_budget(
+        cardinalities,
+        budget_with_main_graph(total_vector_count, effort),
+    )
 }
 
 /// Whether blocks of these cardinalities hold more points in total than `budget`.
@@ -158,6 +178,8 @@ fn within_budget(
 
 #[cfg(test)]
 mod tests {
+    use exhaustive::Exhaustive as _;
+
     use super::*;
     use crate::json_path::JsonPath;
     use crate::types::{FieldCondition, Match, ValueVariants};
@@ -260,21 +282,40 @@ mod tests {
         assert_eq!(stays(&[50, 10, 20, 30], 59, 40), [true, true, true, false]);
     }
 
+    /// The budget of the default effort is the one every build had before the effort set it.
+    /// A higher effort never has a smaller budget.
+    #[test]
+    fn budget_grows_with_the_effort() {
+        assert_eq!(IndexingEffort::default(), IndexingEffort::Medium);
+        assert_eq!(budget_segments(IndexingEffort::Medium), 8);
+
+        let efforts = [
+            IndexingEffort::Low,
+            IndexingEffort::Medium,
+            IndexingEffort::High,
+            IndexingEffort::XHigh,
+        ];
+        assert_eq!(efforts.len(), IndexingEffort::iter_exhaustive(None).count());
+        assert!(efforts.is_sorted_by_key(|&effort| budget_segments(effort)));
+    }
+
     #[test]
     fn budget_is_several_segments_with_a_main_graph_only() {
         let total_vector_count = 1000;
-        let budget = block_budget(total_vector_count, true);
-        let stays = stays_all_fit(&[total_vector_count; 100], budget);
-        assert_eq!(
-            stays.iter().filter(|&&stays| stays).count(),
-            BLOCK_BUDGET_SEGMENTS,
-        );
+        for effort in IndexingEffort::iter_exhaustive(None) {
+            let budget = block_budget(total_vector_count, true, effort);
+            let stays = stays_all_fit(&[total_vector_count; 100], budget);
+            assert_eq!(
+                stays.iter().filter(|&&stays| stays).count(),
+                budget_segments(effort),
+            );
 
-        let budget = block_budget(total_vector_count, false);
-        assert_eq!(
-            stays_all_fit(&[total_vector_count; 100], budget),
-            [true; 100]
-        );
+            let budget = block_budget(total_vector_count, false, effort);
+            assert_eq!(
+                stays_all_fit(&[total_vector_count; 100], budget),
+                [true; 100]
+            );
+        }
     }
 
     #[test]
@@ -289,20 +330,23 @@ mod tests {
     }
 
     /// A field whose blocks do not overlap is within the budget. It takes blocks that hold
-    /// every point more than `BLOCK_BUDGET_SEGMENTS` times in total to be over it.
+    /// every point more than [`budget_segments`] times in total to be over it.
     #[test]
     fn field_is_over_budget_without_main_graph_above_the_budget() {
         let total_vector_count = 1000;
-        let over = |blocks| {
-            over_budget_without_main_graph(
-                std::iter::repeat_n(total_vector_count, blocks),
-                total_vector_count,
-            )
-        };
-        assert!(!over(1));
-        assert!(!over(BLOCK_BUDGET_SEGMENTS));
-        assert!(over(BLOCK_BUDGET_SEGMENTS + 1));
-        assert!(!over_budget_without_main_graph([], 0));
+        for effort in IndexingEffort::iter_exhaustive(None) {
+            let over = |blocks| {
+                over_budget_without_main_graph(
+                    std::iter::repeat_n(total_vector_count, blocks),
+                    total_vector_count,
+                    effort,
+                )
+            };
+            assert!(!over(1));
+            assert!(!over(budget_segments(effort)));
+            assert!(over(budget_segments(effort) + 1));
+            assert!(!over_budget_without_main_graph([], 0, effort));
+        }
     }
 
     /// A remote build selects with a size limit that is not below the exact one, which the
