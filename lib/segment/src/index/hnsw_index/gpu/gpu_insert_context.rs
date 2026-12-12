@@ -40,6 +40,7 @@ pub struct GpuInsertContext {
 
     greedy_pipeline: Arc<gpu::Pipeline>,
     insert_pipeline: Arc<gpu::Pipeline>,
+    backlinks_pipeline: Arc<gpu::Pipeline>,
 
     updates_timer: std::time::Duration,
     updates_count: usize,
@@ -216,12 +217,16 @@ impl GpuInsertContext {
             .with_parameters(&insert_resources)
             .build("run_greedy_search.comp")?;
 
-        let insert_shader = ShaderBuilder::new(device.clone())
+        let mut insert_shader_builder = ShaderBuilder::new(device.clone());
+        insert_shader_builder
             .with_shader_code(include_str!("shaders/run_insert_vector.comp"))
             .with_parameters(gpu_vector_storage.as_ref())
             .with_parameters(&gpu_links)
             .with_parameters(&gpu_visited_flags)
-            .with_parameters(&insert_resources)
+            .with_parameters(&insert_resources);
+        let insert_shader = insert_shader_builder.build("run_insert_vector.comp")?;
+        let backlinks_shader = insert_shader_builder
+            .with_define("UPDATE_BACKLINKS")
             .build("run_insert_vector.comp")?;
 
         let greedy_pipeline = gpu::Pipeline::builder()
@@ -232,13 +237,17 @@ impl GpuInsertContext {
             .add_shader(greedy_search_shader.clone())
             .build(device.clone())?;
 
-        let insert_pipeline = gpu::Pipeline::builder()
-            .add_descriptor_set_layout(0, insert_resources.insert_descriptor_set_layout.clone())
-            .add_descriptor_set_layout(1, gpu_vector_storage.descriptor_set_layout())
-            .add_descriptor_set_layout(2, gpu_links.descriptor_set_layout())
-            .add_descriptor_set_layout(3, gpu_visited_flags.descriptor_set_layout())
-            .add_shader(insert_shader.clone())
-            .build(device.clone())?;
+        let build_insert_pipeline = |shader| {
+            gpu::Pipeline::builder()
+                .add_descriptor_set_layout(0, insert_resources.insert_descriptor_set_layout.clone())
+                .add_descriptor_set_layout(1, gpu_vector_storage.descriptor_set_layout())
+                .add_descriptor_set_layout(2, gpu_links.descriptor_set_layout())
+                .add_descriptor_set_layout(3, gpu_visited_flags.descriptor_set_layout())
+                .add_shader(shader)
+                .build(device.clone())
+        };
+        let insert_pipeline = build_insert_pipeline(insert_shader)?;
+        let backlinks_pipeline = build_insert_pipeline(backlinks_shader)?;
 
         let mut context = gpu::Context::new(device)?;
         context.clear_buffer(insert_resources.insert_atomics_buffer.clone())?;
@@ -254,6 +263,7 @@ impl GpuInsertContext {
             groups_count,
             greedy_pipeline,
             insert_pipeline,
+            backlinks_pipeline,
             updates_timer: Default::default(),
             updates_count: 0,
             patches_timer: Default::default(),
@@ -393,15 +403,20 @@ impl GpuInsertContext {
         self.context.run()?;
         self.context.wait_finish(GPU_TIMEOUT)?;
 
-        self.context.bind_pipeline(
-            self.insert_pipeline.clone(),
-            &[
-                self.insert_resources.insert_descriptor_set.clone(),
-                self.gpu_vector_storage.descriptor_set(),
-                self.gpu_links.descriptor_set(),
-                self.gpu_visited_flags.descriptor_set(),
-            ],
-        )?;
+        let descriptor_sets = [
+            self.insert_resources.insert_descriptor_set.clone(),
+            self.gpu_vector_storage.descriptor_set(),
+            self.gpu_links.descriptor_set(),
+            self.gpu_visited_flags.descriptor_set(),
+        ];
+        self.context
+            .bind_pipeline(self.insert_pipeline.clone(), &descriptor_sets)?;
+        self.context.dispatch(requests.len(), 1, 1)?;
+        // Finish every workgroup's search before backlinks change the graph it traverses.
+        self.context
+            .barrier_buffers(&[self.gpu_links.links_buffer()])?;
+        self.context
+            .bind_pipeline(self.backlinks_pipeline.clone(), &descriptor_sets)?;
         self.context.dispatch(requests.len(), 1, 1)?;
         self.context
             .barrier_buffers(&[
