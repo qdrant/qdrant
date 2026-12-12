@@ -10,9 +10,9 @@ use bytes::Bytes;
 use common::ambient;
 use common::generic_consts::Sequential;
 use common::universal_io::{
-    ChunkSink, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, ListedFile, MmapFs,
-    OpenExtra as _, OpenOptions, OwnedPipeline, Populate, ReadRange, UioResult, UniversalIoError,
-    UniversalKind, UniversalRead, UniversalReadFs, UniversalReadFsAsync,
+    DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, ListedFile, MmapFs, OpenExtra as _,
+    OpenOptions, OwnedPipeline, Populate, ReadRange, UioResult, UniversalIoError, UniversalKind,
+    UniversalRead, UniversalReadFs, UniversalReadFsAsync,
 };
 use futures::stream::{BoxStream, StreamExt};
 
@@ -415,13 +415,6 @@ fn disk_cache_failed_async_prefill_removes_the_mirror() {
 #[derive(Default)]
 struct TestSink(Vec<(u64, Vec<u8>)>);
 
-impl ChunkSink for TestSink {
-    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
-        self.0.push((offset, bytes.to_vec()));
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn blob_file_read_from_into_async_tail_and_empty() {
     let _scope = ambient::async_test_guard();
@@ -430,11 +423,15 @@ async fn blob_file_read_from_into_async_tail_and_empty() {
     let source = CountingSource::new(DATA);
     let counters = source.counters.clone();
     let file = BlobFile::new(source, BridgeRuntime::global(), "obj");
+    let write = |sink: &mut TestSink, offset: u64, bytes: &[u8]| {
+        sink.0.push((offset, bytes.to_vec()));
+        UioResult::Ok(())
+    };
 
     // Tail read from a positive offset
     let from = 10u64;
     let sink = file
-        .read_from_into_async(from, |_| Ok(TestSink::default()))
+        .read_from_into_async(from, |_| Ok(TestSink::default()), write)
         .await
         .unwrap();
 
@@ -445,7 +442,7 @@ async fn blob_file_read_from_into_async_tail_and_empty() {
 
     // Empty tail at EOF
     let sink = file
-        .read_from_into_async(DATA.len() as u64, |_| Ok(TestSink::default()))
+        .read_from_into_async(DATA.len() as u64, |_| Ok(TestSink::default()), write)
         .await
         .unwrap();
 

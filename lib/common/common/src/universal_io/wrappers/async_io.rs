@@ -8,7 +8,7 @@ use super::read_only::{ReadOnly, ReadOnlyFs};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::AccessPattern;
 use crate::universal_io::{
-    ChunkSink, ListedFile, OpenOptions, UioResult, UniversalReadAsync, UniversalReadFsAsync,
+    ListedFile, OpenOptions, UioResult, UniversalReadAsync, UniversalReadFsAsync,
 };
 
 impl<F: UniversalReadFsAsync> UniversalReadFsAsync for ReadOnlyFs<F> {
@@ -53,16 +53,18 @@ where
     }
 
     #[inline]
-    fn read_from_into_async<W, I>(
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static,
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
     {
-        self.0.read_from_into_async(from, init)
+        self.0.read_from_into_async(from, init, write)
     }
 
     #[inline]

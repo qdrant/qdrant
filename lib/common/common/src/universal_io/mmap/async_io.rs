@@ -16,8 +16,8 @@ use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::AccessPattern;
 use crate::universal_io::traits::read_from_via_read_bytes;
 use crate::universal_io::{
-    ChunkSink, ListedFile, OpenOptions, UioResult, UniversalRead, UniversalReadAsync,
-    UniversalReadFs, UniversalReadFsAsync, UniversalWriteFs, UniversalWriteFsAsync, local_file_ops,
+    ListedFile, OpenOptions, UioResult, UniversalRead, UniversalReadAsync, UniversalReadFs,
+    UniversalReadFsAsync, UniversalWriteFs, UniversalWriteFsAsync, local_file_ops,
 };
 
 impl UniversalReadFsAsync for MmapFs {
@@ -61,16 +61,18 @@ impl UniversalReadAsync for MmapFile {
     ) -> impl Future<Output = UioResult<ACow<'_>>> {
         ready(self.read_bytes(range, access_pattern, align))
     }
-    fn read_from_into_async<W, I>(
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static,
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
     {
-        read_from_via_read_bytes(self, from, init)
+        read_from_via_read_bytes(self, from, init, write)
     }
 
     fn populate_range_async(&self, _range: Range<u64>) -> impl Future<Output = UioResult<()>> {
