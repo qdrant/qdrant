@@ -20,6 +20,7 @@ use crate::types::{
     VectorNameBuf,
 };
 use crate::vector_storage::read_only::VectorStorageReadEnum;
+use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::read_only::ReadOnlySparseVectorStorage;
 
 /// Vectors loaded by the diff phase, keyed by name, ready to install.
@@ -205,6 +206,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         let storage = VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
             fs,
             &path,
+            SparseStorageDatatype::Float32,
             super::lifecycle::sparse_storage_populate(config),
         )?));
         let storage = Arc::new(AtomicRefCell::new(storage));

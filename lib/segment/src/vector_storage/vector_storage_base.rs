@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use blobstore::Blob;
 use common::bitvec::BitSlice;
 use common::generic_consts::{AccessPattern, Random};
 use common::types::{PointOffsetType, ScoreType};
@@ -23,9 +22,10 @@ use super::graph_vectors::GraphVectors;
 use super::multi_dense::appendable_mmap_multi_dense_vector_storage::AppendableMmapMultiDenseVectorStorage;
 use super::multi_dense::volatile_multi_dense_vector_storage::VolatileMultiDenseVectorStorage;
 use super::raw_scorer::NotDeletedChecker;
-use super::sparse::StoredSparseVector;
+use super::sparse::SparseStorageDatatype;
 use super::sparse::empty_sparse_vector_storage::EmptySparseVectorStorage;
 use super::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
+use super::sparse::sparse_blobs::{decode_untrusted_sparse_bytes, encode_sparse_bytes};
 use super::sparse::volatile_sparse_vector_storage::VolatileSparseVectorStorage;
 use super::turbo::multi_turbo::AppendableMmapMultiTurboVectorStorage;
 use super::turbo::{AppendableMmapTurboVectorStorage, TurboVectorStorageImpl};
@@ -391,18 +391,22 @@ pub trait SparseVectorStorageRead: VectorStorageRead {
     where
         F: FnMut(usize, SparseVector);
 
-    /// Serialized sparse vector bytes, in the lossless on-disk
-    /// [`StoredSparseVector`] form. Never zero-copy: re-encoding allocates the
-    /// returned buffer. Prefer this over [`Self::with_sparse_bytes_opt`] when an
-    /// owned `Vec<u8>` is needed, to skip an extra copy.
+    /// Serialized sparse vector bytes, in the storage-native on-disk form of
+    /// the storage's datatype ([`StoredSparseVector`] for float32). Never
+    /// zero-copy: re-encoding allocates the returned buffer. Prefer this over
+    /// [`Self::with_sparse_bytes_opt`] when an owned `Vec<u8>` is needed, to
+    /// skip an extra copy.
+    ///
+    /// [`StoredSparseVector`]: super::sparse::StoredSparseVector
     fn sparse_bytes_opt<P: AccessPattern>(
         &self,
         key: PointOffsetType,
     ) -> OperationResult<Option<Vec<u8>>> {
+        let datatype = SparseStorageDatatype::try_from(self.datatype())?;
         let Some(sparse) = self.get_sparse_opt::<P>(key)? else {
             return Ok(None);
         };
-        Ok(Some(StoredSparseVector::from(&sparse).to_bytes()))
+        Ok(Some(encode_sparse_bytes(datatype, &sparse)))
     }
 
     /// Borrow-based form of [`Self::sparse_bytes_opt`].
@@ -1162,15 +1166,16 @@ fn insert_multi_bytes<T: PrimitiveVectorElement, S: MultiVectorStorageRead<T> + 
     storage.insert_vector(key, VectorRef::MultiDense(multi.as_vec_ref()))
 }
 
-/// Insert a sparse vector from its storage-native bytes (the lossless
-/// [`StoredSparseVector`] bincode form returned by
+/// Insert a sparse vector from its storage-native bytes (the bincode form of
+/// the storage's datatype returned by
 /// [`SparseVectorStorageRead::sparse_bytes_opt`]).
 fn insert_sparse_bytes<S: VectorStorage>(
     storage: &mut S,
     key: PointOffsetType,
     bytes: &[u8],
 ) -> OperationResult<()> {
-    let sparse = StoredSparseVector::decode_untrusted_bytes(bytes)?;
+    let datatype = SparseStorageDatatype::try_from(storage.datatype())?;
+    let sparse = decode_untrusted_sparse_bytes(datatype, bytes)?;
     storage.insert_vector(key, VectorRef::from(&sparse))
 }
 
