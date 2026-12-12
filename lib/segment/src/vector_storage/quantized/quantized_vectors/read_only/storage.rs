@@ -111,6 +111,32 @@ impl<S: UniversalRead> fmt::Debug for ReadOnlyQuantizedVectorStorage<S> {
 }
 
 impl<S: UniversalRead> ReadOnlyQuantizedVectorStorage<S> {
+    /// Bytes of the quantized vectors of one point: the mean over points for multivectors.
+    pub fn point_size_bytes(&self) -> usize {
+        match self {
+            ReadOnlyQuantizedVectorStorage::ScalarRam(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::ScalarMmap(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::PQRam(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::PQMmap(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::BinaryRam(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::BinaryMmap(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::TQRam(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::TQMmap(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::ScalarRamMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::ScalarMmapMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::PQRamMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::PQMmapMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::BinaryRamMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::BinaryMmapMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::TQRamMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::TQMmapMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::BinaryChunked(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::TQChunked(q) => q.quantized_vector_size(),
+            ReadOnlyQuantizedVectorStorage::BinaryChunkedMulti(q) => q.mean_point_size_bytes(),
+            ReadOnlyQuantizedVectorStorage::TQChunkedMulti(q) => q.mean_point_size_bytes(),
+        }
+    }
+
     pub fn is_cold(&self) -> bool {
         match self {
             ReadOnlyQuantizedVectorStorage::ScalarRam(q) => q.is_cold(),

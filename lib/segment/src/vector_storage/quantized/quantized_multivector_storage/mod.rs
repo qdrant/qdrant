@@ -391,6 +391,15 @@ where
     pub fn vectors_count(&self) -> usize {
         self.offsets.len()
     }
+
+    /// Mean bytes of the quantized inner vectors of one point.
+    pub fn mean_point_size_bytes(&self) -> usize {
+        let inner_bytes = self
+            .quantized_storage
+            .vectors_count()
+            .saturating_mul(self.quantized_storage.quantized_vector_size());
+        inner_bytes.checked_div(self.offsets.len()).unwrap_or(0)
+    }
 }
 
 impl<QuantizedStorage, TMultivectorOffsetsStorage> EncodedVectors
