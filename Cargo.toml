@@ -11,7 +11,7 @@ homepage = "https://qdrant.tech/"
 repository = "https://github.com/qdrant/qdrant"
 license = "Apache-2.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 default-run = "qdrant"
 
 [lints]
@@ -261,7 +261,7 @@ memchr = "2.8.0"
 memmap2 = "0.9.10"
 mockito = "1.7"
 murmur3_32 = "0.1"
-nix = { version = "0.32", features = ["feature", "fs", "resource"] }
+nix = { version = "0.32", features = ["feature", "fs", "mman", "resource"] }
 num-traits = "0.2.19"
 num_cpus = "1.17"
 object_store = { version = "0.14.0", features = ["aws", "gcp", "azure"] }

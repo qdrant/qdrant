@@ -13,6 +13,8 @@
 
 use std::sync::OnceLock;
 
+use crate::mmap::huge_mapped_bytes;
+
 /// Reader returning current process resident memory in bytes, or `None` if
 /// unavailable on this invocation.
 pub type ResidentBytesReader = fn() -> Option<usize>;
@@ -27,5 +29,5 @@ pub fn set_resident_bytes_reader(reader: ResidentBytesReader) {
 
 /// Current process resident memory in bytes, read fresh on every call.
 pub fn resident_bytes() -> Option<usize> {
-    READER.get()?()
+    Some(READER.get()?()? + huge_mapped_bytes())
 }
