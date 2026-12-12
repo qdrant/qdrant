@@ -37,6 +37,7 @@ use tokio::runtime::Handle;
 use tokio::signal;
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::InterceptedService;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
@@ -143,7 +144,10 @@ pub fn init(
         let reflection_service_v1 = reflection_service().build_v1().unwrap();
         let reflection_service_v1alpha = reflection_service().build_v1alpha().unwrap();
 
-        log::info!("Qdrant gRPC listening on {grpc_port}");
+        // checking actually bound port is needed when port 0 is requested
+        let listener = tokio::net::TcpListener::bind(socket).await?;
+        let bound_port = listener.local_addr()?.port();
+        log::info!("Qdrant gRPC listening on {bound_port}");
 
         let mut server = Server::builder()
             // Use a high limit for pending accept reset streams.
@@ -226,9 +230,12 @@ pub fn init(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
             )
-            .serve_with_shutdown(socket, async {
-                wait_stop_signal("gRPC service").await;
-            })
+            .serve_with_incoming_shutdown(
+                TcpIncoming::from(listener).with_nodelay(Some(true)), // Default of tonic::transport::Server
+                async {
+                    wait_stop_signal("gRPC service").await;
+                },
+            )
             .await
             .map_err(helpers::tonic_error_to_io_error)
     })?;
@@ -307,7 +314,10 @@ pub fn init_internal(
             let raft_service =
                 RaftService::new(to_consensus, consensus_state, tls_config.is_some());
 
-            log::debug!("Qdrant internal gRPC listening on {internal_grpc_port}");
+            // checking actually bound port is needed when port 0 is requested
+            let listener = tokio::net::TcpListener::bind(socket).await?;
+            let bound_port = listener.local_addr()?.port();
+            log::debug!("Qdrant internal gRPC listening on {bound_port}");
 
             let mut server = Server::builder()
                 // Internally use a high limit for pending accept streams.
@@ -327,7 +337,9 @@ pub fn init_internal(
             if let Some(config) = tls_config {
                 log::info!("TLS enabled for internal gRPC API (TTL not supported)");
 
-                server = server.tls_config(config)?;
+                server = server
+                    .tls_config(config)
+                    .map_err(helpers::tonic_error_to_io_error)?;
             } else {
                 log::info!("TLS disabled for internal gRPC API");
             };
@@ -390,10 +402,16 @@ pub fn init_internal(
                         .accept_compressed(CompressionEncoding::Gzip)
                         .max_decoding_message_size(usize::MAX),
                 )
-                .serve_with_shutdown(socket, async {
-                    wait_stop_signal("internal gRPC").await;
-                })
+                .serve_with_incoming_shutdown(
+                    TcpIncoming::from(listener)
+                        .with_nodelay(Some(true)) // default of tonic::transport::Server
+                        .with_keepalive(Some(keepalive_interval)),
+                    async {
+                        wait_stop_signal("internal gRPC").await;
+                    },
+                )
                 .await
+                .map_err(helpers::tonic_error_to_io_error)
         })
         .unwrap();
     Ok(())
