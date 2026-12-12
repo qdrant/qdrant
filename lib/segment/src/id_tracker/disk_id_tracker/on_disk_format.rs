@@ -372,6 +372,33 @@ pub fn decode_num_block(bytes: &[u8]) -> Vec<(u128, PointOffsetType)> {
         .collect()
 }
 
+/// Offset of numeric `key` in an encoded numeric run block, by a binary search over the
+/// encoded entries: a lookup reads a handful of them instead of decoding the whole block.
+pub fn find_in_num_block(bytes: &[u8], key: u64) -> Option<PointOffsetType> {
+    let entries = bytes.as_chunks::<{ NUM_ENTRY_SIZE as usize }>().0;
+    let position = entries
+        .binary_search_by_key(&key, |entry| {
+            u64::from_le_bytes(entry[0..8].try_into().unwrap())
+        })
+        .ok()?;
+    Some(u32::from_le_bytes(
+        entries[position][8..12].try_into().unwrap(),
+    ))
+}
+
+/// [`find_in_num_block`] for an encoded UUID run block.
+pub fn find_in_uuid_block(bytes: &[u8], key: u128) -> Option<PointOffsetType> {
+    let entries = bytes.as_chunks::<{ UUID_ENTRY_SIZE as usize }>().0;
+    let position = entries
+        .binary_search_by_key(&key, |entry| {
+            u128::from_le_bytes(entry[0..16].try_into().unwrap())
+        })
+        .ok()?;
+    Some(u32::from_le_bytes(
+        entries[position][16..20].try_into().unwrap(),
+    ))
+}
+
 /// Decode a UUID run block (`(u128 key, u32 offset)` entries) from raw bytes.
 pub fn decode_uuid_block(bytes: &[u8]) -> Vec<(u128, PointOffsetType)> {
     bytes
@@ -384,4 +411,48 @@ pub fn decode_uuid_block(bytes: &[u8]) -> Vec<(u128, PointOffsetType)> {
             (key, offset)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The in-place search finds what decoding the block and searching it does, for every key
+    /// of a block and for keys between, before and after them.
+    #[test]
+    fn test_find_in_block_matches_decoded_search() {
+        for len in [0u64, 1, 2, 7, u64::from(NUM_BLOCK_ENTRIES)] {
+            let keys: Vec<u64> = (0..len).map(|i| i * 3 + 1).collect();
+
+            let mut num = Vec::new();
+            for (offset, &key) in keys.iter().enumerate() {
+                num.extend_from_slice(&key.to_le_bytes());
+                num.extend_from_slice(&(offset as u32 * 5).to_le_bytes());
+            }
+            let decoded = decode_num_block(&num);
+            for key in 0..len * 3 + 3 {
+                let expected = decoded
+                    .binary_search_by_key(&u128::from(key), |(k, _)| *k)
+                    .ok()
+                    .map(|i| decoded[i].1);
+                assert_eq!(find_in_num_block(&num, key), expected, "num key {key}");
+            }
+
+            let mut uuid = Vec::new();
+            for (offset, &key) in keys.iter().enumerate() {
+                // Keys that differ in the high bits too
+                uuid.extend_from_slice(&(u128::from(key) << 64 | u128::from(key)).to_le_bytes());
+                uuid.extend_from_slice(&(offset as u32 * 5).to_le_bytes());
+            }
+            let decoded = decode_uuid_block(&uuid);
+            for key in 0..len * 3 + 3 {
+                let key = u128::from(key) << 64 | u128::from(key);
+                let expected = decoded
+                    .binary_search_by_key(&key, |(k, _)| *k)
+                    .ok()
+                    .map(|i| decoded[i].1);
+                assert_eq!(find_in_uuid_block(&uuid, key), expected, "uuid key {key}");
+            }
+        }
+    }
 }

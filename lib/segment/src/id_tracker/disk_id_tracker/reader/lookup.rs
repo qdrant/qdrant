@@ -9,6 +9,7 @@ use super::DiskMappingReader;
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::disk_id_tracker::on_disk_format::{
     NUM_ENTRY_SIZE, UUID_ENTRY_SIZE, decode_external, decode_num_block, decode_uuid_block,
+    find_in_num_block, find_in_uuid_block,
 };
 use crate::types::PointIdType;
 
@@ -85,22 +86,20 @@ impl<S: UniversalRead> DiskMappingReader<S> {
         let Some(block) = self.num_block_of(key) else {
             return Ok(None);
         };
-        let entries = self.read_num_block(block)?;
-        Ok(entries
-            .binary_search_by_key(&u128::from(key), |(k, _)| *k)
-            .ok()
-            .map(|idx| entries[idx].1))
+        let bytes = self
+            .e2i
+            .read::<_, u8>(self.num_block_range(block), Random)?;
+        Ok(find_in_num_block(bytes.as_ref(), key))
     }
 
     fn lookup_uuid(&self, key: u128) -> OperationResult<Option<PointOffsetType>> {
         let Some(block) = self.uuid_block_of(key) else {
             return Ok(None);
         };
-        let entries = self.read_uuid_block(block)?;
-        Ok(entries
-            .binary_search_by_key(&key, |(k, _)| *k)
-            .ok()
-            .map(|idx| entries[idx].1))
+        let bytes = self
+            .e2i
+            .read::<_, u8>(self.uuid_block_range(block), Random)?;
+        Ok(find_in_uuid_block(bytes.as_ref(), key))
     }
 
     /// External→internal lookup ignoring deletion (the caller applies its own
@@ -151,18 +150,19 @@ impl<S: UniversalRead> DiskMappingReader<S> {
 
         self.e2i
             .read_batch(ranges, Random, |(is_uuid, key), bytes| {
-                let entries = if is_uuid {
-                    decode_uuid_block(bytes)
+                let (id, offset) = if is_uuid {
+                    (
+                        PointIdType::Uuid(Uuid::from_u128(key)),
+                        find_in_uuid_block(bytes, key),
+                    )
                 } else {
-                    decode_num_block(bytes)
+                    (
+                        PointIdType::NumId(key as u64),
+                        find_in_num_block(bytes, key as u64),
+                    )
                 };
-                if let Ok(pos) = entries.binary_search_by_key(&key, |(k, _)| *k) {
-                    let id = if is_uuid {
-                        PointIdType::Uuid(Uuid::from_u128(key))
-                    } else {
-                        PointIdType::NumId(key as u64)
-                    };
-                    on_found(id, entries[pos].1)?;
+                if let Some(offset) = offset {
+                    on_found(id, offset)?;
                 }
                 Ok(())
             })
