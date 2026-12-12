@@ -103,6 +103,8 @@ mod async_io;
 mod cached;
 mod file;
 mod fs;
+#[cfg(feature = "testing")]
+mod local_source;
 mod pipeline;
 mod read;
 mod runtime;
@@ -122,6 +124,8 @@ mod tests;
 pub use cached::{CachedBlobFile, CachedBlobFs, CachedBlobFsContext, CachedBlobReadPipeline};
 pub use file::BlobFile;
 pub use fs::BlobFs;
+#[cfg(feature = "testing")]
+pub use local_source::LocalSource;
 pub use pipeline::BlobReadPipeline;
 pub use read::{AsyncRead, OffsetByteStream, with_running_offsets};
 pub use runtime::BridgeRuntime;

@@ -158,7 +158,7 @@ where
             ),
             Some(filter) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(filter)?;
-                if self.should_pre_filter(&cardinality_estimation, limit) {
+                if self.should_pre_filter(filter, &cardinality_estimation, limit) {
                     self.filtered_read_by_index_ordered(
                         order_by,
                         limit,

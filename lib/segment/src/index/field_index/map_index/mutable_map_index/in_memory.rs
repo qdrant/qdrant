@@ -9,7 +9,7 @@ use common::universal_io::UserData;
 use itertools::Itertools as _;
 use roaring::RoaringBitmap;
 
-use super::super::read_ops::MapIndexRead;
+use super::super::read_ops::{MapIndexRead, default_count_for_values_batch};
 use super::super::{IdIter, MapIndexKey};
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::utils::check_each_sequential;
@@ -173,6 +173,14 @@ where
         Ok(self.map.get(value).map(|p| p.len() as usize))
     }
 
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        default_count_for_values_batch(self, values, f)
+    }
+
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         Ok(self
             .map
@@ -188,7 +196,7 @@ where
         Ok(Box::new(
             values
                 .flat_map(move |value| self.map.get(value.borrow()).into_iter().flatten())
-                .unique(),
+                .unique_with_hasher(ahash::RandomState::new()),
         ))
     }
 

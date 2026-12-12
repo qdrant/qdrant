@@ -23,6 +23,8 @@ impl<S: UniversalRead> ImmutableFullTextIndex<S> {
         populate: Populate,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        // Restoring a snapshot validates the postings loaded here, keep `has_positions` in sync
+        // with `validate_postings`
         let has_positions = config.phrase_matching == Some(true);
         let Some((inverted_index, files)) =
             ImmutableInvertedIndex::open(fs, &path, populate, has_positions, deleted_points)?

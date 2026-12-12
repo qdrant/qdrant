@@ -174,8 +174,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
             ValueVariants::Integer(integer) => {
                 let mut estimation = index.match_cardinality(integer)?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Bool(_) => None,
@@ -191,10 +190,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
                 }
             }
             AnyVariants::Integers(integers) => {
-                let estimations = integers
-                    .iter()
-                    .map(|integer| index.match_cardinality(integer))
-                    .collect::<OperationResult<Vec<_>>>()?;
+                let mut estimations = Vec::with_capacity(integers.len());
+                index.count_for_values_batch(integers.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {

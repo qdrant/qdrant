@@ -77,6 +77,7 @@ uuid = { workspace = true }
 sysinfo = { workspace = true }
 ordered-float = { workspace = true }
 ahash = { workspace = true }
+url = { workspace = true }
 urlencoding = { workspace = true }
 
 config = { version = "0.15.22", default-features = false, features = ["yaml"] }
@@ -99,14 +100,14 @@ rustls = { version = "0.23.37", default-features = false, features = [
     "logging",
     "std",
     "tls12",
-    "ring",
+    "aws_lc_rs",
 ] }
 rustls-pki-types = "1.14.0"
 rustls-pemfile = "2.2.0"
 nix = { workspace = true }
 prometheus = { version = "0.14.0", default-features = false }
 validator = { workspace = true }
-jsonwebtoken = { version = "11.0", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto"] }
 tempfile = { workspace = true }
 
 # Consensus related crates
@@ -312,7 +313,7 @@ tempfile = "3.27.0"
 tinyvec = { version = "1.11.0", features = ["alloc", "latest_stable_rust"] }
 tokio = { version = "1.52.3", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "io-util", "rt"] }
-tonic = { version = "0.14.6", features = ["gzip", "tls-ring", "tls-native-roots"] }
+tonic = { version = "0.14.10", features = ["gzip", "tls-aws-lc", "tls-native-roots"] }
 tonic-prost = { version = "0.14.6" }
 tonic-prost-build = { version = "0.14.6" }
 tonic-reflection = "0.14.6"
@@ -328,9 +329,6 @@ smallvec = { version = "1.15.1", features = ["write"] }
 dashmap = "6.2"
 walkdir = "2.5.0"
 zstd = "0.14"
-
-[patch.crates-io]
-tonic = { git = "https://github.com/qdrant/tonic", branch = "v0.14.6-qdrant" }
 
 [[bin]]
 name = "schema_generator"

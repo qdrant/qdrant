@@ -61,6 +61,18 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyGeoIndex::Appendable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::Immutable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::OnDisk(index) => index.counts_of_hashes_batch(hashes, f),
+        }
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,
@@ -214,7 +226,12 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
-        read_ops::filter(self, condition)
+        match self {
+            ReadOnlyGeoIndex::OnDisk(index) => read_ops::filter_eager(index, condition),
+            ReadOnlyGeoIndex::Appendable(_) | ReadOnlyGeoIndex::Immutable(_) => {
+                read_ops::filter(self, condition)
+            }
+        }
     }
 
     fn filter_into(

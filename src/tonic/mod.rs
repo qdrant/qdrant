@@ -36,12 +36,13 @@ use storage::rbac::{Access, Auth};
 use tokio::runtime::Handle;
 use tokio::signal;
 use tonic::codec::CompressionEncoding;
+use tonic::codegen::InterceptedService;
 use tonic::transport::{Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 use crate::common::auth::AuthKeys;
 use crate::common::helpers;
-use crate::common::http_client::{HttpClient, ServerCertVerification};
+use crate::common::http_client::{HttpClient, Redirects, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_ops::requests_telemetry::TonicTelemetryCollector;
 use crate::settings::Settings;
@@ -250,7 +251,7 @@ fn reflection_service() -> tonic_reflection::server::Builder<'static> {
 pub fn init_internal(
     toc: Arc<TableOfContent>,
     consensus_state: ConsensusStateRef,
-    telemetry_collector: Arc<tokio::sync::Mutex<TelemetryCollector>>,
+    telemetry_collector: Arc<TelemetryCollector>,
     tonic_telemetry_collector: Arc<parking_lot::Mutex<TonicTelemetryCollector>>,
     settings: Settings,
     host: String,
@@ -264,8 +265,19 @@ pub fn init_internal(
     use crate::tonic::api::raft_api::RaftService;
 
     // Only used to download shard snapshots from other peers during shard transfers
-    let http_client =
-        HttpClient::from_settings(&settings, ServerCertVerification::SkipForPeersWithoutCaCert)?;
+    //
+    // With URL recovery disabled, we only download from peers. A redirect could point anywhere,
+    // so don't follow it. Peers never redirect.
+    let redirects = if settings.service.enable_snapshot_url_recovery {
+        Redirects::Follow
+    } else {
+        Redirects::Refuse
+    };
+    let http_client = HttpClient::from_settings(
+        &settings,
+        ServerCertVerification::SkipForPeersWithoutCaCert,
+        redirects,
+    )?;
 
     runtime
         .block_on(async {
@@ -363,14 +375,15 @@ pub fn init_internal(
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
                 )
-                .add_service(
+                .add_service(InterceptedService::new(
                     IndexingTaskServer::new(
                         crate::tonic::api::indexing_task_api::IndexingTaskService,
                     )
                     .send_compressed(CompressionEncoding::Gzip)
                     .accept_compressed(CompressionEncoding::Gzip)
                     .max_decoding_message_size(usize::MAX),
-                )
+                    crate::tonic::api::indexing_task_api::token_interceptor,
+                ))
                 .add_service(
                     RaftServer::new(raft_service)
                         .send_compressed(CompressionEncoding::Gzip)

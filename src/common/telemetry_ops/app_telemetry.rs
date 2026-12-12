@@ -134,7 +134,7 @@ impl AppBuildTelemetry {
             system: (detail.level >= DetailsLevel::Level1)
                 .then(|| get_system_data(&settings.storage.storage_path)),
             jwt_rbac: settings.service.jwt_rbac,
-            hide_jwt_dashboard: settings.service.hide_jwt_dashboard,
+            hide_jwt_dashboard: settings.service.hide_jwt_dashboard(),
             audit: collect_audit_telemetry(settings.audit.as_ref(), detail),
             startup: collector.startup,
         }

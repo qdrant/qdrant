@@ -8352,6 +8352,26 @@ pub mod with_vectors_selector {
     }
 }
 #[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WithPrefetchScoresSelector {
+    #[prost(oneof = "with_prefetch_scores_selector::SelectorOptions", tags = "1")]
+    pub selector_options: ::core::option::Option<
+        with_prefetch_scores_selector::SelectorOptions,
+    >,
+}
+/// Nested message and enum types in `WithPrefetchScoresSelector`.
+pub mod with_prefetch_scores_selector {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum SelectorOptions {
+        /// If `true` - return the score of each point in every prefetch, if `false` - none
+        #[prost(bool, tag = "1")]
+        Enable(bool),
+    }
+}
+#[allow(clippy::all)]
 #[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -9090,7 +9110,7 @@ pub struct RelevanceFeedbackInput {
     pub target: ::core::option::Option<VectorInput>,
     /// Previous results scored by the feedback provider.
     #[prost(message, repeated, tag = "2")]
-    #[validate(nested)]
+    #[validate(length(min = 1, max = 100), nested)]
     pub feedback: ::prost::alloc::vec::Vec<FeedbackItem>,
     /// Formula and trained coefficients to use.
     #[prost(message, optional, tag = "3")]
@@ -9240,11 +9260,13 @@ pub mod expression {
     }
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GeoDistance {
     /// The origin geo point to measure from
     #[prost(message, optional, tag = "1")]
+    #[validate(nested)]
     pub origin: ::core::option::Option<GeoPoint>,
     /// Payload field with the destination geo point. If the field holds several geo points, the distance to the nearest one is used
     #[prost(string, tag = "2")]
@@ -9614,6 +9636,9 @@ pub struct QueryPoints {
     #[prost(uint64, optional, tag = "15")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
+    #[prost(message, optional, tag = "16")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -10115,7 +10140,42 @@ pub struct ScoredPoint {
     /// Order by value
     #[prost(message, optional, tag = "8")]
     pub order_value: ::core::option::Option<OrderValue>,
+    /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    #[prost(message, repeated, tag = "9")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
+/// Result of a point in a single prefetch of a query.
+/// If `kind` is unset, the point did not come out of this prefetch.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PrefetchResult {
+    /// Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+    #[prost(message, repeated, tag = "2")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
+    #[prost(oneof = "prefetch_result::Kind", tags = "1, 3")]
+    pub kind: ::core::option::Option<prefetch_result::Kind>,
+}
+/// Nested message and enum types in `PrefetchResult`.
+pub mod prefetch_result {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        /// The point came out of this prefetch with this score, before it was rescored by the parent query.
+        #[prost(float, tag = "1")]
+        Score(f32),
+        /// The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+        #[prost(message, tag = "3")]
+        Unscored(super::PrefetchResultUnscored),
+    }
+}
+/// Marks a point that came out of a prefetch without a score.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefetchResultUnscored {}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -14222,6 +14282,8 @@ pub struct QueryShardPoints {
     pub with_payload: ::core::option::Option<WithPayloadSelector>,
     #[prost(message, optional, tag = "10")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
+    #[prost(message, optional, tag = "11")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {
@@ -18134,7 +18196,11 @@ pub mod raft_server {
 #[derive(serde::Serialize)]
 #[derive(validator::Validate)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CreateFullSnapshotRequest {}
+pub struct CreateFullSnapshotRequest {
+    /// Wait until the snapshot is created? Default is true. If false, the snapshot is created in the background and the response has no snapshot description.
+    #[prost(bool, optional, tag = "1")]
+    pub wait: ::core::option::Option<bool>,
+}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(validator::Validate)]
@@ -18149,6 +18215,9 @@ pub struct DeleteFullSnapshotRequest {
     #[prost(string, tag = "1")]
     #[validate(length(min = 1))]
     pub snapshot_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is deleted? Default is true. If false, the snapshot is deleted in the background.
+    #[prost(bool, optional, tag = "2")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18162,6 +18231,9 @@ pub struct CreateSnapshotRequest {
         custom(function = "common::validation::validate_collection_name_legacy")
     )]
     pub collection_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is created? Default is true. If false, the snapshot is created in the background and the response has no snapshot description.
+    #[prost(bool, optional, tag = "2")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18192,6 +18264,9 @@ pub struct DeleteSnapshotRequest {
     #[prost(string, tag = "2")]
     #[validate(length(min = 1))]
     pub snapshot_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is deleted? Default is true. If false, the snapshot is deleted in the background.
+    #[prost(bool, optional, tag = "3")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18216,6 +18291,7 @@ pub struct SnapshotDescription {
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSnapshotResponse {
+    /// Description of the created snapshot. Not set if the request had `wait` set to false.
     #[prost(message, optional, tag = "1")]
     pub snapshot_description: ::core::option::Option<SnapshotDescription>,
     /// Time spent to process

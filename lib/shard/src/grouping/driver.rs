@@ -215,6 +215,7 @@ impl GroupByDriver {
 mod tests {
     use common::types::ScoreType;
     use segment::data_types::groups::GroupId;
+    use segment::data_types::with_prefetch_scores::WithPrefetchScores;
     use segment::payload_json;
     use segment::types::{WithPayload, WithPayloadInterface, WithVector};
 
@@ -234,6 +235,7 @@ mod tests {
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }
     }
 
@@ -258,6 +260,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch: None,
         }
     }
 

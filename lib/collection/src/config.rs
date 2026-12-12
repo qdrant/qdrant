@@ -3,7 +3,7 @@
 #![allow(deprecated)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write as _};
+use std::io::{BufReader, Write as _};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 
@@ -443,10 +443,8 @@ impl CollectionConfigInternal {
 
     pub fn load(path: &Path) -> CollectionResult<Self> {
         let config_path = path.join(COLLECTION_CONFIG_FILE);
-        let mut contents = String::new();
-        let mut file = File::open(config_path)?;
-        file.read_to_string(&mut contents)?;
-        Ok(serde_json::from_str(&contents)?)
+        let file = File::open(config_path)?;
+        Ok(serde_json::from_reader(BufReader::new(file))?)
     }
 
     /// Check if collection config exists as a regular file

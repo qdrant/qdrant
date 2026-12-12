@@ -25,7 +25,8 @@ use crate::types::{Distance, Memory, VectorStorageDatatype};
 use crate::vector_storage::common::error_immutable_insert;
 use crate::vector_storage::dense::immutable_dense_vectors::ImmutableDenseVectors;
 use crate::vector_storage::{
-    DenseVectorStorage, DenseVectorStorageRead, VectorStorage, VectorStorageEnum, VectorStorageRead,
+    DenseChunkReads, DenseVectorStorage, DenseVectorStorageRead, VectorStorage, VectorStorageEnum,
+    VectorStorageRead,
 };
 
 pub(crate) const VECTORS_PATH: &str = "matrix.dat";
@@ -56,6 +57,15 @@ where
     T: PrimitiveVectorElement,
     S: UniversalRead,
 {
+    /// Whether [`DenseVectorStorageRead::for_each_dense_chunk`] hands over several vectors at
+    /// once (see `ImmutableDenseVectorData::chunk_reads`).
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        match &self.vectors {
+            Some(vectors) => vectors.chunk_reads(),
+            None => DenseChunkReads::OneAtATime,
+        }
+    }
+
     /// Populate all pages in the mmap.
     /// Block until all pages are populated.
     pub fn populate(&self) {
@@ -263,6 +273,17 @@ where
     ) -> OperationResult<()> {
         let mmap_store = self.vectors.as_ref().unwrap();
         mmap_store.for_each_in_batch(keys, f)
+    }
+
+    fn for_each_dense_chunk<F: FnMut(usize, &[Cow<'_, [T]>])>(
+        &self,
+        keys: &[PointOffsetType],
+        f: F,
+    ) -> OperationResult<()> {
+        self.vectors
+            .as_ref()
+            .unwrap()
+            .for_each_chunk_in_batch(keys, f)
     }
 
     fn read_dense_bytes<P: AccessPattern, U: Copy>(
@@ -938,7 +959,7 @@ mod tests {
         let quantization_files = quantized_vectors.files();
 
         // test save-load
-        let quantized_vectors = QuantizedVectors::load(&config, &storage, dir.path(), &stopped)
+        let quantized_vectors = QuantizedVectors::load(&config, &storage, 4, dir.path(), &stopped)
             .unwrap()
             .unwrap();
         assert_eq!(files, storage.files());

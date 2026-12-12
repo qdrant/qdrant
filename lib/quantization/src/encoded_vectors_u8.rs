@@ -24,6 +24,9 @@ pub const ALIGNMENT: usize = 16;
 // Each encoded vector stores an additional f32 at the beginning. Define it's size here.
 const ADDITIONAL_CONSTANT_SIZE: usize = std::mem::size_of::<f32>();
 
+/// Largest `alpha` for which the score multiplier, up to `2 * alpha * alpha`, is finite in f32.
+const MAX_ALPHA: f32 = 1e19;
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum ScalarQuantizationMethod {
     Int8,
@@ -345,6 +348,15 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         meta_path: &Path,
     ) -> UioResult<Self> {
         let metadata: Metadata = read_json_via(fs, meta_path)?;
+        match &metadata {
+            Metadata::Int8(MetadataInt8 {
+                actual_dim,
+                alpha: _,
+                offset: _,
+                multiplier: _,
+                vector_parameters,
+            }) => validate_actual_dim(*actual_dim, vector_parameters)?,
+        }
         let result = Self {
             encoded_vectors,
             metadata,
@@ -391,15 +403,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
             offset,
             multiplier,
         } = parameters;
-        if actual_dim != get_actual_dim(&vector_parameters) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "scalar quantization: actual dim {actual_dim} does not match dim {}",
-                    vector_parameters.dim,
-                ),
-            ));
-        }
+        validate_actual_dim(actual_dim, &vector_parameters)?;
         let result = Self {
             encoded_vectors,
             metadata: Metadata::Int8(MetadataInt8 {
@@ -701,7 +705,13 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
     }
 
     fn alpha_offset_from_min_max(min: f32, max: f32) -> (f32, f32) {
-        let alpha = (max - min) / 127.0;
+        // No finite value, see `find_min_max_from_iter`
+        if min > max {
+            return (0.0, 0.0);
+        }
+        // Clamped, because the metadata is stored as JSON, which cannot hold an infinity: a
+        // range that overflows f32, or a multiplier (up to `2 * alpha * alpha`) that would.
+        let alpha = ((max - min) / 127.0).min(MAX_ALPHA);
         let offset = min;
         (alpha, offset)
     }
@@ -726,6 +736,21 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
             .split_first_chunk::<ADDITIONAL_CONSTANT_SIZE>()
             .expect("encoded vector holds the offset constant");
         (f32::from_ne_bytes(*offset), &code[..actual_dim])
+    }
+
+    /// The distance the scores are of.
+    pub fn distance_type(&self) -> DistanceType {
+        self.metadata.vector_parameters().distance_type
+    }
+
+    /// The stored offset of an encoded vector and its codes, padding included: what
+    /// [`EncodedVectors::score_internal`] combines the dot product of two codes with.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data` is shorter than an encoded vector.
+    pub fn offset_and_code<'d>(&self, data: &'d [u8]) -> (f32, &'d [u8]) {
+        Self::parse_vec_data(data, self.metadata.actual_dim())
     }
 
     pub fn get_quantized_vector(&self, i: PointOffsetType) -> Cow<'_, [u8]> {
@@ -768,6 +793,12 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
 
     fn encode_int8_query(metadata: &MetadataInt8, query: &[f32]) -> EncodedQueryU8 {
         let dim = query.len();
+        // Scoring reads `actual_dim` elements of the encoded query, which only has as many as the
+        // padded query. Check once per query rather than on every score.
+        assert_eq!(
+            dim, metadata.vector_parameters.dim,
+            "query dimension does not match the scalar quantized vectors",
+        );
         let mut query: Vec<_> = query.iter().map(|&v| metadata.encode_value(v)).collect();
         if !dim.is_multiple_of(ALIGNMENT) {
             for _ in 0..(ALIGNMENT - dim % ALIGNMENT) {
@@ -803,6 +834,26 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
             encoded_query: query,
         }
     }
+}
+
+/// Check that `actual_dim` is the padded dimension of `vector_parameters`.
+///
+/// Scoring reads `actual_dim` elements of both the stored vector and the encoded query, and the
+/// query only holds the padded dimension. The metadata may come from a crafted snapshot.
+fn validate_actual_dim(
+    actual_dim: usize,
+    vector_parameters: &VectorParameters,
+) -> std::io::Result<()> {
+    if actual_dim != get_actual_dim(vector_parameters) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "scalar quantization: actual dim {actual_dim} does not match dim {}",
+                vector_parameters.dim,
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn get_actual_dim(vector_parameters: &VectorParameters) -> usize {

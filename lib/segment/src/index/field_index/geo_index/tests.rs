@@ -1365,3 +1365,37 @@ fn test_block_index_preopen() {
     assert!(index.storage.counts_per_hash_block_index.is_none());
     assert!(index.storage.points_map_block_index.is_none());
 }
+
+/// A value read that fails under the on-disk index must fail the filter,
+/// not drop the point from the result.
+#[test]
+fn test_on_disk_filter_reports_unreadable_values() {
+    let (mut builder, temp_dir, _db) = create_builder(IndexType::OnDisk);
+    for (idx, point) in [BERLIN, POTSDAM, TOKYO].into_iter().enumerate() {
+        let payload = json!({ "lon": point.lon, "lat": point.lat });
+        ambient::test(|| builder.add_point(idx as PointOffsetType, &[&payload])).unwrap();
+    }
+    drop(builder.finalize().unwrap());
+
+    // Keep the header and the per-point ranges, 16 bytes for each of the 3
+    // points after the 4096 byte header, but cut off the values. So the index
+    // opens, and every per-point read runs past the end of the file.
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(temp_dir.path().join("point_to_values.bin"))
+        .unwrap()
+        .set_len(4096 + 3 * 16)
+        .unwrap();
+
+    let index = reload_index(IndexType::OnDisk, &temp_dir, &empty_deleted());
+    let condition = condition_for_geo_radius(
+        "test",
+        GeoRadius {
+            center: BERLIN,
+            radius: OrderedFloat(50_000.0),
+        },
+    );
+
+    let _scope = ambient::test_guard();
+    assert!(index.filter(&condition).is_err());
+}

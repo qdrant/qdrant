@@ -960,7 +960,14 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage> EncodedVectors
     }
 
     fn encode_query(&self, query: &[f32]) -> EncodedQueryBQ<TBitsStoreType> {
-        debug_assert!(query.len() == self.metadata.vector_parameters.dim);
+        // Scoring reads the encoded query as far as a stored vector reaches, so the query must
+        // have the dimension the vectors were encoded with. Check once per query rather than on
+        // every score.
+        assert_eq!(
+            query.len(),
+            self.metadata.vector_parameters.dim,
+            "query dimension does not match the binary quantized vectors",
+        );
         Self::encode_query_vector(
             query,
             &self.metadata.vector_stats,

@@ -420,8 +420,7 @@ fn test_delete_single_payload() {
     );
 
     // delete payload
-    let deleted = storage.delete_value(0).unwrap();
-    assert_eq!(deleted, stored_payload);
+    assert!(storage.delete_value(0).unwrap());
     assert_eq!(storage.as_gridstore().pages.read().num_pages(), 1);
 
     // get payload again
@@ -663,7 +662,8 @@ fn test_behave_like_hashmap(
                 let old1 = storage.delete_value(point_offset).unwrap();
                 let old2 = model_hashmap.remove(&point_offset);
                 assert_eq!(
-                    old1, old2,
+                    old1,
+                    old2.is_some(),
                     "same deletion failed for point_offset: {point_offset} with {old1:?} vs {old2:?}",
                 );
             }
@@ -849,8 +849,7 @@ fn test_handle_huge_payload() {
 
     {
         // delete payload
-        let deleted = storage.delete_value(0).unwrap();
-        assert!(deleted.is_some());
+        assert!(storage.delete_value(0).unwrap());
         assert_eq!(storage.as_gridstore().pages.read().num_pages(), 2);
 
         assert!(storage.get_value::<Random>(0, READ).unwrap().is_none());
@@ -1364,21 +1363,6 @@ fn test_deferred_flush_with_delete() {
     put_payload(&mut storage, "value 5", 1);
     assert_eq!(get_payload(&storage).unwrap(), "value 5");
 
-    let flusher_1_value_5 = storage.flusher();
-
-    storage.delete_value(0).unwrap();
-    assert!(get_payload(&storage).is_none());
-
-    let flusher_2_delete = storage.flusher();
-
-    put_payload(&mut storage, "value 6", 3);
-    assert_eq!(get_payload(&storage).unwrap(), "value 6");
-
-    let flusher_3_value_6 = storage.flusher();
-
-    put_payload(&mut storage, "value 7", 4);
-    assert_eq!(get_payload(&storage).unwrap(), "value 7");
-
     // Read the payload from disk. Read-only, a writable open would replay and remove the journal
     // of the storage we keep open
     let get_disk_payload = || {
@@ -1394,6 +1378,13 @@ fn test_deferred_flush_with_delete() {
         )
     };
 
+    // Flushes are serialized, each flusher runs before the next one is captured. Updates in
+    // between capturing and running a flusher are not flushed by it
+    let flusher_1_value_5 = storage.flusher();
+
+    storage.delete_value(0).unwrap();
+    assert!(get_payload(&storage).is_none());
+
     // Not flushed, still expect to read value 4
     assert_eq!(get_disk_payload().unwrap(), "value 4");
 
@@ -1401,9 +1392,21 @@ fn test_deferred_flush_with_delete() {
     flusher_1_value_5().unwrap();
     assert_eq!(get_disk_payload().unwrap(), "value 5");
 
+    let flusher_2_delete = storage.flusher();
+
+    // Reuses the blocks of value 4, freed by the first flusher
+    put_payload(&mut storage, "value 6", 0);
+    assert_eq!(get_payload(&storage).unwrap(), "value 6");
+
     // Second flusher flushed, expect point to be missing if we load from disk
     flusher_2_delete().unwrap();
     assert!(get_disk_payload().is_none());
+
+    let flusher_3_value_6 = storage.flusher();
+
+    // Reuses the blocks of value 5, freed by the second flusher
+    put_payload(&mut storage, "value 7", 1);
+    assert_eq!(get_payload(&storage).unwrap(), "value 7");
 
     // Third flusher flushed, expect to read value 6 if we load from disk
     flusher_3_value_6().unwrap();
@@ -2370,6 +2373,95 @@ fn test_pointer_to_invalid_bytes_returns_error(
     assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
 }
 
+/// A pointer whose block offset lies beyond the end of its page, for example because of a bit
+/// flip in the block offset or a corrupt tracker in a snapshot.
+///
+/// Reading it must return an error instead: this used to panic on asserting the offset is within
+/// the page.
+#[rstest]
+fn test_pointer_block_offset_beyond_page_returns_error(
+    #[values(DEFAULT_REGION_SIZE_BLOCKS as u32, u32::MAX)] block_offset: u32,
+) {
+    let (dir, payloads) = stored_small_payloads(Compression::None);
+
+    let corrupt_offset = 1;
+    overwrite_tracker_field(
+        &dir,
+        corrupt_offset,
+        TRACKER_BLOCK_OFFSET_FIELD,
+        block_offset,
+    );
+    remove_tracker_journal(&dir);
+
+    let storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+
+    assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
+}
+
+/// Deleting a value only drops its pointer, it doesn't read the value. So deleting a value that
+/// can't be read (see `test_pointer_to_invalid_bytes_returns_error`) must succeed, and the value
+/// must read as absent afterwards, also once flushed and reopened. This is how a corrupt point gets
+/// cleaned up: a failing delete would leave the segment in a failed state, as replaying the
+/// operation fails again.
+#[rstest]
+fn test_delete_corrupt_value(
+    #[values(Compression::None, Compression::LZ4)] compression: Compression,
+) {
+    let (dir, payloads) = stored_small_payloads(compression);
+
+    // Point offset 1 at zeroed blocks that don't hold a value
+    let corrupt_offset = 1;
+    overwrite_tracker_field(&dir, corrupt_offset, TRACKER_BLOCK_OFFSET_FIELD, 100);
+    remove_tracker_journal(&dir);
+
+    let mut storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+    assert_corrupt_pointer_errors(&storage, &payloads, corrupt_offset);
+
+    let _scope = ambient::test_guard();
+
+    // Deleting the corrupt value succeeds and reports that there was a value
+    assert!(storage.delete_value(corrupt_offset as PointOffset).unwrap());
+
+    let assert_deleted = |storage: &Blobstore<Payload>| {
+        for (offset, payload) in payloads.iter().enumerate() {
+            let stored = storage
+                .get_value::<Random>(offset as PointOffset, READ)
+                .unwrap();
+            let expected = (offset != corrupt_offset).then_some(payload);
+            assert_eq!(stored.as_ref(), expected, "value {offset}");
+        }
+    };
+    assert_deleted(&storage);
+
+    // Deleting it again finds no value
+    assert!(!storage.delete_value(corrupt_offset as PointOffset).unwrap());
+
+    // The delete persists
+    storage.flusher()().unwrap();
+    drop(storage);
+    let storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+    assert_deleted(&storage);
+
+    // Iterating, as payload indices do when they are loaded, no longer fails
+    let mut iterated = Vec::new();
+    storage
+        .iter::<_, BlobstoreError>(
+            |offset, payload| {
+                iterated.push((offset, payload));
+                Ok(true)
+            },
+            WRITE,
+        )
+        .unwrap();
+    assert_eq!(
+        iterated,
+        [(0, payloads[0].clone()), (2, payloads[2].clone())],
+    );
+}
+
 /// All values must read back as stored
 fn assert_payloads(storage: &Blobstore<Payload>, payloads: &[Payload]) {
     let _scope = ambient::test_guard();
@@ -2530,4 +2622,135 @@ fn test_iter_batch_in_order() {
     .unwrap();
     assert!(!should_continue);
     assert_eq!(visited, [(8, 'd')]);
+}
+
+/// Flushes are serialized, overlapping Gridstore flushers are a bug.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "overlapping Gridstore flushers")]
+fn test_overlapping_flushers_panic() {
+    let (_dir, mut storage) = empty_storage();
+    let _scope = ambient::test_guard();
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+
+    let _flusher_1 = storage.flusher();
+    let _flusher_2 = storage.flusher();
+}
+
+/// Deleting a value that was replaced since the last flush must free the persisted value too.
+#[test]
+fn test_delete_frees_replaced_persisted_value() {
+    let (_dir, mut storage) = empty_storage();
+    let _scope = ambient::test_guard();
+
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+    storage.flusher()().unwrap();
+    storage.put_value(0, &minimal_payload(), WRITE).unwrap();
+    storage.delete_value(0).unwrap();
+    storage.flusher()().unwrap();
+
+    let used_blocks = storage.as_gridstore().bitmask.read().used_blocks().unwrap();
+    assert_eq!(used_blocks, 0, "all blocks must be free");
+}
+
+/// Regions are read from the bitmask as whole 64 bit words, so opening a storage whose config has
+/// another region size must fail, not panic.
+#[rstest]
+fn test_open_rejects_region_size_not_multiple_of_64(#[values(1, 32)] region_size_blocks: usize) {
+    let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+
+    {
+        let config = default_config(Mode::Mutable);
+        let storage = Blobstore::<Payload>::new(MmapFs, path.clone(), config).unwrap();
+        storage.flusher()().unwrap();
+    }
+
+    let config_path = path.join("config.json");
+    let config_json = fs::read_to_string(&config_path).unwrap();
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&config_json).unwrap();
+    config.insert("region_size_blocks".to_string(), region_size_blocks.into());
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    assert!(Blobstore::<Payload>::open(MmapFs, path.clone(), Populate::No).is_err());
+    assert!(BlobstoreReader::<Payload, MmapFile>::open(&MmapFs, path, Populate::No).is_err());
+}
+
+/// Deleting a value whose corrupt pointer starts beyond its page must not free the blocks it
+/// points at. They belong to a value on the next page, which the next write would overwrite.
+#[test]
+fn test_flush_keeps_blocks_of_pointer_beyond_page() {
+    const TRACKER_PAGE_ID_FIELD: usize = 4;
+    let blocks_per_page = (CORRUPT_POINTER_PAGE_SIZE / DEFAULT_BLOCK_SIZE_BYTES) as u32;
+
+    // Values of 79 blocks, so 104 fill the first page and the rest go to the second
+    let payload = |i: usize| {
+        let mut map = serde_json::Map::new();
+        map.insert("text".to_string(), format!("{i:0>10000}").into());
+        Payload(map)
+    };
+    let count = 150;
+
+    let (dir, mut storage) = empty_storage_sized(CORRUPT_POINTER_PAGE_SIZE, Compression::None);
+    {
+        let _scope = ambient::test_guard();
+        for offset in 0..count {
+            storage
+                .put_value(offset as PointOffset, &payload(offset), WRITE)
+                .unwrap();
+        }
+        storage.flusher()().unwrap();
+    }
+    drop(storage);
+
+    // The value at the start of the second page
+    let tracker_bytes = fs::read(dir.path().join("tracker.dat")).unwrap();
+    let field = |offset: usize, field: usize| {
+        let start = TRACKER_HEADER_BYTES + offset * TRACKER_RECORD_BYTES + field;
+        u32::from_le_bytes(tracker_bytes[start..start + 4].try_into().unwrap())
+    };
+    let victim = (0..count)
+        .filter(|&offset| field(offset, TRACKER_PAGE_ID_FIELD) == 1)
+        .min_by_key(|&offset| field(offset, TRACKER_BLOCK_OFFSET_FIELD))
+        .expect("values must continue on the second page");
+    let victim_block = field(victim, TRACKER_BLOCK_OFFSET_FIELD);
+
+    // Point a value of the first page at it, as seen from the first page
+    let corrupt_offset = 0;
+    assert_eq!(field(corrupt_offset, TRACKER_PAGE_ID_FIELD), 0);
+    overwrite_tracker_field(
+        &dir,
+        corrupt_offset,
+        TRACKER_BLOCK_OFFSET_FIELD,
+        blocks_per_page + victim_block,
+    );
+    remove_tracker_journal(&dir);
+
+    let mut storage: Blobstore<Payload> =
+        Blobstore::open(MmapFs, dir.path().to_path_buf(), Populate::No).unwrap();
+    let _scope = ambient::test_guard();
+
+    assert!(storage.delete_value(corrupt_offset as PointOffset).unwrap());
+    storage.flusher()().unwrap();
+
+    // A value of the same size takes the first free blocks
+    storage
+        .put_value(count as PointOffset, &payload(count), WRITE)
+        .unwrap();
+    storage.flusher()().unwrap();
+
+    assert_eq!(
+        storage
+            .get_value::<Random>(victim as PointOffset, READ)
+            .unwrap(),
+        Some(payload(victim)),
+        "value at the start of the second page must be intact",
+    );
+    assert_eq!(
+        storage
+            .get_value::<Random>(count as PointOffset, READ)
+            .unwrap(),
+        Some(payload(count)),
+    );
 }

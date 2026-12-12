@@ -124,7 +124,7 @@ impl<'a> GraphLayersHealer<'a> {
         if scores_buffer.len() < neighbours.len() {
             scores_buffer.resize(neighbours.len(), 0.0);
         }
-        scorer.score_points(&neighbours, &mut scores_buffer[..neighbours.len()])?;
+        scorer.score_points_scattered(&neighbours, &mut scores_buffer[..neighbours.len()])?;
         pending.extend(
             neighbours
                 .iter()
@@ -156,7 +156,7 @@ impl<'a> GraphLayersHealer<'a> {
                 scores_buffer.resize(neighbours.len(), 0.0);
             }
 
-            scorer.score_points(&neighbours, &mut scores_buffer[..neighbours.len()])?;
+            scorer.score_points_scattered(&neighbours, &mut scores_buffer[..neighbours.len()])?;
             for (&idx, &score) in neighbours.iter().zip(&scores_buffer) {
                 if !self.point_deleted(idx) {
                     // This point is on the "border", as it is reachable from the deleted

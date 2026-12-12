@@ -1483,12 +1483,7 @@ enum PartialStop {
 fn num_range_filter(lt: i64) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new("num"),
-        Range {
-            lt: Some(OrderedFloat(lt as f64)),
-            gt: None,
-            gte: None,
-            lte: None,
-        },
+        Range::from_bounds_float(..lt as f64),
     )))
 }
 

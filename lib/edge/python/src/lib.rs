@@ -96,7 +96,9 @@ mod qdrant_edge {
         PyRecommendQuery,
     };
     #[pymodule_export]
-    use super::types::{PyPoint, PyPointVectors, PyRecord, PyScoredPoint, PySparseVector};
+    use super::types::{
+        PyPoint, PyPointVectors, PyPrefetchResult, PyRecord, PyScoredPoint, PySparseVector,
+    };
     #[pymodule_export]
     use super::update::{PyUpdateMode, PyUpdateOperation};
 }

@@ -36,8 +36,8 @@ impl TestTracker {
     }
 
     pub fn write_pending_and_flush_internal(&mut self) -> Result<Vec<ValuePointer>> {
-        let pending_updates = std::mem::take(&mut self.pending_updates);
-        let res = self.write_pending(pending_updates)?;
+        let capture = self.capture_pending()?;
+        let res = self.write_pending(&capture)?;
         self.storage.flusher()()?;
         Ok(res)
     }
@@ -502,4 +502,25 @@ fn test_get_range() {
         read_only.get_range::<Random>(0..8).unwrap(),
         expected_read_only
     );
+}
+
+/// A capture can't be taken while another one is alive, written or not, only once it's dropped.
+#[test]
+fn test_overlapping_capture_is_refused() {
+    let file = Builder::new().prefix("test-tracker").tempdir().unwrap();
+    let mut tracker = TestTracker::new(&MmapFs, file.path(), None).unwrap();
+    tracker.set(0, ValuePointer::new(1, 1, 1));
+
+    let first = tracker.capture_pending().unwrap();
+    assert!(tracker.capture_pending().is_err());
+
+    assert!(tracker.write_pending(&first).unwrap().is_empty());
+    assert_eq!(
+        tracker.get_raw(0).unwrap(),
+        Some(ValuePointer::new(1, 1, 1))
+    );
+    assert!(tracker.capture_pending().is_err());
+    drop(first);
+
+    tracker.capture_pending().unwrap();
 }

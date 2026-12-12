@@ -2,11 +2,13 @@ use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher, Hash};
 
 use blobstore::Blob;
+use common::bitvec::BitVec;
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
+use memchr::memmem::Finder;
 
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
@@ -16,6 +18,26 @@ use crate::index::field_index::stat_tools::number_of_selected_points;
 use crate::index::payload_config::{IndexMutability, StorageType};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
+
+/// Calls `f` for every point of every value that is not in `excluded`.
+fn for_each_point_except<'a, N, I, K, A>(
+    index: &I,
+    excluded: &IndexSet<K, A>,
+    mut f: impl FnMut(PointOffsetType),
+) -> OperationResult<()>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    I: MapIndexRead<'a, N>,
+    A: BuildHasher,
+    K: Borrow<N> + Hash + Eq,
+{
+    index.for_each_value(|key| {
+        if !excluded.contains(key.borrow()) {
+            index.get_iterator(key.borrow())?.for_each(&mut f);
+        }
+        Ok(())
+    })
+}
 
 /// Read-only operations supported by every map-index storage variant
 /// ([`super::mutable_map_index::MutableMapIndex`],
@@ -50,6 +72,13 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     fn get_unique_values_count(&self) -> usize;
 
     fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>>;
+
+    /// Batched counterpart of [`Self::get_count_for_value`].
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()>;
 
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>>;
 
@@ -154,12 +183,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         // `excluded` is a set, so every value is counted at most once.
         let mut total_excluded_value_count = 0usize;
         let mut excluded_unique_values_count = 0usize;
-        for val in excluded {
-            if let Some(count) = self.get_count_for_value(val.borrow())? {
+        self.count_for_values_batch(excluded.iter().map(Borrow::borrow), |count| {
+            if let Some(count) = count {
                 excluded_unique_values_count += 1;
                 total_excluded_value_count += count;
             }
-        }
+        })?;
 
         debug_assert!(total_excluded_value_count <= self.get_values_count());
         debug_assert!(excluded_unique_values_count <= self.get_unique_values_count());
@@ -199,19 +228,42 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
     fn except_set<K, A>(
         &'a self,
-        excluded: &'a IndexSet<K, A>,
+        excluded: &IndexSet<K, A>,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>>
     where
         A: BuildHasher,
         K: Borrow<N> + Hash + Eq,
     {
-        let mut points = IndexSet::<PointOffsetType>::new();
-        self.for_each_value(|key| {
-            if !excluded.contains(key.borrow()) {
-                points.extend(self.get_iterator(key.borrow())?);
-            }
-            Ok(())
-        })?;
+        // Same rule as `posting_prefers_bits`: a bitset over the indexed points is cheaper
+        // once the list of matching points would be as large.
+        let mut excluded_values = 0;
+        for value in excluded {
+            excluded_values += self.get_count_for_value(value.borrow())?.unwrap_or(0);
+        }
+        let max_points = self.get_values_count().saturating_sub(excluded_values);
+        let bitset_bytes = self.get_indexed_points().div_ceil(8);
+
+        let mut points = Vec::new();
+        if max_points * size_of::<PointOffsetType>() >= bitset_bytes {
+            let mut seen = BitVec::new();
+            for_each_point_except(self, excluded, |point| {
+                let idx = point as usize;
+                if idx >= seen.len() {
+                    seen.resize(idx + 1, false);
+                }
+                if !seen.replace(idx, true) {
+                    points.push(point);
+                }
+            })?;
+        } else {
+            let mut seen =
+                ahash::HashSet::with_capacity_and_hasher(max_points, ahash::RandomState::new());
+            for_each_point_except(self, excluded, |point| {
+                if seen.insert(point) {
+                    points.push(point);
+                }
+            })?;
+        }
         Ok(Box::new(points.into_iter()))
     }
 
@@ -237,14 +289,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     }
 
     /// Condition checker for [`crate::types::Match::Substring`].
-    fn match_substring_checker(
-        &'a self,
-        substring: impl Borrow<N>,
-    ) -> MapConditionChecker<'a, N, Self> {
+    fn match_substring_checker(&'a self, substring: &str) -> MapConditionChecker<'a, N, Self> {
         MapConditionChecker {
             index: self,
 
-            predicate: MapPredicate::Substring(<N as MapIndexKey>::to_owned(substring.borrow())),
+            // Built once per condition, not once per checked value.
+            predicate: MapPredicate::Substring(Box::new(Finder::new(substring).into_owned())),
         }
     }
 
@@ -275,6 +325,22 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
             },
         }
     }
+}
+
+/// Default implementation for [`MapIndexRead::count_for_values_batch`].
+pub(super) fn default_count_for_values_batch<'a, 'v, N, T>(
+    index: &T,
+    values: impl Iterator<Item = &'v N>,
+    mut f: impl FnMut(Option<usize>),
+) -> OperationResult<()>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    T: MapIndexRead<'a, N>,
+{
+    for value in values {
+        f(index.get_count_for_value(value)?);
+    }
+    Ok(())
 }
 
 impl<'a, N: MapIndexKey + ?Sized + 'a> MapIndexRead<'a, N> for MapIndex<N>
@@ -352,6 +418,18 @@ where
             MapIndex::Mutable(index) => index.get_count_for_value(value),
             MapIndex::Immutable(index) => index.get_count_for_value(value),
             MapIndex::OnDisk(index) => index.get_count_for_value(value),
+        }
+    }
+
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        match self {
+            MapIndex::Mutable(index) => index.count_for_values_batch(values, f),
+            MapIndex::Immutable(index) => index.count_for_values_batch(values, f),
+            MapIndex::OnDisk(index) => index.count_for_values_batch(values, f),
         }
     }
 
@@ -535,7 +613,8 @@ enum MapPredicate<N: MapIndexKey + ?Sized> {
     Prefix(<N as MapIndexKey>::Owned),
     /// For [`crate::types::Match::Substring`]; meaningful for string keys only
     /// ([`MapIndexKey::contains`] is constant `false` elsewhere).
-    Substring(<N as MapIndexKey>::Owned),
+    /// Boxed: a `Finder` is a few hundred bytes and would bloat every checker.
+    Substring(Box<Finder<'static>>),
     /// For [`crate::types::Match::Any`] and [`crate::types::Match::Except`],
     /// Linear scan version.
     AnyScan {
@@ -589,7 +668,7 @@ impl<'a, N: MapIndexKey + ?Sized + 'a, T> MapConditionChecker<'a, N, T> {
         match &self.predicate {
             MapPredicate::Value(expected) => value == expected.borrow(),
             MapPredicate::Prefix(prefix) => N::starts_with(value, prefix.borrow()),
-            MapPredicate::Substring(substring) => N::contains(value, substring.borrow()),
+            MapPredicate::Substring(finder) => N::contains(value, finder),
             MapPredicate::AnyScan { list, negate } => {
                 list.iter().any(|key| key.borrow() == value) != *negate
             }

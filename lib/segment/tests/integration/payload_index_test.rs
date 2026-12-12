@@ -624,6 +624,7 @@ fn test_read_operations() -> Result<()> {
         test_cardinality_estimation,
         test_struct_payload_index,
         test_struct_payload_geo_boundingbox_index,
+        test_struct_payload_geo_boundingbox_antimeridian,
         test_struct_payload_geo_radius_index,
         test_struct_payload_geo_polygon_index,
         test_any_matcher_cardinality_estimation,
@@ -830,12 +831,7 @@ fn test_integer_index_types(test_segments: &TestSegments) -> Result<()> {
 fn test_cardinality_estimation(test_segments: &TestSegments) -> Result<()> {
     let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(INT_KEY),
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(OrderedFloat(50.)),
-            lte: Some(OrderedFloat(100.)),
-        },
+        Range::from_bounds_float(50.0..=100.0),
     )));
 
     let estimation = test_segments
@@ -902,7 +898,7 @@ fn test_root_nested_array_filter_cardinality_estimation() {
         "some value".to_owned().into(),
     );
 
-    match primary_clause {
+    match &primary_clause.condition {
         PrimaryCondition::Condition(field_condition) => {
             assert_eq!(**field_condition, expected_primary_clause);
         }
@@ -971,7 +967,7 @@ fn test_nesting_nested_array_filter_cardinality_estimation() {
         "some value".to_owned().into(),
     );
 
-    match primary_clause {
+    match &primary_clause.condition {
         PrimaryCondition::Condition(field_condition) => {
             assert_eq!(**field_condition, expected_primary_clause);
         }
@@ -1137,6 +1133,29 @@ fn test_struct_payload_geo_boundingbox_index(test_segments: &TestSegments) -> Re
     ));
 
     let query_filter = Filter::new_must(condition);
+
+    validate_geo_filter(test_segments, query_filter).context(here!())
+}
+
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11925>.
+fn test_struct_payload_geo_boundingbox_antimeridian(test_segments: &TestSegments) -> Result<()> {
+    let geo_bbox = GeoBoundingBox {
+        top_left: GeoPoint::new_unchecked(-0.1585271095280234, -72.68231617923877),
+        bottom_right: GeoPoint::new_unchecked(-33.90022915278294, -78.55463156518043),
+    };
+    let query_filter = Filter::new_must(Condition::Field(FieldCondition::new_geo_bounding_box(
+        JsonPath::new(GEO_KEY),
+        geo_bbox,
+    )));
+
+    let _scope = ambient::test_guard();
+    let is_stopped = AtomicBool::new(false);
+    let plain_index = test_segments.plain_segment.payload_index.borrow();
+    ensure!(
+        !plain_index
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))?
+            .is_empty()
+    );
 
     validate_geo_filter(test_segments, query_filter).context(here!())
 }
@@ -1507,7 +1526,7 @@ fn test_any_matcher_cardinality_estimation(test_segments: &TestSegments) -> Resu
     for clause in estimation.primary_clauses.iter() {
         let expected_primary_clause = any_match.clone();
 
-        match clause {
+        match &clause.condition {
             PrimaryCondition::Condition(field_condition) => {
                 ensure!(**field_condition == expected_primary_clause);
             }

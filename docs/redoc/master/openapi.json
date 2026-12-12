@@ -9074,6 +9074,48 @@
                 "nullable": true
               }
             ]
+          },
+          "prefetch": {
+            "description": "Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is enabled. Element `i` belongs to the prefetch `i` of the request. `null` if the point did not come out of that prefetch.",
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PrefetchResult"
+                },
+                {
+                  "nullable": true
+                }
+              ]
+            },
+            "nullable": true
+          }
+        }
+      },
+      "PrefetchResult": {
+        "description": "Result of a point in a single prefetch of a query",
+        "type": "object",
+        "properties": {
+          "score": {
+            "description": "Score the point had in this prefetch, before it was rescored by the parent query. `null` if this prefetch does not produce a score (order by, sample, no query).",
+            "type": "number",
+            "format": "float",
+            "nullable": true
+          },
+          "prefetch": {
+            "description": "Results of the inner prefetches of this prefetch, in request order. Absent if this prefetch has no inner prefetches. `null` if the point did not come out of that inner prefetch.",
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PrefetchResult"
+                },
+                {
+                  "nullable": true
+                }
+              ]
+            },
+            "nullable": true
           }
         }
       },
@@ -15307,6 +15349,17 @@
                 "nullable": true
               }
             ]
+          },
+          "with_prefetch_scores": {
+            "description": "Options for returning the score of each point in every prefetch of the request. Default is false. The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WithPrefetchScores"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -16501,6 +16554,15 @@
             ]
           }
         }
+      },
+      "WithPrefetchScores": {
+        "description": "Options for returning the score of each point in every prefetch of the request.",
+        "anyOf": [
+          {
+            "description": "If `true` - return the scores of each prefetch, If `false` - do not return them",
+            "type": "boolean"
+          }
+        ]
       },
       "QueryRequestBatch": {
         "type": "object",

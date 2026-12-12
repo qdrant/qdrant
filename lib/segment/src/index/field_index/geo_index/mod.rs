@@ -136,6 +136,18 @@ impl GeoIndexRead for GeoIndex {
         }
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        match self {
+            GeoIndex::Mutable(index) => GeoIndexRead::counts_of_hashes_batch(index, hashes, f),
+            GeoIndex::Immutable(index) => GeoIndexRead::counts_of_hashes_batch(index, hashes, f),
+            GeoIndex::OnDisk(index) => index.counts_of_hashes_batch(hashes, f),
+        }
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,

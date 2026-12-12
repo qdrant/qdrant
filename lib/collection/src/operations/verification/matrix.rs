@@ -6,6 +6,8 @@ use crate::collection::distance_matrix::CollectionSearchMatrixRequest;
 impl StrictModeVerification for SearchMatrixRequestInternal {
     fn query_limit(&self) -> Option<usize> {
         match (self.limit, self.sample) {
+            // A wrapping product could pass the strict mode limit check for a request that
+            // produces far more results than the limit allows.
             (Some(limit), Some(sample)) => Some(limit.saturating_mul(sample)),
             (Some(limit), None) => Some(limit),
             (None, Some(sample)) => Some(sample),

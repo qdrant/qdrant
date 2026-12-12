@@ -142,12 +142,13 @@ struct Args {
 // Helpers
 //
 
-/// Install `ring` as the default rustls CryptoProvider.
+/// Install `aws-lc-rs` as the default rustls CryptoProvider.
 ///
-/// reqwest 0.13 "rustls" feature pulls in aws-lc-rs; we install ring
-/// explicitly to use the same provider as before.
+/// Installed explicitly so that all TLS users (actix, tonic, reqwest) share the same
+/// provider. Unlike `ring`, `aws-lc-rs` supports post-quantum key exchange
+/// (X25519MLKEM768), which rustls prefers by default.
 fn install_default_crypto_provider() {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default CryptoProvider");
 }
@@ -628,7 +629,7 @@ fn main() -> anyhow::Result<()> {
             TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
 
-        telemetry_collector = Arc::new(tokio::sync::Mutex::new(telemetry));
+        telemetry_collector = Arc::new(telemetry);
 
         // `raft` crate uses `slog` crate so it is needed to use `slog_stdlog::StdLog` to forward
         // logs from it to `log` crate
@@ -714,7 +715,7 @@ fn main() -> anyhow::Result<()> {
             TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
 
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
-        telemetry_collector = Arc::new(tokio::sync::Mutex::new(telemetry));
+        telemetry_collector = Arc::new(telemetry);
         health_checker = None;
     };
 

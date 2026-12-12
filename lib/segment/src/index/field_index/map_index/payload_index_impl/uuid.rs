@@ -182,14 +182,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 else {
                     return Ok(None);
                 };
-                let mut points = IndexSet::new();
-                index.for_each_value(|key| {
-                    if !excluded_uuids.contains(key) {
-                        points.extend(index.get_iterator(key)?);
-                    }
-                    Ok(())
-                })?;
-                Some(Box::new(points.into_iter()))
+                Some(index.except_set(&excluded_uuids)?)
             }
             AnyVariants::Integers(_) => None,
         },
@@ -211,8 +204,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 };
                 let mut estimation = index.match_cardinality(&uuid.as_u128())?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Integer(_) => None,
@@ -229,10 +221,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                let estimations = uuids
-                    .into_iter()
-                    .map(|uuid| index.match_cardinality(&uuid))
-                    .collect::<OperationResult<Vec<_>>>()?;
+                let mut estimations = Vec::with_capacity(uuids.len());
+                index.count_for_values_batch(uuids.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {

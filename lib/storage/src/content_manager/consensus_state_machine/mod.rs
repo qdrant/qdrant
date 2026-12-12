@@ -265,6 +265,8 @@ impl NodeContext {
             update_concurrency: _,
             // Only the initial value; consensus owns later changes
             quotas: _,
+            // Checked before an operation is proposed, never when applying it
+            limits: _,
         } = config;
 
         Self {

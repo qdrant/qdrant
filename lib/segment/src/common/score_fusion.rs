@@ -186,6 +186,7 @@ mod tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch: None,
         }
     }
 

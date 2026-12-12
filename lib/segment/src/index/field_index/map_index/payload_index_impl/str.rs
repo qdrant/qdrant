@@ -152,9 +152,11 @@ fn scan_keys_for_substring<'a, T: MapIndexRead<'a, str>>(
     index: &'a T,
     substring: &str,
 ) -> OperationResult<Vec<EcoString>> {
+    // Built once, rather than per key as `str::contains` would.
+    let finder = memchr::memmem::Finder::new(substring);
     let mut keys = Vec::new();
     index.for_each_value(|key| {
-        if key.contains(substring) {
+        if finder.find(key.as_bytes()).is_some() {
             keys.push(EcoString::from(key));
         }
         Ok(())
@@ -223,8 +225,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
             ValueVariants::String(keyword) => {
                 let mut estimation = index.match_cardinality(keyword.as_str())?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Integer(_) => None,
@@ -232,10 +233,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
             AnyVariants::Strings(keywords) => {
-                let estimations = keywords
-                    .iter()
-                    .map(|keyword| index.match_cardinality(keyword.as_str()))
-                    .collect::<OperationResult<Vec<_>>>()?;
+                let mut estimations = Vec::with_capacity(keywords.len());
+                index.count_for_values_batch(keywords.iter().map(String::as_str), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
