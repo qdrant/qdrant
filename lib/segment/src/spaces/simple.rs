@@ -8,7 +8,7 @@ use super::simple_avx::*;
 use super::simple_neon::*;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::simple_sse::*;
-use super::tools::is_length_zero_or_normalized;
+use super::tools::{is_length_zero_or_normalized, normalize_with_f64};
 use crate::data_types::vectors::{DenseVector, VectorElementType};
 use crate::types::Distance;
 
@@ -260,6 +260,9 @@ pub fn manhattan_similarity(v1: &[VectorElementType], v2: &[VectorElementType]) 
 
 pub fn cosine_preprocess(vector: DenseVector) -> DenseVector {
     let mut length: f32 = vector.iter().map(|x| x * x).sum();
+    if length.is_infinite() {
+        return normalize_with_f64(vector);
+    }
     if is_length_zero_or_normalized(length) {
         return vector;
     }
@@ -281,6 +284,18 @@ mod tests {
     fn test_cosine_preprocessing() {
         let res = <CosineMetric as Metric<VectorElementType>>::preprocess(vec![0.0, 0.0, 0.0, 0.0]);
         assert_eq!(res, vec![0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_cosine_preprocessing_with_overflow() {
+        for dim in [4, 16, 32] {
+            let base = [1.0, -2.0, 3.0, -4.0].repeat(dim / 4);
+            let scaled = base.iter().map(|x| x * 1e25).collect();
+            let base = <CosineMetric as Metric<VectorElementType>>::preprocess(base);
+            let scaled = <CosineMetric as Metric<VectorElementType>>::preprocess(scaled);
+            let score = <CosineMetric as Metric<VectorElementType>>::similarity(&base, &scaled);
+            assert!((score - 1.0).abs() < 1e-6, "dimension {dim}: {score}");
+        }
     }
 
     /// If we preprocess a vector multiple times, we expect the same result.
