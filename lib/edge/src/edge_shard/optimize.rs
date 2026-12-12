@@ -94,10 +94,9 @@ impl EdgeShard {
                 let points_optimized = match run(&optimizer, segment_ids) {
                     Ok(points_optimized) => points_optimized,
                     Err(err) => {
-                        // Earlier optimizations of this iteration did swap their segments
-                        if optimized_in_iteration {
-                            self.update_segment_manifest()?;
-                        }
+                        // A failed optimization can leave its CoW segment in the holder, and
+                        // earlier ones of this iteration may have swapped segments
+                        self.update_segment_manifest()?;
                         return Err(err);
                     }
                 };
@@ -243,6 +242,7 @@ mod tests {
     use shard::operations::vector_name_ops::DeleteVectorName;
     use shard::operations::{CreateIndex, FieldIndexOperations, VectorNameOperations};
     use shard::optimizers::config::{TEMP_SEGMENTS_PATH, default_segment_number};
+    use shard::segment_manifest::SegmentsManifest;
     use uuid::Uuid;
 
     use crate::config::vectors::EdgeVectorParams;
@@ -779,6 +779,21 @@ mod tests {
     #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
     #[test]
     fn cancelled_optimize_leaves_shard_intact() {
+        cancel_optimize_during_graph_build();
+    }
+
+    /// Like [`cancelled_optimize_leaves_shard_intact`], with the segment manifest written: the
+    /// CoW segment left by the cancelled optimization must be listed in it.
+    #[cfg(feature = "serverless")]
+    #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+    #[test]
+    fn cancelled_optimize_keeps_segment_manifest_in_sync() {
+        crate::read_only::tests::init_serverless_feature_flags();
+        assert!(common::flags::feature_flags().write_segment_manifest);
+        cancel_optimize_during_graph_build();
+    }
+
+    fn cancel_optimize_during_graph_build() {
         const DIM: usize = 32;
         const NUM_POINTS: u64 = 20_000;
 
@@ -869,6 +884,16 @@ mod tests {
             "took {elapsed:?} to stop"
         );
         assert_eq!(shard.segments.read().len(), segments_before + 1); // + the empty cow segment
+        if let Some(manifest) = &shard.segment_manifest {
+            let manifest = manifest.read();
+            let holder = shard.segments.read();
+            for (uuid, _) in SegmentsManifest::from_segment_holder(&holder).iter() {
+                assert!(
+                    manifest.get(uuid).is_some(),
+                    "segment {uuid} not in manifest"
+                );
+            }
+        }
         drop(shard);
 
         let reopened = EdgeShard::load(dir.path(), None).unwrap();

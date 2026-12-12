@@ -4,11 +4,12 @@
 //! payload indexes can change. These calls give segments exactly the given schema's indexes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use common::budget::ResourceBudget;
 use common::reason::Reason;
-use segment::common::operation_error::OperationResult;
+use segment::common::operation_error::{OperationResult, check_process_stopped};
 use segment::types::{PayloadFieldSchema, PayloadKeyType};
 use shard::segment_holder::SegmentId;
 
@@ -43,16 +44,20 @@ impl EdgeShard {
         payload_schema: &HashMap<PayloadKeyType, PayloadFieldSchema>,
     ) -> OperationResult<()> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
-        self.conform_segments(payload_schema, Conform::Every)
+        self.conform_segments(payload_schema, Conform::Every, &AtomicBool::new(false))
     }
 
+    /// Stops between field index operations when `stopped` is set; a field index being built
+    /// runs to the end.
     fn conform_segments(
         &self,
         payload_schema: &HashMap<PayloadKeyType, PayloadFieldSchema>,
         which: Conform,
+        stopped: &AtomicBool,
     ) -> OperationResult<()> {
         let segments = self.segments.read();
         for (id, segment) in segments.iter() {
+            check_process_stopped(stopped)?;
             let segment = segment.get();
             let mut segment = segment.write();
             match which {
@@ -67,10 +72,12 @@ impl EdgeShard {
             let op_num = segment.version();
             for field in segment.get_indexed_fields().into_keys() {
                 if !payload_schema.contains_key(&field) {
+                    check_process_stopped(stopped)?;
                     segment.delete_field_index(op_num, &field)?;
                 }
             }
             for (field, schema) in payload_schema {
+                check_process_stopped(stopped)?;
                 segment.create_field_index(op_num, field, Some(schema))?;
             }
         }
@@ -80,7 +87,8 @@ impl EdgeShard {
 
 impl Scoped<'_, EdgeShard> {
     /// [`EdgeShard::optimize_with_payload_schema`] in this scope, see
-    /// [`optimize`](Self::optimize). When cancelled, segments are not conformed to the schema.
+    /// [`optimize`](Self::optimize). When cancelled while conforming segments to the schema, some
+    /// segments may have only part of it; [`EdgeShard::conform_payload_schema`] completes it.
     pub fn optimize_with_payload_schema(
         &self,
         budget: ResourceBudget,
@@ -100,6 +108,7 @@ impl Scoped<'_, EdgeShard> {
             Conform::AppendablesNewOrEmpty {
                 existing: &existing,
             },
+            self.scope.is_stopped(),
         )?;
         Ok(optimized_any)
     }
@@ -108,7 +117,9 @@ impl Scoped<'_, EdgeShard> {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::AtomicBool;
 
+    use segment::common::operation_error::OperationError;
     use segment::json_path::JsonPath;
     use segment::types::{PayloadFieldSchema, PayloadSchemaType};
     use shard::operations::CollectionUpdateOperations::FieldIndexOperation;
@@ -155,7 +166,11 @@ mod tests {
         let existing: HashSet<SegmentId> = shard.segments.read().iter().map(|(id, _)| id).collect();
         let conform = |existing: &HashSet<SegmentId>| {
             shard
-                .conform_segments(&HashMap::new(), Conform::AppendablesNewOrEmpty { existing })
+                .conform_segments(
+                    &HashMap::new(),
+                    Conform::AppendablesNewOrEmpty { existing },
+                    &AtomicBool::new(false),
+                )
                 .unwrap();
         };
         conform(&existing);
@@ -167,5 +182,34 @@ mod tests {
             !indexed.is_empty() && !indexed.contains(&true),
             "{indexed:?}"
         );
+    }
+
+    /// A cancelled conform stops before creating any index.
+    #[test]
+    fn conforming_stops_when_cancelled() {
+        let dir = tempfile::Builder::new()
+            .prefix("edge-conform-cancel")
+            .tempdir()
+            .unwrap();
+        let field: JsonPath = "k".parse().unwrap();
+        let shard = EdgeShard::new(dir.path(), test_config()).unwrap();
+        upsert(&shard, (1..=10).map(point).collect());
+        let schema = HashMap::from([(
+            field.clone(),
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
+        )]);
+
+        let result = shard.conform_segments(&schema, Conform::Every, &AtomicBool::new(true));
+        assert!(
+            matches!(result, Err(OperationError::Cancelled { .. })),
+            "{result:?}"
+        );
+        assert!(shard.segments.read().iter().all(|(_, segment)| {
+            !segment
+                .get()
+                .read()
+                .get_indexed_fields()
+                .contains_key(&field)
+        }));
     }
 }
