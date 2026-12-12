@@ -12,7 +12,7 @@ use segment::common::operation_error::OperationResult;
 use segment::types::{PayloadFieldSchema, PayloadKeyType};
 use shard::segment_holder::SegmentId;
 
-use crate::EdgeShard;
+use crate::{EdgeScope, EdgeShard, Scoped};
 
 #[derive(Clone, Copy)]
 enum Conform<'a> {
@@ -32,17 +32,8 @@ impl EdgeShard {
         budget: ResourceBudget,
         payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
     ) -> OperationResult<bool> {
-        let existing: HashSet<SegmentId> = self.segments.read().iter().map(|(id, _)| id).collect();
-        let optimized_any = self.optimize_with(budget, Some(payload_schema.clone()))?;
-
-        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
-        self.conform_segments(
-            &payload_schema,
-            Conform::AppendablesNewOrEmpty {
-                existing: &existing,
-            },
-        )?;
-        Ok(optimized_any)
+        self.with(&EdgeScope::new())
+            .optimize_with_payload_schema(budget, payload_schema)
     }
 
     /// Gives every segment exactly `payload_schema`'s indexes at the segment's own version, so
@@ -84,6 +75,33 @@ impl EdgeShard {
             }
         }
         Ok(())
+    }
+}
+
+impl Scoped<'_, EdgeShard> {
+    /// [`EdgeShard::optimize_with_payload_schema`] in this scope, see
+    /// [`optimize`](Self::optimize). When cancelled, segments are not conformed to the schema.
+    pub fn optimize_with_payload_schema(
+        &self,
+        budget: ResourceBudget,
+        payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
+    ) -> OperationResult<bool> {
+        let shard = self.shard;
+        let existing: HashSet<SegmentId> = shard.segments.read().iter().map(|(id, _)| id).collect();
+        let optimized_any = shard.optimize_with(
+            budget,
+            Some(payload_schema.clone()),
+            self.scope.is_stopped(),
+        )?;
+
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        shard.conform_segments(
+            &payload_schema,
+            Conform::AppendablesNewOrEmpty {
+                existing: &existing,
+            },
+        )?;
+        Ok(optimized_any)
     }
 }
 
