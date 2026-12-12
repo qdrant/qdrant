@@ -207,6 +207,13 @@ where
         self.cache.read_whole()
     }
 
+    fn read_whole_in<T: common::universal_io::Item, Al: std::alloc::Allocator>(
+        &self,
+        alloc: Al,
+    ) -> UioResult<Vec<T, Al>> {
+        self.cache.read_whole_in(alloc)
+    }
+
     fn len<T>(&self) -> UioResult<u64> {
         self.cache.len::<T>()
     }

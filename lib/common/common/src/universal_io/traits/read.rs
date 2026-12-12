@@ -1,3 +1,4 @@
+use std::alloc::Allocator;
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -130,6 +131,16 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
         self.read(range, Sequential)
     }
 
+    /// Read the entire file into a new [`Vec`] allocated with `alloc`.
+    ///
+    /// The default implementation copies the result of
+    /// [`read_whole`](Self::read_whole) into the new allocation. Backends
+    /// that read into a fresh buffer anyway override this to read straight
+    /// into the caller's allocation, so the file is not held twice.
+    fn read_whole_in<T: Item, A: Allocator>(&self, alloc: A) -> UioResult<Vec<T, A>> {
+        copy_whole_in(self, alloc)
+    }
+
     fn read_batch<P, T, U, E>(
         &self,
         ranges: impl IntoIterator<Item = (U, ReadRange)>,
@@ -238,3 +249,15 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
 
 #[cfg(test)]
 mod alignment_tests;
+
+/// Default [`UniversalRead::read_whole_in`]: one copy from
+/// [`UniversalRead::read_whole`] into the caller's allocation.
+pub(crate) fn copy_whole_in<S: UniversalRead, T: Item, A: Allocator>(
+    storage: &S,
+    alloc: A,
+) -> UioResult<Vec<T, A>> {
+    let data = storage.read_whole::<T>()?;
+    let mut out = Vec::with_capacity_in(data.len(), alloc);
+    out.extend_from_slice(&data);
+    Ok(out)
+}

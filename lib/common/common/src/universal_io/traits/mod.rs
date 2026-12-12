@@ -15,6 +15,7 @@ pub use file_ops::{CachedReadFs, UniversalReadFs, UniversalWriteFs};
 pub use open_extra::OpenExtra;
 pub use pipeline::{OwnedPipeline, ReadPipeline};
 pub use read::UniversalRead;
+pub(crate) use read::copy_whole_in;
 pub use write::{UniversalFlush, UniversalWrite};
 
 /// An arbitrary value to distinguish requests.
