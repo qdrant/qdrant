@@ -47,9 +47,10 @@ unsafe impl Allocator for HugeAllocator {
             // SAFETY: the global allocator allocated the block with this layout
             None => unsafe { Global.deallocate(ptr, layout) },
             Some(len) => {
-                // Deallocation must not unwind, so a failure is logged and the mapping leaks.
                 // `munmap` can fail with ENOMEM when freeing part of a merged VMA would
-                // exceed `vm.max_map_count`. The leaked bytes stay counted, as they stay resident.
+                // exceed `vm.max_map_count`. Deallocation must not unwind, so instead of
+                // `debug_assert!` debug builds abort. Release builds log the error and leak
+                // the mapping. The leaked bytes stay counted, as they stay resident.
                 // SAFETY: the block is a whole mapping of `len` bytes that the caller gives up
                 let result = unsafe { munmap(ptr.cast(), len.get()) };
                 match result {
@@ -58,6 +59,9 @@ unsafe impl Allocator for HugeAllocator {
                     }
                     Err(err) => {
                         log::error!("Failed to unmap {} bytes at {ptr:p}: {err}", len.get());
+                        if cfg!(debug_assertions) {
+                            std::process::abort();
+                        }
                     }
                 }
             }
