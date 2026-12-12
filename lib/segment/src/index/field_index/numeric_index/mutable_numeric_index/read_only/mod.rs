@@ -85,10 +85,10 @@ mod tests {
 
         assert_eq!(index.get_points_count(), 3);
         assert_eq!(index.get_max_values_per_point(), 2);
-        assert_eq!(index.values_count(0), Some(1));
-        assert_eq!(index.values_count(1), Some(2));
-        assert_eq!(index.get_values(0).unwrap().count(), 1);
-        assert_eq!(index.get_values(1).unwrap().count(), 2);
+        assert_eq!(index.values_count(0).unwrap(), Some(1));
+        assert_eq!(index.values_count(1).unwrap(), Some(2));
+        assert_eq!(index.get_values(0).unwrap().unwrap().count(), 1);
+        assert_eq!(index.get_values(1).unwrap().unwrap().count(), 2);
         assert_eq!(index.total_unique_values_count().unwrap(), 4);
 
         // Values at or past `max_point_offset` are not loaded.
@@ -102,8 +102,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(capped.get_points_count(), 2);
-        assert_eq!(capped.values_count(1), Some(2));
-        assert_eq!(capped.values_count(2), None);
+        assert_eq!(capped.values_count(1).unwrap(), Some(2));
+        assert_eq!(capped.values_count(2).unwrap(), None);
         assert_eq!(capped.total_unique_values_count().unwrap(), 3);
     }
 }

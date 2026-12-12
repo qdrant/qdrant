@@ -43,7 +43,7 @@ where
 
         let start_from = order_by.start_from();
 
-        let values_ids_iterator = self
+        let points_values = self
             .payload_index
             .iter_filtered_points(
                 condition,
@@ -51,39 +51,46 @@ where
                 is_stopped,
                 deferred_behavior,
             )?
-            .flat_map(|internal_id| {
-                // Repeat a point for as many values as it has.
-                numeric_index
-                    .get_ordering_values(internal_id)
-                    // But only those which start from `start_from`.
-                    .filter(|value| match order_by.direction() {
-                        Direction::Asc => value >= &start_from,
-                        Direction::Desc => value <= &start_from,
-                    })
-                    .map(move |ordering_value| (ordering_value, internal_id))
-            })
-            .filter_map(|(value, internal_id)| {
-                self.id_tracker
-                    .external_id(internal_id)
-                    .map(|external_id| (value, external_id))
+            .map(|internal_id| {
+                let values = numeric_index.get_ordering_values(internal_id)?;
+                Ok((internal_id, values))
             });
 
-        Ok(match order_by.direction() {
-            Direction::Asc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| *value);
-                page
-            }
-            Direction::Desc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| Reverse(*value));
-                page
+        points_values.process_results(|points_values| {
+            let values_ids_iterator = points_values
+                .flat_map(|(internal_id, values)| {
+                    // Repeat a point for as many values as it has.
+                    values
+                        // But only those which start from `start_from`.
+                        .filter(|value| match order_by.direction() {
+                            Direction::Asc => value >= &start_from,
+                            Direction::Desc => value <= &start_from,
+                        })
+                        .map(move |ordering_value| (ordering_value, internal_id))
+                })
+                .filter_map(|(value, internal_id)| {
+                    self.id_tracker
+                        .external_id(internal_id)
+                        .map(|external_id| (value, external_id))
+                });
+
+            match order_by.direction() {
+                Direction::Asc => {
+                    let mut page = match limit {
+                        Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
+                        None => values_ids_iterator.collect(),
+                    };
+                    page.sort_unstable_by_key(|(value, _)| *value);
+                    page
+                }
+                Direction::Desc => {
+                    let mut page = match limit {
+                        Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
+                        None => values_ids_iterator.collect(),
+                    };
+                    page.sort_unstable_by_key(|(value, _)| Reverse(*value));
+                    page
+                }
             }
         })
     }

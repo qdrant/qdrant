@@ -226,7 +226,10 @@ impl SegmentBuilder {
     ///
     /// Note: This value doesn't guarantee strict ordering in ambiguous cases.
     ///       It should only be used in optimization purposes, not for correctness.
-    fn _get_ordering_value(internal_id: PointOffsetType, indices: &[FieldIndex]) -> u64 {
+    fn _get_ordering_value(
+        internal_id: PointOffsetType,
+        indices: &[FieldIndex],
+    ) -> OperationResult<u64> {
         let mut ordering = 0;
         for payload_index in indices {
             match payload_index {
@@ -249,7 +252,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::IntIndex(index) => {
-                    if let Some(numbers) = index.get_values(internal_id) {
+                    if let Some(numbers) = index.get_values(internal_id)? {
                         for number in numbers {
                             ordering = ordering.wrapping_add(number as u64);
                         }
@@ -257,7 +260,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::FloatIndex(index) => {
-                    if let Some(numbers) = index.get_values(internal_id) {
+                    if let Some(numbers) = index.get_values(internal_id)? {
                         for number in numbers {
                             // Bit-level conversion of f64 to u64 preserves ordering
                             // (for positive numbers)
@@ -275,7 +278,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::DatetimeIndex(index) => {
-                    if let Some(dates) = index.get_values(internal_id) {
+                    if let Some(dates) = index.get_values(internal_id)? {
                         for date in dates {
                             ordering = ordering.wrapping_add(date as u64);
                         }
@@ -289,7 +292,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::UuidIndex(index) => {
-                    if let Some(ids) = index.get_values(internal_id) {
+                    if let Some(ids) = index.get_values(internal_id)? {
                         uuid_hash(&mut ordering, ids);
                     }
                     break;
@@ -302,7 +305,7 @@ impl SegmentBuilder {
                 FieldIndex::Nested(_) => {}
             }
         }
-        ordering
+        Ok(ordering)
     }
 
     /// Update current segment builder with all (not deleted) vectors and payload from `segments`.
@@ -354,7 +357,7 @@ impl SegmentBuilder {
                 point_data.ordering = point_data.ordering.wrapping_add(Self::_get_ordering_value(
                     point_data.internal_id,
                     payload_indices,
-                ));
+                )?);
             }
         }
 

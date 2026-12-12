@@ -46,26 +46,22 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         )
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
-        if self.storage.deleted.is_active(idx) {
-            Some(Box::new(
-                self.storage
-                    .point_to_values
-                    .values_iter(idx)
-                    .ok()??
-                    .map(|v| *v),
-            ))
-        } else {
-            None
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
+        if !self.storage.deleted.is_active(idx) {
+            return Ok(None);
         }
+        let values = self.storage.point_to_values.values_iter(idx)?;
+        Ok(values.map(|values| Box::new(values.map(|v| *v)) as Box<dyn Iterator<Item = T>>))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        if self.storage.deleted.is_active(idx) {
-            self.storage.point_to_values.get_values_count(idx).ok()?
-        } else {
-            None
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        if !self.storage.deleted.is_active(idx) {
+            return Ok(None);
         }
+        self.storage.point_to_values.get_values_count(idx)
     }
 
     /// Returns the number of key-value pairs in the index.

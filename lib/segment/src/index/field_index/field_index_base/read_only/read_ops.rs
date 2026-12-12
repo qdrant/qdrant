@@ -235,10 +235,10 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         Ok(match self {
             ReadOnlyFieldIndex::IntIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::DatetimeIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::IntMapIndex(idx) => {
                 MapIndexRead::values_count(idx, point_id).unwrap_or(0)
@@ -247,12 +247,12 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
                 MapIndexRead::values_count(idx, point_id).unwrap_or(0)
             }
             ReadOnlyFieldIndex::FloatIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::BoolIndex(idx) => BoolIndexRead::values_count(idx, point_id)?,
             ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_count(idx, point_id),
             ReadOnlyFieldIndex::UuidIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::FullTextIndex(idx) => {
                 FullTextIndexRead::values_count(idx, point_id)
@@ -267,16 +267,18 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
 
     fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         Ok(match self {
-            ReadOnlyFieldIndex::IntIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::IntIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::DatetimeIndex(idx) => {
-                NumericIndexRead::values_is_empty(idx, point_id)
+                NumericIndexRead::values_is_empty(idx, point_id)?
             }
             ReadOnlyFieldIndex::IntMapIndex(idx) => MapIndexRead::values_is_empty(idx, point_id),
             ReadOnlyFieldIndex::KeywordIndex(idx) => MapIndexRead::values_is_empty(idx, point_id),
-            ReadOnlyFieldIndex::FloatIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::FloatIndex(idx) => {
+                NumericIndexRead::values_is_empty(idx, point_id)?
+            }
             ReadOnlyFieldIndex::BoolIndex(idx) => BoolIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_is_empty(idx, point_id),
-            ReadOnlyFieldIndex::UuidIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::UuidIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::FullTextIndex(idx) => {
                 FullTextIndexRead::values_is_empty(idx, point_id)
             }
