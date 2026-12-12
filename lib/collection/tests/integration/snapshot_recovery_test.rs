@@ -1,6 +1,9 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use actix_web::Responder as _;
+use ahash::AHashMap;
 use api::rest::SearchRequestInternal;
 use collection::collection::Collection;
 use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
@@ -20,8 +23,11 @@ use collection::shards::shard_initializing_flag_path;
 use common::ambient::{self, AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::tar_unpack::tar_unpack_file;
-use segment::types::{Distance, WithPayloadInterface, WithVector};
+use segment::types::{
+    Distance, PayloadFieldSchema, PayloadSchemaType, WithPayloadInterface, WithVector,
+};
 use shard::snapshots::snapshot_data::SnapshotData;
+use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use tempfile::Builder;
 
 use crate::common::{
@@ -279,4 +285,152 @@ async fn test_snapshot_restore_marks_shards_initializing_until_validated() {
     )
     .unwrap_err();
     assert!(shard_initializing_flag_path(failed_dir.path(), 0).exists());
+}
+
+/// A partial snapshot recovery on a peer that does not hold every shard must succeed.
+///
+/// After applying the snapshot, the collection refreshes its payload index schema by querying all
+/// its shards. Shards without a local replica on this peer must be skipped instead of failing with
+/// "Local shard N not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_snapshot_recovery_on_peer_with_missing_shards() {
+    let _scope = ambient::async_test_guard();
+
+    let source_snapshots = Builder::new()
+        .prefix("test_source_snapshots")
+        .tempdir()
+        .unwrap();
+    let source_dir = Builder::new()
+        .prefix("test_source_collection")
+        .tempdir()
+        .unwrap();
+    let source =
+        create_collection(NodeType::Normal, source_dir.path(), source_snapshots.path()).await;
+
+    // A payload index gives the recovered shard a non-empty schema, so computing the common
+    // schema does not stop at the first (local) shard.
+    source
+        .create_payload_index_with_wait(
+            "number".parse().unwrap(),
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Produce a genuine partial snapshot with all segment data, as if the receiver held none.
+    let stream_temp = Builder::new()
+        .prefix("test_snapshot_stream")
+        .tempdir()
+        .unwrap();
+    let stream = source
+        .stream_shard_snapshot(0, Some(SnapshotManifest::default()), stream_temp.path())
+        .await
+        .unwrap();
+    let request = actix_web::test::TestRequest::default().to_http_request();
+    let body = actix_web::body::to_bytes(stream.respond_to(&request).into_body())
+        .await
+        .unwrap();
+    let partial_snapshot_path = stream_temp.path().join("partial.snapshot");
+    fs_err::write(&partial_snapshot_path, body).unwrap();
+
+    // The receiving peer only holds shard 0. Shard 1 lives on another peer.
+    let target_snapshots = Builder::new()
+        .prefix("test_target_snapshots")
+        .tempdir()
+        .unwrap();
+    let target_dir = Builder::new()
+        .prefix("test_target_collection")
+        .tempdir()
+        .unwrap();
+    let target_config = CollectionConfigInternal {
+        params: CollectionParams {
+            vectors: VectorsConfig::Single(VectorParamsBuilder::new(4, Distance::Dot).build()),
+            ..CollectionParams::empty()
+        },
+        optimizer_config: TEST_OPTIMIZERS_CONFIG.clone(),
+        wal_config: WalConfig {
+            wal_capacity_mb: 1,
+            wal_segments_ahead: 0,
+            wal_retain_closed: 1,
+        },
+        hnsw_config: Default::default(),
+        quantization_config: Default::default(),
+        strict_mode_config: Default::default(),
+        uuid: None,
+        metadata: None,
+        created_at: None,
+    };
+    let distribution = CollectionShardDistribution {
+        shards: AHashMap::from([(0, HashSet::from([0])), (1, HashSet::from([1]))]),
+    };
+    let target = Collection::new(
+        "test-target".to_string(),
+        0,
+        target_dir.path(),
+        target_snapshots.path(),
+        &target_config,
+        Arc::new(SharedStorageConfig {
+            node_type: NodeType::Normal,
+            ..Default::default()
+        }),
+        distribution,
+        None,
+        ChannelService::new(REST_PORT, false, None, None),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    target
+        .set_shard_replica_state(0, 0, ReplicaState::Active, None)
+        .await
+        .unwrap();
+
+    let restore_temp = Builder::new().prefix("test_restore").tempdir().unwrap();
+    target
+        .restore_shard_snapshot(
+            0,
+            SnapshotData::new_packed_persistent(&partial_snapshot_path),
+            RecoveryType::Partial,
+            0,
+            true,
+            restore_temp.path(),
+            None,
+            cancel::CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+    // The recovered shard is usable and the collection schema was refreshed from local shards.
+    let replica = target
+        .shards_holder()
+        .read()
+        .await
+        .get_shard(0)
+        .cloned()
+        .unwrap();
+    let info = replica.info(true).await.unwrap();
+    assert_eq!(info.points_count, Some(100));
+    assert_eq!(
+        info.payload_schema
+            .get(&"number".parse().unwrap())
+            .unwrap()
+            .data_type,
+        PayloadSchemaType::Keyword
+    );
+    assert!(
+        target
+            .payload_key_index_schema(&"number".parse().unwrap())
+            .is_some()
+    );
+
+    target.stop_gracefully().await;
 }
