@@ -1,0 +1,147 @@
+//! [`GraphLayersWithVectors`]: search functions for graphs with inline vectors.
+
+use std::sync::atomic::AtomicBool;
+
+use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
+use common::types::{PointOffsetType, ScoredPointOffset};
+
+use super::GraphLayersBase;
+use crate::common::operation_error::{OperationResult, check_process_stopped};
+use crate::common::utils::rev_range;
+use crate::index::hnsw_index::point_scorer::FilteredBytesScorer;
+use crate::index::hnsw_index::search_context::SearchContext;
+use crate::vector_storage::RawScorer;
+use crate::vector_storage::query_scorer::QueryScorerBytes;
+
+pub trait GraphLayersWithVectors: GraphLayersBase {
+    /// Returns `true` if the current graph format contains vectors.
+    fn has_inline_vectors(&self) -> bool;
+
+    /// # Panics
+    ///
+    /// Panics when using a format that does not support vectors.
+    /// Check with [`Self::has_inline_vectors()`] before calling this method.
+    fn links_with_vectors(
+        &self,
+        point_id: PointOffsetType,
+        level: usize,
+    ) -> (&[u8], impl Iterator<Item = (PointOffsetType, &[u8])> + '_);
+
+    /// Similar to [`GraphLayersBase::search_on_level`].
+    ///
+    /// See [module docs](super) for comparison with other search functions.
+    fn search_on_level_with_vectors(
+        &self,
+        level_entries: &[ScoredPointOffset],
+        level: usize,
+        ef: usize,
+        links_scorer: &FilteredBytesScorer,
+        base_scorer: &dyn QueryScorerBytes,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<FixedLengthPriorityQueue<ScoredPointOffset>> {
+        let mut visited_list = self.get_visited_list_from_pool();
+        let mut links_search_context =
+            SearchContext::with_entries(ef, level_entries, &mut visited_list);
+        let mut base_search_context = SearchContext::new(ef);
+
+        let limit = self.get_m(level);
+        let mut points: Vec<(PointOffsetType, &[u8])> = Vec::with_capacity(2 * limit);
+
+        while let Some(candidate) = links_search_context.candidates.pop() {
+            check_process_stopped(is_stopped)?;
+
+            if candidate.score < links_search_context.lower_bound() {
+                let (base_vector, _) = self.links_with_vectors(candidate.idx, level);
+                base_search_context.process_candidate(ScoredPointOffset {
+                    idx: candidate.idx,
+                    score: base_scorer.score_bytes(base_vector),
+                });
+                break;
+            }
+
+            points.clear();
+            let (base_vector, links_iter) = self.links_with_vectors(candidate.idx, level);
+            links_iter.for_each(|(link, link_vector)| {
+                if !visited_list.check(link) {
+                    points.push((link, link_vector));
+                }
+            });
+            base_search_context.process_candidate(ScoredPointOffset {
+                idx: candidate.idx,
+                score: base_scorer.score_bytes(base_vector),
+            });
+
+            links_scorer
+                .score_points(&mut points, limit)
+                .for_each(|score_point| {
+                    links_search_context.process_candidate(score_point);
+                    visited_list.check_and_update_visited(score_point.idx);
+                });
+        }
+
+        Ok(base_search_context.nearest)
+    }
+
+    /// Similar to [`GraphLayersBase::search_entry`].
+    fn search_entry_with_vectors(
+        &self,
+        entry_point: PointOffsetType,
+        top_level: usize,
+        target_level: usize,
+        links_scorer_raw: &dyn RawScorer,
+        links_scorer: &FilteredBytesScorer,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<ScoredPointOffset> {
+        let mut links_buffer = Vec::new();
+        let mut current_point = ScoredPointOffset {
+            idx: entry_point,
+            score: links_scorer_raw.score_point(entry_point)?,
+        };
+        for level in rev_range(top_level, target_level) {
+            check_process_stopped(is_stopped)?;
+            current_point = self.search_entry_on_level_with_vectors(
+                current_point,
+                level,
+                links_scorer,
+                &mut links_buffer,
+            )?;
+        }
+        Ok(current_point)
+    }
+
+    /// Similar to [`GraphLayersBase::search_entry_on_level`].
+    ///
+    /// See [module docs](super) for comparison with other search functions.
+    fn search_entry_on_level_with_vectors<'a>(
+        &'a self,
+        entry_point: ScoredPointOffset,
+        level: usize,
+        links_scorer: &FilteredBytesScorer,
+        links: &mut Vec<(PointOffsetType, &'a [u8])>,
+    ) -> OperationResult<ScoredPointOffset> {
+        let limit = self.get_m(level);
+
+        links.clear();
+        links.reserve(limit);
+
+        let mut changed = true;
+        let mut current_point = entry_point;
+        while changed {
+            changed = false;
+
+            links.clear();
+            let (_, links_iter) = self.links_with_vectors(current_point.idx, level);
+            links_iter.for_each(|(link, vector)| links.push((link, vector)));
+
+            links_scorer
+                .score_points(links, limit)
+                .for_each(|score_point| {
+                    if score_point.score > current_point.score {
+                        changed = true;
+                        current_point = score_point;
+                    }
+                });
+        }
+        Ok(current_point)
+    }
+}
