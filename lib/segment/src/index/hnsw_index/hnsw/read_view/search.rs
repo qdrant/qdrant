@@ -62,11 +62,6 @@ where
         let filtered_points_reader = first_filtered_points.as_ref().map(|f| f as &FilteredPoints);
 
         let search_with_vectors = || -> OperationResult<Option<Vec<ScoredPointOffset>>> {
-            match algorithm {
-                SearchAlgorithm::Hnsw => (),
-                // ACORN is not implemented for graph with vectors yet (but possible)
-                SearchAlgorithm::Acorn => return Ok(None),
-            }
             if !self.graph.has_inline_vectors()
                 || !is_quantized_search(self.quantized_vectors, params)
             {
@@ -98,7 +93,7 @@ where
             let result = self.graph.search(GraphSearchArgs {
                 top,
                 ef: std::cmp::max(ef, oversampled_top),
-                algorithm: SearchAlgorithm::Hnsw,
+                algorithm,
                 scorers: SearchScorers::WithVectors(GraphWithVectorsScorers {
                     links: &link_scorer_filtered,
                     links_bytes: &link_scorer_filtered_bytes,
