@@ -4532,6 +4532,9 @@ pub struct GetShardRecoveryPointResponse {
     /// Time spent to process
     #[prost(double, tag = "2")]
     pub time: f64,
+    /// How many records a WAL delta scan can read backwards from the end of the WAL
+    #[prost(uint64, optional, tag = "3")]
+    pub tagged_records: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]

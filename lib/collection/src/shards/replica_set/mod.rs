@@ -41,7 +41,7 @@ use super::CollectionId;
 use super::local_shard::clock_map::RecoveryPoint;
 use super::local_shard::shard_ops::await_update_result;
 use super::local_shard::{LocalShard, LocalShardOptimizations};
-use super::remote_shard::RemoteShard;
+use super::remote_shard::{RemoteRecoveryPoint, RemoteShard};
 use super::transfer::ShardTransfer;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -1169,6 +1169,26 @@ impl ShardReplicaSet {
         Ok(())
     }
 
+    /// Request the recovery point of a remote replica, with how many records its WAL delta scan can
+    /// read
+    pub(crate) async fn remote_shard_recovery_point(
+        &self,
+        peer_id: PeerId,
+    ) -> CollectionResult<RemoteRecoveryPoint> {
+        let remotes = self.remotes.read().await;
+
+        let Some(remote) = remotes.iter().find(|remote| remote.peer_id == peer_id) else {
+            return Err(CollectionError::not_found(format!(
+                "{}/{}:{} shard",
+                peer_id, self.collection_id, self.shard_id
+            )));
+        };
+
+        remote
+            .shard_recovery_point_with_tagged_records(&self.collection_id, self.shard_id)
+            .await
+    }
+
     /// Deletes points outside `ring` from the local or proxy-wrapped shard, never forwards to a remote.
     pub async fn delete_local_points_outside_ring(
         &self,
@@ -1415,6 +1435,16 @@ impl ShardReplicaSet {
         };
 
         local_shard.shard_recovery_point().await
+    }
+
+    /// How many records a WAL delta scan can read backwards from the end of the local shard's WAL
+    pub(crate) async fn tagged_records(&self) -> CollectionResult<u64> {
+        let local_shard = self.local.read().await;
+        let Some(local_shard) = local_shard.as_ref() else {
+            return Err(CollectionError::not_found("Peer does not have local shard"));
+        };
+
+        local_shard.tagged_records().await
     }
 
     /// Update the cutoff point for the local shard.
