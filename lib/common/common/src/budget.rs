@@ -297,6 +297,12 @@ impl ResourcePermit {
         self.num_cpus + self.lent_cpus
     }
 
+    /// The budget this permit was acquired from. `None` for permits without one, such as
+    /// [`Self::dummy`].
+    pub fn budget(&self) -> Option<&ResourceBudget> {
+        self.budget.as_ref()
+    }
+
     /// Give CPUs back to the budget, down to `keep`, while the holder waits for work done
     /// elsewhere. Other tasks may acquire them. [`Self::restore_cpu`] takes them back.
     pub fn lend_cpu(&mut self, keep: u32) {
