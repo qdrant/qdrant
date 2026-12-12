@@ -9,6 +9,7 @@ pub(super) mod scroll;
 pub(super) mod search;
 pub(super) mod shard_ops;
 
+mod generations;
 mod snapshot;
 mod telemetry;
 pub(super) mod updaters;
@@ -57,6 +58,7 @@ use segment::types::{
     SeqNumberType, StrictModeConfig,
 };
 use shard::files::{NEWEST_CLOCKS_PATH, OLDEST_CLOCKS_PATH, ShardDataFiles};
+use shard::generations::ShardGenerations;
 use shard::operations::CollectionUpdateOperations;
 use shard::operations::optimization::{OptimizationSegmentInfo, PendingOptimization};
 use shard::operations::point_ops::{PointInsertOperationsInternal, PointOperations};
@@ -154,11 +156,23 @@ pub struct LocalShard {
     /// Effective optimizer config, with any node-local `optimizers_overwrite` applied.
     /// Used everywhere the override must win over the persisted collection config.
     effective_optimizers_config: OptimizersConfig,
+
+    /// Generation history of this shard, see [`ShardGenerations`].
+    ///
+    /// Fixed for the lifetime of this `LocalShard`. A new list is written to disk before a shard
+    /// is built or loaded, and snapshot recovery replaces the whole `LocalShard` with one loaded
+    /// from the recovered files. So the field is a plain value, read without locks, and isn't kept
+    /// in a `SaveOnDisk`.
+    ///
+    /// Code that changes the list of a working shard breaks this assumption, and must keep the
+    /// list in a `common::save_on_disk::SaveOnDisk`, so that the file and the memory stay in step
+    /// and concurrent changes take turns.
+    generations: ShardGenerations,
 }
 
 /// Shard holds information about segments and WAL.
 impl LocalShard {
-    /// Moves `wal`, `segments` and `clocks` data from one path to another.
+    /// Moves `wal`, `segments`, `clocks` and `generations` data from one path to another.
     pub async fn move_data(from: &Path, to: &Path) -> CollectionResult<()> {
         log::debug!(
             "Moving local shard from {} to {}",
@@ -176,6 +190,7 @@ impl LocalShard {
             newest_clocks_path: newest_clocks_path_from,
             oldest_clocks_path: oldest_clocks_path_from,
             applied_seq_path: applied_seq_path_from,
+            generations_path: generations_path_from,
         } = shard_data_files_from;
 
         let ShardDataFiles {
@@ -185,6 +200,7 @@ impl LocalShard {
             newest_clocks_path: newest_clocks_path_to,
             oldest_clocks_path: oldest_clocks_path_to,
             applied_seq_path: applied_seq_path_to,
+            generations_path: generations_path_to,
         } = shard_data_files_to;
 
         move_dir(wal_from, wal_to).await?;
@@ -204,6 +220,10 @@ impl LocalShard {
 
         if applied_seq_path_from.exists() {
             move_file(applied_seq_path_from, applied_seq_path_to).await?;
+        }
+
+        if generations_path_from.exists() {
+            move_file(generations_path_from, generations_path_to).await?;
         }
 
         Ok(())
@@ -227,6 +247,7 @@ impl LocalShard {
             newest_clocks_path,
             oldest_clocks_path,
             applied_seq_path,
+            generations_path,
         } = shard_data_files;
 
         if wal_path.exists() {
@@ -253,6 +274,10 @@ impl LocalShard {
             tokio_fs::remove_file(applied_seq_path).await?;
         }
 
+        if generations_path.exists() {
+            tokio_fs::remove_file(generations_path).await?;
+        }
+
         Ok(())
     }
 
@@ -269,6 +294,7 @@ impl LocalShard {
         optimizer_resource_budget: ResourceBudget,
         shard_path: &Path,
         clocks: LocalShardClocks,
+        generations: ShardGenerations,
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
     ) -> Self {
@@ -360,6 +386,7 @@ impl LocalShard {
             update_operation_lock: scroll_read_lock,
             applied_seq_handler,
             effective_optimizers_config,
+            generations,
         }
     }
 
@@ -570,6 +597,11 @@ impl LocalShard {
         // Finalize the holder, wiring up the segment manifest from the freshly populated set.
         let segment_holder = segment_holder.build(shard_path)?;
 
+        // Version before the WAL is replayed: a shard without generations has a known history up to
+        // its segments, and the WAL operations are its own updates
+        let generations =
+            ShardGenerations::load_or_start(shard_path, segment_holder.max_segment_version());
+
         let local_shard = LocalShard::new(
             collection_id.clone(),
             segment_holder,
@@ -582,6 +614,7 @@ impl LocalShard {
             optimizer_resource_budget,
             shard_path,
             clocks,
+            generations,
             update_runtime,
             search_runtime,
         )
@@ -593,6 +626,11 @@ impl LocalShard {
         log_load_timing(shard_path, "total", total_started);
 
         Ok(local_shard)
+    }
+
+    /// Generation history of this shard
+    pub fn generations(&self) -> &ShardGenerations {
+        &self.generations
     }
 
     pub fn shard_path(&self) -> PathBuf {
@@ -739,6 +777,9 @@ impl LocalShard {
         // Finalize the holder, wiring up the segment manifest from the freshly populated set.
         let segment_holder = segment_holder.build(shard_path)?;
 
+        let generations = ShardGenerations::default();
+        generations.save(shard_path)?;
+
         let local_shard = LocalShard::new(
             collection_id,
             segment_holder,
@@ -751,6 +792,7 @@ impl LocalShard {
             optimizer_resource_budget,
             shard_path,
             LocalShardClocks::default(),
+            generations,
             update_runtime,
             search_runtime,
         )
@@ -1799,4 +1841,5 @@ common::impl_send_sync_checked!(LocalShard {
     update_operation_lock,
     applied_seq_handler,
     effective_optimizers_config,
+    generations,
 });

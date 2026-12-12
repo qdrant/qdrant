@@ -71,5 +71,24 @@ async fn test_shard_telemetry() {
             .await
             .unwrap();
         assert_eq!(telemetry.num_points, Some(0));
+        assert!(telemetry.generations.is_some());
     }
+
+    // Generations time out on a segment lock too, instead of blocking
+    shard
+        .generations_info(Duration::from_millis(10))
+        .await
+        .unwrap();
+
+    let segments = shard.segments();
+    let segment = segments
+        .read()
+        .iter()
+        .map(|(_, segment)| segment.clone())
+        .next()
+        .unwrap();
+    let write_segment_guard = segment.get().write();
+    let generations = shard.generations_info(Duration::from_millis(10)).await;
+    assert_matches!(generations, Err(CollectionError::Timeout { .. }));
+    drop(write_segment_guard);
 }

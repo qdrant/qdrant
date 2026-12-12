@@ -160,6 +160,8 @@ message LocalShardTelemetry {
   reserved 11;
   // Number of vectors excluded from search if `indexed_only` is used
   map<string, uint64> indexed_only_excluded_vectors = 12;
+  // Generations of the shard
+  optional ShardGenerationsInfo generations = 13;
 }
 
 enum ShardStatus {

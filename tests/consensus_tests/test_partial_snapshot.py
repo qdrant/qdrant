@@ -168,9 +168,20 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
     assert recovery_ts == 0
 
+    # The read peer was recovered from a collection snapshot of the write peer, and applied no
+    # updates of its own since: it shares the write peer's visible generations
+    read_manifest = get_snapshot_manifest(read_peer)
+    write_manifest = get_snapshot_manifest(write_peer)
+    assert len(read_manifest["generations"]) == 0
+    assert read_manifest["generations"] == write_manifest["generations"]
+
     # Ensure that both replicas are in sync (because of collection snapshot) and new partial snapshots are empty
-    resp = create_partial_snapshot(write_peer, shard = 0, manifest = get_snapshot_manifest(read_peer))
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
     assert_http_not_modified(resp)
+
+    # The manifest format before generations, a bare map of segments, isn't accepted
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
+    assert resp.status_code == 400
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered
@@ -362,10 +373,13 @@ def assert_files_consistency(write_peer: str, read_peer: str):
     assert discard_file_versions(get_snapshot_manifest(write_peer)) == discard_file_versions(get_snapshot_manifest(read_peer))
 
 def discard_file_versions(snapshot_manifest: Any):
-    for _, segment_manifest in snapshot_manifest.items():
+    # Generations may differ between the replicas: compare segments only
+    segments = snapshot_manifest['segments']
+
+    for _, segment_manifest in segments.items():
         segment_manifest['files'] = set(segment_manifest.pop('file_versions').keys())
 
-    return snapshot_manifest
+    return segments
 
 def assert_point_consistency(write_peer: str, read_peer: str):
     assert scroll_points(write_peer) == scroll_points(read_peer)

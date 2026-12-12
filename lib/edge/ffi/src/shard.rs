@@ -278,7 +278,9 @@ impl EdgeShard {
     /// Returns the shard's snapshot manifest as a JSON string.
     ///
     /// The manifest describes the shard's persisted files and versions; a
-    /// leader can use it to compute a partial snapshot for this shard.
+    /// leader can use it to compute a partial snapshot for this shard. It has
+    /// the shape `{"segments": {...}}`, which the leader's
+    /// `POST .../snapshot/partial/create` takes as its body.
     ///
     /// # Errors
     ///

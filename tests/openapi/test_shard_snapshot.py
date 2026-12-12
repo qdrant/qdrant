@@ -78,17 +78,56 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
         headers=qdrant_host_headers(),
     )
     assert response.ok
+    manifest = response.json()['result']
+    # The manifest of a local shard carries its visible generations, none yet
+    assert manifest['generations'] == []
     vector_file_versions = [
         version
-        for segment in response.json()['result'].values()
+        for segment in manifest['segments'].values()
         for path, version in segment['file_versions'].items()
         if path.startswith('vector_storage/') and version is not None
     ]
     assert max(vector_file_versions) >= delete_op
 
 
+def get_generations(collection_name, shard_id=0):
+    """Generations of a local shard, checking that cluster info, telemetry and the snapshot manifest agree"""
+    response = request_with_validation(
+        api='/collections/{collection_name}/cluster',
+        method="GET",
+        path_params={'collection_name': collection_name},
+    )
+    assert response.ok
+    local_shard = next(s for s in response.json()['result']['local_shards'] if s['shard_id'] == shard_id)
+    info = local_shard['generations']
+    assert isinstance(info['version'], int)
+    assert info['generations'] == []
+
+    response = request_with_validation(
+        api='/telemetry',
+        method="GET",
+        query_params={'details_level': 3},
+    )
+    assert response.ok
+    collections = response.json()['result']['collections']['collections']
+    collection = next(c for c in collections if c['id'] == collection_name)
+    replica_set = next(s for s in collection['shards'] if s['id'] == shard_id)
+    assert replica_set['local']['generations'] == info
+
+    response = requests.get(
+        f"{QDRANT_HOST}/collections/{collection_name}/shards/{shard_id}/snapshot/partial/manifest",
+        headers=qdrant_host_headers(),
+    )
+    assert response.ok
+    assert response.json()['result']['generations'] == info['generations']
+
+    return info
+
+
 def test_shard_snapshot_operations(http_server, collection_name):
     (srv_dir, srv_url) = http_server
+
+    generations = get_generations(collection_name)
 
     # no snapshot on collection
     response = request_with_validation(
@@ -177,6 +216,9 @@ def test_shard_snapshot_operations(http_server, collection_name):
         },
     )
     assert response.ok
+
+    # A recovery doesn't change the reported history
+    assert get_generations(collection_name) == generations
 
 
 @pytest.mark.timeout(20)

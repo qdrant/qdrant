@@ -10,14 +10,57 @@ use segment::segment::snapshot::SEGMENT_MANIFEST_FILE_NAME;
 use segment::types::SeqNumberType;
 
 use crate::files::segments_path;
+use crate::generations::ShardGenerations;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(transparent)]
+#[cfg(test)]
+mod tests;
+
+/// Segment ids and file versions of a shard, plus the generations they belong to.
+///
+/// Serialized as `{"generations": [...], "segments": {...}}`, without `generations` when they're
+/// not known. It's also the request body of `POST .../snapshot/partial/create`. The format before
+/// generations, a bare map of segments, isn't accepted: readers and writers of partial snapshots
+/// are expected to run a version with generations.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotManifest {
+    /// Visible generations of the shard the manifest was taken from, judged against
+    /// [`Self::max_version`].
+    ///
+    /// `None` for manifests of Edge shards, and manifests loaded from a snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generations: Option<ShardGenerations>,
     segments: HashMap<String, SegmentManifest>,
 }
 
 impl SnapshotManifest {
+    pub fn generations(&self) -> Option<&ShardGenerations> {
+        self.generations.as_ref()
+    }
+
+    pub fn set_generations(&mut self, generations: Option<ShardGenerations>) {
+        self.generations = generations;
+    }
+
+    /// Segments of the manifest, without generations.
+    pub fn segments(&self) -> &HashMap<String, SegmentManifest> {
+        &self.segments
+    }
+
+    /// Whether both manifests have the same segments and file versions, ignoring generations.
+    pub fn same_segments(&self, other: &Self) -> bool {
+        self.segments == other.segments
+    }
+
+    /// Highest segment version in the manifest, or 0 without segments.
+    pub fn max_version(&self) -> SeqNumberType {
+        self.segments
+            .values()
+            .map(|manifest| manifest.segment_version)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Creates a `SnapshotManifest` by looking at the files of the unpacked snapshot
     ///
     /// # Arguments

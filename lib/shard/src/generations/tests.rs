@@ -1,0 +1,241 @@
+use fs_err as fs;
+use serde_json::json;
+
+use super::*;
+
+fn generation(id: u128, start: SeqNumberType) -> Generation {
+    Generation {
+        id: GenerationId(Uuid::from_u128(id)),
+        start,
+    }
+}
+
+fn list(generations: &[(u128, SeqNumberType)]) -> ShardGenerations {
+    ShardGenerations {
+        generations: generations
+            .iter()
+            .map(|&(id, start)| generation(id, start))
+            .collect(),
+    }
+}
+
+const A: u128 = 0xa;
+const B: u128 = 0xb;
+const C: u128 = 0xc;
+const R: u128 = 0xf;
+
+#[test]
+fn test_visible() {
+    // The last generation has versions: keep it
+    assert_eq!(
+        list(&[(A, 0), (B, 100)]).visible(130),
+        list(&[(A, 0), (B, 100)])
+    );
+
+    // The last generation is empty: drop it
+    assert_eq!(list(&[(A, 0), (B, 100)]).visible(100), list(&[(A, 0)]));
+
+    // Only the last generation is dropped
+    assert_eq!(
+        list(&[(A, 0), (B, 100), (C, 100)]).visible(100),
+        list(&[(A, 0), (B, 100)])
+    );
+
+    // A new shard without updates has no visible generation
+    assert_eq!(list(&[(A, 0)]).visible(0), list(&[]));
+    assert_eq!(list(&[(A, 0)]).visible(1), list(&[(A, 0)]));
+
+    assert_eq!(list(&[]).visible(10), list(&[]));
+}
+
+#[test]
+fn test_load_or_start() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+
+    let started = ShardGenerations::load_or_start(dir.path(), 42);
+    assert!(started.generations().is_empty());
+    assert!(generations_path(dir.path()).exists());
+
+    // Loads the saved generations, ignoring the version
+    let loaded = ShardGenerations::load_or_start(dir.path(), 100);
+    assert_eq!(loaded, started);
+
+    let saved = list(&[(A, 0), (B, 100)]);
+    saved.save(dir.path()).unwrap();
+    let loaded = ShardGenerations::load_or_start(dir.path(), 100);
+    assert_eq!(loaded, saved);
+}
+
+#[test]
+fn test_load_or_start_replaces_unreadable() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+
+    for content in ["not json", "[]"] {
+        fs::write(generations_path(dir.path()), content).unwrap();
+
+        let generations = ShardGenerations::load_or_start(dir.path(), 7);
+        assert!(generations.generations().is_empty());
+
+        let loaded = ShardGenerations::load_or_start(dir.path(), 8);
+        assert_eq!(loaded, generations);
+    }
+}
+
+/// A shard whose list can't be saved still loads
+#[test]
+fn test_load_or_start_without_saving() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+    let missing = dir.path().join("missing");
+
+    let generations = ShardGenerations::load_or_start(&missing, 7);
+    assert!(generations.generations().is_empty());
+    assert!(!generations_path(&missing).exists());
+}
+
+#[test]
+fn test_json_format() {
+    let generations = list(&[(A, 0), (B, 100)]);
+    let json = serde_json::to_value(&generations).unwrap();
+
+    assert_eq!(
+        json,
+        json!([
+            { "id": "00000000-0000-0000-0000-00000000000a", "start": 0 },
+            { "id": "00000000-0000-0000-0000-00000000000b", "start": 100 },
+        ]),
+    );
+
+    let parsed: ShardGenerations = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, generations);
+}
+
+mod snapshot {
+    use super::*;
+    use crate::files::snapshot_generations_path;
+    use crate::generations::snapshot::SnapshotGenerations;
+
+    #[test]
+    fn test_snapshot_generations_are_visible() {
+        let generations = list(&[(A, 0), (B, 100)]);
+
+        let snapshot = SnapshotGenerations::new(&generations, 130);
+        assert_eq!(snapshot.version, 130);
+        assert_eq!(snapshot.generations, generations);
+
+        // Taken before the shard's first update after its recovery
+        let snapshot = SnapshotGenerations::new(&generations, 100);
+        assert_eq!(snapshot.generations, list(&[(A, 0)]));
+    }
+
+    #[test]
+    fn test_restore() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let snapshot = SnapshotGenerations::new(&list(&[(A, 0), (B, 100)]), 130);
+        common::fs::atomic_save_json(&snapshot_generations_path(dir.path()), &snapshot).unwrap();
+
+        SnapshotGenerations::restore(dir.path()).unwrap();
+
+        assert!(!snapshot_generations_path(dir.path()).exists());
+        let restored: ShardGenerations =
+            common::fs::read_json(&generations_path(dir.path())).unwrap();
+        assert_eq!(restored, list(&[(A, 0), (B, 100)]));
+    }
+
+    #[test]
+    fn test_restore_never_keeps_shard_generations_of_snapshot() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        list(&[(A, 0)]).save(dir.path()).unwrap();
+
+        // Without snapshot generations, from an older version
+        SnapshotGenerations::restore(dir.path()).unwrap();
+        assert!(!generations_path(dir.path()).exists());
+
+        // With snapshot generations that can't be read
+        list(&[(A, 0)]).save(dir.path()).unwrap();
+        fs::write(snapshot_generations_path(dir.path()), "not json").unwrap();
+        SnapshotGenerations::restore(dir.path()).unwrap();
+        assert!(!generations_path(dir.path()).exists());
+        assert!(!snapshot_generations_path(dir.path()).exists());
+    }
+}
+
+#[test]
+fn test_parse_rejects_impossible_lists() {
+    let too_many: Vec<_> = (0..=MAX_GENERATIONS as u128)
+        .map(|i| json!({ "id": Uuid::from_u128(i), "start": i }))
+        .collect();
+    assert!(serde_json::from_value::<ShardGenerations>(json!(too_many)).is_err());
+
+    let decreasing = json!([
+        { "id": Uuid::from_u128(A), "start": 10 },
+        { "id": Uuid::from_u128(B), "start": 5 },
+    ]);
+    assert!(serde_json::from_value::<ShardGenerations>(decreasing).is_err());
+}
+
+#[test]
+fn test_info_drops_empty_generation() {
+    let generations = list(&[(A, 0), (R, 100)]);
+
+    // The shard hasn't applied an update since its recovery at 100
+    let info = ShardGenerationsInfo::new(&generations, 100);
+    assert_eq!(info.version, 100);
+    assert_eq!(info.generations, list(&[(A, 0)]));
+
+    let info = ShardGenerationsInfo::new(&generations, 120);
+    assert_eq!(info.version, 120);
+    assert_eq!(info.generations, generations);
+}
+
+#[test]
+fn test_info_json_format() {
+    let info = ShardGenerationsInfo::new(&list(&[(A, 0), (B, 100)]), 120);
+    assert_eq!(
+        serde_json::to_value(&info).unwrap(),
+        json!({
+            "version": 120,
+            "generations": [
+                { "id": Uuid::from_u128(A), "start": 0 },
+                { "id": Uuid::from_u128(B), "start": 100 },
+            ],
+        }),
+    );
+}
+
+#[cfg(feature = "api")]
+mod grpc {
+    use api::grpc::qdrant as grpc;
+
+    use super::*;
+
+    #[test]
+    fn test_roundtrip() {
+        for info in [
+            ShardGenerationsInfo::new(&list(&[(A, 0)]), 0),
+            ShardGenerationsInfo::new(&list(&[(A, 0), (B, 100), (C, 100)]), 130),
+        ] {
+            let grpc_info = grpc::ShardGenerationsInfo::from(info.clone());
+            assert_eq!(ShardGenerationsInfo::try_from(grpc_info).unwrap(), info);
+        }
+    }
+
+    #[test]
+    fn test_rejects_invalid() {
+        let generation = |id: String, start| grpc::ShardGeneration { id, start };
+        let id = Uuid::from_u128(A).to_string();
+
+        for generations in [
+            vec![generation("not a uuid".to_string(), 0)],
+            // Decreasing starts
+            vec![generation(id.clone(), 10), generation(id.clone(), 5)],
+            // Too many
+            vec![generation(id, 0); MAX_GENERATIONS + 1],
+        ] {
+            let info = grpc::ShardGenerationsInfo {
+                version: 10,
+                generations,
+            };
+            assert!(ShardGenerationsInfo::try_from(info).is_err());
+        }
+    }
+}
