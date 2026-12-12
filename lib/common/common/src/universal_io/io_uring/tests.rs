@@ -365,3 +365,27 @@ fn test_io_uring_direct_io() -> UioResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_io_uring_read_whole_in() -> UioResult<()> {
+    use std::alloc::Global;
+
+    use crate::mmap::HugeAllocator;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Larger than `HugeAllocator`'s 2 MiB threshold, so it gets its own mapping.
+    let data: Vec<u32> = (0..(3 << 20) / 4).collect();
+    let file = test_file(&dir.path().join("whole.bin"), &data, false)?;
+
+    let huge = file.read_whole_in::<u32, _>(HugeAllocator)?;
+    assert_eq!(huge.as_slice(), data.as_slice());
+
+    let global = file.read_whole_in::<u32, _>(Global)?;
+    assert_eq!(global.as_slice(), data.as_slice());
+
+    let empty = test_file::<u32>(&dir.path().join("empty.bin"), &[], false)?;
+    assert!(empty.read_whole_in::<u32, _>(Global)?.is_empty());
+
+    Ok(())
+}

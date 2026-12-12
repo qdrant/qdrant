@@ -6,6 +6,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+use std::alloc::Allocator;
 use std::io::{self, Read as _, Seek as _};
 use std::ops::Range;
 use std::os::fd::AsRawFd as _;
@@ -21,7 +22,7 @@ use self::error::*;
 use self::pipeline::IoUringPipeline;
 use self::pool::*;
 use self::runtime::*;
-use super::traits::{OpenExtra, UniversalReadFs, UniversalWriteFs};
+use super::traits::{OpenExtra, UniversalReadFs, UniversalWriteFs, copy_whole_in};
 use super::*;
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::AccessPattern;
@@ -207,6 +208,20 @@ impl UniversalRead for IoUringFile {
         let mut bytes = avec_rt!([align] | 0u8; len);
         self.file.read_exact_at(&mut bytes, range.start)?;
         Ok(ACow::Owned(bytes))
+    }
+
+    fn read_whole_in<T: Item, A: Allocator>(&self, alloc: A) -> UioResult<Vec<T, A>> {
+        if self.direct_io {
+            // O_DIRECT needs page-aligned buffers and lengths: take the generic path.
+            return copy_whole_in(self, alloc);
+        }
+
+        let len = self.len::<T>()? as usize;
+        let mut items = Vec::with_capacity_in(len, alloc);
+        items.resize(len, T::zeroed());
+        self.file
+            .read_exact_at(bytemuck::cast_slice_mut(&mut items), 0)?;
+        Ok(items)
     }
 
     fn len<T>(&self) -> UioResult<u64> {

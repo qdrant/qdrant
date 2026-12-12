@@ -1,3 +1,4 @@
+use std::alloc::Allocator;
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
@@ -148,6 +149,11 @@ where
     #[inline]
     fn read_whole<T: Item>(&self) -> UioResult<Cow<'_, [T]>> {
         self.0.read_whole()
+    }
+
+    #[inline]
+    fn read_whole_in<T: Item, A: Allocator>(&self, alloc: A) -> UioResult<Vec<T, A>> {
+        self.0.read_whole_in(alloc)
     }
 
     #[inline]
