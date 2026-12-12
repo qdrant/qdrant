@@ -28,7 +28,7 @@ use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
-use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
+use crate::index::{BuildIndexResult, FilterCandidates, PayloadIndex, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::query_checker::SimpleConditionChecker;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -256,6 +256,18 @@ impl PayloadIndexRead for PlainPayloadIndex {
             .take(first.unwrap_or(usize::MAX))
             .collect::<OperationResult<_>>()?;
         Ok(matched.into_iter())
+    }
+
+    fn filter_candidates(
+        &self,
+        _filter: &Filter,
+        _query_cardinality: &CardinalityEstimation,
+        _max_points: usize,
+        _is_stopped: &AtomicBool,
+        _deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<Option<FilterCandidates>> {
+        // No field indexes, so no primary clauses
+        Ok(None)
     }
 }
 

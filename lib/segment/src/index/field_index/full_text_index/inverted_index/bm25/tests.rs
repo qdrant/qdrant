@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
@@ -20,6 +21,7 @@ use super::super::term_frequencies::TermFrequencies;
 use super::*;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::query_context::fancy_idf;
+use crate::index::FilterCandidates;
 use crate::index::condition_checker::{ConditionCheckerEnum, TestBitOfId};
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 
@@ -439,6 +441,162 @@ fn accept_restricts_the_ranking() {
             assert_top_k(&actual, &expected, 7);
             assert!(actual.iter().all(|hit| even(hit.idx)));
         }
+    }
+}
+
+/// Listed filtered points rank as the reference on every shape. Deleted and
+/// hidden points stay out, and list order and duplicates don't matter.
+#[rstest]
+fn listed_filtered_points_match_the_reference(#[values(1, 3, 1000)] limit: usize) {
+    let mutable = fixture(41, 400, &[103]);
+    let immutable = ImmutableInvertedIndex::from(mutable.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = on_disk(dir.path(), &mutable, &BitVec::new());
+    // Points 3, 53, ..., 353: 103 is deleted, 153 is hidden by the mask.
+    let allowed = |idx: PointOffsetType| idx % 50 == 3;
+    let visible = |idx: PointOffsetType| idx != 153;
+    let checker = ConditionCheckerEnum::TestBitOfId(TestBitOfId(0));
+    let filter = OptimizedFilter::from_checker(checker);
+    // At most 8 points pass, so they are listed whenever the budget allows 8
+    let list = |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+        let mut points: Vec<_> = (0..400).rev().filter(|&idx| allowed(idx)).collect();
+        points.push(53);
+        Ok((budget >= 8).then_some(FilterCandidates::Matches(points)))
+    };
+    // `filter` keeps odd ids, so it would reject every listed point: it must not be checked
+    let accept = Bm25Accept::new(&visible, Some(&filter)).with_filtered_points(&list);
+    let is_stopped = AtomicBool::new(false);
+    let _scope = ambient::test_guard();
+
+    for terms in queries() {
+        let query = query(&mutable, &terms, Bm25Params::default());
+        let expected = reference(&mutable, &query, |idx| allowed(idx) && visible(idx));
+        for actual in [
+            mutable.score_bm25(&query, &accept, limit, &is_stopped),
+            immutable.score_bm25(&query, &accept, limit, &is_stopped),
+            on_disk.score_bm25(&query, &accept, limit, &is_stopped),
+        ] {
+            assert_top_k(&actual.unwrap(), &expected, limit);
+        }
+    }
+}
+
+/// The list is offered the budget that keeps `points * terms < postings`.
+/// Listed points skip the filter; without a list, the walk checks it.
+#[rstest]
+fn filtered_points_get_the_posting_budget(#[values(300, 40_000)] documents: u32) {
+    let mutable = fixture(43, documents, &[]);
+    let query = query(&mutable, &["w0", "w1"], Bm25Params::default());
+    let postings: usize = query
+        .terms()
+        .iter()
+        .map(|term| mutable.postings[term.token_id as usize].len())
+        .sum();
+    let failing =
+        OptimizedFilter::from_checker(ConditionCheckerEnum::Dyn(Box::new(FailingCondition)));
+    let offered = std::cell::Cell::new(None);
+    let is_stopped = AtomicBool::new(false);
+    let _scope = ambient::test_guard();
+    let score = |points: Option<Vec<PointOffsetType>>| {
+        let list = |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+            offered.set(Some(budget));
+            Ok(points.clone().map(FilterCandidates::Matches))
+        };
+        let accept = Bm25Accept::new(&|_| true, Some(&failing)).with_filtered_points(&list);
+        mutable.score_bm25(&query, &accept, 10, &is_stopped)
+    };
+
+    assert!(
+        score(Some(vec![1, 2, 3])).is_ok(),
+        "listed points skip the filter"
+    );
+    // At most the sparse index's plain-search threshold, whatever the postings
+    let cap = <MutableCursors as TermCursors>::MAX_LISTED_POINTS;
+    assert_eq!(offered.get(), Some(((postings - 1) / 2).min(cap)));
+    if documents > 10_000 {
+        assert!((postings - 1) / 2 > cap, "the large corpus reaches the cap");
+    }
+    assert!(score(None).is_err(), "the walk checks the filter");
+}
+
+/// Listed candidates that are only a superset of the filter's matches rank as the reference
+/// on every shape. The filter is checked on them, but only on those that contain a query term,
+/// since a check can read the payload.
+#[rstest]
+fn superset_candidates_check_the_filter_on_term_hits(#[values(1, 3, 1000)] limit: usize) {
+    let mutable = fixture(41, 400, &[103]);
+    let immutable = ImmutableInvertedIndex::from(mutable.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = on_disk(dir.path(), &mutable, &BitVec::new());
+    // Candidates 3, 8, 53, 58, ..., 358 (103 is deleted), as an indexed clause would list
+    // them; the filter also needs an odd id, as a condition read from the payload would
+    let candidate = |idx: PointOffsetType| matches!(idx % 50, 3 | 8);
+    let checked = RefCell::new(Vec::new());
+    let filter =
+        OptimizedFilter::from_checker(ConditionCheckerEnum::Dyn(Box::new(RecordingCondition {
+            checked: &checked,
+        })));
+    let listed = Cell::new(0);
+    let list = |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+        let points: Vec<_> = (0..400).filter(|&idx| candidate(idx)).collect();
+        let fits = budget >= points.len();
+        listed.set(listed.get() + usize::from(fits));
+        Ok(fits.then_some(FilterCandidates::Superset(points)))
+    };
+    let accept = Bm25Accept::new(&|_| true, Some(&filter)).with_filtered_points(&list);
+    let is_stopped = AtomicBool::new(false);
+    let _scope = ambient::test_guard();
+
+    for terms in queries() {
+        let query = query(&mutable, &terms, Bm25Params::default());
+        let expected = reference(&mutable, &query, |idx| candidate(idx) && idx % 2 == 1);
+        let with_term: Vec<PointOffsetType> = reference(&mutable, &query, candidate)
+            .iter()
+            .map(|hit| hit.idx)
+            .collect();
+        for shape in 0..3 {
+            let before = listed.get();
+            let actual = match shape {
+                0 => mutable.score_bm25(&query, &accept, limit, &is_stopped),
+                1 => immutable.score_bm25(&query, &accept, limit, &is_stopped),
+                _ => on_disk.score_bm25(&query, &accept, limit, &is_stopped),
+            };
+            assert_top_k(&actual.unwrap(), &expected, limit);
+            // The walk checks every document of the postings; listing, only candidates
+            let checked = checked.take();
+            if listed.get() > before {
+                for id in checked {
+                    assert!(
+                        with_term.contains(&id),
+                        "{terms:?}: the filter was checked on {id}, not a candidate with a query term",
+                    );
+                }
+            }
+        }
+    }
+    assert!(listed.get() > 0, "no query listed its candidates");
+}
+
+/// Keeps the odd ids of 3, 8, 53, 58, ..., and records every id it is checked on.
+struct RecordingCondition<'a> {
+    checked: &'a RefCell<Vec<PointOffsetType>>,
+}
+
+impl ConditionChecker for RecordingCondition<'_> {
+    type Error = OperationError;
+
+    fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        self.checked.borrow_mut().push(point_id);
+        Ok(matches!(point_id % 50, 3 | 8) && point_id % 2 == 1)
+    }
+
+    fn check_batched<K: CheckItem>(
+        &self,
+        ids: &mut [K],
+        select: Select,
+        rest: Rest,
+    ) -> OperationResult<usize> {
+        default_check_batched(ids, select, rest, |id| self.check(id))
     }
 }
 

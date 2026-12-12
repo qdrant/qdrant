@@ -17,7 +17,7 @@ use crate::data_types::vectors::{QueryVector, VectorStructInternal};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::query_optimization::resolved_points::check_resolved_points;
-use crate::index::{PayloadIndexRead, VectorIndexRead};
+use crate::index::{FilterCandidates, PayloadIndexRead, VectorIndexRead};
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -499,7 +499,29 @@ where
                 && !deleted.get_bit(bit).unwrap_or(false)
                 && !shadowed.get_bit(bit).unwrap_or(false)
         };
-        let accept = Bm25Accept::new(&visible, filter_context.as_ref());
+        let mut accept = Bm25Accept::new(&visible, filter_context.as_ref());
+
+        let list;
+        if let Some(filter) = filter {
+            // The candidates of the filter's indexed clauses, unchecked: when the filter has
+            // more conditions, BM25 checks them only on the candidates that contain a query
+            // term, as its walk would, since a check can read the payload.
+            list = |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+                let cardinality = self.payload_index.estimate_cardinality(filter)?;
+                let cost = self.payload_index.materialization_cost(&cardinality)?;
+                if cardinality.max.max(cost) > budget {
+                    return Ok(None);
+                }
+                self.payload_index.filter_candidates(
+                    filter,
+                    &cardinality,
+                    budget,
+                    context.is_stopped(),
+                    DeferredBehavior::VisibleOnly,
+                )
+            };
+            accept = accept.with_filtered_points(&list);
+        }
 
         let internal_result = self
             .payload_index
