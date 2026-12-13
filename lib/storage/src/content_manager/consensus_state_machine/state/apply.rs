@@ -268,6 +268,7 @@ impl ClusterState {
 
             // These actions only affect data or node-local runtime state
             Action::DeleteMigratedPoints { .. }
+            | Action::ScaleDownCleanupAfterTransfer { .. }
             | Action::RevertHashRing { .. }
             | Action::StopTransferDriver { .. }
             | Action::RevertProxyShard { .. }
@@ -333,6 +334,10 @@ impl ClusterState {
 
             Action::SetQuotaConfig { config } => {
                 self.quota_config = *config;
+            }
+
+            Action::SetSharedIndexing { config } => {
+                self.shared_indexing = Some(*config);
             }
 
             // Staging actions only pause or interrupt application, without changing the state.

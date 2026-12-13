@@ -126,7 +126,7 @@ where
         )?;
 
         let inner = if memory.is_heap() {
-            NumericIndexInner::Immutable(ImmutableNumericIndex::load_from_on_disk(on_disk_index))
+            NumericIndexInner::Immutable(ImmutableNumericIndex::load_from_on_disk(on_disk_index)?)
         } else {
             NumericIndexInner::OnDisk(on_disk_index)
         };

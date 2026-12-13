@@ -16,6 +16,9 @@ use crate::content_manager::consensus_state_machine::{
 use crate::content_manager::errors::{StorageError, StorageResult};
 
 impl TableOfContent {
+    /// Apply one planned action, returning runtime failures as service errors for replay.
+    ///
+    /// The consensus manager adds the action to the error description.
     pub(super) fn apply_action_sync(&self, action: Action) -> StorageResult<()> {
         self.general_runtime
             .block_on(self.apply_action(&action))
@@ -23,7 +26,7 @@ impl TableOfContent {
                 if let StorageError::ServiceError { .. } = error {
                     error
                 } else {
-                    StorageError::service_error(format!("Failed to apply {action:?}: {error}"))
+                    StorageError::service_error(error.to_string())
                 }
             })
     }
@@ -426,6 +429,21 @@ impl TableOfContent {
                 Ok(())
             }
 
+            Action::ScaleDownCleanupAfterTransfer {
+                collection,
+                transfer,
+            } => {
+                let collection = self.get_collection_unchecked(collection).await?;
+                let shard_holder = collection.shards_holder();
+                shard_holder
+                    .read()
+                    .await
+                    .retry_scale_down_cleanup(Some(transfer))
+                    .await?;
+
+                Ok(())
+            }
+
             Action::RevertHashRing { collection, key } => {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
@@ -505,7 +523,8 @@ impl TableOfContent {
             | Action::RemovePeer { .. }
             | Action::SetPeerMetadata { .. }
             | Action::SetClusterMetadataKey { .. }
-            | Action::SetQuotaConfig { .. } => Err(StorageError::service_error(format!(
+            | Action::SetQuotaConfig { .. }
+            | Action::SetSharedIndexing { .. } => Err(StorageError::service_error(format!(
                 "Action applier does not support {action:?}"
             ))),
 

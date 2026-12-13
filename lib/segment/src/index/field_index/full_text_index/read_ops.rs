@@ -15,9 +15,10 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
 use crate::index::field_index::{
-    CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
+    CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead, PrimaryCondition,
 };
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{
     FieldCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchSubstring,
     MatchText, MatchTextAny, MatchValue, PayloadKeyType,
@@ -145,6 +146,18 @@ impl FullTextIndexRead for FullTextIndex {
         }
     }
 
+    fn filter_query_into(
+        &self,
+        query: ParsedQuery,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        match self {
+            Self::Mutable(index) => index.filter_query_into(query, sink),
+            Self::Immutable(index) => index.filter_query_into(query, sink),
+            Self::OnDisk(index) => index.filter_query_into(query, sink),
+        }
+    }
+
     fn estimate_query_cardinality(
         &self,
         query: &ParsedQuery,
@@ -228,6 +241,14 @@ impl PayloadFieldIndexRead for FullTextIndex {
         filter(self, condition)
     }
 
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        filter_into(self, condition, sink)
+    }
+
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
@@ -273,12 +294,12 @@ impl FullTextIndex {
     }
 }
 
-/// Body for [`PayloadFieldIndexRead::filter`]. Shared between [`FullTextIndex`]
-/// and `ReadOnlyFullTextIndex<S>`.
-pub fn filter<'a, T: FullTextIndexRead>(
-    index: &'a T,
+/// The query of a text `condition`: `None` if the condition is not one this index serves,
+/// `Some(None)` if it can't match anything (e.g. no tokens).
+fn parse_condition_query<T: FullTextIndexRead>(
+    index: &T,
     condition: &FieldCondition,
-) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
+) -> OperationResult<Option<Option<ParsedQuery>>> {
     let Some(r#match) = &condition.r#match else {
         return Ok(None);
     };
@@ -296,11 +317,42 @@ pub fn filter<'a, T: FullTextIndexRead>(
         }
     }?;
 
+    Ok(Some(parsed_query_opt))
+}
+
+/// Body for [`PayloadFieldIndexRead::filter`]. Shared between [`FullTextIndex`]
+/// and `ReadOnlyFullTextIndex<S>`.
+pub fn filter<'a, T: FullTextIndexRead>(
+    index: &'a T,
+    condition: &FieldCondition,
+) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
+    let Some(parsed_query_opt) = parse_condition_query(index, condition)? else {
+        return Ok(None);
+    };
+
     let Some(parsed_query) = parsed_query_opt else {
         return Ok(Some(Box::new(std::iter::empty())));
     };
 
     Ok(Some(index.filter_query(parsed_query)?))
+}
+
+/// Body for [`PayloadFieldIndexRead::filter_into`]. Shared between [`FullTextIndex`]
+/// and `ReadOnlyFullTextIndex<S>`.
+pub fn filter_into<T: FullTextIndexRead>(
+    index: &T,
+    condition: &FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    let Some(parsed_query_opt) = parse_condition_query(index, condition)? else {
+        return Ok(false);
+    };
+
+    if let Some(parsed_query) = parsed_query_opt {
+        index.filter_query_into(parsed_query, sink)?;
+    }
+
+    Ok(true)
 }
 
 /// Body for [`PayloadFieldIndexRead::estimate_cardinality`]. Shared.
@@ -326,7 +378,11 @@ pub fn estimate_cardinality<T: FullTextIndexRead>(
     }?;
 
     let Some(parsed_query) = parsed_query_opt else {
-        return Ok(Some(CardinalityEstimation::exact(0)));
+        // Matches nothing, e.g. an unseen token. Keep the condition primary, so it is
+        // read from the index (as empty) rather than checked against every point.
+        return Ok(Some(CardinalityEstimation::exact(0).with_primary_clause(
+            PrimaryCondition::Condition(Box::new(condition.clone())),
+        )));
     };
 
     Ok(Some(
@@ -403,6 +459,12 @@ pub fn condition_checker<'a, T: FullTextIndexRead>(
 pub struct FullTextConditionChecker<'a, T> {
     index: &'a T,
     parsed_query: ParsedQuery,
+}
+
+impl<'a, T> FullTextConditionChecker<'a, T> {
+    pub fn index(&self) -> &'a T {
+        self.index
+    }
 }
 
 impl<T: FullTextIndexRead> ConditionChecker for FullTextConditionChecker<'_, T> {

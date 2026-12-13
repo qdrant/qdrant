@@ -15,6 +15,7 @@ impl From<QueryRequest> for ShardQueryRequest {
             params,
             with_vector,
             with_payload,
+            with_prefetch_scores,
         } = request;
         ShardQueryRequest {
             prefetches: prefetches.into_iter().map(ShardPrefetch::from).collect(),
@@ -26,6 +27,7 @@ impl From<QueryRequest> for ShardQueryRequest {
             params,
             with_vector,
             with_payload,
+            with_prefetch_scores,
         }
     }
 }

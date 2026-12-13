@@ -96,7 +96,7 @@ pub async fn handle_existing_collections(
         let shards_number = params.shard_number.get();
         let sharding_method = params.sharding_method;
 
-        let mut collection_create_operation = CreateCollectionOperation::new(
+        let mut collection_create_operation = CreateCollectionOperation::for_existing_collection(
             collection_name.clone(),
             CreateCollection {
                 vectors: params.vectors,

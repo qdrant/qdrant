@@ -14,7 +14,7 @@ mod vnni;
 use common::types::PointOffsetType;
 
 use self::codes::CodeTile;
-pub(crate) use self::codes::{MAX_CODES, Unpack};
+pub(crate) use self::codes::Unpack;
 pub(crate) use self::vnni::Vnni;
 use crate::{Bits, Cols, MatrixOperands, TopK, blocked};
 
@@ -73,7 +73,7 @@ pub(crate) unsafe fn top_k_bits<F: MatrixOperands<Elem = Bits>>(
 /// # Safety
 ///
 /// The CPU must support AVX2 and FMA, and `operands.depth() * U::CODES` must be at most
-/// [`MAX_CODES`].
+/// [`MAX_CODES`](crate::codes::MAX_CODES).
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn top_k_codes<U: Unpack, F: MatrixOperands<Elem = U>>(
     operands: &F,
@@ -87,7 +87,7 @@ pub(crate) unsafe fn top_k_codes<U: Unpack, F: MatrixOperands<Elem = U>>(
 /// # Safety
 ///
 /// The CPU must support AVX-512F, AVX-512 VNNI, AVX2, and FMA, and for the code types
-/// `operands.depth() * U::VALUES` must be at most [`MAX_CODES`].
+/// `operands.depth() * U::VALUES` must be at most [`MAX_CODES`](crate::codes::MAX_CODES).
 #[target_feature(enable = "avx512f,avx512vnni,avx2,fma")]
 pub(crate) unsafe fn top_k_vnni<U: Vnni, F: MatrixOperands<Elem = U>>(
     operands: &F,
@@ -103,7 +103,7 @@ pub(crate) unsafe fn top_k_vnni<U: Vnni, F: MatrixOperands<Elem = U>>(
 /// # Safety
 ///
 /// The CPU must support AVX2 and FMA, and for the code types `operands.depth() * U::VALUES`
-/// must be at most [`MAX_CODES`].
+/// must be at most [`MAX_CODES`](crate::codes::MAX_CODES).
 #[cfg(test)]
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn top_k_vnni_emulated<U: Vnni, F: MatrixOperands<Elem = U>>(

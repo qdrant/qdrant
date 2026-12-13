@@ -203,7 +203,8 @@ impl From<CollectionConfigInternal> for CollectionConfig {
 
         CollectionConfig {
             params,
-            hnsw_config,
+            // Always report the `ef_construct` the graphs are built with
+            hnsw_config: hnsw_config.with_resolved_ef_construct(),
             optimizer_config,
             wal_config: Some(wal_config),
             quantization_config,
@@ -1128,6 +1129,42 @@ impl CollectionError {
             Self::NotFound { what } => what.contains("No point with id"),
             Self::PointNotFound { .. } => true,
             _ => false,
+        }
+    }
+}
+
+impl From<CollectionError> for api::rest::QueryBatchError {
+    fn from(err: CollectionError) -> Self {
+        use api::rest::QueryBatchErrorCode;
+
+        let message = err.to_string();
+        let (code, point_id) = match err {
+            CollectionError::PointNotFound { missed_point_id } => {
+                (QueryBatchErrorCode::PointNotFound, Some(missed_point_id))
+            }
+            CollectionError::NotFound { .. } => (QueryBatchErrorCode::NotFound, None),
+            CollectionError::BadInput { .. } | CollectionError::BadRequest { .. } => {
+                (QueryBatchErrorCode::BadRequest, None)
+            }
+            CollectionError::ServiceError { .. }
+            | CollectionError::Cancelled { .. }
+            | CollectionError::InconsistentShardFailure { .. }
+            | CollectionError::ForwardProxyError { .. }
+            | CollectionError::OutOfMemory { .. }
+            | CollectionError::Timeout { .. }
+            | CollectionError::PreConditionFailed { .. }
+            | CollectionError::ObjectStoreError { .. }
+            | CollectionError::StrictMode { .. }
+            | CollectionError::InferenceError { .. }
+            | CollectionError::RateLimitExceeded { .. }
+            | CollectionError::ShardUnavailable { .. }
+            | CollectionError::InsufficientStorage { .. } => (QueryBatchErrorCode::Other, None),
+        };
+
+        Self {
+            code,
+            message,
+            point_id,
         }
     }
 }

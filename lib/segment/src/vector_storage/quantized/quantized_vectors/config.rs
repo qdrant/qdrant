@@ -91,6 +91,25 @@ impl QuantizedStorageKind {
 }
 
 impl QuantizedVectorsConfig {
+    /// Check that these quantized vectors were built for vectors of `vector_dim` dimensions.
+    ///
+    /// Queries are checked against the dimension of the vector storage, while scoring reads as
+    /// many query elements as the quantized vectors hold. The config may come from a crafted
+    /// snapshot, so check that the two match before use.
+    pub(in crate::vector_storage::quantized) fn validate_dim(
+        &self,
+        vector_dim: usize,
+    ) -> OperationResult<()> {
+        let dim = self.vector_parameters.dim;
+        if dim != vector_dim {
+            return Err(OperationError::inconsistent_storage(format!(
+                "Quantized vectors have dimension {dim}, but the vector storage has dimension \
+                 {vector_dim}",
+            )));
+        }
+        Ok(())
+    }
+
     /// Size in bytes of a single quantized vector on disk, for this config.
     ///
     /// See [`QuantizedVectors::quantized_vector_size`].

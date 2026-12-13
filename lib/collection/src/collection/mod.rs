@@ -49,6 +49,7 @@ use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult, NodeType, OptimizersStatus};
 use crate::optimizers_builder::OptimizersConfig;
+use crate::orphan_points::OrphanPoints;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::local_shard::clock_map::RecoveryPoint;
@@ -633,6 +634,22 @@ impl Collection {
         replica_set.shard_recovery_point().await
     }
 
+    /// Find the points changed by orphan operations in the WAL of a local shard
+    ///
+    /// See [`crate::orphan_points::find_orphan_points`] for `source_clocks`.
+    pub async fn find_orphan_points(
+        &self,
+        shard_id: ShardId,
+        source_clocks: &RecoveryPoint,
+    ) -> CollectionResult<OrphanPoints> {
+        // Don't hold the shard holder lock while reading the whole WAL
+        let replica_set = self.shards_holder.read().await.get_shard(shard_id).cloned();
+        let replica_set =
+            replica_set.ok_or_else(|| CollectionError::not_found(format!("Shard {shard_id}")))?;
+
+        replica_set.find_orphan_points(source_clocks).await
+    }
+
     pub async fn update_shard_cutoff_point(
         &self,
         shard_id: ShardId,
@@ -1209,3 +1226,29 @@ mod recreate_optimizers_state_tests {
         assert!(!state.finish_run(), "no further requests, so it stops");
     }
 }
+
+// Speeds up compilation of the `qdrant` binary, see the macro's docs.
+common::impl_send_sync_checked!(Collection {
+    id,
+    shards_holder,
+    collection_config,
+    shared_storage_config,
+    payload_index_schema,
+    optimizers_overwrite,
+    this_peer_id,
+    path,
+    snapshots_path,
+    channel_service,
+    transfer_tasks,
+    request_shard_transfer_cb,
+    notify_peer_failure_cb,
+    abort_shard_transfer_cb,
+    init_time,
+    is_initialized,
+    update_runtime,
+    search_runtime,
+    optimizer_resource_budget,
+    collection_stats_cache,
+    shard_clean_tasks,
+    recreate_optimizers_state,
+});

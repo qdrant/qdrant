@@ -111,6 +111,7 @@ fn collect_query(query: &Query, batch: &mut BatchAccum) {
         Query::OrderBy(_)
         | Query::Fusion(_)
         | Query::Rrf(_)
+        | Query::Dbsf(_)
         | Query::Formula(_)
         | Query::Sample(_)
         | Query::Text(_) => {}
@@ -191,6 +192,7 @@ pub fn collect_query_request(request: &QueryRequestInternal) -> BatchAccum {
         with_vector: _,
         with_payload: _,
         lookup_from: _,
+        with_prefetch_scores: _,
     } = request;
 
     if let Some(query) = query {

@@ -14,7 +14,9 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use segment::types::ShardKey;
 
-use crate::content_manager::collection_meta_ops::AliasOperations;
+use crate::content_manager::collection_meta_ops::{
+    AliasOperations, CREATE_CUSTOM_SHARDS_IN_INITIALIZING_STATE,
+};
 use crate::content_manager::shard_distribution::ShardDistributionProposal;
 use crate::rbac::{Auth, CollectionMultipass};
 use crate::{
@@ -79,6 +81,17 @@ impl Dispatcher {
         auth.check_collection_meta_operation(&operation)?;
 
         if let CollectionMetaOperations::CreateCollection(op) = &mut operation {
+            if let Some(shard_number) = op.create_collection.shard_number {
+                self.toc.check_shard_number_limit(shard_number)?;
+            }
+
+            let vector_count = op.create_collection.vectors.vectors_num()
+                + op.create_collection
+                    .sparse_vectors
+                    .as_ref()
+                    .map_or(0, |sparse| sparse.len());
+            self.toc.check_named_vector_limit(vector_count)?;
+
             // Keep an existing timestamp: collections re-created from a config
             // (snapshot recovery, cluster migration) retain their original creation time
             op.create_collection
@@ -92,6 +105,9 @@ impl Dispatcher {
 
             // List of operations to await for collection to be operational
             let mut expect_operations: Vec<ConsensusOperations> = vec![];
+
+            // Whether to wait for new shard key replicas to become active
+            let mut wait_for_shard_key_activation = false;
 
             let op = match operation {
                 CollectionMetaOperations::CreateCollection(mut op) => {
@@ -149,7 +165,16 @@ impl Dispatcher {
 
                     CollectionMetaOperations::CreateCollection(op)
                 }
-                CollectionMetaOperations::CreateShardKey(op) => {
+                CollectionMetaOperations::CreateShardKey(mut op) => {
+                    // If the request doesn't set the initial state, resolve it before proposing.
+                    // Otherwise each peer resolves it when applying the operation,
+                    // using the `all_peers_at_version` check, which can differ between versions,
+                    // so peers could create the same replica in different states.
+                    if op.initial_state.is_none() {
+                        op.initial_state = Some(self.default_shard_key_initial_state());
+                        wait_for_shard_key_activation = true;
+                    }
+
                     CollectionMetaOperations::CreateShardKey(op)
                 }
 
@@ -233,8 +258,7 @@ impl Dispatcher {
                 CollectionMetaOperations::CreateShardKey(op) => {
                     let collection_name: CollectionName = op.collection_name.clone();
                     let shard_key = op.shard_key.clone();
-                    let initial_state = op.initial_state;
-                    Some((collection_name, shard_key, initial_state))
+                    Some((collection_name, shard_key))
                 }
                 _ => None,
             };
@@ -259,11 +283,13 @@ impl Dispatcher {
             }
 
             // Wait for shards activation
-            if let Some((collection_name, shard_key, initial_state)) = create_shard_key
-                && initial_state.is_none()
+            if let Some((collection_name, shard_key)) = create_shard_key
+                && wait_for_shard_key_activation
             {
-                // Only do if initial state is not set because we only wanted to wait for Active since introducing
-                // the Initial state which needs a transition to Active.
+                // Wait only if the request didn't set the initial state:
+                // replicas created as `Initializing` become `Active` shortly after.
+                // A request can only set `Active`, with nothing to wait for,
+                // or `Partial`, which becomes `Active` only after a shard transfer.
                 let remaining_timeout =
                     wait_timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
                 self.wait_for_shard_key_activation(collection_name, shard_key, remaining_timeout)
@@ -296,6 +322,21 @@ impl Dispatcher {
             let toc = self.toc.clone();
             tokio::task::spawn(async move { toc.perform_collection_meta_op(operation).await })
                 .await?
+        }
+    }
+
+    /// Initial state of new shard key replicas, if the request doesn't set it:
+    /// `Initializing` if all peers run at least 1.14.2, `Active` otherwise
+    fn default_shard_key_initial_state(&self) -> ReplicaState {
+        let use_initializing = self
+            .toc
+            .get_channel_service()
+            .all_peers_at_version(&CREATE_CUSTOM_SHARDS_IN_INITIALIZING_STATE);
+
+        if use_initializing {
+            ReplicaState::Initializing
+        } else {
+            ReplicaState::Active
         }
     }
 

@@ -44,7 +44,7 @@ use super::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use super::stat_tools::estimate_multi_value_selection_cardinality;
 use super::{
     CardinalityEstimation, FacetIndex, FieldIndex, FieldIndexRead, PayloadBlockCondition,
-    PayloadFieldIndex, PayloadFieldIndexRead,
+    PayloadFieldIndex, PayloadFieldIndexRead, PrimaryClause,
 };
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -53,6 +53,7 @@ use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::payload_config::{FullPayloadIndexType, PayloadIndexType};
+use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -310,19 +311,30 @@ impl<I: NestedInnerIndex, M: ElementMapRead> NestedFieldIndex<I, M> {
         };
         let max = max.min(points);
         let min = min.div_ceil(map.max_elements_per_point()).min(max);
-        let exp = if points == 0 {
-            0
-        } else {
-            // Assume matching elements spread randomly among points
-            estimate_multi_value_selection_cardinality(points, elements, exp.min(elements)).round()
-                as usize
+        let to_points = |exp: usize| {
+            let exp = if points == 0 {
+                0
+            } else {
+                // Assume matching elements spread randomly among points
+                estimate_multi_value_selection_cardinality(points, elements, exp.min(elements))
+                    .round() as usize
+            };
+            exp.clamp(min, max)
         };
 
+        // Field conditions resolve through this index, so they select points too
+        let primary_clauses = primary_clauses
+            .into_iter()
+            .map(|PrimaryClause { condition, exp }| PrimaryClause {
+                condition,
+                exp: to_points(exp),
+            })
+            .collect();
+
         Ok(CardinalityEstimation {
-            // Field conditions resolve through this index, so they select points too
             primary_clauses,
             min,
-            exp: exp.clamp(min, max),
+            exp: to_points(exp),
             max,
         })
     }
@@ -422,6 +434,14 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
             let point = map.element_point(element)?;
             (!seen.replace(point as usize, true)).then_some(point)
         }))))
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        Ok(push_filtered(self.filter(condition)?, sink))
     }
 
     fn estimate_cardinality(

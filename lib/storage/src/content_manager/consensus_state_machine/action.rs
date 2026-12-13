@@ -25,6 +25,9 @@ use crate::content_manager::collection_meta_ops::UpdateCollection;
 use crate::content_manager::collection_meta_ops::{TestSlowDown, TestTransientError};
 use crate::content_manager::errors::StorageResult;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
+
+mod display;
 
 /// A single change a consensus operation makes
 #[derive(Clone, Debug, PartialEq)]
@@ -147,6 +150,12 @@ pub enum Action {
         key: ReshardKey,
     },
 
+    /// Clean the transfer target again after an aborted scale-down, before promoting it
+    ScaleDownCleanupAfterTransfer {
+        collection: CollectionId,
+        transfer: ShardTransfer,
+    },
+
     /// Restore the hash ring that preceded `key`
     RevertHashRing {
         collection: CollectionId,
@@ -212,6 +221,10 @@ pub enum Action {
         config: QuotaConfig,
     },
 
+    SetSharedIndexing {
+        config: SharedIndexingConfig,
+    },
+
     /// Introduce the requested delay on the selected peers
     #[cfg(feature = "staging")]
     TestSlowDown(TestSlowDown),
@@ -252,6 +265,7 @@ impl Action {
             | Action::RegisterTransfer { collection, .. }
             | Action::SetTransferMethod { collection, .. }
             | Action::DeleteMigratedPoints { collection, .. }
+            | Action::ScaleDownCleanupAfterTransfer { collection, .. }
             | Action::RevertHashRing { collection, .. }
             | Action::SetReshardingState { collection, .. }
             | Action::SetReshardingStage { collection, .. }
@@ -270,7 +284,8 @@ impl Action {
             | Action::UpdateAliases { .. }
             | Action::SetPeerMetadata { .. }
             | Action::SetClusterMetadataKey { .. }
-            | Action::SetQuotaConfig { .. } => None,
+            | Action::SetQuotaConfig { .. }
+            | Action::SetSharedIndexing { .. } => None,
 
             // Staging actions only pause or interrupt application on this peer.
             #[cfg(feature = "staging")]
@@ -360,11 +375,14 @@ impl CollectionConfigDiff {
                 });
             }
 
-            // Metadata is merged, not replaced, and a null value removes its key
-            CollectionConfigDiff::Metadata(metadata) => match &mut config.metadata {
-                Some(current) => current.merge(metadata),
-                None => config.metadata = Some(metadata.clone()),
-            },
+            // Metadata update is merged into existing metadata, and a `null` value removes its key.
+            //
+            // If collection has no metadata yet, saving the update as is would store `null` values:
+            // `{"a": 1, "b": null}` would be saved with `"b": null`.
+            // Merging into empty metadata removes `null` values on the first update too.
+            CollectionConfigDiff::Metadata(metadata) => {
+                config.metadata.get_or_insert_default().merge(metadata);
+            }
         }
 
         Ok(())

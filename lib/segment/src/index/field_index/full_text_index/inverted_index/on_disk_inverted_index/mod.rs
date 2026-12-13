@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -14,7 +15,7 @@ use common::universal_io::{
     TypedStorage, UioResult, UniversalRead, UniversalReadFs, UniversalWriteFs, UserData,
 };
 use on_disk_postings::{OnDiskPostings, preopen_postings};
-use posting_list::{PostingListView, PostingValue};
+use posting_list::{CHUNK_LEN, PostingListView, PostingValue};
 use types::ZerocopyPostingValue;
 
 use self::create_postings::create_postings_file;
@@ -32,6 +33,7 @@ use super::term_frequencies::{OnDiskTermFrequencies, TermFrequencyList};
 use super::{InvertedIndex, ParsedQuery, TokenId, TokenSet};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::data_types::index::TextIndexParams;
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
@@ -39,6 +41,8 @@ use crate::index::field_index::full_text_index::inverted_index::Document;
 use crate::index::field_index::full_text_index::inverted_index::postings_iterator::{
     check_compressed_postings_phrase, intersect_compressed_postings_phrase_iterator,
 };
+use crate::index::query_optimization::point_sink::PointSink;
+use crate::types::Memory;
 
 mod create_postings;
 pub(super) mod doc_len_sidecar;
@@ -380,37 +384,105 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         self.storage.deleted_points.is_active(point_id)
     }
 
-    /// Iterate over point ids whose documents contain all given tokens.
+    /// Point ids whose documents contain all given tokens, ascending.
     ///
-    /// Pre-collected upfront because [`UniversalPostings`] exposes posting
-    /// views via a `FnOnce` callback. Acceptable since this index lives
-    /// on disk.
+    /// Collected up front because [`OnDiskPostings`] exposes posting views via a `FnOnce`
+    /// callback. [`Self::filter_into`] reads the points without collecting them.
     pub fn filter_has_all(&self, tokens: TokenSet) -> OperationResult<Vec<PointOffsetType>> {
-        // in case of mmap immutable index, deleted points are still in the postings
-        let filter = move |idx| self.is_active(idx);
+        let mut points = Vec::new();
+        self.filter_has_all_into(tokens, &mut points)?;
+        Ok(points)
+    }
 
+    /// Push the ids of points whose documents contain all given tokens into `sink`, in
+    /// ascending order.
+    fn filter_has_all_into(
+        &self,
+        tokens: TokenSet,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
         fn intersection<V: ZerocopyPostingValue, S: UniversalRead>(
+            index: &OnDiskInvertedIndex<S>,
             postings: &OnDiskPostings<V, S>,
             tokens: TokenSet,
-            filter: impl Fn(PointOffsetType) -> bool,
-        ) -> OperationResult<Vec<PointOffsetType>> {
+            sink: &mut impl PointSink,
+        ) -> OperationResult<()> {
             postings.with_all_or_none_postings(tokens.tokens(), |posting_readers| {
                 // Empty query, or a missing token -> no matches
                 let Some(posting_readers) = posting_readers.filter(|r| !r.is_empty()) else {
-                    return Ok(Vec::new());
+                    return Ok(());
                 };
+                if let [(_token_id, posting)] = posting_readers.as_slice() {
+                    // A single token: no intersection, read the posting chunk by chunk.
+                    index.push_active_chunks(posting, sink);
+                    return Ok(());
+                }
                 let posting_readers = posting_readers
                     .into_iter()
                     .map(|(_token_id, posting_list_view)| posting_list_view)
                     .collect();
-                Ok(intersect_compressed_postings_iterator(posting_readers, filter).collect())
+                // in case of mmap immutable index, deleted points are still in the postings
+                let is_active = |idx| index.is_active(idx);
+                intersect_compressed_postings_iterator(posting_readers, is_active)
+                    .for_each(|point| sink.push(point));
+                Ok(())
             })
         }
 
         match &self.storage.postings {
-            OnDiskPostingsEnum::Ids(postings) => intersection(postings, tokens, filter),
-            OnDiskPostingsEnum::WithPositions(postings) => intersection(postings, tokens, filter),
+            OnDiskPostingsEnum::Ids(postings) => intersection(self, postings, tokens, sink),
+            OnDiskPostingsEnum::WithPositions(postings) => {
+                intersection(self, postings, tokens, sink)
+            }
         }
+    }
+
+    /// Push the ids of points whose documents contain at least one of the given tokens
+    /// into `sink`. Reads the postings one after another, chunk by chunk, so the ids are
+    /// only ascending within one posting and repeat across postings.
+    fn filter_has_any_into(
+        &self,
+        tokens: TokenSet,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        fn each_posting<V: ZerocopyPostingValue, S: UniversalRead>(
+            index: &OnDiskInvertedIndex<S>,
+            postings: &OnDiskPostings<V, S>,
+            tokens: TokenSet,
+            sink: &mut impl PointSink,
+        ) -> OperationResult<()> {
+            postings.with_existing_postings(tokens.tokens(), |posting_readers| {
+                for (_token_id, posting) in &posting_readers {
+                    index.push_active_chunks(posting, sink);
+                }
+                Ok(())
+            })
+        }
+
+        match &self.storage.postings {
+            OnDiskPostingsEnum::Ids(postings) => each_posting(self, postings, tokens, sink),
+            OnDiskPostingsEnum::WithPositions(postings) => {
+                each_posting(self, postings, tokens, sink)
+            }
+        }
+    }
+
+    /// Push the active ids of `posting` into `sink`, one decompressed chunk at a time.
+    fn push_active_chunks<V: PostingValue>(
+        &self,
+        posting: &PostingListView<'_, V>,
+        sink: &mut impl PointSink,
+    ) {
+        let mut active = [0; CHUNK_LEN];
+        posting.for_each_id_chunk(|ids| {
+            // in case of mmap immutable index, deleted points are still in the postings
+            let mut len = 0;
+            for &id in ids {
+                active[len] = id;
+                len += usize::from(self.is_active(id));
+            }
+            sink.extend_from_slice(&active[..len]);
+        });
     }
 
     /// Iterate over point ids whose documents contain at least one of the given tokens
@@ -463,7 +535,9 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         ) -> OperationResult<bool> {
             postings.with_all_or_none_postings(tokens.tokens(), |all_postings| {
                 // Some token has no posting list -> no match
-                Ok(all_postings.is_some_and(|all_postings| {
+                Ok(all_postings.is_some_and(|mut all_postings| {
+                    // Rarest first: it rejects the most points
+                    all_postings.sort_unstable_by_key(|(_token_id, posting)| posting.len());
                     all_postings
                         .into_iter()
                         .all(|(_token_id, posting)| posting.visitor().contains(point_id))
@@ -494,7 +568,9 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
             tokens: &TokenSet,
             point_id: PointOffsetType,
         ) -> OperationResult<bool> {
-            postings.with_existing_postings(tokens.tokens(), |all_postings| {
+            postings.with_existing_postings(tokens.tokens(), |mut all_postings| {
+                // Most common first: it accepts the most points
+                all_postings.sort_unstable_by_key(|(_token_id, posting)| Reverse(posting.len()));
                 Ok(all_postings
                     .into_iter()
                     .any(|(_token_id, posting)| posting.visitor().contains(point_id)))
@@ -507,8 +583,20 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         }
     }
 
-    /// Iterate over point ids whose documents contain all given tokens in the same order they are provided
+    /// Point ids whose documents contain all given tokens in the same order they are
+    /// provided, ascending.
     pub fn filter_has_phrase(&self, phrase: Document) -> OperationResult<Vec<PointOffsetType>> {
+        let mut points = Vec::new();
+        self.filter_has_phrase_into(phrase, &mut points)?;
+        Ok(points)
+    }
+
+    /// Push the ids of points whose documents contain the phrase into `sink`, ascending.
+    fn filter_has_phrase_into(
+        &self,
+        phrase: Document,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
         // in case of mmap immutable index, deleted points are still in the postings
         let is_active = move |idx| self.is_active(idx);
 
@@ -520,19 +608,34 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
                 let unique_tokens = phrase.to_token_set();
                 postings.with_all_or_none_postings(unique_tokens.tokens(), |selected_postings| {
                     // Some token has no posting list -> no matches
-                    let Some(selected_postings) = selected_postings else {
-                        return Ok(Vec::new());
-                    };
-                    Ok(intersect_compressed_postings_phrase_iterator(
-                        phrase,
-                        selected_postings,
-                        is_active,
-                    )
-                    .collect())
+                    if let Some(selected_postings) = selected_postings {
+                        intersect_compressed_postings_phrase_iterator(
+                            phrase,
+                            selected_postings,
+                            is_active,
+                        )
+                        .for_each(|point| sink.push(point));
+                    }
+                    Ok(())
                 })
             }
             // cannot do phrase matching if there's no positional information
-            OnDiskPostingsEnum::Ids(_postings) => Ok(Vec::new()),
+            OnDiskPostingsEnum::Ids(_postings) => Ok(()),
+        }
+    }
+
+    /// Push the points matching `query` into `sink` while the posting lists are open,
+    /// instead of collecting them first as [`InvertedIndex::filter`] does. The points may
+    /// come in any order and repeat.
+    pub fn filter_into(
+        &self,
+        query: ParsedQuery,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        match query {
+            ParsedQuery::AllTokens(tokens) => self.filter_has_all_into(tokens, sink),
+            ParsedQuery::Phrase(phrase) => self.filter_has_phrase_into(phrase, sink),
+            ParsedQuery::AnyTokens(tokens) => self.filter_has_any_into(tokens, sink),
         }
     }
 
@@ -607,7 +710,9 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
             // `None` (some token has no posting list) means nothing matches, so
             // every item reports `false`.
             postings.with_all_or_none_postings(tokens.tokens(), |maybe_postings| {
-                let mut visitors = maybe_postings.map(|postings| {
+                let mut visitors = maybe_postings.map(|mut postings| {
+                    // Rarest first: it rejects the most points
+                    postings.sort_unstable_by_key(|(_, posting)| posting.len());
                     postings
                         .into_iter()
                         .map(|(_, posting)| posting.visitor())
@@ -660,7 +765,9 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
             I: Iterator<Item = (U, PointOffsetType)>,
             M: FnMut(U, bool),
         {
-            postings.with_existing_postings(tokens.tokens(), |all_postings| {
+            postings.with_existing_postings(tokens.tokens(), |mut all_postings| {
+                // Most common first: it accepts the most points
+                all_postings.sort_unstable_by_key(|(_, posting)| Reverse(posting.len()));
                 let mut visitors: Vec<_> = all_postings
                     .into_iter()
                     .map(|(_, posting)| posting.visitor())
@@ -821,7 +928,37 @@ pub(in super::super) fn index_files(
     files
 }
 
+/// Check that the persisted posting lists of the full-text index at `path` are well-formed, see
+/// [`OnDiskPostings::validate`]. Does nothing if there are none, as in a mutable index.
+///
+/// Validates the posting lists as [`OnDiskInvertedIndex::open`] reads them with `config`.
+pub(crate) fn validate_postings(
+    path: &Path,
+    config: &TextIndexParams,
+    memory: Memory,
+) -> OperationResult<()> {
+    // As in `ImmutableFullTextIndex::open` and `OnDiskFullTextIndex::open`
+    let has_positions = config.phrase_matching == Some(true);
+    let options = open_options(Populate::No, AdviceSetting::Advice(Advice::Sequential));
+    let Some(postings) = open_postings(&MmapFs, path, has_positions, options)? else {
+        return Ok(());
+    };
+    postings.validate()?;
+
+    // Unpacking and validating pulled the postings into the page cache, drop them again if the
+    // index is meant to stay on disk
+    if memory.is_cold() {
+        postings.clear_cache()?;
+    }
+
+    Ok(())
+}
+
 /// `None` when the postings file is absent, which means there is no index.
+///
+/// Restoring a snapshot validates the postings opened here, see [`validate_postings`]. Every load
+/// of a full-text index must open its postings through this function, so that what is validated
+/// is what is read.
 pub(super) fn open_postings<S: UniversalRead>(
     fs: &impl UniversalReadFs<File = S>,
     path: &Path,
@@ -888,7 +1025,10 @@ pub(super) fn read_doc_len_codes<S: UniversalRead>(
     let Some(file) = OneshotFile::open(fs, &sidecar_path).ok_not_found()? else {
         return Ok(None);
     };
-    let bytes = file.read_whole::<u8>()?;
+    // An object store opens lazily: a missing sidecar only surfaces at the read.
+    let Some(bytes) = file.read_whole::<u8>().ok_not_found()? else {
+        return Ok(None);
+    };
     match doc_len_sidecar::read_codes(&bytes, total_count) {
         Ok(codes) => Ok(Some(codes)),
         Err(reason) => {

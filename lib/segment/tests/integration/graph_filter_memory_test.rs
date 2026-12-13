@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use common::flags::FeatureFlags;
-use ordered_float::OrderedFloat;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::data_types::index::{FloatIndexParams, FloatIndexType};
@@ -130,13 +129,15 @@ fn indexed_segment(dir: &std::path::Path) -> Segment {
     #[expect(deprecated, reason = "HnswConfig still carries the on_disk flag")]
     let hnsw = HnswConfig {
         m: 16,
-        ef_construct: 32,
+        ef_construct: Some(32),
         full_scan_threshold: 1,
         max_indexing_threads: 2,
         on_disk: None,
         memory: None,
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
     let temp_dir = Builder::new().prefix("builder").tempdir().unwrap();
     let mut builder = SegmentBuilder::new(
@@ -178,12 +179,7 @@ fn wide_filter_graph_search_heap_does_not_scale_with_matches() {
     // Matches ~99% of points.
     let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(FIELD),
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(OrderedFloat(0.01)),
-            lte: None,
-        },
+        Range::from_bounds_float(0.01..),
     )));
 
     // Warm pools and lazily opened files.

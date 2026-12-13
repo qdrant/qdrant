@@ -202,7 +202,7 @@ fn build_hnsw(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit: Arc::new(ResourcePermit::dummy(permit_cpu_count as u32)),
+            permit: &mut ResourcePermit::dummy(permit_cpu_count as u32),
             old_indices: &[],
             gpu_device: None,
             rng,
@@ -263,12 +263,14 @@ fn test_hnsw_resolved_filter_plans_like_original() {
     let hnsw_config = HnswConfig {
         memory: None,
         m: 16,
-        ef_construct: 100,
+        ef_construct: Some(100),
         full_scan_threshold: 16,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let hnsw_index = build_hnsw(&segment, hnsw_config, hnsw_dir.path(), &mut rng);
@@ -288,10 +290,7 @@ fn test_hnsw_resolved_filter_plans_like_original() {
                     Condition::Field(FieldCondition::new_match(JsonPath::new("cat"), 0.into())),
                     Condition::Field(FieldCondition::new_range(
                         JsonPath::new("val"),
-                        Range {
-                            lt: Some(f64::from(max_val).into()),
-                            ..Default::default()
-                        },
+                        Range::from_bounds_float(..f64::from(max_val)),
                     )),
                 ]),
                 should: None,
@@ -358,12 +357,14 @@ fn test_hnsw_with_resolved_filter() {
     let hnsw_config = HnswConfig {
         memory: None,
         m: 8,
-        ef_construct: 64,
+        ef_construct: Some(64),
         full_scan_threshold: 10,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let hnsw_index = build_hnsw(&segment, hnsw_config, hnsw_dir.path(), &mut rng);

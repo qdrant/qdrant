@@ -75,6 +75,42 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{point:?}");
     }
 
+    // Prefetch scores: the score each point had in every prefetch, before fusion
+    println!("\n=== RRF Fusion with prefetch scores ===");
+    let result = shard.query(
+        QueryRequestBuilder::new(10)
+            .add_prefetch(
+                PrefetchBuilder::new(5)
+                    .query(ScoringQuery::Vector(nearest([6.0, 9.0, 4.0, 2.0])))
+                    .build(),
+            )
+            .add_prefetch(
+                PrefetchBuilder::new(5)
+                    .query(ScoringQuery::Vector(nearest([1.0, -3.0, 2.0, 8.0])))
+                    .build(),
+            )
+            .query(ScoringQuery::Fusion(Fusion::Rrf {
+                k: 2,
+                weights: None,
+            }))
+            .with_prefetch_scores(true)
+            .build(),
+    )?;
+
+    for point in &result {
+        // `prefetch[i]` belongs to the prefetch `i`, `None` if the point didn't come out of it
+        let scores: Vec<Option<f32>> = point
+            .prefetch
+            .iter()
+            .flatten()
+            .map(|result| result.as_ref().and_then(|result| result.score))
+            .collect();
+        println!(
+            "id={:?} fused={:.4} prefetch scores={scores:?}",
+            point.id, point.score,
+        );
+    }
+
     Ok(())
 }
 

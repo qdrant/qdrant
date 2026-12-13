@@ -8,6 +8,7 @@ use common::types::{DeferredBehavior, PointOffsetType};
 use log::debug;
 
 use self::old_blocks::old_range_blocks;
+use super::block_budget::over_budget_without_main_graph;
 use super::block_filter::BlockSkip;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::PayloadIndexRead;
@@ -22,6 +23,7 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 /// The payload blocks of one indexed field.
 pub(super) struct FieldBlocks<'a> {
+    pub field: &'a PayloadKeyType,
     /// Progress of the field, started by the caller. The builder counts the points it links.
     pub progress: ProgressTracker,
     /// Which blocks to skip, besides those too large to build.
@@ -87,6 +89,30 @@ pub(super) fn payload_block_fields(
         .collect::<Vec<_>>();
     fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     fields
+}
+
+/// The first of `fields` whose payload blocks are too many to build without a main graph, see
+/// [`over_budget_without_main_graph`]. `None` if a build without a main graph can link the
+/// blocks of every field.
+///
+/// Decided from the cardinalities of the blocks of the payload index, before anything is
+/// built. A build that heals an old graph may link somewhat different blocks of a numeric
+/// field, see [`field_payload_blocks`].
+pub(super) fn field_over_budget_without_main_graph<'f>(
+    fields: &'f [(PayloadKeyType, PayloadFieldSchema)],
+    payload_index: &StructPayloadIndex,
+    config: &HnswGraphConfig,
+    total_vector_count: usize,
+    stopped: &AtomicBool,
+) -> OperationResult<Option<&'f PayloadKeyType>> {
+    for (field, schema) in fields {
+        let blocks = field_payload_blocks(field, schema, payload_index, None, config, stopped)?;
+        let cardinalities = blocks.iter().map(|block| block.cardinality);
+        if over_budget_without_main_graph(cardinalities, total_vector_count) {
+            return Ok(Some(field));
+        }
+    }
+    Ok(None)
 }
 
 /// The payload blocks of `field`, without their points: [`BlockLoader`] reads those, one block

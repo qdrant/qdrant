@@ -25,12 +25,12 @@ use crate::operations::types::Datatype;
 // that filter ranges have plenty of "clearly in" and "clearly out" points to avoid floating-
 // point boundary flakes between the engine and the model.
 
-const TAGS: [&str; 3] = ["a", "b", "c"];
+pub(super) const TAGS: [&str; 3] = ["a", "b", "c"];
 /// Keys the `is_empty` / `is_null` scroll filters probe: `e` is never indexed (payload fallback),
 /// `tag` has its keyword index toggled, `num` is always indexed.
 const EMPTINESS_KEYS: [&str; 3] = ["e", "tag", "num"];
 const FLOATS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
-const DATETIMES: [&str; 5] = [
+pub(super) const DATETIMES: [&str; 5] = [
     "2023-01-15T00:00:00Z",
     "2023-04-15T00:00:00Z",
     "2023-07-15T00:00:00Z",
@@ -282,7 +282,7 @@ pub(super) fn upsert_fallback(
 }
 
 pub(super) fn random_payload_keys(rng: &mut impl Rng) -> Vec<JsonPath> {
-    let all_keys = ["num", "tag", "url", "f", "b", "d", "g", "t", "e"];
+    let all_keys = ["num", "tag", "url", "f", "b", "d", "g", "t", "e", "offers"];
     let mut keys: Vec<JsonPath> = all_keys
         .iter()
         .filter(|_| rng.random_bool(0.4))
@@ -311,7 +311,7 @@ pub(super) fn random_payload_key(rng: &mut impl Rng) -> JsonPath {
 pub(super) fn random_with_payload(rng: &mut impl Rng) -> WithPayloadInterface {
     // 1-3 distinct top-level keys for the field/selector variants.
     let n = rng.random_range(1..=3);
-    let keys: Vec<JsonPath> = ["num", "tag", "url", "f", "b", "d", "g", "t", "e"]
+    let keys: Vec<JsonPath> = ["num", "tag", "url", "f", "b", "d", "g", "t", "e", "offers"]
         .iter()
         .copied()
         .sample(rng, n)
@@ -544,6 +544,9 @@ pub(super) fn random_payload(rng: &mut impl Rng) -> Payload {
     map.insert("url".to_string(), Value::from(random_url(rng)));
     if let Some(value) = random_emptiness_value(rng) {
         map.insert("e".to_string(), value);
+    }
+    if rng.random_bool(0.5) {
+        map.insert("offers".to_string(), super::nested::random_offers(rng));
     }
     Payload(map)
 }

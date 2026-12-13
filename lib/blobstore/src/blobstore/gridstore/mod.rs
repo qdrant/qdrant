@@ -8,9 +8,8 @@ use std::cmp;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ahash::AHashMap;
 use common::ambient::hw::HwMetric;
-use common::generic_consts::{AccessPattern, Random, Sequential};
+use common::generic_consts::{AccessPattern, Sequential};
 use common::is_alive_lock::IsAliveLock;
 use common::universal_io::{Populate, UniversalWrite, UniversalWriteFs, UserData};
 use itertools::Itertools;
@@ -26,7 +25,7 @@ use crate::Result;
 use crate::blob::Blob;
 use crate::config::{GridstoreConfig, StorageConfig};
 use crate::error::BlobstoreError;
-use crate::tracker::{BlockOffset, PageId, PointOffset, PointerUpdates, Tracker, ValuePointer};
+use crate::tracker::{BlockOffset, PageId, PendingCapture, PointOffset, Tracker, ValuePointer};
 
 /// Read-write storage for values of type `V`, operating in mutable mode.
 ///
@@ -383,20 +382,10 @@ where
 
     /// Delete a value from the storage.
     ///
-    /// Returns None if the point_offset, page, or value was not found.
-    /// Returns the deleted value otherwise.
+    /// Returns whether there was a value.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(super) fn delete_value(&mut self, point_offset: PointOffset) -> Result<Option<V>> {
-        let Some(pointer) = self.tracker.write().unset(point_offset)? else {
-            return Ok(None);
-        };
-
-        self.with_view(|view| {
-            let raw = view.read_from_pages::<Random>(pointer)?;
-            let decompressed = view.decompress(raw)?;
-            let value = V::from_bytes(&decompressed)?;
-            Ok(Some(value))
-        })
+    pub(super) fn delete_value(&mut self, point_offset: PointOffset) -> Result<bool> {
+        Ok(self.tracker.write().unset(point_offset)?.is_some())
     }
 
     /// Clear the storage, going back to the initial state.
@@ -606,12 +595,20 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
     /// Create flusher that durably persists all pending changes when invoked.
     pub(super) fn flusher(&self) -> Flusher {
-        let pending_updates = self.tracker.read().pending_updates.clone();
+        let pending = match self.tracker.read().capture_pending() {
+            Ok(pending) => pending,
+            // Flushes are serialized, so this is a bug. Fail the flush, see `PendingCapture`
+            Err(err) => {
+                debug_assert!(false, "overlapping Gridstore flushers");
+                log::error!("Overlapping Gridstore flushers, this flusher will fail");
+                return Box::new(move || Err(err));
+            }
+        };
 
         let pages = Arc::downgrade(&self.pages);
         let tracker = Arc::downgrade(&self.tracker);
         let bitmask = Arc::downgrade(&self.bitmask);
-        let block_size_bytes = self.config.block_size_bytes;
+        let config = self.config.clone();
 
         let is_alive_flush_lock = self.is_alive_flush_lock.handle();
 
@@ -632,14 +629,17 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
             let pages_flusher = pages.read().flusher();
             pages_flusher()?;
 
-            let old_pointers = Self::flush_tracker(&tracker, pending_updates)?;
+            let old_pointers = Self::flush_tracker(&tracker, &pending)?;
 
             if old_pointers.is_empty() {
                 return Ok(());
             }
 
-            Self::flush_free_blocks(&bitmask, old_pointers, block_size_bytes)?;
+            Self::flush_free_blocks(&pages, &bitmask, old_pointers, &config)?;
 
+            // Keep the capture alive until the old pointers are freed, so the next flusher can't
+            // overlap with this one
+            drop(pending);
             drop(is_alive_flush_guard);
 
             Ok(())
@@ -649,18 +649,18 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
     /// Write pending updates to the tracker and flush it.
     fn flush_tracker(
         tracker: &Arc<RwLock<Tracker<S>>>,
-        pending_updates: AHashMap<PointOffset, PointerUpdates>,
+        pending: &PendingCapture,
     ) -> crate::Result<Vec<ValuePointer>> {
         // Journal the pointer writes first, so opening can repair a torn write to the tracker.
         // Not holding the tracker lock during the sync
         let journal = tracker.read().journal();
         if let Some(journal) = &journal {
-            journal.append(&pending_updates)?;
+            journal.append(pending.updates())?;
         }
 
         let (old_pointers, tracker_flusher) = {
             let mut guard = tracker.write();
-            let old_pointers = guard.write_pending(pending_updates)?;
+            let old_pointers = guard.write_pending(pending)?;
             let flusher = guard.flusher();
             (old_pointers, flusher)
         };
@@ -678,10 +678,27 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
     /// Update all free blocks in the bitmask for old pointers and flush it.
     fn flush_free_blocks(
+        pages: &RwLock<Pages<S>>,
         bitmask: &Arc<RwLock<Bitmask<S>>>,
         old_pointers: Vec<ValuePointer>,
-        block_size_bytes: usize,
+        config: &GridstoreConfig,
     ) -> crate::Result<()> {
+        // Old pointers come from the tracker, which may be corrupt, for example from a damaged
+        // snapshot. Freeing blocks beyond a pointer's page would free those of other values.
+        let old_pointers = {
+            let pages = pages.read();
+            old_pointers
+                .into_iter()
+                .filter(|&pointer| match pages.check_pages_exist(pointer, config) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        log::warn!("Not freeing blocks of invalid Gridstore value pointer: {err}");
+                        false
+                    }
+                })
+                .collect_vec()
+        };
+
         let bitmask_flusher = {
             let mut guard = bitmask.write();
             for (page_id, pointer_group) in
@@ -690,7 +707,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
                 let local_ranges = pointer_group.map(|pointer| {
                     let start = pointer.block_offset;
                     let end = pointer.block_offset
-                        + Self::blocks_for_value(pointer.length as usize, block_size_bytes);
+                        + Self::blocks_for_value(pointer.length as usize, config.block_size_bytes);
                     start as usize..end as usize
                 });
                 guard.mark_blocks_batch(page_id, local_ranges, false)?;

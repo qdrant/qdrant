@@ -91,12 +91,19 @@ where
                             | Code::FailedPrecondition
                             | Code::PermissionDenied
                             | Code::Unauthenticated => {
+                                // Client errors often quote the offending part of the request
+                                // (e.g. a payload or filter value that failed validation), so the
+                                // message is only logged at DEBUG. REST doesn't log these at all.
                                 log::info!(
-                                    "gRPC {} failed with {} {:?} {:.6}",
+                                    "gRPC {} failed with {} {:.6}",
                                     method_name,
                                     grpc_status.code(),
-                                    grpc_status.message(),
                                     elapsed_sec,
+                                );
+                                log::debug!(
+                                    "gRPC {} failure message: {:?}",
+                                    method_name,
+                                    grpc_status.message(),
                                 );
                             }
                             // A client dropping a unary call between HEADERS and DATA

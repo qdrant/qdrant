@@ -47,6 +47,12 @@ pub(crate) static CREATE_CUSTOM_SHARDS_IN_INITIALIZING_STATE: LazyLock<semver::V
 pub static NESTED_PAYLOAD_INDEX_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.19.3-dev").unwrap());
 
+/// First version that rejects a committed [`CreateNamedVector`] for a sparse vector named `""`.
+/// Older peers accept and apply it, so consensus may only reject it once every peer runs this
+/// version. Otherwise upgraded and old peers would apply the same entry differently.
+pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.3-dev").unwrap());
+
 // *Operation wrapper structure is only required for better OpenAPI generation
 
 /// Create alternative name for a collection.
@@ -310,7 +316,23 @@ pub struct CreateCollectionOperation {
 }
 
 impl CreateCollectionOperation {
+    /// Operation for a create collection request.
     pub fn new(
+        collection_name: String,
+        create_collection: CreateCollection,
+    ) -> StorageResult<Self> {
+        create_collection.validate_hnsw_limits().map_err(|errs| {
+            StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
+        })?;
+
+        Self::for_existing_collection(collection_name, create_collection)
+    }
+
+    /// Operation for a collection that exists already: restored from a snapshot, or moved from
+    /// standalone to cluster mode. Unlike [`Self::new`], it skips the limits for new requests in
+    /// [`hnsw_request_limits`](super::hnsw_request_limits), which a collection created before
+    /// they existed may exceed.
+    pub fn for_existing_collection(
         collection_name: String,
         create_collection: CreateCollection,
     ) -> StorageResult<Self> {
@@ -416,8 +438,12 @@ impl UpdateCollectionOperation {
         collection_name: String,
         update_collection: UpdateCollection,
     ) -> StorageResult<Self> {
-        // API-layer-independent validation, see `CreateCollectionOperation::new`.
+        // API-layer-independent validation, see `CreateCollectionOperation::for_existing_collection`.
         update_collection.validate().map_err(|errs| {
+            StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
+        })?;
+
+        update_collection.validate_hnsw_limits().map_err(|errs| {
             StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
         })?;
 
@@ -539,6 +565,38 @@ pub struct CreateNamedVector {
     pub collection_name: String,
     pub vector_name: segment::types::VectorNameBuf,
     pub config: shard::operations::vector_name_ops::VectorNameConfig,
+}
+
+impl CreateNamedVector {
+    /// Validate the new vector's name, with the same rules as
+    /// [`CreateCollectionOperation::validate_vector_names`].
+    ///
+    /// Sparse vectors can't use the empty name: it is the name of the unnamed dense vector,
+    /// and both would share a storage directory in a segment.
+    pub fn validate_vector_name(&self) -> StorageResult<()> {
+        let Self {
+            collection_name: _,
+            vector_name,
+            config,
+        } = self;
+
+        common::validation::validate_vector_name(vector_name).map_err(|err| {
+            StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
+        })?;
+
+        match config {
+            shard::operations::vector_name_ops::VectorNameConfig::Dense(_) => {}
+            shard::operations::vector_name_ops::VectorNameConfig::Sparse(_) => {
+                if vector_name == DEFAULT_VECTOR_NAME {
+                    return Err(StorageError::bad_input(
+                        "Sparse vector name cannot be empty",
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash, Clone)]

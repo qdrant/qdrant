@@ -2,10 +2,13 @@ pub mod clock_set;
 mod execute_read_operation;
 mod locally_disabled_peers;
 mod partial_snapshot_meta;
+mod read_errors;
 mod read_ops;
 pub mod replica_set_state;
 mod shard_transfer;
 pub mod snapshots;
+#[cfg(feature = "staging")]
+mod staging;
 mod telemetry;
 mod update;
 
@@ -21,7 +24,9 @@ use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
 use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
-use segment::types::{ExtendedPointId, Filter, SeqNumberType, ShardKey, StrictModeConfig};
+use segment::types::{
+    CustomIdCheckerCondition as _, ExtendedPointId, SeqNumberType, ShardKey, StrictModeConfig,
+};
 use serde::{Deserialize, Serialize};
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
@@ -34,6 +39,7 @@ use tokio_util::task::AbortOnDropHandle;
 use self::partial_snapshot_meta::PartialSnapshotMeta;
 use super::CollectionId;
 use super::local_shard::clock_map::RecoveryPoint;
+use super::local_shard::shard_ops::await_update_result;
 use super::local_shard::{LocalShard, LocalShardOptimizations};
 use super::remote_shard::RemoteShard;
 use super::transfer::ShardTransfer;
@@ -42,6 +48,7 @@ use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::collection_size_stats::CollectionSizeStats;
 use crate::common::snapshots_manager::SnapshotStorageManager;
 use crate::config::CollectionConfigInternal;
+use crate::hash_ring::HashRingFilter;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag, point_ops};
@@ -386,8 +393,8 @@ impl ShardReplicaSet {
     }
 
     /// Block all access to the local shard until the returned guard is dropped. Test-only.
-    #[cfg(test)]
-    pub(crate) async fn lock_local_for_test(
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn lock_local_for_test(
         &self,
     ) -> tokio::sync::RwLockWriteGuard<'_, Option<crate::shards::shard::Shard>> {
         self.local.write().await
@@ -1162,20 +1169,21 @@ impl ShardReplicaSet {
         Ok(())
     }
 
-    pub async fn delete_local_points(
+    /// Deletes points outside `ring` from the local or proxy-wrapped shard, never forwards to a remote.
+    pub async fn delete_local_points_outside_ring(
         &self,
-        filter: Filter,
-        force: bool,
+        ring: &HashRingFilter,
         deferred_behavior: DeferredBehavior,
         wait: WaitUntil,
     ) -> CollectionResult<UpdateResult> {
-        let local_shard_guard = self.local.read().await;
+        let local = self.local.read().await;
 
-        let Some(local_shard) = local_shard_guard.deref() else {
-            return Err(CollectionError::not_found(format!(
-                "local shard {}:{}",
-                self.collection_id, self.shard_id
-            )));
+        let Some(local_shard) = local.as_ref().and_then(Shard::local_shard) else {
+            return Ok(UpdateResult {
+                operation_id: None,
+                status: UpdateStatus::Completed,
+                clock_tag: None,
+            });
         };
 
         let mut next_offset = Some(ExtendedPointId::NumId(0));
@@ -1185,13 +1193,12 @@ impl ShardReplicaSet {
             const BATCH_SIZE: usize = 1000;
 
             let mut points = local_shard
-                .get()
                 .local_scroll_by_id(
                     Some(current_offset),
                     BATCH_SIZE + 1,
                     &false.into(),
                     &false.into(),
-                    Some(&filter),
+                    None,
                     &self.search_runtime,
                     None,
                     deferred_behavior,
@@ -1204,7 +1211,13 @@ impl ShardReplicaSet {
                 next_offset = None;
             }
 
-            ids.extend(points.into_iter().map(|points| points.id));
+            // Checking hash ring outside of scroll because it is expensive
+            ids.extend(
+                points
+                    .into_iter()
+                    .map(|point| point.id)
+                    .filter(|&id| !ring.check(id)),
+            );
         }
 
         if ids.is_empty() {
@@ -1215,25 +1228,15 @@ impl ShardReplicaSet {
             });
         }
 
-        drop(local_shard_guard);
-
         let op =
             CollectionUpdateOperations::PointOperation(point_ops::PointOperations::DeletePoints {
                 ids,
             });
 
         // TODO(resharding): Assign clock tag to the operation!? 🤔
-        let result = self
-            .update_local(op.into(), wait, None, force)
-            .await?
-            .ok_or_else(|| {
-                CollectionError::bad_request(format!(
-                    "local shard {}:{} does not exist or is unavailable",
-                    self.collection_id, self.shard_id,
-                ))
-            })?;
-
-        Ok(result)
+        let outcome = local_shard.submit_update(op.into(), wait).await?;
+        drop(local);
+        await_update_result(outcome, None).await
     }
 
     fn init_remote_shards(
@@ -1281,6 +1284,17 @@ impl ShardReplicaSet {
         };
 
         is_updatable && !self.is_locally_disabled(peer_id)
+    }
+
+    /// Check if this shard is a resharding target still receiving points.
+    /// True only while no replica is readable.
+    pub fn shard_is_resharding_target(&self) -> bool {
+        let replica_state = self.replica_state.read();
+        let peers = replica_state.peers();
+        peers
+            .values()
+            .any(|&state| state == ReplicaState::Resharding)
+            && !peers.values().any(|state| state.is_readable())
     }
 
     /// Check if this shard is active.
@@ -1692,3 +1706,29 @@ impl ShardReplicaSet {
 pub enum Change {
     Remove(ShardId, PeerId),
 }
+
+// Speeds up compilation of the `qdrant` binary, see `common::impl_send_sync_checked`.
+common::impl_send_sync_checked!(ShardReplicaSet {
+    local,
+    remotes,
+    replica_state,
+    locally_disabled_peers,
+    shard_path,
+    shard_id,
+    shard_key,
+    notify_peer_failure_cb,
+    abort_shard_transfer_cb,
+    channel_service,
+    collection_id,
+    collection_config,
+    optimizers_config,
+    shared_storage_config,
+    payload_index_schema,
+    update_runtime,
+    search_runtime,
+    optimizer_resource_budget,
+    write_ordering_lock,
+    clock_set,
+    partial_snapshot_meta,
+    snapshot_recovery_lock,
+});

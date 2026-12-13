@@ -191,15 +191,14 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
             // Upper bound: may include soft-deleted offsets (index has no deleted bitslice).
             let estimated = total_point_count.saturating_sub(has_values_count);
 
+            let condition = FieldCondition::new_is_empty(key.clone(), true);
             CardinalityEstimation {
+                primary_clauses: vec![],
                 min: 0,
                 exp: estimated,
                 max: estimated,
-                primary_clauses: vec![PrimaryCondition::from(FieldCondition::new_is_empty(
-                    key.clone(),
-                    true,
-                ))],
             }
+            .with_primary_clause(PrimaryCondition::from(condition))
         } else {
             let count = has_values_flags.count_trues()?;
             CardinalityEstimation::exact(count).with_primary_clause(PrimaryCondition::from(
@@ -217,15 +216,14 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
             // Upper bound: may include soft-deleted offsets (index has no deleted bitslice).
             let estimated = total_point_count.saturating_sub(is_null_count);
 
+            let condition = FieldCondition::new_is_null(key.clone(), false);
             CardinalityEstimation {
+                primary_clauses: vec![],
                 min: 0,
                 exp: estimated,
                 max: estimated,
-                primary_clauses: vec![PrimaryCondition::from(FieldCondition::new_is_null(
-                    key.clone(),
-                    false,
-                ))],
             }
+            .with_primary_clause(PrimaryCondition::from(condition))
         }
     } else {
         return Ok(None);

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use qdrant_edge_ffi::config::{Distance, EdgeConfig, VectorDataConfig};
 use qdrant_edge_ffi::error::EdgeError;
-use qdrant_edge_ffi::types::{NamedVector, Point, PointId, Vector, WithPayload, WithVector};
+use qdrant_edge_ffi::types::{
+    NamedVector, Point, PointId, Vector, WithPayload, WithPrefetchScores, WithVector,
+};
 use qdrant_edge_ffi::update::UpdateOperation;
 use qdrant_edge_ffi::{
     CountRequest, EdgeShard, Query, RetrieveRequest, ScrollRequest, SearchRequest,
@@ -845,6 +847,7 @@ fn oversized_search_and_query_limits_rejected() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: None,
         })
         .err()
         .expect("query with u64::MAX limit should be rejected");
@@ -880,11 +883,13 @@ fn hnsw_config_optimize_and_search() {
                 datatype: None,
                 hnsw_config: Some(HnswIndexConfig {
                     m: 16,
-                    ef_construct: 100,
+                    ef_construct: Some(100),
                     full_scan_threshold: 10_000,
                     max_indexing_threads: 1,
                     memory: Some(Memory::Cached),
                     payload_m: None,
+                    indexing_algorithm: None,
+                    indexing_effort: None,
                 }),
             },
         )]),
@@ -939,7 +944,8 @@ fn hnsw_config_optimize_and_search() {
         .expect("HNSW config should round-trip through config()");
     assert_eq!(hnsw.m, 16, "round-tripped HNSW m should match what was set");
     assert_eq!(
-        hnsw.ef_construct, 100,
+        hnsw.ef_construct,
+        Some(100),
         "round-tripped HNSW ef_construct should match what was set"
     );
 }
@@ -979,11 +985,13 @@ fn oversized_hnsw_params_rejected_not_allocated() {
     };
     let sane = HnswIndexConfig {
         m: 16,
-        ef_construct: 100,
+        ef_construct: Some(100),
         full_scan_threshold: 10_000,
         max_indexing_threads: 1,
         memory: Some(Memory::Cached),
         payload_m: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     // Each oversized field must be rejected as InvalidArgument, not allocated.
@@ -1005,14 +1013,14 @@ fn oversized_hnsw_params_rejected_not_allocated() {
         (
             "ef_construct too small",
             HnswIndexConfig {
-                ef_construct: 0,
+                ef_construct: Some(0),
                 ..sane.clone()
             },
         ),
         (
             "huge ef_construct",
             HnswIndexConfig {
-                ef_construct: u64::MAX,
+                ef_construct: Some(u64::MAX),
                 ..sane.clone()
             },
         ),
@@ -1479,6 +1487,7 @@ fn deeply_nested_prefetch_rejected() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: None,
         })
         .err()
         .expect("a depth-65 prefetch tree must be rejected");
@@ -2334,6 +2343,7 @@ fn rrf_fusion_over_prefetches_returns_fused_set() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: None,
         })
         .expect("RRF fusion query failed");
 
@@ -2680,6 +2690,7 @@ fn advanced_vector_queries_return_results() {
                 filter: None,
                 score_threshold: None,
                 params: None,
+                with_prefetch_scores: None,
             })
             .expect("advanced query failed");
         assert!(!hits.is_empty(), "advanced query returned no hits");
@@ -2702,6 +2713,7 @@ fn advanced_vector_queries_return_results() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("mmr query failed");
     assert!(!hits.is_empty(), "mmr query returned no hits");
@@ -2725,6 +2737,7 @@ fn advanced_vector_queries_return_results() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect_err("recommend without positives must fail");
     assert!(
@@ -2793,12 +2806,97 @@ fn formula_rescoring_boosts_by_payload() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("formula query failed");
     assert!(
         matches!(hits[0].id, PointId::NumId { value: 2 }),
         "the popular point must rank first after formula boost"
     );
+}
+
+/// `with_prefetch_scores` returns the score of each hit in every prefetch, in request order:
+/// `None` for a prefetch the hit didn't come out of, a result without a score for a prefetch
+/// without a query.
+#[test]
+fn query_returns_prefetch_scores() {
+    use qdrant_edge_ffi::types::NamedVector;
+    use qdrant_edge_ffi::{Fusion, Prefetch, QueryRequest, ScoringQuery};
+
+    let dir = tempfile::tempdir().expect("tempdir failed");
+    let path = dir.path().to_string_lossy().into_owned();
+    let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
+    upsert_three(&shard);
+
+    let request = |with_prefetch_scores| QueryRequest {
+        limit: 3,
+        offset: None,
+        query: Some(ScoringQuery::Fusion {
+            fusion: Fusion::Rrf {
+                k: 60,
+                weights: None,
+            },
+        }),
+        prefetches: vec![
+            // Point 3 only: [0.5, 0.5, 0.5, 0.5] scores 0.5
+            Prefetch {
+                limit: 1,
+                query: Some(ScoringQuery::Vector {
+                    query: Query::Nearest {
+                        vector: NamedVector::Dense {
+                            values: vec![1.0, 0.0, 0.0, 0.0],
+                        },
+                        using: Some("vec".to_string()),
+                    },
+                }),
+                prefetches: vec![],
+                filter: None,
+                score_threshold: None,
+                params: None,
+            },
+            // All points, without a score
+            Prefetch {
+                limit: 3,
+                query: None,
+                prefetches: vec![],
+                filter: None,
+                score_threshold: None,
+                params: None,
+            },
+        ],
+        with_vector: None,
+        with_payload: None,
+        filter: None,
+        score_threshold: None,
+        params: None,
+        with_prefetch_scores: Some(WithPrefetchScores::Bool {
+            enable: with_prefetch_scores,
+        }),
+    };
+
+    let hits = shard.query(request(true)).expect("query failed");
+    assert_eq!(hits.len(), 3);
+    for hit in &hits {
+        let prefetch = hit.prefetch.as_ref().expect("prefetch scores requested");
+        assert_eq!(prefetch.len(), 2);
+
+        let nearest = prefetch[0].as_ref();
+        if matches!(hit.id, PointId::NumId { value: 3 }) {
+            let nearest = nearest.expect("point 3 came out of the nearest prefetch");
+            assert!((nearest.score.unwrap() - 0.5).abs() < 1e-6);
+            assert!(nearest.prefetch.is_none());
+        } else {
+            assert!(nearest.is_none(), "{hit:?} is not in the nearest prefetch");
+        }
+
+        let scroll = prefetch[1]
+            .as_ref()
+            .expect("every point is in the scroll prefetch");
+        assert!(scroll.score.is_none());
+    }
+
+    let hits = shard.query(request(false)).expect("query failed");
+    assert!(hits.iter().all(|hit| hit.prefetch.is_none()));
 }
 
 /// `max` against a dominating constant pins every score to that constant. Asserting the exact
@@ -2862,6 +2960,7 @@ fn formula_max_clamps_scores_to_a_floor() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("formula query failed");
 
@@ -2949,6 +3048,7 @@ fn formula_min_clamps_scores_to_a_ceiling() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("formula query failed");
 
@@ -3022,6 +3122,7 @@ fn query_groups_returns_one_group_per_key() {
                 filter: None,
                 score_threshold: None,
                 params: None,
+                with_prefetch_scores: None,
             },
             group_by: "category".to_string(),
             groups: 10,
@@ -3274,11 +3375,13 @@ fn lifecycle_additions_work() {
     shard
         .set_hnsw_config(HnswIndexConfig {
             m: 16,
-            ef_construct: 100,
+            ef_construct: Some(100),
             full_scan_threshold: 10_000,
             max_indexing_threads: 1,
             memory: Some(Memory::Cached),
             payload_m: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
         })
         .expect("set_hnsw_config failed");
 
@@ -3286,11 +3389,13 @@ fn lifecycle_additions_work() {
     let err = shard
         .set_hnsw_config(HnswIndexConfig {
             m: u64::MAX,
-            ef_construct: 100,
+            ef_construct: Some(100),
             full_scan_threshold: 10_000,
             max_indexing_threads: 1,
             memory: None,
             payload_m: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
         })
         .expect_err("oversized m must be rejected");
     assert!(matches!(err, EdgeError::InvalidArgument { .. }));
@@ -3300,11 +3405,13 @@ fn lifecycle_additions_work() {
             "vec".to_string(),
             HnswIndexConfig {
                 m: 8,
-                ef_construct: 64,
+                ef_construct: Some(64),
                 full_scan_threshold: 10_000,
                 max_indexing_threads: 1,
                 memory: None,
                 payload_m: None,
+                indexing_algorithm: None,
+                indexing_effort: None,
             },
         )
         .expect("set_vector_hnsw_config failed");
@@ -3876,6 +3983,7 @@ fn query_order_by_populates_order_value() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("order-by query failed");
 
@@ -4329,6 +4437,7 @@ fn query_batch_matches_individual_queries() {
         with_vector: None,
         with_payload: None,
         score_threshold: None,
+        with_prefetch_scores: None,
     };
 
     let requests = vec![
@@ -4605,6 +4714,7 @@ fn text_query_ranks_by_bm25() {
         filter: None,
         score_threshold: None,
         params: None,
+        with_prefetch_scores: None,
     };
 
     // Only "point two" holds "two"; "point" is in every title.

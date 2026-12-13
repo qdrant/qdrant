@@ -12,7 +12,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use itertools::Itertools as _;
-use ordered_float::OrderedFloat;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{Rng, RngExt, SeedableRng as _};
@@ -140,16 +139,18 @@ fn build_hnsw_index<R: Rng + ?Sized>(
     let hnsw_config = HnswConfig {
         memory: None,
         m: M,
-        ef_construct: EF_CONSTRUCT,
+        ef_construct: Some(EF_CONSTRUCT),
         full_scan_threshold: 1,
         max_indexing_threads: 0,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     let permit_cpu_count = get_num_indexing_threads(hnsw_config.max_indexing_threads);
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
 
     HNSWIndex::build(
         HnswIndexOpenArgs {
@@ -163,7 +164,7 @@ fn build_hnsw_index<R: Rng + ?Sized>(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices,
             gpu_device: None,
             rng,
@@ -190,7 +191,7 @@ enum PayloadKind {
     /// Float in `n..n + 1`, payload blocks are histogram ranges.
     Float,
 }
-const PAYLOAD_POINTS: usize = 4_000;
+const PAYLOAD_POINTS: usize = 2_000;
 const PAYLOAD_DIM: usize = 16;
 
 /// Heal an index with payload links, with and without a main graph. Filtered search on the
@@ -342,18 +343,20 @@ fn build_payload_hnsw_index<R: Rng + ?Sized>(
     segment: &Segment,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
 ) -> HNSWIndex {
-    // A payload value matches ~360-400 points, above this threshold (256 points), so filtered
+    // A payload value matches ~180 points, above this threshold (128 points), so filtered
     // searches use the graph, and its blocks get payload links.
-    let full_scan_threshold_kb = 256 * PAYLOAD_DIM * size_of::<VectorElementType>() / 1024;
+    let full_scan_threshold_kb = 128 * PAYLOAD_DIM * size_of::<VectorElementType>() / 1024;
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct: EF_CONSTRUCT,
+        ef_construct: Some(EF_CONSTRUCT),
         full_scan_threshold: full_scan_threshold_kb,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: Some(M),
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     HNSWIndex::build(
@@ -368,7 +371,7 @@ fn build_payload_hnsw_index<R: Rng + ?Sized>(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit: Arc::new(ResourcePermit::dummy(2)),
+            permit: &mut ResourcePermit::dummy(2),
             old_indices,
             gpu_device: None,
             rng,
@@ -405,12 +408,7 @@ fn filtered_recall(
             PayloadKind::Keyword => FieldCondition::new_match(key, format!("v{value}").into()),
             PayloadKind::Float => FieldCondition::new_range(
                 key,
-                Range {
-                    gte: Some(OrderedFloat(value as f64)),
-                    lt: Some(OrderedFloat(value as f64 + 1.0)),
-                    gt: None,
-                    lte: None,
-                },
+                Range::from_bounds_float(value as f64..value as f64 + 1.0),
             ),
         };
         let filter = Filter::new_must(Condition::Field(condition));

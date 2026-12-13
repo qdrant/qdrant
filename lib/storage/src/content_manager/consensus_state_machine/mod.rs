@@ -117,6 +117,10 @@ impl ConsensusStateMachine {
                 self.state.plan_set_quota_config(config)?
             }
 
+            ConsensusOperations::SetSharedIndexing(config) => {
+                self.state.plan_set_shared_indexing(config)
+            }
+
             ConsensusOperations::AddPeer { peer_id, uri } => {
                 self.state.plan_add_peer(*peer_id, uri)?
             }
@@ -261,6 +265,8 @@ impl NodeContext {
             update_concurrency: _,
             // Only the initial value; consensus owns later changes
             quotas: _,
+            // Checked before an operation is proposed, never when applying it
+            limits: _,
         } = config;
 
         Self {

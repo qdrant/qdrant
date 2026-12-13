@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
-use common::storage_version::StorageVersion;
+use common::storage_version::{StorageVersion, VERSION_FILE};
 use common::universal_io::{UniversalReadFs, UniversalReadFsAsync, read_json_via};
 
 use super::{ReadOnlySegment, ReadOnlyVectorData};
@@ -112,10 +112,12 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     fn read_new_config(&self, fs: &S::Fs) -> OperationResult<SegmentConfig> {
         let segment_path = &self.segment_path;
         if SegmentVersion::load_universal(fs, segment_path)?.is_none() {
-            return Err(OperationError::service_error(format!(
-                "Segment version file not found in segment: {}",
-                segment_path.display(),
-            )));
+            // `FileNotFound`, not a service error, as in `open`: the leader removes a segment by
+            // renaming its directory away, so a missing version file means the segment vanished
+            // mid-reload. The follower resolves that against a re-read manifest.
+            return Err(OperationError::FileNotFound {
+                path: segment_path.join(VERSION_FILE),
+            });
         }
 
         let SegmentState {

@@ -116,10 +116,7 @@ fn test_filtering_context_consistency() {
                 min_should: None,
                 must_not: Some(vec![Condition::Field(FieldCondition::new_range(
                     JsonPath::new("d"),
-                    Range {
-                        lte: Some(1.into()),
-                        ..Default::default()
-                    },
+                    Range::from_bounds_float(..=1.0),
                 ))]),
             },
         );

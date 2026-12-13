@@ -169,8 +169,14 @@ impl ShardHolder {
 
         // Filter out shards that must not be queried while resharding, regardless of how they
         // were selected above
-        if filter_resharding && let Some(state) = self.resharding_state.read().as_ref() {
+        if filter_resharding {
+            let resharding_state = self.resharding_state.read();
             res.retain(|(shard, _)| {
+                let Some(state) = resharding_state.as_ref() else {
+                    // Start resharding registers the new shard before it sets the resharding state
+                    return !shard.shard_is_resharding_target();
+                };
+
                 if state.shard_id != shard.shard_id {
                     return true;
                 }

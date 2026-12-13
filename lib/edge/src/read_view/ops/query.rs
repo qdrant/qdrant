@@ -8,6 +8,7 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::query_context::FormulaContext;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::entry::ReadSegmentEntry;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::{
@@ -16,6 +17,7 @@ use segment::types::{
 };
 use shard::query::mmr::mmr_from_points_with_vector;
 use shard::query::planned_query::*;
+use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 use shard::query::*;
 use shard::retrieve::record_internal::RecordInternal;
@@ -106,10 +108,17 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             merge_plan,
             with_payload,
             with_vector,
+            with_prefetch_scores,
         } = root_plan;
 
-        let mut results =
-            self.recurse_prefetch(merge_plan, search_results, scroll_results, text_results, 0)?;
+        let mut results = self.recurse_prefetch(
+            merge_plan,
+            search_results,
+            scroll_results,
+            text_results,
+            0,
+            with_prefetch_scores,
+        )?;
         results.drain(..offset.min(results.len()));
 
         let [result] = self
@@ -131,6 +140,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         scroll_results: &mut Vec<Vec<ScoredPoint>>,
         text_results: &mut Vec<Vec<ScoredPoint>>,
         depth: usize,
+        with_prefetch_scores: WithPrefetchScores,
     ) -> OperationResult<Vec<ScoredPoint>> {
         self.check_stopped()?;
         let MergePlan {
@@ -140,6 +150,15 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 
         let max_len = merge_plan_sources.len();
         let mut sources = Vec::with_capacity(max_len);
+
+        let sources_score: Vec<SourceScore> = if with_prefetch_scores.is_enabled() {
+            merge_plan_sources
+                .iter()
+                .map(Source::source_score)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // We need to preserve the order of the sources for some fusion strategies
         for source in merge_plan_sources {
@@ -162,6 +181,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                         scroll_results,
                         text_results,
                         depth + 1,
+                        with_prefetch_scores.clone(),
                     )?;
 
                     sources.push(merged);
@@ -175,14 +195,29 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 collection_level,
             } = rescore_stages;
 
+            // Record the results of the points in each source before the first stage
+            // rescores them. A collection-level stage after a shard-level one (root MMR)
+            // rescores a single list that already carries the results.
+            let mut prefetch_results = with_prefetch_scores
+                .is_enabled()
+                .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
+
             let shard_stage_result = if let Some(rescore_params) = shard_level {
-                vec![self.rescore(sources, rescore_params)?]
+                let mut rescored = self.rescore(sources, rescore_params)?;
+                if let Some(prefetch_results) = prefetch_results.take() {
+                    prefetch_results.attach(&mut rescored);
+                }
+                vec![rescored]
             } else {
                 sources
             };
 
             let collection_result = if let Some(rescore_params) = collection_level {
-                self.rescore(shard_stage_result, rescore_params)?
+                let mut rescored = self.rescore(shard_stage_result, rescore_params)?;
+                if let Some(prefetch_results) = prefetch_results.take() {
+                    prefetch_results.attach(&mut rescored);
+                }
+                rescored
             } else {
                 // Only one shard result is expected at this point.
                 shard_stage_result.into_iter().next().unwrap_or_default()
@@ -311,7 +346,14 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                     .map(|w| w.iter().map(|f| f.into_inner()).collect::<Vec<_>>());
                 rrf_scoring(sources, k, weights_slice.as_deref())?
             }
-            FusionInternal::Dbsf => score_fusion(sources, ScoreFusion::dbsf()),
+            FusionInternal::Dbsf { ref weights } => {
+                let weights = weights
+                    .iter()
+                    .flatten()
+                    .map(|w| w.into_inner())
+                    .collect::<Vec<_>>();
+                score_fusion(sources, ScoreFusion::dbsf_weighted(weights))
+            }
         };
 
         let top_fused: Vec<_> = if let Some(score_threshold) = score_threshold {
@@ -526,7 +568,7 @@ fn filter_by_point_ids(points: &[Vec<ScoredPoint>]) -> Filter {
 #[cfg(test)]
 mod tests {
     use segment::data_types::vectors::{NamedQuery, VectorInternal};
-    use segment::types::{Condition, WithPayloadInterface};
+    use segment::types::{Condition, SearchParams, WithPayloadInterface};
     use shard::query::query_enum::QueryEnum;
 
     use super::*;
@@ -608,6 +650,88 @@ mod tests {
             .collect();
 
         assert_eq!(ids, vec![2.into()]);
+    }
+
+    fn max_sparse_dims_params(max_sparse_dims: usize) -> SearchParams {
+        SearchParams {
+            max_sparse_dims: Some(max_sparse_dims),
+            ..Default::default()
+        }
+    }
+
+    /// `max_sparse_dims = 0` must be rejected at the top level and inside a prefetch, as the server does.
+    #[test]
+    fn query_rejects_zero_max_sparse_dims() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = shard_with_points(&dir, 4);
+
+        let top_level = QueryRequestBuilder::new(2)
+            .query(nearest_query(1.0))
+            .params(max_sparse_dims_params(0))
+            .build();
+        let prefetch = QueryRequestBuilder::new(2)
+            .query(nearest_query(1.0))
+            .prefetches(vec![
+                PrefetchBuilder::new(2)
+                    .query(nearest_query(1.0))
+                    .params(max_sparse_dims_params(0))
+                    .build(),
+            ])
+            .build();
+
+        for request in [top_level, prefetch] {
+            let error = shard.query(request).unwrap_err();
+            assert!(error.to_string().contains("max_sparse_dims"), "{error}");
+        }
+
+        // A valid cut passes validation: it is a no-op on a dense query.
+        let valid = QueryRequestBuilder::new(2)
+            .query(nearest_query(1.0))
+            .params(max_sparse_dims_params(1))
+            .build();
+        shard.query(valid).unwrap();
+    }
+
+    /// `exact` together with `max_sparse_dims` must be rejected at the top level and inside a
+    /// prefetch, as the server does.
+    #[test]
+    fn query_rejects_exact_with_max_sparse_dims() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = shard_with_points(&dir, 4);
+
+        let conflicting = || SearchParams {
+            exact: true,
+            max_sparse_dims: Some(1),
+            ..Default::default()
+        };
+        let top_level = QueryRequestBuilder::new(2)
+            .query(nearest_query(1.0))
+            .params(conflicting())
+            .build();
+        let prefetch = QueryRequestBuilder::new(2)
+            .query(nearest_query(1.0))
+            .prefetches(vec![
+                PrefetchBuilder::new(2)
+                    .query(nearest_query(1.0))
+                    .params(conflicting())
+                    .build(),
+            ])
+            .build();
+
+        for request in [top_level, prefetch] {
+            let error = shard.query(request).unwrap_err();
+            assert!(error.to_string().contains("max_sparse_dims"), "{error}");
+        }
+
+        // `exact` alone stays valid.
+        let exact_only = QueryRequestBuilder::new(2)
+            .query(nearest_query(1.0))
+            .params(SearchParams {
+                exact: true,
+                ..Default::default()
+            })
+            .build();
+        shard.query(exact_only).unwrap();
     }
 
     #[test]

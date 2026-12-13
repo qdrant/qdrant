@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicBool;
 
 use common::bitvec::{BitSlice, BitSliceExt as _};
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
+use common::generic_consts::Random;
 use common::types::{PointOffsetType, ScoreType};
 use sparse::common::sparse_vector::SparseVector;
 
@@ -14,6 +15,7 @@ use super::query_scorer::sparse_custom_query_scorer::SparseCustomQueryScorer;
 use super::query_scorer::{QueryScorerBytes, QueryScorerBytesImpl};
 use super::{
     DenseVectorStorageRead, MultiVectorStorageRead, SparseVectorStorageRead, VectorStorageEnum,
+    VectorStorageRead,
 };
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::primitive::PrimitiveVectorElement;
@@ -36,7 +38,20 @@ use crate::vector_storage::sparse::volatile_sparse_vector_storage::VolatileSpars
 use crate::vector_storage::{TurboMultiScoring, TurboScoring};
 
 pub trait RawScorer {
+    /// Scores `points` through the scorer's regular batch path (for dense vectors: one stored
+    /// vector after the other). Plain search (full scan, exact search, filtered plain search) and
+    /// rescoring use it, except for filtered chunks whose vectors lie far apart.
     fn score_points(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()>;
+
+    /// [`Self::score_points`] for scattered reads: the neighbors of a graph node, in HNSW search
+    /// (also filtered and ACORN search) and while building or healing a graph, and filtered
+    /// plain-search chunks whose vectors mostly lie a page or more apart. A scorer may score
+    /// several vectors together, so their memory reads overlap. The scores are the same.
+    fn score_points_scattered(
         &self,
         points: &[PointOffsetType],
         scores: &mut [ScoreType],
@@ -137,19 +152,166 @@ pub fn new_raw_scorer<'a>(
 /// ([`VectorStorageReadEnum`](crate::vector_storage::read_only::VectorStorageReadEnum))
 /// backends.
 pub trait RawScorerBuilder {
+    /// Whether [`RawScorer::score_points_scattered`] reads several stored vectors of this
+    /// storage at once, which its blocked kernels need, or one at a time.
+    fn dense_chunk_reads(&self) -> DenseChunkReads;
+
     fn build_raw_scorer<'a>(
         &'a self,
         query: QueryVector,
     ) -> OperationResult<Box<dyn RawScorer + 'a>>;
+
+    /// Scorer of the stored vector of `point_id` against the others, as
+    /// [`RawScorer::score_internal`] scores two stored vectors, for building an index. The Turbo
+    /// datatypes score their codes symmetrically; the others score a copy of the vector as a
+    /// query.
+    fn build_raw_internal_scorer<'a>(
+        &'a self,
+        point_id: PointOffsetType,
+    ) -> OperationResult<Box<dyn RawScorer + 'a>>;
+}
+
+/// How a storage hands stored vectors to [`RawScorer::score_points_scattered`].
+#[derive(Clone, Copy, Debug)]
+pub enum DenseChunkReads {
+    /// Several vectors at once, so the blocked kernels can score them together.
+    Chunks,
+    /// One vector at a time: the scattered path scores them one by one, and costs a little more
+    /// per vector than [`RawScorer::score_points`].
+    OneAtATime,
 }
 
 impl RawScorerBuilder for VectorStorageEnum {
+    fn dense_chunk_reads(&self) -> DenseChunkReads {
+        match self {
+            VectorStorageEnum::DenseMemmap(s) => s.chunk_reads(),
+            VectorStorageEnum::DenseMemmapByte(s) => s.chunk_reads(),
+            VectorStorageEnum::DenseMemmapHalf(s) => s.chunk_reads(),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUring(s) => s.chunk_reads(),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUringByte(s) => s.chunk_reads(),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUringHalf(s) => s.chunk_reads(),
+            VectorStorageEnum::DenseVolatile(_) => DenseChunkReads::OneAtATime,
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileByte(_) => DenseChunkReads::OneAtATime,
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileHalf(_) => DenseChunkReads::OneAtATime,
+            VectorStorageEnum::DenseGraphInline(_)
+            | VectorStorageEnum::DenseGraphInlineByte(_)
+            | VectorStorageEnum::DenseGraphInlineHalf(_)
+            | VectorStorageEnum::DenseAppendableMemmap(_)
+            | VectorStorageEnum::DenseAppendableMemmapByte(_)
+            | VectorStorageEnum::DenseAppendableMemmapHalf(_)
+            | VectorStorageEnum::DenseTurboMemmap(_)
+            | VectorStorageEnum::DenseTurboGraphInline(_)
+            | VectorStorageEnum::DenseTurboAppendableMemmap(_)
+            | VectorStorageEnum::SparseVolatile(_)
+            | VectorStorageEnum::SparseMmap(_)
+            | VectorStorageEnum::MultiDenseVolatile(_)
+            | VectorStorageEnum::MultiDenseAppendableMemmap(_)
+            | VectorStorageEnum::MultiDenseAppendableMemmapByte(_)
+            | VectorStorageEnum::MultiDenseAppendableMemmapHalf(_)
+            | VectorStorageEnum::MultiDenseTurbo(_)
+            | VectorStorageEnum::EmptyDense(_)
+            | VectorStorageEnum::EmptySparse(_) => DenseChunkReads::OneAtATime,
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseTurboUring(_) => DenseChunkReads::OneAtATime,
+            #[cfg(test)]
+            VectorStorageEnum::MultiDenseVolatileByte(_) => DenseChunkReads::OneAtATime,
+            #[cfg(test)]
+            VectorStorageEnum::MultiDenseVolatileHalf(_) => DenseChunkReads::OneAtATime,
+        }
+    }
+
     fn build_raw_scorer<'a>(
         &'a self,
         query: QueryVector,
     ) -> OperationResult<Box<dyn RawScorer + 'a>> {
         new_raw_scorer(query, self)
     }
+
+    fn build_raw_internal_scorer<'a>(
+        &'a self,
+        point_id: PointOffsetType,
+    ) -> OperationResult<Box<dyn RawScorer + 'a>> {
+        match self {
+            VectorStorageEnum::DenseTurboMemmap(vs) => {
+                raw_turbo_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseTurboGraphInline(vs) => {
+                raw_turbo_internal_scorer(point_id, vs.as_ref())
+            }
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseTurboUring(vs) => {
+                raw_turbo_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseTurboAppendableMemmap(vs) => {
+                raw_turbo_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::MultiDenseTurbo(vs) => {
+                raw_turbo_multi_internal_scorer(point_id, vs.as_ref())
+            }
+            VectorStorageEnum::DenseVolatile(_)
+            | VectorStorageEnum::DenseMemmap(_)
+            | VectorStorageEnum::DenseMemmapByte(_)
+            | VectorStorageEnum::DenseMemmapHalf(_)
+            | VectorStorageEnum::DenseGraphInline(_)
+            | VectorStorageEnum::DenseGraphInlineByte(_)
+            | VectorStorageEnum::DenseGraphInlineHalf(_)
+            | VectorStorageEnum::DenseAppendableMemmap(_)
+            | VectorStorageEnum::DenseAppendableMemmapByte(_)
+            | VectorStorageEnum::DenseAppendableMemmapHalf(_)
+            | VectorStorageEnum::SparseVolatile(_)
+            | VectorStorageEnum::SparseMmap(_)
+            | VectorStorageEnum::MultiDenseVolatile(_)
+            | VectorStorageEnum::MultiDenseAppendableMemmap(_)
+            | VectorStorageEnum::MultiDenseAppendableMemmapByte(_)
+            | VectorStorageEnum::MultiDenseAppendableMemmapHalf(_)
+            | VectorStorageEnum::EmptyDense(_)
+            | VectorStorageEnum::EmptySparse(_) => raw_copy_internal_scorer(point_id, self),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUring(_)
+            | VectorStorageEnum::DenseUringByte(_)
+            | VectorStorageEnum::DenseUringHalf(_) => raw_copy_internal_scorer(point_id, self),
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileByte(_)
+            | VectorStorageEnum::DenseVolatileHalf(_)
+            | VectorStorageEnum::MultiDenseVolatileByte(_)
+            | VectorStorageEnum::MultiDenseVolatileHalf(_) => {
+                raw_copy_internal_scorer(point_id, self)
+            }
+        }
+    }
+}
+
+/// [`RawScorerBuilder::build_raw_internal_scorer`] from a copy of the stored vector as a query.
+pub(crate) fn raw_copy_internal_scorer<'a, V>(
+    point_id: PointOffsetType,
+    vector_storage: &'a V,
+) -> OperationResult<Box<dyn RawScorer + 'a>>
+where
+    V: VectorStorageRead + RawScorerBuilder,
+{
+    let query = vector_storage.get_vector::<Random>(point_id);
+    vector_storage.build_raw_scorer(QueryVector::from(query.as_vec_ref()))
+}
+
+/// [`RawScorerBuilder::build_raw_internal_scorer`] of a dense Turbo datatype storage.
+pub(crate) fn raw_turbo_internal_scorer<'a, TStorage: TurboScoring>(
+    point_id: PointOffsetType,
+    vector_storage: &'a TStorage,
+) -> OperationResult<Box<dyn RawScorer + 'a>> {
+    raw_scorer_from_query_scorer(TurboQueryScorer::stored(point_id, vector_storage))
+}
+
+/// [`RawScorerBuilder::build_raw_internal_scorer`] of a multivector Turbo datatype storage.
+pub(crate) fn raw_turbo_multi_internal_scorer<'a, TStorage: TurboMultiScoring>(
+    point_id: PointOffsetType,
+    vector_storage: &'a TStorage,
+) -> OperationResult<Box<dyn RawScorer + 'a>> {
+    raw_scorer_from_query_scorer(TurboMultiQueryScorer::stored(point_id, vector_storage))
 }
 
 pub static DEFAULT_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -499,6 +661,15 @@ impl<TQueryScorer: QueryScorer> RawScorer for RawScorerImpl<TQueryScorer> {
         self.query_scorer.score_stored_batch(points, scores)
     }
 
+    fn score_points_scattered(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        assert_eq!(points.len(), scores.len());
+        self.query_scorer.score_stored_scattered(points, scores)
+    }
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
         self.query_scorer.score_internal(point_a, point_b)
     }
@@ -509,6 +680,7 @@ impl<TQueryScorer: QueryScorer> RawScorer for RawScorerImpl<TQueryScorer> {
 }
 
 /// A [`ConditionChecker`] matching points that not deleted.
+#[derive(Clone, Copy)]
 pub struct NotDeletedChecker<'a> {
     /// [`BitSlice`] defining flags for deleted points (and thus their vectors).
     ///

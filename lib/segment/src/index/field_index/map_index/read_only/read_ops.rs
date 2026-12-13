@@ -93,7 +93,7 @@ where
         }
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         match self {
             ReadOnlyMapIndex::Appendable(index) => index.get_count_for_value(value),
             ReadOnlyMapIndex::Immutable(index) => index.get_count_for_value(value),
@@ -101,7 +101,19 @@ where
         }
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyMapIndex::Appendable(index) => index.count_for_values_batch(values, f),
+            ReadOnlyMapIndex::Immutable(index) => index.count_for_values_batch(values, f),
+            ReadOnlyMapIndex::OnDisk(index) => index.count_for_values_batch(values, f),
+        }
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         match self {
             ReadOnlyMapIndex::Appendable(index) => index.get_iterator(value),
             ReadOnlyMapIndex::Immutable(index) => index.get_iterator(value),
@@ -159,7 +171,6 @@ where
         }
     }
 
-    // Dispatch instead of using default impl, for on-disk impl to use batched reads
     fn iter_for_values<V: Borrow<N> + 'a>(
         &'a self,
         values: impl Iterator<Item = V> + 'a,

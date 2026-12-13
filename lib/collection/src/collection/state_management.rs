@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 
 use ahash::AHashMap;
 use common::ambient::AmbientFutureExt;
@@ -50,11 +51,18 @@ impl Collection {
 
         // Apply config first — this updates the collection-level vector definitions
         let new_config = config.clone();
+
+        // A higher shard_number is persisted in `apply_shard_info`, once the new shards exist
+        let target_shard_number = config.params.shard_number;
+        let mut config = config;
+        config.params.shard_number = old_collection_config.shard_number.min(target_shard_number);
+
         self.apply_config(config).await?;
         self.apply_shard_transfers(transfers, this_peer_id, abort_transfer)
             .await?;
         self.apply_reshard_state(resharding).await?;
-        self.apply_shard_info(shards, shards_key_mapping).await?;
+        self.apply_shard_info(shards, shards_key_mapping, target_shard_number)
+            .await?;
         self.apply_payload_index_schema(payload_index_schema)
             .await?;
         // Reconcile named vectors at the segment level to match the new config.
@@ -253,6 +261,7 @@ impl Collection {
         &self,
         shards: AHashMap<ShardId, ShardInfo>,
         shards_key_mapping: ShardKeyMapping,
+        shard_number: NonZeroU32,
     ) -> CollectionResult<()> {
         let mut extra_shards: AHashMap<ShardId, ShardReplicaSet> = AHashMap::new();
 
@@ -286,6 +295,15 @@ impl Collection {
                     extra_shards.insert(shard_id, replica_set);
                 }
             }
+        }
+
+        // Persist shard_number before registering new shards, so no shard takes writes
+        // while config.json does not list it
+        if let Err(err) = self.set_shard_number(shard_number).await {
+            for replica_set in extra_shards.into_values() {
+                replica_set.stop_gracefully().await;
+            }
+            return Err(err);
         }
 
         // On the second step, we register missing shards and remove extra shards

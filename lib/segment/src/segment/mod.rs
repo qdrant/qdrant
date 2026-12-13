@@ -2,6 +2,7 @@ mod entry;
 pub mod memory;
 mod search;
 mod segment_ops;
+mod snapshot_validation;
 pub mod vector_data_read;
 mod vector_name_ops;
 mod version_tracker;

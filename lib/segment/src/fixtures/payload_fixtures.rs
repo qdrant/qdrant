@@ -3,7 +3,6 @@ use std::ops::{Range, RangeInclusive};
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
 use itertools::Itertools;
-use ordered_float::OrderedFloat;
 use rand::distr::{Alphanumeric, SampleString};
 use rand::seq::IndexedRandom;
 use rand::{Rng, RngExt};
@@ -169,21 +168,11 @@ pub fn random_uncommon_condition<R: Rng + ?Sized>(rnd_gen: &mut R) -> Condition 
     match switch {
         0 => Condition::Field(FieldCondition::new_values_count(
             STR_KEY.parse().unwrap(),
-            ValuesCount {
-                lt: None,
-                gt: None,
-                gte: Some(3),
-                lte: None,
-            },
+            ValuesCount::from_bounds(3..),
         )),
         1 => Condition::Field(FieldCondition::new_values_count(
             STR_KEY.parse().unwrap(),
-            ValuesCount {
-                lt: None,
-                gt: None,
-                gte: None,
-                lte: Some(2),
-            },
+            ValuesCount::from_bounds(..=2),
         )),
         2 => Condition::HasId(HasIdCondition {
             has_id: (0..rnd_gen.random_range(10..50))
@@ -217,12 +206,9 @@ pub fn random_simple_condition<R: Rng + ?Sized>(rnd_gen: &mut R) -> Condition {
     } else {
         Condition::Field(FieldCondition::new_range(
             INT_KEY.parse().unwrap(),
-            RangeCondition {
-                lt: None,
-                gt: None,
-                gte: Some(OrderedFloat(rnd_gen.random_range(INT_RANGE) as f64)),
-                lte: Some(OrderedFloat(rnd_gen.random_range(INT_RANGE) as f64)),
-            },
+            RangeCondition::from_bounds_float(
+                rnd_gen.random_range(INT_RANGE) as f64..=rnd_gen.random_range(INT_RANGE) as f64,
+            ),
         ))
     }
 }

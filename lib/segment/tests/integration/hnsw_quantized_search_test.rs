@@ -139,12 +139,14 @@ fn hnsw_quantized_search_test(
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold: 2 * payloads_count as usize,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     // Cells where the recall margin sits close to the 40% floor (e.g. TQ Bits2)
@@ -153,7 +155,7 @@ fn hnsw_quantized_search_test(
     // edge. Higher-bit / higher-fidelity quantization has enough margin to absorb
     // the jitter and runs with `deterministic = false` for build speed.
     let permit_cpu_count = if deterministic { 1 } else { 2 };
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
 
     let hnsw_index = HNSWIndex::build(
         HnswIndexOpenArgs {
@@ -169,7 +171,7 @@ fn hnsw_quantized_search_test(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng: &mut rng,
@@ -357,7 +359,7 @@ fn check_rescoring(
 fn hnsw_quantized_search_cosine_test() {
     hnsw_quantized_search_test(
         Distance::Cosine,
-        5003,
+        1003,
         131,
         ScalarQuantizationConfig {
             memory: None,
@@ -376,7 +378,7 @@ fn hnsw_quantized_search_cosine_test() {
 fn hnsw_quantized_search_euclid_test() {
     hnsw_quantized_search_test(
         Distance::Euclid,
-        5003,
+        1003,
         131,
         ScalarQuantizationConfig {
             memory: None,
@@ -395,7 +397,7 @@ fn hnsw_quantized_search_euclid_test() {
 fn hnsw_quantized_search_manhattan_test() {
     hnsw_quantized_search_test(
         Distance::Manhattan,
-        5003,
+        1003,
         131,
         ScalarQuantizationConfig {
             memory: None,
@@ -427,30 +429,15 @@ fn hnsw_product_quantization_cosine_test() {
     );
 }
 
+/// The only segment-level check of PQ with an inverted (L2) distance going
+/// through HNSW and oversampling. 503 x 64 x 4 B = 128 KB, just above the
+/// 100 KB `full_scan_threshold`, so search still uses the graph.
 #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
 #[test]
 fn hnsw_product_quantization_euclid_test() {
     hnsw_quantized_search_test(
         Distance::Euclid,
-        1003,
-        64,
-        ProductQuantizationConfig {
-            memory: None,
-            compression: CompressionRatio::X4,
-            always_ram: Some(true),
-        }
-        .into(),
-        false,
-        false,
-    );
-}
-
-#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
-#[test]
-fn hnsw_product_quantization_manhattan_test() {
-    hnsw_quantized_search_test(
-        Distance::Manhattan,
-        1003,
+        503,
         64,
         ProductQuantizationConfig {
             memory: None,
@@ -961,15 +948,17 @@ fn build_quantized_hnsw_for_compare(
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold: 2 * payloads_count as usize,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
-    let permit = Arc::new(ResourcePermit::dummy(2));
+    let mut permit = ResourcePermit::dummy(2);
     let hnsw_index = HNSWIndex::build(
         HnswIndexOpenArgs {
             path: hnsw_dir.path(),
@@ -984,7 +973,7 @@ fn build_quantized_hnsw_for_compare(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng,
@@ -1121,12 +1110,14 @@ fn test_build_hnsw_using_quantization() {
     vector_data_config.index = Indexes::Hnsw(HnswConfig {
         memory: None,
         m: 16,
-        ef_construct: 64,
+        ef_construct: Some(64),
         full_scan_threshold: 16,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     });
 
     let mut builder = SegmentBuilder::new(

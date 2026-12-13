@@ -542,7 +542,10 @@ pub async fn do_update_collection_cluster(
             let shard_number = create_sharding_key
                 .shards_number
                 .unwrap_or(state.config.params.shard_number)
-                .get() as usize;
+                .get();
+            dispatcher
+                .toc(&auth, &pass)
+                .check_shard_number_limit(shard_number)?;
 
             let default_replication_factor = if create_sharding_key.initial_state.is_some() {
                 // When initial_state is set (e.g. Partial), create a single replica per shard.
@@ -602,7 +605,7 @@ pub async fn do_update_collection_cluster(
             };
 
             let exact_placement =
-                generate_even_placement(peers_pool, shard_number, replication_factor);
+                generate_even_placement(peers_pool, shard_number as usize, replication_factor);
 
             dispatcher
                 .submit_collection_meta_op(
@@ -705,6 +708,14 @@ pub async fn do_update_collection_cluster(
             if !dispatcher.is_resharding_enabled() {
                 return Err(StorageError::bad_request(
                     "resharding is only supported in Qdrant Cloud",
+                ));
+            }
+
+            // Resharding is meant to redistribute data across peers, it makes no sense in a
+            // cluster with a single peer, even if it runs in consensus (distributed) mode
+            if consensus_state.peer_count() <= 1 {
+                return Err(StorageError::bad_request(
+                    "resharding is not supported in a single-node cluster",
                 ));
             }
 

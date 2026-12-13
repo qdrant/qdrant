@@ -250,6 +250,8 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
             )));
         }
 
+        // Restoring a snapshot validates a persisted index that is loaded here, keep the load
+        // conditions in sync with `validate_restored_segment`
         let config =
             SparseIndexConfig::load_universal(fs, &SparseIndexConfig::get_config_path(path))?;
 

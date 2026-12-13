@@ -1,22 +1,27 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::Arc;
 
 use ahash::AHashMap;
 use common::ambient;
 use common::budget::ResourceBudget;
-use segment::types::Distance;
+use segment::types::{Distance, ShardKey};
 use shard::snapshots::snapshot_data::SnapshotData;
 use tempfile::Builder;
 
 use crate::collection::{Collection, RequestShardTransfer};
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{CollectionConfigInternal, CollectionParams, ShardingMethod, WalConfig};
 use crate::operations::shared_storage_config::SharedStorageConfig;
-use crate::operations::types::{NodeType, VectorsConfig};
+use crate::operations::types::{CollectionError, NodeType, VectorsConfig};
 use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::shard_config::{ShardConfig, ShardType};
+use crate::shards::shard_holder::SHARD_KEY_MAPPING_FILE;
+use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
+use crate::shards::shard_path;
 use crate::tests::fixtures::TEST_OPTIMIZERS_CONFIG;
 
 pub fn dummy_on_replica_failure() -> ChangePeerFromState {
@@ -179,4 +184,108 @@ async fn test_snapshot_collection_listener() {
     let _scope = ambient::async_test_guard();
     init_logger();
     _test_snapshot_collection(NodeType::Listener).await;
+}
+
+/// Write an unpacked snapshot with the given shard config, containing only shard 0
+fn unpacked_snapshot_with_shard_zero(
+    shard_number: NonZeroU32,
+    shard_key_mapping: Option<ShardKeyMapping>,
+) -> tempfile::TempDir {
+    let dir = Builder::new().prefix("test_snapshot").tempdir().unwrap();
+
+    let config = CollectionConfigInternal {
+        params: CollectionParams {
+            vectors: VectorsConfig::Single(VectorParamsBuilder::new(4, Distance::Dot).build()),
+            shard_number,
+            sharding_method: shard_key_mapping.as_ref().map(|_| ShardingMethod::Custom),
+            ..CollectionParams::empty()
+        },
+        optimizer_config: TEST_OPTIMIZERS_CONFIG.clone(),
+        wal_config: WalConfig::default(),
+        hnsw_config: Default::default(),
+        quantization_config: Default::default(),
+        strict_mode_config: Default::default(),
+        uuid: None,
+        metadata: None,
+        created_at: None,
+    };
+    config.save(dir.path()).unwrap();
+
+    if let Some(shard_key_mapping) = shard_key_mapping {
+        common::fs::atomic_save_json(&dir.path().join(SHARD_KEY_MAPPING_FILE), &shard_key_mapping)
+            .unwrap();
+    }
+
+    // A temporary shard needs no data to restore
+    let shard_dir = shard_path(dir.path(), 0);
+    fs_err::create_dir_all(&shard_dir).unwrap();
+    ShardConfig {
+        r#type: ShardType::Temporary,
+    }
+    .save(&shard_dir)
+    .unwrap();
+
+    dir
+}
+
+/// Shard initializing flags left in a restore target directory
+fn initializing_flags(dir: &Path) -> Vec<String> {
+    fs_err::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".initializing"))
+        .collect()
+}
+
+/// The shard list of a snapshot comes from the archive and can be much longer than the shards it
+/// contains. Restoring must reject it before doing work per listed shard, such as creating flags.
+#[test]
+fn test_restore_snapshot_rejects_missing_shards() {
+    init_logger();
+
+    let mut custom_mapping = ShardKeyMapping::default();
+    custom_mapping.insert(ShardKey::Number(1), HashSet::from([0, 1]));
+    let cases = [
+        ("auto, 3 shards", NonZeroU32::new(3).unwrap(), None),
+        ("auto, u32::MAX shards", NonZeroU32::MAX, None),
+        (
+            "custom, mapping lists shard 1",
+            NonZeroU32::MIN,
+            Some(custom_mapping),
+        ),
+    ];
+
+    for (name, shard_number, shard_key_mapping) in cases {
+        let snapshot_dir = unpacked_snapshot_with_shard_zero(shard_number, shard_key_mapping);
+        let target_dir = Builder::new().prefix("test_restore").tempdir().unwrap();
+
+        let result = Collection::restore_snapshot(
+            SnapshotData::Unpacked(snapshot_dir),
+            target_dir.path(),
+            0,
+            false,
+        );
+
+        assert!(
+            matches!(result, Err(CollectionError::BadInput { .. })),
+            "{name}: expected bad input, got {result:?}",
+        );
+        assert_eq!(
+            initializing_flags(target_dir.path()),
+            Vec::<String>::new(),
+            "{name}: must not create initializing flags",
+        );
+    }
+
+    // The same snapshot restores fine when the shard list matches its contents
+    let snapshot_dir = unpacked_snapshot_with_shard_zero(NonZeroU32::MIN, None);
+    let target_dir = Builder::new().prefix("test_restore").tempdir().unwrap();
+    Collection::restore_snapshot(
+        SnapshotData::Unpacked(snapshot_dir),
+        target_dir.path(),
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(initializing_flags(target_dir.path()), Vec::<String>::new());
 }

@@ -11,6 +11,7 @@
 //!    one per hash bucket of the residual direction ([`sketches`]). The result doesn't depend on
 //!    the order candidates arrive in.
 //! 4. Final prune ([`prune`]): the HNSW heuristic cuts each reservoir down to the degree limit.
+//!    A [`prune_backend::PruneBackend`], such as a GPU, can take the levels it accepts, in batches.
 //! 5. Fallback links ([`link_empty_lists`]): a point left without links, such as one with a NaN
 //!    in its vector, links the next point of its level that has links.
 //! 6. Backlinks ([`backlinks`]): every point is appended to the lists of its links that have
@@ -23,10 +24,12 @@
 //! assigned. The paper builds one flat graph; the levels are our adaptation.
 //!
 //! This module only computes links. It knows nothing about `HNSWIndex`, the graph builders, or
-//! payload blocks: it takes the points, their levels, the degree limits, a matrix scorer, and the
-//! vector storage with its quantized vectors and deleted points, from which the sketches are
-//! projected and the final prune scores. It returns the links of every point on every level.
-//! Writing them into the graph is up to the caller.
+//! payload blocks: it takes the points, their levels, the degree limits, the deleted points, and
+//! the [`IndexBuildVectors`] with a matrix scorer over them. Those are the quantized vectors where
+//! configured, and then no original vector is read: partitioning and the leaf k-NN score them
+//! with the matrix scorer, the sketches project them, and the final prune scores their pairs. It
+//! returns the links of every point on every level. Writing them into the graph is up to the
+//! caller.
 //!
 //! # Levels
 //!
@@ -63,13 +66,14 @@
 //! Level 0 holds every point and reaches the peak, and the order of the levels hardly matters
 //! for it: each level above has about `1/m` of the points of the one below. From the bottom up,
 //! nothing else is held at the peak; top down, the upper levels' links would be. Per point, at
-//! level 0 with `m = 16` (32 links) and the default parameters:
+//! level 0 with `m = 16` (32 links) and the parameters of the `high` effort (leaf k 4,
+//! reservoir factor 2, fanout `[10, 3]`):
 //!
 //! | Buffer | Bytes per point | When |
 //! |---|---|---|
 //! | Reservoirs of 64 slots | 652 | Leaf k-NN and final prune |
 //! | Leaves, about 30 per point | 120 | Leaf k-NN |
-//! | Partitioning, fanout 10 | about 65 | Partitioning, before the reservoirs |
+//! | Partitioning, fanout `[10, 3]` | about 105 (xhigh's `[15, 3]` holds more) | Partitioning, before the reservoirs |
 //! | Result, before the links | about 50 | Throughout |
 //! | Sketches | 48 | Throughout |
 //! | Fingerprints | 8 | Until the duplicates are found, before partitioning |
@@ -77,7 +81,9 @@
 //! | Backlinks, sorted | 8 per link | Backlinks, after the reservoirs are freed |
 //!
 //! That's a peak of about 0.9 GB at 1M points, during the leaf k-NN of level 0, on top of the
-//! vectors. A reservoir factor of 4 doubles the reservoirs, to about 1.5 GB.
+//! vectors. The reservoir factor of 3 of the `xhigh` effort adds half of the reservoirs, about
+//! 0.3 GB, and its fanout `[15, 3]` puts each point in about 45 leaves. The fanout `[7, 2]` of
+//! the `medium` effort puts it in about 14.
 
 mod backlinks;
 mod duplicates;
@@ -86,14 +92,14 @@ mod leaf;
 mod partition;
 mod progress;
 mod prune;
+pub(super) mod prune_backend;
 mod sketches;
-mod top_k_pool;
+pub(super) mod vectors;
 
 use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use common::bitvec::BitSlice;
 use common::condition_checker::ConditionChecker as _;
 use common::progress_tracker::ProgressTracker;
 use common::types::PointOffsetType;
@@ -104,12 +110,14 @@ use rayon::prelude::*;
 use self::hash_prune::Reservoirs;
 pub(super) use self::partition::PartitionParams;
 use self::progress::{BuildProgress, Phase, Share};
+use self::prune_backend::PruneBackend;
 use self::sketches::Sketches;
+use self::vectors::IndexBuildVectors;
 use super::HnswM;
+use super::graph_algorithm::PipnnSettings;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::vector_storage::NotDeletedChecker;
 use crate::vector_storage::matrix_scorer::MatrixScorer;
-use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
-use crate::vector_storage::{NotDeletedChecker, VectorStorageEnum, VectorStorageRead as _};
 
 /// Parameters of a PiPNN build.
 #[derive(Clone, Debug)]
@@ -131,26 +139,22 @@ pub(super) struct PipnnParams {
     pub seed: u64,
 }
 
-/// Default [`PipnnParams::leaf_k`]. The paper's default is 2, and it finds that "3 or 4 would
-/// also suffice" (appendix A.3).
-const DEFAULT_LEAF_K: usize = 4;
-
-/// Default [`PipnnParams::reservoir_factor`]: reservoirs of twice the degree limit. The paper found
-/// reservoirs of 64 to 192 slots for a degree of 64 about equally good with a final prune
-/// (appendix A.5).
-const DEFAULT_RESERVOIR_FACTOR: usize = 2;
-
 impl PipnnParams {
-    /// Leaf k [`DEFAULT_LEAF_K`], reservoirs of [`DEFAULT_RESERVOIR_FACTOR`] times the degree
-    /// limit, the default partitioning, and `seed`.
+    /// The leaf k, reservoir factor and fanout of `settings`, the rest of the partitioning at
+    /// its defaults, and `seed`.
     ///
     /// Not `Default`: a fixed seed would build the same graph on every build of the same points,
     /// where HNSW draws a new one. So whoever builds the parameters has to pass a seed.
-    pub fn new(seed: u64) -> Self {
+    pub fn new(settings: PipnnSettings, seed: u64) -> Self {
+        let PipnnSettings {
+            leaf_k,
+            reservoir_factor,
+            fanout,
+        } = settings;
         Self {
-            partition: PartitionParams::default(),
-            leaf_k: DEFAULT_LEAF_K,
-            reservoir_factor: DEFAULT_RESERVOIR_FACTOR,
+            partition: PartitionParams::with_fanout(fanout),
+            leaf_k,
+            reservoir_factor,
             seed,
         }
     }
@@ -180,12 +184,13 @@ impl PipnnParams {
 /// point alone on a level has no links there.
 ///
 /// - `points` must be sorted, distinct, and not deleted; `point_level` gives each one's level.
-///   `point_deleted` must have a flag for each of them: as for HNSW, a missing flag counts as
-///   deleted. HNSW takes both for granted, its points come from the id tracker in order; debug
-///   builds check them here, once for all parts.
-/// - `scorer` scores the vectors HNSW would, the quantized ones where configured, and so does
-///   the final prune through `vector_storage` and `quantized_vectors`. The sketches project the
-///   original vectors of `vector_storage`.
+///   `not_deleted` must have a point flag for each of them: as for HNSW, a missing flag counts
+///   as deleted. HNSW takes both for granted, its points come from the id tracker in order;
+///   debug builds check them here, once for all parts.
+/// - `prune_backend`, if given, prunes the levels it takes, in batches; the CPU prunes the rest.
+/// - All vectors come from `source`, the quantized ones where configured, as HNSW scores them:
+///   `scorer` must score them, the sketches project them, and the final prune scores its pairs
+///   with them.
 /// - `None` if those vectors can't be sketched, because they aren't dense, so the caller builds
 ///   with HNSW.
 /// - Runs on the current rayon pool. The links only depend on the input and `params`, not on the
@@ -206,10 +211,10 @@ impl PipnnParams {
 /// in a fixed order, such as the order of `points`.
 #[expect(clippy::too_many_arguments, reason = "the inputs of a graph build")]
 pub(super) fn build_links(
-    vector_storage: &VectorStorageEnum,
-    quantized_vectors: Option<&QuantizedVectors>,
-    point_deleted: &BitSlice,
+    source: IndexBuildVectors<'_>,
+    not_deleted: &NotDeletedChecker<'_>,
     scorer: &MatrixScorer<'_>,
+    prune_backend: Option<&dyn PruneBackend>,
     points: &[PointOffsetType],
     point_level: impl Fn(PointOffsetType) -> usize + Sync,
     hnsw_m: HnswM,
@@ -224,7 +229,7 @@ pub(super) fn build_links(
     debug_assert!(
         points
             .last()
-            .is_none_or(|&last| (last as usize) < point_deleted.len()),
+            .is_none_or(|&last| (last as usize) < not_deleted.point_deleted.len()),
         "PiPNN points need a deleted flag each, a missing one counts as deleted",
     );
     params.validate()?;
@@ -236,8 +241,7 @@ pub(super) fn build_links(
     // sketches and every level draw from different seeds, and a level's seed doesn't depend on
     // how many levels there are
     let mut seeds = StdRng::seed_from_u64(params.seed);
-    let Some((sketches, fingerprints)) =
-        Sketches::new(vector_storage, points, seeds.random(), stopped)?
+    let Some((sketches, fingerprints)) = Sketches::new(source, points, seeds.random(), stopped)?
     else {
         return Ok(None);
     };
@@ -288,10 +292,10 @@ pub(super) fn build_links(
 
     let build = Build {
         scorer,
+        prune_backend,
         sketches: &sketches,
-        vector_storage,
-        quantized_vectors,
-        point_deleted,
+        source,
+        not_deleted,
         params,
         stopped,
     };
@@ -348,13 +352,7 @@ pub(super) fn build_links(
     );
     debug_assert!(progress.is_done(), "PiPNN progress must end at its totals");
     debug_assert_eq!(
-        broken_invariant(
-            &links,
-            points,
-            &point_level,
-            hnsw_m,
-            &vector_storage.not_deleted_checker(point_deleted),
-        ),
+        broken_invariant(&links, points, &point_level, hnsw_m, not_deleted),
         None,
         "PiPNN links break an invariant of the graph",
     );
@@ -501,10 +499,10 @@ fn broken_invariant(
 /// What all levels of one [`build_links`] call share.
 struct Build<'a, 's> {
     scorer: &'a MatrixScorer<'s>,
+    prune_backend: Option<&'a dyn PruneBackend>,
     sketches: &'a Sketches,
-    vector_storage: &'a VectorStorageEnum,
-    quantized_vectors: Option<&'a QuantizedVectors>,
-    point_deleted: &'a BitSlice,
+    source: IndexBuildVectors<'a>,
+    not_deleted: &'a NotDeletedChecker<'a>,
     params: &'a PipnnParams,
     stopped: &'a AtomicBool,
 }
@@ -544,19 +542,19 @@ impl Build<'_, '_> {
             &reservoirs,
             points,
             level_m,
-            self.vector_storage,
-            self.quantized_vectors,
-            self.point_deleted,
+            self.source,
+            self.not_deleted,
+            self.prune_backend,
             self.stopped,
             progress.start(Phase::Prune),
         )?;
         progress.end(Phase::Prune);
         drop(reservoirs);
-        let not_deleted = self.vector_storage.not_deleted_checker(self.point_deleted);
+        let not_deleted = self.not_deleted;
         // Points without candidates of their own get fallback links only, and no backlinks, nor
         // do deleted points, which `points` shouldn't hold
         let has_candidates: Vec<bool> = links.iter().map(|links| !links.is_empty()).collect();
-        let fallbacks = link_empty_lists(&mut links, points, &not_deleted);
+        let fallbacks = link_empty_lists(&mut links, points, not_deleted);
         let prune_time = timer.elapsed();
 
         let timer = Instant::now();
@@ -656,12 +654,13 @@ mod orchestration_tests {
         BinaryQuantization, BinaryQuantizationConfig, BinaryQuantizationEncoding, Distance,
         MultiVectorConfig, QuantizationConfig, ScalarQuantizationConfig,
     };
-    use crate::vector_storage::VectorStorage as _;
     use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
-    use crate::vector_storage::matrix_scorer::new_matrix_scorer;
     use crate::vector_storage::multi_dense::volatile_multi_dense_vector_storage::new_volatile_multi_dense_vector_storage;
-    use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsStorageType;
+    use crate::vector_storage::quantized::quantized_vectors::{
+        QuantizedVectors, QuantizedVectorsStorageType,
+    };
     use crate::vector_storage::sparse::volatile_sparse_vector_storage::new_volatile_sparse_vector_storage;
+    use crate::vector_storage::{VectorStorage as _, VectorStorageEnum, VectorStorageRead as _};
 
     /// Stored vectors, of which every tenth is deleted.
     const POINTS: usize = 2000;
@@ -689,8 +688,20 @@ mod orchestration_tests {
                 fanout: vec![10, 3],
                 max_depth: 16,
             },
-            ..PipnnParams::new(1)
+            ..PipnnParams::new(PipnnSettings::default(), 1)
         }
+    }
+
+    #[test]
+    fn settings_set_the_fanout_of_the_partitioning() {
+        let settings = PipnnSettings {
+            fanout: vec![5],
+            ..PipnnSettings::default()
+        };
+        assert_eq!(PipnnParams::new(settings, 1).partition.fanout, vec![5]);
+        // The defaults are those the partitioning had before the fanout was a setting
+        let default = PipnnParams::new(PipnnSettings::default(), 1);
+        assert_eq!(default.partition.fanout, vec![10, 3]);
     }
 
     struct Fixture {
@@ -737,8 +748,16 @@ mod orchestration_tests {
             }
         }
 
+        fn source(&self) -> IndexBuildVectors<'_> {
+            IndexBuildVectors::new(&self.storage, self.quantized.as_ref())
+        }
+
+        fn not_deleted(&self) -> NotDeletedChecker<'_> {
+            self.storage.not_deleted_checker(&self.deleted)
+        }
+
         fn scorer(&self) -> MatrixScorer<'_> {
-            new_matrix_scorer(&self.storage, self.quantized.as_ref()).unwrap()
+            self.source().matrix_scorer().unwrap()
         }
 
         /// Makes the vectors of `points` NaN in every dimension. Only without quantization,
@@ -773,10 +792,10 @@ mod orchestration_tests {
             progress: &ProgressTracker,
         ) -> OperationResult<Option<Links>> {
             build_links(
-                &self.storage,
-                self.quantized.as_ref(),
-                &self.deleted,
+                self.source(),
+                &self.not_deleted(),
                 &self.scorer(),
+                None,
                 points,
                 |point| levels[point as usize],
                 hnsw_m,
@@ -813,7 +832,7 @@ mod orchestration_tests {
         /// The groups of identical vectors among `points`, which aren't built but chained.
         fn groups(&self, points: &[PointOffsetType]) -> Vec<Vec<PointOffsetType>> {
             let stopped = AtomicBool::new(false);
-            let (sketches, fingerprints) = Sketches::new(&self.storage, points, 0, &stopped)
+            let (sketches, fingerprints) = Sketches::new(self.source(), points, 0, &stopped)
                 .unwrap()
                 .unwrap();
             duplicates::find(points, &sketches, &fingerprints)
@@ -827,7 +846,7 @@ mod orchestration_tests {
 
         /// The sketches of `points`, as [`build_links`] projects them.
         fn sketches(&self, points: &[PointOffsetType]) -> Sketches {
-            let (sketches, _) = Sketches::new(&self.storage, points, 3, &AtomicBool::new(false))
+            let (sketches, _) = Sketches::new(self.source(), points, 3, &AtomicBool::new(false))
                 .unwrap()
                 .unwrap();
             sketches
@@ -840,10 +859,10 @@ mod orchestration_tests {
             let stopped = AtomicBool::new(false);
             f(&Build {
                 scorer: &scorer,
+                prune_backend: None,
                 sketches,
-                vector_storage: &self.storage,
-                quantized_vectors: self.quantized.as_ref(),
-                point_deleted: &self.deleted,
+                source: self.source(),
+                not_deleted: &self.not_deleted(),
                 params: &params,
                 stopped: &stopped,
             })
@@ -1326,10 +1345,10 @@ mod orchestration_tests {
             for points in [&[][..], &[0, 1, 2]] {
                 let (view, progress) = new_progress_tracker();
                 let links = build_links(
-                    storage,
-                    None,
-                    &fixture.deleted,
+                    IndexBuildVectors::Original(storage),
+                    &storage.not_deleted_checker(&fixture.deleted),
                     &fixture.scorer(),
+                    None,
                     points,
                     |point| levels[point as usize],
                     hnsw_m(),
@@ -1364,10 +1383,10 @@ mod orchestration_tests {
         let levels = random_levels(3);
         let stopped = AtomicBool::new(false);
         let result = build_links(
-            &fixture.storage,
-            None,
-            &fixture.deleted,
+            fixture.source(),
+            &fixture.not_deleted(),
             &fixture.scorer(),
+            None,
             &fixture.points,
             |point| {
                 stopped.store(true, Ordering::Relaxed);
@@ -1469,6 +1488,15 @@ mod orchestration_tests {
         check_links(&links, points, &levels, hnsw_m());
     }
 
+    /// Sets its flag when it's dropped, also by a panic.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     /// While a build runs, its total and each phase only rise, under totals that are fixed from
     /// the start, and end at them.
     #[test]
@@ -1491,33 +1519,43 @@ mod orchestration_tests {
             let sample = std::iter::once((tree.done, tree.total)).chain(counts);
             listed.then(|| sample.collect::<Vec<_>>())
         };
-        let samples = std::thread::scope(|scope| {
+        let (samples, observed) = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| {
-                let mut samples = Vec::new();
+                // Only the samples that differ from the one before, so that they are bounded by
+                // the steps of the progress and not by how long the build takes. Counts them all:
+                // the scheduler may let the sampler see no change at all
+                let (mut samples, mut observed) = (Vec::new(), 0usize);
                 while !finished.load(Ordering::Acquire) {
                     if let Some(sample) = sample() {
-                        samples.push(sample);
+                        observed += 1;
+                        if samples.last() != Some(&sample) {
+                            samples.push(sample);
+                        }
                     }
                     std::thread::yield_now();
                 }
-                samples
+                (samples, observed)
             });
             let stopped = AtomicBool::new(false);
-            let links = fixture.build_links(
-                &fixture.points,
-                &levels,
-                hnsw_m(),
-                &params(),
-                &stopped,
-                &progress,
-            );
-            finished.store(true, Ordering::Release);
+            let links = {
+                // Also if the build panics: the scope waits for the sampler, which runs until
+                // the build has finished
+                let _finish = SetOnDrop(&finished);
+                fixture.build_links(
+                    &fixture.points,
+                    &levels,
+                    hnsw_m(),
+                    &params(),
+                    &stopped,
+                    &progress,
+                )
+            };
             links.unwrap().unwrap();
             sampler.join().unwrap()
         });
         let points = points_with_links(&fixture.points, &levels, hnsw_m(), &[]);
         let totals = [build_total(points), points, points, points];
-        assert!(samples.len() > 1, "no samples");
+        assert!(observed > 1, "no samples");
         for (counter, &total) in totals.iter().enumerate() {
             let counts: Vec<_> = samples.iter().map(|sample| sample[counter]).collect();
             assert!(
@@ -1583,15 +1621,18 @@ mod orchestration_tests {
                 }
                 None
             });
-            let result = fixture.build_links(
-                &fixture.points,
-                &levels,
-                hnsw_m(),
-                &params(),
-                &stopped,
-                &progress,
-            );
-            finished.store(true, Ordering::Release);
+            let result = {
+                // Also if the build panics, see `progress_rises_to_its_total`
+                let _finish = SetOnDrop(&finished);
+                fixture.build_links(
+                    &fixture.points,
+                    &levels,
+                    hnsw_m(),
+                    &params(),
+                    &stopped,
+                    &progress,
+                )
+            };
             (result, stopper.join().unwrap())
         });
         let at_stop = at_stop.expect("the build ended before it made progress");

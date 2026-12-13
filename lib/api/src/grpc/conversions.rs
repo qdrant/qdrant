@@ -19,6 +19,7 @@ use segment::data_types::index::{
 };
 use segment::data_types::modifier::Modifier;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedMultiDenseVector, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::data_types::{facets as segment_facets, vectors as segment_vectors};
 use segment::index::query_optimization::rescore_formula::parsed_formula::{
     DatetimeExpression, DecayKind, ParsedExpression, ParsedFormula,
@@ -32,6 +33,12 @@ use sparse::common::sparse_vector::validate_sparse_vector_impl;
 use tonic::Status;
 use uuid::Uuid;
 
+mod graph_indexing;
+
+pub use self::graph_indexing::{
+    convert_indexing_algorithm_from_proto_lossy, convert_indexing_algorithm_to_proto,
+    convert_indexing_effort_from_proto_lossy, convert_indexing_effort_to_proto,
+};
 use super::qdrant::{
     BinaryQuantization, BoolIndexParams, CompressionRatio, DatetimeIndexParams, DatetimeRange,
     Direction, FacetHit, FacetHitInternal, FacetValue, FacetValueInternal, FieldType,
@@ -60,12 +67,14 @@ use crate::grpc::qdrant::{
     IsNullCondition, ListCollectionsResponse, ListShardKeysResponse, Match, MinShould,
     NamedVectors, NestedCondition, PayloadExcludeSelector, PayloadIncludeSelector,
     PayloadIndexParams, PayloadSchemaInfo, PayloadSchemaType, PointId, PointStruct,
-    PointsOperationResponse, PointsOperationResponseInternal, ProductQuantization,
-    QuantizationConfig, QuantizationSearchParams, QuantizationType, RepeatedIntegers,
-    RepeatedStrings, ScalarQuantization, ScoredPoint, SearchParams, ShardKey, ShardKeyDescription,
-    StopwordsSet, StrictModeConfig, TextIndexParams, TextScoringParams, TextScoringType,
-    TokenizerType, UpdateResult, UpdateResultInternal, ValuesCount, VectorsSelector,
-    WithPayloadSelector, WithVectorsSelector, shard_key, with_vectors_selector,
+    PointsOperationResponse, PointsOperationResponseInternal, PrefetchResult,
+    PrefetchResultUnscored, ProductQuantization, QuantizationConfig, QuantizationSearchParams,
+    QuantizationType, RepeatedIntegers, RepeatedStrings, ScalarQuantization, ScoredPoint,
+    SearchParams, ShardKey, ShardKeyDescription, StopwordsSet, StrictModeConfig, TextIndexParams,
+    TextScoringParams, TextScoringType, TokenizerType, UpdateResult, UpdateResultInternal,
+    ValuesCount, VectorsSelector, WithPayloadSelector, WithPrefetchScoresSelector,
+    WithVectorsSelector, prefetch_result, shard_key, with_prefetch_scores_selector,
+    with_vectors_selector,
 };
 use crate::grpc::{
     self, BinaryQuantizationEncoding, BinaryQuantizationQueryEncoding, DecayParamsExpression,
@@ -1107,6 +1116,7 @@ impl TryFrom<SearchParams> for segment::types::SearchParams {
             indexed_only,
             acorn,
             idf,
+            max_sparse_dims,
         } = params;
         Ok(Self {
             hnsw_ef: hnsw_ef.map(|x| x as usize),
@@ -1115,6 +1125,7 @@ impl TryFrom<SearchParams> for segment::types::SearchParams {
             indexed_only: indexed_only.unwrap_or(false),
             acorn: acorn.map(segment::types::AcornSearchParams::from),
             idf: idf.map(segment::types::IdfParams::try_from).transpose()?,
+            max_sparse_dims: max_sparse_dims.map(|a| a as usize),
         })
     }
 }
@@ -1128,6 +1139,7 @@ impl From<segment::types::SearchParams> for SearchParams {
             indexed_only,
             acorn,
             idf,
+            max_sparse_dims,
         } = params;
         Self {
             hnsw_ef: hnsw_ef.map(|x| x as u64),
@@ -1136,6 +1148,7 @@ impl From<segment::types::SearchParams> for SearchParams {
             indexed_only: Some(indexed_only),
             acorn: acorn.map(AcornSearchParams::from),
             idf: idf.map(IdfParams::from),
+            max_sparse_dims: max_sparse_dims.map(|a| a as u64),
         }
     }
 }
@@ -1281,6 +1294,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             shard_key,
             order_value,
             location: _,
+            prefetch,
         } = point;
         Self {
             id: Some(PointId::from(id)),
@@ -1290,8 +1304,88 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::from),
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
+            prefetch: prefetch_results_to_grpc(prefetch),
         }
     }
+}
+
+/// Converts the results of a point in each prefetch to gRPC.
+///
+/// A list element can't be null in gRPC, so a missing result becomes a [`PrefetchResult`]
+/// without a `kind`.
+pub fn prefetch_results_to_grpc(
+    results: Option<segment::types::PrefetchResults>,
+) -> Vec<PrefetchResult> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|result| result.map(PrefetchResult::from).unwrap_or_default())
+        .collect()
+}
+
+/// Converts the results of a point in each prefetch from gRPC.
+///
+/// An empty list means that there are no results. A [`PrefetchResult`] without a `kind` means
+/// that the point did not come out of that prefetch.
+pub fn prefetch_results_from_grpc(
+    results: Vec<PrefetchResult>,
+) -> Option<segment::types::PrefetchResults> {
+    if results.is_empty() {
+        return None;
+    }
+    let results = results
+        .into_iter()
+        .map(|result| {
+            let PrefetchResult { kind, prefetch } = result;
+            let score = match kind? {
+                prefetch_result::Kind::Score(score) => Some(score),
+                prefetch_result::Kind::Unscored(PrefetchResultUnscored {}) => None,
+            };
+            Some(segment::types::PrefetchResult {
+                score,
+                prefetch: prefetch_results_from_grpc(prefetch),
+            })
+        })
+        .collect();
+    Some(results)
+}
+
+/// Kind of a [`PrefetchResult`] of a point that came out of the prefetch.
+fn prefetch_result_kind(score: Option<f32>) -> prefetch_result::Kind {
+    match score {
+        Some(score) => prefetch_result::Kind::Score(score),
+        None => prefetch_result::Kind::Unscored(PrefetchResultUnscored {}),
+    }
+}
+
+impl From<segment::types::PrefetchResult> for PrefetchResult {
+    fn from(result: segment::types::PrefetchResult) -> Self {
+        let segment::types::PrefetchResult { score, prefetch } = result;
+        Self {
+            kind: Some(prefetch_result_kind(score)),
+            prefetch: prefetch_results_to_grpc(prefetch),
+        }
+    }
+}
+
+impl From<rest::PrefetchResult> for PrefetchResult {
+    fn from(result: rest::PrefetchResult) -> Self {
+        let rest::PrefetchResult { score, prefetch } = result;
+        Self {
+            kind: Some(prefetch_result_kind(score)),
+            prefetch: rest_prefetch_results_to_grpc(prefetch),
+        }
+    }
+}
+
+fn rest_prefetch_results_to_grpc(
+    results: Option<Vec<Option<rest::PrefetchResult>>>,
+) -> Vec<PrefetchResult> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|result| result.map(PrefetchResult::from).unwrap_or_default())
+        .collect()
 }
 
 impl TryFrom<rest::ScoredPoint> for ScoredPoint {
@@ -1305,6 +1399,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vector,
             shard_key,
             order_value,
+            prefetch,
         } = point;
         Ok(Self {
             id: Some(PointId::from(id)),
@@ -1314,6 +1409,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::try_from).transpose()?,
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
+            prefetch: rest_prefetch_results_to_grpc(prefetch),
         })
     }
 }
@@ -1375,6 +1471,31 @@ impl From<WithVectorsSelector> for segment::types::WithVector {
             Some(with_vectors_selector::SelectorOptions::Enable(enabled)) => Self::Bool(enabled),
             Some(with_vectors_selector::SelectorOptions::Include(include)) => {
                 Self::Selector(include.names)
+            }
+        }
+    }
+}
+
+impl From<WithPrefetchScores> for WithPrefetchScoresSelector {
+    fn from(with_prefetch_scores: WithPrefetchScores) -> Self {
+        let selector_options = match with_prefetch_scores {
+            WithPrefetchScores::Bool(enabled) => {
+                with_prefetch_scores_selector::SelectorOptions::Enable(enabled)
+            }
+        };
+        Self {
+            selector_options: Some(selector_options),
+        }
+    }
+}
+
+impl From<WithPrefetchScoresSelector> for WithPrefetchScores {
+    fn from(selector: WithPrefetchScoresSelector) -> Self {
+        let WithPrefetchScoresSelector { selector_options } = selector;
+        match selector_options {
+            None => WithPrefetchScores::DISABLED,
+            Some(with_prefetch_scores_selector::SelectorOptions::Enable(enabled)) => {
+                WithPrefetchScores::Bool(enabled)
             }
         }
     }
@@ -2619,16 +2740,20 @@ impl From<HnswConfigDiff> for segment::types::HnswConfig {
             memory,
             payload_m,
             inline_storage,
+            indexing_algorithm,
+            indexing_effort,
         } = hnsw_config;
         Self {
             m: m.unwrap_or_default() as usize,
-            ef_construct: ef_construct.unwrap_or_default() as usize,
+            ef_construct: ef_construct.map(|v| v as usize),
             full_scan_threshold: full_scan_threshold.unwrap_or_default() as usize,
             max_indexing_threads: max_indexing_threads.unwrap_or_default() as usize,
             on_disk,
             memory: convert_memory_from_proto_lossy(memory),
             payload_m: payload_m.map(|x| x as usize),
             inline_storage,
+            indexing_algorithm: convert_indexing_algorithm_from_proto_lossy(indexing_algorithm),
+            indexing_effort: convert_indexing_effort_from_proto_lossy(indexing_effort),
         }
     }
 }
@@ -3650,6 +3775,7 @@ impl From<HardwareUsage> for HardwareData {
             HwMetric::VectorIoWrite => m(vector_io_write),
             HwMetric::RemoteIoCachedRead => m(remote_io_cached_read),
             HwMetric::RemoteIoNonCachedRead => m(remote_io_non_cached_read),
+            HwMetric::RemoteIoRounds => 0,
         })
     }
 }
@@ -3991,6 +4117,62 @@ fn datatype_to_grpc(dt: VectorStorageDatatype) -> grpc::Datatype {
     }
 }
 
+impl From<rest::BatchErrorMode> for crate::grpc::BatchErrorMode {
+    fn from(value: rest::BatchErrorMode) -> Self {
+        match value {
+            rest::BatchErrorMode::FailBatch => crate::grpc::BatchErrorMode::FailBatch,
+            rest::BatchErrorMode::FailQuery => crate::grpc::BatchErrorMode::FailQuery,
+        }
+    }
+}
+
+impl From<crate::grpc::BatchErrorMode> for rest::BatchErrorMode {
+    fn from(value: crate::grpc::BatchErrorMode) -> Self {
+        match value {
+            crate::grpc::BatchErrorMode::FailBatch => rest::BatchErrorMode::FailBatch,
+            crate::grpc::BatchErrorMode::FailQuery => rest::BatchErrorMode::FailQuery,
+        }
+    }
+}
+
+impl TryFrom<i32> for rest::BatchErrorMode {
+    type Error = Status;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        let mode = crate::grpc::BatchErrorMode::try_from(value)
+            .map_err(|_| Status::invalid_argument(format!("Unknown BatchErrorMode: {value}")))?;
+        Ok(Self::from(mode))
+    }
+}
+
+impl From<rest::QueryBatchErrorCode> for crate::grpc::QueryBatchErrorCode {
+    fn from(value: rest::QueryBatchErrorCode) -> Self {
+        match value {
+            rest::QueryBatchErrorCode::PointNotFound => {
+                crate::grpc::QueryBatchErrorCode::PointNotFound
+            }
+            rest::QueryBatchErrorCode::NotFound => crate::grpc::QueryBatchErrorCode::NotFound,
+            rest::QueryBatchErrorCode::BadRequest => crate::grpc::QueryBatchErrorCode::BadRequest,
+            rest::QueryBatchErrorCode::Other => crate::grpc::QueryBatchErrorCode::Other,
+        }
+    }
+}
+
+impl From<rest::QueryBatchError> for crate::grpc::QueryBatchError {
+    fn from(value: rest::QueryBatchError) -> Self {
+        let rest::QueryBatchError {
+            code,
+            message,
+            point_id,
+        } = value;
+        crate::grpc::QueryBatchError {
+            code: i32::from(crate::grpc::QueryBatchErrorCode::from(code)),
+            message,
+            point_id: point_id.map(PointId::from),
+        }
+    }
+}
+
 #[cfg(test)]
 mod text_scoring_tests {
     use segment::data_types::index::{
@@ -4024,5 +4206,70 @@ mod text_scoring_tests {
     fn unknown_text_scoring_type_is_refused() {
         let unknown = TextScoringParams { r#type: 42 };
         assert!(SegmentTextScoringParams::try_from(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prefetch_results_tests {
+    use segment::types::PrefetchResult as SegmentPrefetchResult;
+
+    use super::*;
+
+    fn result(
+        score: Option<f32>,
+        prefetch: Option<segment::types::PrefetchResults>,
+    ) -> SegmentPrefetchResult {
+        SegmentPrefetchResult { score, prefetch }
+    }
+
+    #[test]
+    fn with_prefetch_scores_selector_round_trip() {
+        for enabled in [true, false] {
+            let options = WithPrefetchScores::Bool(enabled);
+            let grpc = WithPrefetchScoresSelector::from(options.clone());
+            assert_eq!(WithPrefetchScores::from(grpc), options);
+        }
+
+        // A selector without options disables prefetch scores
+        let empty = WithPrefetchScoresSelector {
+            selector_options: None,
+        };
+        assert_eq!(
+            WithPrefetchScores::from(empty),
+            WithPrefetchScores::DISABLED
+        );
+    }
+
+    /// Prefetch results cross gRPC between nodes, so they must survive a round trip.
+    #[test]
+    fn prefetch_results_survive_grpc_round_trip() {
+        let results = Some(vec![
+            Some(result(
+                Some(0.55),
+                Some(vec![Some(result(Some(0.88), None))]),
+            )),
+            None,
+            Some(result(Some(11.3), None)),
+            // Unscored prefetch with inner results
+            Some(result(
+                None,
+                Some(vec![None, Some(result(Some(0.1), None))]),
+            )),
+            // Unscored leaf prefetch (order by, sample) must stay distinct from a missing one
+            Some(result(None, None)),
+            // Zero is a valid score
+            Some(result(Some(0.0), None)),
+        ]);
+
+        let grpc = prefetch_results_to_grpc(results.clone());
+        assert_eq!(grpc.len(), 6);
+        // A missing prefetch keeps its position as an empty result
+        assert_eq!(grpc[1], PrefetchResult::default());
+
+        assert_eq!(prefetch_results_from_grpc(grpc), results);
+
+        // No results
+        assert!(prefetch_results_to_grpc(None).is_empty());
+        assert_eq!(prefetch_results_from_grpc(vec![]), None);
     }
 }

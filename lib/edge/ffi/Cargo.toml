@@ -47,7 +47,7 @@ segment = { path = "../../segment", default-features = false }
 shard = { path = "../../shard", default-features = false }
 sparse = { path = "../../sparse" }
 
-uniffi = "0.32"
+uniffi = "0.33"
 thiserror = "2"
 uuid = "1"
 ahash = { workspace = true }
