@@ -19,14 +19,16 @@ use crate::operations::types::{CollectionError, CollectionResult};
 impl SegmentsSearcher {
     /// Rescore results with a formula that can reference payload values.
     ///
-    /// Aggregates rescores from the segments.
+    /// Aggregates rescores from the segments. Each segment reads the prefetch points
+    /// located in it by offset, and leaves those located in another of these segments to
+    /// that one (see [`FormulaContext::located_segments`]).
     pub async fn rescore_with_formula(
         segments: LockedSegmentHolder,
-        arc_ctx: Arc<FormulaContext>,
+        mut ctx: FormulaContext,
         runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
     ) -> CollectionResult<Vec<ScoredPoint>> {
-        let limit = arc_ctx.limit;
+        let limit = ctx.limit;
 
         let mut futures = {
             let segments: Vec<_> = {
@@ -38,6 +40,13 @@ impl SegmentsSearcher {
                     .non_appendable_then_appendable_segments()
                     .collect()
             };
+            ctx.located_segments = Some(
+                segments
+                    .iter()
+                    .map(|segment| segment.get().read().segment_uuid())
+                    .collect(),
+            );
+            let arc_ctx = Arc::new(ctx);
 
             segments
                 .into_iter()

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 #[cfg(feature = "testing")]
 use common::ambient::AmbientContext;
 use common::ambient::Handoff;
@@ -10,6 +10,7 @@ use common::bitvec::BitSlice;
 use common::cow::SimpleCow;
 use common::types::ScoreType;
 use sparse::common::types::{DimId, DimWeight};
+use uuid::Uuid;
 
 use crate::data_types::tiny_map;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
@@ -528,6 +529,11 @@ pub struct FormulaContext {
     pub limit: usize,
     pub score_threshold: Option<ScoreType>,
     pub is_stopped: Arc<AtomicBool>,
+    /// The segments the rescore runs over, when the prefetch points' locations
+    /// ([`ScoredPoint::location`]) can be trusted to name them. A segment then reads a
+    /// point located in it by offset, and leaves a point located in another of these
+    /// to that one. `None`: every segment looks every point up by id.
+    pub located_segments: Option<AHashSet<Uuid>>,
 }
 
 #[cfg(test)]

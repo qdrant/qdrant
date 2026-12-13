@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::types::ScoreType;
@@ -28,13 +27,12 @@ impl LocalShard {
             score_threshold,
             limit,
             is_stopped: stopping_guard.get_is_stopped(),
+            located_segments: None,
         };
-
-        let arc_ctx = Arc::new(ctx);
 
         let future = SegmentsSearcher::rescore_with_formula(
             self.segments.clone(),
-            arc_ctx,
+            ctx,
             &self.search_runtime,
             timeout,
         );

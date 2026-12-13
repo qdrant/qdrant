@@ -383,6 +383,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             limit,
             score_threshold,
             is_stopped: self.is_stopped.clone(),
+            located_segments: None,
         };
 
         let ctx = Arc::new(ctx);

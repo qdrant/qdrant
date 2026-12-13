@@ -396,6 +396,80 @@ async fn test_retrieve_located_equals_retrieve_by_id() {
     assert_eq!(read(&stale, &[unlocated]), by_id);
 }
 
+/// A formula over search results located across both segments rescores each point once,
+/// in the segment that scored it, with the score its prefetch gave it.
+#[tokio::test]
+async fn test_rescore_with_formula_reads_located_points() {
+    use segment::data_types::query_context::FormulaContext;
+    use segment::index::query_optimization::rescore_formula::parsed_formula::{
+        ParsedExpression, ParsedFormula,
+    };
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment_holder = build_test_holder(dir.path());
+
+    let req = CoreSearchRequest {
+        query: vec![1.0, 1.0, 1.0, 1.0].into(),
+        with_payload: None,
+        with_vector: None,
+        filter: None,
+        params: None,
+        limit: 10,
+        score_threshold: None,
+        offset: 0,
+    };
+    let found = SegmentsSearcher::search(
+        segment_holder.clone(),
+        Arc::new(CoreSearchRequestBatch {
+            searches: vec![req],
+        }),
+        &AdaptiveSearchHandle::current_for_tests(),
+        true,
+        QueryContext::new(
+            DEFAULT_INDEXING_THRESHOLD_KB,
+            Handoff::Measured(AmbientContext::new()),
+        ),
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    assert_eq!(found.len(), 10);
+    assert!(found.iter().all(|point| point.location.is_some()));
+
+    let ctx = FormulaContext {
+        formula: ParsedFormula {
+            payload_vars: Default::default(),
+            conditions: Vec::new(),
+            defaults: Default::default(),
+            formula: ParsedExpression::new_score_id(0),
+        },
+        prefetches_results: vec![found.clone()],
+        limit: 10,
+        score_threshold: None,
+        is_stopped: Default::default(),
+        located_segments: None,
+    };
+    let rescored = SegmentsSearcher::rescore_with_formula(
+        segment_holder,
+        ctx,
+        &AdaptiveSearchHandle::current_for_tests(),
+        TEST_TIMEOUT,
+    )
+    .measured(AmbientContext::new())
+    .await
+    .unwrap();
+
+    let key = |points: &[ScoredPoint]| {
+        let mut pairs: Vec<_> = points.iter().map(|p| (p.id, p.score, p.version)).collect();
+        pairs.sort_by_key(|(id, _, _)| *id);
+        pairs
+    };
+    assert_eq!(key(&rescored), key(&found));
+}
+
 #[test]
 fn test_retrieve_timeout() {
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
