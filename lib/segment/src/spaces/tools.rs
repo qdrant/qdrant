@@ -2,6 +2,24 @@ use std::cmp::Reverse;
 
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 
+use crate::data_types::vectors::DenseVector;
+
+/// Normalize a vector using `f64` for the length computation.
+///
+/// Squaring the components of a large `f32` vector can overflow to infinity, which would
+/// otherwise turn the normalized vector into all zeros.
+pub(super) fn normalize_with_f64(mut vector: DenseVector) -> DenseVector {
+    let length = vector
+        .iter()
+        .map(|&x| f64::from(x).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    for x in &mut vector {
+        *x = (f64::from(*x) / length) as f32;
+    }
+    vector
+}
+
 /// Check if the length is zero or normalized enough.
 ///
 /// When checking if normalized, we don't check if it's exactly 1.0 but rather whether it is close
