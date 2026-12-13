@@ -14,10 +14,11 @@ fn segment_manifest() -> SegmentManifest {
 }
 
 fn manifest(generations: ShardGenerations) -> SnapshotManifest {
-    let mut manifest = SnapshotManifest::default();
-    manifest.add(segment_manifest());
-    manifest.set_generations(generations);
-    manifest
+    let segment = segment_manifest();
+    SnapshotManifest::new(
+        generations,
+        HashMap::from([(segment.segment_id.clone(), segment)]),
+    )
 }
 
 fn generations_json() -> serde_json::Value {
@@ -128,6 +129,9 @@ fn test_same_segments_ignores_generations() {
 
 #[test]
 fn test_max_version() {
-    assert_eq!(SnapshotManifest::default().max_version(), 0);
-    assert_eq!(manifest(ShardGenerations::default()).max_version(), 5);
+    assert_eq!(max_version(&HashMap::new()), 0);
+    assert_eq!(
+        max_version(manifest(ShardGenerations::default()).segments()),
+        5
+    );
 }

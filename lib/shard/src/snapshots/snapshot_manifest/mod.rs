@@ -24,7 +24,7 @@ mod tests;
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotManifest {
     /// Visible generations of the shard the manifest was taken from, judged against
-    /// [`Self::max_version`].
+    /// [`max_version`] of its segments.
     ///
     /// Empty for manifests of Edge shards, and manifests loaded from a snapshot.
     #[serde(default, skip_serializing_if = "ShardGenerations::is_empty")]
@@ -33,12 +33,15 @@ pub struct SnapshotManifest {
 }
 
 impl SnapshotManifest {
-    pub fn generations(&self) -> &ShardGenerations {
-        &self.generations
+    pub fn new(generations: ShardGenerations, segments: HashMap<String, SegmentManifest>) -> Self {
+        Self {
+            generations,
+            segments,
+        }
     }
 
-    pub fn set_generations(&mut self, generations: ShardGenerations) {
-        self.generations = generations;
+    pub fn generations(&self) -> &ShardGenerations {
+        &self.generations
     }
 
     /// Segments of the manifest, without generations.
@@ -49,15 +52,6 @@ impl SnapshotManifest {
     /// Whether both manifests have the same segments and file versions, ignoring generations.
     pub fn same_segments(&self, other: &Self) -> bool {
         self.segments == other.segments
-    }
-
-    /// Highest segment version in the manifest, or 0 without segments.
-    pub fn max_version(&self) -> SeqNumberType {
-        self.segments
-            .values()
-            .map(|manifest| manifest.segment_version)
-            .max()
-            .unwrap_or(0)
     }
 
     /// Creates a `SnapshotManifest` by looking at the files of the unpacked snapshot
@@ -185,21 +179,7 @@ impl SnapshotManifest {
     }
 
     pub fn add(&mut self, new_manifest: SegmentManifest) -> bool {
-        let Some(current_manifest) = self.segments.get_mut(&new_manifest.segment_id) else {
-            self.segments
-                .insert(new_manifest.segment_id.clone(), new_manifest);
-
-            return true;
-        };
-
-        debug_assert_eq!(current_manifest.segment_id, new_manifest.segment_id);
-
-        if current_manifest.segment_version < new_manifest.segment_version {
-            *current_manifest = new_manifest;
-            return true;
-        }
-
-        false
+        add_segment(&mut self.segments, new_manifest)
     }
 
     pub fn get(&self, segment_id: &str) -> Option<&SegmentManifest> {
@@ -217,6 +197,37 @@ impl SnapshotManifest {
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
+}
+
+/// Adds `new_manifest` to `segments`, unless they already have the same segment at the same or a
+/// newer version. Returns whether it was added.
+pub fn add_segment(
+    segments: &mut HashMap<String, SegmentManifest>,
+    new_manifest: SegmentManifest,
+) -> bool {
+    let Some(current_manifest) = segments.get_mut(&new_manifest.segment_id) else {
+        segments.insert(new_manifest.segment_id.clone(), new_manifest);
+
+        return true;
+    };
+
+    debug_assert_eq!(current_manifest.segment_id, new_manifest.segment_id);
+
+    if current_manifest.segment_version < new_manifest.segment_version {
+        *current_manifest = new_manifest;
+        return true;
+    }
+
+    false
+}
+
+/// Highest segment version among `segments`, or 0 without segments.
+pub fn max_version(segments: &HashMap<String, SegmentManifest>) -> SeqNumberType {
+    segments
+        .values()
+        .map(|manifest| manifest.segment_version)
+        .max()
+        .unwrap_or(0)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

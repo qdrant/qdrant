@@ -19,7 +19,7 @@ use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use shard::segment_holder::{FlushMode, SegmentHolder};
-use shard::snapshots::snapshot_manifest::SnapshotManifest;
+use shard::snapshots::snapshot_manifest::{self, SnapshotManifest};
 use shard::snapshots::snapshot_utils::SnapshotUtils;
 use shard::wal::SerdeWal;
 use tokio::sync::OwnedMutexGuard;
@@ -36,14 +36,15 @@ impl LocalShard {
             let _runtime = self.search_runtime.tokio_handle().enter();
 
             let segments = self.segments.clone();
-            cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().snapshot_manifest())
+            cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().segment_manifests())
         };
 
-        let mut manifest = task.await??;
+        let segments = task.await??;
         // Judged against the manifest's own versions, so they describe exactly these files
-        let generations = self.generations.visible(manifest.max_version());
-        manifest.set_generations(generations);
-        Ok(manifest)
+        let generations = self
+            .generations
+            .visible(snapshot_manifest::max_version(&segments));
+        Ok(SnapshotManifest::new(generations, segments))
     }
 
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {
