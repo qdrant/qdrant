@@ -1122,8 +1122,17 @@ mod tests {
         assert!(point2_names.contains(&&DENSE_NAME.to_owned()));
     }
 
-    #[test]
-    fn test_retrieve_from_index_avoids_payload_storage_for_keyword_and_int() {
+    fn retrieve_counting_payload_reads(
+        segment: &Segment,
+        point_ids: &[crate::types::PointIdType],
+        with_payload: &WithPayload,
+    ) -> (
+        ahash::AHashMap<
+            crate::types::ExtendedPointId,
+            crate::data_types::segment_record::SegmentRecord,
+        >,
+        usize,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use ahash::AHashMap;
@@ -1132,23 +1141,17 @@ mod tests {
 
         use crate::common::operation_error::OperationResult;
         use crate::data_types::facets::FacetValue;
-        use crate::data_types::index::IntegerIndexParams;
         use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
-        use crate::entry::entry_point::NonAppendableSegmentEntry as _;
-        use crate::index::PayloadIndexRead;
         use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
         use crate::index::field_index::numeric_index::NumericFieldIndexRead;
         use crate::index::field_index::{CardinalityEstimation, FacetIndex, PayloadBlockCondition};
+        use crate::index::query_optimization::filter_io::FilterIo;
         use crate::index::query_optimization::optimized_filter::OptimizedFilter;
         use crate::index::query_optimization::rescore_formula::FormulaScorer;
         use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
-        use crate::json_path::JsonPath;
-        use crate::segment::read_view::SegmentReadView;
+        use crate::index::{FilterCandidates, PayloadIndexRead};
         use crate::telemetry::PayloadIndexTelemetry;
-        use crate::types::{
-            Filter, PayloadContainer, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
-            PayloadSchemaParams, PayloadSchemaType, PayloadSelector, PayloadSelectorInclude,
-        };
+        use crate::types::{Filter, PayloadKeyType, PayloadKeyTypeRef};
 
         struct CountingPayloadIndex<'a, I>(&'a I, &'a AtomicUsize);
 
@@ -1169,6 +1172,14 @@ mod tests {
                 estimation: &CardinalityEstimation,
             ) -> OperationResult<usize> {
                 self.0.materialization_cost(estimation)
+            }
+
+            fn filter_io(
+                &self,
+                filter: &Filter,
+                estimation: &CardinalityEstimation,
+            ) -> Option<FilterIo> {
+                self.0.filter_io(filter, estimation)
             }
 
             fn estimate_nested_cardinality(
@@ -1239,7 +1250,7 @@ mod tests {
                 terms: &[String],
                 context: &TextQueryContext<'_>,
                 params: Bm25Params,
-                accept: &Bm25Accept<'_>,
+                accept: &Bm25Accept<'_, '_>,
                 limit: usize,
             ) -> OperationResult<Vec<ScoredPointOffset>> {
                 self.0
@@ -1272,6 +1283,23 @@ mod tests {
                     is_stopped,
                     deferred_behavior,
                     first,
+                )
+            }
+
+            fn filter_candidates(
+                &self,
+                filter: &Filter,
+                query_cardinality: &CardinalityEstimation,
+                max_points: usize,
+                is_stopped: &AtomicBool,
+                deferred_behavior: DeferredBehavior,
+            ) -> OperationResult<Option<FilterCandidates>> {
+                self.0.filter_candidates(
+                    filter,
+                    query_cardinality,
+                    max_points,
+                    is_stopped,
+                    deferred_behavior,
                 )
             }
 
@@ -1317,6 +1345,44 @@ mod tests {
                 self.0.read_payloads_raw::<P, _>(point_ids, callback)
             }
         }
+
+        let is_stopped = AtomicBool::new(false);
+        let id_tracker = segment.id_tracker.borrow();
+        let payload_index = segment.payload_index.borrow();
+        let payload_storage = segment.payload_storage.borrow();
+        let read_count = AtomicUsize::new(0);
+        let mut records = None;
+
+        payload_index.with_view(|index_view| {
+            let counting_index = CountingPayloadIndex(&index_view, &read_count);
+            let view = SegmentReadView {
+                id_tracker: &*id_tracker,
+                payload_index: &counting_index,
+                payload_storage: &*payload_storage,
+                vector_data: &segment.vector_data,
+                segment_config: &segment.segment_config,
+                appendable_flag: segment.appendable_flag,
+                segment_uuid: segment.segment_uuid(),
+            };
+            records = Some(
+                view.retrieve(
+                    point_ids,
+                    with_payload,
+                    &WithVector::Bool(false),
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap(),
+            );
+        });
+
+        (records.unwrap(), read_count.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn test_retrieve_from_index_avoids_payload_storage_for_keyword_and_int() {
+        use crate::data_types::index::IntegerIndexParams;
+        use crate::types::{PayloadContainer, PayloadSchemaParams};
 
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let (mut segment, _) = build_two_point_segment(dir.path());
@@ -1414,10 +1480,6 @@ mod tests {
             .unwrap();
 
         let is_stopped = AtomicBool::new(false);
-        let id_tracker = segment.id_tracker.borrow();
-        let payload_index = segment.payload_index.borrow();
-        let payload_storage = segment.payload_storage.borrow();
-        let vector_data = &segment.vector_data;
 
         for (field, expect_storage_reads) in [
             ("tag", 0usize),
@@ -1445,35 +1507,14 @@ mod tests {
                 from_index: false,
             };
 
-            let read_count = AtomicUsize::new(0);
-            let mut from_index_records = None;
-
-            payload_index.with_view(|index_view| {
-                let counting_index = CountingPayloadIndex(&index_view, &read_count);
-                let view = SegmentReadView {
-                    id_tracker: &*id_tracker,
-                    payload_index: &counting_index,
-                    payload_storage: &*payload_storage,
-                    vector_data,
-                    segment_config: &segment.segment_config,
-                    appendable_flag: segment.appendable_flag,
-                    segment_uuid: segment.segment_uuid(),
-                };
-                from_index_records = Some(
-                    view.retrieve(
-                        &[1.into(), 2.into()],
-                        &with_payload_index,
-                        &WithVector::Bool(false),
-                        &is_stopped,
-                        DeferredBehavior::VisibleOnly,
-                    )
-                    .unwrap(),
-                );
-            });
+            let (got, read_count) = retrieve_counting_payload_reads(
+                &segment,
+                &[1.into(), 2.into()],
+                &with_payload_index,
+            );
 
             assert_eq!(
-                read_count.load(Ordering::Relaxed),
-                expect_storage_reads,
+                read_count, expect_storage_reads,
                 "unexpected payload storage reads for field {field}"
             );
 
@@ -1486,7 +1527,6 @@ mod tests {
                     DeferredBehavior::VisibleOnly,
                 )
                 .unwrap();
-            let got = from_index_records.unwrap();
             for pid in [1.into(), 2.into()] {
                 let expected_vals: Vec<_> = baseline[&pid]
                     .payload
@@ -1595,8 +1635,10 @@ mod tests {
     #[test]
     fn test_retrieve_from_index_matches_unindexed_payload_shape_and_mixed_facet_fallback() {
         let indexed_dir = Builder::new().prefix("indexed").tempdir().unwrap();
+        let bool_dir = Builder::new().prefix("bool_helper").tempdir().unwrap();
         let unindexed_dir = Builder::new().prefix("unindexed").tempdir().unwrap();
         let (mut indexed_seg, _) = build_two_point_segment(indexed_dir.path());
+        let (mut bool_seg, _) = build_two_point_segment(bool_dir.path());
         let (mut unindexed_seg, _) = build_two_point_segment(unindexed_dir.path());
         let _scope = ambient::test_guard();
 
@@ -1617,7 +1659,11 @@ mod tests {
         )
         .unwrap();
 
-        for (seg, p1, p2) in [(&mut indexed_seg, &p1, &p2), (&mut unindexed_seg, &p1, &p2)] {
+        for (seg, p1, p2) in [
+            (&mut indexed_seg, &p1, &p2),
+            (&mut bool_seg, &p1, &p2),
+            (&mut unindexed_seg, &p1, &p2),
+        ] {
             seg.set_full_payload(200, 1.into(), p1).unwrap();
             seg.set_full_payload(201, 2.into(), p2).unwrap();
         }
@@ -1642,16 +1688,33 @@ mod tests {
                 Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
             )
             .unwrap();
-        indexed_seg
+        bool_seg
             .create_field_index(
                 205,
                 &JsonPath::new("mixed_idx"),
                 Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)),
             )
             .unwrap();
+        let bool_indexes = bool_seg
+            .payload_index
+            .borrow_mut()
+            .field_indexes
+            .remove(&JsonPath::new("mixed_idx"))
+            .unwrap()
+            .into_iter()
+            .filter(|idx| matches!(idx, crate::index::field_index::FieldIndex::BoolIndex(_)));
+        indexed_seg
+            .payload_index
+            .borrow_mut()
+            .field_indexes
+            .get_mut(&JsonPath::new("mixed_idx"))
+            .unwrap()
+            .extend(bool_indexes);
 
         let is_stopped = AtomicBool::new(false);
-        for field in ["tag", "arr", "mixed_idx"] {
+        for (field, expect_storage_reads) in
+            [("tag", 0usize), ("arr", 0usize), ("mixed_idx", 1usize)]
+        {
             let with_payload = WithPayload {
                 enable: true,
                 payload_selector: Some(PayloadSelector::Include(PayloadSelectorInclude::new(
@@ -1659,15 +1722,12 @@ mod tests {
                 ))),
                 from_index: true,
             };
-            let indexed_res = indexed_seg
-                .retrieve(
-                    &[1.into(), 2.into()],
-                    &with_payload,
-                    &WithVector::Bool(false),
-                    &is_stopped,
-                    DeferredBehavior::VisibleOnly,
-                )
-                .unwrap();
+            let (indexed_res, read_count) =
+                retrieve_counting_payload_reads(&indexed_seg, &[1.into(), 2.into()], &with_payload);
+            assert_eq!(
+                read_count, expect_storage_reads,
+                "unexpected payload storage reads for field {field}"
+            );
             let unindexed_res = unindexed_seg
                 .retrieve(
                     &[1.into(), 2.into()],
