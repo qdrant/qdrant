@@ -11,6 +11,7 @@ use shard::search::{
 };
 use shard::search_shared_filter::share_group_filters;
 
+use super::sampled_rescore::{SampledRescore, sampled_rescore};
 use super::sampling::sampling_limit;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -90,19 +91,32 @@ fn execute_batch_search(
     let segment_points = read_segment.available_point_count_without_deferred();
     let segment_config = read_segment.config();
 
-    let top = if use_sampling {
-        let ef_limit = search_params
-            .params
-            .and_then(|p| p.hnsw_ef)
-            .or_else(|| get_hnsw_ef_construct(segment_config, search_params.vector_name));
-        sampling_limit(
-            search_params.top,
-            ef_limit,
-            segment_points,
-            segment_query_context.available_point_count(),
-        )
-    } else {
-        search_params.top
+    let hnsw_ef_construct = get_hnsw_ef_construct(segment_config, search_params.vector_name);
+    let total_points = segment_query_context.available_point_count();
+
+    let sampled_rescore = use_sampling
+        .then(|| {
+            sampled_rescore(
+                search_params,
+                segment_config,
+                hnsw_ef_construct,
+                segment_points,
+                total_points,
+            )
+        })
+        .flatten();
+
+    let (top, params) = match &sampled_rescore {
+        Some(SampledRescore { top, params }) => (*top, Some(params)),
+        None if use_sampling => {
+            let ef_limit = search_params
+                .params
+                .and_then(|p| p.hnsw_ef)
+                .or(hnsw_ef_construct);
+            let top = sampling_limit(search_params.top, ef_limit, segment_points, total_points);
+            (top, search_params.params)
+        }
+        None => (search_params.top, search_params.params),
     };
 
     let vectors_batch = &vectors_batch.iter().collect_vec();
@@ -113,7 +127,7 @@ fn execute_batch_search(
         &search_params.with_vector,
         search_params.filter,
         top,
-        search_params.params,
+        params,
         segment_query_context,
     )?;
 
