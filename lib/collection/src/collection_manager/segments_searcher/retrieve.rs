@@ -7,12 +7,15 @@ use common::ambient::hw;
 use common::types::DeferredBehavior;
 use itertools::Itertools;
 use segment::data_types::segment_record::SegmentRecordRaw;
-use segment::types::{Filter, PointIdType, WithPayload, WithVector};
+use segment::types::{Filter, PointAtOffset, PointIdType, WithPayload, WithVector};
 use shard::common::stopping_guard::StoppingGuard;
 use shard::retrieve::record_internal::RecordInternal;
-use shard::retrieve::retrieve_blocking::{retrieve_blocking, retrieve_raw_blocking};
+use shard::retrieve::retrieve_blocking::{
+    retrieve_blocking, retrieve_located_blocking, retrieve_raw_blocking,
+};
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
 use super::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -50,6 +53,42 @@ impl SegmentsSearcher {
                 retrieve_blocking(
                     segments,
                     &points,
+                    &with_payload,
+                    &with_vector,
+                    timeout,
+                    &is_stopped,
+                    deferred_behavior,
+                )
+            }
+        });
+        Ok(AbortOnDropHandle::new(points).await??)
+    }
+
+    /// [`Self::retrieve`] for search results: a point a search located is read by offset from
+    /// the segment that scored it, the rest by id. See [`retrieve_located_blocking`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retrieve_located(
+        segments: LockedSegmentHolder,
+        located: Vec<(Uuid, PointAtOffset)>,
+        unlocated: Vec<PointIdType>,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        runtime_handle: &AdaptiveSearchHandle,
+        timeout: Duration,
+        deferred_behavior: DeferredBehavior,
+    ) -> CollectionResult<AHashMap<PointIdType, RecordInternal>> {
+        let stopping_guard = StoppingGuard::new();
+        let points = runtime_handle.spawn_blocking({
+            let with_payload = with_payload.clone();
+            let with_vector = with_vector.clone();
+            let is_stopped = stopping_guard.get_is_stopped();
+            let handoff = ambient::current();
+            move || {
+                let _scope = handoff.enter_guard();
+                retrieve_located_blocking(
+                    segments,
+                    &located,
+                    &unlocated,
                     &with_payload,
                     &with_vector,
                     timeout,

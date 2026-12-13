@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::with_prefetch_scores::WithPrefetchScores;
-use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayloadInterface, WithVector};
+use segment::types::{
+    Filter, HasIdCondition, PointAtOffset, ScoredPoint, WithPayloadInterface, WithVector,
+};
 use shard::query::planned_query::RescoreStages;
 use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::text::TextSearchRequestInternal;
@@ -118,19 +120,35 @@ impl LocalShard {
             return Ok(query_response);
         }
 
-        // ids to retrieve (deduplication happens in the searcher)
-        let point_ids: Vec<_> = query_response
-            .iter()
-            .flatten()
-            .map(|scored_point| scored_point.id)
-            .collect();
+        // A point a search of this shard located is read by offset from the segment that
+        // scored it; the rest by id (deduplication happens in the searcher)
+        let mut seen = AHashSet::new();
+        let mut located = Vec::new();
+        let mut unlocated = Vec::new();
+        for point in query_response.iter().flatten() {
+            if !seen.insert(point.id) {
+                continue;
+            }
+            match point.location {
+                Some(location) => located.push((
+                    location.segment,
+                    PointAtOffset {
+                        id: point.id,
+                        offset: location.offset,
+                        version: point.version,
+                    },
+                )),
+                None => unlocated.push(point.id),
+            }
+        }
 
         // Collect retrieved records into a hashmap for fast lookup
         let records_map = tokio::time::timeout(
             timeout,
-            SegmentsSearcher::retrieve(
+            SegmentsSearcher::retrieve_located(
                 self.segments.clone(),
-                &point_ids,
+                located,
+                unlocated,
                 &(&with_payload).into(),
                 &with_vector,
                 &self.search_runtime,

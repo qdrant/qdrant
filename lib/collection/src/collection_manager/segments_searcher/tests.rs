@@ -19,11 +19,12 @@ use segment::index::VectorIndexEnum;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::json_path::JsonPath;
 use segment::types::{
-    Condition, Filter, HasIdCondition, PointIdType, ScoredPoint, WithPayload, WithVector,
+    Condition, Filter, HasIdCondition, PointAtOffset, PointIdType, ScoredPoint, WithPayload,
+    WithVector,
 };
 use shard::common::stopping_guard::StoppingGuard;
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
-use shard::retrieve::retrieve_blocking::retrieve_blocking;
+use shard::retrieve::retrieve_blocking::{retrieve_blocking, retrieve_located_blocking};
 use shard::search::CoreSearchRequestBatch;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tempfile::Builder;
@@ -299,6 +300,100 @@ fn test_retrieve() {
     })
     .unwrap();
     assert_eq!(records.len(), 3);
+}
+
+/// Search results read by the location their search carried equal a read by id, across both
+/// segments. A location gone stale (a wrong version, a segment the holder no longer has) and a
+/// point without one are read by id instead.
+#[tokio::test]
+async fn test_retrieve_located_equals_retrieve_by_id() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment_holder = build_test_holder(dir.path());
+
+    let req = CoreSearchRequest {
+        query: vec![1.0, 1.0, 1.0, 1.0].into(),
+        with_payload: None,
+        with_vector: None,
+        filter: None,
+        params: None,
+        limit: 10,
+        score_threshold: None,
+        offset: 0,
+    };
+    let found = SegmentsSearcher::search(
+        segment_holder.clone(),
+        Arc::new(CoreSearchRequestBatch {
+            searches: vec![req],
+        }),
+        &AdaptiveSearchHandle::current_for_tests(),
+        true,
+        QueryContext::new(
+            DEFAULT_INDEXING_THRESHOLD_KB,
+            Handoff::Measured(AmbientContext::new()),
+        ),
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    assert_eq!(found.len(), 10);
+
+    let located: Vec<_> = found
+        .iter()
+        .map(|point| {
+            let location = point.location.expect("a segment search locates its points");
+            (
+                location.segment,
+                PointAtOffset {
+                    id: point.id,
+                    offset: location.offset,
+                    version: point.version,
+                },
+            )
+        })
+        .collect();
+    let segments: AHashSet<_> = located.iter().map(|(segment, _)| *segment).collect();
+    assert_eq!(segments.len(), 2, "the results span both segments");
+    let ids: Vec<_> = found.iter().map(|point| point.id).collect();
+
+    let read = |located: &[(uuid::Uuid, PointAtOffset)], unlocated: &[PointIdType]| {
+        ambient::test(|| {
+            retrieve_located_blocking(
+                segment_holder.clone(),
+                located,
+                unlocated,
+                &WithPayload::from(true),
+                &true.into(),
+                TEST_TIMEOUT,
+                &AtomicBool::new(false),
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap()
+    };
+    let by_id = ambient::test(|| {
+        retrieve_blocking(
+            segment_holder.clone(),
+            &ids,
+            &WithPayload::from(true),
+            &true.into(),
+            TEST_TIMEOUT,
+            &AtomicBool::new(false),
+            DeferredBehavior::VisibleOnly,
+        )
+    })
+    .unwrap();
+    assert_eq!(by_id.len(), 10);
+    assert_eq!(read(&located, &[]), by_id);
+
+    // A stale version, an unknown segment, and a point without a location.
+    let mut stale = located.clone();
+    stale[0].1.version += 1;
+    stale[1].0 = uuid::Uuid::new_v4();
+    let unlocated = stale.pop().unwrap().1.id;
+    assert_eq!(read(&stale, &[unlocated]), by_id);
 }
 
 #[test]
