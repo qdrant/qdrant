@@ -8,16 +8,16 @@ use common::types::PointOffsetType;
 use common::universal_io::{ReadPipeline, UniversalRead, UserData};
 
 use crate::common::operation_error::OperationResult;
-use crate::index::hnsw_index::graph_links::{EntryRequest, GraphLinksFile};
+use crate::index::hnsw_index::graph_links::{GraphLinksFile, LinksWithVectorsRequest};
 
 /// Callback receiving a parsed entry: user data, base vector (level 0 only),
 /// links, and link vectors.
-pub trait EntryCallback<U, R>:
+pub trait LinksWithVectorsCallback<U, R>:
     FnOnce(U, &[u8], PackedLinksIterator<'_>, std::slice::ChunksExact<'_, u8>) -> OperationResult<R>
 {
 }
 
-impl<U, R, F> EntryCallback<U, R> for F where
+impl<U, R, F> LinksWithVectorsCallback<U, R> for F where
     F: FnOnce(
         U,
         &[u8],
@@ -32,7 +32,7 @@ impl<U, R, F> EntryCallback<U, R> for F where
 /// Waiting blocks the calling thread.
 pub struct LinksStream<'a, S: UniversalRead + 'a, U: UserData> {
     links: &'a GraphLinksFile<S>,
-    pipeline: S::ReadPipeline<'a, (U, EntryRequest)>,
+    pipeline: S::ReadPipeline<'a, (U, LinksWithVectorsRequest)>,
     /// Reads not yet accepted by the pipeline (its queue may be short).
     backlog: VecDeque<(U, PointOffsetType, usize)>,
     in_flight: usize,
@@ -53,7 +53,7 @@ impl<'a, S: UniversalRead + 'a, U: UserData> LinksStream<'a, S, U> {
         while self.pipeline.can_schedule()
             && let Some((user_data, point_id, level)) = self.backlog.pop_front()
         {
-            let request = self.links.entry_request(point_id, level)?;
+            let request = self.links.links_with_vectors_request(point_id, level)?;
             let (range, align) = (request.range.clone(), request.align);
             self.pipeline.schedule::<Random>(
                 (user_data, request),
@@ -86,7 +86,7 @@ impl<'a, S: UniversalRead + 'a, U: UserData> LinksStream<'a, S, U> {
     /// Returns `None` if nothing is in flight.
     pub fn wait_with_vectors<R>(
         &mut self,
-        callback: impl EntryCallback<U, R>,
+        callback: impl LinksWithVectorsCallback<U, R>,
     ) -> OperationResult<Option<R>> {
         self.flush()?;
         let Some(((user_data, request), data)) = self.pipeline.wait()? else {
@@ -94,7 +94,7 @@ impl<'a, S: UniversalRead + 'a, U: UserData> LinksStream<'a, S, U> {
             return Ok(None);
         };
         self.in_flight -= 1;
-        let (base_vector, links, link_vectors) = self.links.parse_entry(&data, &request);
+        let (base_vector, links, link_vectors) = request.parse(&data);
         callback(user_data, base_vector, links, link_vectors).map(Some)
     }
 }
