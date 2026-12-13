@@ -9,7 +9,8 @@ use parking_lot::RwLock;
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::segment_record::SegmentRecordRaw;
 use segment::entry::ReadSegmentEntry;
-use segment::types::{PointIdType, SeqNumberType, WithPayload, WithVector};
+use segment::types::{PointAtOffset, PointIdType, SeqNumberType, WithPayload, WithVector};
+use uuid::Uuid;
 
 use crate::retrieve::record_internal::RecordInternal;
 use crate::segment_holder::SegmentHolder;
@@ -45,6 +46,78 @@ pub fn retrieve_blocking(
         is_stopped,
         deferred_behavior,
     )
+}
+
+/// [`retrieve_blocking`] for points a search of these segments located: each of `located` is
+/// read by offset from the segment whose uuid it carries (see `ScoredPoint::location`), with no
+/// id lookup. The rest, and a located point its segment no longer holds at that offset and
+/// version (deleted, rewritten, moved by an optimization), are read by id from `unlocated`.
+#[allow(clippy::too_many_arguments)]
+pub fn retrieve_located_blocking(
+    segments: LockedSegmentHolder,
+    located: &[(Uuid, PointAtOffset)],
+    unlocated: &[PointIdType],
+    with_payload: &WithPayload,
+    with_vector: &WithVector,
+    timeout: Duration,
+    is_stopped: &AtomicBool,
+    deferred_behavior: DeferredBehavior,
+) -> OperationResult<AHashMap<PointIdType, RecordInternal>> {
+    let segments: Vec<_> = {
+        let Some(holder_guard) = segments.try_read_for(timeout) else {
+            return Err(OperationError::timeout(timeout, "retrieve"));
+        };
+        holder_guard
+            .non_appendable_then_appendable_segments()
+            .map(|segment| segment.get_read_arc())
+            .collect()
+    };
+
+    let mut records: AHashMap<PointIdType, RecordInternal> = AHashMap::new();
+    if !located.is_empty() {
+        for segment in &segments {
+            let segment = segment.read();
+            let uuid = segment.segment_uuid();
+            let points: Vec<_> = located
+                .iter()
+                .filter(|(segment_uuid, _)| *segment_uuid == uuid)
+                .map(|&(_, point)| point)
+                .collect();
+            if points.is_empty() {
+                continue;
+            }
+            let found = segment.retrieve_at(
+                &points,
+                with_payload,
+                with_vector,
+                is_stopped,
+                deferred_behavior,
+            )?;
+            records.extend(
+                found
+                    .into_iter()
+                    .map(|(id, record)| (id, RecordInternal::from(record))),
+            );
+        }
+    }
+
+    let by_id: Vec<_> = located
+        .iter()
+        .map(|(_, point)| point.id)
+        .chain(unlocated.iter().copied())
+        .filter(|id| !records.contains_key(id))
+        .collect();
+    if !by_id.is_empty() {
+        records.extend(retrieve_over(
+            segments,
+            &by_id,
+            with_payload,
+            with_vector,
+            is_stopped,
+            deferred_behavior,
+        )?);
+    }
+    Ok(records)
 }
 
 /// Retrieve records over an explicit, pre-collected snapshot of read handles.
