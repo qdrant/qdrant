@@ -74,14 +74,16 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
     ) -> OperationResult<Self> {
         let options = Self::open_options(populate);
         let read_only =
-            ReadOnly::open(fs, vectors_path, options, Default::default()).map_err(|e| match e {
+            ReadOnly::open(fs, vectors_path, options, Default::default()).map_err(|e| {
                 // Keep not-found structured so callers (e.g. edge `live_reload` racing an
                 // optimizer that just removed this segment) can classify and retry.
-                UniversalIoError::NotFound { path } => OperationError::FileNotFound { path },
-                e => OperationError::service_error(format!(
+                if let UniversalIoError::NotFound { path } = e {
+                    return OperationError::FileNotFound { path };
+                }
+                OperationError::service_error(format!(
                     "Failed to open vector mmap at {}: {e}",
                     vectors_path.display()
-                )),
+                ))
             })?;
         // Vector count from the length read through `fs` — the backing store may
         // be remote, so never stat the path locally.
