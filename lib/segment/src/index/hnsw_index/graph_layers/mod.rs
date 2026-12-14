@@ -42,7 +42,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use super::entry_points::{EntryPoint, EntryPoints};
-use super::graph_links::{GraphLinks, GraphLinksFormat, GraphLinksResidency};
+use super::graph_links::{GraphLinks, GraphLinksFormat, GraphLinksResidency, upper_reindex_path};
 use super::{GraphWithVectorsScorers, HnswM};
 use crate::common::operation_error::OperationResult;
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
@@ -236,10 +236,17 @@ impl GraphLayers {
     }
 
     pub fn files(&self, path: &Path) -> Vec<PathBuf> {
-        vec![
+        let mut files = vec![
             GraphLayers::get_path(path),
             GraphLayers::get_links_path(path, self.links.format()),
-        ]
+        ];
+        // Not read by this reader, but part of the index: see
+        // `GraphLayersBatched`.
+        let upper_reindex_path = upper_reindex_path(path);
+        if upper_reindex_path.exists() {
+            files.push(upper_reindex_path);
+        }
+        files
     }
 
     /// Heap RAM held by the graph links, in bytes.

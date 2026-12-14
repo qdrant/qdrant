@@ -12,12 +12,12 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient::trace;
 use common::types::ScoredPointOffset;
-use common::universal_io::{UniversalRead, UniversalReadFs, read_bin_via};
+use common::universal_io::{OkNotFound, Populate, UniversalRead, UniversalReadFs, read_bin_via};
 use itertools::Itertools;
 
 use super::entry_points::EntryPoints;
 use super::graph_layers::{GraphLayerData, GraphLayers, SearchAlgorithm, SearchEntry};
-use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksResidency};
+use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksResidency, upper_reindex_path};
 use super::point_scorer::FilteredScorer;
 use super::{GraphWithVectorsScorers, HnswM};
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -52,7 +52,14 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
             GraphLinks::open_options(residency),
             Default::default(),
         )?;
-        let links = GraphLinksFile::open(file, format)?;
+        let upper_reindex_file = fs
+            .open(
+                upper_reindex_path(dir),
+                GraphLinksFile::<S>::upper_reindex_open_options(Populate::Blocking),
+                Default::default(),
+            )
+            .ok_not_found()?;
+        let links = GraphLinksFile::open(file, format, upper_reindex_file)?;
         trace::file_sections(&links_path.to_string_lossy(), links.uio_trace_sections());
         Ok(Self {
             hnsw_m: HnswM::new(graph_data.m, graph_data.m0),
