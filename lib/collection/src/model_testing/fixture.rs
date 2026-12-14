@@ -193,6 +193,7 @@ pub(super) async fn fixture(
         sharding_method: None,
         read_fan_out_factor: None,
         read_fan_out_delay_ms: None,
+        rescoring_strategy: crate::config::RescoringStrategy::new_collection_default(),
         on_disk_payload: Some(false),
         payload: None,
         id_tracker: None,

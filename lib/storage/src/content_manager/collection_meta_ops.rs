@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Utc};
 use collection::config::{
     CollectionConfigInternal, CollectionParams, IdTrackerParams, PayloadStorageParams,
-    ShardingMethod,
+    RescoringStrategy, ShardingMethod,
 };
 use collection::operations::config_diff::{
     CollectionParamsDiff, HnswConfigDiff, OptimizersConfigDiff, QuantizationConfigDiff,
@@ -184,6 +184,10 @@ pub struct CreateCollection {
     #[serde(default)]
     #[validate(nested)]
     pub id_tracker: Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Default: `by_shard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
     /// Custom params for HNSW index. If none - values from service configuration file are used.
     #[validate(nested)]
     pub hnsw_config: Option<HnswConfigDiff>,
@@ -657,6 +661,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             write_consistency_factor,
             read_fan_out_factor: _,
             read_fan_out_delay_ms: _,
+            rescoring_strategy,
             on_disk_payload,
             payload,
             id_tracker,
@@ -672,6 +677,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             on_disk_payload,
             payload,
             id_tracker,
+            rescoring_strategy: Some(rescoring_strategy),
             hnsw_config: Some(hnsw_config.into()),
             wal_config: Some(wal_config.into()),
             optimizers_config: Some(optimizer_config.into()),

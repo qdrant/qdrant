@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use api::rest::models::HardwareUsage;
 use chrono::SubsecRound as _;
 use collection::common::fetch_vectors::CollectionName;
-use collection::config::ShardingMethod;
+use collection::config::{RescoringStrategy, ShardingMethod};
 use collection::operations::verification::VerificationPass;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use common::ambient::hw::HwSharedDrain;
@@ -97,6 +97,12 @@ impl Dispatcher {
             op.create_collection
                 .created_at
                 .get_or_insert_with(|| chrono::Utc::now().trunc_subsecs(3));
+
+            // Fix the default before the operation is proposed: a peer applying it later, or
+            // replaying it from the log, must not apply its own default
+            op.create_collection
+                .rescoring_strategy
+                .get_or_insert(RescoringStrategy::new_collection_default());
         }
 
         // if distributed deployment is enabled

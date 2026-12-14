@@ -27,6 +27,11 @@ use uuid::Uuid;
 use validator::{Validate, ValidationError};
 use wal::WalOptions;
 
+/// Transitional per-collection choice of how rescoring is split across segments
+mod rescoring_strategy;
+
+pub use rescoring_strategy::RescoringStrategy;
+
 use crate::operations::config_diff::{DiffConfig, QuantizationConfigDiff};
 use crate::operations::types::{
     CollectionError, CollectionResult, CollectionWarning, Datatype, SparseVectorParams,
@@ -153,6 +158,12 @@ pub struct CollectionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub sparse_vectors: Option<BTreeMap<VectorNameBuf, SparseVectorParams>>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Collections created before this setting existed use `by_segment`, new ones `by_shard`.
+    /// Can be changed without rebuilding the collection.
+    #[serde(default = "RescoringStrategy::existing_collection_default")]
+    #[anonymize(false)]
+    pub rescoring_strategy: RescoringStrategy,
 }
 
 /// Params of the payload storage
@@ -289,6 +300,7 @@ impl CollectionParams {
             write_consistency_factor: _, // May be changed
             read_fan_out_factor: _, // May be changed
             read_fan_out_delay_ms: _, // May be changed,
+            rescoring_strategy: _, // May be changed
             on_disk_payload: _, // May be changed
             payload: _,      // May be changed
             id_tracker: _,   // May be changed
@@ -505,6 +517,7 @@ impl CollectionParams {
             write_consistency_factor: default_write_consistency_factor(),
             read_fan_out_factor: None,
             read_fan_out_delay_ms: None,
+            rescoring_strategy: RescoringStrategy::existing_collection_default(),
             payload: None,
             on_disk_payload: default_on_disk_payload_opt(),
             id_tracker: None,

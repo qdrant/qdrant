@@ -108,6 +108,7 @@ pub async fn handle_existing_collections(
                 on_disk_payload: params.on_disk_payload,
                 payload: params.payload,
                 id_tracker: params.id_tracker,
+                rescoring_strategy: Some(params.rescoring_strategy),
                 hnsw_config: Some(hnsw_config.into()),
                 wal_config: Some(wal_config.into()),
                 optimizers_config: Some(optimizer_config.into()),

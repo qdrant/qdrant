@@ -82,6 +82,7 @@ impl CreateCollection {
             on_disk_payload: _,
             payload: _,
             id_tracker: _,
+            rescoring_strategy: _,
             hnsw_config,
             wal_config: _,
             optimizers_config: _,

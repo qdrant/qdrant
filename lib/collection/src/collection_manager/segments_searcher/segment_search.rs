@@ -14,7 +14,18 @@ use shard::search_shared_filter::share_group_filters;
 use super::sampled_rescore::{SampledRescore, sampled_rescore};
 use super::sampling::sampling_limit;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
+use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
+
+/// Whether a segment search uses probabilistic sampling of the limit, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sampling {
+    /// The segment returns up to the full limit
+    Disabled,
+    /// The segment returns its probabilistic share of the limit; if the search rescores,
+    /// the strategy decides how many candidates it rescores
+    Enabled(RescoringStrategy),
+}
 
 /// Process sequentially contiguous batches
 ///
@@ -22,7 +33,7 @@ use crate::operations::types::{CollectionError, CollectionResult};
 ///
 /// * `segment` - Locked segment to search in
 /// * `request` - Batch of search requests
-/// * `use_sampling` - If true, try to use probabilistic sampling
+/// * `sampling` - Whether to use probabilistic sampling, and how rescoring is sized with it
 /// * `segment_query_context` - Additional context for the search
 ///
 /// # Returns
@@ -33,7 +44,7 @@ use crate::operations::types::{CollectionError, CollectionResult};
 pub(super) fn search_in_segment(
     segment: LockedSegment,
     request: Arc<CoreSearchRequestBatch>,
-    use_sampling: bool,
+    sampling: Sampling,
     segment_query_context: &SegmentQueryContext,
     timeout: Duration,
 ) -> CollectionResult<(Vec<Vec<ScoredPoint>>, Vec<bool>)> {
@@ -71,7 +82,7 @@ pub(super) fn search_in_segment(
             &*read_segment,
             &query_vectors,
             &params,
-            use_sampling,
+            sampling,
             segment_query_context,
         )?;
         further_results.append(&mut further);
@@ -85,7 +96,7 @@ fn execute_batch_search(
     read_segment: &dyn ReadSegmentEntry,
     vectors_batch: &[QueryVector],
     search_params: &BatchSearchParams,
-    use_sampling: bool,
+    sampling: Sampling,
     segment_query_context: &SegmentQueryContext,
 ) -> CollectionResult<(Vec<Vec<ScoredPoint>>, Vec<bool>)> {
     let segment_points = read_segment.available_point_count_without_deferred();
@@ -94,21 +105,20 @@ fn execute_batch_search(
     let hnsw_ef_construct = get_hnsw_ef_construct(segment_config, search_params.vector_name);
     let total_points = segment_query_context.available_point_count();
 
-    let sampled_rescore = use_sampling
-        .then(|| {
-            sampled_rescore(
-                search_params,
-                segment_config,
-                hnsw_ef_construct,
-                segment_points,
-                total_points,
-            )
-        })
-        .flatten();
+    let sampled_rescore = match sampling {
+        Sampling::Enabled(RescoringStrategy::ByShard) => sampled_rescore(
+            search_params,
+            segment_config,
+            hnsw_ef_construct,
+            segment_points,
+            total_points,
+        ),
+        Sampling::Enabled(RescoringStrategy::BySegment) | Sampling::Disabled => None,
+    };
 
-    let (top, params) = match &sampled_rescore {
-        Some(SampledRescore { top, params }) => (*top, Some(params)),
-        None if use_sampling => {
+    let (top, params) = match (&sampled_rescore, sampling) {
+        (Some(SampledRescore { top, params }), _) => (*top, Some(params)),
+        (None, Sampling::Enabled(_)) => {
             let ef_limit = search_params
                 .params
                 .and_then(|p| p.hnsw_ef)
@@ -116,7 +126,7 @@ fn execute_batch_search(
             let top = sampling_limit(search_params.top, ef_limit, segment_points, total_points);
             (top, search_params.params)
         }
-        None => (search_params.top, search_params.params),
+        (None, Sampling::Disabled) => (search_params.top, search_params.params),
     };
 
     let vectors_batch = &vectors_batch.iter().collect_vec();

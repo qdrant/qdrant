@@ -28,8 +28,8 @@ use std::num::NonZeroU32;
 
 use collection::collection_state;
 use collection::config::{
-    self, CollectionConfigInternal, CollectionParams, PayloadStorageParams, ShardingMethod,
-    WalConfig,
+    self, CollectionConfigInternal, CollectionParams, PayloadStorageParams, RescoringStrategy,
+    ShardingMethod, WalConfig,
 };
 use collection::operations::config_diff::{DiffConfig as _, OptimizersConfigDiff};
 use collection::operations::types::VectorsConfig;
@@ -330,6 +330,7 @@ impl NodeContext {
             on_disk_payload,
             payload,
             id_tracker,
+            rescoring_strategy,
             hnsw_config: hnsw_config_diff,
             wal_config: wal_config_diff,
             optimizers_config: optimizers_config_diff,
@@ -390,6 +391,9 @@ impl NodeContext {
                 .ok_or_else(|| StorageError::bad_input("`write_consistency_factor` cannot be 0"))?,
             read_fan_out_factor: None,
             read_fan_out_delay_ms: None,
+            // Operations proposed before this setting existed do not carry it
+            rescoring_strategy: rescoring_strategy
+                .unwrap_or(RescoringStrategy::existing_collection_default()),
         };
 
         let quantization_config = quantization_config

@@ -11,7 +11,9 @@ use chrono::{DateTime, Utc};
 use collection::operations::config_diff::{
     CollectionParamsDiff, HnswConfigDiff, OptimizersConfigDiff, QuantizationConfigDiff,
 };
-use collection::operations::conversions::sharding_method_from_proto;
+use collection::operations::conversions::{
+    rescoring_strategy_from_proto, sharding_method_from_proto,
+};
 use collection::operations::types::{
     INSUFFICIENT_STORAGE_METADATA_KEY, SparseVectorsConfig, VectorsConfigDiff,
 };
@@ -101,6 +103,7 @@ impl TryFrom<grpc::CreateCollection> for CollectionMetaOperations {
             sparse_vectors_config,
             strict_mode_config,
             metadata,
+            rescoring_strategy,
         } = value;
         let op = CreateCollectionOperation::new(
             collection_name,
@@ -123,6 +126,9 @@ impl TryFrom<grpc::CreateCollection> for CollectionMetaOperations {
                     .transpose()?,
                 id_tracker: id_tracker
                     .map(collection::config::IdTrackerParams::try_from)
+                    .transpose()?,
+                rescoring_strategy: rescoring_strategy
+                    .map(rescoring_strategy_from_proto)
                     .transpose()?,
                 replication_factor,
                 write_consistency_factor,

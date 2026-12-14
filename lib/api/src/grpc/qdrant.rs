@@ -1362,6 +1362,9 @@ pub struct CreateCollection {
     /// Configuration of the point id tracker
     #[prost(message, optional, tag = "20")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments, default = ByShard
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "21")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -1484,6 +1487,9 @@ pub struct CollectionParams {
     /// Configuration of the point id tracker
     #[prost(message, optional, tag = "13")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "14")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -1515,6 +1521,9 @@ pub struct CollectionParamsDiff {
     /// Update params of the point id tracker
     #[prost(message, optional, tag = "7")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "8")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -2951,6 +2960,40 @@ impl ShardingMethod {
         match value {
             "Auto" => Some(Self::Auto),
             "Custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+/// How a search that rescores quantized results splits the rescoring across segments.
+/// Transitional setting, expected to be deprecated in a future release.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RescoringStrategy {
+    /// Each segment rescores `oversampling` times its own result count.
+    /// Default for collections created before this setting existed.
+    BySegment = 0,
+    /// `oversampling` applies to the shard: each segment rescores its share of
+    /// `oversampling * limit`. Default for new collections.
+    ByShard = 1,
+}
+impl RescoringStrategy {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::BySegment => "BySegment",
+            Self::ByShard => "ByShard",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "BySegment" => Some(Self::BySegment),
+            "ByShard" => Some(Self::ByShard),
             _ => None,
         }
     }

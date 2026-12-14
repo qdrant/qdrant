@@ -68,6 +68,7 @@ fn create_collection_request() -> CreateCollection {
         on_disk_payload: None,
         payload: None,
         id_tracker: None,
+        rescoring_strategy: None,
         hnsw_config: None,
         wal_config: None,
         optimizers_config: None,
@@ -145,5 +146,6 @@ fn collection_params(vectors: VectorsConfig) -> CollectionParams {
         on_disk_payload: Some(false),
         payload: None,
         id_tracker: None,
+        rescoring_strategy: collection::config::RescoringStrategy::existing_collection_default(),
     }
 }

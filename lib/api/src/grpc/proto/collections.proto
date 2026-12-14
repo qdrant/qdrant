@@ -485,6 +485,17 @@ enum ShardingMethod {
   Custom = 1;
 }
 
+// How a search that rescores quantized results splits the rescoring across segments.
+// Transitional setting, expected to be deprecated in a future release.
+enum RescoringStrategy {
+  // Each segment rescores `oversampling` times its own result count.
+  // Default for collections created before this setting existed.
+  BySegment = 0;
+  // `oversampling` applies to the shard: each segment rescores its share of
+  // `oversampling * limit`. Default for new collections.
+  ByShard = 1;
+}
+
 message StrictModeConfig {
   // Whether strict mode is enabled for a collection or not.
   optional bool enabled = 1;
@@ -615,6 +626,8 @@ message CreateCollection {
   optional PayloadStorageParams payload = 19;
   // Configuration of the point id tracker
   optional IdTrackerParams id_tracker = 20;
+  // How a search that rescores quantized results splits the rescoring across segments, default = ByShard
+  optional RescoringStrategy rescoring_strategy = 21;
 }
 
 message UpdateCollection {
@@ -687,6 +700,8 @@ message CollectionParams {
   optional PayloadStorageParams payload = 12;
   // Configuration of the point id tracker
   optional IdTrackerParams id_tracker = 13;
+  // How a search that rescores quantized results splits the rescoring across segments
+  optional RescoringStrategy rescoring_strategy = 14;
 }
 
 message CollectionParamsDiff {
@@ -705,6 +720,8 @@ message CollectionParamsDiff {
   optional PayloadStorageParams payload = 6;
   // Update params of the point id tracker
   optional IdTrackerParams id_tracker = 7;
+  // How a search that rescores quantized results splits the rescoring across segments
+  optional RescoringStrategy rescoring_strategy = 8;
 }
 
 message CollectionConfig {

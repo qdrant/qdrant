@@ -13,11 +13,12 @@ use shard::search_result_aggregator::BatchResultAggregator;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::segment_search::search_in_segment;
+use super::segment_search::{Sampling, search_in_segment};
 use super::{
     BatchOffset, BatchSearchResult, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher,
 };
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
 
 impl SegmentsSearcher {
@@ -143,6 +144,7 @@ impl SegmentsSearcher {
         batch_request: Arc<CoreSearchRequestBatch>,
         runtime_handle: &AdaptiveSearchHandle,
         sampling_enabled: bool,
+        rescoring_strategy: RescoringStrategy,
         query_context: QueryContext,
         timeout: Duration,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
@@ -174,6 +176,11 @@ impl SegmentsSearcher {
             let use_sampling = sampling_enabled
                 && segments.len() > 1
                 && query_context_arc.available_point_count() > 0;
+            let sampling = if use_sampling {
+                Sampling::Enabled(rescoring_strategy)
+            } else {
+                Sampling::Disabled
+            };
 
             segments
                 .into_iter()
@@ -192,7 +199,7 @@ impl SegmentsSearcher {
                                 search_in_segment(
                                     segment,
                                     batch_request,
-                                    use_sampling,
+                                    sampling,
                                     &segment_query_context,
                                     timeout,
                                 )
@@ -257,7 +264,7 @@ impl SegmentsSearcher {
                             search_in_segment(
                                 segment,
                                 partial_batch_request,
-                                false,
+                                Sampling::Disabled,
                                 &segment_query_context,
                                 timeout,
                             )

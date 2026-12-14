@@ -6,7 +6,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use collection::collection::Collection;
-use collection::config::{self, CollectionConfigInternal, CollectionParams, ShardingMethod};
+use collection::config::{
+    self, CollectionConfigInternal, CollectionParams, RescoringStrategy, ShardingMethod,
+};
 use collection::operations::config_diff::DiffConfig as _;
 use collection::operations::types::{CollectionResult, VectorsConfig};
 use collection::shards::collection_shard_distribution::CollectionShardDistribution;
@@ -39,6 +41,7 @@ impl TableOfContent {
             on_disk_payload,
             payload,
             id_tracker,
+            rescoring_strategy,
             hnsw_config: hnsw_config_diff,
             wal_config: wal_config_diff,
             optimizers_config: optimizers_config_diff,
@@ -152,6 +155,9 @@ impl TableOfContent {
             )?,
             read_fan_out_factor: None,
             read_fan_out_delay_ms: None,
+            // Operations proposed before this setting existed do not carry it
+            rescoring_strategy: rescoring_strategy
+                .unwrap_or(RescoringStrategy::existing_collection_default()),
         };
         let wal_config = self.storage_config.wal.update_opt(wal_config_diff.as_ref());
 

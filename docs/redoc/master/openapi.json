@@ -6919,6 +6919,9 @@
               "$ref": "#/components/schemas/SparseVectorParams"
             },
             "nullable": true
+          },
+          "rescoring_strategy": {
+            "$ref": "#/components/schemas/RescoringStrategy"
           }
         }
       },
@@ -7523,6 +7526,25 @@
         "enum": [
           "none",
           "idf"
+        ]
+      },
+      "RescoringStrategy": {
+        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.",
+        "oneOf": [
+          {
+            "description": "Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`.\n\nDefault for collections created before this setting existed.",
+            "type": "string",
+            "enum": [
+              "by_segment"
+            ]
+          },
+          {
+            "description": "`oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.\n\nDefault for new collections.",
+            "type": "string",
+            "enum": [
+              "by_shard"
+            ]
+          }
         ]
       },
       "HnswConfig": {
@@ -10093,6 +10115,17 @@
               }
             ]
           },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Default: `by_shard`.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
           "hnsw_config": {
             "description": "Custom params for HNSW index. If none - values from service configuration file are used.",
             "anyOf": [
@@ -10705,6 +10738,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/IdTrackerParams"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Takes effect on the next search; nothing is rebuilt. If none - it is left unchanged.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
               },
               {
                 "nullable": true
