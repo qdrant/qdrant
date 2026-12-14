@@ -359,10 +359,10 @@ fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
     })
     .unwrap();
     let remote_bytes = fs::read(&links_path).unwrap();
-    let offsets = Header::parse(&remote_bytes, format)
-        .unwrap()
-        .offsets_range()
-        .unwrap();
+    let header = Header::parse(&remote_bytes, format).unwrap();
+    let offsets = header.offsets_range().unwrap();
+    // Header, level offsets and the reindex table: past the first cache block too.
+    let reindex = 0..header.reindex_end();
 
     let fs = DiskCacheFs::<MmapFile>::from_context(DiskCacheFsContext {
         config: Arc::new(DiskCacheConfig::new(remote_dir.clone(), local_dir).unwrap()),
@@ -385,7 +385,9 @@ fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
         .write_all(&vec![0; remote_bytes.len()])
         .unwrap();
 
-    let read = file.read_bytes(offsets.clone(), Random, 1).unwrap();
-    let expected = &remote_bytes[offsets.start as usize..offsets.end as usize];
-    assert_eq!(*read == *expected, preopen);
+    for range in [offsets, reindex] {
+        let read = file.read_bytes(range.clone(), Random, 1).unwrap();
+        let expected = &remote_bytes[range.start as usize..range.end as usize];
+        assert_eq!(*read == *expected, preopen, "range {range:?}");
+    }
 }
