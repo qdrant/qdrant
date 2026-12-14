@@ -378,7 +378,7 @@ async fn test_partial_snapshot_recovery_on_peer_with_missing_shards() {
         }),
         distribution,
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, Default::default()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),
