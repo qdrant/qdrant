@@ -75,15 +75,7 @@ impl CleanupMarkers {
     ///
     /// An unreadable marker counts as marked, so it gets cleaned and replaced.
     pub fn read(&self, shard_path: &Path) -> Option<Uuid> {
-        let path = marker_path(shard_path);
-        match common::fs::read_json::<Marker>(&path) {
-            Ok(marker) => Some(marker.id),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => {
-                log::warn!("Failed to read cleanup marker {}: {err}", path.display());
-                Some(Uuid::nil())
-            }
-        }
+        read_marker(shard_path)
     }
 
     /// Remove the marker, only if it still has the given `id`
@@ -116,6 +108,32 @@ impl CleanupMarkers {
 
 fn marker_path(shard_path: &Path) -> PathBuf {
     shard_path.join(CLEANUP_MARKER_FILE)
+}
+
+/// Id of the marker in `shard_path`, `None` if there is none
+///
+/// An unreadable marker counts as marked, so it gets cleaned and replaced.
+pub(crate) fn read_marker(shard_path: &Path) -> Option<Uuid> {
+    let path = marker_path(shard_path);
+    match common::fs::read_json::<Marker>(&path) {
+        Ok(marker) => Some(marker.id),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            log::warn!("Failed to read cleanup marker {}: {err}", path.display());
+            Some(Uuid::nil())
+        }
+    }
+}
+
+/// A marker to put in the snapshot of a marked shard, with its path inside the shard snapshot
+///
+/// The snapshot holds the shard's stray points, so the shard it is restored into must be
+/// cleaned too.
+pub(crate) fn snapshot_marker() -> CollectionResult<(Vec<u8>, &'static Path)> {
+    let marker = serde_json::to_vec(&Marker { id: Uuid::new_v4() }).map_err(|err| {
+        CollectionError::service_error(format!("Failed to serialize cleanup marker: {err}"))
+    })?;
+    Ok((marker, Path::new(CLEANUP_MARKER_FILE)))
 }
 
 #[cfg(test)]

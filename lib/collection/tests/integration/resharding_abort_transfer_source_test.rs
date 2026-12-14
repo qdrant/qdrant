@@ -20,9 +20,12 @@ use collection::shards::transfer::transfer_tasks_pool::TransferTaskProgress;
 use collection::shards::transfer::{ShardTransfer, ShardTransferMethod};
 use collection::telemetry::ShardCleanStatusTelemetry;
 use common::ambient::{AmbientContext, AmbientFutureExt};
+use common::tar_unpack::tar_unpack_file;
 use common::types::DeferredBehavior;
 use parking_lot::Mutex;
 use rstest::rstest;
+use shard::snapshots::snapshot_data::SnapshotData;
+use shard::snapshots::snapshot_manifest::RecoveryType;
 use tempfile::{Builder, TempDir};
 use uuid::Uuid;
 
@@ -262,6 +265,114 @@ async fn test_abort_resharding_down_cleans_after_restart() {
 
     collection.start_scale_down_cleaner();
     wait_for_total(&collection, POINTS, QUICK).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_collection_snapshot_keeps_marker() {
+    let (dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    assert!(is_marked(&collection, RECEIVER).await);
+
+    // The snapshot holds the copies, so the restored collection must clean them too
+    let temp_dir = Builder::new().prefix("temp").tempdir().unwrap();
+    let snapshot = collection
+        .create_snapshot(temp_dir.path(), 0)
+        .await
+        .unwrap();
+    let snapshot_path = dir.path().join("snapshots").join(snapshot.name);
+
+    let restore_dir = Builder::new().prefix("restored").tempdir().unwrap();
+    Collection::restore_snapshot(
+        SnapshotData::new_packed_persistent(snapshot_path),
+        restore_dir.path(),
+        0,
+        false,
+    )
+    .unwrap();
+    let restored = load_local_collection(
+        "restored".to_string(),
+        restore_dir.path(),
+        &restore_dir.path().join("snapshots"),
+    )
+    .measured(AmbientContext::new())
+    .await;
+    assert!(is_marked(&restored, RECEIVER).await);
+    assert!(!is_marked(&restored, REMOVED).await);
+    assert_eq!(count(&restored, RECEIVER).await, POINTS);
+
+    restored.start_scale_down_cleaner();
+    wait_for_total(&restored, POINTS, QUICK).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_shard_snapshot_marks_restored_shard() {
+    let (dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    assert!(is_marked(&collection, RECEIVER).await);
+
+    // Restore both shards into another collection, only the receiver's snapshot holds copies
+    let other_dir = Builder::new().prefix("other").tempdir().unwrap();
+    let other = simple_collection_fixture(other_dir.path(), 2).await;
+    let temp_dir = Builder::new().prefix("temp").tempdir().unwrap();
+    for shard_id in [RECEIVER, REMOVED] {
+        let snapshot = collection
+            .create_shard_snapshot(shard_id, temp_dir.path())
+            .await
+            .unwrap();
+        let snapshot_path = dir
+            .path()
+            .join("snapshots/shards")
+            .join(shard_id.to_string())
+            .join(snapshot.name);
+        async {
+            other
+                .restore_shard_snapshot(
+                    shard_id,
+                    SnapshotData::new_packed_persistent(snapshot_path),
+                    RecoveryType::Full,
+                    0,
+                    false,
+                    temp_dir.path(),
+                    None,
+                    cancel::CancellationToken::new(),
+                )
+                .await?
+                .await
+        }
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    }
+    assert!(is_marked(&other, RECEIVER).await);
+    assert!(!is_marked(&other, REMOVED).await);
+    assert_eq!(count(&other, RECEIVER).await, POINTS);
+
+    other.start_scale_down_cleaner();
+    wait_for_total(&other, POINTS, QUICK).await;
+
+    // Once cleaned, a snapshot carries no marker anymore
+    collection.start_scale_down_cleaner();
+    wait_for_total(&collection, POINTS, QUICK).await;
+    let snapshot = collection
+        .create_shard_snapshot(RECEIVER, temp_dir.path())
+        .await
+        .unwrap();
+    let unpacked = Builder::new().prefix("unpacked").tempdir().unwrap();
+    tar_unpack_file(
+        &dir.path()
+            .join("snapshots/shards")
+            .join(RECEIVER.to_string())
+            .join(snapshot.name),
+        unpacked.path(),
+    )
+    .unwrap();
+    assert!(!unpacked.path().join("cleanup_marker.json").exists());
 }
 
 async fn resharding_down_with_copies() -> (TempDir, Collection, ReshardKey) {

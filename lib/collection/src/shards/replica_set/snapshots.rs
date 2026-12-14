@@ -17,6 +17,7 @@ use crate::shards::local_shard::LocalShard;
 use crate::shards::replica_set::replica_set_state::ReplicaSetState;
 use crate::shards::shard::{PeerId, Shard};
 use crate::shards::shard_config::ShardConfig;
+use crate::shards::shard_holder::cleanup_marker::{read_marker, snapshot_marker};
 use crate::shards::shard_trait::ShardOperation as _;
 use crate::shards::{remove_shard_initializing_flag, shard_initializing_flag_path};
 
@@ -80,6 +81,18 @@ impl ShardReplicaSet {
             ))
         })?;
 
+        // Carry the cleanup marker, the archived data holds the stray points it stands for. Check
+        // before the data is archived: the cleaner removes the marker only once its deletes are
+        // visible, so a missing marker means the archived data is clean.
+        let cleanup_marker = match &*local_read {
+            Some(Shard::Local(_) | Shard::ForwardProxy(_) | Shard::QueueProxy(_))
+                if replica_state.is_local && read_marker(&self.shard_path).is_some() =>
+            {
+                Some(snapshot_marker()?)
+            }
+            Some(_) | None => None,
+        };
+
         // Don't archive local data the captured replica state doesn't claim,
         // restore would skip it anyway
         let maybe_local_snapshot_future = match &*local_read {
@@ -98,6 +111,10 @@ impl ShardReplicaSet {
 
             if let Some(local_snapshot_future) = maybe_local_snapshot_future {
                 local_snapshot_future.await?;
+            }
+
+            if let Some((marker, marker_path)) = cleanup_marker {
+                tar.append_data(marker, marker_path).await?;
             }
 
             tar.append_data(replica_state_bytes, Path::new(REPLICA_STATE_FILE))
