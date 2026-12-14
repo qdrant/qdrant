@@ -127,6 +127,7 @@ pub async fn convert_query_points_from_grpc(
         shard_key_selector: _,
         lookup_from,
         timeout: _,
+        filter_from,
         with_prefetch_scores,
     } = query;
 
@@ -176,6 +177,10 @@ pub async fn convert_query_points_from_grpc(
                 .transpose()?
                 .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PAYLOAD),
             lookup_from: lookup_from.map(LookupLocation::try_from).transpose()?,
+            filter_from: filter_from
+                .map(rest::FilterFrom::try_from)
+                .transpose()?
+                .map(Box::new),
             with_prefetch_scores: with_prefetch_scores
                 .map(WithPrefetchScores::from)
                 .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH_SCORES),
