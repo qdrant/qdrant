@@ -22,6 +22,10 @@ use crate::index::hnsw_index::graph_links::view_utils::{
 };
 use crate::index::hnsw_index::graph_links::{GraphLinksFormat, GraphLinksResidency};
 
+mod with_vectors_request;
+
+pub(crate) use with_vectors_request::LinksWithVectorsRequest;
+
 /// UIO-backed counterpart of [super::view::GraphLinksView].
 #[derive(Debug)]
 pub struct GraphLinksFile<S: UniversalRead> {
@@ -378,6 +382,12 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         let offset =
             self.reindex_offset + u64::from(point_id) * size_of::<PointOffsetType>() as u64;
         ReadRange::one(offset)
+    }
+
+    /// Position of the given point in the reindex table.
+    fn reindexed(&self, point_id: PointOffsetType) -> OperationResult<PointOffsetType> {
+        let range = self.reindex_range(point_id);
+        Ok(self.file.read::<_, PointOffsetType>(range, Random)?[0])
     }
 }
 
