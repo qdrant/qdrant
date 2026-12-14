@@ -94,6 +94,27 @@ impl Header {
         })
     }
 
+    /// End of the reindex table (header + level offsets + reindex).
+    /// Used for prefetching.
+    pub(super) fn reindex_end(&self) -> u64 {
+        let (header_size, levels_count, point_count) = match self {
+            Header::Plain(h) => (size_of::<HeaderPlain>(), h.levels_count, h.point_count),
+            Header::Compressed(h) => (
+                size_of::<HeaderCompressed>(),
+                h.levels_count.get(),
+                h.point_count.get(),
+            ),
+            Header::CompressedWithVectors(h) => (
+                size_of::<HeaderCompressedWithVectors>(),
+                h.levels_count.get(),
+                h.point_count.get(),
+            ),
+        };
+        (header_size as u64)
+            .saturating_add(levels_count.saturating_mul(size_of::<u64>() as u64))
+            .saturating_add(point_count.saturating_mul(size_of::<PointOffsetType>() as u64))
+    }
+
     /// Which part of the file contains the offsets.
     /// Used for prefetching.
     pub(super) fn offsets_range(&self) -> OperationResult<Range<u64>> {
