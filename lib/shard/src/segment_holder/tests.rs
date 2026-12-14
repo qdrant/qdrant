@@ -3323,6 +3323,56 @@ fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
     assert_eq!(version, 100);
 }
 
+/// An appendable segment that depends on another segment for flushing is not an absorb target:
+/// it moved points into that segment, and their copies there may not be flushed yet. The absorb
+/// flushes its target on its own, which would persist those points as gone before their copies.
+/// Depending on the temp segment itself is fine, the absorb brings those points back.
+#[rstest::rstest]
+#[case::on_other_segment(false, false)]
+#[case::on_temp_segment(true, true)]
+fn test_absorb_skips_target_with_unflushed_moves_out(
+    #[case] depends_on_temp_segment: bool,
+    #[case] absorbed: bool,
+) {
+    use segment::data_types::vectors::only_default_vector;
+
+    use crate::fixtures::empty_segment;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+
+    let mut tmp_segment = empty_segment(dir.path());
+    tmp_segment
+        .upsert_point(100, 100.into(), only_default_vector(&[0.0, 1.0, 0.0, 1.0]))
+        .unwrap();
+    let tmp_segment_id = holder.add_new(tmp_segment);
+
+    // Without the temp segment, stands in for a segment that received points from
+    // `segment_id` and hasn't flushed them
+    let depends_on = if depends_on_temp_segment {
+        tmp_segment_id
+    } else {
+        tmp_segment_id + 1000
+    };
+    holder
+        .flush_dependency
+        .lock()
+        .add_dependency(segment_id, depends_on, 1);
+
+    holder
+        .release_tmp_segment(tmp_segment_id, absorb_up_to(10))
+        .unwrap();
+
+    assert_eq!(holder.get(tmp_segment_id).is_none(), absorbed);
+    let expected_segment_id = if absorbed { segment_id } else { tmp_segment_id };
+    assert_eq!(
+        point_copies(&holder, 100.into()),
+        [(expected_segment_id, 100)],
+    );
+}
+
 /// The temp segment is kept if moving its points would take the vector storage of the
 /// appendable segment to the indexing threshold of 1 KB, 64 vectors of 4 dimensions. The
 /// appendable segment counts the 5 vectors of `build_segment_1` plus `extra_points`, and the

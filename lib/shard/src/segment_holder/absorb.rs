@@ -208,7 +208,17 @@ impl SegmentHolder {
     ) -> Option<Arc<RwLock<Segment>>> {
         self.appendable_segments
             .iter()
-            .filter(|&(&segment_id, _)| segment_id != tmp_segment_id)
+            // The target is flushed on its own, so it must not depend on another segment for
+            // flushing: points it moved out would be persisted as gone before their copies are,
+            // see `flush_all`. Moves into the temp segment are fine, the absorb brings them back.
+            .filter(|&(&segment_id, _)| {
+                segment_id != tmp_segment_id
+                    && self
+                        .flush_dependency
+                        .lock()
+                        .dependencies_of(&segment_id)
+                        .all(|(&depends_on, _)| depends_on == tmp_segment_id)
+            })
             .filter_map(|(_, segment)| match segment {
                 LockedSegment::Original(segment) => Some(segment),
                 LockedSegment::Proxy(_) => None,
