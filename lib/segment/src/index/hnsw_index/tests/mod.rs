@@ -4,6 +4,7 @@ mod test_heal_payload_links;
 mod test_main_graph_over_budget;
 mod test_pipnn_build;
 mod test_pipnn_duplicates;
+mod test_search_coherence;
 
 use common::ambient;
 use common::types::PointOffsetType;
