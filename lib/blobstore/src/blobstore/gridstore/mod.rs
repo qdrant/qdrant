@@ -138,7 +138,7 @@ where
     ) -> Result<Self> {
         // Writable store: open pages and tracker writable so it can append.
         let mut tracker = Tracker::open(fs, &base_path, populate, true)?;
-        tracker.replay_journal()?;
+        tracker.replay_journal(fs)?;
         let mut bitmask = Bitmask::open(fs, &base_path, config.clone())?;
         let num_pages = bitmask.infer_num_pages();
 
@@ -195,7 +195,7 @@ where
         self.create_page_file(fs, &path)?;
         self.pages.write().attach_page(fs, &path, Populate::No)?;
 
-        self.bitmask.write().cover_new_page()?;
+        self.bitmask.write().cover_new_page(fs)?;
 
         Ok(new_page_id)
     }
@@ -594,7 +594,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
     }
 
     /// Create flusher that durably persists all pending changes when invoked.
-    pub(super) fn flusher(&self) -> Flusher {
+    pub(super) fn flusher(&self, fs: &S::Fs) -> Flusher {
         let pending = match self.tracker.read().capture_pending() {
             Ok(pending) => pending,
             // Flushes are serialized, so this is a bug. Fail the flush, see `PendingCapture`
@@ -612,6 +612,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
         let is_alive_flush_lock = self.is_alive_flush_lock.handle();
 
+        let fs = fs.clone();
         Box::new(move || {
             let (Some(is_alive_flush_guard), Some(pages), Some(tracker), Some(bitmask)) = (
                 is_alive_flush_lock.lock_if_alive(),
@@ -629,7 +630,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
             let pages_flusher = pages.read().flusher();
             pages_flusher()?;
 
-            let old_pointers = Self::flush_tracker(&tracker, &pending)?;
+            let old_pointers = Self::flush_tracker(&fs, &tracker, &pending)?;
 
             if old_pointers.is_empty() {
                 return Ok(());
@@ -648,6 +649,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
     /// Write pending updates to the tracker and flush it.
     fn flush_tracker(
+        fs: &S::Fs,
         tracker: &Arc<RwLock<Tracker<S>>>,
         pending: &PendingCapture,
     ) -> crate::Result<Vec<ValuePointer>> {
@@ -660,7 +662,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
 
         let (old_pointers, tracker_flusher) = {
             let mut guard = tracker.write();
-            let old_pointers = guard.write_pending(pending)?;
+            let old_pointers = guard.write_pending(fs, pending)?;
             let flusher = guard.flusher();
             (old_pointers, flusher)
         };

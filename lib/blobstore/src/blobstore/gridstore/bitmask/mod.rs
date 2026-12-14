@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ahash::AHashSet;
 use common::bitvec::BitSlice;
-use common::mmap::{Advice, AdviceSetting, create_and_ensure_length};
+use common::mmap::{Advice, AdviceSetting};
 use common::stored_bitslice::StoredBitSlice;
 use common::universal_io::{
     MmapFile, OpenOptions, Populate, UniversalReadFs, UniversalWrite, UniversalWriteFs,
@@ -94,7 +94,7 @@ impl<S: UniversalWrite> Bitmask<S> {
 
         // create bitmask file
         let path = Self::bitmask_path(dir);
-        create_and_ensure_length(&path, length)?;
+        fs.create(&path, length)?;
 
         let bitslice = StoredBitSlice::open(fs, &path, open_options(), Default::default())?;
 
@@ -205,7 +205,7 @@ impl<S: UniversalWrite> Bitmask<S> {
     }
 
     /// Extend the bitslice to cover another page
-    pub fn cover_new_page(&mut self) -> Result<()> {
+    pub fn cover_new_page(&mut self, fs: &S::Fs) -> Result<()> {
         let extra_length = Self::length_for_page(&self.config);
 
         // flush outstanding changes
@@ -214,7 +214,7 @@ impl<S: UniversalWrite> Bitmask<S> {
         // reopen the file with a larger size
         let previous_bit_len = self.bitslice.bit_len() as usize;
         let new_length = (previous_bit_len / u8::BITS as usize) + extra_length;
-        create_and_ensure_length(&self.path, new_length)?;
+        fs.create(&self.path, new_length)?;
 
         self.bitslice.live_reload()?;
 
@@ -231,7 +231,7 @@ impl<S: UniversalWrite> Bitmask<S> {
         let new_regions = expected_total_full_regions.saturating_sub(current_total_regions);
         let new_gaps =
             vec![RegionGaps::all_free(self.config.region_size_blocks as u16); new_regions];
-        self.regions_gaps.extend(new_gaps.into_iter())?;
+        self.regions_gaps.extend(fs, new_gaps.into_iter())?;
 
         assert_eq!(
             self.regions_gaps.len()? * self.config.region_size_blocks,
@@ -717,7 +717,7 @@ mod tests {
         let blocks_per_page = DEFAULT_REGION_SIZE_BLOCKS as u32;
 
         let (_dir, mut bitmask) = create_test_bitmask();
-        bitmask.cover_new_page().unwrap();
+        bitmask.cover_new_page(&MmapFs).unwrap();
 
         assert_eq!(bitmask.bitslice.bit_len() as u32, blocks_per_page * 2);
 
@@ -767,7 +767,7 @@ mod tests {
 
         // Two pages, one region per page.
         let (_dir, mut bitmask) = create_test_bitmask();
-        bitmask.cover_new_page().unwrap();
+        bitmask.cover_new_page(&MmapFs).unwrap();
 
         // Occupy all of region 0 and the first block of region 1.
         bitmask.mark_blocks(0, 0, blocks_per_page, true).unwrap();
@@ -810,7 +810,10 @@ mod tests {
             leading: 0,
             trailing: 0,
         };
-        bitmask.regions_gaps.extend([full; 2].into_iter()).unwrap();
+        bitmask
+            .regions_gaps
+            .extend(&MmapFs, [full; 2].into_iter())
+            .unwrap();
 
         assert_eq!(bitmask.gaps_length_mismatch().unwrap(), Some((1, 3)));
 
