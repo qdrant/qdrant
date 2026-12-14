@@ -77,11 +77,25 @@ fn mmap_append_requires_writeable() {
 fn mmap_write_requires_writeable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read_only.dat");
-    MmapFs.create(&path, 0).unwrap();
+    // Non-empty, so the writes below are in bounds and only the writeable
+    // guard can reject them (an empty file would fail with `OutOfBounds`).
+    fs_err::write(&path, b"abc").unwrap();
+
+    fn assert_permission_denied(result: UioResult<()>) {
+        match result {
+            Err(UniversalIoError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+    }
 
     let mut file = MmapFs.open(&path, open_options(false), ()).unwrap();
-    assert!(file.write(0, b"x".as_slice()).is_err());
-    assert!(file.write_batch([(0, b"x".as_slice())]).is_err());
+    assert_permission_denied(file.write(0, b"x".as_slice()));
+    assert_permission_denied(file.write_batch([(0u64, b"x".as_slice())]));
+    drop(file);
+
+    assert_eq!(fs_err::read(&path).unwrap(), b"abc");
 }
 
 /// Append is the only growth path: positioned writes beyond the end-of-file
