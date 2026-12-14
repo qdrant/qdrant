@@ -12,7 +12,9 @@ use common::universal_io::{
 };
 
 use crate::fs::BlobFs;
-use crate::pipeline::{BlobReadPipeline, read_into_byte_buffer, read_whole_into_byte_buffer};
+use crate::pipeline::{
+    BlobReadPipeline, read_from_into_sink, read_into_byte_buffer, read_whole_into_byte_buffer,
+};
 use crate::read::AsyncRead;
 use crate::runtime::BridgeRuntime;
 use crate::stats::RemoteIoStats;
@@ -146,6 +148,18 @@ impl<A: AsyncRead + Clone> UniversalRead for BlobFile<A> {
         Ok(ACow::Owned(buf)
             .try_cast_bytemuck()
             .expect("buffer has compatible layout"))
+    }
+
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        let (sink, _len) = self
+            .runtime
+            .block_on(read_from_into_sink(self, 0, init, write))?;
+        Ok(sink)
     }
 
     fn len<T>(&self) -> UioResult<u64> {
