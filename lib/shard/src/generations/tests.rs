@@ -199,7 +199,7 @@ mod snapshot {
         let (last, previous) = restored.generations().split_last().unwrap();
         assert_eq!(previous, list(&[(A, 0), (B, 100)]).generations());
         assert_eq!(last.start, 130);
-        assert!(![A, B].map(|id| Uuid::from_u128(id)).contains(&last.id));
+        assert!(![A, B].map(Uuid::from_u128).contains(&last.id));
     }
 
     #[test]
