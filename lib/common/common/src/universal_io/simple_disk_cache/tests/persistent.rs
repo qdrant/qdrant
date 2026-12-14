@@ -47,8 +47,17 @@ impl Scenario {
     /// Rewrite the remote in place, so a block served with the old bytes
     /// provably came from the local mirror.
     fn rewrite_remote(&mut self) {
-        let rewritten = self.data.iter().map(|byte| byte.wrapping_add(1)).collect();
-        fs::write(&self.remote_path, &rewritten).unwrap();
+        let rewritten = self
+            .data
+            .iter()
+            .map(|byte| byte.wrapping_add(1))
+            .collect::<Vec<_>>();
+        // Not truncated: Windows refuses to truncate a file a live instance still maps.
+        let mut remote = fs_err::OpenOptions::new()
+            .write(true)
+            .open(&self.remote_path)
+            .unwrap();
+        std::io::Write::write_all(&mut remote, &rewritten).unwrap();
         self.data = rewritten;
     }
 }
