@@ -19,7 +19,6 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndex, PayloadFieldIndexRead,
     PrimaryCondition,
 };
-use crate::index::query_estimator::combine_should_estimations;
 use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{
     AnyVariants, FieldCondition, Match, MatchAny, MatchExcept, MatchValue, PayloadKeyType,
@@ -221,20 +220,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                let mut estimations = Vec::with_capacity(uuids.len());
-                index.count_for_values_batch(uuids.iter(), |count| {
-                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
-                })?;
-                let estimation = if estimations.is_empty() {
-                    CardinalityEstimation::exact(0)
-                } else {
-                    combine_should_estimations(&estimations, index.get_indexed_points())
-                };
-                Some(
-                    estimation.with_primary_clause(PrimaryCondition::Condition(Box::new(
-                        condition.clone(),
-                    ))),
-                )
+                Some(index.match_any_cardinality(&uuids, condition)?)
             }
             AnyVariants::Integers(integers) => {
                 if integers.is_empty() {
@@ -318,8 +304,8 @@ fn condition_checker_impl<'a, T: MapIndexRead<'a, UuidIntType> + 'a>(
             let list = list
                 .iter()
                 .map(|s| Uuid::parse_str(s).map(|u| u.as_u128()).ok())
-                .collect::<Option<IndexSet<_>>>()?;
-            Some(index.match_any_checker(list, false))
+                .collect::<Option<IndexSet<_, _>>>()?;
+            Some(index.match_any_checker(list.into(), false))
         }
         Match::Except(MatchExcept {
             except: AnyVariants::Strings(list),
@@ -327,8 +313,8 @@ fn condition_checker_impl<'a, T: MapIndexRead<'a, UuidIntType> + 'a>(
             let list = list
                 .iter()
                 .map(|s| Uuid::parse_str(s).map(|u| u.as_u128()).ok())
-                .collect::<Option<IndexSet<_>>>()?;
-            Some(index.match_any_checker(list, true))
+                .collect::<Option<IndexSet<_, _>>>()?;
+            Some(index.match_any_checker(list.into(), true))
         }
         // Conditions this index can't serve.
         Match::Value(MatchValue {

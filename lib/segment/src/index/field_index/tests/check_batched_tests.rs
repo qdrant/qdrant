@@ -84,11 +84,11 @@ fn map_except() {
         &PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
         &FieldCondition::new_match(
             JsonPath::new(KEY),
-            Match::new_except(AnyVariants::Strings(
+            Match::new_except(AnyVariants::Strings(std::sync::Arc::new(
                 ["red".to_string(), "green".to_string()]
                     .into_iter()
                     .collect(),
-            )),
+            ))),
         ),
         &[vec!["outsider"], vec!["red", "outsider"]],
         &[vec![], vec!["red"], vec!["green", "red"]],

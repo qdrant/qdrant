@@ -1,5 +1,6 @@
 use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher, Hash};
+use std::sync::Arc;
 
 use blobstore::Blob;
 use common::bitvec::BitVec;
@@ -8,16 +9,19 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
+use itertools::Either;
 use memchr::memmem::Finder;
 
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::stat_tools::number_of_selected_points;
+use crate::index::field_index::{CardinalityEstimation, PrimaryCondition};
 use crate::index::payload_config::{IndexMutability, StorageType};
+use crate::index::query_estimator::expected_should_estimation;
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
+use crate::types::FieldCondition;
 
 /// Calls `f` for every point of every value that is not in `excluded`.
 fn for_each_point_except<'a, N, I, K, A>(
@@ -157,6 +161,54 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     fn match_cardinality(&self, value: &N) -> OperationResult<CardinalityEstimation> {
         let values_count = self.get_count_for_value(value)?.unwrap_or(0);
         Ok(CardinalityEstimation::exact(values_count))
+    }
+
+    /// For a large set spanning many shards, most keys may be absent here.
+    /// Probe the query set with the smaller segment dictionary in that case.
+    /// Borrow from the query because the index may only expose a key transiently.
+    fn match_any_values<'v, A: BuildHasher + 'v>(
+        &self,
+        values: &'v IndexSet<N::QueryKey, A>,
+    ) -> OperationResult<impl Iterator<Item = &'v N> + use<'a, 'v, N, A, Self>> {
+        // Avoid a dictionary scan and scratch allocation on small or similarly sized inputs.
+        if values.len() < 1024 || values.len() / 2 < self.get_unique_values_count() {
+            return Ok(Either::Left(values.iter().map(Borrow::borrow)));
+        }
+
+        let mut common = Vec::new();
+        self.for_each_value(|key| {
+            if let Some(value) = values.get(key) {
+                common.push(value.borrow());
+            }
+            Ok(())
+        })?;
+        Ok(Either::Right(common.into_iter()))
+    }
+
+    fn match_any_cardinality<A: BuildHasher>(
+        &self,
+        values: &IndexSet<N::QueryKey, A>,
+        condition: &FieldCondition,
+    ) -> OperationResult<CardinalityEstimation> {
+        let total = self.get_indexed_points();
+        // Same bounds and independence estimate as combine_should_estimations
+        // for exact counts, without a CardinalityEstimation per requested key.
+        let mut counts = Vec::new();
+        self.count_for_values_batch(self.match_any_values(values)?, |count| {
+            if let Some(count) = count.filter(|&n| n != 0) {
+                counts.push(count);
+            }
+        })?;
+        let estimation = CardinalityEstimation {
+            primary_clauses: vec![],
+            min: counts.iter().copied().max().unwrap_or(0),
+            max: counts.iter().sum::<usize>().min(total),
+            exp: expected_should_estimation(counts.into_iter(), total),
+        };
+        Ok(
+            estimation
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))),
+        )
     }
 
     /// Estimates cardinality for `except` clause
@@ -301,20 +353,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     /// Condition checker for
     /// - [`crate::types::Match::Any`] (when `negate` is `false`),
     /// - [`crate::types::Match::Except`] (when `negate` is `true`).
-    fn match_any_checker<K, A>(
+    fn match_any_checker(
         &'a self,
-        list: IndexSet<K, A>,
+        list: Arc<IndexSet<N::QueryKey, FnvBuildHasher>>,
         negate: bool,
-    ) -> MapConditionChecker<'a, N, Self>
-    where
-        A: BuildHasher,
-        K: Borrow<N> + Hash + Eq,
-    {
+    ) -> MapConditionChecker<'a, N, Self> {
         let scan = list.len() < INDEXSET_ITER_THRESHOLD;
-        let list = list
-            .iter()
-            .map(|key| <N as MapIndexKey>::to_owned(key.borrow()))
-            .collect();
         MapConditionChecker {
             index: self,
 
@@ -618,13 +662,13 @@ enum MapPredicate<N: MapIndexKey + ?Sized> {
     /// For [`crate::types::Match::Any`] and [`crate::types::Match::Except`],
     /// Linear scan version.
     AnyScan {
-        list: IndexSet<<N as MapIndexKey>::Owned, FnvBuildHasher>,
+        list: Arc<IndexSet<N::QueryKey, FnvBuildHasher>>,
         negate: bool,
     },
     /// For [`crate::types::Match::Any`] and [`crate::types::Match::Except`],
     /// hash-probe version.
     AnyProbe {
-        list: IndexSet<<N as MapIndexKey>::Owned, FnvBuildHasher>,
+        list: Arc<IndexSet<N::QueryKey, FnvBuildHasher>>,
         negate: bool,
     },
 }

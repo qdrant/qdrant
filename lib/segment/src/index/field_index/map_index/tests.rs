@@ -231,6 +231,55 @@ fn test_index_non_ascending_insertion(#[case] on_disk: bool) {
 #[case(IndexType::MutableGridstore)]
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
+fn test_large_match_any(#[case] index_type: IndexType) {
+    use common::condition_checker::ConditionChecker as _;
+
+    use crate::json_path::JsonPath;
+    use crate::types::{AnyVariants, Match, MatchAny};
+
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("match_any").tempdir().unwrap();
+    let data = vec![vec![1, 2], vec![2, 3], vec![4]];
+    save_map_index::<IntPayloadType>(&data, temp_dir.path(), index_type, |v| (*v).into());
+    let index = load_map_index::<IntPayloadType>(&data, temp_dir.path(), index_type);
+
+    for (hits, expected) in [
+        (vec![2, 3, 3], vec![0, 1]),
+        (vec![2], vec![0, 1]),
+        (vec![], vec![]),
+    ] {
+        let small = FieldCondition::new_match(JsonPath::new("key"), Match::from(hits.clone()));
+        let mut keys: Vec<i64> = (100..10_100).collect();
+        keys.extend_from_slice(&hits);
+        let large = FieldCondition::new_match(JsonPath::new("key"), Match::from(keys));
+        let Some(Match::Any(MatchAny {
+            any: AnyVariants::Integers(set),
+        })) = &large.r#match
+        else {
+            unreachable!()
+        };
+        // A segment needs only the intersection, even when the request has thousands of keys.
+        let common: HashSet<_> = index.match_any_values(set).unwrap().copied().collect();
+        assert_eq!(common, HashSet::from_iter(hits));
+        let estimate = index.estimate_cardinality(&large).unwrap().unwrap();
+        assert!(estimate.equals_min_exp_max(&index.estimate_cardinality(&small).unwrap().unwrap()));
+        let mut points: Vec<_> = index.filter(&large).unwrap().unwrap().collect();
+        points.sort_unstable();
+        assert_eq!(points, expected);
+        let refs = std::sync::Arc::strong_count(set);
+        let checker = index.condition_checker(&large).unwrap().unwrap();
+        assert_eq!(std::sync::Arc::strong_count(set), refs + 1);
+        // Include one point with no indexed value.
+        for id in 0..=data.len() as PointOffsetType {
+            assert_eq!(checker.check(id).unwrap(), expected.contains(&id));
+        }
+    }
+}
+
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
 fn test_int_disk_map_index(#[case] index_type: IndexType) {
     let data = vec![
         vec![1, 2, 3, 4, 5, 6],
@@ -1138,7 +1187,7 @@ fn test_uuid_except_filter(#[case] index_type: IndexType) {
     let excluded = Uuid::from_u128(uuids[0]).to_string();
     let condition = FieldCondition::new_match(
         PayloadKeyType::new("test"),
-        Match::new_except(AnyVariants::Strings([excluded].into_iter().collect())),
+        Match::new_except(AnyVariants::Strings(IndexSet::from_iter([excluded]).into())),
     );
     let points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
 
@@ -1212,7 +1261,7 @@ fn test_except_filter_few_matches_at_high_offsets(#[case] index_type: IndexType)
     let excluded = Uuid::from_u128(uuids[0]).to_string();
     let condition = FieldCondition::new_match(
         PayloadKeyType::new("test"),
-        Match::new_except(AnyVariants::Strings([excluded].into_iter().collect())),
+        Match::new_except(AnyVariants::Strings(IndexSet::from_iter([excluded]).into())),
     );
     let mut points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
     points.sort_unstable();

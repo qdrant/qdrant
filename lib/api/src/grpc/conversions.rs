@@ -2527,21 +2527,21 @@ impl From<segment::types::Match> for Match {
             }
             segment::types::Match::Any(any) => match any.any {
                 segment::types::AnyVariants::Strings(strings) => {
-                    let strings = strings.into_iter().collect();
+                    let strings = strings.iter().cloned().collect();
                     MatchValue::Keywords(RepeatedStrings { strings })
                 }
                 segment::types::AnyVariants::Integers(integers) => {
-                    let integers = integers.into_iter().collect();
+                    let integers = integers.iter().copied().collect();
                     MatchValue::Integers(RepeatedIntegers { integers })
                 }
             },
             segment::types::Match::Except(except) => match except.except {
                 segment::types::AnyVariants::Strings(strings) => {
-                    let strings = strings.into_iter().collect();
+                    let strings = strings.iter().cloned().collect();
                     MatchValue::ExceptKeywords(RepeatedStrings { strings })
                 }
                 segment::types::AnyVariants::Integers(integers) => {
-                    let integers = integers.into_iter().collect();
+                    let integers = integers.iter().copied().collect();
                     MatchValue::ExceptIntegers(RepeatedIntegers { integers })
                 }
             },

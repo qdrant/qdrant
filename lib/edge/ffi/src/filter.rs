@@ -313,10 +313,10 @@ impl From<AnyVariants> for SegmentAnyVariants {
     fn from(v: AnyVariants) -> Self {
         match v {
             AnyVariants::Strings { values } => {
-                SegmentAnyVariants::Strings(values.into_iter().collect())
+                SegmentAnyVariants::Strings(std::sync::Arc::new(values.into_iter().collect()))
             }
             AnyVariants::Integers { values } => {
-                SegmentAnyVariants::Integers(values.into_iter().collect())
+                SegmentAnyVariants::Integers(std::sync::Arc::new(values.into_iter().collect()))
             }
         }
     }

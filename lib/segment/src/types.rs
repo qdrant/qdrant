@@ -3322,8 +3322,8 @@ impl ValueVariants {
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AnyVariants {
-    Strings(IndexSet<String, FnvBuildHasher>),
-    Integers(IndexSet<IntPayloadType, FnvBuildHasher>),
+    Strings(Arc<IndexSet<String, FnvBuildHasher>>),
+    Integers(Arc<IndexSet<IntPayloadType, FnvBuildHasher>>),
 }
 
 impl Hash for AnyVariants {
@@ -3331,12 +3331,12 @@ impl Hash for AnyVariants {
         mem::discriminant(self).hash(state);
         match self {
             AnyVariants::Strings(index_set) => {
-                for item in index_set {
+                for item in index_set.iter() {
                     item.hash(state);
                 }
             }
             AnyVariants::Integers(index_set) => {
-                for item in index_set {
+                for item in index_set.iter() {
                     item.hash(state);
                 }
             }
@@ -3593,7 +3593,7 @@ impl From<Vec<String>> for Match {
     fn from(keywords: Vec<String>) -> Self {
         let keywords: IndexSet<String, FnvBuildHasher> = keywords.into_iter().collect();
         Self::Any(MatchAny {
-            any: AnyVariants::Strings(keywords),
+            any: AnyVariants::Strings(keywords.into()),
         })
     }
 }
@@ -3608,7 +3608,7 @@ impl From<Vec<String>> for MatchExcept {
     fn from(keywords: Vec<String>) -> Self {
         let keywords: IndexSet<String, FnvBuildHasher> = keywords.into_iter().collect();
         MatchExcept {
-            except: AnyVariants::Strings(keywords),
+            except: AnyVariants::Strings(keywords.into()),
         }
     }
 }
@@ -3617,7 +3617,7 @@ impl From<Vec<IntPayloadType>> for Match {
     fn from(integers: Vec<IntPayloadType>) -> Self {
         let integers: IndexSet<_, FnvBuildHasher> = integers.into_iter().collect();
         Self::Any(MatchAny {
-            any: AnyVariants::Integers(integers),
+            any: AnyVariants::Integers(integers.into()),
         })
     }
 }
@@ -3626,7 +3626,7 @@ impl From<Vec<IntPayloadType>> for MatchExcept {
     fn from(integers: Vec<IntPayloadType>) -> Self {
         let integers: IndexSet<_, FnvBuildHasher> = integers.into_iter().collect();
         MatchExcept {
-            except: AnyVariants::Integers(integers),
+            except: AnyVariants::Integers(integers.into()),
         }
     }
 }
@@ -4466,7 +4466,7 @@ pub enum Condition {
 #[serde(
     expecting = "Expected some form of condition, which can be a field condition (like {\"key\": ..., \"match\": ... }), or some other mentioned in the documentation: https://qdrant.tech/documentation/concepts/filtering/#filtering-conditions"
 )]
-#[expect(clippy::large_enum_variant, dead_code)]
+#[expect(dead_code)]
 enum ConditionUntagged {
     Field(FieldCondition),
     IsEmpty(IsEmptyCondition),
@@ -6091,7 +6091,7 @@ mod tests {
                 .into_iter()
                 .map(|i| i.to_string())
                 .collect();
-            assert_eq!(kws, &expect);
+            assert_eq!(kws.as_ref(), &expect);
         } else {
             panic!("AnyVariants::Keywords expected");
         }

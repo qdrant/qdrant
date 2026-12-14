@@ -15,7 +15,6 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndex, PayloadFieldIndexRead,
     PrimaryCondition,
 };
-use crate::index::query_estimator::combine_should_estimations;
 use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{
     AnyVariants, FieldCondition, IntPayloadType, Match, MatchAny, MatchExcept, MatchValue,
@@ -152,7 +151,9 @@ fn filter_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
                     None
                 }
             }
-            AnyVariants::Integers(integers) => Some(index.iter_for_values(integers.iter())?),
+            AnyVariants::Integers(integers) => {
+                Some(index.iter_for_values(index.match_any_values(integers)?)?)
+            }
         },
         Some(Match::Except(MatchExcept { except })) => match except {
             AnyVariants::Strings(_) => None,
@@ -190,20 +191,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
                 }
             }
             AnyVariants::Integers(integers) => {
-                let mut estimations = Vec::with_capacity(integers.len());
-                index.count_for_values_batch(integers.iter(), |count| {
-                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
-                })?;
-                let estimation = if estimations.is_empty() {
-                    CardinalityEstimation::exact(0)
-                } else {
-                    combine_should_estimations(&estimations, index.get_indexed_points())
-                };
-                Some(
-                    estimation.with_primary_clause(PrimaryCondition::Condition(Box::new(
-                        condition.clone(),
-                    ))),
-                )
+                Some(index.match_any_cardinality(integers, condition)?)
             }
         },
         Some(Match::Except(MatchExcept { except })) => match except {

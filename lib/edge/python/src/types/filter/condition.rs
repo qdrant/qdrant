@@ -21,7 +21,6 @@ impl FromPyObject<'_, '_> for PyCondition {
 
     fn extract(condition: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         #[derive(FromPyObject)]
-        #[expect(clippy::large_enum_variant)]
         enum Helper {
             Field(PyFieldCondition),
             IsEmpty(PyIsEmptyCondition),
