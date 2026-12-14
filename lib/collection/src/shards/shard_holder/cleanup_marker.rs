@@ -1,14 +1,12 @@
-//! Marker file that tells the background cleaner a local shard holds points outside its hash ring.
+//! Marker file that tells a local shard holds points outside its hash ring, and must be cleaned.
 //!
 //! An aborted scale-down leaves copies of the leaving shard in the shards that stay. The abort
-//! only writes this marker, the cleaner deletes the copies later and then removes the marker.
+//! only writes this marker. A cleanup triggered later deletes the copies, then removes the marker.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -17,7 +15,7 @@ const CLEANUP_MARKER_FILE: &str = "cleanup_marker.json";
 
 #[derive(Serialize, Deserialize)]
 struct Marker {
-    /// New on every write, so the cleaner only removes the marker it cleaned for
+    /// New on every write, so a cleanup only removes the marker it cleaned for
     id: Uuid,
 }
 
@@ -44,30 +42,27 @@ impl TransferCleanup {
     }
 }
 
+/// Writes and removes the cleanup markers of a collection
+///
+/// Writing a marker doesn't start a cleanup. The caller triggers it once the shard may be cleaned,
+/// see `Collection::trigger_marker_cleanup`.
 #[derive(Default)]
 pub struct CleanupMarkers {
     /// Serializes writing and removing markers of this collection
     lock: parking_lot::Mutex<()>,
-    /// Wakes the cleaner when a marker is written
-    notify: Arc<Notify>,
 }
 
 impl CleanupMarkers {
     /// Mark the shard in `shard_path` for cleanup, replacing an existing marker
     pub fn mark(&self, shard_path: &Path) -> CollectionResult<Uuid> {
         let id = Uuid::new_v4();
-        {
-            let _guard = self.lock.lock();
-            common::fs::atomic_save_json(&marker_path(shard_path), &Marker { id }).map_err(
-                |err| {
-                    CollectionError::service_error(format!(
-                        "Failed to write cleanup marker in {}: {err}",
-                        shard_path.display(),
-                    ))
-                },
-            )?;
-        }
-        self.notify.notify_one();
+        let _guard = self.lock.lock();
+        common::fs::atomic_save_json(&marker_path(shard_path), &Marker { id }).map_err(|err| {
+            CollectionError::service_error(format!(
+                "Failed to write cleanup marker in {}: {err}",
+                shard_path.display(),
+            ))
+        })?;
         Ok(id)
     }
 
@@ -94,15 +89,6 @@ impl CleanupMarkers {
                 shard_path.display(),
             ))),
         }
-    }
-
-    pub fn notifier(&self) -> Arc<Notify> {
-        self.notify.clone()
-    }
-
-    /// Wake the cleaner, for example when a shard it skipped may be cleaned now
-    pub fn wake_cleaner(&self) {
-        self.notify.notify_one();
     }
 }
 

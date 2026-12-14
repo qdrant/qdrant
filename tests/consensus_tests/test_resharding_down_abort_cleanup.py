@@ -1,4 +1,4 @@
-"""An aborted resharding-down marks the receiver shards, a background cleaner removes the copies."""
+"""An aborted resharding-down marks the receiver shards, a triggered cleanup removes the copies."""
 
 import pathlib
 
@@ -51,7 +51,7 @@ def assert_cleaned(peer_uris: list[str], timeout: int = 60):
         state = {uri: (count_copies(uri), clean_status(uri)) for uri in peer_uris}
         raise AssertionError(f"not cleaned, (copies, clean status) per peer: {state}")
 
-    # The cleaner only drops copies, every point is still there once
+    # The cleanup only drops copies, every point is still there once
     for uri in peer_uris:
         resp = requests.post(f"{uri}/collections/{COLLECTION}/points/count", json={"exact": True})
         assert_http_ok(resp)

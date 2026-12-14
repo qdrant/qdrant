@@ -120,29 +120,31 @@ pub struct TableOfContent {
     shared_indexing: SharedIndexingSwitch,
     /// Collections changed outside consensus since the last state machine resync
     dirty_collections: parking_lot::Mutex<BTreeSet<CollectionId>>,
-    /// Set once this peer caught up with consensus, then every collection runs its scale-down cleaner
-    scale_down_cleaners_started: AtomicBool,
+    /// Set once this peer caught up with consensus, then every collection cleans shards marked by
+    /// an aborted scale-down when triggered
+    marker_cleanup_enabled: AtomicBool,
 }
 
 impl TableOfContent {
-    /// Start scale-down cleaners of all collections, now and for collections added later
+    /// Allow cleaning shards marked by an aborted scale-down, in every collection now and added
+    /// later, and clean the ones marked now
     ///
     /// Call once this peer caught up with consensus, or at once in single node mode.
-    pub async fn start_scale_down_cleaners(&self) {
-        self.scale_down_cleaners_started
+    pub async fn enable_marker_cleanup(&self) {
+        self.marker_cleanup_enabled
             .store(true, std::sync::atomic::Ordering::Release);
         for collection in self.collections.read().await.values() {
-            collection.start_scale_down_cleaner();
+            collection.enable_marker_cleanup();
         }
     }
 
-    /// Start the scale-down cleaner of a newly added collection, if cleaners already run
-    pub(crate) fn start_scale_down_cleaner_if_started(&self, collection: &Collection) {
+    /// Enable marker cleanup of a newly added collection, if it is enabled already
+    pub(crate) fn enable_marker_cleanup_if_enabled(&self, collection: &Collection) {
         if self
-            .scale_down_cleaners_started
+            .marker_cleanup_enabled
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            collection.start_scale_down_cleaner();
+            collection.enable_marker_cleanup();
         }
     }
 
@@ -337,7 +339,7 @@ impl TableOfContent {
             quota_manager,
             shared_indexing,
             dirty_collections: Default::default(),
-            scale_down_cleaners_started: AtomicBool::new(false),
+            marker_cleanup_enabled: AtomicBool::new(false),
         })
     }
 
@@ -1057,5 +1059,5 @@ common::impl_send_sync_checked!(TableOfContent {
     quota_manager,
     shared_indexing,
     dirty_collections,
-    scale_down_cleaners_started,
+    marker_cleanup_enabled,
 });

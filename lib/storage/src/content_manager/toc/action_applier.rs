@@ -235,10 +235,13 @@ impl TableOfContent {
                 peer_id,
                 state,
             } => {
-                self.get_collection_unchecked(collection)
-                    .await?
+                let collection = self.get_collection_unchecked(collection).await?;
+                collection
                     .apply_replica_state(*shard_id, *peer_id, *state)
                     .await?;
+
+                // A replica that rejected the deletes of its cleanup may accept them now
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -268,6 +271,9 @@ impl TableOfContent {
                 })?;
 
                 replica_set.remove_peer(*peer_id).await?;
+
+                // A removed local replica drops its marker
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -406,6 +412,9 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
+                // Clearing the resharding unblocks the shards marked during it
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -426,6 +435,9 @@ impl TableOfContent {
                     .mark_scale_down_receivers(key)
                     .await?;
 
+                // Usually still blocked by the resharding, clearing it triggers again
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -433,6 +445,8 @@ impl TableOfContent {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder.write().await.revert_resharding_hashring(key);
+
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -484,6 +498,9 @@ impl TableOfContent {
                     TransferOutcome::Finish => shard_holder.register_finish_transfer(key)?,
                     TransferOutcome::Abort => shard_holder.register_abort_transfer(key)?,
                 };
+
+                // The last action of a transfer end, the source and target are no proxies anymore
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -596,8 +613,8 @@ impl TableOfContent {
             collection.print_warnings().await;
             let collection = Arc::new(collection);
             let mut collections = self.collections.write().await;
-            // Under the lock, so `start_scale_down_cleaners` either finds it or has set the flag already
-            self.start_scale_down_cleaner_if_started(&collection);
+            // Under the lock, so `enable_marker_cleanup` either finds it or has set the flag already
+            self.enable_marker_cleanup_if_enabled(&collection);
             collections.insert(name.to_string(), collection.clone());
             drop(collections);
             self.telemetry.init_snapshot_telemetry(name);

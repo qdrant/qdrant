@@ -179,14 +179,14 @@ fn create_collection_action_replay() {
 }
 
 #[test]
-fn create_collection_action_starts_scale_down_cleaner() {
+fn create_collection_action_enables_marker_cleanup() {
     let (_storage_dir, handle, dispatcher) = new_dispatcher();
     create_collection(&handle, &dispatcher, "other");
 
     let pass = new_unchecked_verification_pass();
     let toc = dispatcher.toc(&FULL_ACCESS, &pass);
     // This peer caught up before the collection exists
-    handle.block_on(toc.start_scale_down_cleaners());
+    handle.block_on(toc.enable_marker_cleanup());
 
     let state = create_collection_action_state(&toc.collection_state("other").unwrap());
     toc.apply_action(Action::CreateCollection {
@@ -195,12 +195,72 @@ fn create_collection_action_starts_scale_down_cleaner() {
     })
     .unwrap();
 
+    let collection = get_test_collection(&handle, toc);
+    let own = handle.block_on(abort_scale_down_with_copies(&collection));
+    handle
+        .block_on(wait_cleaned(&collection, own, Duration::from_secs(15)))
+        .expect("marker cleanup must clean a collection created by consensus");
+}
+
+#[test]
+fn unregister_transfer_action_triggers_marker_cleanup() {
+    let (_storage_dir, handle, dispatcher) = new_dispatcher();
+    create_collection(&handle, &dispatcher, "other");
+
+    let pass = new_unchecked_verification_pass();
+    let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+    handle.block_on(toc.enable_marker_cleanup());
+    let state = create_collection_action_state(&toc.collection_state("other").unwrap());
+    toc.apply_action(Action::CreateCollection {
+        collection: "test".into(),
+        state: Box::new(state),
+    })
+    .unwrap();
+    let collection = get_test_collection(&handle, toc);
+
+    // A transfer out of the receiver blocks its cleanup
+    let transfer = ShardTransfer {
+        from: toc.this_peer_id,
+        ..ordinary_transfer()
+    };
+    toc.apply_action(Action::RegisterTransfer {
+        collection: "test".into(),
+        transfer: transfer.clone(),
+    })
+    .unwrap();
+    let own = handle.block_on(abort_scale_down_with_copies(&collection));
+    handle
+        .block_on(wait_cleaned(&collection, own, Duration::from_secs(1)))
+        .expect_err("a transfer must block the cleanup");
+
+    // Nothing polls, unregistering the transfer triggers the cleanup
+    toc.apply_action(Action::UnregisterTransfer {
+        collection: "test".into(),
+        key: transfer.key(),
+        outcome: TransferOutcome::Abort,
+    })
+    .unwrap();
+    handle
+        .block_on(wait_cleaned(&collection, own, Duration::from_secs(5)))
+        .expect("the transfer end must trigger the cleanup");
+}
+
+fn get_test_collection(
+    handle: &Handle,
+    toc: &storage::content_manager::toc::TableOfContent,
+) -> Arc<collection::collection::Collection> {
     let collection_pass = FULL_ACCESS
         .check_collection_access("test", AccessRequirements::new(), "test")
         .unwrap();
-    let collection = handle
+    handle
         .block_on(toc.get_collection(&collection_pass))
-        .unwrap();
+        .unwrap()
+}
+
+/// Put points of both shards into shard 0 and abort a scale-down of shard 1, which marks shard 0
+///
+/// Returns how many of the points belong in shard 0.
+async fn abort_scale_down_with_copies(collection: &collection::collection::Collection) -> usize {
     let key = ReshardKey {
         uuid: uuid::Uuid::new_v4(),
         direction: ReshardingDirection::Down,
@@ -209,82 +269,95 @@ fn create_collection_action_starts_scale_down_cleaner() {
         shard_key: None,
     };
 
-    handle.block_on(async {
-        // Points of both shards in shard 0, as a scale-down of shard 1 leaves them
-        let ids: Vec<u64> = (0..20).collect();
-        let own = {
-            let holder = collection.shards_holder();
-            let holder = holder.read().await;
-            let ring = holder.hash_ring_router(0).unwrap();
+    // Points of both shards in shard 0, as a scale-down of shard 1 leaves them
+    let ids: Vec<u64> = (0..20).collect();
+    let own = {
+        let holder = collection.shards_holder();
+        let holder = holder.read().await;
+        let ring = holder.hash_ring_router(0).unwrap();
+        ids.iter()
+            .filter(|&&id| ring.is_in_shard(&segment::types::ExtendedPointId::from(id), 0))
+            .count()
+    };
+    assert!(own < ids.len());
+    let operation = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::PointsList(
             ids.iter()
-                .filter(|&&id| ring.is_in_shard(&segment::types::ExtendedPointId::from(id), 0))
-                .count()
-        };
-        assert!(own < ids.len());
-        let operation = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
-            PointInsertOperationsInternal::PointsList(
-                ids.iter()
-                    .map(|&id| PointStructPersisted {
-                        id: id.into(),
-                        vector: VectorStructPersisted::Single(vec![1.0; 10]),
-                        payload: None,
-                    })
-                    .collect(),
-            ),
-        ));
+                .map(|&id| PointStructPersisted {
+                    id: id.into(),
+                    vector: VectorStructPersisted::Single(vec![1.0; 10]),
+                    payload: None,
+                })
+                .collect(),
+        ),
+    ));
+    collection
+        .shards_holder()
+        .read()
+        .await
+        .get_shard(0)
+        .unwrap()
+        .update_local(operation.into(), WaitUntil::Visible, None, false)
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    collection
+        .shards_holder()
+        .write()
+        .await
+        .start_resharding_unchecked(key.clone(), None)
+        .await
+        .unwrap();
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    assert!(
         collection
             .shards_holder()
             .read()
             .await
-            .get_shard(0)
-            .unwrap()
-            .update_local(operation.into(), WaitUntil::Visible, None, false)
-            .measured(AmbientContext::new())
-            .await
-            .unwrap();
+            .is_marked_for_cleanup(0)
+    );
 
-        collection
-            .shards_holder()
-            .write()
-            .await
-            .start_resharding_unchecked(key.clone(), None)
-            .await
-            .unwrap();
-        collection
-            .abort_resharding(key, false, Default::default())
-            .await
-            .unwrap();
+    own
+}
 
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let holder = collection.shards_holder();
-                let holder = holder.read().await;
-                let count = holder
-                    .get_shard(0)
-                    .unwrap()
-                    .count_local(
-                        Arc::new(CountRequestInternal {
-                            filter: None,
-                            exact: true,
-                        }),
-                        None,
-                        DeferredBehavior::WithDeferred,
-                    )
-                    .measured(AmbientContext::new())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .count;
-                if count == own && !holder.is_marked_for_cleanup(0) {
-                    break;
-                }
-                drop(holder);
-                tokio::time::sleep(Duration::from_millis(50)).await;
+/// Wait until shard 0 holds only its `own` points and is not marked anymore
+async fn wait_cleaned(
+    collection: &collection::collection::Collection,
+    own: usize,
+    timeout: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let holder = collection.shards_holder();
+            let holder = holder.read().await;
+            let count = holder
+                .get_shard(0)
+                .unwrap()
+                .count_local(
+                    Arc::new(CountRequestInternal {
+                        filter: None,
+                        exact: true,
+                    }),
+                    None,
+                    DeferredBehavior::WithDeferred,
+                )
+                .measured(AmbientContext::new())
+                .await
+                .unwrap()
+                .unwrap()
+                .count;
+            if count == own && !holder.is_marked_for_cleanup(0) {
+                break;
             }
-        })
-        .await
-        .expect("the scale-down cleaner must clean a collection created by consensus");
-    });
+            drop(holder);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
 }
 
 #[test]

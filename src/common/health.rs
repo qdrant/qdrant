@@ -45,7 +45,7 @@ pub struct HealthChecker {
     // Used to drive the health checker task and avoid constant polling.
     check_ready_signal: Arc<sync::Notify>,
     // Set once a peer confirms this peer reached the cluster commit, even if shards are unhealthy.
-    // Once set to `true`, it should not change back to `false`.
+    // Once set to `true`, it should not change back to `false`. Then marker cleanup is enabled.
     caught_up: Arc<AtomicBool>,
     _cancel: cancel::DropGuard,
 }
@@ -239,7 +239,7 @@ impl Task {
 
         self.set_ready();
 
-        // Scale-down cleaners need a catch-up confirmed by a peer, keep asking
+        // Marker cleanup needs a catch-up confirmed by a peer, keep asking
         while !self.caught_up.load(atomic::Ordering::Acquire) {
             self.check_ready_signal.notified().await;
             self.try_catch_up().await;
@@ -437,8 +437,16 @@ impl Task {
         unhealthy_shards
     }
 
+    /// Remember this peer caught up, and enable marker cleanup the first time
+    ///
+    /// Marker cleanup needs an up-to-date hash ring. It doesn't wait for readiness, a shard that
+    /// never heals would keep it off.
     fn set_caught_up(&self) {
-        self.caught_up.store(true, atomic::Ordering::Release);
+        if self.caught_up.swap(true, atomic::Ordering::AcqRel) {
+            return;
+        }
+        let toc = self.toc.clone();
+        tokio::spawn(async move { toc.enable_marker_cleanup().await });
     }
 
     fn set_ready(&self) {

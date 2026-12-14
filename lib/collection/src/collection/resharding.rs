@@ -294,6 +294,9 @@ impl Collection {
         // so a crash at any earlier point replays the whole operation.
         shard_holder.clear_resharding_state(&resharding_key)?;
 
+        // A marked shard skipped during the resharding may be cleaned now
+        self.trigger_marker_cleanup();
+
         Ok(())
     }
 
@@ -380,8 +383,8 @@ impl Collection {
             }
         }
 
-        // 3. Scale-down: mark the shards that received points from the target shard, the
-        //    background cleaner deletes them
+        // 3. Scale-down: mark the shards that received points from the target shard, a cleanup
+        //    triggered once the resharding is gone deletes them
         shard_holder
             .mark_scale_down_receivers(&resharding_key)
             .await?;
@@ -444,6 +447,9 @@ impl Collection {
         // 8. Clear persisted resharding state. This is the *last* step,
         //    so a crash at any earlier point replays the whole operation.
         shard_holder.clear_resharding_state(&resharding_key)?;
+
+        // The marked receivers may be cleaned now
+        self.trigger_marker_cleanup();
 
         Ok(())
     }

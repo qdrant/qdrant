@@ -63,8 +63,6 @@ impl Collection {
             .await?;
         self.mark_receivers_of_missed_abort(resharding.as_ref(), &shards)
             .await?;
-        let resharding_cleared =
-            resharding.is_none() && self.shards_holder.read().await.resharding_state().is_some();
         self.apply_reshard_state(resharding).await?;
         self.apply_shard_info(shards, shards_key_mapping, target_shard_number)
             .await?;
@@ -74,10 +72,8 @@ impl Collection {
         // This ensures segments have the correct vector storages after a Raft snapshot.
         self.apply_vector_name_schema(old_collection_config, &new_config)
             .await?;
-        // A marked shard skipped during the resharding may be cleaned now, the rings are rebuilt
-        if resharding_cleared {
-            self.cleanup_notify.notify_one();
-        }
+        // The snapshot may have ended transfers or a resharding that blocked a marked shard
+        self.trigger_marker_cleanup();
         Ok(())
     }
 

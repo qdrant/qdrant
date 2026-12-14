@@ -51,7 +51,7 @@ pub struct ShardHolder {
     pub(crate) shard_transfers: Arc<SaveOnDisk<HashSet<ShardTransfer>>>,
     pub(crate) shard_transfer_changes: broadcast::Sender<ShardTransferChange>,
     pub(crate) resharding_state: SaveOnDisk<Option<ReshardState>>,
-    /// Marker files of local shards the background cleaner must clean
+    /// Marker files of local shards that must be cleaned
     pub(crate) cleanup_markers: CleanupMarkers,
     /// Hash rings per shard key
     ///

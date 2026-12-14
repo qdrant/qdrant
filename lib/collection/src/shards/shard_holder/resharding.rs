@@ -85,12 +85,8 @@ impl ShardHolder {
         self.resharding_state
             .write_optional(|current| (current != &state).then(|| state.clone()))?;
 
-        match ring {
-            Some((key, ring)) => {
-                self.rings.insert(key, ring);
-            }
-            // A marked shard skipped during the resharding may be cleaned now
-            None => self.cleanup_markers.wake_cleaner(),
+        if let Some((key, ring)) = ring {
+            self.rings.insert(key, ring);
         }
 
         Ok(())
@@ -463,8 +459,8 @@ impl ShardHolder {
         replicas
     }
 
-    /// Scale-down resharding only. Mark the local shards that stay for cleanup, the background
-    /// cleaner deletes the points copied into them from the target shard.
+    /// Scale-down resharding only. Mark the local shards that stay for cleanup, a cleanup
+    /// triggered later deletes the points copied into them from the target shard.
     pub async fn mark_scale_down_receivers(
         &self,
         resharding_key: &ReshardKey,
@@ -480,7 +476,7 @@ impl ShardHolder {
     /// Mark local shards of `shard_key` for cleanup, except `leaving`
     ///
     /// Proxied shards are marked too, a transfer source keeps its data. Dummy shards are marked
-    /// too, they may load their data again on a restart. The cleaner skips them until then.
+    /// too, they may load their data again on a restart. The cleanup skips them until then.
     pub(crate) async fn mark_receivers(
         &self,
         shard_key: Option<&ShardKey>,
@@ -509,9 +505,14 @@ impl ShardHolder {
             .collect()
     }
 
+    /// Id of the cleanup marker of a local shard, `None` if it is not marked
+    pub fn cleanup_marker(&self, shard_id: ShardId) -> Option<Uuid> {
+        let shard = self.get_shard(shard_id)?;
+        self.cleanup_markers.read(&shard.shard_path)
+    }
+
     pub fn is_marked_for_cleanup(&self, shard_id: ShardId) -> bool {
-        self.get_shard(shard_id)
-            .is_some_and(|shard| self.cleanup_markers.read(&shard.shard_path).is_some())
+        self.cleanup_marker(shard_id).is_some()
     }
 
     /// Whether a marked shard must not be cleaned right now
@@ -629,9 +630,6 @@ impl ShardHolder {
             Some(state) if state.matches(resharding_key) => Some(None),
             _ => None,
         })?;
-
-        // A marked shard skipped during the resharding may be cleaned now
-        self.cleanup_markers.wake_cleaner();
 
         Ok(())
     }

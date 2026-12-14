@@ -7,7 +7,7 @@ use collection::operations::point_ops::{
     BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal, PointOperations,
     WriteOrdering,
 };
-use collection::operations::types::CountRequestInternal;
+use collection::operations::types::{CountRequestInternal, UpdateStatus};
 use collection::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use collection::shards::channel_service::ChannelService;
 use collection::shards::remote_shard::RemoteShard;
@@ -34,10 +34,10 @@ use crate::common::{NoopReshardingConsensus, load_local_collection, simple_colle
 const POINTS: usize = 100;
 const RECEIVER: ShardId = 0;
 const REMOVED: ShardId = 1;
-/// The cleaner cleans an unblocked shard on its first look
+/// A triggered cleanup cleans an unblocked shard right away
 const QUICK: Duration = Duration::from_secs(5);
-/// A shard unblocked by a transfer end waits for the cleaner's next look, every 10 seconds
-const AFTER_POLL: Duration = Duration::from_secs(15);
+/// Long enough for a cleanup to run, if something had started one
+const NOTHING_RUNS: Duration = Duration::from_millis(500);
 
 #[rstest]
 #[case::queue_proxy(false)]
@@ -65,9 +65,9 @@ async fn test_abort_resharding_down_cleans_transfer_source(#[case] forward: bool
         .unwrap();
     assert!(is_marked(&collection, RECEIVER).await);
 
-    // The cleaner skips a proxied shard
-    collection.start_scale_down_cleaner();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The cleanup skips a proxied shard
+    collection.enable_marker_cleanup();
+    tokio::time::sleep(NOTHING_RUNS).await;
     assert_eq!(count(&collection, RECEIVER).await, POINTS);
 
     if forward {
@@ -75,7 +75,11 @@ async fn test_abort_resharding_down_cleans_transfer_source(#[case] forward: bool
     } else {
         receiver.revert_queue_proxy_local().await;
     }
-    wait_for_total(&collection, POINTS, AFTER_POLL).await;
+    // Nothing polls, the transfer end triggers the cleanup
+    tokio::time::sleep(NOTHING_RUNS).await;
+    assert_eq!(count(&collection, RECEIVER).await, POINTS);
+    collection.trigger_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
 }
 
 #[rstest]
@@ -115,7 +119,7 @@ async fn test_abort_resharding_down_cleans_transfer_target_when_transfer_ends(
         .await
         .unwrap();
     assert!(is_marked(&collection, RECEIVER).await);
-    collection.start_scale_down_cleaner();
+    collection.enable_marker_cleanup();
 
     // Transfer brings the copies back
     let receiver = replica_set(&collection, RECEIVER).await;
@@ -137,9 +141,11 @@ async fn test_abort_resharding_down_cleans_transfer_target_when_transfer_ends(
         .await
         .register_finish_transfer(&transfer.key())
         .unwrap();
+    // Consensus triggers the cleanup when it unregisters a transfer
+    collection.trigger_marker_cleanup();
 
     if another {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(NOTHING_RUNS).await;
         assert_eq!(
             count(&collection, RECEIVER).await,
             POINTS,
@@ -150,18 +156,18 @@ async fn test_abort_resharding_down_cleans_transfer_target_when_transfer_ends(
             .await
             .register_finish_transfer(&other.key())
             .unwrap();
+        collection.trigger_marker_cleanup();
     }
-    wait_for_total(&collection, POINTS, AFTER_POLL).await;
+    wait_for_total(&collection, POINTS, QUICK).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_abort_resharding_down_cleans_with_running_cleaner() {
+async fn test_abort_resharding_down_cleans_after_marking_during_resharding() {
     let (_dir, collection, key) = resharding_down_with_copies().await;
-    collection.start_scale_down_cleaner();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    collection.enable_marker_cleanup();
 
-    // Consensus marks the receivers before it clears the resharding state, the cleaner wakes
-    // up in between and must retry once the resharding is gone
+    // Consensus marks the receivers before it clears the resharding state, a cleanup triggered in
+    // between is blocked and must run again once the resharding is gone
     collection
         .shards_holder()
         .read()
@@ -169,7 +175,9 @@ async fn test_abort_resharding_down_cleans_with_running_cleaner() {
         .mark_scale_down_receivers(&key)
         .await
         .unwrap();
+    collection.trigger_marker_cleanup();
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(is_marked(&collection, RECEIVER).await);
 
     collection
         .abort_resharding(key, false, Default::default())
@@ -193,15 +201,15 @@ async fn test_abort_resharding_down_drops_marker_of_removed_replica() {
         .remove_peer(0)
         .await
         .unwrap();
-    // Removing a replica only clears its data files
+    // Removing a replica only clears its data files, the cleanup drops the marker
     assert!(is_marked(&collection, RECEIVER).await);
-    collection.start_scale_down_cleaner();
+    collection.enable_marker_cleanup();
 
     let deadline = tokio::time::Instant::now() + QUICK;
     while is_marked(&collection, RECEIVER).await {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the cleaner must drop the marker of a removed replica",
+            "the cleanup must drop the marker of a removed replica",
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -221,7 +229,7 @@ async fn test_abort_resharding_down_keeps_marker_of_dead_replica() {
         .unwrap();
 
     // A dead replica rejects the deletes, the marker must stay until they apply
-    collection.start_scale_down_cleaner();
+    collection.enable_marker_cleanup();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(is_marked(&collection, RECEIVER).await);
     assert_eq!(count(&collection, RECEIVER).await, POINTS);
@@ -231,7 +239,54 @@ async fn test_abort_resharding_down_keeps_marker_of_dead_replica() {
         .set_replica_state(0, ReplicaState::Active)
         .await
         .unwrap();
-    wait_for_total(&collection, POINTS, AFTER_POLL).await;
+    // Consensus triggers the cleanup when it sets a replica state
+    collection.trigger_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleanup_request_cleans_marked_shard() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    assert!(is_marked(&collection, RECEIVER).await);
+
+    let request = || collection.cleanup_local_shard(RECEIVER, true, Some(QUICK));
+
+    // Before this peer caught up, its hash ring may be stale, a request must not clean yet
+    let result = request().await.unwrap();
+    assert_eq!(result.status, UpdateStatus::Acknowledged);
+    assert_eq!(count(&collection, RECEIVER).await, POINTS);
+    assert!(is_marked(&collection, RECEIVER).await);
+
+    // The triggered cleanup fails on a dead replica, then it becomes active without a trigger
+    replica_set(&collection, RECEIVER)
+        .await
+        .set_replica_state(0, ReplicaState::Dead)
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    replica_set(&collection, RECEIVER)
+        .await
+        .set_replica_state(0, ReplicaState::Active)
+        .await
+        .unwrap();
+    tokio::time::sleep(NOTHING_RUNS).await;
+    assert!(is_marked(&collection, RECEIVER).await);
+    assert_eq!(count(&collection, RECEIVER).await, POINTS);
+
+    // Cluster manager requests a cleanup, it only completes once the marker is gone
+    let result = request().await.unwrap();
+    assert_eq!(result.status, UpdateStatus::Completed);
+    assert!(!is_marked(&collection, RECEIVER).await);
+    wait_for_total(&collection, POINTS, QUICK).await;
+
+    // Clean now, so requesting again completes at once
+    let result = request().await.unwrap();
+    assert_eq!(result.status, UpdateStatus::Completed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -243,7 +298,7 @@ async fn test_abort_resharding_down_cleans_after_restart() {
         .unwrap();
     assert!(is_marked(&collection, RECEIVER).await);
 
-    // Restart before the cleaner ran
+    // Restart before the cleanup ran
     collection.stop_gracefully().await;
     drop(collection);
     let collection = load_local_collection(
@@ -254,7 +309,7 @@ async fn test_abort_resharding_down_cleans_after_restart() {
     .measured(AmbientContext::new())
     .await;
     assert!(is_marked(&collection, RECEIVER).await);
-    // Cluster manager must not take a marked shard for clean while no cleaner runs
+    // Cluster manager must not take a marked shard for clean while no cleanup runs
     assert!(matches!(
         collection
             .clean_local_shards_statuses()
@@ -263,7 +318,8 @@ async fn test_abort_resharding_down_cleans_after_restart() {
         Some(ShardCleanStatusTelemetry::Started),
     ));
 
-    collection.start_scale_down_cleaner();
+    // Catching up with consensus after the restart enables the cleanup, which cleans at once
+    collection.enable_marker_cleanup();
     wait_for_total(&collection, POINTS, QUICK).await;
 }
 
@@ -303,7 +359,7 @@ async fn test_abort_resharding_down_collection_snapshot_keeps_marker() {
     assert!(!is_marked(&restored, REMOVED).await);
     assert_eq!(count(&restored, RECEIVER).await, POINTS);
 
-    restored.start_scale_down_cleaner();
+    restored.enable_marker_cleanup();
     wait_for_total(&restored, POINTS, QUICK).await;
 }
 
@@ -319,6 +375,7 @@ async fn test_abort_resharding_down_shard_snapshot_marks_restored_shard() {
     // Restore both shards into another collection, only the receiver's snapshot holds copies
     let other_dir = Builder::new().prefix("other").tempdir().unwrap();
     let other = simple_collection_fixture(other_dir.path(), 2).await;
+    other.enable_marker_cleanup();
     let temp_dir = Builder::new().prefix("temp").tempdir().unwrap();
     for shard_id in [RECEIVER, REMOVED] {
         let snapshot = collection
@@ -349,15 +406,13 @@ async fn test_abort_resharding_down_shard_snapshot_marks_restored_shard() {
         .await
         .unwrap();
     }
-    assert!(is_marked(&other, RECEIVER).await);
     assert!(!is_marked(&other, REMOVED).await);
-    assert_eq!(count(&other, RECEIVER).await, POINTS);
 
-    other.start_scale_down_cleaner();
+    // The restore triggers the cleanup of the restored shard
     wait_for_total(&other, POINTS, QUICK).await;
 
     // Once cleaned, a snapshot carries no marker anymore
-    collection.start_scale_down_cleaner();
+    collection.enable_marker_cleanup();
     wait_for_total(&collection, POINTS, QUICK).await;
     let snapshot = collection
         .create_shard_snapshot(RECEIVER, temp_dir.path())
@@ -436,7 +491,7 @@ async fn wait_for_total(collection: &Collection, expected: usize, timeout: Durat
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let total = count(collection, RECEIVER).await + count(collection, REMOVED).await;
-        // The cleaner removes the marker right after the deletes become visible
+        // The cleanup removes the marker right after the deletes become visible
         let marked = is_marked(collection, RECEIVER).await;
         if total == expected && !marked {
             return;

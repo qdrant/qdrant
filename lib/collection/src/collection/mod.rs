@@ -24,17 +24,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use cancel::DropGuard;
 use clean::ShardCleanTasks;
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::storage_version::StorageVersion;
 use common::universal_io::MmapFs;
+use scale_down_cleaner::MarkerCleanupOwner;
 use segment::types::{SeqNumberType, ShardKey};
 use semver::Version;
 use shard::operations::optimization::{OptimizationsRequestOptions, OptimizationsResponse};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, RwLock};
 
 pub use self::resharding::AbortReshardingScope;
 pub use crate::collection::collection_ops::ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION;
@@ -100,10 +100,8 @@ pub struct Collection {
     collection_stats_cache: CollectionSizeStatsCache,
     // Background tasks to clean shards
     shard_clean_tasks: ShardCleanTasks,
-    // Background cleaner for shards marked by an aborted scale-down, see `scale_down_cleaner`
-    scale_down_cleaner: parking_lot::Mutex<Option<DropGuard>>,
-    // Wakes the scale-down cleaner when a shard is marked
-    cleanup_notify: Arc<Notify>,
+    // Cleans shards marked by an aborted scale-down when triggered, see `scale_down_cleaner`
+    marker_cleanup: MarkerCleanupOwner,
     // Coordinates background optimizer recreation: at most one runs at a time, and requests that
     // arrive while one is running are coalesced into a single re-run.
     recreate_optimizers_state: Arc<RecreateOptimizersState>,
@@ -184,7 +182,6 @@ impl Collection {
                 .await?;
         }
 
-        let cleanup_notify = shard_holder.cleanup_markers.notifier();
         let shared_shard_holder = SharedShardHolder::new(shard_holder);
 
         let collection_stats_cache = CollectionSizeStatsCache::new_with_values(
@@ -217,8 +214,7 @@ impl Collection {
             optimizer_resource_budget,
             collection_stats_cache,
             shard_clean_tasks: Default::default(),
-            scale_down_cleaner: Default::default(),
-            cleanup_notify,
+            marker_cleanup: Default::default(),
             recreate_optimizers_state: Default::default(),
         })
     }
@@ -309,7 +305,6 @@ impl Collection {
             )
             .await;
 
-        let cleanup_notify = shard_holder.cleanup_markers.notifier();
         let shared_shard_holder = SharedShardHolder::new(shard_holder);
 
         let collection_stats_cache = CollectionSizeStatsCache::new_with_values(
@@ -340,13 +335,13 @@ impl Collection {
             optimizer_resource_budget,
             collection_stats_cache,
             shard_clean_tasks: Default::default(),
-            scale_down_cleaner: Default::default(),
-            cleanup_notify,
+            marker_cleanup: Default::default(),
             recreate_optimizers_state: Default::default(),
         }
     }
 
     pub async fn stop_gracefully(&self) {
+        self.marker_cleanup.stop();
         let mut owned_holder = self.shards_holder.write().await;
         owned_holder.stop_gracefully().await;
     }
@@ -1326,7 +1321,6 @@ common::impl_send_sync_checked!(Collection {
     optimizer_resource_budget,
     collection_stats_cache,
     shard_clean_tasks,
-    scale_down_cleaner,
-    cleanup_notify,
+    marker_cleanup,
     recreate_optimizers_state,
 });

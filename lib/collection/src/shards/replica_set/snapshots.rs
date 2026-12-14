@@ -82,7 +82,7 @@ impl ShardReplicaSet {
         })?;
 
         // Carry the cleanup marker, the archived data holds the stray points it stands for. Check
-        // before the data is archived: the cleaner removes the marker only once its deletes are
+        // before the data is archived: a cleanup removes the marker only once its deletes are
         // visible, so a missing marker means the archived data is clean.
         let cleanup_marker = match &*local_read {
             Some(Shard::Local(_) | Shard::ForwardProxy(_) | Shard::QueueProxy(_))

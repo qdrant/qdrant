@@ -464,7 +464,7 @@ def test_resharding_down_abort_cleanup(tmp_path: pathlib.Path, peers: int):
         assert replica["state"] == "Active"
 
     # Assert that forwarded and/or migrated points are deleted from non-target replicas
-    # by the background cleaner
+    # by the triggered cleanup
     for shard_id, peer_uri in enumerate(replica_uris):
         wait_for(
             lambda: count_local_points(peer_uri, shard_id, target_shard_id, exact=True) == 0,

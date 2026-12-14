@@ -363,7 +363,7 @@ impl ShardHolder {
             .restore_local_replica_from(snapshot_shard_path, recovery_type, collection_path, cancel)
             .await?;
 
-        // Mark again, the cleaner may have cleaned the replaced data and removed the first marker
+        // Mark again, a cleanup may have cleaned the replaced data and removed the first marker
         if cleanup && res {
             self.cleanup_markers.mark(&replica_set.shard_path)?;
         }

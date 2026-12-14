@@ -12,6 +12,7 @@ use parking_lot::RwLock;
 use segment::types::ExtendedPointId;
 use tokio::sync::watch::{Receiver, Sender};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use super::Collection;
 use crate::operations::point_ops::PointOperations;
@@ -93,35 +94,37 @@ impl ShardCleanTasks {
         Self::await_task(receiver, wait, timeout).await
     }
 
-    /// Clean a shard marked for cleanup with a fresh task, and await the result
+    /// Clean a shard marked for cleanup, and await the result
     ///
-    /// Returns `false` if a requested clean of the shard is running, or if the task stopped early
-    /// because a transfer or resharding started.
+    /// The task removes the marker with id `marker` once the shard is clean. Returns `false` if a
+    /// requested clean of the shard is running, or if the task stopped early because a transfer
+    /// or resharding started.
     pub(super) async fn clean_marked(
         &self,
         shards_holder: &SharedShardHolder,
         shard_id: ShardId,
+        marker: Uuid,
     ) -> CollectionResult<bool> {
-        let (mut receiver, replaced) = {
+        let mut receiver = {
             let mut tasks = self.tasks.write();
-            // Don't cancel a clean that cluster manager waits for, try again once it's over
-            if tasks
-                .get(&shard_id)
-                .is_some_and(|task| task.mode == CleanMode::Requested && task.is_running())
-            {
-                return Ok(false);
+            match tasks.get(&shard_id) {
+                Some(task) if task.is_running() => match task.mode {
+                    // Don't cancel a clean that cluster manager waits for, it requests a clean
+                    // again while the shard is still marked
+                    CleanMode::Requested => return Ok(false),
+                    // Join, cleaning again would not delete more. A newer marker triggers again.
+                    CleanMode::Marker(_) => task.status.clone(),
+                },
+                // Never join a finished task, it may have finished before the shard was marked
+                Some(_) | None => {
+                    let task =
+                        ShardCleanTask::new(shards_holder, shard_id, CleanMode::Marker(marker));
+                    let receiver = task.status.clone();
+                    tasks.insert(shard_id, task);
+                    receiver
+                }
             }
-            // Never join an earlier task, it may have finished before the shard was marked
-            let task = ShardCleanTask::new(shards_holder, shard_id, CleanMode::Marker);
-            let receiver = task.status.clone();
-            let replaced = tasks.insert(shard_id, task).map(ShardCleanTask::abort);
-            (receiver, replaced)
         };
-        if let Some(handle) = replaced
-            && let Err(err) = handle.await
-        {
-            log::error!("Failed to join shard clean task: {err}");
-        }
 
         loop {
             match receiver.borrow_and_update().deref() {
@@ -138,6 +141,36 @@ impl ShardCleanTasks {
                 return Ok(false);
             }
         }
+    }
+
+    /// Clean a shard marked for cleanup on request, and await the result like
+    /// [`Self::clean_and_await`]
+    ///
+    /// Joins a running clean of the shard. Never joins a finished one, it may have finished before
+    /// the shard was marked.
+    async fn clean_marked_and_await(
+        &self,
+        shards_holder: &SharedShardHolder,
+        shard_id: ShardId,
+        marker: Uuid,
+        wait: bool,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<UpdateStatus> {
+        let receiver = {
+            let mut tasks = self.tasks.write();
+            match tasks.get(&shard_id) {
+                Some(task) if task.is_running() => task.status.clone(),
+                Some(_) | None => {
+                    let task =
+                        ShardCleanTask::new(shards_holder, shard_id, CleanMode::Marker(marker));
+                    let receiver = task.status.clone();
+                    tasks.insert(shard_id, task);
+                    receiver
+                }
+            }
+        };
+
+        Self::await_task(receiver, wait, timeout).await
     }
 
     /// Await for an ongoing task to finish by its status receiver
@@ -381,16 +414,25 @@ async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<b
     Ok(result.is_some())
 }
 
-/// Who asked for a clean task
+/// Why a shard is cleaned
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CleanMode {
-    /// The cleanup endpoint, for example cluster manager after a resharding
+    /// The cleanup endpoint on an unmarked shard, for example cluster manager during a resharding
     Requested,
-    /// The background cleaner, for a shard marked by an aborted scale-down
+    /// A shard marked by an aborted scale-down, with the id of the marker
     ///
     /// Stops when a transfer or a resharding of the shard key starts. Their points must not be
-    /// filtered with the current hash ring.
-    Marker,
+    /// filtered with the current hash ring. Removes the marker once the shard is clean.
+    Marker(Uuid),
+}
+
+impl CleanMode {
+    fn is_marker(self) -> bool {
+        match self {
+            CleanMode::Requested => false,
+            CleanMode::Marker(_) => true,
+        }
+    }
 }
 
 /// How a clean task ended without error
@@ -419,7 +461,7 @@ async fn clean_task(
     // any operation queued *after* this barrier is routed via the new
     // hash ring and will not land on this shard.
     let applied = drain_update_queue(&weak_shard_holder, shard_id).await?;
-    if mode == CleanMode::Marker && !applied {
+    if mode.is_marker() && !applied {
         return Ok(CleanEnd::Stopped);
     }
 
@@ -438,7 +480,7 @@ async fn clean_task(
                 "Shard {shard_id} not found",
             )));
         };
-        if mode == CleanMode::Marker && shard_holder.marker_clean_blocked(shard_id).await {
+        if mode.is_marker() && shard_holder.marker_clean_blocked(shard_id).await {
             return Ok(CleanEnd::Stopped);
         }
         if !shard.is_local().await {
@@ -511,7 +553,7 @@ async fn clean_task(
             }
         };
         // A replica in a state that rejects updates skips the delete, keep the marker
-        if mode == CleanMode::Marker && !applied {
+        if mode.is_marker() && !applied {
             return Ok(CleanEnd::Stopped);
         }
 
@@ -525,8 +567,23 @@ async fn clean_task(
     // Wait until all deletes are visible, without holding the shard holder lock. A transfer may
     // proxy the shard meanwhile, the proxy still applies the barrier to the local shard.
     let applied = drain_shard_update_queue(&last_shard).await?;
-    if mode == CleanMode::Marker && !applied {
-        return Ok(CleanEnd::Stopped);
+    match mode {
+        CleanMode::Requested => {}
+        CleanMode::Marker(marker) => {
+            if !applied {
+                return Ok(CleanEnd::Stopped);
+            }
+
+            // Only remove the marker this task cleaned for, a newer one needs another clean
+            let Some(shard_holder) = weak_shard_holder.upgrade() else {
+                return Err(CollectionError::not_found("Shard holder dropped"));
+            };
+            shard_holder
+                .read()
+                .await
+                .cleanup_markers
+                .unmark(&last_shard.shard_path, marker)?;
+        }
     }
 
     Ok(CleanEnd::Done)
@@ -540,7 +597,7 @@ impl Collection {
         timeout: Option<Duration>,
     ) -> CollectionResult<UpdateResult> {
         // Ensure we have this local shard
-        {
+        let marker = {
             let shard_holder = self.shards_holder.read().await;
             let Some(shard) = shard_holder.get_shard(shard_id) else {
                 return Err(CollectionError::not_found(format!(
@@ -552,18 +609,75 @@ impl Collection {
                     "Shard {shard_id} is not a local shard",
                 )));
             }
-        }
+            shard_holder.cleanup_marker(shard_id)
+        };
 
-        let status = self
-            .shard_clean_tasks
-            .clean_and_await(&self.shards_holder, shard_id, wait, timeout)
-            .await?;
+        let status = match marker {
+            None => {
+                self.shard_clean_tasks
+                    .clean_and_await(&self.shards_holder, shard_id, wait, timeout)
+                    .await?
+            }
+            Some(marker) => {
+                self.cleanup_marked_local_shard(shard_id, marker, wait, timeout)
+                    .await?
+            }
+        };
 
         Ok(UpdateResult {
             operation_id: None,
             status,
             clock_tag: None,
         })
+    }
+
+    /// Clean a shard marked by an aborted scale-down on request
+    ///
+    /// Cluster manager requests this while it waits for clean shards before a resharding, so a
+    /// marker whose cleanup failed or never triggered doesn't block it forever. Only reports
+    /// `Completed` once the marker is gone.
+    async fn cleanup_marked_local_shard(
+        &self,
+        shard_id: ShardId,
+        marker: Uuid,
+        wait: bool,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<UpdateStatus> {
+        // Before this peer caught up with consensus its hash ring may be stale
+        if !self.marker_cleanup.is_enabled() {
+            return Ok(UpdateStatus::Acknowledged);
+        }
+        // The end of the transfer or resharding blocking it triggers the clean
+        if self
+            .shards_holder
+            .read()
+            .await
+            .marker_clean_blocked(shard_id)
+            .await
+        {
+            return Ok(UpdateStatus::Acknowledged);
+        }
+
+        let status = self
+            .shard_clean_tasks
+            .clean_marked_and_await(&self.shards_holder, shard_id, marker, wait, timeout)
+            .await?;
+
+        // A joined clean may have started before the shard was marked, or the shard was marked
+        // again meanwhile
+        let marked = self
+            .shards_holder
+            .read()
+            .await
+            .cleanup_marker(shard_id)
+            .is_some();
+        match status {
+            UpdateStatus::Completed if marked => Ok(UpdateStatus::Acknowledged),
+            UpdateStatus::Completed
+            | UpdateStatus::Acknowledged
+            | UpdateStatus::WaitTimeout
+            | UpdateStatus::ClockRejected => Ok(status),
+        }
     }
 
     /// Invalidate shard cleaning operations for the given shards
@@ -592,7 +706,7 @@ impl Collection {
             .collect();
 
         // A marked shard is not clean, whatever an earlier task reported. Report it as started
-        // while its cleaner waits, so cluster manager doesn't take it for clean.
+        // until a cleanup removes the marker, so cluster manager doesn't take it for clean.
         let marked = self.shards_holder.read().await.marked_shards();
         for (shard_id, _, _) in marked {
             let status = statuses
@@ -687,8 +801,13 @@ mod invalidation_tests {
         let (requested, mut stopped) = pending_clean_task(CleanMode::Requested);
         tasks.tasks.write().insert(1, requested);
 
-        // Cluster manager waits for this clean, the cleaner must try again later
-        assert!(!tasks.clean_marked(&holder, 1).await.unwrap());
+        // Cluster manager waits for this clean, and requests a clean again later
+        assert!(
+            !tasks
+                .clean_marked(&holder, 1, Uuid::new_v4())
+                .await
+                .unwrap()
+        );
         assert!(matches!(
             stopped.try_recv(),
             Err(oneshot::error::TryRecvError::Empty),
