@@ -209,6 +209,9 @@ impl ShardGenerations {
         let reader = reader.visible(reader_version);
         let source = source.visible(source_version);
 
+        // Quadratic in the list lengths, which is fine while both are capped by
+        // `MAX_GENERATIONS` (16). If the cap is raised or dropped, look up the source's ids in a
+        // map instead.
         let (reader_index, source_index) =
             reader
                 .0
