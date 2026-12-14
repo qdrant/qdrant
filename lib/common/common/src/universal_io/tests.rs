@@ -73,6 +73,17 @@ fn mmap_append_requires_writeable() {
     assert!(file.append(0, b"x".as_slice()).is_err());
 }
 
+#[test]
+fn mmap_write_requires_writeable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read_only.dat");
+    MmapFs.create(&path, 0).unwrap();
+
+    let mut file = MmapFs.open(&path, open_options(false), ()).unwrap();
+    assert!(file.write(0, b"x".as_slice()).is_err());
+    assert!(file.write_batch([(0, b"x".as_slice())]).is_err());
+}
+
 /// Append is the only growth path: positioned writes beyond the end-of-file
 /// keep failing with `OutOfBounds` after the file has grown via appends, on
 /// both local backends.
