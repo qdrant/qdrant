@@ -671,7 +671,7 @@ fn main() -> anyhow::Result<()> {
             let _catch_up_handle = runtime_handle.spawn(async move {
                 while !health_checker.is_caught_up() {
                     health_checker.notify_task();
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             });
         }
