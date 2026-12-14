@@ -3144,3 +3144,52 @@ fn test_appendable_segment_with_outgoing_moves_does_not_count() {
     holder.flush_dependency.lock().retain(|_, _, _| false);
     assert!(holder.has_appendable_segment_with_capacity(None));
 }
+
+/// A flush must not queue behind a writer that waits on a segment another thread only reads.
+#[test]
+fn test_flush_not_blocked_by_writer_queued_behind_reader() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut holder = SegmentHolder::default();
+    let sid = holder.add_new(build_segment_1(dir.path()));
+    let segment = holder.get(sid).unwrap().clone();
+    let holder = &holder;
+
+    std::thread::scope(|s| {
+        // Long reader, like a snapshot's sync flush on a slow disk.
+        let reader = segment.get().read();
+
+        s.spawn(|| {
+            let _scope = ambient::test_guard();
+            crate::update::delete_points(holder, 100, &[1.into()]).unwrap();
+        });
+        let queued = Instant::now();
+        // A waiting writer makes new (non-recursive) readers fail.
+        while segment.get().try_read().is_some() {
+            assert!(
+                queued.elapsed() < Duration::from_secs(10),
+                "writer never queued"
+            );
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        s.spawn(move || {
+            let _scope = ambient::test_guard();
+            let started = Instant::now();
+            holder.flush_all(FlushMode::Sync, false).unwrap();
+            let _ = tx.send(started.elapsed());
+        });
+
+        let flushed = rx.recv_timeout(Duration::from_secs(3));
+        drop(reader);
+        assert!(
+            flushed.is_ok(),
+            "flush waited behind the queued writer while the segment was only read-locked",
+        );
+    });
+}
