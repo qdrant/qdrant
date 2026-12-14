@@ -151,22 +151,27 @@ where
         Ok((pipeline.into_inner(), local))
     }
 
-    /// Stage a [`State::OpenPrefill`] when the cache is still cold ([`State::Uninit`]),
-    /// so that a subsequent [`read_whole`] reads the whole object in one access
-    /// instead of a separate `len` call followed by lazy faulting.
+    /// Populate the whole mirror when the cache is still cold ([`State::Uninit`]),
+    /// streaming one whole-object read into it, so that a subsequent [`read_whole`]
+    /// neither makes a separate `len` call nor faults blocks lazily.
     ///
     /// [`read_whole`]: crate::universal_io::UniversalRead::read_whole
-    pub(super) fn prefill_if_uninit(&self) -> UioResult<()> {
+    pub(super) fn populate_if_uninit(&self) -> UioResult<()> {
         if self.is_ready() {
             return Ok(());
         }
 
         let mut state = self.state.lock();
         if state.is_uninit() {
-            // Use the remote's `schedule_whole` to avoid an extra `len` call.
-            let mut pipeline = OwnedPipeline::new(self.open_remote()?)?;
-            pipeline.schedule_whole((), 0)?;
-            *state = State::OpenPrefill { pipeline };
+            let remote = self.open_remote()?;
+            let (local_path, options) = (self.local_path.clone(), self.open_options);
+            let local = remote.read_whole_into(
+                move |len| LocalState::new(&local_path, len, options),
+                |local, offset, bytes| local.write_at(offset, bytes),
+            )?;
+            local.mark_fully_fetched();
+            *state = State::ready(remote, local);
+            self.is_ready.store(true, Ordering::Release);
         }
 
         Ok(())

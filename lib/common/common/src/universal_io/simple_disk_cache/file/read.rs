@@ -25,10 +25,6 @@ where
 {
     /// Make sure every byte from `byte_start` to the end of the file is present on the local file
     fn populate_from(&self, byte_start: u64) -> UioResult<()> {
-        if crate::low_memory::low_memory_mode().skip_populate() {
-            return Ok(());
-        }
-
         // The mirror is sized to the remote file on init: no remote round-trip needed
         let len = self.len::<u8>()?;
         if len == 0 {
@@ -94,9 +90,24 @@ where
     }
 
     fn read_whole<T: Item>(&self) -> UioResult<Cow<'_, [T]>> {
-        self.prefill_if_uninit()?;
+        self.populate_if_uninit()?;
         let length = self.len::<T>()?;
         self.read(ReadRange::new(0, length), Sequential)
+    }
+
+    fn read_whole_into<Sink, I, W>(&self, init: I, mut write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        // Fill the mirror in bounded fetches, then hand it over borrowed.
+        self.populate_if_uninit()?;
+        self.populate_from(0)?;
+        let bytes = self.read_whole::<u8>()?;
+        let mut sink = init(bytes.len() as u64)?;
+        write(&mut sink, 0, &bytes)?;
+        Ok(sink)
     }
 
     fn len<T>(&self) -> UioResult<u64> {
@@ -104,6 +115,9 @@ where
     }
 
     fn populate(&self) -> UioResult<()> {
+        if crate::low_memory::low_memory_mode().skip_populate() {
+            return Ok(());
+        }
         self.populate_from(0)
     }
 
