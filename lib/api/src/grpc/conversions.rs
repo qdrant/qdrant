@@ -1931,6 +1931,9 @@ const MAX_FILTER_NESTING: usize = 50;
 /// 24 KiB of stack, so this limit is lower. It matches the limit of the Edge
 /// FFI (`MAX_QUERY_NESTING_DEPTH`). A filter inside an expression
 /// (`Expression::Condition`) is bounded separately by [`MAX_FILTER_NESTING`].
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
 pub const MAX_EXPRESSION_NESTING: usize = 64;
 
 /// Maximum nesting depth accepted when converting gRPC prefetch trees
@@ -1944,6 +1947,9 @@ pub const MAX_EXPRESSION_NESTING: usize = 64;
 /// at almost 100 levels. This limit is lower, matching
 /// [`MAX_EXPRESSION_NESTING`] and the limit of the Edge FFI
 /// (`MAX_QUERY_NESTING_DEPTH`).
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
 pub const MAX_PREFETCH_NESTING: usize = 64;
 
 /// Reject a prefetch at nesting `depth` beyond [`MAX_PREFETCH_NESTING`].

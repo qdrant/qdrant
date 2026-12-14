@@ -2,6 +2,7 @@ use api::conversions::json::json_path_from_proto;
 use api::{grpc, rest};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
+use segment::common::operation_error::OperationError;
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::order_by::OrderBy;
 use segment::data_types::vectors::{
@@ -678,14 +679,16 @@ impl From<QueryEnum> for grpc::RawQuery {
     }
 }
 
-impl From<rest::FormulaQuery> for FormulaInternal {
-    fn from(value: rest::FormulaQuery) -> Self {
+impl TryFrom<rest::FormulaQuery> for FormulaInternal {
+    type Error = OperationError;
+
+    fn try_from(value: rest::FormulaQuery) -> Result<Self, Self::Error> {
         let rest::FormulaQuery { formula, defaults } = value;
 
-        FormulaInternal {
-            formula: ExpressionInternal::from(formula),
+        Ok(FormulaInternal {
+            formula: ExpressionInternal::try_from(formula)?,
             defaults,
-        }
+        })
     }
 }
 
@@ -717,121 +720,148 @@ impl TryFrom<grpc::Formula> for FormulaInternal {
     }
 }
 
-impl From<rest::Expression> for ExpressionInternal {
-    fn from(value: rest::Expression) -> Self {
-        match value {
-            rest::Expression::Constant(c) => ExpressionInternal::Constant(c),
-            rest::Expression::Variable(key) => ExpressionInternal::Variable(key),
-            rest::Expression::Condition(condition) => ExpressionInternal::Condition(condition),
-            rest::Expression::GeoDistance(rest::GeoDistance {
-                geo_distance: rest::GeoDistanceParams { origin, to },
-            }) => ExpressionInternal::GeoDistance { origin, to },
-            rest::Expression::Datetime(rest::DatetimeExpression { datetime }) => {
-                ExpressionInternal::Datetime(datetime)
-            }
-            rest::Expression::DatetimeKey(rest::DatetimeKeyExpression { datetime_key }) => {
-                ExpressionInternal::DatetimeKey(datetime_key)
-            }
-            rest::Expression::Mult(rest::MultExpression { mult: exprs }) => {
-                ExpressionInternal::Mult(exprs.into_iter().map(ExpressionInternal::from).collect())
-            }
-            rest::Expression::Sum(rest::SumExpression { sum: exprs }) => {
-                ExpressionInternal::Sum(exprs.into_iter().map(ExpressionInternal::from).collect())
-            }
-            rest::Expression::Max(rest::MaxExpression { max: exprs }) => {
-                ExpressionInternal::Max(exprs.into_iter().map(ExpressionInternal::from).collect())
-            }
-            rest::Expression::Min(rest::MinExpression { min: exprs }) => {
-                ExpressionInternal::Min(exprs.into_iter().map(ExpressionInternal::from).collect())
-            }
-            rest::Expression::Neg(rest::NegExpression { neg: expr }) => {
-                ExpressionInternal::Neg(Box::new(ExpressionInternal::from(*expr)))
-            }
-            rest::Expression::Div(rest::DivExpression {
-                div:
-                    rest::DivParams {
-                        left,
-                        right,
-                        by_zero_default,
-                    },
-            }) => {
-                let left = Box::new((*left).into());
-                let right = Box::new((*right).into());
-                ExpressionInternal::Div {
+impl TryFrom<rest::Expression> for ExpressionInternal {
+    type Error = OperationError;
+
+    fn try_from(value: rest::Expression) -> Result<Self, Self::Error> {
+        expression_from_rest(value, 0)
+    }
+}
+
+/// Convert a REST expression into an internal one, tracking the current nesting
+/// `depth` so over-deep expressions are rejected before the recursion overflows
+/// the stack. Same limit as the gRPC conversion, so a request that is accepted
+/// locally is also accepted by a peer when it is forwarded to a remote shard over
+/// gRPC. See [`grpc::conversions::MAX_EXPRESSION_NESTING`].
+fn expression_from_rest(
+    value: rest::Expression,
+    depth: usize,
+) -> Result<ExpressionInternal, OperationError> {
+    use grpc::conversions::MAX_EXPRESSION_NESTING;
+
+    if depth > MAX_EXPRESSION_NESTING {
+        return Err(OperationError::validation_error(format!(
+            "Formula expression is nested too deep, the maximum nesting depth is {MAX_EXPRESSION_NESTING}",
+        )));
+    }
+
+    // Convert a direct sub-expression, one level deeper
+    let child = |expression: rest::Expression| expression_from_rest(expression, depth + 1);
+
+    let expression = match value {
+        rest::Expression::Constant(c) => ExpressionInternal::Constant(c),
+        rest::Expression::Variable(key) => ExpressionInternal::Variable(key),
+        rest::Expression::Condition(condition) => ExpressionInternal::Condition(condition),
+        rest::Expression::GeoDistance(rest::GeoDistance {
+            geo_distance: rest::GeoDistanceParams { origin, to },
+        }) => ExpressionInternal::GeoDistance { origin, to },
+        rest::Expression::Datetime(rest::DatetimeExpression { datetime }) => {
+            ExpressionInternal::Datetime(datetime)
+        }
+        rest::Expression::DatetimeKey(rest::DatetimeKeyExpression { datetime_key }) => {
+            ExpressionInternal::DatetimeKey(datetime_key)
+        }
+        rest::Expression::Mult(rest::MultExpression { mult: exprs }) => {
+            ExpressionInternal::Mult(exprs.into_iter().map(child).try_collect()?)
+        }
+        rest::Expression::Sum(rest::SumExpression { sum: exprs }) => {
+            ExpressionInternal::Sum(exprs.into_iter().map(child).try_collect()?)
+        }
+        rest::Expression::Max(rest::MaxExpression { max: exprs }) => {
+            ExpressionInternal::Max(exprs.into_iter().map(child).try_collect()?)
+        }
+        rest::Expression::Min(rest::MinExpression { min: exprs }) => {
+            ExpressionInternal::Min(exprs.into_iter().map(child).try_collect()?)
+        }
+        rest::Expression::Neg(rest::NegExpression { neg: expr }) => {
+            ExpressionInternal::Neg(Box::new(child(*expr)?))
+        }
+        rest::Expression::Div(rest::DivExpression {
+            div:
+                rest::DivParams {
                     left,
                     right,
                     by_zero_default,
-                }
+                },
+        }) => {
+            let left = Box::new(child(*left)?);
+            let right = Box::new(child(*right)?);
+            ExpressionInternal::Div {
+                left,
+                right,
+                by_zero_default,
             }
-            rest::Expression::Sqrt(sqrt_expression) => {
-                ExpressionInternal::Sqrt(Box::new(ExpressionInternal::from(*sqrt_expression.sqrt)))
-            }
-            rest::Expression::Pow(rest::PowExpression { pow }) => ExpressionInternal::Pow {
-                base: Box::new(ExpressionInternal::from(*pow.base)),
-                exponent: Box::new(ExpressionInternal::from(*pow.exponent)),
-            },
-            rest::Expression::Exp(rest::ExpExpression { exp: expr }) => {
-                ExpressionInternal::Exp(Box::new(ExpressionInternal::from(*expr)))
-            }
-            rest::Expression::Log10(rest::Log10Expression { log10: expr }) => {
-                ExpressionInternal::Log10(Box::new(ExpressionInternal::from(*expr)))
-            }
-            rest::Expression::Ln(rest::LnExpression { ln: expr }) => {
-                ExpressionInternal::Ln(Box::new(ExpressionInternal::from(*expr)))
-            }
-            rest::Expression::Acosh(rest::AcoshExpression { acosh: expr }) => {
-                ExpressionInternal::Acosh(Box::new(ExpressionInternal::from(*expr)))
-            }
-            rest::Expression::Abs(rest::AbsExpression { abs: expr }) => {
-                ExpressionInternal::Abs(Box::new(ExpressionInternal::from(*expr)))
-            }
-            rest::Expression::LinDecay(rest::LinDecayExpression {
-                lin_decay:
-                    rest::DecayParamsExpression {
-                        x,
-                        target,
-                        midpoint,
-                        scale,
-                    },
-            }) => ExpressionInternal::Decay {
-                kind: DecayKind::Lin,
-                x: Box::new(ExpressionInternal::from(*x)),
-                target: target.map(|t| Box::new(ExpressionInternal::from(*t))),
-                midpoint,
-                scale,
-            },
-            rest::Expression::ExpDecay(rest::ExpDecayExpression {
-                exp_decay:
-                    rest::DecayParamsExpression {
-                        x,
-                        target,
-                        midpoint,
-                        scale,
-                    },
-            }) => ExpressionInternal::Decay {
-                kind: DecayKind::Exp,
-                x: Box::new(ExpressionInternal::from(*x)),
-                target: target.map(|t| Box::new(ExpressionInternal::from(*t))),
-                midpoint,
-                scale,
-            },
-            rest::Expression::GaussDecay(rest::GaussDecayExpression {
-                gauss_decay:
-                    rest::DecayParamsExpression {
-                        x,
-                        target,
-                        midpoint,
-                        scale,
-                    },
-            }) => ExpressionInternal::Decay {
-                kind: DecayKind::Gauss,
-                x: Box::new(ExpressionInternal::from(*x)),
-                target: target.map(|t| Box::new(ExpressionInternal::from(*t))),
-                midpoint,
-                scale,
-            },
         }
-    }
+        rest::Expression::Sqrt(sqrt_expression) => {
+            ExpressionInternal::Sqrt(Box::new(child(*sqrt_expression.sqrt)?))
+        }
+        rest::Expression::Pow(rest::PowExpression { pow }) => ExpressionInternal::Pow {
+            base: Box::new(child(*pow.base)?),
+            exponent: Box::new(child(*pow.exponent)?),
+        },
+        rest::Expression::Exp(rest::ExpExpression { exp: expr }) => {
+            ExpressionInternal::Exp(Box::new(child(*expr)?))
+        }
+        rest::Expression::Log10(rest::Log10Expression { log10: expr }) => {
+            ExpressionInternal::Log10(Box::new(child(*expr)?))
+        }
+        rest::Expression::Ln(rest::LnExpression { ln: expr }) => {
+            ExpressionInternal::Ln(Box::new(child(*expr)?))
+        }
+        rest::Expression::Acosh(rest::AcoshExpression { acosh: expr }) => {
+            ExpressionInternal::Acosh(Box::new(child(*expr)?))
+        }
+        rest::Expression::Abs(rest::AbsExpression { abs: expr }) => {
+            ExpressionInternal::Abs(Box::new(child(*expr)?))
+        }
+        rest::Expression::LinDecay(rest::LinDecayExpression {
+            lin_decay:
+                rest::DecayParamsExpression {
+                    x,
+                    target,
+                    midpoint,
+                    scale,
+                },
+        }) => ExpressionInternal::Decay {
+            kind: DecayKind::Lin,
+            x: Box::new(child(*x)?),
+            target: target.map(|t| child(*t).map(Box::new)).transpose()?,
+            midpoint,
+            scale,
+        },
+        rest::Expression::ExpDecay(rest::ExpDecayExpression {
+            exp_decay:
+                rest::DecayParamsExpression {
+                    x,
+                    target,
+                    midpoint,
+                    scale,
+                },
+        }) => ExpressionInternal::Decay {
+            kind: DecayKind::Exp,
+            x: Box::new(child(*x)?),
+            target: target.map(|t| child(*t).map(Box::new)).transpose()?,
+            midpoint,
+            scale,
+        },
+        rest::Expression::GaussDecay(rest::GaussDecayExpression {
+            gauss_decay:
+                rest::DecayParamsExpression {
+                    x,
+                    target,
+                    midpoint,
+                    scale,
+                },
+        }) => ExpressionInternal::Decay {
+            kind: DecayKind::Gauss,
+            x: Box::new(child(*x)?),
+            target: target.map(|t| child(*t).map(Box::new)).transpose()?,
+            midpoint,
+            scale,
+        },
+    };
+
+    Ok(expression)
 }
 
 impl TryFrom<grpc::Expression> for ExpressionInternal {
@@ -1222,6 +1252,70 @@ mod nesting_depth_tests {
             })),
         };
         assert!(ExpressionInternal::try_from(expression).is_ok());
+    }
+
+    /// Build a REST expression nested `depth` levels deep, each level wrapping
+    /// the previous one in `neg`.
+    fn nested_rest_expression(depth: usize) -> rest::Expression {
+        let mut expression = rest::Expression::Constant(1.0);
+        for _ in 0..depth {
+            expression = rest::Expression::Neg(rest::NegExpression {
+                neg: Box::new(expression),
+            });
+        }
+        expression
+    }
+
+    #[test]
+    fn rest_expression_at_max_nesting_is_accepted() {
+        let expression = nested_rest_expression(MAX_EXPRESSION_NESTING);
+        assert!(ExpressionInternal::try_from(expression).is_ok());
+    }
+
+    #[test]
+    fn rest_expression_beyond_max_nesting_is_rejected() {
+        let expression = nested_rest_expression(MAX_EXPRESSION_NESTING + 1);
+        let err = ExpressionInternal::try_from(expression).unwrap_err();
+        assert!(matches!(err, OperationError::ValidationError { .. }));
+    }
+
+    #[test]
+    fn rest_expression_from_json_beyond_max_nesting_is_rejected() {
+        // serde_json's recursion limit of 128 lets this through, so the
+        // conversion must reject it, like the gRPC one does on a remote peer.
+        let depth = MAX_EXPRESSION_NESTING + 1;
+        let json = format!("{}1.0{}", r#"{"neg":"#.repeat(depth), "}".repeat(depth));
+        let formula: rest::FormulaQuery =
+            serde_json::from_str(&format!(r#"{{"formula":{json}}}"#)).unwrap();
+        assert!(FormulaInternal::try_from(formula).is_err());
+    }
+
+    #[test]
+    fn rest_and_grpc_expression_limits_agree() {
+        // A REST expression is forwarded to remote shards as gRPC: whatever the
+        // REST conversion accepts, the gRPC conversion on the peer must accept.
+        let internal =
+            ExpressionInternal::try_from(nested_rest_expression(MAX_EXPRESSION_NESTING)).unwrap();
+        let parsed = ParsedFormula::try_from(FormulaInternal {
+            formula: internal,
+            defaults: Default::default(),
+        })
+        .unwrap();
+        let grpc = grpc::Formula::from_parsed(parsed);
+        assert!(FormulaInternal::try_from(grpc).is_ok());
+    }
+
+    #[test]
+    fn rest_expression_depth_is_tracked_through_decay_target() {
+        let expression = rest::Expression::GaussDecay(rest::GaussDecayExpression {
+            gauss_decay: rest::DecayParamsExpression {
+                x: Box::new(rest::Expression::Constant(1.0)),
+                target: Some(Box::new(nested_rest_expression(MAX_EXPRESSION_NESTING))),
+                midpoint: None,
+                scale: None,
+            },
+        });
+        assert!(ExpressionInternal::try_from(expression).is_err());
     }
 
     #[test]
