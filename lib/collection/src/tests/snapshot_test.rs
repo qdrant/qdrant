@@ -148,9 +148,9 @@ async fn _test_snapshot_collection(node_type: NodeType) {
     for shard_id in [0, 1, 3] {
         let source = read_generations(&shard_path(collection_dir.path(), shard_id));
         let restored = read_generations(&shard_path(recover_dir.path(), shard_id));
-        let (last, previous) = restored.generations().split_last().unwrap();
-        assert_eq!(previous, source.visible(last.start).generations());
-        assert!(source.generations().iter().all(|other| other.id != last.id));
+        let (last, previous) = restored.as_slice().split_last().unwrap();
+        assert_eq!(previous, source.visible(last.start).as_slice());
+        assert!(source.as_slice().iter().all(|other| other.id != last.id));
         assert!(!snapshot_generations_path(&shard_path(recover_dir.path(), shard_id)).exists());
     }
     assert!(!generations_path(&shard_path(recover_dir.path(), 2)).exists());

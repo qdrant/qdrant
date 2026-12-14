@@ -9,6 +9,7 @@
 //! shard's [`GENERATIONS_FILE`](crate::files::GENERATIONS_FILE). Recovering the snapshot turns it
 //! into the recovered shard's generations, see [`SnapshotGenerations::restore`].
 
+use std::io;
 use std::path::Path;
 
 use segment::types::SeqNumberType;
@@ -18,7 +19,7 @@ use super::ShardGenerations;
 use crate::files::{SNAPSHOT_GENERATIONS_FILE, generations_path, snapshot_generations_path};
 
 /// Generations stored in a shard snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct SnapshotGenerations {
     /// Highest segment version in the snapshot, before the WAL replays
     pub version: SeqNumberType,
@@ -27,53 +28,47 @@ pub struct SnapshotGenerations {
 }
 
 impl SnapshotGenerations {
-    /// Generations of a snapshot of a shard with `generations`, at `version`.
-    pub fn new(generations: &ShardGenerations, version: SeqNumberType) -> Self {
+    /// Generations of a snapshot at `version` of a shard with `generations`.
+    pub fn new(version: SeqNumberType, generations: &ShardGenerations) -> Self {
         Self {
             version,
             generations: generations.visible(version),
         }
     }
 
-    /// Path of the file in the snapshot
-    pub fn file_name() -> &'static Path {
-        Path::new(SNAPSHOT_GENERATIONS_FILE)
-    }
-
     /// Turns the generations of the shard snapshot unpacked at `snapshot_path` into the
     /// generations of the shard recovered from it.
     ///
-    /// Writes [`ShardGenerations::recovered`] as the snapshot's shard generations, next to its WAL
-    /// and segments, so they are moved into the shard together with the data. The snapshot's own
-    /// file is removed.
+    /// Writes [`Self::recovered`] as the snapshot's shard generations, next to its WAL and
+    /// segments, so they are moved into the shard together with the data. The snapshot's own file
+    /// is removed.
     ///
     /// A snapshot without generations, from an older version, or with a file that can't be read,
     /// gets no shard generations either. The recovered shard then starts a fresh list when it's
-    /// loaded, see [`ShardGenerations::load_or_start`].
-    pub fn restore(snapshot_path: &Path) -> std::io::Result<()> {
-        let path = snapshot_generations_path(snapshot_path);
+    /// loaded, see [`ShardGenerations::load_or_create_at`].
+    pub fn restore(snapshot_path: &Path) -> io::Result<()> {
         let shard_generations_path = generations_path(snapshot_path);
 
-        // Never take a shard generations file from the snapshot as is: it would make the
-        // recovered shard write under the source's id
+        // Never take a shard generations file from the snapshot as is:
+        // it would make the recovered shard write under the source's ID
         if shard_generations_path.exists() {
             fs_err::remove_file(&shard_generations_path)?;
         }
+
+        let path = snapshot_generations_path(snapshot_path);
 
         if !path.exists() {
             return Ok(());
         }
 
         match common::fs::read_json::<Self>(&path) {
-            Ok(Self {
-                version,
-                generations,
-            }) => {
-                ShardGenerations::recovered(&generations, version).save(snapshot_path)?;
+            Ok(snapshot) => {
+                snapshot.recovered().save(snapshot_path)?;
             }
+
             Err(err) => {
                 log::warn!(
-                    "Failed to read snapshot generations from {}, \
+                    "Ignoring snapshot generations from {}, \
                      the recovered shard gets fresh ones when it's loaded: {err}",
                     path.display(),
                 );
@@ -83,5 +78,15 @@ impl SnapshotGenerations {
         fs_err::remove_file(&path)?;
 
         Ok(())
+    }
+
+    /// Generations of the shard recovered from this snapshot, see [`ShardGenerations::recovered`].
+    pub fn recovered(&self) -> ShardGenerations {
+        ShardGenerations::recovered(&self.generations, self.version)
+    }
+
+    /// Path of the file in the snapshot
+    pub fn file_name() -> &'static Path {
+        Path::new(SNAPSHOT_GENERATIONS_FILE)
     }
 }

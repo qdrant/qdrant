@@ -65,6 +65,6 @@ impl GenerationsInfoReader {
         });
         let version = AbortOnDropHandle::new(version).await??;
 
-        Ok(ShardGenerationsInfo::new(&generations, version))
+        Ok(ShardGenerationsInfo::new(version, &generations))
     }
 }

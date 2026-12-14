@@ -10,8 +10,7 @@ use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use rstest::rstest;
 use segment::types::Distance;
 use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
-use shard::generations::snapshot::SnapshotGenerations;
-use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo};
+use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo, SnapshotGenerations};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -471,7 +470,7 @@ async fn test_snapshot_recovery_adds_generation() {
     assert_recovered_from(&target_generations, &snapshot_generations);
     assert!(!contains_id(
         &target_built,
-        target_generations.last().unwrap()
+        target_generations.as_slice().last().unwrap()
     ));
 
     // The manifests carry the visible generations: the target's own is empty, so both replicas
@@ -503,7 +502,7 @@ async fn test_snapshot_recovery_adds_generation() {
     assert_recovered_from(&partial_recovered, &partial_generations);
     assert!(!contains_id(
         &target_generations,
-        partial_recovered.last().unwrap()
+        partial_recovered.as_slice().last().unwrap()
     ));
     assert_eq!(count_points(&target).await, 20);
 
@@ -523,7 +522,7 @@ async fn test_snapshot_recovery_adds_generation() {
     assert_recovered_from(&chain_recovered, &chain_generations);
     assert!(!contains_id(
         &partial_recovered,
-        chain_recovered.last().unwrap()
+        chain_recovered.as_slice().last().unwrap()
     ));
 
     source.stop_gracefully().await;
@@ -567,8 +566,8 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
         recover(&target, &target_dir, &snapshot_path, recovery_type).await;
 
         let recovered = local_generations(&target).await;
-        assert_eq!(recovered.generations().len(), 1, "{recovery_type:?}");
-        let generation = recovered.last().unwrap();
+        assert_eq!(recovered.as_slice().len(), 1, "{recovery_type:?}");
+        let generation = recovered.as_slice().last().unwrap();
         assert_eq!(generation.start, version, "{recovery_type:?}");
         assert!(
             !contains_id(&source_generations, generation),
@@ -652,15 +651,15 @@ async fn recover(
 
 /// `recovered` is the list of a shard recovered from a snapshot with `snapshot` generations.
 fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &SnapshotGenerations) {
-    let (last, previous) = recovered.generations().split_last().unwrap();
-    assert_eq!(previous, snapshot.generations.generations());
+    let (last, previous) = recovered.as_slice().split_last().unwrap();
+    assert_eq!(previous, snapshot.generations.as_slice());
     assert_eq!(last.start, snapshot.version);
     assert!(!contains_id(&snapshot.generations, last));
 }
 
 fn contains_id(generations: &ShardGenerations, generation: &Generation) -> bool {
     generations
-        .generations()
+        .as_slice()
         .iter()
         .any(|other| other.id == generation.id)
 }

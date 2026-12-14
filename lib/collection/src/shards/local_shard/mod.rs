@@ -600,7 +600,7 @@ impl LocalShard {
         // Version before the WAL is replayed: a shard without generations has a known history up to
         // its segments, and the WAL operations are its own updates
         let generations =
-            ShardGenerations::load_or_start(shard_path, segment_holder.max_segment_version());
+            ShardGenerations::load_or_create_at(shard_path, segment_holder.max_segment_version());
 
         let local_shard = LocalShard::new(
             collection_id.clone(),
@@ -777,7 +777,7 @@ impl LocalShard {
         // Finalize the holder, wiring up the segment manifest from the freshly populated set.
         let segment_holder = segment_holder.build(shard_path)?;
 
-        let generations = ShardGenerations::new_shard();
+        let generations = ShardGenerations::new_at(0);
         generations.save(shard_path)?;
 
         let local_shard = LocalShard::new(
