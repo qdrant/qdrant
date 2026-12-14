@@ -83,8 +83,8 @@ impl<S: UniversalRead> GraphLinksFile<S> {
 }
 
 impl LinksWithVectorsRequest {
-    /// Parse the data read for this request: base vector (empty on levels
-    /// > 0), links, and link vectors.
+    /// Parse the data read for this request: base vector (empty above level 0),
+    /// links, and link vectors.
     pub(crate) fn parse<'d>(
         &self,
         data: &'d [u8],

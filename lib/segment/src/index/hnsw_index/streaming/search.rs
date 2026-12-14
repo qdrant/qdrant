@@ -160,6 +160,7 @@ fn descend<S: UniversalRead>(
     while level > 0 {
         check_process_stopped(is_stopped)?;
         while best_at[level].is_none() {
+            check_process_stopped(is_stopped)?;
             let arrived = stream.wait_with_vectors(
                 |req, base_vector, links_iter, link_vectors| match req.tag {
                     Tag::Entry {
@@ -299,6 +300,8 @@ fn search_level0<S: UniversalRead>(
             )?;
             useful_in_flight += 1;
         }
+        // Unlike the batched search, the first candidate below the lower bound
+        // is not read: it would cost one more round trip.
         if useful_in_flight == 0 && !eligible(&links_ctx) {
             break;
         }

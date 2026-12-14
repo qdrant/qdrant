@@ -24,6 +24,7 @@
 //! search takes the existing paths unchanged:
 //! - the graph is read through UIO ([`HnswGraph::Batched`]),
 //! - the links have inline vectors ([`SearchScorers::WithVectors`]),
+//! - the search algorithm is HNSW: ACORN stays on the batched path ([`is_used_for`]),
 //! - the backend is network-based ([`is_used_for`]).
 //!
 //! [`GraphLayersBatched::search_with_vectors`]: super::graph_layers_batched::GraphLayersBatched::search_with_vectors
@@ -43,7 +44,7 @@ use common::universal_io::{UniversalKind, UniversalRead};
 pub(super) use entry_stream::LinksStream;
 
 use super::GraphWithVectorsScorers;
-use super::graph_layers::SearchEntry;
+use super::graph_layers::{SearchAlgorithm, SearchEntry};
 use super::graph_layers_batched::GraphLayersBatched;
 use crate::common::operation_error::OperationResult;
 
@@ -52,9 +53,14 @@ use crate::common::operation_error::OperationResult;
 /// the same number of concurrent requests as before.
 pub(super) const WINDOW: usize = 16;
 
-/// Whether the streaming search is used for a backend of this kind.
-pub(super) fn is_used_for(kind: UniversalKind) -> bool {
-    match kind {
+/// Whether the streaming search is used for this algorithm on a backend of this kind.
+pub(super) fn is_used_for(kind: UniversalKind, algorithm: SearchAlgorithm) -> bool {
+    let streams_algorithm = match algorithm {
+        SearchAlgorithm::Hnsw => true,
+        // No streaming ACORN yet: it runs on the batched path.
+        SearchAlgorithm::Acorn => false,
+    };
+    let streams_kind = match kind {
         // Local disk: round trips are cheap, keep the batched search.
         UniversalKind::IoUring | UniversalKind::Mmap => false,
         // Network-based backends.
@@ -65,7 +71,8 @@ pub(super) fn is_used_for(kind: UniversalKind) -> bool {
         | UniversalKind::Gcs
         | UniversalKind::Azure
         | UniversalKind::UioGrpc => true,
-    }
+    };
+    streams_algorithm && streams_kind
 }
 
 /// Streaming search: blocks the calling thread while reads are in flight.

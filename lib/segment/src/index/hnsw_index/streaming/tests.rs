@@ -10,7 +10,7 @@ use super::*;
 use crate::data_types::vectors::VectorElementType;
 use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::fixtures::index_fixtures::{TestRawScorerProducer, random_vector};
-use crate::index::hnsw_index::graph_layers::SearchEntry;
+use crate::index::hnsw_index::graph_layers::{SearchAlgorithm, SearchEntry};
 use crate::index::hnsw_index::graph_links::{GraphLinksFormat, GraphLinksResidency};
 use crate::index::hnsw_index::tests::create_graph_layer_builder_fixture;
 use crate::types::Distance;
@@ -45,7 +45,7 @@ fn test_streaming_with_vectors_finds_exact_top() {
     let graph = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
     check_exact_top(&graph, &vector_holder, &mut rng);
 
-    assert!(is_used_for(ColdFile::kind()));
+    assert!(is_used_for(ColdFile::kind(), SearchAlgorithm::Hnsw));
     let cold = ColdFs::new(dir.path());
     let graph = GraphLayersBatched::open(&cold.fs, dir.path(), GraphLinksResidency::Cold).unwrap();
     check_exact_top(&graph, &vector_holder, &mut rng);
@@ -106,8 +106,11 @@ fn check_exact_top<S: UniversalRead>(
 
 #[test]
 fn test_streaming_only_for_network_backends() {
-    assert!(!is_used_for(UniversalKind::Mmap));
-    assert!(!is_used_for(UniversalKind::IoUring));
-    assert!(is_used_for(UniversalKind::CachedBlob));
-    assert!(is_used_for(UniversalKind::S3));
+    assert!(!is_used_for(UniversalKind::Mmap, SearchAlgorithm::Hnsw));
+    assert!(!is_used_for(UniversalKind::IoUring, SearchAlgorithm::Hnsw));
+    assert!(is_used_for(
+        UniversalKind::CachedBlob,
+        SearchAlgorithm::Hnsw
+    ));
+    assert!(is_used_for(UniversalKind::S3, SearchAlgorithm::Hnsw));
 }
