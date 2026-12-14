@@ -21,6 +21,7 @@ pub mod point_scorer;
 #[cfg(feature = "remote-indexing")]
 pub mod remote;
 mod search_context;
+mod streaming;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;

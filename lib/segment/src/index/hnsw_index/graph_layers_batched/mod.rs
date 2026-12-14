@@ -24,10 +24,10 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::visited_pool::VisitedPool;
 
 pub struct GraphLayersBatched<S: UniversalRead> {
-    hnsw_m: HnswM,
+    pub(super) hnsw_m: HnswM,
     pub(super) links: GraphLinksFile<S>,
     pub(super) entry_points: EntryPoints,
-    visited_pool: VisitedPool,
+    pub(super) visited_pool: VisitedPool,
     pub(super) residency: GraphLinksResidency,
 }
 
