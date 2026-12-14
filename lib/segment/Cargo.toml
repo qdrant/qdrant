@@ -169,6 +169,10 @@ name = "conditional_search"
 harness = false
 
 [[bench]]
+name = "exact_set_match"
+harness = false
+
+[[bench]]
 name = "dynamic_mmap_flags"
 harness = false
 
