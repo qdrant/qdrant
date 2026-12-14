@@ -20,10 +20,17 @@ where
     score_transform: Option<ScoreTransform>,
 }
 
-/// Converts the sign-agreement score of binary quantization into the requested distance's units.
+/// Fixes the direction of binary-quantization scores for distance metrics.
+///
+/// The binary score is `dim - 2 * hamming_distance`: larger means closer. For Euclid and
+/// Manhattan, Qdrant reports a distance (smaller means closer), obtained by negating the internal
+/// score. Shifting the score by `-dim` gives `-2 * hamming_distance`, so an exact match reports
+/// distance 0 and closer points report smaller distances. The values are not scaled to
+/// approximate the real metric; only order and direction are meaningful.
+///
+/// Cosine and Dot keep the raw binary score.
 #[derive(Clone, Copy)]
 struct ScoreTransform {
-    distance: Distance,
     dim: f32,
 }
 
@@ -34,23 +41,19 @@ impl ScoreTransform {
         dim: usize,
     ) -> Option<Self> {
         match quantization_config {
-            QuantizationConfig::Binary(_) => (dim > 0).then_some(Self {
-                distance,
-                dim: dim as f32,
-            }),
+            QuantizationConfig::Binary(_) => {}
             QuantizationConfig::Scalar(_)
             | QuantizationConfig::Product(_)
-            | QuantizationConfig::Turbo(_) => None,
+            | QuantizationConfig::Turbo(_) => return None,
+        }
+        match distance {
+            Distance::Euclid | Distance::Manhattan => Some(Self { dim: dim as f32 }),
+            Distance::Cosine | Distance::Dot => None,
         }
     }
 
     fn apply(self, score: ScoreType) -> ScoreType {
-        match self.distance {
-            Distance::Cosine => score / self.dim,
-            Distance::Euclid => 2.0 * (score - self.dim),
-            Distance::Manhattan => score - self.dim,
-            Distance::Dot => score,
-        }
+        score - self.dim
     }
 }
 

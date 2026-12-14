@@ -31,13 +31,13 @@ fn binary_config() -> QuantizationConfig {
     .into()
 }
 
-/// Quantized scores must be expressed in the collection's distance units, exactly like the
-/// `rescore=true` and plain paths, even though the binary codes only retain the vector signs.
+/// For distance metrics (Euclid, Manhattan), binary-quantized scores must report an exact match as
+/// distance 0 and closer points as smaller distances. Values are `2 * hamming_distance` before the
+/// metric's postprocessing; they are not scaled to approximate the real metric.
 #[rstest]
-#[case::cosine(Distance::Cosine, [1.0, 0.0, 0.0, -1.0])]
 #[case::manhattan(Distance::Manhattan, [0.0, 4.0, 4.0, 8.0])]
-#[case::euclid(Distance::Euclid, [0.0, 2.828427, 2.828427, 4.0])]
-fn binary_quantization_reports_scores_in_metric_units(
+#[case::euclid(Distance::Euclid, [0.0, 2.0, 2.0, 2.828427])]
+fn binary_quantization_distance_direction(
     #[case] distance: Distance,
     #[case] expected: [f32; DIM],
 ) {
