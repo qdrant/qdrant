@@ -653,8 +653,9 @@ pub enum VectorInput {
 }
 
 /// Restrict a query to points whose payload key matches a value from a filtered collection.
-/// Across a batch, source limits must sum to at most 10,000 points. The lookup accepts up to
-/// 10,000 non-null values and 1 MiB of key data before deduplication. Exceeding a bound fails the request.
+/// Across a batch, the sum of source limits N cannot exceed 1,000,000 points.
+/// Before deduplication, the batch accepts at most max(10,000, N) non-null values
+/// and max(1 MiB, 36 * N bytes) of key data. Exceeding a bound fails the request.
 /// The lookup runs before the query. The two reads do not share a snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Validate)]
 pub struct FilterFrom {
@@ -673,7 +674,7 @@ pub struct FilterFrom {
     #[validate(nested)]
     pub filter: Option<Filter>,
     /// Maximum number of matching source points. Exceeding the limit fails the request.
-    #[validate(range(min = 1, max = 10_000))]
+    #[validate(range(min = 1, max = 1_000_000))]
     pub limit: usize,
     /// Shard keys to read in the source collection. Defaults to all shards.
     pub shard_key: Option<ShardKeySelector>,

@@ -16632,7 +16632,7 @@
         }
       },
       "FilterFrom": {
-        "description": "Restrict a query to points whose payload key matches a value from a filtered collection. Across a batch, source limits must sum to at most 10,000 points. The lookup accepts up to 10,000 non-null values and 1 MiB of key data before deduplication. Exceeding a bound fails the request. The lookup runs before the query. The two reads do not share a snapshot.",
+        "description": "Restrict a query to points whose payload key matches a value from a filtered collection. Across a batch, the sum of source limits N cannot exceed 1,000,000 points. Before deduplication, the batch accepts at most max(10,000, N) non-null values and max(1 MiB, 36 * N bytes) of key data. Exceeding a bound fails the request. The lookup runs before the query. The two reads do not share a snapshot.",
         "type": "object",
         "required": [
           "collection",
@@ -16670,7 +16670,7 @@
             "description": "Maximum number of matching source points. Exceeding the limit fails the request.",
             "type": "integer",
             "format": "uint",
-            "maximum": 10000,
+            "maximum": 1000000,
             "minimum": 1
           },
           "shard_key": {

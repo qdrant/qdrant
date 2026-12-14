@@ -9598,8 +9598,9 @@ pub struct PrefetchQuery {
     pub lookup_from: ::core::option::Option<LookupLocation>,
 }
 /// Restrict a query to points whose payload key matches a value from a filtered collection.
-/// Across a batch, source limits must sum to at most 10,000 points. The lookup accepts up to
-/// 10,000 non-null values and 1 MiB of key data before deduplication. Exceeding a bound fails the request.
+/// Across a batch, the sum of source limits N cannot exceed 1,000,000 points.
+/// Before deduplication, the batch accepts at most max(10,000, N) non-null values
+/// and max(1 MiB, 36 * N bytes) of key data. Exceeding a bound fails the request.
 /// The lookup and the query do not share a snapshot.
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -9624,9 +9625,9 @@ pub struct FilterFrom {
     #[prost(message, optional, tag = "4")]
     #[validate(nested)]
     pub filter: ::core::option::Option<Filter>,
-    /// Maximum number of matching source points (1-10000). Exceeding the limit fails the request.
+    /// Maximum number of matching source points (1-1000000). Exceeding the limit fails the request.
     #[prost(uint32, tag = "5")]
-    #[validate(range(min = 1, max = 10_000))]
+    #[validate(range(min = 1, max = 1_000_000))]
     pub limit: u32,
     /// Shard keys to read in the source collection. Defaults to all shards.
     #[prost(message, optional, tag = "6")]

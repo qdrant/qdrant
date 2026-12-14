@@ -383,7 +383,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("QueryPoints.filter_from", ""),
             ("FilterFrom.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("FilterFrom.filter", ""),
-            ("FilterFrom.limit", "range(min = 1, max = 10_000)"),
+            ("FilterFrom.limit", "range(min = 1, max = 1_000_000)"),
             ("QueryPoints.params", ""),
             ("QueryPoints.timeout", "range(min = 1)"),
             ("QueryBatchPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),

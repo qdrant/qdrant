@@ -157,6 +157,7 @@ def test_points_query(tmp_path: pathlib.Path):
         {"id": 1, "vector": {}, "payload": {"name": "Berlin", "active": True}},
         {"id": 2, "vector": {}, "payload": {"name": "London", "active": False}},
         {"id": 3, "vector": {}, "payload": {"name": "Moscow", "active": True}},
+        {"id": 4, "vector": {}, "payload": {"keys": [2, 2, 4, *range(100, 20_100)]}},
     ], "cities"))
 
     # a filter to reuse in multiple requests
@@ -174,6 +175,19 @@ def test_points_query(tmp_path: pathlib.Path):
     # pairs of requests that should produce the same results
     # each element is ("request path", "extract key", "request body")
     list_of_equivalences = [
+        # A large integer set must survive forwarding to remote indexed shards.
+        (
+            ("query", None, {
+                "query": [0.2, 0.1, 0.9, 0.7],
+                "filter": {"must": [{"key": "count", "match": {"any": [2, 4]}}]},
+            }),
+            ("query", None, {
+                "query": [0.2, 0.1, 0.9, 0.7],
+                "filter_from": {
+                    "collection": "cities", "source_key": "keys", "key": "count", "limit": 20_003,
+                },
+            }),
+        ),
         # A distributed lookup must give the same hits as a literal match-any filter.
         (
             ("query", None, {

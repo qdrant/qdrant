@@ -38,9 +38,13 @@ use crate::rbac::Auth;
 
 // Bound the source reads and the resulting filters independently: one source
 // point may contain many values, or a single very large string.
-const MAX_FILTER_FROM_POINTS: usize = 10_000;
-const MAX_FILTER_FROM_VALUES: usize = 10_000;
-const MAX_FILTER_FROM_BYTES: usize = 1024 * 1024;
+const MAX_FILTER_FROM_POINTS: usize = 1_000_000;
+const FILTER_FROM_PAGE_SIZE: usize = 10_000;
+
+struct FilterFromBudget {
+    values_left: usize,
+    bytes_left: usize,
+}
 
 impl TableOfContent {
     /// Recommend points using positive and negative example from the request
@@ -424,7 +428,9 @@ impl TableOfContent {
             collection_pass = Some(auth.check_point_op(collection_name, request, "query_batch")?);
             if let Some(source) = &request.filter_from {
                 points_left = points_left.checked_sub(source.limit).ok_or_else(|| {
-                    StorageError::bad_input("Combined filter_from limits exceed 10000 points")
+                    StorageError::bad_input(format!(
+                        "Combined filter_from limits exceed {MAX_FILTER_FROM_POINTS} points"
+                    ))
                 })?;
             }
         }
@@ -453,28 +459,28 @@ impl TableOfContent {
                     .ok_or_else(|| StorageError::timeout(budget, "filter_from"))
             };
             let timeout_secs = timeout.map(|t| t.as_secs() as usize);
-            let mut values_left = MAX_FILTER_FROM_VALUES;
-            let mut bytes_left = MAX_FILTER_FROM_BYTES;
+            // Keep the small lookup allowance for arrays. For larger requests
+            // reserve room for one canonical UUID string per requested point.
+            let requested = MAX_FILTER_FROM_POINTS - points_left;
+            let mut key_budget = FilterFromBudget {
+                values_left: requested.max(10_000),
+                bytes_left: (requested * 36).max(1024 * 1024),
+            };
             let mut resolved = Vec::with_capacity(requests.len());
             for (idx, (mut request, selector)) in requests.into_iter().enumerate() {
-                if let Some(mut source) = request.filter_from.take() {
-                    let result = self
+                if let Some(source) = request.filter_from.take() {
+                    let condition = match self
                         .scroll_filter_from(
-                            &mut source,
+                            *source,
                             read_consistency,
                             routing_token,
                             &auth,
                             timeout_secs,
-                            remaining()?,
+                            &remaining,
+                            &mut key_budget,
                         )
-                        .await?;
-                    let condition = match filter_from_condition(
-                        source.key,
-                        source.source_key.as_ref(),
-                        result,
-                        &mut values_left,
-                        &mut bytes_left,
-                    ) {
+                        .await?
+                    {
                         Ok(condition) => condition,
                         Err(err) if error_mode == BatchErrorMode::FailQuery => {
                             failures.push((idx, err));
@@ -529,17 +535,19 @@ impl TableOfContent {
 
     /// Resolve the source once on the coordinator. Only the resulting ordinary
     /// filter is forwarded to the target shards.
+    #[allow(clippy::too_many_arguments)]
     async fn scroll_filter_from(
         &self,
-        source: &mut FilterFrom,
+        source: FilterFrom,
         read_consistency: Option<ReadConsistency>,
         routing_token: Option<RoutingToken>,
         auth: &Auth,
         timeout_secs: Option<usize>,
-        remaining: Duration,
-    ) -> StorageResult<ScrollResult> {
-        let scroll = ScrollRequestInternal {
-            filter: source.filter.take(),
+        remaining: impl Fn() -> StorageResult<Duration>,
+        budget: &mut FilterFromBudget,
+    ) -> StorageResult<CollectionResult<Condition>> {
+        let mut scroll = ScrollRequestInternal {
+            filter: source.filter,
             limit: Some(source.limit),
             with_payload: Some(match &source.source_key {
                 Some(path) => WithPayloadInterface::Fields(vec![path.wildcard_indices()]),
@@ -547,20 +555,62 @@ impl TableOfContent {
             }),
             ..Default::default()
         };
+        // Apply strict mode to the logical read before splitting it into pages.
         check_strict_mode_toc(&scroll, timeout_secs, &source.collection, self, auth).await?;
-        self.scroll(
-            &source.collection,
-            scroll,
-            read_consistency,
-            routing_token,
-            Some(remaining),
-            source
-                .shard_key
-                .take()
-                .map_or(ShardSelectorInternal::All, ShardSelectorInternal::from),
-            auth.clone(),
-        )
-        .await
+        let pass = auth.check_point_op(&source.collection, &scroll, "scroll")?;
+        let collection = self.get_collection(&pass).await?;
+        let selector = source
+            .shard_key
+            .map_or(ShardSelectorInternal::All, ShardSelectorInternal::from);
+        let mut points_left = source.limit;
+        let mut integers = Vec::new();
+        let mut strings = Vec::new();
+        loop {
+            scroll.limit = Some(points_left.min(FILTER_FROM_PAGE_SIZE));
+            let page = collection
+                .scroll_by(
+                    scroll.clone(),
+                    read_consistency,
+                    routing_token,
+                    &selector,
+                    Some(remaining()?),
+                )
+                .await?;
+            points_left -= page.points.len();
+            if page.next_page_offset.is_some() && points_left == 0 {
+                return Ok(Err(CollectionError::bad_request(
+                    "filter_from matched more points than its limit",
+                )));
+            }
+            if let Err(err) = collect_filter_from_values(
+                source.source_key.as_ref(),
+                page.points,
+                &mut integers,
+                &mut strings,
+                budget,
+            ) {
+                return Ok(Err(err));
+            }
+            let Some(next) = page.next_page_offset else {
+                break;
+            };
+            scroll.offset = Some(next);
+        }
+
+        let key = source.key;
+        let matches = |values| Condition::Field(FieldCondition::new_match(key.clone(), values));
+        Ok(Ok(match (integers.is_empty(), strings.is_empty()) {
+            (true, true) => Condition::HasId(HasIdCondition::from_iter([])),
+            (false, true) => matches(Match::from(integers)),
+            (true, false) => matches(Match::from(strings)),
+            (false, false) => Condition::Filter(Filter {
+                should: Some(vec![
+                    matches(Match::from(integers)),
+                    matches(Match::from(strings)),
+                ]),
+                ..Filter::new()
+            }),
+        }))
     }
 
     // Return unique values for a payload key, and a count of points for each value.
@@ -885,33 +935,25 @@ impl TableOfContent {
 
 /// Project source values into a single condition so that mixed key types
 /// do not broaden an existing `should` clause in the target query.
-fn filter_from_condition(
-    key: JsonPath,
+fn collect_filter_from_values(
     source_key: Option<&JsonPath>,
-    result: ScrollResult,
-    values_left: &mut usize,
-    bytes_left: &mut usize,
-) -> CollectionResult<Condition> {
-    if result.next_page_offset.is_some() {
-        return Err(CollectionError::bad_request(
-            "filter_from matched more points than its limit",
-        ));
-    }
-
-    let mut integers = Vec::new();
-    let mut strings = Vec::new();
+    points: Vec<api::rest::Record>,
+    integers: &mut Vec<i64>,
+    strings: &mut Vec<String>,
+    budget: &mut FilterFromBudget,
+) -> CollectionResult<()> {
     let mut charge = |bytes| {
-        if *values_left == 0 || bytes > *bytes_left {
+        if budget.values_left == 0 || bytes > budget.bytes_left {
             return Err(CollectionError::bad_request(
-                "filter_from exceeds 10000 values or 1 MiB of keys",
+                "filter_from exceeds the batch key count or byte limit",
             ));
         }
-        *values_left -= 1;
-        *bytes_left -= bytes;
+        budget.values_left -= 1;
+        budget.bytes_left -= bytes;
         Ok(())
     };
 
-    for point in result.points {
+    for point in points {
         let Some(path) = source_key else {
             match point.id {
                 PointIdType::NumId(id) => {
@@ -957,17 +999,5 @@ fn filter_from_condition(
         }
     }
 
-    let matches = |values| Condition::Field(FieldCondition::new_match(key.clone(), values));
-    Ok(match (integers.is_empty(), strings.is_empty()) {
-        (true, true) => Condition::HasId(HasIdCondition::from_iter([])),
-        (false, true) => matches(Match::from(integers)),
-        (true, false) => matches(Match::from(strings)),
-        (false, false) => Condition::Filter(Filter {
-            should: Some(vec![
-                matches(Match::from(integers)),
-                matches(Match::from(strings)),
-            ]),
-            ..Filter::new()
-        }),
-    })
+    Ok(())
 }
