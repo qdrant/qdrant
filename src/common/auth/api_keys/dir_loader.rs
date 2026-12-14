@@ -208,4 +208,47 @@ mod tests {
         );
         assert!(keys.skipped.is_empty());
     }
+
+    /// The key directory itself may be a symlink, for example one swapped atomically to a new
+    /// versioned directory. Its target is read, and a swap is picked up on the next read.
+    #[cfg(unix)]
+    #[test]
+    fn reads_key_dir_that_is_a_symlink() {
+        use fs_err::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("v1");
+        let v2 = dir.path().join("v2");
+        fs::create_dir(&v1).unwrap();
+        fs::create_dir(&v2).unwrap();
+        fs::write(v1.join("primary"), "secret-1").unwrap();
+        fs::write(v2.join("primary"), "secret-2").unwrap();
+        fs::write(v2.join("previous"), "secret-1").unwrap();
+
+        let link = dir.path().join("keys");
+        symlink("v1", &link).unwrap();
+        let keys = read_key_dir(&link).unwrap();
+        assert_eq!(names(&keys), [("primary", "secret-1")]);
+        assert!(keys.skipped.is_empty());
+
+        // Swap the link atomically, the way `ln -sfn` or a secrets agent would
+        let tmp_link = dir.path().join("keys.tmp");
+        symlink("v2", &tmp_link).unwrap();
+        fs::rename(&tmp_link, &link).unwrap();
+        let keys = read_key_dir(&link).unwrap();
+        assert_eq!(
+            names(&keys),
+            [("previous", "secret-1"), ("primary", "secret-2")],
+        );
+
+        // A link to a directory that is gone is an error, like a missing directory
+        fs::remove_dir_all(&v2).unwrap();
+        assert!(read_key_dir(&link).is_err());
+
+        // A link to a file is an error, not an empty key set
+        fs::write(dir.path().join("file"), "secret").unwrap();
+        let file_link = dir.path().join("file-link");
+        symlink("file", &file_link).unwrap();
+        assert!(read_key_dir(&file_link).is_err());
+    }
 }
