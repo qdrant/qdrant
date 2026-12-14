@@ -1,9 +1,11 @@
 pub mod advice;
+mod huge_allocator;
 mod mmap_readonly;
 mod mmap_rw;
 mod ops;
 
 pub use advice::{Advice, AdviceSetting, Madviseable};
+pub use huge_allocator::{HugeAllocator, huge_mapped_bytes};
 pub use mmap_readonly::{MmapSliceReadOnly, MmapTypeReadOnly};
 pub use mmap_rw::{Error, Flusher, MmapBitSlice, MmapSlice, MmapType};
 pub use ops::{
