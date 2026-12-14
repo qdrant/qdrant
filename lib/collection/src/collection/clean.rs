@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use cancel::{CancellationToken, DropGuard};
 use common::ambient::AmbientFutureExt;
 use common::reason::reason;
 use common::types::DeferredBehavior;
+use futures::FutureExt as _;
 use parking_lot::RwLock;
 use segment::types::ExtendedPointId;
 use tokio::sync::watch::{Receiver, Sender};
@@ -270,7 +272,7 @@ impl ShardCleanTasks {
         self.tasks
             .read()
             .iter()
-            .map(|(shard_id, task)| (*shard_id, task.status.borrow().clone()))
+            .map(|(shard_id, task)| (*shard_id, task.status()))
             .collect()
     }
 }
@@ -297,13 +299,8 @@ impl ShardCleanTask {
         let shard_holder = shards_holder.downgrade();
         let cancel = CancellationToken::default();
 
-        let task = tokio::task::spawn(Self::task(
-            shard_holder,
-            shard_id,
-            mode,
-            sender,
-            cancel.clone(),
-        ));
+        let clean = clean_task(shard_holder, shard_id, mode, sender.clone());
+        let task = tokio::task::spawn(Self::task(clean, shard_id, sender, cancel.clone()));
 
         ShardCleanTask {
             handle: task,
@@ -313,15 +310,39 @@ impl ShardCleanTask {
         }
     }
 
+    /// Current status of the task
+    ///
+    /// A task that ended without reporting how counts as failed, so it is never joined again and a
+    /// new clean replaces it. The task reports a panic itself, this is only a safety net.
+    fn status(&self) -> ShardCleanStatus {
+        let status = self.status.borrow().clone();
+        match status {
+            ShardCleanStatus::Started | ShardCleanStatus::Progress { .. }
+                if self.handle.is_finished() =>
+            {
+                ShardCleanStatus::Failed {
+                    reason: "clean task ended unexpectedly".to_string(),
+                }
+            }
+            status @ (ShardCleanStatus::Started
+            | ShardCleanStatus::Progress { .. }
+            | ShardCleanStatus::Done
+            | ShardCleanStatus::Cancelled
+            | ShardCleanStatus::Failed { .. }) => status,
+        }
+    }
+
     pub fn is_cancelled_or_failed(&self) -> bool {
-        matches!(
-            self.status.borrow().deref(),
-            ShardCleanStatus::Cancelled | ShardCleanStatus::Failed { .. }
-        )
+        match self.status() {
+            ShardCleanStatus::Cancelled | ShardCleanStatus::Failed { .. } => true,
+            ShardCleanStatus::Started
+            | ShardCleanStatus::Progress { .. }
+            | ShardCleanStatus::Done => false,
+        }
     }
 
     fn is_running(&self) -> bool {
-        self.status.borrow().is_running()
+        self.status().is_running()
     }
 
     fn abort(self) -> JoinHandle<()> {
@@ -330,32 +351,39 @@ impl ShardCleanTask {
         self.handle
     }
 
+    /// Run `clean` and report how it ended, also if it panics
     async fn task(
-        shard_holder: WeakShardHolder,
+        clean: impl Future<Output = CollectionResult<CleanEnd>>,
         shard_id: ShardId,
-        mode: CleanMode,
         sender: Sender<ShardCleanStatus>,
         cancel: CancellationToken,
     ) {
-        let task = clean_task(shard_holder, shard_id, mode, sender.clone());
-        let status = match cancel.run_until_cancelled(task).await {
-            Some(Ok(CleanEnd::Done)) => {
+        let clean = AssertUnwindSafe(cancel.run_until_cancelled(clean)).catch_unwind();
+        let status = match clean.await {
+            Err(panic) => {
+                let message = common::panic::downcast_str(&panic).unwrap_or("unknown panic");
+                log::error!("Background task to clean shard {shard_id} panicked: {message}");
+                ShardCleanStatus::Failed {
+                    reason: format!("clean task panicked: {message}"),
+                }
+            }
+            Ok(Some(Ok(CleanEnd::Done))) => {
                 log::trace!("Background task to clean shard {shard_id} is completed");
                 ShardCleanStatus::Done
             }
-            Some(Ok(CleanEnd::Stopped)) => {
+            Ok(Some(Ok(CleanEnd::Stopped))) => {
                 log::debug!(
                     "Background task to clean shard {shard_id} stopped for a transfer or resharding"
                 );
                 ShardCleanStatus::Cancelled
             }
-            Some(Err(err)) => {
+            Ok(Some(Err(err))) => {
                 log::error!("Background task to clean shard {shard_id} failed: {err}");
                 ShardCleanStatus::Failed {
                     reason: err.to_string(),
                 }
             }
-            None => {
+            Ok(None) => {
                 log::trace!("Background task to clean shard {shard_id} is cancelled");
                 ShardCleanStatus::Cancelled
             }
@@ -824,8 +852,12 @@ mod invalidation_tests {
         let tasks = ShardCleanTasks::default();
         let (status_sender, status) = tokio::sync::watch::channel(ShardCleanStatus::Started);
         let cancel = CancellationToken::new();
+        // A finished handle would count as a dead task, keep it running until it reports done
+        let mut task_status = status.clone();
         let requested = ShardCleanTask {
-            handle: tokio::spawn(async {}),
+            handle: tokio::spawn(async move {
+                let _ = task_status.wait_for(|status| !status.is_running()).await;
+            }),
             status,
             cancel: cancel.clone().drop_guard(),
             mode: CleanMode::Requested,
@@ -853,6 +885,90 @@ mod invalidation_tests {
         assert_eq!(tasks.tasks.read()[&1].mode, CleanMode::Marker(marker));
 
         tasks.invalidate([1]).await;
+    }
+
+    #[tokio::test]
+    async fn panicking_clean_task_reports_failed() {
+        let panicking = std::future::ready(()).map(|()| -> CollectionResult<CleanEnd> {
+            panic!("boom");
+        });
+
+        let (sender, status) = tokio::sync::watch::channel(ShardCleanStatus::Started);
+        ShardCleanTask::task(panicking, 1, sender, CancellationToken::new()).await;
+
+        match status.borrow().deref() {
+            ShardCleanStatus::Failed { reason } => assert!(reason.contains("boom"), "{reason}"),
+            status @ (ShardCleanStatus::Started
+            | ShardCleanStatus::Progress { .. }
+            | ShardCleanStatus::Done
+            | ShardCleanStatus::Cancelled) => {
+                panic!("a panicked clean must report failed, got {status:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_task_ended_without_status_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder =
+            SharedShardHolder::new(ShardHolder::new(dir.path(), ShardingMethod::Auto).unwrap());
+        let tasks = ShardCleanTasks::default();
+
+        let task = ended_clean_task(CleanMode::Requested).await;
+        assert!(task.is_cancelled_or_failed());
+        tasks.tasks.write().insert(1, task);
+        assert!(matches!(
+            tasks.statuses()[&1],
+            ShardCleanStatus::Failed { .. }
+        ));
+
+        // A request must start a new clean instead of joining the dead one. That one fails
+        // too, because the shard doesn't exist, but it reports why.
+        let err = tasks
+            .clean_and_await(&holder, 1, true, Some(Duration::from_secs(5)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn clean_marked_replaces_task_ended_without_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder =
+            SharedShardHolder::new(ShardHolder::new(dir.path(), ShardingMethod::Auto).unwrap());
+        let tasks = ShardCleanTasks::default();
+        let marker = Uuid::new_v4();
+        let task = ended_clean_task(CleanMode::Marker(marker)).await;
+        assert!(!task.is_running());
+        tasks.tasks.write().insert(1, task);
+
+        // Joining the dead task would stop the pass and leave the marker. A new clean fails
+        // instead, because the shard doesn't exist.
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            tasks.clean_marked(&holder, 1, marker),
+        )
+        .await
+        .expect("the pass must not hang on a dead task")
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    /// A task that ended while it still reports started, its sender is gone
+    async fn ended_clean_task(mode: CleanMode) -> ShardCleanTask {
+        let (sender, status) = tokio::sync::watch::channel(ShardCleanStatus::Started);
+        let task = ShardCleanTask {
+            handle: tokio::spawn(async move { drop(sender) }),
+            status,
+            cancel: CancellationToken::new().drop_guard(),
+            mode,
+        };
+        while !task.handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        task
     }
 
     fn pending_clean_task(mode: CleanMode) -> (ShardCleanTask, oneshot::Receiver<()>) {
