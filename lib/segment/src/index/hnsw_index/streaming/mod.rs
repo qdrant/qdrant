@@ -16,6 +16,13 @@
 //! starts from seeds (filtered points, if no entry point passes the filter),
 //! level 0 starts from all of them at once.
 //!
+//! ACORN ([`SearchAlgorithm::Acorn`]) streams the same way on level 0 (see
+//! [`acorn`]): an expansion reads the candidate's entry, then the entries of
+//! its bridges (1-hop neighbors that don't match the filter) for 2-hop
+//! neighbors. Up to [`WINDOW`] expansions are in progress, and 2-hop
+//! neighbors are processed as soon as each bridge arrives, not after the
+//! whole round.
+//!
 //! The algorithm ([`search::search_core`]) reads entries through
 //! [`LinksStream`], which blocks the search thread in
 //! [`ReadPipeline::wait`](common::universal_io::ReadPipeline::wait).
@@ -24,7 +31,6 @@
 //! search takes the existing paths unchanged:
 //! - the graph is read through UIO ([`HnswGraph::Batched`]),
 //! - the links have inline vectors ([`SearchScorers::WithVectors`]),
-//! - the search algorithm is HNSW: ACORN stays on the batched path ([`is_used_for`]),
 //! - the backend is network-based ([`is_used_for`]).
 //!
 //! [`GraphLayersBatched::search_with_vectors`]: super::graph_layers_batched::GraphLayersBatched::search_with_vectors
@@ -32,6 +38,7 @@
 //! [`HnswGraph::Batched`]: super::graph::HnswGraph::Batched
 //! [`SearchScorers::WithVectors`]: super::graph::SearchScorers::WithVectors
 
+mod acorn;
 mod entry_stream;
 mod search;
 #[cfg(test)]
@@ -55,10 +62,9 @@ pub(super) const WINDOW: usize = 16;
 
 /// Whether the streaming search is used for this algorithm on a backend of this kind.
 pub(super) fn is_used_for(kind: UniversalKind, algorithm: SearchAlgorithm) -> bool {
+    // Both have a streaming level 0. A new algorithm must opt in here.
     let streams_algorithm = match algorithm {
-        SearchAlgorithm::Hnsw => true,
-        // No streaming ACORN yet: it runs on the batched path.
-        SearchAlgorithm::Acorn => false,
+        SearchAlgorithm::Hnsw | SearchAlgorithm::Acorn => true,
     };
     let streams_kind = match kind {
         // Local disk: round trips are cheap, keep the batched search.
@@ -76,10 +82,12 @@ pub(super) fn is_used_for(kind: UniversalKind, algorithm: SearchAlgorithm) -> bo
 }
 
 /// Streaming search: blocks the calling thread while reads are in flight.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search_with_vectors<S: UniversalRead>(
     graph: &GraphLayersBatched<S>,
     top: usize,
     ef: usize,
+    algorithm: SearchAlgorithm,
     scorers: GraphWithVectorsScorers,
     entry: &SearchEntry,
     window: usize,
@@ -92,6 +100,7 @@ pub(super) fn search_with_vectors<S: UniversalRead>(
         graph,
         top,
         ef,
+        algorithm,
         scorers,
         entry,
         window,

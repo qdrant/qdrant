@@ -11,11 +11,11 @@ use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
 use common::universal_io::UniversalRead;
 use itertools::Itertools;
 
-use super::LinksStream;
+use super::{LinksStream, acorn};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::GraphWithVectorsScorers;
 use crate::index::hnsw_index::entry_points::EntryPoint;
-use crate::index::hnsw_index::graph_layers::SearchEntry;
+use crate::index::hnsw_index::graph_layers::{SearchAlgorithm, SearchEntry};
 use crate::index::hnsw_index::graph_layers_batched::GraphLayersBatched;
 use crate::index::hnsw_index::point_scorer::FilteredBytesScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
@@ -23,18 +23,23 @@ use crate::index::visited_pool::VisitedListHandle;
 use crate::vector_storage::query_scorer::QueryScorerBytes;
 
 #[derive(Debug, Clone, Copy)]
-enum Tag {
+pub(super) enum Tag {
     /// Speculative read issued during the upper-level descent.
     Entry { generation: u32, level: usize },
-    /// Regular level-0 expansion.
+    /// Regular level-0 expansion (HNSW).
     Level0,
+    /// ACORN level-0 expansion: the entry of a candidate.
+    AcornCandidate { expansion: u32 },
+    /// ACORN level-0 expansion: the entry of a bridge (a 1-hop neighbor that
+    /// doesn't match the filter) of a candidate, for its 2-hop neighbors.
+    AcornBridge { expansion: u32 },
 }
 
 /// User data of a read: why it was requested and for which point.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Req {
-    tag: Tag,
-    point: PointOffsetType,
+    pub(super) tag: Tag,
+    pub(super) point: PointOffsetType,
 }
 
 fn schedule_all<S: UniversalRead>(
@@ -51,14 +56,14 @@ fn schedule_all<S: UniversalRead>(
 }
 
 /// Level-0 entry of the point the upper-level descent ended at.
-enum Prefetched {
+pub(super) enum Prefetched {
     /// Still in flight, scheduled in this descent generation.
     InFlight { generation: u32 },
-    /// Already arrived during the descent: base score and scored filtered
-    /// neighbors.
+    /// Already arrived during the descent: base score, and all links (in
+    /// order, not filtered) scored by their link vectors.
     Arrived {
         base_score: ScoreType,
-        neighbors: Vec<ScoredPointOffset>,
+        links: Vec<ScoredPointOffset>,
     },
 }
 
@@ -71,11 +76,15 @@ enum Prefetched {
 ///   lookup overlaps with them.
 /// - [`SearchEntry::Seeds`]: level 0 from all seeds at once (`entry_score` is
 ///   not called).
+///
+/// Level 0 is searched with `algorithm`: the upper-level descent is the same
+/// for both.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_core<S: UniversalRead>(
     graph: &GraphLayersBatched<S>,
     top: usize,
     ef: usize,
+    algorithm: SearchAlgorithm,
     scorers: GraphWithVectorsScorers<'_>,
     entry: &SearchEntry,
     window: usize,
@@ -105,18 +114,31 @@ pub(super) fn search_core<S: UniversalRead>(
         }
     };
 
-    search_level0(
-        graph,
-        top,
-        ef,
-        scorers,
-        &entries,
-        prefetched,
-        window,
-        is_stopped,
-        &mut stream,
-        &mut links_buf,
-    )
+    match algorithm {
+        SearchAlgorithm::Hnsw => search_level0(
+            graph,
+            top,
+            ef,
+            scorers,
+            &entries,
+            prefetched,
+            window,
+            is_stopped,
+            &mut stream,
+            &mut links_buf,
+        ),
+        SearchAlgorithm::Acorn => acorn::search_level0_acorn(
+            graph,
+            top,
+            ef,
+            scorers,
+            &entries,
+            prefetched,
+            window,
+            is_stopped,
+            &mut stream,
+        ),
+    }
 }
 
 /// Greedy descent over the upper levels, from `entry_point` down to level 1.
@@ -148,12 +170,8 @@ fn descend<S: UniversalRead>(
     // Best neighbor (upper levels) of the current point, per level.
     let mut best_at: Vec<Option<Option<ScoredPointOffset>>> = vec![None; entry_point.level + 1];
 
-    let member_limit = match graph.hnsw_m.level_m(0) {
-        0 => usize::MAX,
-        m => m,
-    };
     // Level-0 entry of the current point, if it arrived during the descent:
-    // (generation, base score, scored filtered neighbors).
+    // (generation, base score, scored links).
     let mut level0_ready: Option<(u32, f32, Vec<ScoredPointOffset>)> = None;
 
     let mut level = entry_point.level;
@@ -181,17 +199,20 @@ fn descend<S: UniversalRead>(
                         level: 0,
                     } if g == generation => {
                         let base_score = base_scorer.score_bytes(base_vector);
-                        let neighbors = scored_neighbors(
-                            links_scorer,
-                            member_limit,
-                            links_iter,
-                            &link_vectors,
-                            links_buf,
-                        )?;
-                        level0_ready = Some((g, base_score, neighbors));
+                        let links = links_iter
+                            .zip(link_vectors)
+                            .map(|(idx, link_vector)| ScoredPointOffset {
+                                idx,
+                                score: links_scorer.scorer_bytes.score_bytes(link_vector),
+                            })
+                            .collect();
+                        level0_ready = Some((g, base_score, links));
                         Ok(None)
                     }
-                    Tag::Entry { .. } | Tag::Level0 => Ok(None),
+                    Tag::Entry { .. }
+                    | Tag::Level0
+                    | Tag::AcornCandidate { .. }
+                    | Tag::AcornBridge { .. } => Ok(None),
                 },
             )?;
             match arrived {
@@ -214,10 +235,9 @@ fn descend<S: UniversalRead>(
     }
 
     let prefetched = match level0_ready {
-        Some((g, base_score, neighbors)) if g == generation => Prefetched::Arrived {
-            base_score,
-            neighbors,
-        },
+        Some((g, base_score, links)) if g == generation => {
+            Prefetched::Arrived { base_score, links }
+        }
         Some(_) | None => Prefetched::InFlight { generation },
     };
     Ok((current, prefetched))
@@ -263,17 +283,25 @@ fn search_level0<S: UniversalRead>(
                 useful_in_flight = 1;
                 prefetched_generation = Some(generation);
             }
-            Prefetched::Arrived {
-                base_score,
-                neighbors,
-            } => {
+            Prefetched::Arrived { base_score, links } => {
                 base_ctx.process_candidate(ScoredPointOffset {
                     idx: point,
                     score: base_score,
                 });
-                for n in neighbors {
-                    if !visited_list.check_and_update_visited(n.idx) {
-                        links_ctx.process_candidate(n);
+                // First `member_limit` matches, as `expand` would take them.
+                links_buf.clear();
+                links_buf.extend(links.iter().enumerate().map(|(position, link)| Link {
+                    id: link.idx,
+                    position: position as u32,
+                }));
+                let n = links_scorer.filters.check_batched(
+                    links_buf,
+                    Select::Matches,
+                    Rest::Discard,
+                )?;
+                for link in &links_buf[..n.min(member_limit)] {
+                    if !visited_list.check_and_update_visited(link.id) {
+                        links_ctx.process_candidate(links[link.position as usize]);
                     }
                 }
             }
@@ -312,6 +340,7 @@ fn search_level0<S: UniversalRead>(
                 Tag::Entry { generation, level } => {
                     Some(generation) == prefetched_generation && level == 0
                 }
+                Tag::AcornCandidate { .. } | Tag::AcornBridge { .. } => false,
             };
             if !is_useful {
                 return Ok(false);
@@ -377,33 +406,6 @@ fn best_neighbor(
     Ok(best)
 }
 
-/// Filtered neighbors (first `member_limit` matches) scored by link vectors.
-fn scored_neighbors(
-    links_scorer: &FilteredBytesScorer,
-    member_limit: usize,
-    links_iter: PackedLinksIterator<'_>,
-    link_vectors: &std::slice::ChunksExact<'_, u8>,
-    links: &mut Vec<Link>,
-) -> OperationResult<Vec<ScoredPointOffset>> {
-    links.clear();
-    links.extend(links_iter.enumerate().map(|(position, id)| Link {
-        id,
-        position: position as u32,
-    }));
-    let n = links_scorer
-        .filters
-        .check_batched(links, Select::Matches, Rest::Discard)?;
-    Ok(links[..n.min(member_limit)]
-        .iter()
-        .map(|link| ScoredPointOffset {
-            idx: link.id,
-            score: links_scorer
-                .scorer_bytes
-                .score_bytes(nth(link_vectors, link.position as usize)),
-        })
-        .collect())
-}
-
 /// Same as the per-candidate body of `search_on_level_with_vectors`.
 #[allow(clippy::too_many_arguments)]
 fn expand(
@@ -453,9 +455,9 @@ fn expand(
 
 /// A neighbor id and its position in the links list (to find its link vector).
 #[derive(Clone, Copy, Debug)]
-struct Link {
-    id: PointOffsetType,
-    position: u32,
+pub(super) struct Link {
+    pub(super) id: PointOffsetType,
+    pub(super) position: u32,
 }
 
 impl CheckItem for Link {
