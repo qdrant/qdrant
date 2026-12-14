@@ -89,7 +89,9 @@ impl SegmentHolder {
     /// out of it are not flushed yet, or if there is no target.
     ///
     /// Must be called while updates are blocked. The target is flushed before the temp segment is
-    /// dropped, so the moved points are persisted in one of them at all times.
+    /// removed, and the temp segment's files are deleted after a later flush, see
+    /// [`Self::register_segment_drop`]. So the moved points are persisted in one of them at all
+    /// times.
     fn absorb_tmp_segment(
         &mut self,
         tmp_segment_id: SegmentId,
@@ -184,11 +186,17 @@ impl SegmentHolder {
             .lock()
             .retain(|_, depends_on, _| *depends_on != tmp_segment_id);
 
+        let ack_pin = tmp_read.persistent_version();
+
         drop(tmp_read);
         drop(tmp_segment);
 
+        // Its points are durable in the target, so its files can go after the next flush. That
+        // runs outside the holder lock and waits for readers still using the segment, instead of
+        // blocking updates. Until then the WAL isn't acknowledged past what the files hold, so a
+        // restart replays later operations on their points, deletions in particular.
         for segment in self.remove(&[tmp_segment_id]) {
-            segment.drop_data()?;
+            self.register_segment_drop(0, ack_pin, segment);
         }
 
         log::debug!(

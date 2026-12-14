@@ -3292,6 +3292,50 @@ fn test_snapshot_absorb_keeps_appendable_capacity() {
     );
 }
 
+/// The files of an absorbed temp segment are deleted after the next flush, not while updates are
+/// blocked, so the absorb never waits for readers that still use the segment.
+#[test]
+fn test_absorbed_temp_segment_is_dropped_after_flush() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    holder.add_new(build_segment_1(dir.path()));
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    let segment_dirs = || {
+        fs_err::read_dir(segments_dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+
+    assert_eq!(holder.read().len(), 1, "temp segment must be absorbed");
+    assert_eq!(
+        segment_dirs(),
+        1,
+        "temp segment files must stay until a flush"
+    );
+
+    holder.read().flush_all(FlushMode::Sync, true).unwrap();
+    assert_eq!(
+        segment_dirs(),
+        0,
+        "temp segment files must be deleted by the flush"
+    );
+}
+
 /// A temp segment holding more points than the limit is kept as a regular segment, as before.
 #[test]
 fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
