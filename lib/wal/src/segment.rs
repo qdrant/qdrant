@@ -906,7 +906,7 @@ mod test {
 
         // Damage the data of the last entry, keeping its stored CRC
         let last_data = HEADER_LEN + entry_size_disk(1) * 2 + HEADER_LEN;
-        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut file = fs_err::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(last_data as u64)).unwrap();
         file.write_all(b"X").unwrap();
         drop(file);
