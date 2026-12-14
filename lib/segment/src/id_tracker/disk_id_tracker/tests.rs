@@ -208,12 +208,15 @@ fn iter_from_boundaries() {
     let dir = Builder::new().prefix("disk").tempdir().unwrap();
     let disk = DiskIdTracker::<MmapFile>::new(&MmapFs, dir.path(), &versions, mappings).unwrap();
 
+    let ids: Vec<_> = immutable.point_mappings().iter_external().collect();
     let starts = [
         None,
         Some(PointIdType::NumId(0)),
         Some(PointIdType::NumId(u64::MAX)),
         Some(PointIdType::Uuid(uuid::Uuid::from_u128(0))),
         Some(PointIdType::Uuid(uuid::Uuid::from_u128(u128::MAX))),
+        Some(ids[ids.len() / 4]),
+        Some(ids[ids.len() * 3 / 4]),
     ];
     for start in starts {
         let expected: Vec<_> = immutable.point_mappings().iter_from(start).collect();
