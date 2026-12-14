@@ -55,6 +55,16 @@ where
             })?;
         check_process_stopped(is_stopped)?;
 
+        let page_order = |a: &(OrderValue, PointIdType), b: &_| match order_by.direction() {
+            Direction::Asc => a.cmp(b),
+            Direction::Desc => b.cmp(a),
+        };
+        // Repeat a point for as many distinct values as it has.
+        let list_page = |values_ids: &mut Vec<_>| {
+            values_ids.sort_unstable_by(page_order);
+            values_ids.dedup();
+            values_ids.truncate(limit.unwrap_or(usize::MAX));
+        };
         let mut values_ids = Vec::new();
         numeric_index.for_each_ordering_value(points.into_iter(), |external_id, value| {
             let starts_from = match order_by.direction() {
@@ -63,16 +73,14 @@ where
             };
             if starts_from {
                 values_ids.push((value, external_id));
+                if let Some(limit) = limit
+                    && values_ids.len() >= limit.max(1).saturating_mul(2)
+                {
+                    list_page(&mut values_ids);
+                }
             }
         })?;
-
-        // Repeat a point for as many distinct values as it has.
-        values_ids.sort_unstable_by(|a, b| match order_by.direction() {
-            Direction::Asc => a.cmp(b),
-            Direction::Desc => b.cmp(a),
-        });
-        values_ids.dedup();
-        values_ids.truncate(limit.unwrap_or(usize::MAX));
+        list_page(&mut values_ids);
         Ok(values_ids)
     }
 

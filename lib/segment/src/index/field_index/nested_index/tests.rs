@@ -787,6 +787,34 @@ fn assert_equal(flat: &Segment, nested: &Segment) {
                         let mut indexed = read(segment, Some(filter));
                         indexed.dedup();
                         assert_eq!(indexed, streamed, "{order_by:?}");
+
+                        // A limit keeps the first pairs of the full read, in page order
+                        let by_index = |limit| {
+                            let mut points = segment
+                                .with_view(|view| {
+                                    let estimation =
+                                        view.payload_index.estimate_cardinality(filter)?;
+                                    view.filtered_read_by_index_ordered(
+                                        &order_by,
+                                        limit,
+                                        filter,
+                                        &estimation,
+                                        &stopped,
+                                        DeferredBehavior::WithDeferred,
+                                    )
+                                })
+                                .unwrap();
+                            match direction {
+                                Direction::Asc => points.sort(),
+                                Direction::Desc => points.sort_by(|a, b| b.cmp(a)),
+                            }
+                            points
+                        };
+                        let all = by_index(None);
+                        for limit in [0, 1, 2, 3, 7] {
+                            let expected = &all[..limit.min(all.len())];
+                            assert_eq!(by_index(Some(limit)), expected, "{order_by:?} {limit}");
+                        }
                     }
                 }
             }
