@@ -398,12 +398,19 @@ impl<S: UniversalReadAsync> GraphLinksFile<S> {
             let bytes = file
                 .read_bytes_async(0..header_len, Random, align_of::<Header>())
                 .await?;
-            let offsets = Header::parse(&bytes, format)?.offsets_range()?;
-            file.populate_range_async(offsets).await?;
+            let header = Header::parse(&bytes, format)?;
+            // Offsets are read at open. The reindex table is read on every
+            // hop above level 0, so keep it local to avoid a remote round trip.
+            let (offsets, reindex) = futures::join!(
+                file.populate_range_async(header.offsets_range()?),
+                file.populate_range_async(0..header.reindex_end()),
+            );
+            offsets?;
+            reindex?;
             OperationResult::Ok(())
         };
         if let Err(err) = prefetch.await {
-            log::warn!("Failed to prefetch HNSW links offsets: {err}");
+            log::warn!("Failed to prefetch HNSW links offsets and reindex: {err}");
         }
         Ok(file)
     }
