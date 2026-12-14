@@ -254,8 +254,8 @@ impl ShardHolder {
         let mut is_first_local_shard = true;
 
         for shard in self.all_shards() {
-            // Only shards with a local replica can be inspected locally, and `info(true)` below
-            // is local-only. A peer that does not hold every shard must skip the rest.
+            // `info(true)` below only reads the local replica,
+            // so skip shards that have no copy on this peer.
             if !shard.has_local_shard().await {
                 continue;
             }
