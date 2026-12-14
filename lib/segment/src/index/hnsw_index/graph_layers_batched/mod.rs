@@ -1,6 +1,7 @@
 //! Batched-IO counterpart of [`GraphLayers`].
 
 mod acorn;
+mod acorn_with_vectors;
 mod helpers;
 mod search_entry;
 mod search_on_level;
@@ -100,10 +101,12 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         Ok(nearest.into_iter_sorted().take(top).collect_vec())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search_with_vectors(
         &self,
         top: usize,
         ef: usize,
+        algorithm: SearchAlgorithm,
         scorers: GraphWithVectorsScorers,
         entry: &SearchEntry,
         links_batch_size: usize,
@@ -124,17 +127,30 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
             }
             SearchEntry::Seeds(seeds) => seeds,
         };
-        trace::mark!("level0 begin (bs={links_batch_size}, inline vectors)");
-        let nearest = self.search_on_level_with_vectors(
-            level_entries,
-            0,
-            max(top, ef),
-            scorers.links_bytes,
-            scorers.base,
-            links_batch_size,
-            is_stopped,
-            &mut arena,
-        )?;
+        trace::mark!("level0 begin (bs={links_batch_size}, inline vectors, {algorithm:?})");
+        let ef = max(top, ef);
+        let nearest = match algorithm {
+            SearchAlgorithm::Hnsw => self.search_on_level_with_vectors(
+                level_entries,
+                0,
+                ef,
+                scorers.links_bytes,
+                scorers.base,
+                links_batch_size,
+                is_stopped,
+                &mut arena,
+            ),
+            SearchAlgorithm::Acorn => self.search_on_level_acorn_with_vectors(
+                level_entries,
+                0,
+                ef,
+                scorers.links_bytes,
+                scorers.base,
+                links_batch_size,
+                is_stopped,
+                &mut arena,
+            ),
+        }?;
         Ok(nearest.into_iter_sorted().take(top).collect_vec())
     }
 }

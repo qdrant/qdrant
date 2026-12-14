@@ -154,6 +154,148 @@ fn test_batched_with_vectors() {
     );
 }
 
+/// ACORN on graphs with inline vectors: the batched search matches the
+/// in-RAM one, every result passes the filter, and the recall on
+/// selective filters is high.
+#[test]
+fn test_batched_acorn_with_vectors() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let (vector_holder, graph_layers_builder) =
+        create_graph_layer_builder_fixture(1000, 8, DIM, false, true, DISTANCE, &mut rng);
+    let graph_links_vectors = vector_holder.graph_links_vectors();
+    let graph = graph_layers_builder
+        .into_graph_layers(
+            dir.path(),
+            GraphLinksFormat::CompressedWithVectors
+                .with_param_for_tests(graph_links_vectors.as_ref()),
+            true,
+        )
+        .unwrap();
+
+    check_acorn_with_vectors(
+        &graph,
+        GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap(),
+        &vector_holder,
+        &mut rng,
+    );
+    #[cfg(target_os = "linux")]
+    check_acorn_with_vectors(
+        &graph,
+        GraphLayersBatched::open(
+            &common::universal_io::IoUringFs,
+            dir.path(),
+            GraphLinksResidency::Cold,
+        )
+        .unwrap(),
+        &vector_holder,
+        &mut rng,
+    );
+}
+
+fn check_acorn_with_vectors<S: UniversalRead>(
+    graph: &GraphLayers,
+    batched: GraphLayersBatched<S>,
+    vector_holder: &TestRawScorerProducer,
+    rng: &mut StdRng,
+) {
+    let ef = 64;
+    let queries = 10;
+    assert!(batched.links.is_with_vectors());
+    let stop = &DEFAULT_STOPPED;
+    let num_points = batched.num_points();
+    // "Deleted" points stand for points that don't match a filter.
+    let filters: [(&str, BitVec); 4] = [
+        ("none", BitVec::repeat(false, num_points)),
+        ("1/3", (0..num_points).map(|idx| idx % 3 == 0).collect()),
+        ("3/4", (0..num_points).map(|idx| idx % 4 != 0).collect()),
+        ("7/8", (0..num_points).map(|idx| idx % 8 != 0).collect()),
+    ];
+    for (name, deleted) in &filters {
+        let (mut acorn_found, mut hnsw_found) = (0, 0);
+        for _ in 0..queries {
+            let query = random_vector(rng, DIM);
+            let query = DISTANCE.preprocess_vector::<VectorElementType>(query);
+            let _scope = ambient::test_guard();
+            let links_scorer = FilteredScorer::new(
+                query.clone().into(),
+                vector_holder.storage(),
+                vector_holder.quantized_vectors(),
+                None,
+                deleted,
+            )
+            .unwrap();
+            let links_scorer_bytes = links_scorer.scorer_bytes().unwrap();
+            let base_scorer = vector_holder
+                .storage()
+                .build_raw_scorer(query.clone().into())
+                .unwrap();
+            let scorers = GraphWithVectorsScorers {
+                links: &links_scorer,
+                links_bytes: &links_scorer_bytes,
+                base: base_scorer.scorer_bytes().unwrap(),
+            };
+            let entry = SearchEntry::Point(
+                batched
+                    .entry_points
+                    .get_entry_point(|idx| !deleted[idx as usize])
+                    .unwrap(),
+            );
+
+            let mut reference_top = FixedLengthPriorityQueue::new(TOP);
+            for idx in (0..num_points as PointOffsetType).filter(|&i| !deleted[i as usize]) {
+                reference_top.push(ScoredPointOffset {
+                    idx,
+                    score: base_scorer.score_point(idx).unwrap(),
+                });
+            }
+            let reference = reference_top.into_sorted_vec();
+
+            let acorn = SearchAlgorithm::Acorn;
+            let in_ram = graph
+                .search_with_vectors(TOP, ef, acorn, scorers, &entry, stop)
+                .unwrap();
+            assert!(
+                in_ram.iter().all(|p| !deleted[p.idx as usize]),
+                "{name}: in-RAM result doesn't pass the filter",
+            );
+            acorn_found += in_ram.iter().filter(|p| reference.contains(p)).count();
+
+            let hnsw = graph
+                .search_with_vectors(TOP, ef, SearchAlgorithm::Hnsw, scorers, &entry, stop)
+                .unwrap();
+            hnsw_found += hnsw.iter().filter(|p| reference.contains(p)).count();
+
+            let result = batched
+                .search_with_vectors(TOP, ef, acorn, scorers, &entry, 1, stop)
+                .unwrap();
+            assert_eq!(result, in_ram, "{name}: batch_size=1");
+            for batch_size in [2, 16, 128] {
+                let result = batched
+                    .search_with_vectors(TOP, ef, acorn, scorers, &entry, batch_size, stop)
+                    .unwrap();
+                assert_eq!(result.len(), reference.len(), "{name}: bs={batch_size}");
+                assert!(
+                    result.iter().all(|p| !deleted[p.idx as usize]),
+                    "{name}: bs={batch_size}: result doesn't pass the filter",
+                );
+            }
+        }
+        let total = queries * TOP;
+        eprintln!("{name}: ACORN found {acorn_found}/{total}, HNSW found {hnsw_found}/{total}");
+        assert!(
+            acorn_found * 10 >= total * 9,
+            "{name}: ACORN recall too low: {acorn_found}/{total}",
+        );
+        assert!(
+            acorn_found >= hnsw_found,
+            "{name}: ACORN recall {acorn_found} is worse than HNSW {hnsw_found}",
+        );
+    }
+}
+
 fn check_with_vectors_matches<S: UniversalRead>(
     graph: &GraphLayers,
     batched: GraphLayersBatched<S>,
@@ -190,13 +332,21 @@ fn check_with_vectors_matches<S: UniversalRead>(
         let reference = reference_top.into_sorted_vec();
 
         let in_ram = graph
-            .search_with_vectors(TOP, ef, scorers, &entry, stop)
+            .search_with_vectors(TOP, ef, SearchAlgorithm::Hnsw, scorers, &entry, stop)
             .unwrap();
         assert_eq!(in_ram, reference, "in-RAM");
 
         for batch_size in [1, 2, 16, 128, 512, 4096] {
             let result = batched
-                .search_with_vectors(TOP, ef, scorers, &entry, batch_size, stop)
+                .search_with_vectors(
+                    TOP,
+                    ef,
+                    SearchAlgorithm::Hnsw,
+                    scorers,
+                    &entry,
+                    batch_size,
+                    stop,
+                )
                 .unwrap();
             assert_eq!(result, reference, "batch_size={batch_size}");
         }
