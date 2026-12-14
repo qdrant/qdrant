@@ -244,6 +244,23 @@ fn test_fork_point_uses_latest_shared_generation() {
 }
 
 #[test]
+fn test_fork_point_capped_at_reader_version() {
+    // The reader's list has generations that start above its version: B ends at C's start, 20,
+    // but no further than the reader's version
+    let reader = list(&[(A, 0), (B, 10), (C, 20)]);
+    let source = list(&[(A, 0)]);
+
+    assert_eq!(
+        ShardGenerations::fork_point(&reader, 5, &source, 30),
+        Some(5)
+    );
+    assert_eq!(
+        ShardGenerations::sync_kind(&reader, 5, &source, 30),
+        SyncKind::Forward { fork_point: 5 },
+    );
+}
+
+#[test]
 fn test_load_or_create_at() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
 

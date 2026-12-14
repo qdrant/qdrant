@@ -193,7 +193,8 @@ impl ShardGenerations {
     ///
     /// Up to the fork point, both replicas have the same files. It's where the latest generation
     /// they share ends: the earlier of its end on the reader and its end on the source. A
-    /// generation ends where the next one starts, or at the replica's version for the last one.
+    /// generation ends where the next one starts, or at the replica's version for the last one,
+    /// and never past the replica's version: a list may hold generations that start above it.
     ///
     /// `None` if the lists share no generation.
     ///
@@ -243,10 +244,10 @@ impl ShardGenerations {
         }
     }
 
-    /// Where the generation at `index` ends, on a shard at `version`.
+    /// Where the generation at `index` ends, on a shard at `version`: no later than `version`.
     fn end_of(&self, index: usize, version: SeqNumberType) -> SeqNumberType {
         match self.0.get(index + 1) {
-            Some(next) => next.start,
+            Some(next) => next.start.min(version),
             None => version,
         }
     }
