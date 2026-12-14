@@ -271,6 +271,14 @@ impl SegmentHolder {
         self.appendable_segments.len() + self.non_appendable_segments.len()
     }
 
+    /// Highest version among the segments, or 0 without segments.
+    pub fn max_segment_version(&self) -> SeqNumberType {
+        self.iter()
+            .map(|(_, segment)| segment.get().read().version())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.appendable_segments.is_empty() && self.non_appendable_segments.is_empty()
     }

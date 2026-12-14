@@ -1,3 +1,4 @@
+use std::alloc::Allocator;
 use std::collections::TryReserveError;
 
 pub trait TrySetCapacity {
@@ -15,7 +16,7 @@ impl<T> TrySetCapacity for Vec<T> {
     }
 }
 
-impl<T> TrySetCapacityExact for Vec<T> {
+impl<T, A: Allocator> TrySetCapacityExact for Vec<T, A> {
     fn try_set_capacity_exact(&mut self, capacity: usize) -> Result<(), TryReserveError> {
         let additional = capacity.saturating_sub(self.len());
         self.try_reserve_exact(additional)
