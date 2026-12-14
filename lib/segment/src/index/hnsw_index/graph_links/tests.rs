@@ -235,8 +235,20 @@ fn test_links_file_links<F: UniversalReadFs>(
         )
         .unwrap();
     let view = GraphLinksFile::<F::File>::open(file, format).unwrap();
+    for (point_id, levels) in (0..).zip(&links) {
+        assert_eq!(view.point_level(point_id).unwrap(), levels.len() - 1);
+    }
+    assert!(view.point_level(links.len() as PointOffsetType).is_err());
     let arena = stumpalo::Arena::new();
     let max_levels = links.iter().map(|levels| levels.len()).max().unwrap_or(0);
+    // Asking for a level a point is not on fails instead of reading the entry
+    // of another point.
+    if let Some(level0_only) = (0..).zip(&links).find(|(_, levels)| levels.len() == 1)
+        && max_levels > 1
+    {
+        let result = view.links(&arena, &[level0_only.0], 1, |_, _| {});
+        assert!(result.is_err());
+    }
     for level in 0..max_levels {
         let level_m = hnsw_m.level_m(level);
         let point_ids = (0..links.len() as PointOffsetType)

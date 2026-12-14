@@ -197,8 +197,7 @@ impl<S: UniversalRead> GraphLinksFile<S> {
 
     /// See [`super::view::GraphLinksView::point_level`].
     pub fn point_level(&self, point_id: PointOffsetType) -> OperationResult<usize> {
-        let range = self.reindex_range(point_id);
-        let reindexed = self.file.read::<_, PointOffsetType>(range, Random)?[0];
+        let reindexed = self.reindexed(point_id)?;
         Ok(find_level(u64::from(reindexed), &self.level_offsets))
     }
 
@@ -340,13 +339,19 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             // Read the reindex
             let level_offset = self.level_offsets[level] as usize;
             let indices = arena.alloc_slice_fill_default(point_ids.len());
+            for &id in point_ids {
+                self.check_point_id(id)?;
+            }
             let ranges = std::iter::zip(point_ids, &mut *indices)
-                .map(|(&id, out)| (out, self.reindex_range(id)));
-            self.file
-                .read_batch(ranges, Random, |out, reindexed: &[PointOffsetType]| {
-                    *out = level_offset + reindexed[0] as usize;
+                .map(|(&id, out)| ((id, out), self.reindex_range(id)));
+            self.file.read_batch(
+                ranges,
+                Random,
+                |(id, out), reindexed: &[PointOffsetType]| {
+                    *out = level_offset + self.check_on_level(id, reindexed[0], level)?;
                     OperationResult::Ok(())
-                })?;
+                },
+            )?;
             indices
         };
 
@@ -378,16 +383,55 @@ impl<S: UniversalRead> GraphLinksFile<S> {
     }
 
     /// Byte range of the reindex table entry for the given point.
+    ///
+    /// Check the point with [`Self::check_point_id`] first: past the table
+    /// there is other data, which would be read as a reindex entry.
     fn reindex_range(&self, point_id: PointOffsetType) -> ReadRange {
         let offset =
             self.reindex_offset + u64::from(point_id) * size_of::<PointOffsetType>() as u64;
         ReadRange::one(offset)
     }
 
+    fn check_point_id(&self, point_id: PointOffsetType) -> OperationResult<()> {
+        if u64::from(point_id) >= self.point_count {
+            return Err(OperationError::service_error(format!(
+                "Point {point_id} is out of {} graph links points",
+                self.point_count,
+            )));
+        }
+        Ok(())
+    }
+
     /// Position of the given point in the reindex table.
     fn reindexed(&self, point_id: PointOffsetType) -> OperationResult<PointOffsetType> {
+        self.check_point_id(point_id)?;
         let range = self.reindex_range(point_id);
         Ok(self.file.read::<_, PointOffsetType>(range, Random)?[0])
+    }
+
+    /// Index of the entry of `point_id` within `level` (> 0), given its
+    /// `reindexed` position.
+    ///
+    /// Points are reindexed by level, highest first, so a point is on `level`
+    /// iff its position is below the number of entries on that level. Without
+    /// this check, a point that is not on `level` would silently get the
+    /// entry of another point.
+    fn check_on_level(
+        &self,
+        point_id: PointOffsetType,
+        reindexed: PointOffsetType,
+        level: usize,
+    ) -> OperationResult<usize> {
+        let level_len = match self.level_offsets.get(level..=level + 1) {
+            Some(&[start, end]) => end - start,
+            _ => 0,
+        };
+        if u64::from(reindexed) >= level_len {
+            return Err(OperationError::service_error(format!(
+                "Point {point_id} is not on level {level}",
+            )));
+        }
+        Ok(reindexed as usize)
     }
 }
 

@@ -58,7 +58,8 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         let index = if level == 0 {
             point_id as usize
         } else {
-            self.level_offsets[level] as usize + self.reindexed(point_id)? as usize
+            let reindexed = self.reindexed(point_id)?;
+            self.level_offsets[level] as usize + self.check_on_level(point_id, reindexed, level)?
         };
         let (start, end) = self
             .offsets()
