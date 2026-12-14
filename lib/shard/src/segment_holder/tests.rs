@@ -3336,6 +3336,44 @@ fn test_absorbed_temp_segment_is_dropped_after_flush() {
     );
 }
 
+/// The snapshot lists its temp segment in the segment manifest. An absorbed temp segment must
+/// leave the manifest before its files are deleted after the next flush.
+#[test]
+fn test_absorbed_temp_segment_leaves_segment_manifest() {
+    use crate::segment_manifest::SegmentsManifest;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let manifest = Arc::new(
+        SaveOnDisk::<SegmentsManifest>::load_or_init_default(
+            dir.path().join("segments_manifest.json"),
+        )
+        .unwrap(),
+    );
+    let mut holder = SegmentHolder::default();
+    holder.set_segment_manifest(Some(manifest.clone()));
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    holder.sync_segment_manifest(None).unwrap();
+    let segment_uuid = holder.get(segment_id).unwrap().get().read().segment_uuid();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    assert_eq!(holder.read().len(), 1, "temp segment must be absorbed");
+    let listed: Vec<_> = manifest.read().iter().map(|(uuid, _)| *uuid).collect();
+    assert_eq!(listed, [segment_uuid]);
+}
+
 /// A temp segment holding more points than the limit is kept as a regular segment, as before.
 #[test]
 fn test_snapshot_keeps_temp_segment_over_absorb_limit() {

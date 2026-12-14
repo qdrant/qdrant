@@ -199,6 +199,16 @@ impl SegmentHolder {
             self.register_segment_drop(0, ack_pin, segment);
         }
 
+        // The snapshot listed the temp segment in the on-disk segment manifest. Remove it there
+        // before its files are deleted, so a reader that reloads never finds a listed segment
+        // without files. The points have moved either way, so a failure doesn't fail the absorb.
+        if let Err(err) = self.sync_segment_manifest(None) {
+            log::warn!(
+                "Failed to update segment manifest after moving points of temporary segment \
+                 {tmp_segment_id}: {err}",
+            );
+        }
+
         log::debug!(
             "Moved {} points of temporary segment {tmp_segment_id} into another appendable segment",
             points.len(),
