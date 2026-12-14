@@ -1,0 +1,275 @@
+//! Per-point value counts of a field, to serve `values_count` conditions from
+//! the null index of an immutable segment.
+//!
+//! A `values_count` condition counts the raw payload values of a field: the
+//! length of its array, or 1 for any other value, or 0 for `null` or a missing
+//! field, see [`ValuesCount::check_count_from`]. The null index builder of an
+//! immutable segment records that count for every point, by the same rule, and
+//! stores the points of each non-zero count as a bitmap. Points with count 0 are
+//! the points without values, which the null index already knows.
+//!
+//! Only immutable segments have them: their payloads are never updated in place
+//! (an update moves the point to an appendable segment), so the counts written
+//! when the index is built stay right. Segments without them, appendable ones and
+//! ones built by an older version, check `values_count` against the payload.
+//!
+//! The counts are read on the first `values_count` condition only, not when the
+//! segment is opened.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read as _};
+use std::path::{Path, PathBuf};
+
+use common::types::PointOffsetType;
+use common::universal_io::{IsNotFound as _, UniversalReadFs, read_whole_via};
+use once_cell::sync::OnceCell;
+use roaring::RoaringBitmap;
+use serde_json::Value;
+
+use crate::common::operation_error::{OperationError, OperationResult};
+use crate::json_path::{JsonPath, JsonPathItem};
+use crate::types::ValuesCount;
+
+/// File with the [`ValuesCounts`] of a null index, in its directory.
+pub(super) const VALUES_COUNTS_FILE: &str = "values_counts.bin";
+
+/// Version of the [`VALUES_COUNTS_FILE`] format.
+const FORMAT_VERSION: u32 = 1;
+
+/// The points of a field by their non-zero `values_count` count.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ValuesCounts {
+    by_count: BTreeMap<u32, RoaringBitmap>,
+}
+
+impl ValuesCounts {
+    /// The count a `values_count` condition reads from `payload`, the values of
+    /// the field for a point, as [`ValuesCount::check_count_from`] counts them.
+    ///
+    /// `None` if `payload` has several values, from a key with `[]`: the
+    /// condition then matches if any of them has a matching count.
+    pub fn payload_count(payload: &[&Value]) -> Option<u32> {
+        match payload {
+            [] => Some(0),
+            [value] => {
+                let count = match value {
+                    Value::Null => 0,
+                    Value::Array(values) => values.len(),
+                    Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => 1,
+                };
+                Some(u32::try_from(count).unwrap_or(u32::MAX))
+            }
+            [_, _, ..] => None,
+        }
+    }
+
+    /// Record the count of a point. Points are recorded once each, count 0 is not
+    /// stored.
+    pub fn insert(&mut self, point_id: PointOffsetType, count: u32) {
+        if count > 0 {
+            self.by_count.entry(count).or_default().insert(point_id);
+        }
+    }
+
+    /// The points whose count matches `values_count`, among those with a
+    /// non-zero count. Whether points with count 0 match is up to the caller,
+    /// see [`ValuesCount::check_count`].
+    pub fn matching_non_zero(&self, values_count: &ValuesCount) -> RoaringBitmap {
+        self.by_count
+            .iter()
+            .filter(|&(&count, _)| values_count.check_count(count as usize))
+            .map(|(_, points)| points)
+            .fold(RoaringBitmap::new(), |acc, points| acc | points)
+    }
+
+    fn to_bytes(&self) -> OperationResult<Vec<u8>> {
+        let Self { by_count } = self;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(by_count.len() as u32).to_le_bytes());
+        for (count, points) in by_count {
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&(points.serialized_size() as u64).to_le_bytes());
+            points.serialize_into(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> OperationResult<Self> {
+        let invalid = |what: &str| {
+            OperationError::service_error(format!("Invalid {VALUES_COUNTS_FILE}: {what}"))
+        };
+        let mut reader = Cursor::new(bytes);
+        let read_u32 = |reader: &mut Cursor<&[u8]>| -> OperationResult<u32> {
+            let mut buf = [0; 4];
+            reader
+                .read_exact(&mut buf)
+                .map_err(|_| invalid("truncated"))?;
+            Ok(u32::from_le_bytes(buf))
+        };
+
+        let version = read_u32(&mut reader)?;
+        if version != FORMAT_VERSION {
+            return Err(invalid(&format!("unknown version {version}")));
+        }
+        let entries = read_u32(&mut reader)?;
+
+        let mut by_count = BTreeMap::new();
+        for _ in 0..entries {
+            let count = read_u32(&mut reader)?;
+            let mut len = [0; 8];
+            reader
+                .read_exact(&mut len)
+                .map_err(|_| invalid("truncated"))?;
+            let len = u64::from_le_bytes(len);
+            let start = reader.position();
+            let points = RoaringBitmap::deserialize_from(&mut reader)
+                .map_err(|err| invalid(&format!("bitmap of count {count}: {err}")))?;
+            if reader.position() - start != len {
+                return Err(invalid(&format!("length of bitmap of count {count}")));
+            }
+            by_count.insert(count, points);
+        }
+        if reader.position() != bytes.len() as u64 {
+            return Err(invalid("trailing bytes"));
+        }
+        Ok(Self { by_count })
+    }
+
+    /// Write the counts of the null index in `dir`, replacing any.
+    pub(super) fn save(&self, dir: &Path) -> OperationResult<()> {
+        use common::universal_io::{MmapFs, UniversalWriteFs as _};
+        MmapFs.atomic_save(&dir.join(VALUES_COUNTS_FILE), &self.to_bytes()?)?;
+        Ok(())
+    }
+}
+
+/// The [`ValuesCounts`] of a null index, read on first use.
+pub struct LazyValuesCounts<Fs> {
+    /// Backend to read them through, retained for the first use.
+    fs: Fs,
+    path: PathBuf,
+    /// `None` inside if the index has no counts.
+    ///
+    /// A blocking [`OnceCell`] because the index is queried through `&self` from
+    /// many threads: concurrent first users wait while one reads, and a failed
+    /// read leaves the cell empty for the next one to retry.
+    counts: OnceCell<Option<ValuesCounts>>,
+}
+
+impl<Fs: UniversalReadFs> LazyValuesCounts<Fs> {
+    /// The counts of the null index in `dir`. Reads nothing until [`Self::get`].
+    pub fn new(fs: Fs, dir: &Path) -> Self {
+        Self {
+            fs,
+            path: dir.join(VALUES_COUNTS_FILE),
+            counts: OnceCell::new(),
+        }
+    }
+
+    /// The counts, read on the first call. `None` if the index has none: built
+    /// for an appendable segment, or by a version before them.
+    pub fn get(&self) -> OperationResult<Option<&ValuesCounts>> {
+        let counts = self.counts.get_or_try_init(|| {
+            match read_whole_via(&self.fs, &self.path, |bytes| Ok(bytes.into_owned())) {
+                Ok(bytes) => ValuesCounts::from_bytes(&bytes).map(Some),
+                Err(err) if err.is_not_found() => Ok(None),
+                Err(err) => Err(OperationError::from(err)),
+            }
+        })?;
+        Ok(counts.as_ref())
+    }
+
+    /// The counts file, if this index has one, without reading it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Whether the index can serve `values_count` on `key`: not with `[]`, where the
+/// payload has several values for the key, and the condition matches if any of
+/// them has a matching count.
+pub fn serves_values_count_on(key: &JsonPath) -> bool {
+    key.rest.iter().all(|item| match item {
+        JsonPathItem::WildcardIndex => false,
+        JsonPathItem::Key(_) | JsonPathItem::Index(_) => true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_payload_count_matches_payload_check() {
+        let values = [
+            json!(null),
+            json!([]),
+            json!([null]),
+            json!("a"),
+            json!(1),
+            json!(true),
+            json!({"a": 1}),
+            json!(["a", "a"]),
+            json!(["a", 1, null]),
+            json!([["a"], ["b", "c"]]),
+        ];
+        for value in &values {
+            let count = ValuesCounts::payload_count(&[value]).unwrap();
+            for bound in 0..4 {
+                let values_count = ValuesCount::from_bounds(bound..=bound);
+                assert_eq!(
+                    values_count.check_count(count as usize),
+                    values_count.check_count_from(value),
+                    "{value} {bound}",
+                );
+            }
+        }
+
+        assert_eq!(ValuesCounts::payload_count(&[]), Some(0));
+        assert_eq!(ValuesCounts::payload_count(&[&json!(1), &json!(2)]), None);
+    }
+
+    #[test]
+    fn test_round_trip() {
+        let mut counts = ValuesCounts::default();
+        counts.insert(0, 2);
+        counts.insert(1, 1);
+        counts.insert(2, 0);
+        counts.insert(3, 2);
+        counts.insert(70_000, 300);
+
+        let bytes = counts.to_bytes().unwrap();
+        assert_eq!(ValuesCounts::from_bytes(&bytes).unwrap(), counts);
+        assert!(ValuesCounts::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+        let two = ValuesCount::from_bounds(2..=2);
+        assert_eq!(
+            counts.matching_non_zero(&two).iter().collect::<Vec<_>>(),
+            [0, 3],
+        );
+        let at_most_one = ValuesCount::from_bounds(..=1);
+        assert_eq!(
+            counts
+                .matching_non_zero(&at_most_one)
+                .iter()
+                .collect::<Vec<_>>(),
+            [1],
+        );
+        let many = ValuesCount::from_bounds(3..);
+        assert_eq!(
+            counts.matching_non_zero(&many).iter().collect::<Vec<_>>(),
+            [70_000],
+        );
+    }
+
+    #[test]
+    fn test_serves_values_count_on() {
+        assert!(serves_values_count_on(&JsonPath::new("tags")));
+        assert!(serves_values_count_on(&JsonPath::new("a.b[0].c")));
+        assert!(!serves_values_count_on(&JsonPath::new("a[].b")));
+        assert!(!serves_values_count_on(&JsonPath::new("tags[]")));
+    }
+}

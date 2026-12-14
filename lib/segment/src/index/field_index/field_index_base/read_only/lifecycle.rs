@@ -254,6 +254,7 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
+        raw_fs: &S::Fs,
         dir: &Path,
         field: &JsonPath,
         payload_schema: &PayloadFieldSchema,
@@ -265,6 +266,7 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
         let Some(array_key) = payload_schema.nested() else {
             return Self::open_flat(
                 fs,
+                raw_fs,
                 dir,
                 field,
                 payload_schema,
@@ -288,6 +290,7 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
         let deleted_elements = element_map.deleted_elements(deleted_points);
         let Some(inner) = Self::open_flat(
             fs,
+            raw_fs,
             dir,
             field,
             payload_schema,
@@ -314,6 +317,7 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
     #[allow(clippy::too_many_arguments)]
     fn open_flat(
         fs: &impl UniversalReadFs<File = S>,
+        raw_fs: &S::Fs,
         dir: &Path,
         field: &JsonPath,
         payload_schema: &PayloadFieldSchema,
@@ -480,7 +484,7 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
                     .map(Self::BoolIndex)
             }
             PayloadIndexType::NullIndex => {
-                ReadOnlyNullIndex::<S>::open(fs, &null_dir(dir, field), total_point_count)?
+                ReadOnlyNullIndex::<S>::open(fs, raw_fs, &null_dir(dir, field), total_point_count)?
                     .map(Self::NullIndex)
             }
         };
@@ -529,6 +533,7 @@ mod tests {
 
         for (memory, cold) in [(Memory::Cold, true), (Memory::Cached, false)] {
             let index = ReadOnlyFieldIndex::open(
+                &MmapFs,
                 &MmapFs,
                 dir.path(),
                 &field,

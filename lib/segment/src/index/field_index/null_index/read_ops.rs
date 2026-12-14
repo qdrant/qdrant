@@ -20,13 +20,17 @@ use std::path::PathBuf;
 
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use common::types::PointOffsetType;
+use roaring::RoaringBitmap;
 
+use super::ValuesCounts;
+use super::values_counts::serves_values_count_on;
 use crate::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::{CardinalityEstimation, PrimaryCondition};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
+use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::FieldCondition;
+use crate::types::{FieldCondition, ValuesCount};
 
 /// Shared read-only surface over the two-flag null index layout.
 ///
@@ -39,6 +43,10 @@ pub trait NullIndexRead {
     fn has_values_flags(&self) -> &Self::Flags;
     fn is_null_flags(&self) -> &Self::Flags;
     fn total_point_count(&self) -> usize;
+
+    /// Per-point value counts, to serve `values_count` conditions, read on the
+    /// first call. `None` if the index has none: only immutable segments do.
+    fn values_counts(&self) -> OperationResult<Option<&ValuesCounts>>;
 
     /// Per-variant telemetry tag (e.g. `"mutable_null_index"`).
     fn telemetry_index_type(&self) -> &'static str;
@@ -127,7 +135,7 @@ pub(super) fn filter<'a, N: NullIndexRead>(
         geo_bounding_box: _,
         geo_radius: _,
         geo_polygon: _,
-        values_count: _,
+        values_count,
         is_empty,
         is_null,
     } = condition;
@@ -158,11 +166,42 @@ pub(super) fn filter<'a, N: NullIndexRead>(
                 end..total_point_count as u32
             }))
         }
+    } else if let Some(values_count) = values_count {
+        match values_count_points(null_index, &condition.key, values_count)? {
+            Some(points) => Box::new(points.into_iter()),
+            None => return Ok(None),
+        }
     } else {
         return Ok(None);
     };
 
     Ok(Some(iter))
+}
+
+/// The points matching a `values_count` condition on `key`, from the value
+/// counts of the index. `None` if it has none, or can't serve `key`.
+fn values_count_points<N: NullIndexRead>(
+    null_index: &N,
+    key: &JsonPath,
+    values_count: &ValuesCount,
+) -> OperationResult<Option<RoaringBitmap>> {
+    if !serves_values_count_on(key) {
+        return Ok(None);
+    }
+    let Some(values_counts) = null_index.values_counts()? else {
+        return Ok(None);
+    };
+
+    let mut points = values_counts.matching_non_zero(values_count);
+    if values_count.check_count(0) {
+        // Count 0 is the points without values, the ones missing from the payload
+        // storage included
+        let mut without_values = RoaringBitmap::new();
+        without_values.insert_range(0..null_index.total_point_count() as PointOffsetType);
+        without_values -= null_index.has_values_flags().get_bitmap()?;
+        points |= without_values;
+    }
+    Ok(Some(points))
 }
 
 pub(super) fn estimate_cardinality<N: NullIndexRead>(
@@ -176,7 +215,7 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
         geo_bounding_box: _,
         geo_radius: _,
         geo_polygon: _,
-        values_count: _,
+        values_count,
         is_empty,
         is_null,
     } = condition;
@@ -225,6 +264,14 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
             }
             .with_primary_clause(PrimaryCondition::from(condition))
         }
+    } else if let Some(values_count) = values_count {
+        let Some(points) = values_count_points(null_index, key, values_count)? else {
+            return Ok(None);
+        };
+        // Upper bound: may include soft-deleted offsets (index has no deleted bitslice).
+        CardinalityEstimation::exact(points.len() as usize).with_primary_clause(
+            PrimaryCondition::from(FieldCondition::new_values_count(key.clone(), *values_count)),
+        )
     } else {
         return Ok(None);
     };
@@ -235,36 +282,45 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
 pub(super) fn condition_checker<'a, N: NullIndexRead>(
     null_index: &'a N,
     condition: &FieldCondition,
-) -> Option<NullConditionChecker<'a, N>> {
+) -> OperationResult<Option<NullConditionChecker<'a, N>>> {
     // Destructure explicitly (no `..`) so a new field added to
     // `FieldCondition` forces this method to be revisited.
     let FieldCondition {
-        key: _,
+        key,
         r#match: _,
         range: _,
         geo_radius: _,
         geo_bounding_box: _,
         geo_polygon: _,
-        values_count: _,
+        values_count,
         is_empty,
         is_null,
     } = condition;
 
     if let Some(is_empty) = *is_empty {
-        return Some(NullConditionChecker {
+        return Ok(Some(NullConditionChecker {
             null_index,
             kind: CheckKind::IsEmpty,
             expected: is_empty,
-        });
+        }));
     }
     if let Some(is_null) = *is_null {
-        return Some(NullConditionChecker {
+        return Ok(Some(NullConditionChecker {
             null_index,
             kind: CheckKind::IsNull,
             expected: is_null,
-        });
+        }));
     }
-    None
+    if let Some(values_count) = values_count
+        && let Some(points) = values_count_points(null_index, key, values_count)?
+    {
+        return Ok(Some(NullConditionChecker {
+            null_index,
+            kind: CheckKind::InPoints(points),
+            expected: true,
+        }));
+    }
+    Ok(None)
 }
 
 pub struct NullConditionChecker<'a, N> {
@@ -276,15 +332,18 @@ pub struct NullConditionChecker<'a, N> {
 enum CheckKind {
     IsEmpty,
     IsNull,
+    /// In a set of points read from the index, e.g. those matching `values_count`
+    InPoints(RoaringBitmap),
 }
 
 impl<N: NullIndexRead> ConditionChecker for NullConditionChecker<'_, N> {
     type Error = OperationError;
 
     fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
-        let actual = match self.kind {
+        let actual = match &self.kind {
             CheckKind::IsEmpty => self.null_index.values_is_empty(point_id)?,
             CheckKind::IsNull => self.null_index.values_is_null(point_id)?,
+            CheckKind::InPoints(points) => points.contains(point_id),
         };
         Ok(actual == self.expected)
     }

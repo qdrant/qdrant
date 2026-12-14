@@ -472,10 +472,14 @@ impl IndexSelector<'_> {
     ) -> OperationResult<FieldIndexBuilder> {
         let builder = match self {
             IndexSelector::NonAppendable { dir, memory: _ } => {
-                FieldIndexBuilder::ImmutableNullIndex(ImmutableNullIndex::builder(
-                    &null_dir(dir, field),
-                    total_point_count,
-                )?)
+                let builder =
+                    ImmutableNullIndex::builder(&null_dir(dir, field), total_point_count)?;
+                // A per-element index sees elements, not the values of a point
+                let builder = match payload_schema.nested() {
+                    Some(_) => builder.without_values_counts(),
+                    None => builder,
+                };
+                FieldIndexBuilder::ImmutableNullIndex(builder)
             }
             IndexSelector::Appendable { dir } => FieldIndexBuilder::MutableNullIndex(
                 MutableNullIndex::builder(&null_dir(dir, field), total_point_count)?,

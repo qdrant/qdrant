@@ -226,8 +226,9 @@ fn check_index<T: Serialize>(
 
             let r#type = index.get_full_index_type();
 
-            let index =
-                ReadOnlyFieldIndex::open(&MmapFs, dir, &field, schema, &r#type, n, &deleted, None);
+            let index = ReadOnlyFieldIndex::open(
+                &MmapFs, &MmapFs, dir, &field, schema, &r#type, n, &deleted, None,
+            );
             let index = index.unwrap().unwrap();
             let checker = index.condition_checker(condition).unwrap().unwrap();
             assert_cold(&checker, memory == Memory::Cold);
@@ -246,7 +247,15 @@ fn check_index<T: Serialize>(
             cache_fs.cache_file_info().unwrap();
             for populate in [None, Some(Populate::Blocking)] {
                 let index = ReadOnlyFieldIndex::<DiskCache<MmapFile>>::open(
-                    &cache_fs, dir, &field, schema, &r#type, n, &deleted, populate,
+                    &cache_fs,
+                    cache_fs.inner(),
+                    dir,
+                    &field,
+                    schema,
+                    &r#type,
+                    n,
+                    &deleted,
+                    populate,
                 );
                 let index = index.unwrap().unwrap();
                 let checker = index.condition_checker(condition).unwrap().unwrap();

@@ -57,9 +57,12 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
     /// Read-only mirror of `StructPayloadIndex::open`: loads each persisted field
     /// index through `fs` (never builds/migrates/writes). `config` is the one
     /// [`preopen`](Self::preopen) already read; `load_profile` mirrors the
-    /// preopen's per-field placement decisions.
+    /// preopen's per-field placement decisions. `raw_fs` is the segment's raw
+    /// backend, retained by indexes that read lazily, past this open.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
+        raw_fs: &S::Fs,
         payload: Arc<AtomicRefCell<ReadOnlyPayloadStorage<S>>>,
         id_tracker: Arc<AtomicRefCell<ReadOnlyIdTrackerEnum<S>>>,
         vector_storages: HashMap<VectorNameBuf, Arc<AtomicRefCell<VectorStorageReadEnum<S>>>>,
@@ -80,6 +83,7 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
                 for index_type in &indexed.types {
                     if let Some(index) = ReadOnlyFieldIndex::open(
                         fs,
+                        raw_fs,
                         path,
                         field,
                         &indexed.schema,

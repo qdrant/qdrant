@@ -456,6 +456,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         check_process_stopped(is_stopped)?;
         let payload_index = Arc::new(AtomicRefCell::new(ReadOnlyStructPayloadIndex::open(
             &fs,
+            raw_fs,
             payload_storage.clone(),
             id_tracker.clone(),
             vector_storages.clone(),
