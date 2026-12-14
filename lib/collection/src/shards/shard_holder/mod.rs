@@ -251,8 +251,15 @@ impl ShardHolder {
         &self,
     ) -> CollectionResult<HashMap<JsonPath, PayloadFieldSchema>> {
         let mut schema = HashMap::new();
+        let mut is_first_local_shard = true;
 
-        for (shard_idx, shard) in self.all_shards().enumerate() {
+        for shard in self.all_shards() {
+            // Only shards with a local replica can be inspected locally, and `info(true)` below
+            // is local-only. A peer that does not hold every shard must skip the rest.
+            if !shard.has_local_shard().await {
+                continue;
+            }
+
             let shard_schema: HashMap<_, _> = shard
                 .info(true)
                 .await?
@@ -275,8 +282,9 @@ impl ShardHolder {
                 })
                 .collect();
 
-            if shard_idx == 0 {
+            if is_first_local_shard {
                 schema = shard_schema;
+                is_first_local_shard = false;
             } else {
                 schema.retain(|field, schema| {
                     let Some(shard_schema) = shard_schema.get(field) else {
