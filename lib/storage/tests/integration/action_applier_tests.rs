@@ -179,36 +179,14 @@ fn create_collection_action_replay() {
 }
 
 #[test]
-fn create_collection_action_enables_marker_cleanup() {
-    let (_storage_dir, handle, dispatcher) = new_dispatcher();
-    create_collection(&handle, &dispatcher, "other");
-
-    let pass = new_unchecked_verification_pass();
-    let toc = dispatcher.toc(&FULL_ACCESS, &pass);
-    // This peer caught up before the collection exists
-    handle.block_on(toc.enable_marker_cleanup());
-
-    let state = create_collection_action_state(&toc.collection_state("other").unwrap());
-    toc.apply_action(Action::CreateCollection {
-        collection: "test".into(),
-        state: Box::new(state),
-    })
-    .unwrap();
-
-    let collection = get_test_collection(&handle, toc);
-    let own = handle.block_on(abort_scale_down_with_copies(&collection));
-    handle
-        .block_on(wait_cleaned(&collection, own, Duration::from_secs(15)))
-        .expect("marker cleanup must clean a collection created by consensus");
-}
-
-#[test]
 fn unregister_transfer_action_triggers_marker_cleanup() {
     let (_storage_dir, handle, dispatcher) = new_dispatcher();
     create_collection(&handle, &dispatcher, "other");
 
     let pass = new_unchecked_verification_pass();
     let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+    // Enabled before the collection exists, so this also checks that a collection created by
+    // consensus gets marker cleanup enabled
     handle.block_on(toc.enable_marker_cleanup());
     let state = create_collection_action_state(&toc.collection_state("other").unwrap());
     toc.apply_action(Action::CreateCollection {

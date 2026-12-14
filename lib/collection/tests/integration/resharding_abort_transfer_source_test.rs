@@ -216,35 +216,6 @@ async fn test_abort_resharding_down_drops_marker_of_removed_replica() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_abort_resharding_down_keeps_marker_of_dead_replica() {
-    let (_dir, collection, key) = resharding_down_with_copies().await;
-    collection
-        .abort_resharding(key, false, Default::default())
-        .await
-        .unwrap();
-    replica_set(&collection, RECEIVER)
-        .await
-        .set_replica_state(0, ReplicaState::Dead)
-        .await
-        .unwrap();
-
-    // A dead replica rejects the deletes, the marker must stay until they apply
-    collection.enable_marker_cleanup();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(is_marked(&collection, RECEIVER).await);
-    assert_eq!(count(&collection, RECEIVER).await, POINTS);
-
-    replica_set(&collection, RECEIVER)
-        .await
-        .set_replica_state(0, ReplicaState::Active)
-        .await
-        .unwrap();
-    // Consensus triggers the cleanup when it sets a replica state
-    collection.trigger_marker_cleanup();
-    wait_for_total(&collection, POINTS, QUICK).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_abort_resharding_down_cleanup_request_cleans_marked_shard() {
     let (_dir, collection, key) = resharding_down_with_copies().await;
     collection

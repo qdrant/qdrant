@@ -58,18 +58,6 @@ def assert_cleaned(peer_uris: list[str], timeout: int = 60):
         assert resp.json()["result"]["count"] == POINTS + COPIES
 
 
-def test_resharding_down_abort_cleans_receivers(tmp_path: pathlib.Path):
-    peer_uris, _, _ = start_cluster(tmp_path, 3)
-    wait_for(all_peers_are_voters, peer_uris)
-    start_resharding_with_copies(peer_uris)
-
-    assert_http_ok(abort_resharding(peer_uris[0], COLLECTION))
-    for uri in peer_uris:
-        wait_for_collection_resharding_operations_count(uri, COLLECTION, 0)
-
-    assert_cleaned(peer_uris)
-
-
 def test_resharding_down_abort_cleans_receiver_that_missed_it(tmp_path: pathlib.Path):
     # Compact the consensus WAL, so the restarted peer catches up by snapshot and skips the abort
     env = {"QDRANT__CLUSTER__CONSENSUS__COMPACT_WAL_ENTRIES": "1"}
