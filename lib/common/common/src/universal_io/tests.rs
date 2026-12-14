@@ -1,11 +1,12 @@
-//! Backend-specific tests for [`UniversalAppend`]; the backend-generic
-//! battery lives in [`conformance`].
+//! Backend-specific tests for local backends; the backend-generic
+//! [`UniversalAppend`] battery lives in [`conformance`].
 
 use std::path::Path;
 
 use super::conformance::{open_options, run_append_conformance};
 use super::*;
 use crate::ambient;
+use crate::mmap::HugeAllocator;
 
 /// Appending grows the underlying regular file itself, preserving existing
 /// content — verified with plain fs reads, on both local backends.
@@ -340,4 +341,60 @@ fn stored_struct_open_short_file_fails() {
     let stored =
         StoredStruct::<MmapFile, [u64; 2]>::open(&MmapFs, &path, open_options(true), ()).unwrap();
     assert_eq!(*stored, [1, 2]);
+}
+
+/// The default [`UniversalRead::read_whole_into`] reads in 1 MiB chunks: cover
+/// several chunks, a short last one, a sink above the 2 MiB `HugeAllocator`
+/// mapping threshold, and an empty file.
+#[test]
+fn read_whole_into_local_backends() {
+    fn check<S: UniversalRead>(file: &S, data: &[u8]) {
+        let read = file
+            .read_whole_into(
+                |len| {
+                    let mut bytes = Vec::with_capacity_in(len as usize, HugeAllocator);
+                    bytes.resize(len as usize, 0);
+                    Ok(bytes)
+                },
+                |bytes, offset, chunk| {
+                    bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(read.as_slice() == data);
+    }
+
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 1337)
+        .map(|i| (i % 251) as u8)
+        .collect();
+
+    for data in [data.as_slice(), &[]] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("whole.dat");
+        fs_err::write(&path, data).unwrap();
+
+        check(&MmapFs.open(&path, open_options(false), ()).unwrap(), data);
+
+        #[cfg(target_os = "linux")]
+        {
+            let fs = IoUringFs::from_context(Default::default()).unwrap();
+            let buffered = IoUringOpenExtra {
+                prevent_caching: false,
+            };
+            check(
+                &fs.open(&path, open_options(false), buffered).unwrap(),
+                data,
+            );
+
+            let direct = IoUringOpenExtra {
+                prevent_caching: true,
+            };
+            // Some filesystems (e.g. tmpfs) reject `O_DIRECT` opens altogether;
+            // nothing to test there.
+            if let Ok(file) = fs.open(&path, open_options(false), direct) {
+                check(&file, data);
+            }
+        }
+    }
 }

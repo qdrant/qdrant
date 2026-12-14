@@ -211,24 +211,19 @@ impl<U> IoUringState<Read, U> {
         let offset = start;
         let length = u32::try_from(end - start).expect("read length fit within u32");
 
-        // Extend read range to next KERNEL_PAGE_SIZE boundary
-        let kernel_length = if direct_io {
-            assert!(
-                align.is_multiple_of(KERNEL_PAGE_SIZE),
-                "O_DIRECT read buffer must be aligned to {KERNEL_PAGE_SIZE} bytes (alignment: {align})",
-            );
-
+        // O_DIRECT needs the buffer, offset and length aligned to KERNEL_PAGE_SIZE
+        let (align, kernel_length) = if direct_io {
             assert!(
                 offset.is_multiple_of(KERNEL_PAGE_SIZE as _),
                 "O_DIRECT read offset must be aligned to {KERNEL_PAGE_SIZE} bytes (offset: {offset})",
             );
 
-            // O_DIRECT read length must be aligned to KERNEL_PAGE_SIZE bytes
-            length
+            let kernel_length = length
                 .checked_next_multiple_of(KERNEL_PAGE_SIZE as _)
-                .expect("read length fit within u32")
+                .expect("read length fit within u32");
+            (align.max(KERNEL_PAGE_SIZE), kernel_length)
         } else {
-            length
+            (align, length)
         };
 
         let read = Read {
