@@ -103,17 +103,7 @@ impl GraphLinks {
         };
 
         let owner = if read_into_ram {
-            let bytes = storage.read_whole_into(
-                |len| {
-                    let mut bytes = Vec::with_capacity_in(len as usize, HugeAllocator);
-                    bytes.resize(len as usize, 0);
-                    Ok(bytes)
-                },
-                |bytes, offset, chunk| {
-                    bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
-                    Ok(())
-                },
-            )?;
+            let bytes = storage.read_whole_in::<u8, _>(HugeAllocator)?;
             storage.clear_ram_cache()?;
             GraphLinksEnum::Ram(bytes)
         } else {

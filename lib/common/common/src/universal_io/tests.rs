@@ -1,6 +1,7 @@
 //! Backend-specific tests for local backends; the backend-generic
 //! [`UniversalAppend`] battery lives in [`conformance`].
 
+use std::alloc::Global;
 use std::path::Path;
 
 use super::conformance::{open_options, run_append_conformance};
@@ -343,33 +344,33 @@ fn stored_struct_open_short_file_fails() {
     assert_eq!(*stored, [1, 2]);
 }
 
-/// The default [`UniversalRead::read_whole_into`] reads in 1 MiB chunks: cover
+/// The default [`UniversalRead::read_whole_into`], through
+/// [`UniversalRead::read_whole_in`], reads in 1 MiB chunks: cover
 /// several chunks, a short last one, a sink above the 2 MiB `HugeAllocator`
 /// mapping threshold, and an empty file.
 #[test]
 fn read_whole_into_local_backends() {
     fn check<S: UniversalRead>(file: &S, data: &[u8]) {
-        let read = file
-            .read_whole_into(
-                |len| {
-                    let mut bytes = Vec::with_capacity_in(len as usize, HugeAllocator);
-                    bytes.resize(len as usize, 0);
-                    Ok(bytes)
-                },
-                |bytes, offset, chunk| {
-                    bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let read = file.read_whole_in::<u8, _>(HugeAllocator).unwrap();
         assert!(read.as_slice() == data);
+
+        let words = file.read_whole_in::<u32, _>(Global);
+        match data.len() % size_of::<u32>() {
+            0 => assert!(bytemuck::cast_slice::<u32, u8>(&words.unwrap()) == data),
+            _ => assert!(matches!(
+                words,
+                Err(UniversalIoError::BytemuckCast(
+                    bytemuck::PodCastError::OutputSliceWouldHaveSlop
+                ))
+            )),
+        }
     }
 
     let data: Vec<u8> = (0..3 * 1024 * 1024 + 1337)
         .map(|i| (i % 251) as u8)
         .collect();
 
-    for data in [data.as_slice(), &[]] {
+    for data in [data.as_slice(), &data[..data.len() - 1], &[]] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("whole.dat");
         fs_err::write(&path, data).unwrap();
