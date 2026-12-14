@@ -5,8 +5,9 @@
 //! length of its array, or 1 for any other value, or 0 for `null` or a missing
 //! field, see [`ValuesCount::check_count_from`]. The null index builder of an
 //! immutable segment records that count for every point, by the same rule, and
-//! stores the points of each non-zero count as a bitmap. Points with count 0 are
-//! the points without values, which the null index already knows.
+//! stores them compressed, see [`ValuesCounts::to_bytes`]. In memory they are
+//! the points of each non-zero count as a bitmap: points with count 0 are the
+//! points without values, which the null index already knows.
 //!
 //! Only immutable segments have them: their payloads are never updated in place
 //! (an update moves the point to an appendable segment), so the counts written
@@ -35,6 +36,13 @@ pub(super) const VALUES_COUNTS_FILE: &str = "values_counts.bin";
 
 /// Version of the [`VALUES_COUNTS_FILE`] format.
 const FORMAT_VERSION: u32 = 1;
+
+/// Count byte of a point whose count is this or more, listed apart with its count.
+const OVERFLOW: u8 = u8::MAX;
+
+/// Within about 10-45% of level 19 in size, at a tenth of the time: the file is
+/// written on every build of an immutable segment, for every indexed field.
+const ZSTD_LEVEL: i32 = 9;
 
 /// The points of a field by their non-zero `values_count` count.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -82,15 +90,50 @@ impl ValuesCounts {
             .fold(RoaringBitmap::new(), |acc, points| acc | points)
     }
 
+    /// The file: one count byte per point, compressed, with counts above
+    /// [`OVERFLOW`] listed apart.
+    ///
+    /// ```text
+    /// u32 version | u32 points | u64 compressed length | zstd(u8 per point)
+    /// | u32 overflows | (u32 point, u32 count) per overflow, by point
+    /// ```
+    ///
+    /// Points past `points` have count 0. A byte per point, zeros included, compresses
+    /// with zstd close to the entropy of the counts: about as small as listing the
+    /// points with values apart, and self-contained.
     fn to_bytes(&self) -> OperationResult<Vec<u8>> {
         let Self { by_count } = self;
-        let mut bytes = Vec::new();
+        let points = by_count
+            .values()
+            .filter_map(|points| points.max())
+            .max()
+            .map_or(0, |max| max as usize + 1);
+
+        let mut counts = vec![0u8; points];
+        let mut overflows = Vec::new();
+        for (&count, points) in by_count {
+            for point in points {
+                counts[point as usize] = match u8::try_from(count) {
+                    Ok(count) if count < OVERFLOW => count,
+                    Ok(_) | Err(_) => {
+                        overflows.push((point, count));
+                        OVERFLOW
+                    }
+                };
+            }
+        }
+        overflows.sort_unstable();
+        let compressed = zstd::bulk::compress(&counts, ZSTD_LEVEL)?;
+
+        let mut bytes = Vec::with_capacity(20 + compressed.len() + overflows.len() * 8);
         bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&(by_count.len() as u32).to_le_bytes());
-        for (count, points) in by_count {
+        bytes.extend_from_slice(&(points as u32).to_le_bytes());
+        bytes.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+        bytes.extend_from_slice(&(overflows.len() as u32).to_le_bytes());
+        for (point, count) in overflows {
+            bytes.extend_from_slice(&point.to_le_bytes());
             bytes.extend_from_slice(&count.to_le_bytes());
-            bytes.extend_from_slice(&(points.serialized_size() as u64).to_le_bytes());
-            points.serialize_into(&mut bytes)?;
         }
         Ok(bytes)
     }
@@ -112,27 +155,63 @@ impl ValuesCounts {
         if version != FORMAT_VERSION {
             return Err(invalid(&format!("unknown version {version}")));
         }
-        let entries = read_u32(&mut reader)?;
+        let points = read_u32(&mut reader)? as usize;
+        let mut compressed_len = [0; 8];
+        reader
+            .read_exact(&mut compressed_len)
+            .map_err(|_| invalid("truncated"))?;
+        let compressed_len = usize::try_from(u64::from_le_bytes(compressed_len))
+            .map_err(|_| invalid("compressed length"))?;
+        let start = reader.position() as usize;
+        let compressed = bytes
+            .get(start..start.saturating_add(compressed_len))
+            .ok_or_else(|| invalid("truncated"))?;
+        reader.set_position((start + compressed_len) as u64);
 
-        let mut by_count = BTreeMap::new();
-        for _ in 0..entries {
-            let count = read_u32(&mut reader)?;
-            let mut len = [0; 8];
-            reader
-                .read_exact(&mut len)
-                .map_err(|_| invalid("truncated"))?;
-            let len = u64::from_le_bytes(len);
-            let start = reader.position();
-            let points = RoaringBitmap::deserialize_from(&mut reader)
-                .map_err(|err| invalid(&format!("bitmap of count {count}: {err}")))?;
-            if reader.position() - start != len {
-                return Err(invalid(&format!("length of bitmap of count {count}")));
+        let counts = zstd::bulk::decompress(compressed, points)
+            .map_err(|err| invalid(&format!("counts: {err}")))?;
+        if counts.len() != points {
+            return Err(invalid("number of counts"));
+        }
+
+        // Points by count, in increasing order
+        let mut by_count: BTreeMap<u32, Vec<PointOffsetType>> = BTreeMap::new();
+        let mut overflow_points = Vec::new();
+        for (point, &count) in counts.iter().enumerate() {
+            match count {
+                0 => {}
+                OVERFLOW => overflow_points.push(point as PointOffsetType),
+                count => by_count
+                    .entry(u32::from(count))
+                    .or_default()
+                    .push(point as PointOffsetType),
             }
-            by_count.insert(count, points);
+        }
+
+        let overflows = read_u32(&mut reader)? as usize;
+        if overflows != overflow_points.len() {
+            return Err(invalid("number of overflows"));
+        }
+        for expected_point in overflow_points {
+            let point = read_u32(&mut reader)?;
+            let count = read_u32(&mut reader)?;
+            if point != expected_point || count < u32::from(OVERFLOW) {
+                return Err(invalid(&format!("overflow of point {point}")));
+            }
+            by_count.entry(count).or_default().push(point);
         }
         if reader.position() != bytes.len() as u64 {
             return Err(invalid("trailing bytes"));
         }
+
+        let by_count = by_count
+            .into_iter()
+            .map(|(count, points)| {
+                let points = RoaringBitmap::from_sorted_iter(points)
+                    .map_err(|_| invalid("points out of order"))?;
+                Ok((count, points))
+            })
+            .collect::<OperationResult<_>>()?;
         Ok(Self { by_count })
     }
 
@@ -240,10 +319,24 @@ mod tests {
         counts.insert(2, 0);
         counts.insert(3, 2);
         counts.insert(70_000, 300);
+        // Around the byte limit, past it the count is listed apart
+        counts.insert(5, 254);
+        counts.insert(6, 255);
+        counts.insert(7, u32::MAX);
 
         let bytes = counts.to_bytes().unwrap();
         assert_eq!(ValuesCounts::from_bytes(&bytes).unwrap(), counts);
         assert!(ValuesCounts::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut wrong_overflow = bytes.clone();
+        let last = wrong_overflow.len() - 8;
+        wrong_overflow[last] ^= 1;
+        assert!(ValuesCounts::from_bytes(&wrong_overflow).is_err());
+
+        let empty = ValuesCounts::default();
+        assert_eq!(
+            ValuesCounts::from_bytes(&empty.to_bytes().unwrap()).unwrap(),
+            empty,
+        );
 
         let two = ValuesCount::from_bounds(2..=2);
         assert_eq!(
@@ -261,7 +354,7 @@ mod tests {
         let many = ValuesCount::from_bounds(3..);
         assert_eq!(
             counts.matching_non_zero(&many).iter().collect::<Vec<_>>(),
-            [70_000],
+            [5, 6, 7, 70_000],
         );
     }
 
