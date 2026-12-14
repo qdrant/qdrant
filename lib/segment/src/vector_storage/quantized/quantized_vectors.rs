@@ -11,6 +11,8 @@ mod read_only;
 #[cfg(feature = "remote-indexing")]
 pub mod remote;
 mod scalar;
+#[cfg(test)]
+mod score_transform_tests;
 mod storage;
 mod turbo;
 

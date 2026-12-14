@@ -7,7 +7,7 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::data_types::vectors::DenseVector;
 use crate::spaces::metric::Metric;
-use crate::types::QuantizationConfig;
+use crate::types::{Distance, QuantizationConfig};
 use crate::vector_storage::query_scorer::QueryScorer;
 
 pub struct QuantizedQueryScorer<'a, TEncodedVectors>
@@ -17,6 +17,41 @@ where
     hw: HwScale,
     query: TEncodedVectors::EncodedQuery,
     quantized_data: &'a TEncodedVectors,
+    score_transform: Option<ScoreTransform>,
+}
+
+/// Converts the sign-agreement score of binary quantization into the requested distance's units.
+#[derive(Clone, Copy)]
+struct ScoreTransform {
+    distance: Distance,
+    dim: f32,
+}
+
+impl ScoreTransform {
+    fn new(
+        quantization_config: &QuantizationConfig,
+        distance: Distance,
+        dim: usize,
+    ) -> Option<Self> {
+        match quantization_config {
+            QuantizationConfig::Binary(_) => (dim > 0).then_some(Self {
+                distance,
+                dim: dim as f32,
+            }),
+            QuantizationConfig::Scalar(_)
+            | QuantizationConfig::Product(_)
+            | QuantizationConfig::Turbo(_) => None,
+        }
+    }
+
+    fn apply(self, score: ScoreType) -> ScoreType {
+        match self.distance {
+            Distance::Cosine => score / self.dim,
+            Distance::Euclid => 2.0 * (score - self.dim),
+            Distance::Manhattan => score - self.dim,
+            Distance::Dot => score,
+        }
+    }
 }
 
 /// Error type returned when [`QuantizedQueryScorer::new_internal`] fails.
@@ -35,6 +70,7 @@ where
         TElement: PrimitiveVectorElement,
         TMetric: Metric<TElement>,
     {
+        let dim = raw_query.len();
         let raw_preprocessed_query = TMetric::preprocess(raw_query);
         let original_query = TElement::slice_from_float_cow(Cow::Owned(raw_preprocessed_query));
         let original_query_prequantized = TElement::quantization_preprocess(
@@ -43,6 +79,7 @@ where
             original_query,
         );
         let query = quantized_data.encode_query(&original_query_prequantized);
+        let score_transform = ScoreTransform::new(quantization_config, TMetric::distance(), dim);
 
         Self {
             hw: HwScale {
@@ -51,6 +88,7 @@ where
             },
             query,
             quantized_data,
+            score_transform,
         }
     }
 
@@ -71,6 +109,7 @@ where
             },
             query,
             quantized_data,
+            score_transform: None,
         })
     }
 }
@@ -90,6 +129,11 @@ where
             .vector_io_read(ids.len() * self.quantized_data.quantized_vector_size());
 
         self.quantized_data.score_points(&self.query, ids, scores)?;
+        if let Some(transform) = self.score_transform {
+            for score in scores.iter_mut() {
+                *score = transform.apply(*score);
+            }
+        }
         Ok(())
     }
 
@@ -107,6 +151,10 @@ where
 
     type SupportsBytes = TEncodedVectors::SupportsBytes;
     fn score_bytes(&self, enabled: Self::SupportsBytes, bytes: &[u8]) -> ScoreType {
-        self.quantized_data.score_bytes(enabled, &self.query, bytes)
+        let score = self.quantized_data.score_bytes(enabled, &self.query, bytes);
+        match self.score_transform {
+            Some(transform) => transform.apply(score),
+            None => score,
+        }
     }
 }
