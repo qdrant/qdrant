@@ -74,9 +74,15 @@ impl Collection {
             VectorNameOperations::DeleteVectorName(DeleteVectorName { vector_name }),
         );
 
+        // Don't wait for visibility: this runs on the consensus thread, and with
+        // `prevent_unoptimized` a visibility wait blocks until no segment has deferred
+        // points. Those can only be cleared by optimizers, which keep failing on the
+        // removed vector until `recreate_optimizers_background()` below refreshes their
+        // config, so consensus would hang forever. Dropping a vector makes no points
+        // visible, and the shard update queue still keeps the operation ordered.
         self.update_all_local(
             operation,
-            WaitUntil::from(true),
+            WaitUntil::from(false),
             true, // Delete even in dead shards
         )
         .unmeasured(reason("Schema changes aren't measured"))

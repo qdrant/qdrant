@@ -1012,14 +1012,16 @@ fn drop_named_vector_action_replay() {
         vector_name: "text".into(),
     };
     toc.apply_action(action.clone()).unwrap();
-    assert!(segments.read().iter().all(|(_, segment)| {
-        !segment
-            .get()
-            .read()
-            .config()
-            .vector_data
-            .contains_key("text")
-    }));
+    wait_for_local_segments(&handle, &segments, |holder| {
+        holder.iter().all(|(_, segment)| {
+            !segment
+                .get()
+                .read()
+                .config()
+                .vector_data
+                .contains_key("text")
+        })
+    });
 
     // Restore only the local vector to model config removal before shard cleanup
     let create = CreateVectorName {
@@ -1041,14 +1043,16 @@ fn drop_named_vector_action_replay() {
 
     for _ in 0..2 {
         toc.apply_action(action.clone()).unwrap();
-        assert!(segments.read().iter().all(|(_, segment)| {
-            !segment
-                .get()
-                .read()
-                .config()
-                .vector_data
-                .contains_key("text")
-        }));
+        wait_for_local_segments(&handle, &segments, |holder| {
+            holder.iter().all(|(_, segment)| {
+                !segment
+                    .get()
+                    .read()
+                    .config()
+                    .vector_data
+                    .contains_key("text")
+            })
+        });
     }
 
     let state = toc.collection_state("test").unwrap();
