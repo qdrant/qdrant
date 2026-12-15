@@ -5,11 +5,13 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::operations::types::{CollectionError, CollectionResult};
+use crate::shards::replica_set::ShardReplicaSet;
 
 const CLEANUP_MARKER_FILE: &str = "cleanup_marker.json";
 
@@ -53,8 +55,16 @@ pub struct CleanupMarkers {
 }
 
 impl CleanupMarkers {
-    /// Mark the shard in `shard_path` for cleanup, replacing an existing marker
-    pub fn mark(&self, shard_path: &Path) -> CollectionResult<Uuid> {
+    /// Mark the local shard of `replica_set` for cleanup, replacing an existing marker
+    pub fn mark(&self, replica_set: &ShardReplicaSet) -> CollectionResult<Uuid> {
+        self.mark_path(&replica_set.shard_path, &replica_set.cleanup_marks)
+    }
+
+    /// Write the marker, then count it in `marks`
+    ///
+    /// Counted under the lock `unmark` takes, so no cleanup removes a marker before its count is
+    /// visible to a snapshot.
+    fn mark_path(&self, shard_path: &Path, marks: &AtomicU64) -> CollectionResult<Uuid> {
         let id = Uuid::new_v4();
         let _guard = self.lock.lock();
         common::fs::atomic_save_json(&marker_path(shard_path), &Marker { id }).map_err(|err| {
@@ -63,6 +73,7 @@ impl CleanupMarkers {
                 shard_path.display(),
             ))
         })?;
+        marks.fetch_add(1, Ordering::AcqRel);
         Ok(id)
     }
 
@@ -130,13 +141,15 @@ mod tests {
     fn test_mark_and_unmark() {
         let dir = tempfile::tempdir().unwrap();
         let markers = CleanupMarkers::default();
+        let marks = AtomicU64::new(0);
         assert_eq!(markers.read(dir.path()), None);
 
-        let first = markers.mark(dir.path()).unwrap();
+        let first = markers.mark_path(dir.path(), &marks).unwrap();
         assert_eq!(markers.read(dir.path()), Some(first));
 
         // Marking again during a cleanup must keep the new marker
-        let second = markers.mark(dir.path()).unwrap();
+        let second = markers.mark_path(dir.path(), &marks).unwrap();
+        assert_eq!(marks.load(Ordering::Acquire), 2);
         assert!(!markers.unmark(dir.path(), first).unwrap());
         assert_eq!(markers.read(dir.path()), Some(second));
 

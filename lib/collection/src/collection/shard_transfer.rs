@@ -902,7 +902,7 @@ impl Collection {
             // transferred data and snapshot restores keep it
             match cleanup {
                 TransferCleanup::Required => {
-                    shard_holder.cleanup_markers.mark(&replica_set.shard_path)?;
+                    shard_holder.cleanup_markers.mark(&replica_set)?;
                 }
                 TransferCleanup::NotRequired => {}
             }

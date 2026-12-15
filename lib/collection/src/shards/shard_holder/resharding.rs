@@ -489,7 +489,7 @@ impl ShardHolder {
             if !shard.holds_local_data().await && !shard.is_dummy().await {
                 continue;
             }
-            self.cleanup_markers.mark(&shard.shard_path)?;
+            self.cleanup_markers.mark(shard)?;
         }
         Ok(())
     }

@@ -355,7 +355,7 @@ impl ShardHolder {
 
         // Mark before restoring, so a crash right after the restore still leaves a marker
         if cleanup {
-            self.cleanup_markers.mark(&replica_set.shard_path)?;
+            self.cleanup_markers.mark(replica_set)?;
         }
 
         // `ShardReplicaSet::restore_local_replica_from` is *not* cancel safe
@@ -365,7 +365,7 @@ impl ShardHolder {
 
         // Mark again, a cleanup may have cleaned the replaced data and removed the first marker
         if cleanup && res {
-            self.cleanup_markers.mark(&replica_set.shard_path)?;
+            self.cleanup_markers.mark(replica_set)?;
         }
 
         // A partial recovery makes the data a copy of its source, an older marker doesn't apply

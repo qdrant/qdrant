@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use common::budget::ResourceBudget;
@@ -136,6 +137,8 @@ pub struct ShardReplicaSet {
     ///
     /// See [`ShardReplicaSet::take_snapshot_recovery_lock`].
     snapshot_recovery_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Counts cleanup markers written for this shard, so a snapshot notices a mark while it runs
+    pub(crate) cleanup_marks: Arc<AtomicU64>,
 }
 
 pub type AbortShardTransfer = Arc<dyn Fn(ShardTransfer, &str) + Send + Sync>;
@@ -236,6 +239,7 @@ impl ShardReplicaSet {
             clock_set: Default::default(),
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
+            cleanup_marks: Default::default(),
         })
     }
 
@@ -369,6 +373,7 @@ impl ShardReplicaSet {
             clock_set: Default::default(),
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
+            cleanup_marks: Default::default(),
         };
 
         // `active_remote_shards` includes `Active` and `ReshardingScaleDown` replicas!
@@ -1721,4 +1726,5 @@ common::impl_send_sync_checked!(ShardReplicaSet {
     clock_set,
     partial_snapshot_meta,
     snapshot_recovery_lock,
+    cleanup_marks,
 });
