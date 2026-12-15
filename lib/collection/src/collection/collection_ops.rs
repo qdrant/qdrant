@@ -432,9 +432,15 @@ impl Collection {
     ///
     /// This method is not cancel safe and must be run to completion. Early cancellation may result in dead workers.
     async fn recreate_optimizers(shards_holder: SharedShardHolder) -> CollectionResult<()> {
-        let shard_holder = shards_holder.read().await;
-        let updates = shard_holder
-            .all_shards()
+        // Don't hold the shards holder lock while shards stop their optimizations. That can take a
+        // while, and blocks changes that need the write lock, such as creating a shard key.
+        //
+        // Shards added after this point don't need a restart, because they're built with the
+        // config that is already updated. Shards removed after this point are stopped first,
+        // which takes their local shard, so the restart doesn't start their workers again.
+        let replica_sets: Vec<_> = shards_holder.read().await.all_shards().cloned().collect();
+        let updates = replica_sets
+            .iter()
             .map(|replica_set| replica_set.on_optimizer_config_update());
 
         // `on_optimizer_config_update` is *not* cancel safe: once a shard has stopped its update
