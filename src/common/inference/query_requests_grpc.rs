@@ -59,7 +59,7 @@ pub async fn convert_query_point_groups_from_grpc(
     }
 
     for p in &prefetch {
-        collect_prefetch(p, &mut batch)?;
+        collect_prefetch(p, &mut batch, 0)?;
     }
 
     let BatchAccumGrpc { objects } = batch;
@@ -75,7 +75,7 @@ pub async fn convert_query_point_groups_from_grpc(
 
     let prefetch = prefetch
         .into_iter()
-        .map(|p| convert_prefetch_with_inferred(p, &inferred))
+        .map(|p| convert_prefetch_with_inferred(p, &inferred, 0))
         .collect::<Result<Vec<_>, _>>()?;
 
     let request = CollectionQueryGroupsRequest {
@@ -137,7 +137,7 @@ pub async fn convert_query_points_from_grpc(
     }
 
     for p in &prefetch {
-        collect_prefetch(p, &mut batch)?;
+        collect_prefetch(p, &mut batch, 0)?;
     }
 
     let BatchAccumGrpc { objects } = batch;
@@ -147,7 +147,7 @@ pub async fn convert_query_points_from_grpc(
 
     let prefetch = prefetch
         .into_iter()
-        .map(|p| convert_prefetch_with_inferred(p, &inferred))
+        .map(|p| convert_prefetch_with_inferred(p, &inferred, 0))
         .collect::<Result<Vec<_>, _>>()?;
 
     let query = query
@@ -184,10 +184,16 @@ pub async fn convert_query_points_from_grpc(
     ))
 }
 
+/// Convert a gRPC prefetch tree. `depth` is the nesting depth of `prefetch`, 0
+/// for the top-level prefetches of a request. See
+/// [`api::grpc::conversions::MAX_PREFETCH_NESTING`].
 fn convert_prefetch_with_inferred(
     prefetch: grpc::PrefetchQuery,
     inferred: &BatchAccumInferred,
+    depth: usize,
 ) -> Result<CollectionPrefetch, Status> {
+    api::grpc::conversions::check_prefetch_nesting(depth)?;
+
     let grpc::PrefetchQuery {
         prefetch,
         query,
@@ -201,7 +207,7 @@ fn convert_prefetch_with_inferred(
 
     let nested_prefetches = prefetch
         .into_iter()
-        .map(|p| convert_prefetch_with_inferred(p, inferred))
+        .map(|p| convert_prefetch_with_inferred(p, inferred, depth + 1))
         .collect::<Result<Vec<_>, _>>()?;
 
     let query = query
@@ -614,5 +620,43 @@ mod tests {
                 .message()
                 .contains("positive is missing"),
         );
+    }
+
+    /// Build a gRPC prefetch nested `depth` levels deep.
+    fn nested_prefetch(depth: usize) -> grpc::PrefetchQuery {
+        let mut prefetch = grpc::PrefetchQuery::default();
+        for _ in 0..depth {
+            prefetch = grpc::PrefetchQuery {
+                prefetch: vec![prefetch],
+                ..Default::default()
+            };
+        }
+        prefetch
+    }
+
+    #[test]
+    fn prefetch_at_max_nesting_is_accepted() {
+        let max = api::grpc::conversions::MAX_PREFETCH_NESTING;
+        let prefetch = nested_prefetch(max);
+
+        let mut batch = BatchAccumGrpc::new();
+        assert!(collect_prefetch(&prefetch, &mut batch, 0).is_ok());
+
+        let inferred = BatchAccumInferred::new();
+        assert!(convert_prefetch_with_inferred(prefetch, &inferred, 0).is_ok());
+    }
+
+    #[test]
+    fn prefetch_beyond_max_nesting_is_rejected() {
+        let max = api::grpc::conversions::MAX_PREFETCH_NESTING;
+        let prefetch = nested_prefetch(max + 1);
+
+        let mut batch = BatchAccumGrpc::new();
+        let err = collect_prefetch(&prefetch, &mut batch, 0).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let inferred = BatchAccumInferred::new();
+        let err = convert_prefetch_with_inferred(prefetch, &inferred, 0).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

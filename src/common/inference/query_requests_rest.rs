@@ -1,6 +1,7 @@
 use api::rest::models::InferenceUsage;
 use api::rest::schema as rest;
 use collection::lookup::WithLookup;
+use collection::operations::types::CollectionError;
 use collection::operations::universal_query::collection_query::{
     CollectionPrefetch, CollectionQueryGroupsRequest, CollectionQueryRequest, FeedbackInternal,
     FeedbackStrategy, Mmr, NearestWithMmr, Query, TextQueryInternal, VectorInputInternal,
@@ -17,7 +18,7 @@ use segment::vector_storage::query::{
 use storage::content_manager::errors::{StorageError, StorageResult};
 
 use crate::common::inference::batch_processing::{
-    collect_query_groups_request, collect_query_request,
+    check_prefetch_nesting, collect_query_groups_request, collect_query_request,
 };
 use crate::common::inference::infer_processing::BatchAccumInferred;
 use crate::common::inference::params::InferenceParams;
@@ -37,7 +38,7 @@ pub async fn convert_query_groups_request_from_rest(
     request: rest::QueryGroupsRequestInternal,
     inference_params: InferenceParams,
 ) -> Result<CollectionQueryGroupsRequestWithUsage, StorageError> {
-    let batch = collect_query_groups_request(&request);
+    let batch = collect_query_groups_request(&request)?;
     let rest::QueryGroupsRequestInternal {
         prefetch,
         query,
@@ -62,7 +63,7 @@ pub async fn convert_query_groups_request_from_rest(
         .map(|prefetches| {
             prefetches
                 .into_iter()
-                .map(|p| convert_prefetch_with_inferred(p, &inferred))
+                .map(|p| convert_prefetch_with_inferred(p, &inferred, 0))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?
@@ -98,7 +99,7 @@ pub async fn convert_query_request_from_rest(
     request: rest::QueryRequestInternal,
     inference_params: &InferenceParams,
 ) -> Result<CollectionQueryRequestWithUsage, StorageError> {
-    let batch = collect_query_request(&request);
+    let batch = collect_query_request(&request)?;
     let (inferred, usage) =
         BatchAccumInferred::from_batch_accum(batch, InferenceType::Search, inference_params)
             .await?;
@@ -122,7 +123,7 @@ pub async fn convert_query_request_from_rest(
         .map(|prefetches| {
             prefetches
                 .into_iter()
-                .map(|p| convert_prefetch_with_inferred(p, &inferred))
+                .map(|p| convert_prefetch_with_inferred(p, &inferred, 0))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?
@@ -276,7 +277,9 @@ fn convert_query_with_inferred(
         rest::Query::Fusion(fusion) => Ok(Query::Fusion(FusionInternal::from(fusion.fusion))),
         rest::Query::Rrf(rrf) => Ok(Query::Fusion(FusionInternal::from(rrf.rrf))),
         rest::Query::Dbsf(dbsf) => Ok(Query::Fusion(FusionInternal::from(dbsf.dbsf))),
-        rest::Query::Formula(formula) => Ok(Query::Formula(FormulaInternal::from(formula))),
+        rest::Query::Formula(formula) => Ok(Query::Formula(
+            FormulaInternal::try_from(formula).map_err(CollectionError::from)?,
+        )),
         rest::Query::Sample(sample) => Ok(Query::Sample(SampleInternal::from(sample.sample))),
         rest::Query::Text(text) => Ok(Query::Text(TextQueryInternal::from(text.text))),
         rest::Query::RelevanceFeedback(relevance_feedback) => {
@@ -308,10 +311,16 @@ fn convert_query_with_inferred(
     }
 }
 
+/// Convert a REST prefetch tree. `depth` is the nesting depth of `prefetch`, 0
+/// for the top-level prefetches of a request. See
+/// [`api::grpc::conversions::MAX_PREFETCH_NESTING`].
 fn convert_prefetch_with_inferred(
     prefetch: rest::Prefetch,
     inferred: &BatchAccumInferred,
+    depth: usize,
 ) -> Result<CollectionPrefetch, StorageError> {
+    check_prefetch_nesting(depth)?;
+
     let rest::Prefetch {
         prefetch,
         query,
@@ -330,7 +339,7 @@ fn convert_prefetch_with_inferred(
         .map(|prefetches| {
             prefetches
                 .into_iter()
-                .map(|p| convert_prefetch_with_inferred(p, inferred))
+                .map(|p| convert_prefetch_with_inferred(p, inferred, depth + 1))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?
@@ -497,5 +506,82 @@ mod tests {
             },
             _ => panic!("Expected nearest query"),
         }
+    }
+
+    /// Build a REST prefetch nested `depth` levels deep.
+    fn nested_prefetch(depth: usize) -> rest::Prefetch {
+        let leaf = || rest::Prefetch {
+            prefetch: None,
+            query: None,
+            using: None,
+            filter: None,
+            params: None,
+            score_threshold: None,
+            limit: None,
+            lookup_from: None,
+        };
+        let mut prefetch = leaf();
+        for _ in 0..depth {
+            prefetch = rest::Prefetch {
+                prefetch: Some(vec![prefetch]),
+                ..leaf()
+            };
+        }
+        prefetch
+    }
+
+    /// Build a REST query request with a prefetch tree nested `depth` levels deep.
+    fn request_with_nested_prefetch(depth: usize) -> rest::QueryRequestInternal {
+        rest::QueryRequestInternal {
+            prefetch: Some(vec![nested_prefetch(depth)]),
+            query: None,
+            using: None,
+            filter: None,
+            score_threshold: None,
+            params: None,
+            limit: None,
+            offset: None,
+            with_vector: None,
+            with_payload: None,
+            lookup_from: None,
+            with_prefetch_scores: None,
+        }
+    }
+
+    #[test]
+    fn rest_prefetch_at_max_nesting_is_accepted() {
+        let max = api::grpc::conversions::MAX_PREFETCH_NESTING;
+
+        assert!(collect_query_request(&request_with_nested_prefetch(max)).is_ok());
+
+        let inferred = BatchAccumInferred::new();
+        assert!(convert_prefetch_with_inferred(nested_prefetch(max), &inferred, 0).is_ok());
+    }
+
+    #[test]
+    fn rest_prefetch_beyond_max_nesting_is_rejected() {
+        let max = api::grpc::conversions::MAX_PREFETCH_NESTING;
+
+        let Err(err) = collect_query_request(&request_with_nested_prefetch(max + 1)) else {
+            panic!("expected over-deep prefetch to be rejected");
+        };
+        assert!(matches!(err, StorageError::BadInput { .. }), "{err:?}");
+
+        let inferred = BatchAccumInferred::new();
+        let err =
+            convert_prefetch_with_inferred(nested_prefetch(max + 1), &inferred, 0).unwrap_err();
+        assert!(matches!(err, StorageError::BadInput { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn rest_formula_beyond_max_nesting_is_rejected() {
+        let depth = api::grpc::conversions::MAX_EXPRESSION_NESTING + 1;
+        let formula = format!("{}1.0{}", r#"{"neg":"#.repeat(depth), "}".repeat(depth));
+        let query: rest::QueryInterface =
+            serde_json::from_str(&format!(r#"{{"formula":{formula}}}"#)).unwrap();
+
+        let inferred = BatchAccumInferred::new();
+        let err = convert_query_with_inferred(query, &inferred).unwrap_err();
+        assert!(matches!(err, StorageError::BadInput { .. }), "{err:?}");
     }
 }
