@@ -397,6 +397,10 @@ async fn drain_update_queue(
 }
 
 async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<bool> {
+    let drain_error = |err| {
+        CollectionError::service_error(format!("Failed to drain update queue before clean: {err}"))
+    };
+
     // Use empty delete points as plunger
     let barrier = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::DeletePoints { ids: vec![] },
@@ -405,13 +409,18 @@ async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<b
         .update_local(barrier, WaitUntil::Visible, None, false)
         .unmeasured(reason("Internal operation"))
         .await
-        .map_err(|err| {
-            CollectionError::service_error(format!(
-                "Failed to drain update queue before clean: {err}",
-            ))
-        })?;
+        .map_err(drain_error)?;
+    if result.is_none() {
+        return Ok(false);
+    }
 
-    Ok(result.is_some())
+    // A listener replica only waits for the WAL above, the plunger waits until every queued
+    // update reached the segments in any replica state
+    if let Some(plunger) = shard.plunge_local_async().await.map_err(drain_error)? {
+        plunger.await.map_err(|err| drain_error(err.into()))?;
+    }
+
+    Ok(true)
 }
 
 /// Why a shard is cleaned

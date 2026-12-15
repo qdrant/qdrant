@@ -530,6 +530,12 @@ impl ShardHolder {
         }
 
         let this_peer_id = shard.this_peer_id();
+
+        // A partial snapshot recovery replaces the data, it drops the marker when done
+        if shard.partial_snapshot_meta.is_recovery_lock_taken() {
+            return true;
+        }
+
         let transfers = self.get_transfers(|transfer| {
             (transfer.from == this_peer_id || transfer.to == this_peer_id)
                 && (transfer.shard_id == shard_id || transfer.to_shard_id == Some(shard_id))

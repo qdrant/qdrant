@@ -261,6 +261,25 @@ async fn test_abort_resharding_down_cleanup_request_cleans_marked_shard() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleans_listener_replica() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    assert!(is_marked(&collection, RECEIVER).await);
+
+    // A listener only waits for the WAL, the cleanup must still clean it and drop the marker
+    replica_set(&collection, RECEIVER)
+        .await
+        .set_replica_state(0, ReplicaState::Listener)
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_abort_resharding_down_cleans_after_restart() {
     let (dir, collection, key) = resharding_down_with_copies().await;
     collection

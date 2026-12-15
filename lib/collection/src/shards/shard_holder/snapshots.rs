@@ -368,6 +368,16 @@ impl ShardHolder {
             self.cleanup_markers.mark(&replica_set.shard_path)?;
         }
 
+        // A partial recovery makes the data a copy of its source, an older marker doesn't apply
+        // anymore and its cleanup would change the segments
+        if res
+            && recovery_type.is_partial()
+            && let Some(marker) = self.cleanup_markers.read(&replica_set.shard_path)
+        {
+            self.cleanup_markers
+                .unmark(&replica_set.shard_path, marker)?;
+        }
+
         Ok(res)
     }
 
