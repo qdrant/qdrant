@@ -121,7 +121,8 @@ mod tests {
     use common::bitvec::BitSlice;
     use common::sorted_slice::SortedSlice;
     use common::universal_io::{
-        CachedFs, CachedReadFs, MmapFile, Populate, ReadOnly, UniversalRead, UniversalReadFs,
+        CachedFs, CachedReadFs, IsNotFound as _, MmapFile, Populate, ReadOnly, UniversalRead,
+        UniversalReadFs,
     };
     use itertools::Itertools as _;
     use rstest::rstest;
@@ -366,9 +367,6 @@ mod tests {
         assert_eq!(card(&reloaded, false), 3);
     }
 
-    /// A partial on-disk layout — exactly one of the `trues` / `falses` flag
-    /// directories present — is corrupt storage: `open` surfaces an error in
-    /// either direction, rather than silently reporting a missing index.
     /// Deleted points are cleared like in the writable immutable index: when the index
     /// opens, and on live reload.
     #[test]
@@ -460,6 +458,11 @@ mod tests {
         assert_eq!(read_only.count_indexed_points().unwrap(), 2);
     }
 
+    /// A partial on-disk layout — exactly one of the `trues` / `falses` flag
+    /// directories present — fails `open` in either direction, rather than
+    /// silently reporting a missing index. The error is not-found (naming the
+    /// missing half): that is what a follower sees when the leader removes the
+    /// segment between the two opens, and it must be able to retry on it.
     #[test]
     fn open_inconsistent_storage_errors() {
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
@@ -478,18 +481,24 @@ mod tests {
         // `trues` present, `falses` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(FALSES_DIRNAME)).unwrap();
-        assert!(
+        let Err(err) =
             ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
-                .is_err()
-        );
+        else {
+            panic!("half-present bool index must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+        assert!(err.to_string().contains(FALSES_DIRNAME), "{err}");
 
         // `falses` present, `trues` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(TRUES_DIRNAME)).unwrap();
-        assert!(
+        let Err(err) =
             ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
-                .is_err()
-        );
+        else {
+            panic!("half-present bool index must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+        assert!(err.to_string().contains(TRUES_DIRNAME), "{err}");
     }
 
     /// Opening must not read the flags files — that whole-file scan is the cost
