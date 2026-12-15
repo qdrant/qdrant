@@ -16,6 +16,12 @@ COMMON_PER_SHARD = [50, 2, 2]
 FILLER_VALUES = 150
 FILLER_POINTS_PER_VALUE = 3
 
+# `HIDDEN` (key `tag`) has `HIDDEN_PER_SHARD` points on every shard, and every
+# shard also has `FILLER_VALUES` values with `FILLER_POINTS_PER_VALUE` points
+# each. So `HIDDEN` is outside the top of every shard, but first in total.
+HIDDEN = "hidden"
+HIDDEN_PER_SHARD = 2
+
 
 def upsert(peer_url, shard_key, points):
     for start in range(0, len(points), 500):
@@ -26,17 +32,17 @@ def upsert(peer_url, shard_key, points):
         assert_http_ok(r)
 
 
-def facet(peer_url, limit, exact, filter=None):
+def facet(peer_url, limit, exact, filter=None, key="city"):
     r = requests.post(
         f"{peer_url}/collections/{COLLECTION_NAME}/facet",
-        json={"key": "city", "limit": limit, "exact": exact, "filter": filter},
+        json={"key": key, "limit": limit, "exact": exact, "filter": filter},
     )
     assert_http_ok(r)
     return r.json()["result"]["hits"]
 
 
-def count(peer_url, city, filter=None):
-    must = [{"key": "city", "match": {"value": city}}]
+def count(peer_url, value, filter=None, key="city"):
+    must = [{"key": key, "match": {"value": value}}]
     if filter is not None:
         must.append(filter)
     r = requests.post(
@@ -51,6 +57,8 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
     """
     A value which is in the top of one shard, but not in the top of the remote
     shards, must still get the counts of the remote shards in an exact facet.
+    A value which is in the top of no shard, but in the top in total, must be
+    returned by an exact facet.
 
     See https://github.com/qdrant/qdrant/issues/12128
     """
@@ -79,16 +87,28 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
         json={"field_name": "parity", "field_schema": "integer"},
     )
     assert_http_ok(r)
+    r = requests.put(
+        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/index?wait=true",
+        json={"field_name": "tag", "field_schema": "keyword"},
+    )
+    assert_http_ok(r)
+    r = requests.put(
+        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/index?wait=true",
+        json={"field_name": "uid", "field_schema": "keyword"},
+    )
+    assert_http_ok(r)
 
     point_id = 0
 
-    def make_point(city):
+    def make_point(value, key="city"):
         nonlocal point_id
         point_id += 1
         return {
             "id": point_id,
             "vector": random_dense_vector(),
-            "payload": {"city": city, "parity": point_id % 2},
+            # `uid` is unique per point: no value can be proven to be in the top
+            # without more than the oversampled values of every shard.
+            "payload": {key: value, "parity": point_id % 2, "uid": f"u{point_id:06}"},
         }
 
     for i, shard_key in enumerate(shard_keys):
@@ -99,13 +119,22 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
                 for value in range(FILLER_VALUES)
                 for _ in range(FILLER_POINTS_PER_VALUE)
             ]
+        points += [make_point(HIDDEN, key="tag") for _ in range(HIDDEN_PER_SHARD)]
+        points += [
+            make_point(f"tag-{i}-{value}", key="tag")
+            for value in range(FILLER_VALUES)
+            for _ in range(FILLER_POINTS_PER_VALUE)
+        ]
         upsert(peer_api_uris[0], shard_key, points)
 
     expected_common = sum(COMMON_PER_SHARD)
     assert count(peer_api_uris[0], COMMON) == expected_common
 
-    # A user filter with a single `should` condition, to check it is not
-    # combined with the filter used to ask shards for the missing values.
+    expected_hidden = HIDDEN_PER_SHARD * len(shard_keys)
+    assert count(peer_api_uris[0], HIDDEN, key="tag") == expected_hidden
+    assert expected_hidden > FILLER_POINTS_PER_VALUE
+
+    # A user filter with a single `should` condition
     parity_filter = {"should": [{"key": "parity", "match": {"value": 0}}]}
     expected_common_even = count(peer_api_uris[0], COMMON, parity_filter)
     assert 0 < expected_common_even < expected_common
@@ -125,3 +154,10 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
         assert hits[0] == {"value": COMMON, "count": expected_common_even}, hits
         for hit in hits:
             assert hit["count"] == count(peer_url, hit["value"], parity_filter), hit
+
+        hits = facet(peer_url, limit=1, exact=True, key="tag")
+        assert hits == [{"value": HIDDEN, "count": expected_hidden}], hits
+
+        hits = facet(peer_url, limit=5, exact=True, key="uid")
+        # Ties are broken by value, the same as on a single node
+        assert hits == [{"value": f"u{i:06}", "count": 1} for i in range(1, 6)], hits

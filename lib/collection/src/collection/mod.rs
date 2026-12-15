@@ -1,6 +1,7 @@
 mod clean;
 mod collection_ops;
 pub mod distance_matrix;
+mod exact_facet;
 mod facet;
 pub mod mmr;
 pub mod payload_index_schema;
