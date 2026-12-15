@@ -2609,7 +2609,7 @@ fn test_unwrap_proxy_propagates_pending_changes() {
             .has_point(2.into(), DeferredBehavior::VisibleOnly)
     );
 
-    unwrap_proxy(&holder, &[proxy_id]).unwrap();
+    unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED).unwrap();
 
     let segments = holder.read();
     assert!(matches!(
@@ -2668,7 +2668,7 @@ fn test_unwrap_proxy_reports_failed_propagation() {
     let proxy_id = holder.add_new_locked(LockedSegment::from(proxy_segment));
     let holder = LockedSegmentHolder::new(holder);
 
-    let result = unwrap_proxy(&holder, &[proxy_id]);
+    let result = unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED);
 
     assert!(
         !wrapped_segment
@@ -3003,7 +3003,7 @@ fn unproxy_phase_two_propagation_failure_keeps_change_recoverable() {
         .create_vector_name(100, "v2", &vector_config)
         .unwrap();
 
-    let result = unwrap_proxy(&holder, &[proxy_id]);
+    let result = unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED);
     BETWEEN_UNPROXY_PHASES_HOOK.with(|hook| *hook.borrow_mut() = None);
 
     assert!(
