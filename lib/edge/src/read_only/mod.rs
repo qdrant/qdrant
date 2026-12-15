@@ -103,9 +103,9 @@ pub struct ReadOnlyEdgeShard<S: UniversalReadExt + 'static> {
     /// duplicate the listing and load work, and could clear each other's staged
     /// prefetches between a segment's preload and apply.
     load_profile: Mutex<Option<LoadProfile>>,
-    /// How far the follower may apply versioned deletes, for a follower opened with a waterline
-    /// ([`open_with_waterline`](Self::open_with_waterline)). `None` applies every delete as soon
-    /// as it is read.
+    /// How far the follower may apply versioned deletes, for a follower opened with a
+    /// [`waterline`](ReadOnlyOpenOptions::waterline). `None` applies every delete as soon as it
+    /// is read.
     waterline: Option<Mutex<Waterline>>,
 }
 
