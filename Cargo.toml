@@ -218,7 +218,7 @@ actix-web = { version = "4.13.0", default-features = false, features = [
     "rustls-0_23",
     "actix-tls",
 ] }
-actix-files = "0.7.0"
+actix-files = "0.7.7"
 ahash = { version = "0.8.12", features = ["serde"] }
 anyhow = "1.0.102"
 arc-swap = "1.9.1"
