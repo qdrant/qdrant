@@ -135,6 +135,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// later load with the raised profile. A segment whose upgrade fails keeps its components,
     /// and the next live_reload retries it. A shard opened without a profile already places
     /// everything per config, so this is a plain live_reload.
+    ///
+    /// Only placement is upgraded in place. The deferred-points threshold is merged into the
+    /// shard's profile too, but open segments keep the visibility cutoff they were opened with:
+    /// a different threshold reaches only segments loaded later. Callers are expected to pass the
+    /// threshold the shard was opened with (the threshold is meant to leave `LoadProfile`).
     pub fn upgrade_load_profile(&self, profile: LoadProfile) -> OperationResult<LiveReloadOutcome>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
@@ -169,6 +174,9 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         let mut live_reload_guard = self.load_profile.lock();
         check_process_stopped(is_stopped)?;
         if let (Some(held), Some(upgrade)) = (live_reload_guard.as_mut(), upgrade) {
+            // Known gap: a changed deferred-points threshold is recorded here, but nothing
+            // re-applies it to the id trackers of open segments (`ProfileChange` compares
+            // placements only). See `upgrade_load_profile`.
             held.merge(upgrade);
         }
         let load_profile = live_reload_guard.as_ref();

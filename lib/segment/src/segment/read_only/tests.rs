@@ -2446,7 +2446,6 @@ fn config_reload_upgrades_the_load_profile() {
         &read_only.vector_data[DEFAULT_VECTOR_NAME].vector_index,
     ));
     assert_eq!(read_only.load_profile.as_ref(), Some(&upgraded));
-    assert_query_equivalence(&mutable, &read_only);
 
     let diff = read_only
         .config_reload_diff(&MmapFs, Some(&upgraded))
@@ -2454,7 +2453,8 @@ fn config_reload_upgrades_the_load_profile() {
     assert!(diff.is_empty());
 
     // The upgrade loaded the graph instead of deferring it to the first search, so a search
-    // works without the index files.
+    // works without the index files. Checked before any other search of the upgraded index,
+    // which would load a deferred graph and hide the difference.
     fs_err::remove_dir_all(get_vector_index_path(&segment_path, DEFAULT_VECTOR_NAME)).unwrap();
     let query = QueryVector::Nearest(VectorInternal::Dense(vec![0.5; DIM]));
     let query_context = QueryContext::default();
@@ -2471,6 +2471,9 @@ fn config_reload_upgrades_the_load_profile() {
             &sqc,
         )
         .expect("search over the upgraded index");
+
+    // The mutable reference holds its graph in memory, so it doesn't need the removed files.
+    assert_query_equivalence(&mutable, &read_only);
 }
 
 /// Raising a profile that parked the payload cold reloads the payload storage in its cell (the
