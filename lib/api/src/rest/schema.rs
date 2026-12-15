@@ -388,8 +388,9 @@ pub struct Document {
     #[validate(length(min = 1))]
     #[schemars(length(min = 1), example = "model_example")]
     pub model: String,
-    /// Additional options for the model, will be passed to the inference service as-is.
-    /// See model cards for available options.
+    /// Additional options for the model.
+    /// For the `qdrant/bm25` model, these are the BM25 parameters.
+    /// For other models, they are passed to the inference service as-is; see model cards for available options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<DocumentOptions>,
 }
