@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use common::universal_io::{IsNotFound as _, UniversalReadFsAsync};
 use parking_lot::RwLock;
 use segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use segment::data_types::load_profile::LoadProfile;
 use segment::id_tracker::delete_versions::DeleteGating;
 use segment::index::UniversalReadExt;
 use segment::segment::read_only::ReadOnlySegment;
@@ -38,7 +39,8 @@ impl<S: UniversalReadExt + 'static> Scoped<'_, ReadOnlyEdgeShard<S>> {
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
         let _scope = self.scope.handoff().into_scope();
-        self.shard.live_reload_impl(self.scope.is_stopped(), None)
+        self.shard
+            .live_reload_impl(self.scope.is_stopped(), None, None)
     }
 
     /// [`ReadOnlyEdgeShard::live_reload_up_to`] in this scope.
@@ -48,7 +50,33 @@ impl<S: UniversalReadExt + 'static> Scoped<'_, ReadOnlyEdgeShard<S>> {
     {
         let _scope = self.scope.handoff().into_scope();
         self.shard
-            .live_reload_impl(self.scope.is_stopped(), Some(waterline))
+            .live_reload_impl(self.scope.is_stopped(), Some(waterline), None)
+    }
+
+    /// [`ReadOnlyEdgeShard::upgrade_load_profile`] in this scope.
+    ///
+    /// When cancelled before the live_reload starts, the profile is left as it was.
+    pub fn upgrade_load_profile(&self, profile: LoadProfile) -> OperationResult<LiveReloadOutcome>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        let _scope = self.scope.handoff().into_scope();
+        self.shard
+            .live_reload_impl(self.scope.is_stopped(), None, Some(profile))
+    }
+
+    /// [`ReadOnlyEdgeShard::upgrade_load_profile_up_to`] in this scope.
+    pub fn upgrade_load_profile_up_to(
+        &self,
+        profile: LoadProfile,
+        waterline: SeqNumberType,
+    ) -> OperationResult<LiveReloadOutcome>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        let _scope = self.scope.handoff().into_scope();
+        self.shard
+            .live_reload_impl(self.scope.is_stopped(), Some(waterline), Some(profile))
     }
 }
 
@@ -98,17 +126,52 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         self.with(&EdgeScope::new()).live_reload_up_to(waterline)
     }
 
+    /// Warm, on top of the shard's load profile, the components `profile` keeps warm, then
+    /// [`live_reload`](Self::live_reload).
+    ///
+    /// The open segments reload just the components the raised profile places differently,
+    /// through the same diff-then-swap as a config reload: loading runs under the segment's read
+    /// lock, so it keeps serving (colder) while it loads, and the swap is atomic. Segments found
+    /// later load with the raised profile. A segment whose upgrade fails keeps its components,
+    /// and the next live_reload retries it. A shard opened without a profile already places
+    /// everything per config, so this is a plain live_reload.
+    pub fn upgrade_load_profile(&self, profile: LoadProfile) -> OperationResult<LiveReloadOutcome>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        self.with(&EdgeScope::new()).upgrade_load_profile(profile)
+    }
+
+    /// [`upgrade_load_profile`](Self::upgrade_load_profile) with the live_reload of
+    /// [`live_reload_up_to`](Self::live_reload_up_to).
+    pub fn upgrade_load_profile_up_to(
+        &self,
+        profile: LoadProfile,
+        waterline: SeqNumberType,
+    ) -> OperationResult<LiveReloadOutcome>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        self.with(&EdgeScope::new())
+            .upgrade_load_profile_up_to(profile, waterline)
+    }
+
     pub(super) fn live_reload_impl(
         &self,
         is_stopped: &AtomicBool,
         waterline: Option<SeqNumberType>,
+        upgrade: Option<LoadProfile>,
     ) -> OperationResult<LiveReloadOutcome>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
         check_process_stopped(is_stopped)?;
-        let _live_reload_guard = self.live_reload_lock.lock();
+        let mut live_reload_guard = self.load_profile.lock();
         check_process_stopped(is_stopped)?;
+        if let (Some(held), Some(upgrade)) = (live_reload_guard.as_mut(), upgrade) {
+            held.merge(upgrade);
+        }
+        let load_profile = live_reload_guard.as_ref();
 
         // The waterline is taken before anything is read: every file read from here on holds the
         // writes up to it
@@ -126,7 +189,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         let mut listed = None;
         let mut outcome = LiveReloadOutcome::ManifestChanged;
         for _ in 0..MAX_ATTEMPTS {
-            let attempt = self.live_reload_attempt(is_stopped)?;
+            let attempt = self.live_reload_attempt(is_stopped, load_profile)?;
             listed = Some(attempt.listed);
             outcome = attempt.outcome;
             match outcome {
@@ -265,7 +328,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// A follower that gates deletes keeps the segments the manifest no longer lists, and reloads
     /// them with the others, until a complete reload drops them, see
     /// [`finish_gated_reload`](Self::finish_gated_reload).
-    fn live_reload_attempt(&self, is_stopped: &AtomicBool) -> OperationResult<Attempt>
+    fn live_reload_attempt(
+        &self,
+        is_stopped: &AtomicBool,
+        load_profile: Option<&LoadProfile>,
+    ) -> OperationResult<Attempt>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
@@ -298,7 +365,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             &self.load_pool,
             &self.fs,
             new_segments,
-            self.load_profile.as_ref(),
+            load_profile,
             gating,
             is_stopped,
         )?;
@@ -344,7 +411,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             &self.load_pool,
             &self.fs,
             survivors,
-            self.load_profile.as_ref(),
+            load_profile,
             gating,
             is_stopped,
         )?;

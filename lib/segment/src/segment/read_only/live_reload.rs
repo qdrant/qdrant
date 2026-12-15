@@ -36,6 +36,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             payload_storage,
             pending_reload,
             reload_fs,
+            load_profile: _,
             segment_type: _,
             segment_config: _,
         } = self;
@@ -110,6 +111,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             payload_storage,
             pending_reload,
             reload_fs,
+            load_profile: _,
             segment_type: _,
             segment_config: _,
         } = self;
@@ -184,6 +186,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             payload_storage,
             pending_reload,
             reload_fs: _,
+            load_profile: _,
             segment_type: _,
             segment_config: _,
         } = self;

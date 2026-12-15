@@ -6,6 +6,7 @@
 use std::assert_matches;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ahash::{AHashMap, AHashSet};
@@ -695,7 +696,7 @@ fn read_only_segment_config_reload_payload_index() {
     // Restore the full config and reload: the `num` index is loaded and installed.
     full_config.save(&config_path).unwrap();
     let diff = read_only
-        .config_reload_diff(&MmapFs)
+        .config_reload_diff(&MmapFs, None)
         .expect("config reload diff");
     assert!(!diff.is_empty());
     let _retired = read_only.apply_config_reload(diff);
@@ -708,7 +709,7 @@ fn read_only_segment_config_reload_payload_index() {
 
     // Reloading against the unchanged on-disk config is a no-op.
     let diff = read_only
-        .config_reload_diff(&MmapFs)
+        .config_reload_diff(&MmapFs, None)
         .expect("config reload diff");
     assert!(diff.is_empty());
 
@@ -716,13 +717,14 @@ fn read_only_segment_config_reload_payload_index() {
     // to the caller instead of being dropped inside the apply.
     reduced_config.save(&config_path).unwrap();
     let diff = read_only
-        .config_reload_diff(&MmapFs)
+        .config_reload_diff(&MmapFs, None)
         .expect("config reload diff");
     assert!(!diff.is_empty());
-    let (retired_vectors, retired_field_indexes) = read_only.apply_config_reload(diff);
-    assert!(retired_vectors.is_empty());
-    assert!(!retired_field_indexes.is_empty());
-    drop(retired_field_indexes);
+    let retired = read_only.apply_config_reload(diff);
+    assert!(retired.vectors.is_empty());
+    assert!(!retired.field_indexes.is_empty());
+    assert!(retired.payload_storage.is_none());
+    drop(retired);
     {
         let payload_index = read_only.payload_index.borrow();
         assert!(payload_index.field_indexes.contains_key(&kw_field));
@@ -777,7 +779,7 @@ fn vanished_segment_classifies_not_found() {
     // Config reload of the same vanished segment: the shard-level live_reload runs it on every
     // survivor before the point delta, so it must classify too. Its first read is the version
     // file, whose absence used to surface as a service error (nightly edge model testing).
-    let Err(err) = read_only.config_reload_diff(&MmapFs) else {
+    let Err(err) = read_only.config_reload_diff(&MmapFs, None) else {
         panic!("config reload over a removed directory must fail");
     };
     assert!(err.is_not_found(), "expected not-found, got: {err}");
@@ -2392,4 +2394,125 @@ fn read_only_segment_batched_lookups_match_single() {
         .collect();
     assert_eq!(expected.len(), 4, "held points have versions");
     assert_eq!(read_only.point_versions(&ids).unwrap(), expected);
+}
+
+/// A config reload under a raised profile reloads just the components it places differently,
+/// leaves the others in place, and records the profile so the next reload under it is a no-op.
+#[test]
+fn config_reload_upgrades_the_load_profile() {
+    let _scope = ambient::test_guard();
+    use crate::segment_constructor::get_vector_index_path;
+
+    let segments_dir = Builder::new().prefix("ro_upgrade").tempdir().unwrap();
+    let temp_dir = Builder::new()
+        .prefix("ro_upgrade_builder")
+        .tempdir()
+        .unwrap();
+
+    let mutable = build_immutable_segment(segments_dir.path(), temp_dir.path(), false);
+    let segment_path = mutable.data_path();
+    let segment_uuid = mutable.uuid;
+
+    let filter = keyword_filter("red");
+    let scroll = LoadProfile::for_scroll(Some(&filter), None);
+    let mut read_only = ReadOnlySegment::<MmapFile>::open(
+        &MmapFs,
+        &segment_path,
+        segment_uuid,
+        None,
+        Some(&scroll),
+    )
+    .expect("open under a scroll profile");
+    let payload_storage = read_only.payload_storage.clone();
+    let vector_index = read_only.vector_data[DEFAULT_VECTOR_NAME]
+        .vector_index
+        .clone();
+
+    let mut upgraded = scroll.clone();
+    upgraded.merge(LoadProfile::for_search(DEFAULT_VECTOR_NAME, None));
+    let diff = read_only
+        .config_reload_diff(&MmapFs, Some(&upgraded))
+        .expect("upgrade diff");
+    assert!(!diff.is_empty());
+    let retired = read_only.apply_config_reload(diff);
+    assert_eq!(retired.vectors.len(), 1);
+    assert!(retired.field_indexes.is_empty());
+    assert!(retired.payload_storage.is_none());
+    drop(retired);
+
+    assert!(Arc::ptr_eq(&payload_storage, &read_only.payload_storage));
+    assert!(!Arc::ptr_eq(
+        &vector_index,
+        &read_only.vector_data[DEFAULT_VECTOR_NAME].vector_index,
+    ));
+    assert_eq!(read_only.load_profile.as_ref(), Some(&upgraded));
+    assert_query_equivalence(&mutable, &read_only);
+
+    let diff = read_only
+        .config_reload_diff(&MmapFs, Some(&upgraded))
+        .expect("diff under the held profile");
+    assert!(diff.is_empty());
+
+    // The upgrade loaded the graph instead of deferring it to the first search, so a search
+    // works without the index files.
+    fs_err::remove_dir_all(get_vector_index_path(&segment_path, DEFAULT_VECTOR_NAME)).unwrap();
+    let query = QueryVector::Nearest(VectorInternal::Dense(vec![0.5; DIM]));
+    let query_context = QueryContext::default();
+    let sqc = query_context.get_segment_query_context();
+    read_only
+        .search_batch(
+            DEFAULT_VECTOR_NAME,
+            &[&query],
+            &WithPayload::default(),
+            &false.into(),
+            None,
+            NUM_POINTS,
+            None,
+            &sqc,
+        )
+        .expect("search over the upgraded index");
+}
+
+/// Raising a profile that parked the payload cold reloads the payload storage in its cell (the
+/// payload index reads it through the same cell) and the newly warm field index.
+#[test]
+fn config_reload_upgrades_the_payload_storage() {
+    let _scope = ambient::test_guard();
+    let segments_dir = Builder::new()
+        .prefix("ro_upgrade_payload")
+        .tempdir()
+        .unwrap();
+    let temp_dir = Builder::new()
+        .prefix("ro_upgrade_payload_builder")
+        .tempdir()
+        .unwrap();
+
+    let mutable = build_immutable_segment(segments_dir.path(), temp_dir.path(), false);
+    let segment_path = mutable.data_path();
+    let segment_uuid = mutable.uuid;
+
+    let search = LoadProfile::for_search(DEFAULT_VECTOR_NAME, None);
+    let mut read_only = ReadOnlySegment::<MmapFile>::open(
+        &MmapFs,
+        &segment_path,
+        segment_uuid,
+        None,
+        Some(&search),
+    )
+    .expect("open under a search profile");
+    let payload_storage = read_only.payload_storage.clone();
+
+    let mut upgraded = search.clone();
+    upgraded.merge(LoadProfile::for_scroll(Some(&keyword_filter("red")), None));
+    let diff = read_only
+        .config_reload_diff(&MmapFs, Some(&upgraded))
+        .expect("upgrade diff");
+    let retired = read_only.apply_config_reload(diff);
+    assert!(retired.vectors.is_empty());
+    assert!(!retired.field_indexes.is_empty());
+    assert!(retired.payload_storage.is_some());
+    drop(retired);
+
+    assert!(Arc::ptr_eq(&payload_storage, &read_only.payload_storage));
+    assert_query_equivalence(&mutable, &read_only);
 }

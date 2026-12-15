@@ -7,6 +7,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use common::universal_io::CachedFs;
 use uuid::Uuid;
 
+use crate::data_types::load_profile::LoadProfile;
 use crate::id_tracker::mutable_id_tracker::read_only::LiveReloadResult;
 use crate::id_tracker::read_only_tracker_enum::ReadOnlyIdTrackerEnum;
 use crate::index::UniversalReadExt;
@@ -25,7 +26,7 @@ mod config_reload;
 mod lifecycle;
 mod live_reload;
 
-pub use config_reload::SegmentConfigReloadDiff;
+pub use config_reload::{RetiredComponents, SegmentConfigReloadDiff};
 pub use lifecycle::{StagedSegmentOpen, build_cached_fs_async};
 mod read_entry;
 #[cfg(test)]
@@ -55,6 +56,10 @@ pub struct ReadOnlySegment<S: UniversalReadExt + 'static> {
     /// consumes what was staged. Retaining it gives unchanged-detection a previous
     /// listing to compare against — the open-time one for the first reload.
     pub(crate) reload_fs: AtomicRefCell<CachedFs<S::Fs>>,
+
+    /// Profile the components are placed by: a config reload under another profile reloads the
+    /// components the two place differently.
+    pub(crate) load_profile: Option<LoadProfile>,
 
     /// Shows what kind of indexes and storages are used in this segment
     pub segment_type: SegmentType,
