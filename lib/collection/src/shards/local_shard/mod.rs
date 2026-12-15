@@ -15,7 +15,7 @@ mod telemetry;
 pub(super) mod updaters;
 
 #[cfg(test)]
-pub(crate) mod optimizer_config_update_tests;
+mod optimizer_config_update_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
