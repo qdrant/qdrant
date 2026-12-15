@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 
 use super::file::{DiskCache, State};
-use super::fs::{DiskCacheFs, unique_local_path};
+use super::fs::{DiskCacheFs, PreparedMirror};
 use super::local_state::LocalState;
 use super::pipeline::{REMOTE_READ_ALIGNMENT, Source, pick_source, read_local};
-use super::{DiskCacheRemote, block_aligned_fetch};
+use super::{DiskCacheRemote, missing_fetch};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::traits::read_from_via_read_bytes;
 use crate::universal_io::{
-    ChunkSink, ListedFile, OpenExtra, OpenOptions, Populate, UioResult, UniversalReadAsync,
+    ListedFile, OpenExtra, OpenOptions, Populate, UioResult, UniversalReadAsync,
     UniversalReadFsAsync,
 };
 
@@ -38,7 +38,11 @@ where
             options.populate
         };
 
-        let local_path = unique_local_path(self.config.local_path_for(path.as_ref())?);
+        let PreparedMirror {
+            local_path,
+            kept,
+            reused,
+        } = self.prepare_mirror(&path, &extra, options)?;
 
         let remote_extra = extra.remote_extra.clone().with_prevent_caching(true);
 
@@ -46,23 +50,52 @@ where
             Populate::Auto | Populate::No => match extra.known_len {
                 Some(len) => State::ready(
                     self.open_remote(&path, remote_extra.clone())?,
-                    LocalState::new(&local_path, len, options)?,
+                    match reused {
+                        Some(local) => local,
+                        None => LocalState::new(&local_path, len, options)?,
+                    },
                 ),
                 None => State::Uninit,
             },
             Populate::PreferBackground | Populate::Blocking => {
                 let remote = self.open_remote(&path, remote_extra.clone())?;
-                let local = if extra.known_len == Some(0) {
+                let local = if let (Some(local), Some(len)) = (reused, extra.known_len) {
+                    match local.first_unfetched_byte() {
+                        Some(from) => {
+                            let ReusedMirror(local) = remote
+                                .read_from_into_async(
+                                    from,
+                                    move |remote_len| {
+                                        if remote_len != len {
+                                            return Err(std::io::Error::other(format!(
+                                                "remote length {remote_len} differs from the kept mirror's {len}"
+                                            ))
+                                            .into());
+                                        }
+                                        Ok(ReusedMirror(local))
+                                    },
+                                    |mirror, offset, bytes| mirror.0.write_unfetched_at(offset, bytes),
+                                )
+                                .await?;
+                            local
+                        }
+                        None => local,
+                    }
+                } else if extra.known_len == Some(0) {
                     LocalState::new(&local_path, 0, options)?
                 } else {
                     // The mirror is created at the length of the file as read, which differs
                     // from `known_len` when the file was replaced since it was observed.
                     let mirror_path = local_path.clone();
                     let MirrorWriter(local, mut file) = remote
-                        .read_from_into_async(0, move |len| {
-                            let file = TempPath::try_from_path(mirror_path)?;
-                            Ok(MirrorWriter(LocalState::new(&file, len, options)?, file))
-                        })
+                        .read_from_into_async(
+                            0,
+                            move |len| {
+                                let file = TempPath::try_from_path(mirror_path)?;
+                                Ok(MirrorWriter(LocalState::new(&file, len, options)?, file))
+                            },
+                            |mirror, offset, bytes| mirror.0.write_at(offset, bytes),
+                        )
                         .await?;
                     // The `DiskCache` removes the mirror from here on.
                     file.disable_cleanup(true);
@@ -78,15 +111,23 @@ where
                     None => remote.len::<u8>()?,
                 };
                 let byte_range = read_range.into_byte_range::<u8>();
-                let (block_range, fetch_range) =
-                    block_aligned_fetch(byte_range, file_len).expect("range should not be empty");
-
-                let content = remote
-                    .read_bytes_async(fetch_range.clone(), Sequential, REMOTE_READ_ALIGNMENT)
-                    .await?;
-
-                let local = LocalState::new(&local_path, file_len, options)?;
-                unsafe { local.write_mmap_bytes(&content, block_range) };
+                let fetched = match missing_fetch(reused.as_ref(), byte_range, file_len) {
+                    Some((block_range, fetch_range)) => {
+                        let content = remote
+                            .read_bytes_async(fetch_range, Sequential, REMOTE_READ_ALIGNMENT)
+                            .await?;
+                        Some((block_range, content))
+                    }
+                    None => None,
+                };
+                // Created only once the fetch succeeded, so a failed open leaves no mirror.
+                let local = match reused {
+                    Some(local) => local,
+                    None => LocalState::new(&local_path, file_len, options)?,
+                };
+                if let Some((block_range, content)) = fetched {
+                    unsafe { local.write_mmap_bytes(&content, block_range) };
+                }
                 State::ready(remote, local)
             }
         };
@@ -99,6 +140,7 @@ where
             options,
             state,
             extra.known_etag,
+            kept,
         ))
     }
 
@@ -123,11 +165,7 @@ where
 /// order, so the mirror is unmapped before its file is removed, as Windows requires.
 struct MirrorWriter(LocalState, TempPath);
 
-impl ChunkSink for MirrorWriter {
-    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
-        self.0.write_at(offset, bytes)
-    }
-}
+struct ReusedMirror(LocalState);
 
 impl<R> UniversalReadAsync for DiskCache<R>
 where
@@ -146,16 +184,18 @@ where
         Ok(ACow::Borrowed(bytes))
     }
 
-    fn read_from_into_async<W, I>(
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static,
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
     {
-        read_from_via_read_bytes(self, from, init)
+        read_from_via_read_bytes(self, from, init, write)
     }
 
     async fn populate_range_async(&self, range: Range<u64>) -> UioResult<()> {

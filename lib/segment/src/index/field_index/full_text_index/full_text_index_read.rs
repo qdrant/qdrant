@@ -157,7 +157,7 @@ pub fn score_bm25<T: FullTextIndexRead>(
     terms: &[String],
     context: &TextQueryContext<'_>,
     params: Bm25Params,
-    accept: &Bm25Accept<'_>,
+    accept: &Bm25Accept<'_, '_>,
     limit: usize,
     is_stopped: &AtomicBool,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -183,7 +183,10 @@ pub fn score_bm25<T: FullTextIndexRead>(
     }
 
     let query = Bm25Query::new(resolved, params, context.avg_doc_len())?;
-    index.score_bm25(&query, accept, limit, is_stopped)
+    check_process_stopped(is_stopped)?;
+    let filter = accept.build_filter()?;
+    let accept = accept.with_filter(filter.as_ref());
+    index.score_bm25(&query, &accept, limit, is_stopped)
 }
 
 /// Token id that no query contains, to keep detached tokens apart from their
@@ -275,7 +278,7 @@ pub trait FullTextIndexRead {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>>;

@@ -336,16 +336,18 @@ mod tests {
     use crate::index::hnsw_index::graph_layers::{GraphLayerData, GraphLayers, GraphSearchError};
     use crate::index::hnsw_index::graph_layers_batched::GraphLayersBatched;
     use crate::index::hnsw_index::graph_links::{
-        GraphLinks, GraphLinksFormatParam, GraphLinksResidency,
+        GraphLinks, GraphLinksFormatParam, GraphLinksResidency, StorageGraphLinksVectors,
     };
     use crate::index::hnsw_index::hnsw::telemetry::HNSWSearchesTelemetry;
     use crate::index::hnsw_index::point_scorer::FilteredScorer;
     use crate::index::visited_pool::VisitedPool;
     use crate::segment::Segment;
     use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
-    use crate::types::{AcornSearchParams, Distance};
+    use crate::types::{AcornSearchParams, Distance, QuantizationConfig, ScalarQuantizationConfig};
     use crate::vector_storage::VectorStorage;
-    use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
+    use crate::vector_storage::quantized::quantized_vectors::{
+        QuantizedVectors, QuantizedVectorsStorageType,
+    };
 
     #[derive(Clone, Copy)]
     enum Deletion {
@@ -355,11 +357,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::points(Deletion::Point)]
-    #[case::vectors(Deletion::Vector)]
-    #[case::proxy(Deletion::Proxy)]
+    #[case::points(Deletion::Point, false)]
+    #[case::vectors(Deletion::Vector, false)]
+    #[case::proxy(Deletion::Proxy, false)]
+    #[case::inline(Deletion::Point, true)]
     fn unfiltered_search_reaches_live_points_after_deletions(
         #[case] deletion: Deletion,
+        #[case] inline: bool,
         #[values(true, false)] with_indexed_count: bool,
         #[values(1, 2, 256)] bridge_count: usize,
         #[values(false, true)] batched: bool,
@@ -379,6 +383,26 @@ mod tests {
                 .unwrap();
         }
 
+        #[expect(deprecated, reason = "always_ram")]
+        let quantized = inline.then(|| {
+            QuantizedVectors::create(
+                &segment.vector_data[DEFAULT_VECTOR_NAME]
+                    .vector_storage
+                    .borrow(),
+                &QuantizationConfig::from(ScalarQuantizationConfig {
+                    r#type: Default::default(),
+                    quantile: None,
+                    always_ram: None,
+                    memory: None,
+                }),
+                QuantizedVectorsStorageType::Immutable,
+                dir.path(),
+                1,
+                &crate::vector_storage::DEFAULT_STOPPED,
+            )
+            .unwrap()
+        });
+
         // The entry stays live, with deleted bridges before the self-match.
         let links = (0..point_count)
             .map(|point| {
@@ -397,16 +421,20 @@ mod tests {
         entry_points.new_point(0, 0, |_| true);
         let layers = GraphLayers {
             hnsw_m,
-            links: GraphLinks::new_from_edges(
-                links,
-                if batched {
+            links: {
+                let storage = segment.vector_data[DEFAULT_VECTOR_NAME]
+                    .vector_storage
+                    .borrow();
+                let vectors = StorageGraphLinksVectors::try_new(&storage, quantized.as_ref());
+                let format = if inline {
+                    GraphLinksFormatParam::CompressedWithVectors(vectors.as_ref().unwrap())
+                } else if batched {
                     GraphLinksFormatParam::Compressed
                 } else {
                     GraphLinksFormatParam::Plain
-                },
-                hnsw_m,
-            )
-            .unwrap(),
+                };
+                GraphLinks::new_from_edges(links, format, hnsw_m).unwrap()
+            },
             entry_points,
             visited_pool: VisitedPool::new(),
             residency: GraphLinksResidency::Pinned,
@@ -460,7 +488,7 @@ mod tests {
                     let view = HNSWIndexReadView {
                         id_tracker: &*id_tracker,
                         vector_storage: &*vector_storage,
-                        quantized_vectors: None::<&QuantizedVectors>,
+                        quantized_vectors: quantized.as_ref(),
                         payload_index,
                         config: &config,
                         graph: &graph,
@@ -518,6 +546,11 @@ mod tests {
                         Some(&SearchParams {
                             exact,
                             acorn,
+                            quantization: inline.then_some(QuantizationSearchParams {
+                                ignore: false,
+                                rescore: Some(true),
+                                oversampling: None,
+                            }),
                             ..Default::default()
                         }),
                         &vector_context,

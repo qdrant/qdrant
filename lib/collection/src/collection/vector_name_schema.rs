@@ -74,9 +74,14 @@ impl Collection {
             VectorNameOperations::DeleteVectorName(DeleteVectorName { vector_name }),
         );
 
+        // Wait until segments have the change, not until it is visible. Visible also waits for
+        // deferred points, which only optimization makes visible. Until the optimizers are
+        // refreshed below, they still expect the deleted vector, so they cancel every optimization
+        // of a segment that lost it. With deferred points in such a segment, this would wait
+        // forever and block consensus.
         self.update_all_local(
             operation,
-            WaitUntil::from(true),
+            WaitUntil::Segment,
             true, // Delete even in dead shards
         )
         .unmeasured(reason("Schema changes aren't measured"))

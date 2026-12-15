@@ -9,6 +9,7 @@ mod scroll;
 mod search;
 mod segment_ops;
 mod shared_filter;
+mod stream_fallback;
 mod vectors;
 
 use std::collections::HashMap;
@@ -17,6 +18,8 @@ use ahash::{AHashMap, AHashSet};
 use common::types::DeferredBehavior;
 #[cfg(test)]
 pub(crate) use facet::{FacetPlan, default_sample_target};
+pub use scroll::FilteredReadPlan;
+pub use stream_fallback::{StreamFallback, StreamRead};
 use uuid::Uuid;
 
 use crate::common::operation_error::OperationResult;

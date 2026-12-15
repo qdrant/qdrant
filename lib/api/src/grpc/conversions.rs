@@ -1904,14 +1904,76 @@ impl From<MultiVectorComparator> for segment::types::MultiVectorComparator {
     }
 }
 
+/// Maximum nesting depth accepted when converting a gRPC [`Filter`] into the
+/// internal representation.
+///
+/// A `Filter` can hold `Condition`s that hold further `Filter`s, and the
+/// conversion recurses once per level. Without a bound, a deeply nested filter
+/// exhausts the (comparatively small) worker-thread stack and aborts the whole
+/// process. Reject over-deep filters instead, mirroring the recursion limit
+/// `serde_json` already enforces on the REST API. See GHSA-h4mh-v26f-h4x8.
+///
+/// This is defense in depth. prost's `RECURSION_LIMIT` of 100 nested messages
+/// already bounds a filter decoded from a gRPC request to about this many
+/// levels, as each level nests a `Filter` inside a `Condition`.
+const MAX_FILTER_NESTING: usize = 50;
+
+/// Maximum nesting depth accepted when converting a gRPC formula `Expression`
+/// into the internal representation.
+///
+/// Expressions nest (`neg`, `abs`, `sum`, `div`, ...), and the conversion
+/// recurses once per level. Reject over-deep expressions instead of overflowing
+/// the worker-thread stack. See [`MAX_FILTER_NESTING`].
+///
+/// prost's `RECURSION_LIMIT` of 100 nested messages lets a chain of unary
+/// expressions (`neg`, `abs`, ...) through at almost 100 levels. That is too
+/// deep for a debug build, where one level of this conversion takes about
+/// 24 KiB of stack, so this limit is lower. It matches the limit of the Edge
+/// FFI (`MAX_QUERY_NESTING_DEPTH`). A filter inside an expression
+/// (`Expression::Condition`) is bounded separately by [`MAX_FILTER_NESTING`].
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
+pub const MAX_EXPRESSION_NESTING: usize = 64;
+
+/// Maximum nesting depth accepted when converting gRPC prefetch trees
+/// (`PrefetchQuery` and the internal `QueryShardPoints.Prefetch`).
+///
+/// A prefetch holds further prefetches, and the conversion recurses once per
+/// level. Reject over-deep trees instead of overflowing the worker-thread
+/// stack. See [`MAX_FILTER_NESTING`].
+///
+/// prost's `RECURSION_LIMIT` of 100 nested messages lets a prefetch tree through
+/// at almost 100 levels. This limit is lower, matching
+/// [`MAX_EXPRESSION_NESTING`] and the limit of the Edge FFI
+/// (`MAX_QUERY_NESTING_DEPTH`).
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
+pub const MAX_PREFETCH_NESTING: usize = 64;
+
+/// Reject a prefetch at nesting `depth` beyond [`MAX_PREFETCH_NESTING`].
+///
+/// Call this at each level of a recursive prefetch conversion, starting at 0
+/// for the top-level prefetches of a request.
+pub fn check_prefetch_nesting(depth: usize) -> Result<(), Status> {
+    if depth > MAX_PREFETCH_NESTING {
+        return Err(Status::invalid_argument(format!(
+            "Prefetch is nested too deep, the maximum nesting depth is {MAX_PREFETCH_NESTING}",
+        )));
+    }
+    Ok(())
+}
+
 fn conditions_helper_from_grpc(
     conditions: Vec<Condition>,
+    depth: usize,
 ) -> Result<Option<Vec<segment::types::Condition>>, tonic::Status> {
     // Convert gRPC into internal conditions, filter out empty conditions
     // See: <https://github.com/qdrant/qdrant/pull/5690>
     let mut converted = Vec::with_capacity(conditions.len());
     for condition in conditions {
-        if let Some(condition) = grpc_condition_into_condition(condition)? {
+        if let Some(condition) = condition_from_grpc(condition, depth)? {
             converted.push(condition);
         }
     }
@@ -1944,31 +2006,44 @@ impl TryFrom<Filter> for segment::types::Filter {
     type Error = Status;
 
     fn try_from(value: Filter) -> Result<Self, Self::Error> {
-        let Filter {
-            should,
-            min_should,
-            must,
-            must_not,
-        } = value;
-        Ok(Self {
-            should: conditions_helper_from_grpc(should)?,
-            min_should: {
-                match min_should {
-                    Some(MinShould {
-                        conditions,
-                        min_count,
-                    }) => Some(segment::types::MinShould {
-                        conditions: conditions_helper_from_grpc(conditions)
-                            .map(|conds| conds.unwrap_or_default())?,
-                        min_count: min_count as usize,
-                    }),
-                    None => None,
-                }
-            },
-            must: conditions_helper_from_grpc(must)?,
-            must_not: conditions_helper_from_grpc(must_not)?,
-        })
+        filter_from_grpc(value, 0)
     }
+}
+
+/// Convert a gRPC filter into an internal filter, tracking the current nesting
+/// `depth` so over-deep filters are rejected before the recursion overflows the
+/// stack. See [`MAX_FILTER_NESTING`].
+fn filter_from_grpc(value: Filter, depth: usize) -> Result<segment::types::Filter, Status> {
+    if depth > MAX_FILTER_NESTING {
+        return Err(Status::invalid_argument(format!(
+            "Filter is nested too deep, the maximum nesting depth is {MAX_FILTER_NESTING}",
+        )));
+    }
+
+    let Filter {
+        should,
+        min_should,
+        must,
+        must_not,
+    } = value;
+    Ok(segment::types::Filter {
+        should: conditions_helper_from_grpc(should, depth)?,
+        min_should: {
+            match min_should {
+                Some(MinShould {
+                    conditions,
+                    min_count,
+                }) => Some(segment::types::MinShould {
+                    conditions: conditions_helper_from_grpc(conditions, depth)
+                        .map(|conds| conds.unwrap_or_default())?,
+                    min_count: min_count as usize,
+                }),
+                None => None,
+            }
+        },
+        must: conditions_helper_from_grpc(must, depth)?,
+        must_not: conditions_helper_from_grpc(must_not, depth)?,
+    })
 }
 
 impl From<segment::types::Filter> for Filter {
@@ -2007,6 +2082,15 @@ impl From<segment::types::Filter> for Filter {
 pub fn grpc_condition_into_condition(
     value: Condition,
 ) -> Result<Option<segment::types::Condition>, Status> {
+    condition_from_grpc(value, 0)
+}
+
+/// Like [`grpc_condition_into_condition`], but carries the current filter
+/// nesting `depth` so nested filters stay bounded. See [`MAX_FILTER_NESTING`].
+fn condition_from_grpc(
+    value: Condition,
+    depth: usize,
+) -> Result<Option<segment::types::Condition>, Status> {
     let Some(condition) = value.condition_one_of else {
         return Ok(None);
     };
@@ -2014,9 +2098,9 @@ pub fn grpc_condition_into_condition(
     let condition = match condition {
         ConditionOneOf::Field(field) => Some(segment::types::Condition::Field(field.try_into()?)),
         ConditionOneOf::HasId(has_id) => Some(segment::types::Condition::HasId(has_id.try_into()?)),
-        ConditionOneOf::Filter(filter) => {
-            Some(segment::types::Condition::Filter(filter.try_into()?))
-        }
+        ConditionOneOf::Filter(filter) => Some(segment::types::Condition::Filter(
+            filter_from_grpc(filter, depth + 1)?,
+        )),
         ConditionOneOf::IsEmpty(is_empty) => {
             Some(segment::types::Condition::IsEmpty(is_empty.try_into()?))
         }
@@ -2024,7 +2108,7 @@ pub fn grpc_condition_into_condition(
             Some(segment::types::Condition::IsNull(is_null.try_into()?))
         }
         ConditionOneOf::Nested(nested) => Some(segment::types::Condition::Nested(
-            segment::types::NestedCondition::new(nested.try_into()?),
+            segment::types::NestedCondition::new(nested_from_grpc(nested, depth + 1)?),
         )),
         ConditionOneOf::HasVector(has_vector) => Some(segment::types::Condition::HasVector(
             segment::types::HasVectorCondition {
@@ -2111,16 +2195,25 @@ impl TryFrom<NestedCondition> for segment::types::Nested {
     type Error = Status;
 
     fn try_from(value: NestedCondition) -> Result<Self, Self::Error> {
-        let NestedCondition { key, filter } = value;
-        match filter {
-            None => Err(Status::invalid_argument(
-                "Nested condition must have a filter",
-            )),
-            Some(filter) => Ok(Self {
-                key: json::json_path_from_proto(&key)?,
-                filter: filter.try_into()?,
-            }),
-        }
+        nested_from_grpc(value, 0)
+    }
+}
+
+/// Convert a gRPC nested condition into an internal one, carrying the nesting
+/// `depth` of its inner filter. See [`MAX_FILTER_NESTING`].
+fn nested_from_grpc(
+    value: NestedCondition,
+    depth: usize,
+) -> Result<segment::types::Nested, Status> {
+    let NestedCondition { key, filter } = value;
+    match filter {
+        None => Err(Status::invalid_argument(
+            "Nested condition must have a filter",
+        )),
+        Some(filter) => Ok(segment::types::Nested {
+            key: json::json_path_from_proto(&key)?,
+            filter: filter_from_grpc(filter, depth)?,
+        }),
     }
 }
 
@@ -4271,5 +4364,41 @@ mod prefetch_results_tests {
         // No results
         assert!(prefetch_results_to_grpc(None).is_empty());
         assert_eq!(prefetch_results_from_grpc(vec![]), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a gRPC filter nested `depth` levels deep, each level wrapping the
+    /// previous one in `must -> Condition::Filter`.
+    fn nested_filter(depth: usize) -> Filter {
+        let mut filter = Filter::default();
+        for _ in 0..depth {
+            filter = Filter {
+                must: vec![Condition {
+                    condition_one_of: Some(ConditionOneOf::Filter(filter)),
+                }],
+                ..Default::default()
+            };
+        }
+        filter
+    }
+
+    #[test]
+    fn filter_at_max_nesting_is_accepted() {
+        let filter = nested_filter(MAX_FILTER_NESTING);
+        assert!(segment::types::Filter::try_from(filter).is_ok());
+    }
+
+    #[test]
+    fn filter_beyond_max_nesting_is_rejected_not_crashed() {
+        // One level past the limit must return an error rather than recurse
+        // until the worker-thread stack overflows and aborts the process.
+        // See GHSA-h4mh-v26f-h4x8.
+        let filter = nested_filter(MAX_FILTER_NESTING + 1);
+        let err = segment::types::Filter::try_from(filter).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

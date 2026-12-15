@@ -12,7 +12,7 @@ use common::mmap::{AdviceSetting, Flusher, MmapBitSlice};
 use common::types::PointOffsetType;
 use common::universal_io::{
     CachedReadFs, MmapFile, OpenOptions as UniversalOpenOptions, Populate, ReadOnly, ReadRange,
-    TypedStorage, UioResult, UniversalRead, UniversalReadFs,
+    TypedStorage, UioResult, UniversalIoError, UniversalRead, UniversalReadFs,
 };
 use fs_err::{File, OpenOptions};
 
@@ -75,7 +75,12 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
         let options = Self::open_options(populate);
         let read_only =
             ReadOnly::open(fs, vectors_path, options, Default::default()).map_err(|e| {
-                crate::common::operation_error::OperationError::service_error(format!(
+                // Keep not-found structured so callers (e.g. edge `live_reload` racing an
+                // optimizer that just removed this segment) can classify and retry.
+                if let UniversalIoError::NotFound { path } = e {
+                    return OperationError::FileNotFound { path };
+                }
+                OperationError::service_error(format!(
                     "Failed to open vector mmap at {}: {e}",
                     vectors_path.display()
                 ))

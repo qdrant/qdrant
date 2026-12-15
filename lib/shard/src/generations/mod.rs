@@ -11,36 +11,40 @@
 //!
 //! - A new, empty shard starts with one generation at version 0.
 //! - Any snapshot recovery copies the source's list and adds a new generation, starting at the
-//!   recovered version, see `ShardGenerations::recovered` and [`snapshot`].
+//!   recovered version, see [`ShardGenerations::recovered`] and [`SnapshotGenerations`].
 //! - Restarts and transfers that apply updates through the shard's own WAL don't change the list.
 //!
 //! So the updates of each generation happen on one replica only.
 
+use std::io;
 use std::path::Path;
 
 use schemars::JsonSchema;
 use segment::types::SeqNumberType;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::files::generations_path;
 
 #[cfg(feature = "api")]
 mod grpc;
+
 mod info;
-pub mod snapshot;
+mod snapshot;
+
 #[cfg(test)]
 mod tests;
 
-pub use info::ShardGenerationsInfo;
+pub use self::info::ShardGenerationsInfo;
+pub use self::snapshot::SnapshotGenerations;
 
 /// The most generations a shard keeps. Older ones are dropped.
 ///
 /// Dropping old generations is always safe: two lists that no longer share any id only lead to a
 /// full copy.
-pub const MAX_GENERATIONS: usize = 16;
+const MAX_GENERATIONS: usize = 16;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct Generation {
     /// Random id of the generation
     pub id: Uuid,
@@ -48,111 +52,190 @@ pub struct Generation {
     pub start: SeqNumberType,
 }
 
+impl Generation {
+    /// A new generation with a random id, starting at `version`.
+    pub fn new(version: SeqNumberType) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            start: version,
+        }
+    }
+}
+
 /// Generations of a local shard, oldest first.
 ///
-/// Starts are non-decreasing, and there are at most [`MAX_GENERATIONS`]. A list can be empty only
-/// after [`Self::visible`] dropped its only generation.
+/// Starts never decrease. Adding a generation drops the oldest ones past `MAX_GENERATIONS`,
+/// see [`Self::recovered`]. A list can be empty only after [`Self::visible`] dropped all of its
+/// generations.
 ///
-/// An immutable value: every change makes a new list, and there are no `&mut self` methods. A
-/// working shard never changes its list, see `LocalShard::generations` in the `collection` crate.
-/// Before adding a method that changes a list in place, move the shard's list into a
-/// `SaveOnDisk`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<Generation>", into = "Vec<Generation>")]
-pub struct ShardGenerations {
-    generations: Vec<Generation>,
-}
-
-/// Checks that a list, for example from a peer, is one a shard could have.
-impl TryFrom<Vec<Generation>> for ShardGenerations {
-    type Error = String;
-
-    fn try_from(generations: Vec<Generation>) -> Result<Self, Self::Error> {
-        if generations.len() > MAX_GENERATIONS {
-            return Err(format!(
-                "{} generations, at most {MAX_GENERATIONS} expected",
-                generations.len(),
-            ));
-        }
-
-        if generations
-            .windows(2)
-            .any(|pair| pair[0].start > pair[1].start)
-        {
-            return Err("generation starts must not decrease".to_string());
-        }
-
-        Ok(Self { generations })
-    }
-}
-
-impl From<ShardGenerations> for Vec<Generation> {
-    fn from(generations: ShardGenerations) -> Self {
-        generations.generations
-    }
-}
+/// A working shard never changes its list, see `LocalShard::generations` in the `collection`
+/// crate: only a list being built for a new or recovered shard is changed in place.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ShardGenerations(Vec<Generation>);
 
 impl ShardGenerations {
-    pub fn generations(&self) -> &[Generation] {
-        &self.generations
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.generations.is_empty()
-    }
-
-    pub fn last(&self) -> Option<&Generation> {
-        self.generations.last()
-    }
-
-    /// The list without an empty last generation, judged against the shard's `version`.
+    /// A single new generation, starting at `version`.
     ///
-    /// The last generation is empty when no version falls in it, that is when it starts at or
-    /// after `version`. It carries no information, so it's left out wherever the list leaves the
-    /// shard: in snapshots and manifests.
-    #[must_use]
-    pub fn visible(&self, version: SeqNumberType) -> Self {
-        let mut generations = self.generations.clone();
-        if generations.last().is_some_and(|last| last.start >= version) {
-            generations.pop();
-        }
-        Self { generations }
+    /// For a shard whose history isn't known, such as one created before generations existed.
+    pub fn new_at(version: SeqNumberType) -> Self {
+        Self(vec![Generation::new(version)])
     }
 
-    /// Loads the generations of the shard at `shard_path`.
+    /// Loads the generations of the shard at `shard_path`, or starts a new list.
     ///
-    /// A shard without the file, or with a file that can't be read, gets an empty list, which is
-    /// saved. `version` is the shard's current version.
+    /// A shard without the file, with a file that can't be loaded, or with an empty list gets a
+    /// fresh generation starting at its current `version`, which is saved. A fresh generation is
+    /// always safe: at worst, the next partial snapshot sync copies the whole shard.
     ///
     /// Never fails: if the list can't be saved, the shard still loads with it, and the next load
-    /// tries again.
-    pub fn load_or_start(shard_path: &Path, _version: SeqNumberType) -> Self {
+    /// starts another one.
+    pub fn load_or_create_at(shard_path: &Path, version: SeqNumberType) -> Self {
         let path = generations_path(shard_path);
 
-        if path.exists() {
-            match common::fs::read_json::<Self>(&path) {
-                Ok(generations) => return generations,
-                Err(err) => {
-                    log::warn!(
-                        "Failed to load shard generations from {}, starting an empty list: {err}",
-                        path.display(),
-                    );
-                }
-            }
+        match Self::load(shard_path) {
+            Ok(Some(generations)) => return generations,
+
+            Ok(None) => log::warn!(
+                "Starting a new shard generation: {} does not exist or has no generations",
+                path.display(),
+            ),
+
+            Err(err) => log::warn!("Starting a new shard generation: {err}"),
         }
 
-        let generations = Self::default();
+        let generations = Self::new_at(version);
+
         if let Err(err) = generations.save(shard_path) {
             log::warn!(
                 "Failed to save shard generations to {}, the shard loads without saving them: {err}",
                 path.display(),
             );
         }
+
         generations
     }
 
+    /// Loads the generations of the shard at `shard_path`, or `None` if it has none: no
+    /// generations file, like a shard created before generations existed, or an empty list.
+    fn load(shard_path: &Path) -> io::Result<Option<Self>> {
+        let path = generations_path(shard_path);
+
+        if !path.exists() {
+            return Ok(None);
+        }
+
+        let generations: Self = common::fs::read_json(&path)?;
+
+        if generations.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(generations))
+    }
+
     /// Saves the generations of the shard at `shard_path`, replacing any existing ones.
-    pub fn save(&self, shard_path: &Path) -> std::io::Result<()> {
+    pub fn save(&self, shard_path: &Path) -> io::Result<()> {
         common::fs::atomic_save_json(&generations_path(shard_path), self)
+    }
+
+    /// The list of a shard recovered from a snapshot of `source` at `version`.
+    ///
+    /// Copies the source's [visible](Self::visible) list and adds a new generation with a new id,
+    /// starting at `version`. The source's generations that start at or after `version` hold
+    /// none of the snapshot's data, and an empty one must not be kept: the recovered shard would
+    /// write under the same id as the source, and their diverged data would look like one
+    /// history.
+    ///
+    /// A snapshot without a list, from an older version, doesn't come here: the recovered shard
+    /// starts a fresh list when it's loaded, see [`Self::load_or_create_at`].
+    #[must_use]
+    pub fn recovered(source: &Self, version: SeqNumberType) -> Self {
+        let mut generations = source.visible(version);
+        generations.add(version);
+        generations
+    }
+
+    /// The list without generations that are empty at the shard's `version`.
+    ///
+    /// Drops every generation that starts at or after `version`: it holds none of the versions up
+    /// to it. Usually that's at most the last one, of a shard recovered at `version` that hasn't
+    /// applied an update since. They carry no information, so they are left out wherever the list
+    /// leaves the shard: in snapshots and manifests.
+    #[must_use]
+    pub fn visible(&self, version: SeqNumberType) -> Self {
+        debug_assert_eq!(self.validate(), Ok(()));
+
+        let visible = self
+            .0
+            .iter()
+            .copied()
+            .filter(|generation| generation.start < version)
+            .collect();
+
+        Self(visible)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[Generation] {
+        &self.0
+    }
+
+    /// Checks that starts never decrease.
+    ///
+    /// The order of generations is the history, so a list where starts decrease can't be
+    /// repaired. A list longer than [`MAX_GENERATIONS`] is fine: a shard drops its oldest
+    /// generations only when it adds a new one, see [`Self::add`].
+    fn validate(&self) -> Result<(), String> {
+        for [prev, next] in self.0.array_windows() {
+            if prev.start > next.start {
+                return Err(format!(
+                    "generation {} starts at {}, before the previous generation {} at {}",
+                    next.id, next.start, prev.id, prev.start,
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Adds a generation with a new id, starting at `version`, and drops the oldest generations
+    /// past [`MAX_GENERATIONS`].
+    ///
+    /// `version` must not be below the start of the last generation.
+    fn add(&mut self, version: SeqNumberType) {
+        debug_assert!(
+            self.0.last().is_none_or(|last| last.start <= version),
+            "new generation at {version} starts before the last one at {}",
+            self.0.last().unwrap().start,
+        );
+
+        self.0.push(Generation::new(version));
+        self.truncate();
+    }
+
+    /// Drops the oldest generations past [`MAX_GENERATIONS`].
+    fn truncate(&mut self) {
+        let excess = self.0.len().saturating_sub(MAX_GENERATIONS);
+        self.0.drain(..excess);
+    }
+}
+
+/// Checks that the list, for example from a file or a peer, is one a shard could have, see
+/// `ShardGenerations::validate`. Keeps every generation, even past `MAX_GENERATIONS`.
+impl<'de> Deserialize<'de> for ShardGenerations {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let inner = Deserialize::deserialize(deserializer)?;
+
+        let generations = Self(inner);
+        generations.validate().map_err(serde::de::Error::custom)?;
+
+        Ok(generations)
     }
 }

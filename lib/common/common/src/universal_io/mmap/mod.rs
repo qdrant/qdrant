@@ -98,6 +98,12 @@ pub struct MmapFile {
     /// The whole mapping was faulted into RAM.
     /// Lets `will_need` skip its per-batch `thread_faulted` syscall.
     resident: AtomicBool,
+    /// The file lives on a RAM-backed filesystem (tmpfs, ramfs), see [`is_on_ram_fs`].
+    ///
+    /// Its page cache is its only storage, so there is nothing to read ahead or populate.
+    /// Populating would only cost time and, on tmpfs, allocate zero-filled pages for the
+    /// file's holes, which then stay in the file and use memory.
+    on_ram_fs: bool,
     #[cfg_attr(target_os = "linux", expect(dead_code))]
     advice: AdviceSetting,
 
@@ -180,7 +186,8 @@ impl MmapFile {
         };
 
         let (file, file_id) = open_file(path.as_ref(), writeable)?;
-        let mmap = map_file(&file, writeable, populate, advice)?;
+        let on_ram_fs = is_on_ram_fs(&file);
+        let mmap = map_file(&file, writeable, populate && !on_ram_fs, advice)?;
         let ptr = SendSyncPtr(mmap.as_mut_ptr());
 
         let (mmap_seq, len, ptr_seq) = if need_sequential && *MULTI_MMAP_IS_SUPPORTED {
@@ -197,6 +204,7 @@ impl MmapFile {
             path: path.as_ref().into(),
             writeable,
             resident: AtomicBool::new(populate),
+            on_ram_fs,
             advice,
             append_file: Arc::new(OnceLock::new()),
             mmap: Arc::new(Mutex::new(mmap)),
@@ -209,6 +217,7 @@ impl MmapFile {
 
         // `MADV_WILLNEED` reads the range ahead in a few large I/Os, even under `MADV_RANDOM`
         if let Some(range) = populate_range
+            && !on_ram_fs
             && !crate::low_memory::low_memory_mode().skip_populate()
         {
             let bytes = mmap.as_bytes::<Random>();
@@ -308,7 +317,9 @@ impl UniversalRead for MmapFile {
     }
 
     fn populate(&self) -> UioResult<()> {
-        self.mmap.lock().populate();
+        if !self.on_ram_fs {
+            self.mmap.lock().populate();
+        }
         self.resident.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -318,7 +329,7 @@ impl UniversalRead for MmapFile {
     }
 
     fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
-        if self.resident.load(Ordering::Relaxed) {
+        if self.on_ram_fs || self.resident.load(Ordering::Relaxed) {
             // Already in RAM
             return;
         }
@@ -512,7 +523,12 @@ impl MmapFile {
                 // Map both before replacing either: on error the handle stays untouched,
                 // instead of `ptr`/`ptr_seq` pointing into a dropped mapping.
                 let (file, file_id) = open_file(self.path(), self.writeable)?;
-                let new_mmap = map_file(&file, self.writeable, populate, self.advice)?;
+                let new_mmap = map_file(
+                    &file,
+                    self.writeable,
+                    populate && !self.on_ram_fs,
+                    self.advice,
+                )?;
                 let new_mmap_seq = mmap_seq
                     .as_mut()
                     .map(|mmap_seq| map_file_sequential(&file).map(|new| (mmap_seq, new)))
@@ -606,6 +622,35 @@ fn open_file(path: &Path, write: bool) -> UioResult<(fs::File, FileId)> {
     let metadata = file.metadata()?;
 
     Ok((file, FileId::of(&metadata)))
+}
+
+/// Whether `file` is on a RAM-backed filesystem: tmpfs or ramfs.
+///
+/// The page cache of such a file is its storage: its pages are never read from a device, so
+/// populating or reading them ahead gains nothing. On tmpfs, populating a hole even allocates
+/// a zero-filled page that stays in the file. `false` if unknown, or on other platforms.
+#[expect(clippy::disallowed_types)] // see the `fs_err` TODO in `open_file`
+fn is_on_ram_fs(file: &fs::File) -> bool {
+    cfg_select! {
+        target_os = "linux" => {
+            use nix::sys::statfs::{FsType, TMPFS_MAGIC, fstatfs};
+
+            /// `RAMFS_MAGIC` of `linux/magic.h`, which neither `nix` nor `libc` define.
+            const RAMFS_MAGIC: FsType = FsType(0x8584_58f6);
+
+            match fstatfs(file) {
+                Ok(stat) => {
+                    let fs_type = stat.filesystem_type();
+                    fs_type == TMPFS_MAGIC || fs_type == RAMFS_MAGIC
+                }
+                Err(_) => false,
+            }
+        }
+        _ => {
+            let _ = file;
+            false
+        }
+    }
 }
 
 /// The read-only [`Advice::Sequential`] mapping of a `need_sequential` file.
@@ -801,6 +846,46 @@ mod tests {
         io::Write::write_all(&mut file, &[1u8; 64 * 1024]).unwrap();
         mmap.live_reload().unwrap();
         assert!(!mmap.resident.load(Ordering::Relaxed));
+    }
+
+    /// On tmpfs, populating a file allocates its holes as zero-filled pages that stay in the
+    /// file. A file there is not populated, neither at open nor later, so its holes stay holes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn populate_skipped_on_tmpfs() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        const LEN: u64 = 4 * 1024 * 1024;
+
+        let shm = Path::new("/dev/shm");
+        let on_tmpfs = nix::sys::statfs::statfs(shm)
+            .is_ok_and(|stat| stat.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC);
+        if !on_tmpfs {
+            eprintln!("skipping: /dev/shm is not a tmpfs");
+            return;
+        }
+        let dir = tempfile::tempdir_in(shm).unwrap();
+        let path = dir.path().join("holes.dat");
+        fs_err::File::create(&path).unwrap().set_len(LEN).unwrap();
+        let allocated = || fs_err::metadata(&path).unwrap().blocks();
+
+        let options = OpenOptions {
+            writeable: false,
+            need_sequential: false,
+            populate: Populate::Blocking,
+            advice: AdviceSetting::Global,
+        };
+        let mmap = MmapFs.open(&path, options, ()).unwrap();
+        assert!(mmap.on_ram_fs);
+        assert_eq!(allocated(), 0, "populated at open");
+
+        mmap.populate().unwrap();
+        assert!(mmap.resident.load(Ordering::Relaxed));
+        assert_eq!(allocated(), 0, "populated by populate()");
+
+        // Reads of the holes still see zeros
+        let bytes = mmap.as_bytes::<Random>();
+        assert!(bytes.iter().step_by(4096).all(|&b| b == 0));
     }
 
     /// A file deleted and recreated at the same path is a different file, not a grown one:

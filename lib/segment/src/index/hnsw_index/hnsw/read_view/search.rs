@@ -64,10 +64,10 @@ where
         let filtered_points_reader = Some(&fallback_points as &FilteredPoints);
 
         let search_with_vectors = || -> OperationResult<Option<Vec<ScoredPointOffset>>> {
-            match algorithm {
-                SearchAlgorithm::Hnsw => (),
-                // ACORN is not implemented for graph with vectors yet (but possible)
-                SearchAlgorithm::Acorn => return Ok(None),
+            // Inline ACORN stops after two hops. Unfiltered searches need the regular
+            // traversal to cross consecutive deleted nodes or fall back to a scan.
+            if filter.is_none() && algorithm == SearchAlgorithm::Acorn {
+                return Ok(None);
             }
             if !self.graph.has_inline_vectors()
                 || !is_quantized_search(self.quantized_vectors, params)
@@ -100,7 +100,7 @@ where
             match self.graph.search(GraphSearchArgs {
                 top,
                 ef: std::cmp::max(ef, oversampled_top),
-                algorithm: SearchAlgorithm::Hnsw,
+                algorithm,
                 scorers: SearchScorers::WithVectors(GraphWithVectorsScorers {
                     links: &link_scorer_filtered,
                     links_bytes: &link_scorer_filtered_bytes,

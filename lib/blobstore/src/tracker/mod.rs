@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
 use common::generic_consts::{AccessPattern, Random};
-use common::mmap::{Advice, AdviceSetting, create_and_ensure_length};
+use common::mmap::{Advice, AdviceSetting};
 use common::universal_io::{
     CachedReadFs, OpenOptions, Populate, ReadRange, UniversalIoError, UniversalRead,
-    UniversalReadFs, UniversalWrite, UserData,
+    UniversalReadFs, UniversalWrite, UniversalWriteFs, UserData,
 };
 use smallvec::SmallVec;
 
@@ -555,18 +555,14 @@ where
 
     /// Create a new PageTracker at the given dir path
     /// The file is created with the default size if no size hint is given
-    pub fn new(
-        fs: &impl UniversalReadFs<File = S>,
-        dir: &Path,
-        size_hint: Option<usize>,
-    ) -> Result<Self> {
+    pub fn new(fs: &S::Fs, dir: &Path, size_hint: Option<usize>) -> Result<Self> {
         let path = Self::tracker_file_name(dir);
         let size = size_hint.unwrap_or(Self::DEFAULT_SIZE).next_power_of_two();
         assert!(
             size > std::mem::size_of::<TrackerHeader>(),
             "Size hint is too small"
         );
-        create_and_ensure_length(&path, size)?;
+        fs.create(&path, size)?;
         let storage = fs.open(
             &path,
             tracker_open_options(Populate::No, true),
@@ -603,7 +599,7 @@ where
     /// have torn during a flush. The file is then durably persisted and the journal removed.
     ///
     /// Must be called when opening, before anything else writes.
-    pub fn replay_journal(&mut self) -> Result<()> {
+    pub fn replay_journal(&mut self, fs: &S::Fs) -> Result<()> {
         let Some(journal) = self.journal.clone() else {
             return Ok(());
         };
@@ -616,7 +612,7 @@ where
             // shutdown doesn't rewrite the file
             let current = read_raw_slot::<Random, _>(&self.storage, point_offset)?;
             if current.unwrap_or_else(OptionalPointer::none) != slot {
-                self.persist_pointer(point_offset, slot.to_option())?;
+                self.persist_pointer(fs, point_offset, slot.to_option())?;
             }
             self.next_pointer_offset = self.next_pointer_offset.max(point_offset + 1);
         }
@@ -636,7 +632,11 @@ where
     ///
     /// Returns the old pointers that were overwritten, so that they can be freed in the bitmask.
     #[must_use = "The old pointers need to be freed in the bitmask"]
-    pub fn write_pending(&mut self, capture: &PendingCapture) -> Result<Vec<ValuePointer>> {
+    pub fn write_pending(
+        &mut self,
+        fs: &S::Fs,
+        capture: &PendingCapture,
+    ) -> Result<Vec<ValuePointer>> {
         let mut old_pointers = Vec::new();
 
         for (&point_offset, updates) in capture.updates() {
@@ -650,7 +650,7 @@ where
                 old_pointers.push(old_pointer);
             }
 
-            self.persist_pointer(point_offset, updates.current)?;
+            self.persist_pointer(fs, point_offset, updates.current)?;
 
             // Mark all old pointers for removal to free its blocks
             old_pointers.extend(&updates.to_free);
@@ -691,6 +691,7 @@ where
     /// The file is resized if necessary
     fn persist_pointer(
         &mut self,
+        fs: &S::Fs,
         point_offset: PointOffset,
         pointer: Option<ValuePointer>,
     ) -> Result<()> {
@@ -707,7 +708,7 @@ where
         if storage_len < end_offset {
             self.storage.flusher()()?;
             let new_size = end_offset.next_power_of_two();
-            create_and_ensure_length(&self.path, new_size)?;
+            fs.create(&self.path, new_size)?;
             self.storage.live_reload()?;
         }
 

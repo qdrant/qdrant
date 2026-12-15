@@ -518,6 +518,7 @@ fn new_toc() -> (TempDir, Arc<TableOfContent>) {
             async_scorer: None,
             io_uring: None,
             load_concurrency: LoadConcurrencyConfig::default(),
+            temp_segment_absorb_max_points: None,
         },
         hnsw_index: Default::default(),
         hnsw_global_config: Default::default(),

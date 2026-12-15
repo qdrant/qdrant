@@ -18,6 +18,8 @@ pub(super) mod updaters;
 mod optimizer_config_update_tests;
 #[cfg(test)]
 mod snapshot_tests;
+#[cfg(test)]
+mod tagged_from_tests;
 
 mod drop;
 pub mod indexed_only;
@@ -98,6 +100,7 @@ use crate::shards::shard_config::ShardConfig;
 use crate::update_handler::{OperationData, Optimizer, UpdateHandler, UpdateSignal};
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 use crate::wal_delta::RecoverableWal;
+use crate::wal_delta::tagged_from::TaggedFrom;
 
 /// If rendering WAL load progression in basic text form, report progression every 60 seconds.
 const WAL_LOAD_REPORT_EVERY: Duration = Duration::from_secs(60);
@@ -369,7 +372,12 @@ impl LocalShard {
             collection_config,
             shared_storage_config,
             payload_index_schema,
-            wal: RecoverableWal::new(locked_wal, clocks.newest_clocks, clocks.oldest_clocks),
+            wal: RecoverableWal::new(
+                locked_wal,
+                clocks.newest_clocks,
+                clocks.oldest_clocks,
+                clocks.tagged_from,
+            ),
             update_handler: Arc::new(Mutex::new(update_handler)),
             update_sender: ArcSwap::from_pointee(update_sender),
             update_tracker,
@@ -573,7 +581,8 @@ impl LocalShard {
 
         drop(collection_config_read); // release `shared_config` from borrow checker
 
-        let clocks = LocalShardClocks::load(shard_path)?;
+        // `load_from_wal` starts reading the WAL at its first index
+        let clocks = LocalShardClocks::load(shard_path, wal.first_index())?;
 
         // Always make sure we have any appendable segments, needed for update operations
         if !segment_holder.has_appendable_segment() {
@@ -600,7 +609,7 @@ impl LocalShard {
         // Version before the WAL is replayed: a shard without generations has a known history up to
         // its segments, and the WAL operations are its own updates
         let generations =
-            ShardGenerations::load_or_start(shard_path, segment_holder.max_segment_version());
+            ShardGenerations::load_or_create_at(shard_path, segment_holder.max_segment_version());
 
         let local_shard = LocalShard::new(
             collection_id.clone(),
@@ -777,7 +786,7 @@ impl LocalShard {
         // Finalize the holder, wiring up the segment manifest from the freshly populated set.
         let segment_holder = segment_holder.build(shard_path)?;
 
-        let generations = ShardGenerations::default();
+        let generations = ShardGenerations::new_at(0);
         generations.save(shard_path)?;
 
         let local_shard = LocalShard::new(
@@ -951,8 +960,9 @@ impl LocalShard {
                     self.path.display(),
                 ))
             })?;
-            if let Some(clock_tag) = update.clock_tag {
-                newest_clocks.advance_clock(clock_tag);
+            match update.clock_tag {
+                Some(clock_tag) => newest_clocks.advance_clock(clock_tag),
+                None => self.wal.tagged_from.lock().mark_untagged(op_num),
             }
 
             // A historical `CreateVectorName` makes its name valid for every operation that
@@ -1087,11 +1097,10 @@ impl LocalShard {
             // `last_wal_index` *exclusive*: it is one past the last entry (`first_index + len`).
             for entry in wal.read_range(to..last_wal_index) {
                 match entry {
-                    Ok((_op_num, update)) => {
-                        if let Some(clock_tag) = update.clock_tag {
-                            newest_clocks.advance_clock(clock_tag);
-                        }
-                    }
+                    Ok((op_num, update)) => match update.clock_tag {
+                        Some(clock_tag) => newest_clocks.advance_clock(clock_tag),
+                        None => self.wal.tagged_from.lock().mark_untagged(op_num),
+                    },
                     Err(err) => log::error!(
                         "Failed to read WAL tail entry during recovery of {}: {err}",
                         self.path.display(),
@@ -1478,6 +1487,12 @@ impl LocalShard {
         self.wal.recovery_point().await
     }
 
+    /// How many records a WAL delta scan can read backwards from the end of the current shard's
+    /// WAL, see [`RecoverableWal::tagged_records`]
+    pub async fn tagged_records(&self) -> u64 {
+        self.wal.tagged_records().await
+    }
+
     /// Take snapshot of newest clocks, if not snapshotted already
     ///
     /// Also immediately persists clocks to disk.
@@ -1667,29 +1682,38 @@ fn deduplicate_points_async(
 
 /// Convenience struct for combining clock maps belonging to a shard
 ///
-/// Holds a clock map for tracking the highest clocks and the cutoff clocks.
+/// Holds a clock map for tracking the highest clocks and the cutoff clocks, and the first WAL
+/// record from which every record has a clock tag.
 #[derive(Clone, Debug, Default)]
 pub struct LocalShardClocks {
     newest_clocks: Arc<Mutex<ClockMap>>,
     oldest_clocks: Arc<Mutex<ClockMap>>,
+    tagged_from: Arc<ParkingMutex<TaggedFrom>>,
 }
 
 impl LocalShardClocks {
-    fn new(newest_clocks: ClockMap, oldest_clocks: ClockMap) -> Self {
+    fn new(newest_clocks: ClockMap, oldest_clocks: ClockMap, tagged_from: TaggedFrom) -> Self {
         Self {
             newest_clocks: Arc::new(Mutex::new(newest_clocks)),
             oldest_clocks: Arc::new(Mutex::new(oldest_clocks)),
+            tagged_from: Arc::new(ParkingMutex::new(tagged_from)),
         }
     }
 
-    // Load clock maps from disk
-    pub fn load(shard_path: &Path) -> CollectionResult<Self> {
+    /// Load clock maps and [`TaggedFrom`] from disk
+    ///
+    /// `first_read_record` is the first WAL record the shard reads on load, see
+    /// [`TaggedFrom::load_or_new`].
+    pub fn load(shard_path: &Path, first_read_record: u64) -> CollectionResult<Self> {
         let newest_clocks = ClockMap::load_or_default(&Self::newest_clocks_path(shard_path))?;
         let oldest_clocks = ClockMap::load_or_default(&Self::oldest_clocks_path(shard_path))?;
-        Ok(Self::new(newest_clocks, oldest_clocks))
+        let tagged_from = TaggedFrom::load_or_new(&Self::wal_path(shard_path), first_read_record)?;
+        Ok(Self::new(newest_clocks, oldest_clocks, tagged_from))
     }
 
-    /// Persist clock maps to disk
+    /// Persist clock maps and [`TaggedFrom`] to disk
+    ///
+    /// Must run before acknowledging the WAL, see [`TaggedFrom`].
     pub fn store_if_changed(&self, shard_path: &Path) -> CollectionResult<()> {
         self.oldest_clocks
             .blocking_lock()
@@ -1698,6 +1722,10 @@ impl LocalShardClocks {
         self.newest_clocks
             .blocking_lock()
             .store_if_changed(&Self::newest_clocks_path(shard_path))?;
+
+        self.tagged_from
+            .lock()
+            .store_if_changed(&Self::wal_path(shard_path))?;
 
         Ok(())
     }
@@ -1750,6 +1778,11 @@ impl LocalShardClocks {
 
     fn oldest_clocks_path(shard_path: &Path) -> PathBuf {
         shard::files::oldest_clocks_path(shard_path)
+    }
+
+    /// [`TaggedFrom`] is persisted in the WAL directory, see there
+    fn wal_path(shard_path: &Path) -> PathBuf {
+        shard::files::wal_path(shard_path)
     }
 }
 

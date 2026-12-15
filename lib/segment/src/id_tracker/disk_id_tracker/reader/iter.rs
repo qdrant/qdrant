@@ -1,14 +1,17 @@
 //! Ordered (e2i-run streaming) and random-order iteration over the mapping.
 
+use std::borrow::Cow;
+
 use common::bitvec::{BitSlice, BitSliceExt as _};
+use common::generic_consts::Random;
 use common::types::PointOffsetType;
-use common::universal_io::UniversalRead;
+use common::universal_io::{ReadRange, UniversalRead};
 use itertools::Itertools as _;
 use rand::distr::{Distribution as _, Uniform};
 use uuid::Uuid;
 
 use super::DiskMappingReader;
-use crate::common::operation_error::OperationResult;
+use crate::id_tracker::disk_id_tracker::on_disk_format::{decode_num_entry, decode_uuid_entry};
 use crate::types::PointIdType;
 
 impl<S: UniversalRead> DiskMappingReader<S> {
@@ -59,14 +62,21 @@ enum Phase {
     Done,
 }
 
+/// Upper bound of `E2iIter::read_ahead`, in e2i blocks: about the bytes of one round of the object-store pipeline (`BLOB_PIPELINE_CAPACITY`).
+const MAX_READ_AHEAD_BLOCKS: u64 = 256;
+
 /// Lazy, block-streaming iterator over the e2i runs (numeric then UUID).
 pub struct E2iIter<'a, S: UniversalRead> {
     reader: &'a DiskMappingReader<S>,
     phase: Phase,
     /// Index within the current run.
     index: u64,
-    buffer: Vec<(u128, PointOffsetType)>,
-    buffer_block: Option<u64>,
+    /// Raw entries of the current run, from index `window_start`.
+    window: Cow<'a, [u8]>,
+    window_start: u64,
+    /// Blocks the next read takes, doubling up to [`MAX_READ_AHEAD_BLOCKS`].
+    /// A short scan reads what it uses, a long one takes few round trips.
+    read_ahead: u64,
 }
 
 impl<'a, S: UniversalRead> E2iIter<'a, S> {
@@ -92,31 +102,40 @@ impl<'a, S: UniversalRead> E2iIter<'a, S> {
             reader,
             phase,
             index,
-            buffer: Vec::new(),
-            buffer_block: None,
+            window: Cow::Borrowed(&[]),
+            window_start: 0,
+            read_ahead: 1,
         }
     }
 
-    /// Ensure `self.buffer` holds `block`, reading it if needed.
-    fn ensure_block(
+    /// Decode entry `self.index` of the current run and advance past it.
+    fn next_entry<const N: usize>(
         &mut self,
-        block: u64,
-        read: impl Fn(&DiskMappingReader<S>, u64) -> OperationResult<Vec<(u128, PointOffsetType)>>,
-    ) -> bool {
-        if self.buffer_block == Some(block) {
-            return true;
-        }
-        match read(self.reader, block) {
-            Ok(entries) => {
-                self.buffer = entries;
-                self.buffer_block = Some(block);
-                true
+        count: u64,
+        block_size: u32,
+        run_offset: u64,
+        decode: fn(&[u8; N]) -> (u128, PointOffsetType),
+    ) -> Option<(u128, PointOffsetType)> {
+        let size = N as u64;
+        let window_end = self.window_start + self.window.len() as u64 / size;
+        if !(self.window_start..window_end).contains(&self.index) {
+            let block_size = u64::from(block_size);
+            let start = self.index / block_size * block_size;
+            let end = (start + self.read_ahead * block_size).min(count);
+            let range = ReadRange::new(run_offset + start * size, (end - start) * size);
+            match self.reader.e2i.read::<_, u8>(range, Random) {
+                Ok(bytes) => self.window = bytes,
+                Err(err) => {
+                    log::error!("disk id tracker block read failed: {err}");
+                    return None;
+                }
             }
-            Err(err) => {
-                log::error!("disk id tracker block read failed: {err}");
-                false
-            }
+            self.window_start = start;
+            self.read_ahead = (self.read_ahead * 2).min(MAX_READ_AHEAD_BLOCKS);
         }
+        let entry = &self.window.as_chunks::<N>().0[(self.index - self.window_start) as usize];
+        self.index += 1;
+        Some(decode(entry))
     }
 }
 
@@ -124,38 +143,41 @@ impl<S: UniversalRead> Iterator for E2iIter<'_, S> {
     type Item = (PointIdType, PointOffsetType);
 
     fn next(&mut self) -> Option<Self::Item> {
+        let header = &self.reader.e2i_header;
         loop {
             match self.phase {
                 Phase::Num => {
-                    if self.index >= self.reader.e2i_header.num_count {
+                    if self.index >= header.num_count {
                         self.phase = Phase::Uuid;
                         self.index = 0;
-                        self.buffer_block = None;
+                        self.window = Cow::Borrowed(&[]);
                         continue;
                     }
-                    let bs = u64::from(self.reader.e2i_header.num_block_size);
-                    let block = self.index / bs;
-                    if !self.ensure_block(block, DiskMappingReader::read_num_block) {
+                    let Some((key, offset)) = self.next_entry(
+                        header.num_count,
+                        header.num_block_size,
+                        header.num_run_offset,
+                        decode_num_entry,
+                    ) else {
                         self.phase = Phase::Done;
                         return None;
-                    }
-                    let (key, offset) = self.buffer[(self.index - block * bs) as usize];
-                    self.index += 1;
+                    };
                     return Some((PointIdType::NumId(key as u64), offset));
                 }
                 Phase::Uuid => {
-                    if self.index >= self.reader.e2i_header.uuid_count {
+                    if self.index >= header.uuid_count {
                         self.phase = Phase::Done;
                         return None;
                     }
-                    let bs = u64::from(self.reader.e2i_header.uuid_block_size);
-                    let block = self.index / bs;
-                    if !self.ensure_block(block, DiskMappingReader::read_uuid_block) {
+                    let Some((key, offset)) = self.next_entry(
+                        header.uuid_count,
+                        header.uuid_block_size,
+                        header.uuid_run_offset,
+                        decode_uuid_entry,
+                    ) else {
                         self.phase = Phase::Done;
                         return None;
-                    }
-                    let (key, offset) = self.buffer[(self.index - block * bs) as usize];
-                    self.index += 1;
+                    };
                     return Some((PointIdType::Uuid(Uuid::from_u128(key)), offset));
                 }
                 Phase::Done => return None,
