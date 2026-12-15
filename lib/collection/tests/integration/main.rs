@@ -4,6 +4,7 @@ mod common;
 mod consensus_idempotency_test;
 mod continuous_snapshot_test;
 mod create_shard_key_test;
+mod delete_named_vector_deferred_points_test;
 mod distance_matrix_test;
 mod grouping_test;
 mod lookup_test;
