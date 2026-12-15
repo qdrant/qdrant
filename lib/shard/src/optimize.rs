@@ -140,6 +140,23 @@ pub fn unwrap_proxy(
     Ok(())
 }
 
+/// Limits for releasing the temp segment of a failed optimization, see [`unwrap_proxy`].
+///
+/// Only a cancelled optimization moves the points of its temp segment. After any other error, a
+/// full disk in particular, writing them into another segment is likely to fail too, and a failed
+/// write leaves that segment in an error state that blocks its later updates. An empty temp
+/// segment is still removed.
+fn absorb_limits_after(
+    err: &OperationError,
+    absorb_limits: TmpSegmentAbsorbLimits,
+) -> TmpSegmentAbsorbLimits {
+    if let OperationError::Cancelled { .. } = err {
+        absorb_limits
+    } else {
+        TmpSegmentAbsorbLimits::DISABLED
+    }
+}
+
 /// Remove a partially-built optimized segment left on disk when optimization is cancelled.
 ///
 /// `SegmentBuilder::build` already renamed the new segment into `segments_path`, and dropping the
@@ -875,7 +892,7 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
                 &segment_holder,
                 &proxy_ids,
                 cow_segment_id_opt,
-                absorb_limits,
+                absorb_limits_after(&err, absorb_limits),
             )?;
             return Err(err);
         }
@@ -909,7 +926,7 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
                 &segment_holder,
                 &proxy_ids,
                 cow_segment_id_opt,
-                absorb_limits,
+                absorb_limits_after(&err, absorb_limits),
             )?;
             return Err(err);
         }
@@ -1319,6 +1336,26 @@ mod tests {
                 .collect();
             assert_eq!(copies, [(expected_segment_id, point_id)]);
         }
+    }
+
+    /// Only a cancelled optimization moves the points of its temp segment. After any other
+    /// error, moving them is disabled.
+    #[test]
+    fn absorb_limits_after_failure_only_for_cancellation() {
+        let absorb_limits = TmpSegmentAbsorbLimits {
+            max_points: 512,
+            indexing_threshold_kb: 1024,
+        };
+
+        let cancelled =
+            absorb_limits_after(&OperationError::cancelled("schema changed"), absorb_limits);
+        let failed = absorb_limits_after(
+            &OperationError::service_error("no space left on device"),
+            absorb_limits,
+        );
+
+        assert_eq!(cancelled.max_points, 512);
+        assert_eq!(failed.max_points, 0);
     }
 
     /// The optimizer propagates in two passes: `optimize_segment_propagate_changes` applies a
