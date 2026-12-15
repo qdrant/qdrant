@@ -13,7 +13,7 @@ use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
 use segment::types::{SegmentConfig, SeqNumberType, SnapshotFormat};
 use shard::files::{APPLIED_SEQ_FILE, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
-use shard::generations::snapshot::SnapshotGenerations;
+use shard::generations::SnapshotGenerations;
 use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
@@ -185,7 +185,7 @@ impl LocalShard {
 
                 // The generations are judged against the snapshotted segments, so that the
                 // recovered shard's new generation starts where its data does
-                let snapshot_generations = SnapshotGenerations::new(&generations, snapshot_version);
+                let snapshot_generations = SnapshotGenerations::new(snapshot_version, &generations);
                 let snapshot_generations_json =
                     serde_json::to_vec(&snapshot_generations).map_err(|err| {
                         CollectionError::service_error(format!(

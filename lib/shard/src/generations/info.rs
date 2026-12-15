@@ -8,7 +8,7 @@ use super::{Generation, ShardGenerations};
 
 /// Generations of a shard, with the version they were judged against. Both are needed to tell how
 /// much history two replicas share.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct ShardGenerationsInfo {
     /// Highest segment version of the shard
     pub version: SeqNumberType,
@@ -19,8 +19,8 @@ pub struct ShardGenerationsInfo {
 }
 
 impl ShardGenerationsInfo {
-    /// Info of a shard with `generations`, at `version`.
-    pub fn new(generations: &ShardGenerations, version: SeqNumberType) -> Self {
+    /// Info of a shard at `version` with `generations`.
+    pub fn new(version: SeqNumberType, generations: &ShardGenerations) -> Self {
         Self {
             version,
             generations: generations.visible(version),
