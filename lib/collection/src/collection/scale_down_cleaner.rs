@@ -61,6 +61,14 @@ impl MarkerCleanup {
         }
     }
 
+    #[cfg(feature = "testing")]
+    fn is_running(&self) -> bool {
+        match *self.pass.lock() {
+            PassState::Idle => false,
+            PassState::Running | PassState::RunAgain => true,
+        }
+    }
+
     /// Whether the pass that just finished must run again
     fn finish_pass(&self) -> bool {
         let mut pass = self.pass.lock();
@@ -158,6 +166,12 @@ impl Collection {
     /// [`Self::enable_marker_cleanup`].
     pub fn trigger_marker_cleanup(&self) {
         self.marker_cleanup_trigger().trigger();
+    }
+
+    /// Whether a marker cleanup pass is running or about to run
+    #[cfg(feature = "testing")]
+    pub fn is_marker_cleanup_running(&self) -> bool {
+        self.marker_cleanup.0.is_running()
     }
 
     pub(super) fn marker_cleanup_trigger(&self) -> MarkerCleanupTrigger {

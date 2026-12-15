@@ -67,7 +67,7 @@ async fn test_abort_resharding_down_cleans_transfer_source(#[case] forward: bool
 
     // The cleanup skips a proxied shard
     collection.enable_marker_cleanup();
-    tokio::time::sleep(NOTHING_RUNS).await;
+    wait_pass_end(&collection).await;
     assert_eq!(count(&collection, RECEIVER).await, POINTS);
 
     if forward {
@@ -239,7 +239,7 @@ async fn test_abort_resharding_down_cleanup_request_cleans_marked_shard() {
         .await
         .unwrap();
     collection.enable_marker_cleanup();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    wait_pass_end(&collection).await;
     replica_set(&collection, RECEIVER)
         .await
         .set_replica_state(0, ReplicaState::Active)
@@ -520,6 +520,18 @@ async fn count(collection: &Collection, shard_id: ShardId) -> usize {
         .unwrap()
         .unwrap()
         .count
+}
+
+/// Waits until the marker cleanup pass ended, with a timeout
+async fn wait_pass_end(collection: &Collection) {
+    let deadline = tokio::time::Instant::now() + QUICK;
+    while collection.is_marker_cleanup_running() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the cleanup pass must end",
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn is_marked(collection: &Collection, shard_id: ShardId) -> bool {
