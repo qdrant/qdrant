@@ -79,6 +79,9 @@ impl Collection {
     ///   multiplied a second time.
     /// - Only the final aggregation on the entry node truncates back to the
     ///   user-facing `response_limit = L`.
+    /// - Exact requests are not oversampled: every shard returns all the values
+    ///   it counted (remote peers do not truncate them), so the summed counts
+    ///   and the final top `L` are exact.
     pub async fn facet(
         &self,
         mut request: FacetParams,

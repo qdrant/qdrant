@@ -38,7 +38,14 @@ impl TableOfContent {
     ) -> StorageResult<FacetResponse> {
         let collection = self.get_collection_unchecked(collection_name).await?;
 
-        let peer_limit = request.limit;
+        // An exact request needs every value this peer counted: the coordinator sums the shards'
+        // counts, and a value outside this peer's top `limit` can still be in the collection's
+        // top `limit`. Approximate requests arrive already oversampled by the coordinator.
+        let peer_limit = if request.exact {
+            usize::MAX
+        } else {
+            request.limit
+        };
 
         let res = collection
             .facet_internal(
