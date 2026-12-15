@@ -489,3 +489,98 @@ def test_upload_snapshot_with_config_directory_is_rejected_without_path_leak(col
     _assert_snapshot_upload_rejected_without_path_leak(
         collection_name, buf.getvalue(), 'config-dir.snapshot'
     )
+
+
+def _empty_tar():
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w'):
+        pass
+    return buf.getvalue()
+
+
+def _upload_snapshot(collection_name, snapshot_bytes, filename, priority=None):
+    params = {'wait': 'true'}
+    if priority is not None:
+        params['priority'] = priority
+    return requests.post(
+        f"{QDRANT_HOST}/collections/{collection_name}/snapshots/upload",
+        params=params,
+        files={'snapshot': (filename, snapshot_bytes, 'application/octet-stream')},
+        headers=qdrant_host_headers(),
+    )
+
+
+def _list_snapshots(collection_name):
+    response = request_with_validation(
+        api='/collections/{collection_name}/snapshots',
+        method="GET",
+        path_params={'collection_name': collection_name},
+    )
+    assert response.ok
+    return {snapshot['name']: snapshot.get('checksum') for snapshot in response.json()['result']}
+
+
+def _create_snapshot(collection_name):
+    response = request_with_validation(
+        api='/collections/{collection_name}/snapshots',
+        method="POST",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+    )
+    assert response.ok
+    return response.json()['result']['name']
+
+
+def _download_snapshot(collection_name, snapshot_name):
+    response = request_with_validation(
+        api='/collections/{collection_name}/snapshots/{snapshot_name}',
+        method="GET",
+        path_params={'collection_name': collection_name, 'snapshot_name': snapshot_name},
+    )
+    assert response.ok
+    return response.content
+
+
+def test_failed_snapshot_upload_is_not_stored(collection_name):
+    snapshot_name = _create_snapshot(collection_name)
+    snapshots = _list_snapshots(collection_name)
+
+    # Neither under a new name, nor under the name of an existing snapshot
+    for filename in ['failed-upload.snapshot', snapshot_name]:
+        response = _upload_snapshot(collection_name, _empty_tar(), filename)
+        assert response.status_code == 400
+
+    # The existing snapshot is still there and unchanged
+    assert _list_snapshots(collection_name) == snapshots
+    snapshot = _download_snapshot(collection_name, snapshot_name)
+    assert hashlib.sha256(snapshot).hexdigest() == snapshots[snapshot_name]
+
+
+def test_failed_snapshot_upload_to_missing_collection_is_not_stored(collection_name):
+    missing_collection_name = f"{collection_name}_missing"
+
+    response = _upload_snapshot(missing_collection_name, _empty_tar(), 'failed-upload.snapshot')
+    assert response.status_code == 400
+
+    # A collection created later under that name does not get the failed upload
+    basic_collection_setup(collection_name=missing_collection_name)
+    try:
+        assert _list_snapshots(missing_collection_name) == {}
+    finally:
+        drop_collection(collection_name=missing_collection_name)
+
+
+def test_snapshot_upload_is_stored(collection_name):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+
+    response = _upload_snapshot(collection_name, snapshot, 'uploaded.snapshot', priority='snapshot')
+    assert response.ok
+
+    # A successful upload is kept as a snapshot of the collection
+    snapshots = _list_snapshots(collection_name)
+    assert 'uploaded.snapshot' in snapshots
+    uploaded = _download_snapshot(collection_name, 'uploaded.snapshot')
+    assert uploaded == snapshot
