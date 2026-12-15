@@ -2,10 +2,12 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use rand::RngExt as _;
 
 use super::config::{DiskCacheConfig, MirrorMode};
 use super::file::{DiskCache, KeptMirror, State};
+use super::meta::MirrorMeta;
 use super::pipeline::REMOTE_READ_ALIGNMENT;
 use super::{DiskCacheRemote, meta, missing_fetch};
 use crate::generic_consts::Sequential;
@@ -139,46 +141,53 @@ impl<R: UniversalRead> DiskCacheFs<R> {
         extra: &DiskCacheFsOpenExtra<E>,
         options: OpenOptions,
     ) -> UioResult<PreparedMirror> {
-        let stable_path = self.config.local_path_for(path)?;
-        let claim = match self.config.mirror_mode() {
-            MirrorMode::PerOpen => None,
-            // A second live instance falls back to its own mirror.
-            MirrorMode::Persistent => self.config.claim(stable_path.clone()),
+        let base = self.config.local_path_for(path)?;
+        let fresh = |kept| PreparedMirror {
+            local_path: unique_local_path(&base),
+            kept,
+            reused: None,
         };
-        let Some(claim) = claim else {
-            return Ok(PreparedMirror {
-                local_path: unique_local_path(stable_path),
-                kept: None,
-                reused: None,
-            });
-        };
+        match self.config.mirror_mode() {
+            MirrorMode::PerOpen => return Ok(fresh(None)),
+            MirrorMode::Persistent => {}
+        }
+        let kept = Some(KeptMirror::new(base.clone(), extra.known_etag.clone()));
 
-        let meta = match meta::take(&stable_path) {
-            Ok(meta) => meta,
+        // A second live instance finds no meta, since the first one has not
+        // dropped yet, and gets a fresh mirror like any other open.
+        let meta = match meta::take(&base) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(fresh(kept)),
             Err(err) => {
-                log::warn!(
-                    "Cannot invalidate the meta of {}: {err}",
-                    stable_path.display()
-                );
-                return Ok(PreparedMirror {
-                    local_path: unique_local_path(stable_path),
-                    kept: None,
-                    reused: None,
-                });
+                log::warn!("Cannot take the meta of {}: {err}", base.display());
+                return Ok(fresh(kept));
             }
         };
-        let reused = match (meta, extra.known_len, &extra.known_etag) {
-            (Some(meta), Some(len), Some(etag)) if meta.len == len && meta.etag == *etag => {
-                LocalState::reuse(&stable_path, len, meta.fetched, options)?
-            }
-            (Some(_) | None, Some(_) | None, Some(_) | None) => None,
-        };
+        let MirrorMeta {
+            mirror,
+            etag: meta_etag,
+            len: meta_len,
+            fetched,
+        } = meta;
 
-        Ok(PreparedMirror {
-            local_path: stable_path,
-            kept: Some(KeptMirror::new(claim, extra.known_etag.clone())),
-            reused,
-        })
+        let reused = match (extra.known_len, &extra.known_etag) {
+            (Some(len), Some(etag)) if meta_len == len && meta_etag == *etag => {
+                LocalState::reuse(&mirror, len, fetched, options)?
+            }
+            (Some(_) | None, Some(_) | None) => None,
+        };
+        match reused {
+            Some(reused) => Ok(PreparedMirror {
+                local_path: mirror,
+                kept,
+                reused: Some(reused),
+            }),
+            None => {
+                // The taken meta made this open the owner of a mirror it cannot use.
+                let _ = fs_err::remove_file(&mirror);
+                Ok(fresh(kept))
+            }
+        }
     }
 }
 
@@ -219,20 +228,41 @@ fn prefill_missing<R: DiskCacheRemote>(
 // appending to files — go straight to the backing storage, whose handle the
 // caller holds anyway to build this one.
 
-/// Make the mirror path unique per open, so concurrently-alive [`DiskCache`]
-/// instances for the same remote path never share (and truncate) each other's
-/// local mirror. This lets callers refresh a file by opening a fresh handle
-/// while the old one is still alive.
+/// Length of the random name [`unique_local_path`] appends to a mirror base.
+const MIRROR_SUFFIX_LEN: usize = 8;
+const MIRROR_SUFFIX_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+
+/// A random mirror name, unique across opens and across process restarts, so a
+/// fresh mirror never truncates one a meta still names.
+pub(super) fn random_suffix() -> String {
+    let mut rng = rand::rng();
+    (0..MIRROR_SUFFIX_LEN)
+        .map(|_| char::from(MIRROR_SUFFIX_CHARS[rng.random_range(0..MIRROR_SUFFIX_CHARS.len())]))
+        .collect()
+}
+
+/// Whether `suffix` is a name [`random_suffix`] could have made.
+pub(super) fn is_random_suffix(suffix: &str) -> bool {
+    suffix.len() == MIRROR_SUFFIX_LEN && suffix.bytes().all(|b| MIRROR_SUFFIX_CHARS.contains(&b))
+}
+
+/// Make the mirror path unique per open, `<base>.<random>`, so
+/// concurrently-alive [`DiskCache`] instances for the same remote path never
+/// share (and truncate) each other's local mirror. This lets callers refresh a
+/// file by opening a fresh handle while the old one is still alive.
 ///
-/// The name carries no state across opens: a mirror is truncated when its
-/// [`LocalState`] materializes and removed when its `DiskCache` is dropped.
-pub(super) fn unique_local_path(mut path: PathBuf) -> PathBuf {
-    static NEXT_MIRROR_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
-    // Process id disambiguates processes sharing a local cache dir.
-    path.as_mut_os_string()
-        .push(format!(".{:x}-{id:x}", std::process::id()));
-    path
+/// A mirror is truncated when its [`LocalState`] materializes, and removed when
+/// its `DiskCache` is dropped unless a [`MirrorMode::Persistent`] meta names it.
+pub(super) fn unique_local_path(base: &Path) -> PathBuf {
+    loop {
+        let mut path = base.to_path_buf();
+        path.as_mut_os_string()
+            .push(format!(".{}", random_suffix()));
+        // Best effort: a name is only taken for real once its mirror materializes.
+        if !fs_err::exists(&path).unwrap_or(false) {
+            return path;
+        }
+    }
 }
 
 impl<R> UniversalReadFs for DiskCacheFs<R>

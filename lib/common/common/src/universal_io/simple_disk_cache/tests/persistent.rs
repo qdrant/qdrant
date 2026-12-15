@@ -18,10 +18,13 @@ impl Scenario {
         scn.config = Arc::new(
             DiskCacheConfig::new(remote_dir, local_dir)
                 .unwrap()
-                .with_mirror_mode(MirrorMode::Persistent)
-                .unwrap(),
+                .with_mirror_mode(MirrorMode::Persistent),
         );
         scn
+    }
+
+    fn meta_path(&self) -> PathBuf {
+        meta::meta_path(&self.local_path_base())
     }
 
     fn open_kept(&self, populate: Populate, etag: &str, path: OpenPath) -> DiskCache<MmapFile> {
@@ -68,11 +71,14 @@ fn kept_mirror_serves_its_blocks_after_reopen() {
 
             let first = scn.open_kept(populate, "v1", path);
             assert_eq!(read_block(&first, 0), original_block);
+            let first_path = first.local_path.clone();
             drop(first);
+            assert!(first_path.exists());
 
             scn.rewrite_remote();
             let second = scn.open_kept(populate, "v1", path);
-            assert_eq!(second.local_path, scn.local_path_base());
+            assert_eq!(second.local_path, first_path);
+            assert!(!scn.meta_path().exists());
             assert_eq!(read_block(&second, 0), original_block);
         }
     }
@@ -86,10 +92,13 @@ fn kept_mirror_is_dropped_when_the_etag_differs() {
 
         let first = scn.open_kept(Populate::No, "v1", path);
         read_block(&first, 0);
+        let first_path = first.local_path.clone();
         drop(first);
 
         scn.rewrite_remote();
         let second = scn.open_kept(Populate::No, "v2", path);
+        assert!(!first_path.exists(), "the mismatched mirror is deleted");
+        assert_ne!(second.local_path, first_path);
         assert_eq!(read_block(&second, 0), scn.data[..BLOCK_SIZE]);
     }
 }
@@ -113,35 +122,37 @@ fn partial_prefill_completes_a_kept_mirror() {
     }
 }
 
-/// A live-reload opens a fresh handle while the old one still serves.
+/// An upgrade opens a fresh handle while the old one still serves. The old one
+/// drops first, and the new one, which fetched more, keeps its mirror.
 #[test]
-fn second_live_instance_gets_its_own_mirror() {
+fn the_instance_that_drops_last_keeps_its_mirror() {
     let _scope = ambient::test_guard();
     let scn = Scenario::persistent(BLOCK_SIZE * 2);
-    let stable = scn.local_path_base();
 
-    let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
-    read_block(&first, 0);
-    let second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
-    assert_eq!(first.local_path, stable);
-    assert_ne!(second.local_path, stable);
+    let old = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&old, 0);
+    let new = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    assert_ne!(old.local_path, new.local_path);
+    read_block(&new, 0);
+    read_block(&new, 1);
 
-    let second_path = second.local_path.clone();
-    read_block(&second, 0);
-    drop(second);
-    assert!(!second_path.exists());
-    assert_eq!(read_block(&first, 1), scn.data[BLOCK_SIZE..]);
+    let (old_path, new_path) = (old.local_path.clone(), new.local_path.clone());
+    drop(old);
+    assert!(old_path.exists());
+    assert!(scn.meta_path().exists());
 
-    drop(first);
+    drop(new);
+    assert!(!old_path.exists(), "the later drop takes the earlier meta");
+    assert!(new_path.exists());
     let third = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
-    assert_eq!(third.local_path, stable);
+    assert_eq!(third.local_path, new_path);
 }
 
+/// Two persistent configs on one `local_dir` never share a mirror.
 #[test]
 fn second_persistent_config_on_the_dir_keeps_its_own_mirrors() {
     let _scope = ambient::test_guard();
     let mut scn = Scenario::persistent(BLOCK_SIZE * 2);
-    let stable = scn.local_path_base();
 
     let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     read_block(&first, 0);
@@ -151,29 +162,28 @@ fn second_persistent_config_on_the_dir_keeps_its_own_mirrors() {
     scn.config = Arc::new(
         DiskCacheConfig::new(remote_dir, local_dir)
             .unwrap()
-            .with_mirror_mode(MirrorMode::Persistent)
-            .unwrap(),
+            .with_mirror_mode(MirrorMode::Persistent),
     );
     let second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     read_block(&second, 0);
 
     assert_eq!(read_block(&first, 0), scn.data[..BLOCK_SIZE]);
-    assert_ne!(second.local_path, stable);
+    assert_ne!(second.local_path, first.local_path);
 }
 
 #[test]
 fn mirror_is_removed_when_the_etag_moved_while_open() {
     let _scope = ambient::test_guard();
     let scn = Scenario::persistent(BLOCK_SIZE * 2);
-    let stable = scn.local_path_base();
 
     let cache = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     read_block(&cache, 0);
     cache.set_etag(Some("v2".to_string()));
+    let path = cache.local_path.clone();
     drop(cache);
 
-    assert!(!stable.exists());
-    assert!(!meta::meta_path(&stable).exists());
+    assert!(!path.exists());
+    assert!(!scn.meta_path().exists());
 }
 
 #[test]
@@ -203,34 +213,42 @@ fn whole_prefill_keeps_the_blocks_of_a_partial_mirror() {
 }
 
 #[test]
-fn an_unreadable_meta_leaves_the_stable_mirror_alone() {
+fn an_undecodable_meta_gives_a_fresh_mirror() {
     let _scope = ambient::test_guard();
-    let scn = Scenario::persistent(BLOCK_SIZE * 2);
-    let stable = scn.local_path_base();
+    let mut scn = Scenario::persistent(BLOCK_SIZE * 2);
 
     let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
     read_block(&first, 0);
+    let first_path = first.local_path.clone();
     drop(first);
-    let meta_path = meta::meta_path(&stable);
-    fs::remove_file(&meta_path).unwrap();
-    fs::create_dir(&meta_path).unwrap();
+    fs::write(scn.meta_path(), b"not a meta").unwrap();
 
+    scn.rewrite_remote();
     let second = scn.open_kept(Populate::Blocking, "v1", OpenPath::Sync);
-    assert_ne!(second.local_path, stable);
-    assert_eq!(
-        fs::read(&stable).unwrap()[..BLOCK_SIZE],
-        scn.data[..BLOCK_SIZE]
-    );
+    assert_ne!(second.local_path, first_path);
+    assert!(!scn.meta_path().exists());
+    assert_eq!(read_block(&second, 0), scn.data[..BLOCK_SIZE]);
 }
 
+/// Mirror names are random, so a restarted process cannot regenerate the name
+/// of a mirror a meta still names.
 #[test]
-fn selecting_persistent_again_keeps_the_dir_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = DiskCacheConfig::new(dir.path().to_path_buf(), dir.path().to_path_buf())
+fn mirror_names_are_random_suffixes_of_the_base() {
+    let _scope = ambient::test_guard();
+    let scn = Scenario::persistent(BLOCK_SIZE);
+    let base = scn.local_path_base();
+    let base_name = base.file_name().unwrap().to_str().unwrap();
+
+    let cache = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    let name = cache.local_path.file_name().unwrap().to_str().unwrap();
+    let suffix = name
+        .strip_prefix(base_name)
         .unwrap()
-        .with_mirror_mode(MirrorMode::Persistent)
-        .unwrap()
-        .with_mirror_mode(MirrorMode::Persistent)
+        .strip_prefix('.')
         .unwrap();
-    assert_eq!(config.mirror_mode(), MirrorMode::Persistent);
+    assert!(
+        crate::universal_io::simple_disk_cache::fs::is_random_suffix(suffix),
+        "{name}"
+    );
+    assert_eq!(cache.local_path.parent(), base.parent());
 }
