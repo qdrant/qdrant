@@ -78,6 +78,53 @@ impl LocalState {
         })
     }
 
+    /// Reopen a mirror a previous instance left behind, trusting `fetched` for
+    /// its blocks. `None` if the file is gone or not `len` bytes long.
+    pub(super) fn reuse(
+        local_path: impl AsRef<Path>,
+        len: u64,
+        fetched: RoaringBitmap,
+        options: OpenOptions,
+    ) -> UioResult<Option<Self>> {
+        let OpenOptions {
+            writeable: _,
+            need_sequential,
+            populate: _,
+            advice,
+        } = options;
+
+        match fs::metadata(local_path.as_ref()) {
+            Ok(metadata) if metadata.len() == len => {}
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+
+        let mmap = MmapFs.open(
+            local_path.as_ref(),
+            OpenOptions {
+                writeable: true,
+                need_sequential,
+                populate: Populate::No,
+                advice,
+            },
+            (),
+        )?;
+
+        let total_blocks = len.div_ceil(BLOCK_SIZE as u64);
+        let fully_populated = fetched.len() == total_blocks;
+        Ok(Some(LocalState {
+            mmap: UnsafeCell::new(mmap),
+            fetched: Mutex::new(fetched),
+            fully_populated: AtomicBool::new(fully_populated),
+            placeholders: Arc::new(PlaceholderRegistry::new()),
+        }))
+    }
+
+    pub(super) fn fetched_blocks(&self) -> RoaringBitmap {
+        self.fetched.lock().clone()
+    }
+
     pub(super) fn resize(&mut self, local_path: impl AsRef<Path>, new_len: u64) -> UioResult<()> {
         let mmap = self.mmap.get_mut();
         let current_len = mmap.len::<u8>()?;
@@ -122,6 +169,26 @@ impl LocalState {
         self.mmap.get_mut().write(offset, bytes)
     }
 
+    pub(super) fn write_unfetched_at(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
+        let fetched = self.fetched.get_mut();
+        write_unfetched(self.mmap.get_mut(), fetched, offset, bytes)
+    }
+
+    pub(super) fn first_unfetched_byte(&self) -> Option<u64> {
+        let len = self
+            .mmap()
+            .len::<u8>()
+            .expect("MmapFile::len is infallible");
+        let fetched = self.fetched.lock();
+        let first = fetched
+            .iter()
+            .zip(0u32..)
+            .find_map(|(block, index)| (block != index).then_some(index))
+            .unwrap_or(fetched.len() as u32);
+        let offset = u64::from(first) * BLOCK_SIZE as u64;
+        (offset < len).then_some(offset)
+    }
+
     /// Mark every block as fetched, once the whole file was written to the mirror.
     pub(super) fn mark_fully_fetched(&self) {
         let len = self
@@ -163,19 +230,14 @@ impl LocalState {
         Ok(bytes)
     }
 
-    /// # Safety
-    /// `DiskCache` is only used for append-only remotes with an immutable
-    /// prefix, so every fetch of `blocks_range` yields the same bytes the
-    /// mirror already holds for it. Since `blocks_range` can include
-    /// already-fetched data, it is possible that some sections get
-    /// overwritten; however, it is the same data, so it is fine.
+    /// Write the blocks of `blocks_range` not fetched yet and mark the whole range fetched.
     ///
-    /// Assumes the bytes slice covers the entirety of `blocks_range`.
+    /// # Safety
+    /// `bytes` must be the remote content of `blocks_range`, clamped to EOF. The
+    /// blocks already fetched are left as they are, so readers of them are never raced.
     pub(super) unsafe fn write_mmap_bytes(&self, bytes: &[u8], blocks_range: Range<u32>) {
-        // SAFETY:
-        // 1. The remote's existing bytes are immutable, so worst case, same
-        //    data is overwritten.
-        // 2. The `fetched` bitmap should track which blocks are already present.
+        // SAFETY: only unfetched blocks are written, under the `fetched` lock, and no
+        // reader touches a block before it is marked fetched.
         let mmap = unsafe { self.mmap.get().as_mut_unchecked() };
         if self.fully_populated.load(Ordering::Acquire) {
             return;
@@ -197,8 +259,7 @@ impl LocalState {
             max_len.min((blocks_range.len() * BLOCK_SIZE) as u64)
         );
 
-        mmap.write(byte_offset, bytes)
-            .expect("MmapFile::write is infallible");
+        write_unfetched(mmap, &fetched, byte_offset, bytes).expect("MmapFile::write is infallible");
 
         fetched.insert_range(blocks_range);
 
@@ -211,4 +272,26 @@ impl LocalState {
             self.fully_populated.store(true, Ordering::Release);
         }
     }
+}
+
+fn write_unfetched(
+    mmap: &mut MmapFile,
+    fetched: &RoaringBitmap,
+    offset: u64,
+    bytes: &[u8],
+) -> UioResult<()> {
+    let block_size = BLOCK_SIZE as u64;
+    let end = offset + bytes.len() as u64;
+    let mut pos = offset;
+    while pos < end {
+        let block = pos / block_size;
+        let next = ((block + 1) * block_size).min(end);
+        let index = u32::try_from(block).expect("file too large for block cache (>70 TiB)");
+        if !fetched.contains(index) {
+            let slice = (pos - offset) as usize..(next - offset) as usize;
+            mmap.write(pos, &bytes[slice])?;
+        }
+        pos = next;
+    }
+    Ok(())
 }

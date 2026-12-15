@@ -1,12 +1,15 @@
 use std::fmt::Debug;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::config::DiskCacheConfig;
-use super::file::{DiskCache, State};
+use rand::RngExt as _;
+
+use super::config::{DiskCacheConfig, MirrorMode};
+use super::file::{DiskCache, KeptMirror, State};
+use super::meta::MirrorMeta;
 use super::pipeline::REMOTE_READ_ALIGNMENT;
-use super::{DiskCacheRemote, block_aligned_fetch};
+use super::{DiskCacheRemote, meta, missing_fetch};
 use crate::generic_consts::Sequential;
 use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
@@ -122,26 +125,144 @@ impl<R: UniversalRead> DiskCacheFs<R> {
     }
 }
 
+/// Where an open mirrors its file, and what a previous instance left there.
+pub(super) struct PreparedMirror {
+    pub local_path: PathBuf,
+    pub kept: Option<KeptMirror>,
+    /// The blocks of a [`MirrorMode::Persistent`] mirror whose meta matches the
+    /// remote's etag and length.
+    pub reused: Option<LocalState>,
+}
+
+impl<R: UniversalRead> DiskCacheFs<R> {
+    pub(super) fn prepare_mirror<E: OpenExtra>(
+        &self,
+        path: &Path,
+        extra: &DiskCacheFsOpenExtra<E>,
+        options: OpenOptions,
+    ) -> UioResult<PreparedMirror> {
+        let base = self.config.local_path_for(path)?;
+        let fresh = |kept| PreparedMirror {
+            local_path: unique_local_path(&base),
+            kept,
+            reused: None,
+        };
+        match self.config.mirror_mode() {
+            MirrorMode::PerOpen => return Ok(fresh(None)),
+            MirrorMode::Persistent => {}
+        }
+        let kept = Some(KeptMirror::new(base.clone(), extra.known_etag.clone()));
+
+        // A second live instance finds no meta, since the first one has not
+        // dropped yet, and gets a fresh mirror like any other open.
+        let meta = match meta::take(&base) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(fresh(kept)),
+            Err(err) => {
+                log::warn!("Cannot take the meta of {}: {err}", base.display());
+                return Ok(fresh(kept));
+            }
+        };
+        let MirrorMeta {
+            mirror,
+            etag: meta_etag,
+            len: meta_len,
+            fetched,
+        } = meta;
+
+        let reused = match (extra.known_len, &extra.known_etag) {
+            (Some(len), Some(etag)) if meta_len == len && meta_etag == *etag => {
+                LocalState::reuse(&mirror, len, fetched, options)?
+            }
+            (Some(_) | None, Some(_) | None) => None,
+        };
+        match reused {
+            Some(reused) => Ok(PreparedMirror {
+                local_path: mirror,
+                kept,
+                reused: Some(reused),
+            }),
+            None => {
+                // The taken meta made this open the owner of a mirror it cannot use.
+                let _ = fs_err::remove_file(&mirror);
+                Ok(fresh(kept))
+            }
+        }
+    }
+}
+
+/// Schedule the blocks of `byte_range` that `reused` lacks; a fresh mirror lacks them all.
+fn prefill_missing<R: DiskCacheRemote>(
+    remote: R,
+    reused: Option<LocalState>,
+    byte_range: Range<u64>,
+    file_len: u64,
+    local_path: &Path,
+    options: OpenOptions,
+) -> UioResult<State<R>> {
+    match (missing_fetch(reused.as_ref(), byte_range, file_len), reused) {
+        (Some((blocks_range, byte_range)), local) => {
+            let mut pipeline = OwnedPipeline::new(remote)?;
+
+            // FIXME: check `can_schedule` in a loop first
+            pipeline.schedule::<Sequential>(blocks_range, byte_range, REMOTE_READ_ALIGNMENT)?;
+
+            Ok(State::PartialPrefill {
+                pipeline,
+                len: file_len,
+                local,
+            })
+        }
+        (None, Some(local)) => Ok(State::ready(remote, local)),
+        // empty byte range, just initialize with length.
+        (None, None) => {
+            let local = LocalState::new(local_path, file_len, options)?;
+            Ok(State::ready(remote, local))
+        }
+    }
+}
+
 // Deliberately no `UniversalWriteFs` impl: the disk cache is strictly
 // read-only, at the filesystem level as much as at the file level (see the
 // `assert_not_impl_any!` on `DiskCache`). Mutations — creating, removing and
 // appending to files — go straight to the backing storage, whose handle the
 // caller holds anyway to build this one.
 
-/// Make the mirror path unique per open, so concurrently-alive [`DiskCache`]
-/// instances for the same remote path never share (and truncate) each other's
-/// local mirror. This lets callers refresh a file by opening a fresh handle
-/// while the old one is still alive.
+/// Length of the random name [`unique_local_path`] appends to a mirror base.
+const MIRROR_SUFFIX_LEN: usize = 8;
+const MIRROR_SUFFIX_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+
+/// A random mirror name, unique across opens and across process restarts, so a
+/// fresh mirror never truncates one a meta still names.
+pub(super) fn random_suffix() -> String {
+    let mut rng = rand::rng();
+    (0..MIRROR_SUFFIX_LEN)
+        .map(|_| char::from(MIRROR_SUFFIX_CHARS[rng.random_range(0..MIRROR_SUFFIX_CHARS.len())]))
+        .collect()
+}
+
+/// Whether `suffix` is a name [`random_suffix`] could have made.
+pub(super) fn is_random_suffix(suffix: &str) -> bool {
+    suffix.len() == MIRROR_SUFFIX_LEN && suffix.bytes().all(|b| MIRROR_SUFFIX_CHARS.contains(&b))
+}
+
+/// Make the mirror path unique per open, `<base>.<random>`, so
+/// concurrently-alive [`DiskCache`] instances for the same remote path never
+/// share (and truncate) each other's local mirror. This lets callers refresh a
+/// file by opening a fresh handle while the old one is still alive.
 ///
-/// The name carries no state across opens: a mirror is truncated when its
-/// [`LocalState`] materializes and removed when its `DiskCache` is dropped.
-pub(super) fn unique_local_path(mut path: PathBuf) -> PathBuf {
-    static NEXT_MIRROR_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
-    // Process id disambiguates processes sharing a local cache dir.
-    path.as_mut_os_string()
-        .push(format!(".{:x}-{id:x}", std::process::id()));
-    path
+/// A mirror is truncated when its [`LocalState`] materializes, and removed when
+/// its `DiskCache` is dropped unless a [`MirrorMode::Persistent`] meta names it.
+pub(super) fn unique_local_path(base: &Path) -> PathBuf {
+    loop {
+        let mut path = base.to_path_buf();
+        path.as_mut_os_string()
+            .push(format!(".{}", random_suffix()));
+        // Best effort: a name is only taken for real once its mirror materializes.
+        if !fs_err::exists(&path).unwrap_or(false) {
+            return path;
+        }
+    }
 }
 
 impl<R> UniversalReadFs for DiskCacheFs<R>
@@ -188,8 +309,12 @@ where
             });
         }
 
+        let PreparedMirror {
+            local_path,
+            kept,
+            reused,
+        } = self.prepare_mirror(path.as_ref(), &extra, options)?;
         let remote_extra = extra.remote_extra.with_prevent_caching(true);
-        let local_path = unique_local_path(self.config.local_path_for(path.as_ref())?);
 
         let populate = if crate::low_memory::low_memory_mode().skip_populate() {
             Populate::No
@@ -203,14 +328,20 @@ where
             (Some(len), Populate::Auto | Populate::No) => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
 
-                let local = LocalState::new(&local_path, len, options)?;
+                let local = match reused {
+                    Some(local) => local,
+                    None => LocalState::new(&local_path, len, options)?,
+                };
 
                 State::ready(remote, local)
+            }
+            (Some(len), Populate::Blocking | Populate::PreferBackground) if reused.is_some() => {
+                let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
+                prefill_missing(remote, reused, 0..len, len, &local_path, options)?
             }
             // Even if we know length, we don't need it to do `schedule_whole`.
             (None | Some(_), Populate::Blocking | Populate::PreferBackground) => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
-
                 let mut pipeline = OwnedPipeline::new(remote)?;
 
                 // FIXME: check `can_schedule` in a loop first
@@ -233,28 +364,14 @@ where
                 };
 
                 let requested_byte_range = range.into_byte_range::<u8>();
-
-                if let Some((blocks_range, byte_range)) =
-                    block_aligned_fetch(requested_byte_range.clone(), file_len)
-                {
-                    let mut pipeline = OwnedPipeline::new(remote)?;
-
-                    // FIXME: check `can_schedule` in a loop first
-                    pipeline.schedule::<Sequential>(
-                        blocks_range,
-                        byte_range,
-                        REMOTE_READ_ALIGNMENT,
-                    )?;
-
-                    State::PartialPrefill {
-                        pipeline,
-                        len: file_len,
-                    }
-                } else {
-                    // empty byte range, just initialize with length.
-                    let local = LocalState::new(&local_path, file_len, options)?;
-                    State::ready(remote, local)
-                }
+                prefill_missing(
+                    remote,
+                    reused,
+                    requested_byte_range,
+                    file_len,
+                    &local_path,
+                    options,
+                )?
             }
         };
 
@@ -266,6 +383,7 @@ where
             options,
             state,
             extra.known_etag,
+            kept,
         );
 
         if matches!(populate, Populate::Blocking) {

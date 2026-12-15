@@ -20,6 +20,8 @@ use crate::universal_io::{
     UniversalWrite, UniversalWriteFs,
 };
 
+mod persistent;
+
 // The disk cache is strictly read-only: mutating it must stay a
 // compile-time error, on top of writeable opens being rejected at runtime
 // (covered per backend variant below). This holds at the filesystem level

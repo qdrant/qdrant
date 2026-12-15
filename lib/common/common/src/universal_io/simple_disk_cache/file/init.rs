@@ -78,9 +78,11 @@ where
         let (remote, local) = match std::mem::replace(&mut *state, State::Uninit) {
             State::Uninit => self.init_from_scratch(self.open_remote()?)?,
             State::OpenPrefill { pipeline } => self.init_from_open_prefill(pipeline)?,
-            State::PartialPrefill { pipeline, len } => {
-                self.init_from_partial_prefill(pipeline, len)?
-            }
+            State::PartialPrefill {
+                pipeline,
+                len,
+                local,
+            } => self.init_from_partial_prefill(pipeline, len, local)?,
             State::Ready { .. } => {
                 unreachable!("We just observed `!ready` while holding the mutex lock")
             }
@@ -133,8 +135,12 @@ where
         &self,
         mut pipeline: OwnedPipeline<R, Range<u32>>,
         len: u64,
+        local: Option<LocalState>,
     ) -> UioResult<(R, LocalState)> {
-        let local = LocalState::new(&self.local_path, len, self.open_options)?;
+        let local = match local {
+            Some(local) => local,
+            None => LocalState::new(&self.local_path, len, self.open_options)?,
+        };
 
         match pipeline.wait()? {
             Some((blocks_range, bytes)) if !bytes.is_empty() => {
