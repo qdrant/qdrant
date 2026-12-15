@@ -28,29 +28,25 @@ pub enum LiveReloadOutcome {
     ManifestChanged,
 }
 
-/// Optional arguments of [`ReadOnlyEdgeShard::live_reload`].
+/// Optional arguments of [`ReadOnlyEdgeShard::live_reload`]. The default is a plain live reload.
 #[derive(Debug, Clone, Default)]
 pub struct LiveReloadOptions {
-    /// Raise the delete-gating waterline of a follower opened with one
-    /// ([`open_with_waterline`](ReadOnlyEdgeShard::open_with_waterline)) to this version first.
+    /// Raise the delete-gating waterline to this version.
     ///
-    /// It is the newest version whose writes are all durable and stored in segments the manifest
-    /// lists: the updater's committed cursor, taken before this call. Every segment file the
-    /// reload reads holds the writes up to it, so once the reload has held and reloaded every
-    /// listed segment, it applies the deletes up to it, as its last step. Newer deletes stay held.
-    /// A waterline lower than one passed before changes nothing, since waterlines can arrive out
-    /// of order. `None` reuses the highest waterline passed so far. On a follower opened without
-    /// one, the waterline is ignored and deletes apply at once.
+    /// Pass the updater's committed cursor, read before the call. Once every listed segment has
+    /// reloaded, deletes up to the waterline apply; newer deletes stay held.
+    ///
+    /// The waterline only goes up: a lower value, or `None`, keeps the highest one so far. Only
+    /// used by a shard opened with a
+    /// [`waterline`](crate::ReadOnlyOpenOptions::waterline); other shards apply deletes at once.
     pub waterline: Option<SeqNumberType>,
-    /// Warm, on top of the shard's load profile, the components this profile keeps warm.
+    /// Add this profile to the shard's load profile, warming the components it keeps warm.
     ///
-    /// The open segments reload just the components the raised profile places differently,
-    /// through the same diff-then-swap as a config reload: loading runs under the segment's read
-    /// lock, so it keeps serving (colder) while it loads, and the swap is atomic. Segments found
-    /// later load with the raised profile. A segment whose upgrade fails keeps its components,
-    /// and the next live_reload retries it. A shard opened without a profile already places
-    /// everything per config, so this changes nothing. When cancelled before the live_reload
-    /// starts, the profile is left as it was.
+    /// Open segments reload only the components that change and keep serving while they load.
+    /// Segments found later load with the merged profile. A segment that fails to upgrade keeps
+    /// its components and is retried on the next live reload.
+    ///
+    /// No effect on a shard opened without a load profile: it already loads everything per config.
     ///
     /// Only placement is upgraded in place. The deferred-points threshold is merged into the
     /// shard's profile too, but open segments keep the visibility cutoff they were opened with:
