@@ -211,3 +211,122 @@ fn cold_has_vector_should_prices_index_path_as_full_scan() {
         );
     });
 }
+
+/// The estimate of a clustered nested value is far above its true count, so the planner
+/// streams. Once the stream has seen how few points match, it switches to the index instead
+/// of walking the rest of the segment. A value the estimate is about right for streams to the
+/// end.
+#[test]
+fn overestimated_stream_falls_back_to_index() {
+    use crate::segment::{FilteredReadPlan, StreamRead};
+
+    let _scope = ambient::test_guard();
+    let num_points = 100u64;
+    let num_offers = 20;
+    let rare_points = [7u64, 60];
+
+    let dir = Builder::new()
+        .prefix("nested_stream_fallback")
+        .tempdir()
+        .unwrap();
+    let mut segment = build_simple_segment(&dir.path().join("source"), 2, Distance::Dot).unwrap();
+    for id in 0..num_points {
+        let shop = if rare_points.contains(&id) {
+            "rare".to_string()
+        } else {
+            format!("common_{}", id % 4)
+        };
+        let offers = vec![json!({ "shop": shop }); num_offers];
+        segment
+            .upsert_point(id + 1, id.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        segment
+            .set_full_payload(
+                id + 1,
+                id.into(),
+                &serde_json::from_value(json!({ "offers": offers })).unwrap(),
+            )
+            .unwrap();
+    }
+    segment
+        .create_field_index(
+            num_points + 1,
+            &JsonPath::from_str("offers[].shop").unwrap(),
+            Some(&schema(PayloadSchemaType::Keyword, true, None)),
+        )
+        .unwrap();
+    let segment = optimize(&segment, &dir.path().join("optimized"));
+
+    let shop_filter = |shop: &str| -> Filter {
+        serde_json::from_value(json!({
+            "must": [{"nested": {
+                "key": "offers",
+                "filter": {"must": [{"key": "shop", "match": {"value": shop}}]},
+            }}]
+        }))
+        .unwrap()
+    };
+    let limit = 5;
+    let is_stopped = AtomicBool::new(false);
+
+    for (shop, abandoned) in [("rare", true), ("common_1", false)] {
+        let filter = shop_filter(shop);
+        let expected: Vec<ExtendedPointId> = (0..num_points)
+            .filter(|id| {
+                if rare_points.contains(id) {
+                    shop == "rare"
+                } else {
+                    shop == format!("common_{}", id % 4)
+                }
+            })
+            .take(limit)
+            .map(ExtendedPointId::from)
+            .collect();
+
+        let matches = segment
+            .read_filtered(
+                None,
+                Some(limit),
+                Some(&filter),
+                &is_stopped,
+                DeferredBehavior::WithDeferred,
+            )
+            .unwrap();
+        assert_eq!(matches, expected, "{shop}");
+
+        segment.with_view(|view| {
+            let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
+            let FilteredReadPlan::Stream {
+                fallback: Some(fallback),
+            } = view.plan_filtered_read(&filter, &estimation, Some(limit))
+            else {
+                panic!("{shop}: the planner streams: {estimation:?}");
+            };
+
+            let read = view
+                .filtered_read_by_id_stream_with_fallback(
+                    None,
+                    Some(limit),
+                    &filter,
+                    Some(&fallback),
+                    &is_stopped,
+                    DeferredBehavior::WithDeferred,
+                )
+                .unwrap();
+            match read {
+                StreamRead::Abandoned { checks } => {
+                    assert!(abandoned, "{shop}: {fallback:?} {estimation:?}");
+                    // Abandoned long before the end of the segment
+                    assert!(
+                        checks < num_points as usize / 2,
+                        "{shop}: {checks} {fallback:?}"
+                    );
+                }
+                StreamRead::Complete(points) => {
+                    assert!(!abandoned, "{shop}: {fallback:?} {estimation:?}");
+                    assert_eq!(points, expected, "{shop}");
+                }
+            }
+        });
+    }
+}
