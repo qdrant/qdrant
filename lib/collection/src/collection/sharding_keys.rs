@@ -62,7 +62,7 @@ impl Collection {
 
                     // Index initialization must also work for replicas that reject updates
                     replica_set
-                        .update_local(operation.into(), WaitUntil::Visible, None, true)
+                        .update_local(operation.into(), WaitUntil::Segment, None, true)
                         .unmeasured(reason("Internal operation"))
                         .await?;
                 }
@@ -229,7 +229,7 @@ impl Collection {
                 replica_set
                     .update_local(
                         OperationWithClockTag::from(create_index_op),
-                        WaitUntil::Visible,
+                        WaitUntil::Segment,
                         None,
                         false,
                     )
