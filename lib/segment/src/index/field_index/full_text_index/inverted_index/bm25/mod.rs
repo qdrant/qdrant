@@ -451,7 +451,7 @@ pub fn score<C: TermCursors, const BLOCK: usize>(
     cursors: &mut C,
     doc_count: usize,
     doc_lens: impl FnMut(&[PointOffsetType], &mut [Option<u32>]) -> OperationResult<()>,
-    accept: &Bm25Accept<'_>,
+    accept: &Bm25Accept<'_, '_>,
     limit: usize,
     is_stopped: &AtomicBool,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -466,7 +466,21 @@ pub fn score<C: TermCursors, const BLOCK: usize>(
     {
         let (mut points, accept) = match candidates {
             FilterCandidates::Matches(points) => (points, accept.without_filter()),
-            FilterCandidates::Superset(points) => (points, accept.without_listing()),
+            FilterCandidates::Superset(points) => {
+                let filter = accept.build_filter()?;
+                let accept = accept.with_filter(filter.as_ref());
+                points.sort_unstable();
+                points.dedup();
+                return score_points::<C, BLOCK>(
+                    query,
+                    cursors,
+                    &points,
+                    doc_lens,
+                    &accept.without_listing(),
+                    limit,
+                    is_stopped,
+                );
+            }
         };
         points.sort_unstable();
         points.dedup();
@@ -474,7 +488,9 @@ pub fn score<C: TermCursors, const BLOCK: usize>(
             query, cursors, &points, doc_lens, &accept, limit, is_stopped,
         );
     }
+    let filter = accept.build_filter()?;
+    let accept = accept.with_filter(filter.as_ref());
     score_top_k::<C, BLOCK>(
-        query, cursors, doc_count, doc_lens, accept, limit, is_stopped,
+        query, cursors, doc_count, doc_lens, &accept, limit, is_stopped,
     )
 }

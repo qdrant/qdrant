@@ -519,6 +519,39 @@ fn filtered_points_get_the_posting_budget(#[values(300, 40_000)] documents: u32)
     assert!(score(None).is_err(), "the walk checks the filter");
 }
 
+#[test]
+fn exact_list_skips_building_the_outer_filter() {
+    let mutable = fixture(47, 300, &[]);
+    let query = query(&mutable, &["w0", "w1"], Bm25Params::default());
+    let built = Cell::new(0);
+    let build_filter = || {
+        built.set(built.get() + 1);
+        Ok(OptimizedFilter::from_checker(
+            ConditionCheckerEnum::TestBitOfId(TestBitOfId(0)),
+        ))
+    };
+    let exact = |_budget: usize| Ok(Some(FilterCandidates::Matches(vec![1, 2, 3])));
+    let no_list = |_budget: usize| Ok(None);
+    let is_stopped = AtomicBool::new(false);
+    let _scope = ambient::test_guard();
+
+    let accept = Bm25Accept::new(&|_| true, None)
+        .with_filter_builder(&build_filter)
+        .with_filtered_points(&exact);
+    mutable
+        .score_bm25(&query, &accept, 10, &is_stopped)
+        .unwrap();
+    assert_eq!(built.get(), 0);
+
+    let accept = Bm25Accept::new(&|_| true, None)
+        .with_filter_builder(&build_filter)
+        .with_filtered_points(&no_list);
+    mutable
+        .score_bm25(&query, &accept, 10, &is_stopped)
+        .unwrap();
+    assert_eq!(built.get(), 1);
+}
+
 /// Listed candidates that are only a superset of the filter's matches rank as the reference
 /// on every shape. The filter is checked on them, but only on those that contain a query term,
 /// since a check can read the payload.
