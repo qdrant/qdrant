@@ -7,7 +7,7 @@ use rand::RngExt as _;
 
 use super::config::{DiskCacheConfig, MirrorMode};
 use super::file::{DiskCache, KeptMirror, State};
-use super::meta::{MirrorMeta, Taken};
+use super::meta::MirrorMeta;
 use super::pipeline::REMOTE_READ_ALIGNMENT;
 use super::{DiskCacheRemote, meta, missing_fetch};
 use crate::generic_consts::Sequential;
@@ -156,8 +156,8 @@ impl<R: UniversalRead> DiskCacheFs<R> {
         // A second live instance finds no meta, since the first one has not
         // dropped yet, and gets a fresh mirror like any other open.
         let meta = match meta::take(&base) {
-            Ok(Taken::Meta(meta)) => meta,
-            Ok(Taken::Nothing | Taken::Unreadable) => return Ok(fresh(kept)),
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(fresh(kept)),
             Err(err) => {
                 log::warn!("Cannot take the meta of {}: {err}", base.display());
                 return Ok(fresh(kept));

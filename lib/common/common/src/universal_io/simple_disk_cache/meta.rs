@@ -42,17 +42,6 @@ pub(super) struct MirrorMeta {
     pub fetched: RoaringBitmap,
 }
 
-/// What [`take`] found at the meta of a mirror base.
-#[derive(Debug)]
-pub(super) enum Taken {
-    /// No meta: nothing to reuse.
-    Nothing,
-    /// A meta naming a valid mirror path, now owned by the caller.
-    Meta(MirrorMeta),
-    /// A meta that could not be decoded; the mirror it named, if any, is unknown.
-    Unreadable,
-}
-
 pub(super) fn meta_path(base: &Path) -> PathBuf {
     with_suffix(base, ".meta")
 }
@@ -65,20 +54,23 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Take the meta of `base` out of place, so no other open can take it too: the
 /// caller then owns the mirror it names, and deletes it unless it reuses it.
-pub(super) fn take(base: &Path) -> UioResult<Taken> {
+/// `None` if there is no meta, or it can't be decoded (its mirror then leaks
+/// until the caller's eviction removes it).
+pub(super) fn take(base: &Path) -> UioResult<Option<MirrorMeta>> {
     let path = meta_path(base);
     let taken = with_suffix(&path, &format!(".{}.taken", random_suffix()));
     match fs::rename(&path, &taken) {
         Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Taken::Nothing),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     }
     let bytes = fs::read(&taken);
     let _ = fs::remove_file(&taken);
-    Ok(match decode(base, &bytes?) {
-        Some(meta) => Taken::Meta(meta),
-        None => Taken::Unreadable,
-    })
+    let meta = decode(base, &bytes?);
+    if meta.is_none() {
+        log::warn!("Discarding undecodable meta {}", path.display());
+    }
+    Ok(meta)
 }
 
 fn decode(base: &Path, bytes: &[u8]) -> Option<MirrorMeta> {
