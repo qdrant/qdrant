@@ -196,7 +196,7 @@ impl SegmentHolder {
         // Move the points of the temp segment into another appendable segment, so the snapshot
         // doesn't leave an extra segment behind, or remove it if it's empty. Updates are still
         // blocked here, as required.
-        write_segments.release_tmp_segment(tmp_segment_id, absorb_limits)?;
+        write_segments.release_tmp_segment(tmp_segment_id, absorb_limits);
 
         drop(updates_guard); // Release updates lock as soon as possible
 

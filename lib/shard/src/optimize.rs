@@ -41,7 +41,7 @@ use crate::proxy_segment::{
 };
 use crate::quota::{self, DiskFit};
 use crate::segment_holder::locked::LockedSegmentHolder;
-use crate::segment_holder::{SegmentHolder, SegmentId};
+use crate::segment_holder::{SegmentHolder, SegmentId, TmpSegmentAbsorbLimits};
 use crate::segment_manifest::NewSegmentToken;
 
 /// Result of optimization execution
@@ -97,31 +97,64 @@ pub trait OptimizationStrategy: Send {
 /// Each proxy's pending changes log file should be deleted after the next segments flush cycle. It
 /// is left on disk now, but it schedules a post flush action to remove it later.
 ///
+/// Then the temp segment that took the writes while the proxies were installed, if any, is
+/// released the same way a finished optimization releases it, see
+/// `SegmentHolder::release_tmp_segment` for `absorb_limits`. The unwrapped segments are
+/// appendable segments again, so a temp segment holding a few points can move them into one of
+/// them instead of staying behind as an extra segment.
+///
 /// # Arguments
 ///
 /// * `segments` - segment holder
 /// * `proxy_ids` - ids of poxy-wrapped segment to restore
+/// * `tmp_segment_id` - id of the temp segment the proxies wrote into, if any
 ///
 /// # Result
 ///
 /// Original segments are pushed into `segments`, proxies removed. On a propagation error the
-/// proxies are left in the holder untouched.
+/// proxies and the temp segment are left in the holder untouched.
 pub fn unwrap_proxy(
     segments: &LockedSegmentHolder,
     proxy_ids: &[SegmentId],
+    tmp_segment_id: Option<SegmentId>,
+    absorb_limits: TmpSegmentAbsorbLimits,
 ) -> OperationResult<()> {
     // Propagate proxied changes back into wrapped segment to not lose these in-memory changes.
     // The updates lock is taken by `unproxy_segments` itself, between its two phases, so updates
     // keep flowing while the bulk of the propagation runs.
     let segments_lock = segments.upgradable_read();
 
-    let (write_segments, updates_guard) =
+    let (mut write_segments, updates_guard) =
         SegmentHolder::unproxy_segments(segments, segments_lock, proxy_ids)
             .map_err(|(_lock, err)| err)?;
+
+    // Updates are still blocked here, as required. The temp segment may be gone already: taken
+    // by a parallel optimization, or released by `finish_optimization` before it failed.
+    if let Some(tmp_segment_id) = tmp_segment_id {
+        write_segments.release_tmp_segment(tmp_segment_id, absorb_limits);
+    }
+
     drop(write_segments); // Release the segment holder lock before the updates lock
     drop(updates_guard);
 
     Ok(())
+}
+
+/// Limits for releasing the temp segment of a failed optimization, see [`unwrap_proxy`].
+///
+/// Only a cancelled optimization moves the points of its temp segment. After any other error, a
+/// full disk in particular, writing them into another segment is likely to fail too, and a failed
+/// write leaves that segment in an error state that blocks its later updates. An empty temp
+/// segment is still removed.
+fn absorb_limits_after(
+    err: &OperationError,
+    absorb_limits: TmpSegmentAbsorbLimits,
+) -> TmpSegmentAbsorbLimits {
+    if let OperationError::Cancelled { .. } = err {
+        absorb_limits
+    } else {
+        TmpSegmentAbsorbLimits::DISABLED
+    }
 }
 
 /// Remove a partially-built optimized segment left on disk when optimization is cancelled.
@@ -450,6 +483,7 @@ fn finish_optimization(
     proxy_ids: &[SegmentId],
     cow_segment_id_opt: Option<SegmentId>,
     index_change_replay: IndexChangeReplay,
+    absorb_limits: TmpSegmentAbsorbLimits,
     stopped: &AtomicBool,
 ) -> OperationResult<usize> {
     // This block locks all write operations with collection. It should be fast.
@@ -539,8 +573,13 @@ fn finish_optimization(
 
     if let Some(cow_segment_id) = cow_segment_id_opt {
         // Temp segment might be taken into another parallel optimization
-        // so it is not necessary exist by this time
-        writable_segment_holder.remove_segment_if_not_needed(cow_segment_id)?;
+        // so it is not necessary exist by this time.
+        //
+        // If another appendable segment appeared meanwhile, move the temp segment's points into
+        // it, so the optimization doesn't leave an extra segment behind. Otherwise the temp
+        // segment is the shard's only appendable segment and is kept as such. Updates are still
+        // blocked here, as required.
+        writable_segment_holder.release_tmp_segment(cow_segment_id, absorb_limits);
     }
 
     let read_segment_holder = RwLockWriteGuard::downgrade(writable_segment_holder);
@@ -694,6 +733,7 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
     telemetry_counter: &Mutex<OperationDurationsAggregator>,
     factory: &F,
     on_successful_start: Box<dyn FnOnce()>,
+    absorb_limits: TmpSegmentAbsorbLimits,
 ) -> OperationResult<OptimizationResult> {
     check_process_stopped(stopped)?;
 
@@ -847,8 +887,13 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
                 cleanup_cancelled_optimized_segment(&paths.segments_path, output_segment_uuid);
             }
             // Properly cancel optimization on all error kinds
-            // Unwrap proxies and add temp segment to holder
-            unwrap_proxy(&segment_holder, &proxy_ids)?;
+            // Unwrap proxies and release the temp segment
+            unwrap_proxy(
+                &segment_holder,
+                &proxy_ids,
+                cow_segment_id_opt,
+                absorb_limits_after(&err, absorb_limits),
+            )?;
             return Err(err);
         }
     };
@@ -862,6 +907,7 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
         &proxy_ids,
         cow_segment_id_opt,
         IndexChangeReplay::of(factory),
+        absorb_limits,
         stopped,
     ) {
         Ok(points_count) => points_count,
@@ -875,8 +921,13 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
                 cleanup_cancelled_optimized_segment(&paths.segments_path, output_segment_uuid);
             }
             // Properly cancel optimization on all error kinds
-            // Unwrap proxies and add temp segment to holder
-            unwrap_proxy(&segment_holder, &proxy_ids)?;
+            // Unwrap proxies and release the temp segment
+            unwrap_proxy(
+                &segment_holder,
+                &proxy_ids,
+                cow_segment_id_opt,
+                absorb_limits_after(&err, absorb_limits),
+            )?;
             return Err(err);
         }
     };
@@ -928,7 +979,13 @@ mod tests {
             "wrapped segment should still hold the point while proxied",
         );
 
-        unwrap_proxy(&holder, &[segment_id]).unwrap();
+        unwrap_proxy(
+            &holder,
+            &[segment_id],
+            None,
+            TmpSegmentAbsorbLimits::DISABLED,
+        )
+        .unwrap();
 
         assert!(
             !wrapped
@@ -968,7 +1025,13 @@ mod tests {
             .replace(segment_id, LockedSegment::from(proxy))
             .unwrap();
 
-        unwrap_proxy(&holder, &[segment_id]).unwrap();
+        unwrap_proxy(
+            &holder,
+            &[segment_id],
+            None,
+            TmpSegmentAbsorbLimits::DISABLED,
+        )
+        .unwrap();
         assert!(
             log_path.is_file(),
             "unwrapping must leave the log file in place until the wrapped segment durably \
@@ -1045,6 +1108,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Apply,
+            TmpSegmentAbsorbLimits::DISABLED,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1106,6 +1170,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Skip,
+            TmpSegmentAbsorbLimits::DISABLED,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1119,6 +1184,178 @@ mod tests {
                 .contains_key(&field_name)
         );
         assert!(!result_segment.has_point(1.into(), DeferredBehavior::WithDeferred));
+    }
+
+    /// When another appendable segment appeared while an optimization ran, finishing it moves the
+    /// points of the optimization's temp segment there and removes the temp segment, so the
+    /// optimization doesn't leave an extra segment behind. Each point keeps its version. Over the
+    /// limit, the temp segment is kept, as before.
+    #[rstest::rstest]
+    #[case::absorbed(10)]
+    #[case::over_limit(1)]
+    fn finish_optimization_absorbs_temp_segment(#[case] absorb_max_points: usize) {
+        use common::ambient;
+        use segment::data_types::vectors::only_default_vector;
+        use segment::entry::SegmentEntry as _;
+
+        use crate::fixtures::empty_segment;
+
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        let wrapped = LockedSegment::new(build_segment_1(dir.path()));
+        let mut holder = SegmentHolder::default();
+        let segment_id = holder.add_new_locked(wrapped.clone());
+
+        // The optimization's temp segment, holding two points written while it ran
+        let mut cow_segment = empty_segment(dir.path());
+        cow_segment
+            .upsert_point(100, 100.into(), only_default_vector(&[0.0, 1.0, 0.0, 1.0]))
+            .unwrap();
+        cow_segment
+            .upsert_point(101, 101.into(), only_default_vector(&[1.0, 1.0, 0.0, 0.0]))
+            .unwrap();
+        let cow_segment_id = holder.add_new(cow_segment);
+
+        // An appendable segment that appeared while the optimization ran
+        let target_segment_id = holder.add_new(empty_segment(dir.path()));
+
+        let optimized_segment = build_segment_1(dir.path());
+        let holder = LockedSegmentHolder::new(holder);
+        let locked_proxy = LockedSegment::from(ProxySegment::new(wrapped.clone()));
+        holder
+            .write()
+            .replace(segment_id, locked_proxy.clone())
+            .unwrap();
+
+        finish_optimization(
+            &holder,
+            vec![locked_proxy],
+            optimized_segment,
+            &ProxyChanges::default(),
+            &[segment_id],
+            Some(cow_segment_id),
+            IndexChangeReplay::Apply,
+            TmpSegmentAbsorbLimits {
+                max_points: absorb_max_points,
+                indexing_threshold_kb: usize::MAX,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let holder = holder.read();
+        let absorbed = absorb_max_points >= 2;
+        assert_eq!(holder.get(cow_segment_id).is_none(), absorbed);
+
+        let expected_segment_id = if absorbed {
+            target_segment_id
+        } else {
+            cow_segment_id
+        };
+        for (point_id, version) in [(100, 100), (101, 101)] {
+            let copies: Vec<_> = holder
+                .iter()
+                .filter_map(|(segment_id, segment)| {
+                    let version = segment.get().read().point_version(point_id.into())?;
+                    Some((segment_id, version))
+                })
+                .collect();
+            assert_eq!(copies, [(expected_segment_id, version)]);
+        }
+    }
+
+    /// A failed optimization unwraps its proxies and releases its temp segment like a finished
+    /// one: the points of the temp segment move into the unwrapped appendable segment, and the
+    /// temp segment is removed. Over the limit, the temp segment is kept. An empty temp segment
+    /// is removed.
+    #[rstest::rstest]
+    #[case::absorbed(2, 10)]
+    #[case::over_limit(2, 1)]
+    #[case::empty(0, 10)]
+    fn unwrap_proxy_absorbs_temp_segment(
+        #[case] tmp_point_count: u64,
+        #[case] absorb_max_points: usize,
+    ) {
+        use common::ambient;
+        use segment::data_types::vectors::only_default_vector;
+        use segment::entry::SegmentEntry as _;
+
+        use crate::fixtures::empty_segment;
+
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        let wrapped = LockedSegment::new(build_segment_1(dir.path()));
+        let mut holder = SegmentHolder::default();
+        let segment_id = holder.add_new_locked(wrapped.clone());
+
+        // The optimization's temp segment, holding the points written while it ran
+        let mut cow_segment = empty_segment(dir.path());
+        let tmp_points: Vec<_> = (100..100 + tmp_point_count).collect();
+        for &point_id in &tmp_points {
+            cow_segment
+                .upsert_point(
+                    point_id,
+                    point_id.into(),
+                    only_default_vector(&[0.0, 1.0, 0.0, 1.0]),
+                )
+                .unwrap();
+        }
+        let cow_segment_id = holder.add_new(cow_segment);
+
+        let holder = LockedSegmentHolder::new(holder);
+        let locked_proxy = LockedSegment::from(ProxySegment::new(wrapped.clone()));
+        holder.write().replace(segment_id, locked_proxy).unwrap();
+
+        unwrap_proxy(
+            &holder,
+            &[segment_id],
+            Some(cow_segment_id),
+            TmpSegmentAbsorbLimits {
+                max_points: absorb_max_points,
+                indexing_threshold_kb: usize::MAX,
+            },
+        )
+        .unwrap();
+
+        let holder = holder.read();
+        assert!(holder.get(segment_id).unwrap().is_original());
+
+        let kept = tmp_point_count > absorb_max_points as u64;
+        assert_eq!(holder.get(cow_segment_id).is_some(), kept);
+
+        let expected_segment_id = if kept { cow_segment_id } else { segment_id };
+        for point_id in tmp_points {
+            let copies: Vec<_> = holder
+                .iter()
+                .filter_map(|(segment_id, segment)| {
+                    let version = segment.get().read().point_version(point_id.into())?;
+                    Some((segment_id, version))
+                })
+                .collect();
+            assert_eq!(copies, [(expected_segment_id, point_id)]);
+        }
+    }
+
+    /// Only a cancelled optimization moves the points of its temp segment. After any other
+    /// error, moving them is disabled.
+    #[test]
+    fn absorb_limits_after_failure_only_for_cancellation() {
+        let absorb_limits = TmpSegmentAbsorbLimits {
+            max_points: 512,
+            indexing_threshold_kb: 1024,
+        };
+
+        let cancelled =
+            absorb_limits_after(&OperationError::cancelled("schema changed"), absorb_limits);
+        let failed = absorb_limits_after(
+            &OperationError::service_error("no space left on device"),
+            absorb_limits,
+        );
+
+        assert_eq!(cancelled.max_points, 512);
+        assert_eq!(failed.max_points, 0);
     }
 
     /// The optimizer propagates in two passes: `optimize_segment_propagate_changes` applies a
@@ -1189,6 +1426,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Apply,
+            TmpSegmentAbsorbLimits::DISABLED,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1302,6 +1540,7 @@ mod tests {
             &[segment_id],
             None,
             IndexChangeReplay::Apply,
+            TmpSegmentAbsorbLimits::DISABLED,
             &AtomicBool::new(false),
         );
         POST_SWAP_FAILURE_HOOK.with(|hook| *hook.borrow_mut() = None);

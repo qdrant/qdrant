@@ -119,6 +119,7 @@ impl LocalShard {
             &config.hnsw_config,
             &self.shared_storage_config.hnsw_global_config,
             &config.quantization_config,
+            self.shared_storage_config.temp_segment_absorb_max_points,
         );
 
         update_handler.optimizers = new_optimizers.clone();

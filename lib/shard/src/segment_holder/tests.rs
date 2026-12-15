@@ -2609,7 +2609,7 @@ fn test_unwrap_proxy_propagates_pending_changes() {
             .has_point(2.into(), DeferredBehavior::VisibleOnly)
     );
 
-    unwrap_proxy(&holder, &[proxy_id]).unwrap();
+    unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED).unwrap();
 
     let segments = holder.read();
     assert!(matches!(
@@ -2668,7 +2668,7 @@ fn test_unwrap_proxy_reports_failed_propagation() {
     let proxy_id = holder.add_new_locked(LockedSegment::from(proxy_segment));
     let holder = LockedSegmentHolder::new(holder);
 
-    let result = unwrap_proxy(&holder, &[proxy_id]);
+    let result = unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED);
 
     assert!(
         !wrapped_segment
@@ -3003,7 +3003,7 @@ fn unproxy_phase_two_propagation_failure_keeps_change_recoverable() {
         .create_vector_name(100, "v2", &vector_config)
         .unwrap();
 
-    let result = unwrap_proxy(&holder, &[proxy_id]);
+    let result = unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED);
     BETWEEN_UNPROXY_PHASES_HOOK.with(|hook| *hook.borrow_mut() = None);
 
     assert!(
@@ -3374,6 +3374,115 @@ fn test_absorbed_temp_segment_leaves_segment_manifest() {
     assert_eq!(listed, [segment_uuid]);
 }
 
+/// An empty temp segment is removed like an absorbed one: it leaves the segment manifest right
+/// away, and its files are deleted after the next flush, not while updates are blocked, so
+/// removing it never waits for readers that still use it.
+#[test]
+fn test_empty_temp_segment_is_dropped_after_flush() {
+    use crate::segment_manifest::SegmentsManifest;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let manifest = Arc::new(
+        SaveOnDisk::<SegmentsManifest>::load_or_init_default(
+            dir.path().join("segments_manifest.json"),
+        )
+        .unwrap(),
+    );
+    let mut holder = SegmentHolder::default();
+    holder.set_segment_manifest(Some(manifest.clone()));
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    holder.sync_segment_manifest(None).unwrap();
+    let segment_uuid = holder.get(segment_id).unwrap().get().read().segment_uuid();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    let segment_dirs = || {
+        fs_err::read_dir(segments_dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+
+    assert_eq!(holder.read().len(), 1, "empty temp segment must be removed");
+    let listed: Vec<_> = manifest.read().iter().map(|(uuid, _)| *uuid).collect();
+    assert_eq!(listed, [segment_uuid]);
+    assert_eq!(
+        segment_dirs(),
+        1,
+        "temp segment files must stay until a flush"
+    );
+
+    holder.read().flush_all(FlushMode::Sync, true).unwrap();
+    assert_eq!(
+        segment_dirs(),
+        0,
+        "temp segment files must be deleted by the flush"
+    );
+}
+
+/// The update during the snapshot moves point 1 copy-on-write into the temp segment, and the
+/// proxy logs the delete of the old copy at that version in its pending changes log. The absorb
+/// moves point 1 back into the same segment at the same version, so a restart that replays that
+/// log would delete it again, and the temp segment holding the other copy is gone by then. The
+/// absorb must remove the log once it flushed the segment.
+#[test]
+fn test_absorb_removes_pending_changes_log_of_target() {
+    use segment::pending_changes::{
+        PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
+    };
+    use segment::segment_constructor::{load_segment, normalize_segment_dir};
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let segment = build_segment_1(dir.path());
+    let segment_path = segment.segment_path.clone();
+    let mut holder = SegmentHolder::default();
+    holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| {
+            write_during_snapshot(segments)?;
+            segments.flush_all(FlushMode::Sync, true)?;
+            assert!(
+                !list_pending_changes_log_files(&segment_path).is_empty(),
+                "test setup must persist the proxy's pending changes log",
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(holder.read().len(), 1, "temp segment must be absorbed");
+    assert!(list_pending_changes_log_files(&segment_path).is_empty());
+
+    // Restart before any flush, after the temp segment's files are gone
+    drop(holder);
+    let (path, uuid) = normalize_segment_dir(&segment_path).unwrap().unwrap();
+    let mut segment = load_segment(&path, uuid, None, &AtomicBool::new(false), false).unwrap();
+    recover_pending_changes(&mut segment, PersistedProxyChanges::Replay).unwrap();
+    assert_eq!(segment.point_version(1.into()), Some(101));
+}
+
 /// A temp segment holding more points than the limit is kept as a regular segment, as before.
 #[test]
 fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
@@ -3443,9 +3552,7 @@ fn test_absorb_skips_target_with_unflushed_moves_out(
         .lock()
         .add_dependency(segment_id, depends_on, 1);
 
-    holder
-        .release_tmp_segment(tmp_segment_id, absorb_up_to(10))
-        .unwrap();
+    holder.release_tmp_segment(tmp_segment_id, absorb_up_to(10));
 
     assert_eq!(holder.get(tmp_segment_id).is_none(), absorbed);
     let expected_segment_id = if absorbed { segment_id } else { tmp_segment_id };

@@ -68,14 +68,29 @@ pub fn pending_changes_log_path(segment_path: &Path, level: usize, id: Uuid) -> 
 /// create a file, while a layer above it may have. It is possible for multiple
 /// files to exist on a single level, if an unwrapped proxy failed to clean up
 /// its log file for example. In that case both are expected to be applied.
+///
+/// A directory that can't be read is listed as having no files, and entries that can't be read
+/// are left out. See [`try_list_pending_changes_log_files`] to fail instead.
 pub fn list_pending_changes_log_files(segment_path: &Path) -> Vec<PathBuf> {
     let Ok(dir) = fs_err::read_dir(segment_path) else {
         return Vec::new();
     };
 
-    let mut files: Vec<(usize, PathBuf)> = dir
+    sort_log_files(dir.filter_map(Result::ok))
+}
+
+/// Like [`list_pending_changes_log_files`], but fails if the directory or any of its entries
+/// can't be read, so a log file is never missing from a successful result.
+pub fn try_list_pending_changes_log_files(segment_path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = fs_err::read_dir(segment_path)?.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(sort_log_files(entries))
+}
+
+/// The pending changes log files among `entries`, ordered by proxy level (inner most first)
+fn sort_log_files(entries: impl IntoIterator<Item = fs_err::DirEntry>) -> Vec<PathBuf> {
+    let mut files: Vec<(usize, PathBuf)> = entries
+        .into_iter()
         .filter_map(|entry| {
-            let entry = entry.ok()?;
             let file_name = entry.file_name();
             let level = parse_log_file_level(file_name.to_str()?)?;
             entry.path().is_file().then(|| (level, entry.path()))
