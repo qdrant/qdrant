@@ -466,7 +466,7 @@ pub fn score<C: TermCursors, const BLOCK: usize>(
     {
         let (mut points, accept) = match candidates {
             FilterCandidates::Matches(points) => (points, accept.without_filter()),
-            FilterCandidates::Superset(points) => {
+            FilterCandidates::Superset(mut points) => {
                 let filter = accept.build_filter()?;
                 let accept = accept.with_filter(filter.as_ref());
                 points.sort_unstable();
