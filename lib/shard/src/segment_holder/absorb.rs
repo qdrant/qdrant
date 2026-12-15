@@ -9,7 +9,7 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::entry::{ReadSegmentEntry as _, SegmentEntry as _, StorageSegmentEntry as _};
 use segment::id_tracker::IdTrackerRead as _;
-use segment::pending_changes::list_pending_changes_log_files;
+use segment::pending_changes::try_list_pending_changes_log_files;
 use segment::segment::Segment;
 use segment::types::{RawPayload, WithVector};
 
@@ -182,9 +182,10 @@ impl SegmentHolder {
         // replays the log into the target. The points are back in the target at the same versions,
         // so the replay would delete them again, and once the temp segment is gone, they would be
         // lost. The flush above made every change in the log durable in the target, so remove the
-        // log now. Its removal scheduled after the next flush then finds nothing to do.
+        // log now. Its removal scheduled after the next flush then finds nothing to do. If the
+        // logs can't be listed, fail, which keeps the temp segment.
         let target_path = target_segment.read().segment_path.clone();
-        for log_path in list_pending_changes_log_files(&target_path) {
+        for log_path in try_list_pending_changes_log_files(&target_path)? {
             fs_err::remove_file(&log_path)?;
         }
 
