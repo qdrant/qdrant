@@ -112,7 +112,10 @@ use clap::Parser as _;
 use common::ambient::{self, AmbientContext, trace};
 use common::reason::Reason;
 use common::universal_io::DiskCache;
-use edge::{EdgeConfig, EdgeScope, ReadOnlyEdgeShard, ReadOnlyEdgeShardPools, ReadOnlyOpenOptions};
+use edge::{
+    EdgeConfig, EdgeScope, LiveReloadOptions, ReadOnlyEdgeShard, ReadOnlyEdgeShardPools,
+    ReadOnlyOpenOptions,
+};
 use io_bridge_object_store::{AsyncRead, BlobFile, ObjectStoreSource};
 use io_bridge_uio_grpc::UioGrpcSource;
 use object_store::aws::AmazonS3;
@@ -210,7 +213,11 @@ where
         }
 
         let before_reload = phases.start();
-        let result = trace::span!("reload").enter(|| shard.with(&current_scope()).live_reload());
+        let result = trace::span!("reload").enter(|| {
+            shard
+                .with(&current_scope())
+                .live_reload(LiveReloadOptions::default())
+        });
         phases.finish("reload", before_reload)?;
         if let Err(err) = result {
             // The shard keeps serving its previous state; retry on the next trigger.

@@ -17,7 +17,7 @@ use std::path::Path;
 #[cfg(feature = "edge-verify")]
 use common::universal_io::MmapFile;
 #[cfg(feature = "edge-verify")]
-use edge::{EdgeScope, EdgeShardRead, ReadOnlyEdgeShard, ScrollRequest};
+use edge::{EdgeScope, EdgeShardRead, LiveReloadOptions, ReadOnlyEdgeShard, ScrollRequest};
 use segment::common::operation_error::OperationResult;
 #[cfg(feature = "edge-verify")]
 use segment::data_types::vectors::{VectorInternal, VectorStructInternal};
@@ -99,13 +99,15 @@ impl EdgeVerifier {
     pub(super) fn try_observe(&self, ctx: &str) -> OperationResult<Model> {
         let mut out = Model::new();
         for follower in &self.shards {
-            follower.live_reload().map_err(|e| {
-                log::warn!(
-                    "{ctx}: follower live_reload of {} failed: {e}",
-                    follower.path().display(),
-                );
-                e
-            })?;
+            follower
+                .live_reload(LiveReloadOptions::default())
+                .map_err(|e| {
+                    log::warn!(
+                        "{ctx}: follower live_reload of {} failed: {e}",
+                        follower.path().display(),
+                    );
+                    e
+                })?;
             let mut offset = None;
             loop {
                 let (records, next) = follower.scroll(ScrollRequest {

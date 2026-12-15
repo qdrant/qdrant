@@ -24,7 +24,7 @@ pub(crate) mod tests;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use live_reload::LiveReloadOutcome;
+pub use live_reload::{LiveReloadOptions, LiveReloadOutcome};
 use parking_lot::{Mutex, RwLock};
 use segment::data_types::load_profile::LoadProfile;
 use segment::index::UniversalReadExt;
@@ -96,7 +96,7 @@ pub struct ReadOnlyEdgeShard<S: UniversalReadExt + 'static> {
     load_pool: Arc<rayon::ThreadPool>,
     /// Request-specific load profile of the shard, if any: components the requests won't touch
     /// are parked cold instead of warmed per the segment configs. Opened with, raised by
-    /// [`upgrade_load_profile`](Self::upgrade_load_profile), and applied by every
+    /// [`LiveReloadOptions::upgrade_load_profile`], and applied by every
     /// [`live_reload`](Self::live_reload) to the segments it finds or reloads.
     ///
     /// Locked for a whole live_reload, which serializes them: concurrent live_reloads would
