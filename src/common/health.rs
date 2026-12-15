@@ -26,6 +26,8 @@ enum ClusterCommit {
     SinglePeer,
     /// No peer answered
     Unreachable,
+    /// Fewer peers answered than needed to be sure, the highest commit they report
+    Unconfirmed(u64),
     Index(u64),
 }
 
@@ -184,7 +186,7 @@ impl Task {
             }
             // Readiness doesn't wait for unreachable peers
             ClusterCommit::Unreachable => 0,
-            ClusterCommit::Index(index) => index,
+            ClusterCommit::Unconfirmed(index) | ClusterCommit::Index(index) => index,
         };
 
         // Wait until local peer has reached cluster commit
@@ -207,8 +209,14 @@ impl Task {
                     self.set_caught_up();
                     break;
                 }
+                // Too few peers answered to be sure, ready but don't report a catch-up
+                ClusterCommit::Unconfirmed(new_index) if cluster_commit_index == new_index => {
+                    break;
+                }
                 // Cluster commit is newer, update it and wait again
-                ClusterCommit::Index(new_index) => cluster_commit_index = new_index,
+                ClusterCommit::Unconfirmed(new_index) | ClusterCommit::Index(new_index) => {
+                    cluster_commit_index = new_index;
+                }
                 ClusterCommit::SinglePeer => {
                     self.set_caught_up();
                     break;
@@ -254,7 +262,9 @@ impl Task {
         match self.fetch_cluster_commit_index(false).await {
             ClusterCommit::SinglePeer => self.set_caught_up(),
             ClusterCommit::Index(index) if self.commit_index() >= index => self.set_caught_up(),
-            ClusterCommit::Index(_) | ClusterCommit::Unreachable => {}
+            ClusterCommit::Index(_)
+            | ClusterCommit::Unconfirmed(_)
+            | ClusterCommit::Unreachable => {}
         }
     }
 
@@ -282,13 +292,25 @@ impl Task {
         let this_peer_id = self.toc.this_peer_id;
         let this_peer_uri = peer_address_by_id.get(&this_peer_id);
 
+        // A learner may lag behind the commit, its answer doesn't confirm a catch-up
+        let learners = self.learner_peer_ids();
+        let voter_uris: HashSet<_> = peer_address_by_id
+            .iter()
+            .filter(|(peer_id, _)| !learners.contains(*peer_id))
+            .map(|(_, uri)| uri)
+            .collect();
+
         let mut requests = peer_address_by_id
             .values()
             // Do not get the current commit from ourselves
             .filter(|&uri| Some(uri) != this_peer_uri)
             // Historic peers might use the same URLs as our current peers, request each URI once
             .unique()
-            .map(|uri| get_consensus_commit(transport_channel_pool, uri))
+            .map(|uri| {
+                let is_voter = voter_uris.contains(&uri);
+                get_consensus_commit(transport_channel_pool, uri)
+                    .map(move |res| res.map(|resp| (is_voter, resp)))
+            })
             .collect::<FuturesUnordered<_>>()
             .inspect_err(|err| log::error!("GetConsensusCommit request failed: {err}"))
             .filter_map(|res| future::ready(res.ok()));
@@ -343,13 +365,20 @@ impl Task {
         // Note, that we progress even if most (or even *all*) requests failed (e.g., because all
         // other nodes are unavailable or they don't support `GetConsensusCommit` gRPC API).
         //
-        // So this check is not 100% reliable and can give a false-positive result!
+        // So this check is not 100% reliable and can give a false-positive result! Fewer voter
+        // responses than required are reported as unconfirmed.
+        let voter_responses = commit_indices
+            .iter()
+            .filter(|(is_voter, _)| *is_voter)
+            .count();
+        let confirmed = voter_responses >= sufficient_commit_indices_count;
         match commit_indices
             .into_iter()
-            .map(|resp| resp.into_inner().commit)
+            .map(|(_, resp)| resp.into_inner().commit)
             .max()
         {
-            Some(index) => ClusterCommit::Index(index as _),
+            Some(index) if confirmed => ClusterCommit::Index(index as _),
+            Some(index) => ClusterCommit::Unconfirmed(index as _),
             None => ClusterCommit::Unreachable,
         }
     }
@@ -378,6 +407,18 @@ impl Task {
     /// ready before it caught up with the cluster commit index. The same reasoning covers an
     /// empty `conf_state`: this peer doesn't know the cluster configuration yet, so all known
     /// peer addresses are considered members.
+    /// Learners of the current configuration, empty while it is unknown
+    fn learner_peer_ids(&self) -> HashSet<u64> {
+        let persistent = self.consensus_state.persistent.read();
+        let conf_state = &persistent.state().conf_state;
+        conf_state
+            .learners
+            .iter()
+            .chain(&conf_state.learners_next)
+            .copied()
+            .collect()
+    }
+
     fn member_peer_addresses(&self) -> PeerAddressById {
         let persistent = self.consensus_state.persistent.read();
         let conf_state = &persistent.state().conf_state;
