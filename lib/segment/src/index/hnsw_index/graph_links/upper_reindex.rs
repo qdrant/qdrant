@@ -66,6 +66,12 @@ pub enum UpperReindexSource {
     Sidecar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpperReindexFile {
+    Present,
+    Absent,
+}
+
 /// Reindex entries of the points on levels > 0, held in RAM.
 #[derive(Debug)]
 pub(super) struct UpperReindex {

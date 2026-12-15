@@ -42,7 +42,9 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use super::entry_points::{EntryPoint, EntryPoints};
-use super::graph_links::{GraphLinks, GraphLinksFormat, GraphLinksResidency, upper_reindex_path};
+use super::graph_links::{
+    GraphLinks, GraphLinksFormat, GraphLinksResidency, UpperReindexFile, upper_reindex_path,
+};
 use super::{GraphWithVectorsScorers, HnswM};
 use crate::common::operation_error::OperationResult;
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
@@ -70,6 +72,9 @@ pub struct GraphLayers {
     pub(super) entry_points: EntryPoints,
     pub(super) visited_pool: VisitedPool,
     pub(super) residency: GraphLinksResidency,
+    /// Checked on the storage the graph was loaded from, so that
+    /// [`Self::files`] doesn't depend on the local filesystem.
+    pub(super) upper_reindex_file: UpperReindexFile,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -242,9 +247,9 @@ impl GraphLayers {
         ];
         // Not read by this reader, but part of the index: see
         // `GraphLayersBatched`.
-        let upper_reindex_path = upper_reindex_path(path);
-        if upper_reindex_path.exists() {
-            files.push(upper_reindex_path);
+        match self.upper_reindex_file {
+            UpperReindexFile::Present => files.push(upper_reindex_path(path)),
+            UpperReindexFile::Absent => {}
         }
         files
     }

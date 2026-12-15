@@ -94,7 +94,8 @@ pub use links_file::GraphLinksFile;
 pub(crate) use links_file::LinksWithVectorsRequest;
 pub use serializer::serialize_graph_links;
 pub use upper_reindex::{
-    UPPER_REINDEX_FILE, UpperReindexSource, save_upper_reindex, upper_reindex_path,
+    UPPER_REINDEX_FILE, UpperReindexFile, UpperReindexSource, save_upper_reindex,
+    upper_reindex_path,
 };
 pub use vectors::{GraphLinksVectors, GraphLinksVectorsLayout, StorageGraphLinksVectors};
 pub use view::LinksIterator;

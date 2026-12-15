@@ -25,7 +25,8 @@ use crate::index::hnsw_index::entry_points::EntryPoints;
 use crate::index::hnsw_index::graph_layers::SearchAlgorithm;
 use crate::index::hnsw_index::graph_layers::{GraphLayers, GraphLayersBase};
 use crate::index::hnsw_index::graph_links::{
-    GraphLinksFormat, GraphLinksResidency, save_upper_reindex, serialize_graph_links,
+    GraphLinksFormat, GraphLinksResidency, UpperReindexFile, save_upper_reindex,
+    serialize_graph_links,
 };
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::visited_pool::{VisitedListHandle, VisitedPool};
@@ -240,14 +241,17 @@ impl GraphLayersBuilder {
         // The batched reader (`GraphLinksFile`) of serverless deployments
         // loads the reindex entries of levels > 0 from a compact sidecar.
         // It only reads compressed formats.
-        if feature_flags().serverless_compatible() {
+        let upper_reindex_file = if feature_flags().serverless_compatible() {
             match format_param.as_format() {
                 GraphLinksFormat::Compressed | GraphLinksFormat::CompressedWithVectors => {
                     save_upper_reindex(path, &links)?;
+                    UpperReindexFile::Present
                 }
-                GraphLinksFormat::Plain => {}
+                GraphLinksFormat::Plain => UpperReindexFile::Absent,
             }
-        }
+        } else {
+            UpperReindexFile::Absent
+        };
 
         let entry_points = self.entry_points.into_inner();
 
@@ -265,6 +269,7 @@ impl GraphLayersBuilder {
             entry_points,
             visited_pool: self.visited_pool,
             residency,
+            upper_reindex_file,
         })
     }
 
@@ -277,6 +282,7 @@ impl GraphLayersBuilder {
             entry_points: self.entry_points.into_inner(),
             visited_pool: self.visited_pool,
             residency: GraphLinksResidency::Pinned,
+            upper_reindex_file: UpperReindexFile::Absent,
         }
     }
 
