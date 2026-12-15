@@ -16,9 +16,10 @@ impl From<ShardGenerationsInfo> for grpc::ShardGenerationsInfo {
 
         Self {
             version,
-            generations: Vec::from(generations)
-                .into_iter()
-                .map(|Generation { id, start }| grpc::ShardGeneration {
+            generations: generations
+                .as_slice()
+                .iter()
+                .map(|&Generation { id, start }| grpc::ShardGeneration {
                     id: id.to_string(),
                     start,
                 })
@@ -47,7 +48,8 @@ impl TryFrom<grpc::ShardGenerationsInfo> for ShardGenerationsInfo {
             })
             .collect::<Result<Vec<_>, tonic::Status>>()?;
 
-        let generations = ShardGenerations::try_from(generations).map_err(|err| {
+        let generations = ShardGenerations(generations);
+        generations.validate().map_err(|err| {
             tonic::Status::invalid_argument(format!("invalid shard generations: {err}"))
         })?;
 

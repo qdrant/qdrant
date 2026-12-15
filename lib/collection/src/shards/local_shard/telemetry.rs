@@ -93,7 +93,7 @@ impl LocalShard {
         } = size_stats;
         // Judged against the version read together with the size stats, so the segments are only
         // locked once
-        let generations = ShardGenerationsInfo::new(&self.generations, version);
+        let generations = ShardGenerationsInfo::new(version, &self.generations);
 
         Ok(LocalShardTelemetry {
             variant_name: None,

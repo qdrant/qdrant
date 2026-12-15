@@ -113,7 +113,10 @@ fn test_parse_error_names_the_problem() {
         "segments": {},
     });
     let err = serde_json::from_value::<SnapshotManifest>(decreasing).unwrap_err();
-    assert!(err.to_string().contains("must not decrease"), "{err}");
+    assert!(
+        err.to_string().contains("before the previous generation"),
+        "{err}"
+    );
 
     let missing_segments = json!({ "generations": [] });
     let err = serde_json::from_value::<SnapshotManifest>(missing_segments).unwrap_err();
