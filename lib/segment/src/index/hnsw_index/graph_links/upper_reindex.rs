@@ -44,6 +44,7 @@ pub const UPPER_REINDEX_FILE: &str = "links_upper_reindex.bin";
 const MAGIC: [u8; 8] = *b"QDRANTUR";
 const FORMAT_VERSION: u32 = 1;
 const PLANES_COUNT: usize = size_of::<PointOffsetType>();
+const COUNTS_SIZE: usize = 2 * size_of::<u64>();
 
 pub fn upper_reindex_path(dir: &Path) -> PathBuf {
     dir.join(UPPER_REINDEX_FILE)
@@ -112,7 +113,7 @@ impl UpperReindex {
         point_count: u64,
         upper_count: u64,
     ) -> OperationResult<Self> {
-        let result = decode(bytes, point_count).and_then(|back_index| {
+        let result = decode(bytes, point_count, upper_count).and_then(|back_index| {
             if back_index.len() as u64 != upper_count {
                 return Err(format!(
                     "{} points listed, the links file has {upper_count} points on levels > 0",
@@ -207,7 +208,11 @@ fn encode(back_index: &[PointOffsetType], point_count: u64) -> std::io::Result<V
     writer.into_inner()?.finish()
 }
 
-fn decode(bytes: &[u8], expected_point_count: u64) -> Result<Vec<PointOffsetType>, String> {
+fn decode(
+    bytes: &[u8],
+    expected_point_count: u64,
+    max_count: u64,
+) -> Result<Vec<PointOffsetType>, String> {
     let (header, payload) =
         Header::ref_from_prefix(bytes).map_err(|_| "file is shorter than the header")?;
     if header.magic != MAGIC {
@@ -217,7 +222,13 @@ fn decode(bytes: &[u8], expected_point_count: u64) -> Result<Vec<PointOffsetType
         return Err(format!("unsupported version {}", header.version.get()));
     }
 
-    let raw = zstd::decode_all(payload).map_err(|err| err.to_string())?;
+    // A small corrupted payload can expand to any size.
+    let capacity = usize::try_from(max_count)
+        .ok()
+        .and_then(|count| count.checked_mul(PLANES_COUNT))
+        .and_then(|deltas| deltas.checked_add(COUNTS_SIZE))
+        .ok_or_else(|| format!("{max_count} points on levels > 0 do not fit in memory"))?;
+    let raw = zstd::bulk::decompress(payload, capacity).map_err(|err| err.to_string())?;
     let (point_count, rest) =
         U64::read_from_prefix(&raw).map_err(|_| "point count is truncated")?;
     if point_count.get() != expected_point_count {
@@ -262,18 +273,22 @@ mod tests {
     fn test_roundtrip() {
         let back_index = [5, 7, 1, 2, 9, 0, u32::MAX - 1, 3];
         let encoded = encode(&back_index, u64::from(u32::MAX)).unwrap();
-        assert_eq!(decode(&encoded, u64::from(u32::MAX)).unwrap(), back_index);
+        let max_count = back_index.len() as u64;
+        assert_eq!(
+            decode(&encoded, u64::from(u32::MAX), max_count).unwrap(),
+            back_index,
+        );
 
         let encoded = encode(&[], 0).unwrap();
-        assert!(decode(&encoded, 0).unwrap().is_empty());
+        assert!(decode(&encoded, 0, 0).unwrap().is_empty());
     }
 
     #[test]
     fn test_rejects_corruption() {
         let encoded = encode(&[1, 2, 3], 10).unwrap();
-        assert!(decode(&encoded[..encoded.len() - 1], 10).is_err());
-        assert!(decode(&encoded[..4], 10).is_err());
-        assert!(decode(&encoded, 11).is_err());
+        assert!(decode(&encoded[..encoded.len() - 1], 10, 3).is_err());
+        assert!(decode(&encoded[..4], 10, 3).is_err());
+        assert!(decode(&encoded, 11, 3).is_err());
     }
 
     #[test]
