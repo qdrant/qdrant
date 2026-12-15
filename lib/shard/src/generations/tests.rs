@@ -245,8 +245,8 @@ fn test_fork_point_uses_latest_shared_generation() {
 
 #[test]
 fn test_fork_point_capped_at_reader_version() {
-    // The reader's list has generations that start above its version: B ends at C's start, 20,
-    // but no further than the reader's version
+    // The reader's list has generations that start above its version. `visible` drops them, so
+    // the shared generation A ends at the reader's version, not at B's start
     let reader = list(&[(A, 0), (B, 10), (C, 20)]);
     let source = list(&[(A, 0)]);
 

@@ -193,8 +193,7 @@ impl ShardGenerations {
     ///
     /// Up to the fork point, both replicas have the same files. It's where the latest generation
     /// they share ends: the earlier of its end on the reader and its end on the source. A
-    /// generation ends where the next one starts, or at the replica's version for the last one,
-    /// and never past the replica's version: a list may hold generations that start above it.
+    /// generation ends where the next one starts, or at the replica's version for the last one.
     ///
     /// `None` if the lists share no generation.
     ///
@@ -210,9 +209,9 @@ impl ShardGenerations {
         let reader = reader.visible(reader_version);
         let source = source.visible(source_version);
 
-        // Quadratic in the list lengths, which is fine while both are capped by
-        // `MAX_GENERATIONS` (16). If the cap is raised or dropped, look up the source's ids in a
-        // map instead.
+        // The product of the list lengths. The source's own list is capped by `MAX_GENERATIONS`
+        // (16), so it's linear in the reader's list, which comes from a request and isn't capped.
+        // If the source's cap is raised or dropped, look up its ids in a map instead.
         let (reader_index, source_index) =
             reader
                 .0
@@ -244,7 +243,10 @@ impl ShardGenerations {
         }
     }
 
-    /// Where the generation at `index` ends, on a shard at `version`: no later than `version`.
+    /// Where the generation at `index` ends, on a shard at `version`.
+    ///
+    /// Never past `version`. A [visible](Self::visible) list has no generation that starts at or
+    /// after it, so this only guards against a caller that skips `visible`.
     fn end_of(&self, index: usize, version: SeqNumberType) -> SeqNumberType {
         match self.0.get(index + 1) {
             Some(next) => next.start.min(version),

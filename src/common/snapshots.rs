@@ -12,6 +12,7 @@ use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
 use collection::shards::shard_holder::shard_not_found_error;
 use collection::shards::transfer::RecoveryStage;
+use shard::generations::SyncKind;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest, max_version};
 use storage::content_manager::errors::StorageError;
@@ -89,12 +90,20 @@ pub async fn stream_shard_snapshot(
         //
         // Equal versions only mean equal files as far as both shards share a history, so the
         // reader's manifest is compared as the snapshot will compare it.
-        let (_, old_manifest) = old_manifest.clone().for_partial_snapshot(
+        let (sync_kind, old_manifest) = old_manifest.clone().for_partial_snapshot(
             current_manifest.generations(),
             max_version(current_manifest.segments()),
         );
 
-        if old_manifest.same_segments(&current_manifest) {
+        // A reader that shares no history must get a snapshot, even when both manifests come out
+        // empty: recovering it drops the reader's segments
+        let is_full_sync = match sync_kind {
+            Some(SyncKind::Full) => true,
+            Some(SyncKind::Forward { fork_point: _ } | SyncKind::Rewind { fork_point: _ })
+            | None => false,
+        };
+
+        if !is_full_sync && old_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
     }
