@@ -24,6 +24,7 @@ use crate::index::field_index::numeric_index::{
 use crate::index::field_index::{
     CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition, PayloadFieldIndexRead,
 };
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -426,6 +427,47 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
             | ReadOnlyFieldIndex::UuidIndex(_)
             | ReadOnlyFieldIndex::UuidMapIndex(_)
             | ReadOnlyFieldIndex::NullIndex(_) => Ok(None),
+        }
+    }
+
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool> {
+        match (self, kind) {
+            (ReadOnlyFieldIndex::IntMapIndex(index), ExactMatchKind::Integers) => {
+                let telemetry = index.get_telemetry_data();
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (ReadOnlyFieldIndex::KeywordIndex(index), ExactMatchKind::Strings) => {
+                let telemetry = index.get_telemetry_data();
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (ReadOnlyFieldIndex::BoolIndex(index), ExactMatchKind::Bools) => {
+                let telemetry = index.get_telemetry_data()?;
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (
+                ReadOnlyFieldIndex::IntMapIndex(_),
+                ExactMatchKind::Strings | ExactMatchKind::Bools,
+            )
+            | (
+                ReadOnlyFieldIndex::KeywordIndex(_),
+                ExactMatchKind::Integers | ExactMatchKind::Bools,
+            )
+            | (
+                ReadOnlyFieldIndex::BoolIndex(_),
+                ExactMatchKind::Strings | ExactMatchKind::Integers,
+            )
+            | (ReadOnlyFieldIndex::IntIndex(_), _)
+            | (ReadOnlyFieldIndex::DatetimeIndex(_), _)
+            | (ReadOnlyFieldIndex::FloatIndex(_), _)
+            | (ReadOnlyFieldIndex::GeoIndex(_), _)
+            | (ReadOnlyFieldIndex::FullTextIndex(_), _)
+            | (ReadOnlyFieldIndex::UuidIndex(_), _)
+            | (ReadOnlyFieldIndex::UuidMapIndex(_), _)
+            | (ReadOnlyFieldIndex::NullIndex(_), _)
+            | (ReadOnlyFieldIndex::Nested(_), _) => Ok(false),
         }
     }
 }

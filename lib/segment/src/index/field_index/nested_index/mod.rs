@@ -53,6 +53,7 @@ use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::payload_config::{FullPayloadIndexType, PayloadIndexType};
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -683,5 +684,9 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
             &self.element_map,
             checker,
         )))
+    }
+
+    fn is_single_valued_exact_match(&self, _kind: ExactMatchKind) -> OperationResult<bool> {
+        Ok(false)
     }
 }

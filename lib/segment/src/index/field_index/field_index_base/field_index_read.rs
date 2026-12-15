@@ -9,6 +9,7 @@ use crate::index::field_index::facet_index::FacetIndex;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::nested_index::ElementConditionChecker;
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -118,4 +119,9 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
         array_key: &JsonPath,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ElementConditionChecker<'a>>>;
+
+    /// Whether this index serves exact-match (`Match::Value` / `Match::Any`)
+    /// conditions of `kind` using canonical keys where every indexed point
+    /// currently holds at most one value.
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool>;
 }

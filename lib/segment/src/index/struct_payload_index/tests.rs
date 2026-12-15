@@ -1016,3 +1016,205 @@ fn must_not_checks_most_probable_condition_first() {
         assert!(filter.must_not()[0].check(10).unwrap());
     });
 }
+
+#[test]
+fn same_field_cardinality_respects_single_vs_multi_valued_indexes() {
+    let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    let kws = ["red", "blue", "green", "yellow"];
+    let cats = ["x", "y"];
+    let multi_tags = [vec!["a-1", "b-2"], vec!["a-1", "b-1"], vec!["a-2", "b-2"]];
+
+    for i in 0..500u64 {
+        segment
+            .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 0.0]))
+            .unwrap();
+        let kw = kws[(i as usize) % kws.len()];
+        let cat = cats[(i as usize) % cats.len()];
+        let tags = &multi_tags[(i as usize) % multi_tags.len()];
+        let code = (i % 4) + 1;
+        let flag = i % 2 == 0;
+        let payload: Payload = serde_json::from_value(serde_json::json!({
+            "kw": kw,
+            "cat": cat,
+            "tags": tags,
+            "code": code,
+            "flag": flag,
+        }))
+        .unwrap();
+        segment
+            .set_full_payload(1000 + i, i.into(), &payload)
+            .unwrap();
+    }
+
+    let kw_key = JsonPath::from_str("kw").unwrap();
+    let cat_key = JsonPath::from_str("cat").unwrap();
+    let tags_key = JsonPath::from_str("tags").unwrap();
+    let code_key = JsonPath::from_str("code").unwrap();
+    let flag_key = JsonPath::from_str("flag").unwrap();
+
+    segment
+        .create_field_index(
+            2000,
+            &kw_key,
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            2001,
+            &cat_key,
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            2002,
+            &tags_key,
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            2003,
+            &code_key,
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Integer)),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            2004,
+            &flag_key,
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)),
+        )
+        .unwrap();
+
+    let match_kw = |key: &JsonPath, val: &str| {
+        Condition::Field(FieldCondition::new_match(
+            key.clone(),
+            Match::new_value(ValueVariants::String(val.to_string())),
+        ))
+    };
+
+    segment.payload_index.borrow().with_view(|view| {
+        let is_stopped = AtomicBool::new(false);
+
+        // Issue #10125 exact repro: must(kw=red) + must_not(kw=blue)
+        let f_same = Filter {
+            must: Some(vec![match_kw(&kw_key, "red")]),
+            must_not: Some(vec![match_kw(&kw_key, "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let exact_same = view.query_points(&f_same, &is_stopped).unwrap().len();
+        let est_same = view.estimate_cardinality(&f_same).unwrap();
+        assert_eq!(est_same.exp, exact_same);
+        assert_eq!(exact_same, 125);
+
+        // Single-valued contradiction: must(kw=red) + must(kw=blue)
+        let f_contra = Filter {
+            must: Some(vec![match_kw(&kw_key, "red"), match_kw(&kw_key, "blue")]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let exact_contra = view.query_points(&f_contra, &is_stopped).unwrap().len();
+        let est_contra = view.estimate_cardinality(&f_contra).unwrap();
+        assert_eq!(exact_contra, 0);
+        assert_eq!((est_contra.min, est_contra.exp, est_contra.max), (0, 0, 0));
+        assert!(!est_contra.primary_clauses.is_empty());
+
+        // Single-valued multiple must_not: must_not(kw=red) + must_not(kw=blue)
+        let f_not = Filter {
+            must: None,
+            must_not: Some(vec![match_kw(&kw_key, "red"), match_kw(&kw_key, "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let exact_not = view.query_points(&f_not, &is_stopped).unwrap().len();
+        let est_not = view.estimate_cardinality(&f_not).unwrap();
+        assert_eq!(est_not.exp, exact_not);
+        assert_eq!(exact_not, 250);
+
+        // Single-valued should: should(kw=red, kw=blue)
+        let f_should = Filter {
+            must: None,
+            must_not: None,
+            should: Some(vec![match_kw(&kw_key, "red"), match_kw(&kw_key, "blue")]),
+            min_should: None,
+        };
+        let exact_should = view.query_points(&f_should, &is_stopped).unwrap().len();
+        let est_should = view.estimate_cardinality(&f_should).unwrap();
+        assert_eq!(est_should.exp, exact_should);
+        assert_eq!(exact_should, 250);
+
+        // Multi-valued keyword array ("tags"): must(a-1) + must_not(b-2) must NOT assume mutual exclusion
+        let f_multi = Filter {
+            must: Some(vec![match_kw(&tags_key, "a-1")]),
+            must_not: Some(vec![match_kw(&tags_key, "b-2")]),
+            should: None,
+            min_should: None,
+        };
+        let count_a1 = view
+            .estimate_cardinality(&Filter::new_must(match_kw(&tags_key, "a-1")))
+            .unwrap()
+            .exp;
+        let est_multi = view.estimate_cardinality(&f_multi).unwrap();
+        assert!(est_multi.exp < count_a1);
+
+        // Multi-valued exact contradiction: must(a-1) + must_not(a-1) == 0
+        let f_multi_contra = Filter {
+            must: Some(vec![match_kw(&tags_key, "a-1")]),
+            must_not: Some(vec![match_kw(&tags_key, "a-1")]),
+            should: None,
+            min_should: None,
+        };
+        let est_multi_contra = view.estimate_cardinality(&f_multi_contra).unwrap();
+        assert_eq!(
+            (
+                est_multi_contra.min,
+                est_multi_contra.exp,
+                est_multi_contra.max
+            ),
+            (0, 0, 0)
+        );
+
+        // Single-valued integer index
+        let match_int = |v: i64| {
+            Condition::Field(FieldCondition::new_match(
+                code_key.clone(),
+                Match::new_value(ValueVariants::Integer(v)),
+            ))
+        };
+        let f_int = Filter {
+            must: Some(vec![match_int(1)]),
+            must_not: Some(vec![match_int(2)]),
+            should: None,
+            min_should: None,
+        };
+        assert_eq!(
+            view.estimate_cardinality(&f_int).unwrap().exp,
+            view.query_points(&f_int, &is_stopped).unwrap().len(),
+        );
+
+        // Single-valued bool index
+        let match_bool = |v: bool| {
+            Condition::Field(FieldCondition::new_match(
+                flag_key.clone(),
+                Match::new_value(ValueVariants::Bool(v)),
+            ))
+        };
+        let f_bool = Filter {
+            must: Some(vec![match_bool(true)]),
+            must_not: Some(vec![match_bool(false)]),
+            should: None,
+            min_should: None,
+        };
+        assert_eq!(
+            view.estimate_cardinality(&f_bool).unwrap().exp,
+            view.query_points(&f_bool, &is_stopped).unwrap().len(),
+        );
+    });
+}

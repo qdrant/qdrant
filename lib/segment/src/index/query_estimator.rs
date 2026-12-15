@@ -5,11 +5,18 @@
 
 use std::cmp::{max, min};
 
+use ahash::AHashMap;
+use fnv::FnvBuildHasher;
+use indexmap::IndexSet;
 use itertools::Itertools;
 
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::{CardinalityEstimation, PrimaryCondition};
-use crate::types::{Condition, Filter, MinShould};
+use crate::json_path::JsonPath;
+use crate::types::{
+    AnyVariants, Condition, FieldCondition, Filter, IntPayloadType, Match, MatchAny, MatchValue,
+    MinShould, ValueVariants,
+};
 
 /// Re-estimate cardinality based on number of available vectors
 /// Assuming that deleted vectors are not correlated with the filter
@@ -231,22 +238,298 @@ pub fn combine_must_estimations(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactMatchKind {
+    Strings,
+    Integers,
+    Bools,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ExactMatchValues {
+    Strings(IndexSet<String, FnvBuildHasher>),
+    Integers(IndexSet<IntPayloadType, FnvBuildHasher>),
+    Bools(Vec<bool>),
+}
+
+impl ExactMatchValues {
+    fn from_condition(condition: &Condition) -> Option<(&JsonPath, Self)> {
+        let field = match condition {
+            Condition::Field(field) => field,
+            Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::Nested(_)
+            | Condition::Filter(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_) => return None,
+        };
+
+        let FieldCondition {
+            key,
+            r#match,
+            range,
+            geo_bounding_box,
+            geo_radius,
+            geo_polygon,
+            values_count,
+            is_empty,
+            is_null,
+        } = field;
+
+        if range.is_some()
+            || geo_bounding_box.is_some()
+            || geo_radius.is_some()
+            || geo_polygon.is_some()
+            || values_count.is_some()
+            || is_empty.is_some()
+            || is_null.is_some()
+        {
+            return None;
+        }
+
+        let values = match r#match.as_ref()? {
+            Match::Value(MatchValue { value }) => match value {
+                ValueVariants::String(s) => Self::Strings([s.clone()].into_iter().collect()),
+                ValueVariants::Integer(i) => Self::Integers([*i].into_iter().collect()),
+                ValueVariants::Bool(b) => Self::Bools(vec![*b]),
+            },
+            Match::Any(MatchAny { any }) => match any {
+                AnyVariants::Strings(set) => Self::Strings(set.clone()),
+                AnyVariants::Integers(set) => Self::Integers(set.clone()),
+            },
+            Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_)
+            | Match::Prefix(_)
+            | Match::Substring(_)
+            | Match::Except(_) => return None,
+        };
+
+        Some((key, values))
+    }
+
+    fn kind(&self) -> ExactMatchKind {
+        match self {
+            Self::Strings(_) => ExactMatchKind::Strings,
+            Self::Integers(_) => ExactMatchKind::Integers,
+            Self::Bools(_) => ExactMatchKind::Bools,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Strings(set) => set.len(),
+            Self::Integers(set) => set.len(),
+            Self::Bools(vec) => vec.len(),
+        }
+    }
+
+    fn same_variant(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Strings(_), Self::Strings(_))
+                | (Self::Integers(_), Self::Integers(_))
+                | (Self::Bools(_), Self::Bools(_))
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Strings(set) => set.is_empty(),
+            Self::Integers(set) => set.is_empty(),
+            Self::Bools(vec) => vec.is_empty(),
+        }
+    }
+
+    fn is_subset_of(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (Self::Strings(a), Self::Strings(b)) => Some(a.is_subset(b)),
+            (Self::Integers(a), Self::Integers(b)) => Some(a.is_subset(b)),
+            (Self::Bools(a), Self::Bools(b)) => Some(a.iter().all(|v| b.contains(v))),
+            (Self::Strings(_), Self::Integers(_) | Self::Bools(_))
+            | (Self::Integers(_), Self::Strings(_) | Self::Bools(_))
+            | (Self::Bools(_), Self::Strings(_) | Self::Integers(_)) => None,
+        }
+    }
+
+    fn intersect_with(&mut self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Strings(a), Self::Strings(b)) => {
+                a.retain(|v| b.contains(v));
+                true
+            }
+            (Self::Integers(a), Self::Integers(b)) => {
+                a.retain(|v| b.contains(v));
+                true
+            }
+            (Self::Bools(a), Self::Bools(b)) => {
+                a.retain(|v| b.contains(v));
+                true
+            }
+            (Self::Strings(_), Self::Integers(_) | Self::Bools(_))
+            | (Self::Integers(_), Self::Strings(_) | Self::Bools(_))
+            | (Self::Bools(_), Self::Strings(_) | Self::Integers(_)) => false,
+        }
+    }
+
+    fn union_with(&mut self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Strings(a), Self::Strings(b)) => {
+                a.extend(b.iter().cloned());
+                true
+            }
+            (Self::Integers(a), Self::Integers(b)) => {
+                a.extend(b.iter().copied());
+                true
+            }
+            (Self::Bools(a), Self::Bools(b)) => {
+                for &v in b {
+                    if !a.contains(&v) {
+                        a.push(v);
+                    }
+                }
+                true
+            }
+            (Self::Strings(_), Self::Integers(_) | Self::Bools(_))
+            | (Self::Integers(_), Self::Strings(_) | Self::Bools(_))
+            | (Self::Bools(_), Self::Strings(_) | Self::Integers(_)) => false,
+        }
+    }
+
+    fn difference_with(&mut self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Strings(a), Self::Strings(b)) => {
+                a.retain(|v| !b.contains(v));
+                true
+            }
+            (Self::Integers(a), Self::Integers(b)) => {
+                a.retain(|v| !b.contains(v));
+                true
+            }
+            (Self::Bools(a), Self::Bools(b)) => {
+                a.retain(|v| !b.contains(v));
+                true
+            }
+            (Self::Strings(_), Self::Integers(_) | Self::Bools(_))
+            | (Self::Integers(_), Self::Strings(_) | Self::Bools(_))
+            | (Self::Bools(_), Self::Strings(_) | Self::Integers(_)) => false,
+        }
+    }
+
+    fn single_value_conditions(&self, key: &JsonPath) -> Vec<Condition> {
+        match self {
+            Self::Strings(set) => set
+                .iter()
+                .map(|s| {
+                    Condition::Field(FieldCondition::new_match(
+                        key.clone(),
+                        Match::new_value(ValueVariants::String(s.clone())),
+                    ))
+                })
+                .collect(),
+            Self::Integers(set) => set
+                .iter()
+                .map(|&i| {
+                    Condition::Field(FieldCondition::new_match(
+                        key.clone(),
+                        Match::new_value(ValueVariants::Integer(i)),
+                    ))
+                })
+                .collect(),
+            Self::Bools(vec) => vec
+                .iter()
+                .map(|&b| {
+                    Condition::Field(FieldCondition::new_match(
+                        key.clone(),
+                        Match::new_value(ValueVariants::Bool(b)),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
+fn estimate_disjoint_values<F, S>(
+    estimator: &F,
+    is_single_valued: &S,
+    key: &JsonPath,
+    values: &ExactMatchValues,
+    total: usize,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+{
+    let mut min_sum = 0usize;
+    let mut exp_sum = 0usize;
+    let mut max_sum = 0usize;
+    for cond in values.single_value_conditions(key) {
+        let est = estimate_condition_with_field_info(estimator, is_single_valued, &cond, total)?;
+        min_sum = min_sum.saturating_add(est.min);
+        exp_sum = exp_sum.saturating_add(est.exp);
+        max_sum = max_sum.saturating_add(est.max);
+    }
+    Ok(CardinalityEstimation {
+        primary_clauses: vec![],
+        min: min_sum.min(total),
+        exp: exp_sum.min(total),
+        max: max_sum.min(total),
+    })
+}
+
+fn best_primary_clauses_for_conditions<F, S>(
+    estimator: &F,
+    is_single_valued: &S,
+    conditions: &[Condition],
+    indices: &[usize],
+    total: usize,
+) -> OperationResult<Vec<PrimaryCondition>>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+{
+    let mut best: Option<(usize, Vec<PrimaryCondition>)> = None;
+    for &idx in indices {
+        let est = estimate_condition_with_field_info(
+            estimator,
+            is_single_valued,
+            &conditions[idx],
+            total,
+        )?;
+        if !est.primary_clauses.is_empty()
+            && best
+                .as_ref()
+                .is_none_or(|(best_exp, _)| est.exp < *best_exp)
+        {
+            best = Some((est.exp, est.primary_clauses));
+        }
+    }
+    Ok(best.map(|(_, clauses)| clauses).unwrap_or_default())
+}
+
 /// Estimate a single condition, bounded by `total`.
 ///
 /// The combinators below treat `estimation / total` as a probability, so they only keep
 /// `min <= exp <= max` when every input is within `total`. A field index can estimate above
 /// `total`: under append-only deletion it still counts tombstoned points until the segment is
 /// rebuilt, while `total` only counts available points.
-fn estimate_condition<F>(
+fn estimate_condition_with_field_info<F, S>(
     estimator: &F,
+    is_single_valued: &S,
     condition: &Condition,
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
 {
     match condition {
-        Condition::Filter(filter) => estimate_filter(estimator, filter, total),
+        Condition::Filter(filter) => {
+            estimate_filter_with_field_info(estimator, is_single_valued, filter, total)
+        }
         Condition::Field(_)
         | Condition::IsEmpty(_)
         | Condition::IsNull(_)
@@ -269,19 +552,196 @@ pub fn estimate_filter<F>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
 {
+    let never_single_valued = |_: &JsonPath, _: ExactMatchKind| Ok(false);
+    estimate_filter_with_field_info(estimator, &never_single_valued, filter, total)
+}
+
+pub fn estimate_filter_with_field_info<F, S>(
+    estimator: &F,
+    is_single_valued: &S,
+    filter: &Filter,
+    total: usize,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+{
+    let must = filter.must.as_deref().unwrap_or(&[]);
+    let must_not = filter.must_not.as_deref().unwrap_or(&[]);
+
+    // Group pure exact-match conditions across `must` and `must_not` by key so
+    // dependent conditions on the same field (contradictions or single-valued
+    // mutually exclusive values) are resolved once instead of assuming independence.
+    let mut keys_in_order: Vec<&JsonPath> = Vec::new();
+    let mut must_groups: AHashMap<&JsonPath, Vec<(usize, ExactMatchValues)>> = AHashMap::new();
+    let mut must_not_groups: AHashMap<&JsonPath, Vec<(usize, ExactMatchValues)>> = AHashMap::new();
+
+    for (idx, cond) in must.iter().enumerate() {
+        if let Some((key, values)) = ExactMatchValues::from_condition(cond) {
+            if !must_groups.contains_key(key) && !must_not_groups.contains_key(key) {
+                keys_in_order.push(key);
+            }
+            must_groups.entry(key).or_default().push((idx, values));
+        }
+    }
+    for (idx, cond) in must_not.iter().enumerate() {
+        if let Some((key, values)) = ExactMatchValues::from_condition(cond) {
+            if !must_groups.contains_key(key) && !must_not_groups.contains_key(key) {
+                keys_in_order.push(key);
+            }
+            must_not_groups.entry(key).or_default().push((idx, values));
+        }
+    }
+
+    let mut consumed_must = vec![false; must.len()];
+    let mut consumed_must_not = vec![false; must_not.len()];
     let mut filter_estimations: Vec<CardinalityEstimation> = vec![];
 
-    match &filter.must {
-        Some(conditions) if !conditions.is_empty() => {
-            filter_estimations.push(estimate_must(estimator, conditions, total)?);
+    for key in keys_in_order {
+        let must_group = must_groups.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        let must_not_group = must_not_groups.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        if must_group.len() + must_not_group.len() < 2 {
+            continue;
         }
-        Some(_) | None => {}
+
+        let Some((_, first_values)) = must_group.first().or_else(|| must_not_group.first()) else {
+            continue;
+        };
+        if !must_group
+            .iter()
+            .chain(must_not_group.iter())
+            .all(|(_, v)| v.same_variant(first_values))
+        {
+            continue;
+        }
+
+        let union_not = must_not_group.first().map(|(_, v)| {
+            let mut acc = v.clone();
+            for (_, next) in &must_not_group[1..] {
+                acc.union_with(next);
+            }
+            acc
+        });
+
+        let must_indices: Vec<usize> = must_group.iter().map(|&(idx, _)| idx).collect();
+
+        // A point must hold at least one value from each `must` MatchAny/MatchValue;
+        // if every allowed value of any `must` condition is excluded by `must_not`,
+        // the filter is empty even for multi-valued arrays.
+        if let Some(excluded) = &union_not
+            && !must_group.is_empty()
+            && must_group
+                .iter()
+                .any(|(_, m)| m.is_subset_of(excluded) == Some(true))
+        {
+            for &idx in &must_indices {
+                consumed_must[idx] = true;
+            }
+            for &(idx, _) in must_not_group {
+                consumed_must_not[idx] = true;
+            }
+            let primary_clauses = best_primary_clauses_for_conditions(
+                estimator,
+                is_single_valued,
+                must,
+                &must_indices,
+                total,
+            )?;
+            filter_estimations.push(CardinalityEstimation {
+                primary_clauses,
+                min: 0,
+                exp: 0,
+                max: 0,
+            });
+            continue;
+        }
+
+        if !is_single_valued(key, first_values.kind())? {
+            continue;
+        }
+
+        for &idx in &must_indices {
+            consumed_must[idx] = true;
+        }
+        for &(idx, _) in must_not_group {
+            consumed_must_not[idx] = true;
+        }
+
+        if !must_group.is_empty() {
+            let mut surviving = must_group[0].1.clone();
+            for (_, next) in &must_group[1..] {
+                surviving.intersect_with(next);
+            }
+            if let Some(excluded) = &union_not {
+                surviving.difference_with(excluded);
+            }
+
+            if surviving.is_empty() {
+                let primary_clauses = best_primary_clauses_for_conditions(
+                    estimator,
+                    is_single_valued,
+                    must,
+                    &must_indices,
+                    total,
+                )?;
+                filter_estimations.push(CardinalityEstimation {
+                    primary_clauses,
+                    min: 0,
+                    exp: 0,
+                    max: 0,
+                });
+            } else if surviving.len() == 1
+                && let Some(&(orig_idx, _)) = must_group.iter().find(|(_, v)| v == &surviving)
+            {
+                filter_estimations.push(estimate_condition_with_field_info(
+                    estimator,
+                    is_single_valued,
+                    &must[orig_idx],
+                    total,
+                )?);
+            } else {
+                let mut est =
+                    estimate_disjoint_values(estimator, is_single_valued, key, &surviving, total)?;
+                est.primary_clauses = best_primary_clauses_for_conditions(
+                    estimator,
+                    is_single_valued,
+                    must,
+                    &must_indices,
+                    total,
+                )?;
+                filter_estimations.push(est);
+            }
+        } else if let Some(excluded) = &union_not {
+            let union_est =
+                estimate_disjoint_values(estimator, is_single_valued, key, excluded, total)?;
+            filter_estimations.push(invert_estimation(&union_est, total));
+        }
     }
-    match &filter.should {
-        Some(conditions) if !conditions.is_empty() => {
-            filter_estimations.push(estimate_should(estimator, conditions, total)?);
-        }
-        Some(_) | None => {}
+
+    let remaining_must: Vec<&Condition> = must
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| !consumed_must[idx])
+        .map(|(_, cond)| cond)
+        .collect();
+    if !remaining_must.is_empty() {
+        filter_estimations.push(estimate_must(
+            estimator,
+            is_single_valued,
+            &remaining_must,
+            total,
+        )?);
+    }
+
+    if let Some(conditions) = &filter.should
+        && !conditions.is_empty()
+    {
+        filter_estimations.push(estimate_should(
+            estimator,
+            is_single_valued,
+            conditions,
+            total,
+        )?);
     }
     if let Some(MinShould {
         conditions,
@@ -289,42 +749,125 @@ where
     }) = &filter.min_should
     {
         filter_estimations.push(estimate_min_should(
-            estimator, conditions, *min_count, total,
-        )?)
+            estimator,
+            is_single_valued,
+            conditions,
+            *min_count,
+            total,
+        )?);
     }
-    match &filter.must_not {
-        Some(conditions) if !conditions.is_empty() => {
-            filter_estimations.push(estimate_must_not(estimator, conditions, total)?)
-        }
-        Some(_) | None => {}
+
+    let remaining_must_not: Vec<&Condition> = must_not
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| !consumed_must_not[idx])
+        .map(|(_, cond)| cond)
+        .collect();
+    if !remaining_must_not.is_empty() {
+        filter_estimations.push(estimate_must_not(
+            estimator,
+            is_single_valued,
+            &remaining_must_not,
+            total,
+        )?);
     }
 
     Ok(combine_must_estimations(&filter_estimations, total))
 }
 
-fn estimate_should<F>(
+fn estimate_should<F, S>(
     estimator: &F,
+    is_single_valued: &S,
     conditions: &[Condition],
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
 {
-    let estimate = |x| estimate_condition(estimator, x, total);
-    let should_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_should_estimations(&should_estimations?, total))
+    let mut keys_in_order: Vec<&JsonPath> = Vec::new();
+    let mut groups: AHashMap<&JsonPath, Vec<(usize, ExactMatchValues)>> = AHashMap::new();
+    for (idx, cond) in conditions.iter().enumerate() {
+        if let Some((key, values)) = ExactMatchValues::from_condition(cond) {
+            if !groups.contains_key(key) {
+                keys_in_order.push(key);
+            }
+            groups.entry(key).or_default().push((idx, values));
+        }
+    }
+
+    let mut consumed = vec![false; conditions.len()];
+    let mut should_estimations: Vec<CardinalityEstimation> = Vec::new();
+
+    for key in keys_in_order {
+        let group = &groups[key];
+        if group.len() < 2 {
+            continue;
+        }
+        let first = &group[0].1;
+        if !group.iter().all(|(_, v)| v.same_variant(first)) {
+            continue;
+        }
+        if !is_single_valued(key, first.kind())? {
+            continue;
+        }
+
+        let mut union = first.clone();
+        for (_, next) in &group[1..] {
+            union.union_with(next);
+        }
+
+        let mut primary_clauses = Vec::new();
+        let mut all_indexed = true;
+        for &(idx, _) in group {
+            consumed[idx] = true;
+            let mut orig_est = estimate_condition_with_field_info(
+                estimator,
+                is_single_valued,
+                &conditions[idx],
+                total,
+            )?;
+            if orig_est.primary_clauses.is_empty() {
+                all_indexed = false;
+            } else if all_indexed {
+                primary_clauses.append(&mut orig_est.primary_clauses);
+            }
+        }
+        if !all_indexed {
+            primary_clauses.clear();
+        }
+
+        let mut est = estimate_disjoint_values(estimator, is_single_valued, key, &union, total)?;
+        est.primary_clauses = primary_clauses;
+        should_estimations.push(est);
+    }
+
+    for (idx, cond) in conditions.iter().enumerate() {
+        if !consumed[idx] {
+            should_estimations.push(estimate_condition_with_field_info(
+                estimator,
+                is_single_valued,
+                cond,
+                total,
+            )?);
+        }
+    }
+
+    Ok(combine_should_estimations(&should_estimations, total))
 }
 
-fn estimate_min_should<F>(
+fn estimate_min_should<F, S>(
     estimator: &F,
+    is_single_valued: &S,
     conditions: &[Condition],
     min_count: usize,
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
 {
-    let estimate = |x| estimate_condition(estimator, x, total);
+    let estimate = |x| estimate_condition_with_field_info(estimator, is_single_valued, x, total);
     let min_should_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
     Ok(combine_min_should_estimations(
         &min_should_estimations?,
@@ -333,15 +876,18 @@ where
     ))
 }
 
-fn estimate_must<F>(
+fn estimate_must<F, S>(
     estimator: &F,
-    conditions: &[Condition],
+    is_single_valued: &S,
+    conditions: &[&Condition],
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
 {
-    let estimate = |x| estimate_condition(estimator, x, total);
+    let estimate =
+        |x: &&Condition| estimate_condition_with_field_info(estimator, is_single_valued, x, total);
     let must_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
     Ok(combine_must_estimations(&must_estimations?, total))
 }
@@ -358,16 +904,18 @@ pub fn invert_estimation(
     }
 }
 
-fn estimate_must_not<F>(
+fn estimate_must_not<F, S>(
     estimator: &F,
-    conditions: &[Condition],
+    is_single_valued: &S,
+    conditions: &[&Condition],
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
 {
-    let estimate = |x| -> OperationResult<_> {
-        let estimation = estimate_condition(estimator, x, total)?;
+    let estimate = |x: &&Condition| -> OperationResult<_> {
+        let estimation = estimate_condition_with_field_info(estimator, is_single_valued, x, total)?;
         Ok(invert_estimation(&estimation, total))
     };
     let must_not_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
@@ -799,5 +1347,261 @@ mod tests {
         assert!(adjusted.min <= adjusted.exp && adjusted.exp <= adjusted.max);
         assert_eq!(adjusted.max, 4);
         assert_eq!(adjusted.exp, 4);
+    }
+
+    fn kw_eq(key: &str, value: &str) -> Condition {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new(key),
+            Match::new_value(ValueVariants::String(value.to_string())),
+        ))
+    }
+
+    fn kw_any(key: &str, values: &[&str]) -> Condition {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new(key),
+            Match::new_any(AnyVariants::Strings(
+                values.iter().map(|v| (*v).to_string()).collect(),
+            )),
+        ))
+    }
+
+    fn int_eq(key: &str, value: IntPayloadType) -> Condition {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new(key),
+            Match::new_value(ValueVariants::Integer(value)),
+        ))
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "estimate_filter expects an OperationResult"
+    )]
+    fn same_field_test_estimator(condition: &Condition) -> OperationResult<CardinalityEstimation> {
+        let Condition::Field(field) = condition else {
+            panic!("unexpected condition {condition:?}");
+        };
+        let count = match (field.key.to_string().as_str(), &field.r#match) {
+            (
+                "kw",
+                Some(Match::Value(MatchValue {
+                    value: ValueVariants::String(v),
+                })),
+            ) => match v.as_str() {
+                "red" => 130,
+                "blue" => 120,
+                "green" => 125,
+                "yellow" => 125,
+                _ => 0,
+            },
+            (
+                "kw",
+                Some(Match::Any(MatchAny {
+                    any: AnyVariants::Strings(vs),
+                })),
+            ) => {
+                let mut est = vs
+                    .iter()
+                    .map(|v| match v.as_str() {
+                        "red" => 130,
+                        "blue" => 120,
+                        "green" => 125,
+                        "yellow" => 125,
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+                // Deliberately report something distinct to detect unintended Any bypass
+                est = est.min(500);
+                return Ok(CardinalityEstimation::exact(est)
+                    .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone()))));
+            }
+            (
+                "cat",
+                Some(Match::Value(MatchValue {
+                    value: ValueVariants::String(v),
+                })),
+            ) => match v.as_str() {
+                "x" => 250,
+                "y" => 250,
+                _ => 0,
+            },
+            (
+                "kw",
+                Some(Match::Value(MatchValue {
+                    value: ValueVariants::Integer(i),
+                })),
+            ) => match i {
+                1 => 100,
+                2 => 100,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        Ok(CardinalityEstimation::exact(count)
+            .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone()))))
+    }
+
+    #[test]
+    fn single_valued_same_field_must_and_must_not() {
+        const N: usize = 500;
+        let single_kw = |key: &JsonPath, kind: ExactMatchKind| {
+            Ok(key.to_string() == "kw" && kind == ExactMatchKind::Strings)
+        };
+
+        // must(kw=red) AND must_not(kw=blue) == red (130), not 130 * (380/500) = 99
+        let filter = Filter {
+            must: Some(vec![kw_eq("kw", "red")]),
+            must_not: Some(vec![kw_eq("kw", "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!(est.min, 130);
+        assert_eq!(est.exp, 130);
+        assert_eq!(est.max, 130);
+        assert_eq!(est.primary_clauses.len(), 1);
+        assert!(est.is_primary(&kw_eq("kw", "red")));
+
+        // must(kw in [red, blue]) AND must_not(kw=blue) == red (130)
+        let filter = Filter {
+            must: Some(vec![kw_any("kw", &["red", "blue"])]),
+            must_not: Some(vec![kw_eq("kw", "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!(est.min, 130);
+        assert_eq!(est.exp, 130);
+        assert_eq!(est.max, 130);
+        assert!(!est.primary_clauses.is_empty());
+
+        // must(kw in [red, blue]) AND must_not(kw=green) == disjoint sum 130 + 120 = 250
+        let filter = Filter {
+            must: Some(vec![kw_any("kw", &["red", "blue"])]),
+            must_not: Some(vec![kw_eq("kw", "green")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!(est.min, 250);
+        assert_eq!(est.exp, 250);
+        assert_eq!(est.max, 250);
+
+        // must(kw=red) AND must(kw=blue) == 0 with smallest primary clause preserved
+        let filter = Filter {
+            must: Some(vec![kw_eq("kw", "red"), kw_eq("kw", "blue")]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!((est.min, est.exp, est.max), (0, 0, 0));
+        assert!(est.is_primary(&kw_eq("kw", "blue")));
+
+        // must_not(kw=red) AND must_not(kw=blue) == 500 - (130 + 120) = 250
+        let filter = Filter {
+            must: None,
+            must_not: Some(vec![kw_eq("kw", "red"), kw_eq("kw", "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!((est.min, est.exp, est.max), (250, 250, 250));
+
+        // should(kw=red, kw=blue) == 130 + 120 = 250 with both primary clauses
+        let filter = Filter {
+            must: None,
+            must_not: None,
+            should: Some(vec![kw_eq("kw", "red"), kw_eq("kw", "blue")]),
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!((est.min, est.exp, est.max), (250, 250, 250));
+        assert!(est.is_primary(&kw_eq("kw", "red")));
+        assert!(est.is_primary(&kw_eq("kw", "blue")));
+    }
+
+    #[test]
+    fn multi_valued_and_cross_field_preserve_independence() {
+        const N: usize = 500;
+        let multi_valued = |_: &JsonPath, _: ExactMatchKind| Ok(false);
+
+        // Multi-valued field: must(kw=red) AND must_not(kw=blue) preserves independence
+        let filter = Filter {
+            must: Some(vec![kw_eq("kw", "red")]),
+            must_not: Some(vec![kw_eq("kw", "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &multi_valued, &filter, N)
+                .unwrap();
+        // round(130/500 * 380/500 * 500) = 99
+        assert_eq!(est.exp, 99);
+
+        // Multi-valued exact contradiction: must(kw=red) AND must_not(kw=red) == 0
+        let filter = Filter {
+            must: Some(vec![kw_eq("kw", "red")]),
+            must_not: Some(vec![kw_eq("kw", "red")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &multi_valued, &filter, N)
+                .unwrap();
+        assert_eq!((est.min, est.exp, est.max), (0, 0, 0));
+        assert!(est.is_primary(&kw_eq("kw", "red")));
+
+        // Multi-valued MatchAny fully covered by multiple must_not == 0
+        let filter = Filter {
+            must: Some(vec![kw_any("kw", &["red", "blue"])]),
+            must_not: Some(vec![kw_eq("kw", "red"), kw_eq("kw", "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &multi_valued, &filter, N)
+                .unwrap();
+        assert_eq!((est.min, est.exp, est.max), (0, 0, 0));
+        assert!(!est.primary_clauses.is_empty());
+
+        // Cross-field must(kw=red) AND must(cat=x) preserves independence: 130 * 250 / 500 = 65
+        let single_kw = |key: &JsonPath, kind: ExactMatchKind| {
+            Ok(key.to_string() == "kw" && kind == ExactMatchKind::Strings)
+        };
+        let filter = Filter {
+            must: Some(vec![kw_eq("kw", "red"), kw_eq("cat", "x")]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        assert_eq!(est.exp, 65);
+
+        // Type-safe ExactMatchKind: single-valued Strings on "kw" must not mark Integers on "kw" single-valued
+        let filter = Filter {
+            must: Some(vec![int_eq("kw", 1)]),
+            must_not: Some(vec![int_eq("kw", 2)]),
+            should: None,
+            min_should: None,
+        };
+        let est =
+            estimate_filter_with_field_info(&same_field_test_estimator, &single_kw, &filter, N)
+                .unwrap();
+        // Independence: 100 * 400 / 500 = 80 (not collapsed to 100)
+        assert_eq!(est.exp, 80);
     }
 }

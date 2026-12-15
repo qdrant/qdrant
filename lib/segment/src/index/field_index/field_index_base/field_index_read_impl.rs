@@ -20,6 +20,7 @@ use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -378,6 +379,38 @@ impl FieldIndexRead for FieldIndex {
             | FieldIndex::UuidIndex(_)
             | FieldIndex::UuidMapIndex(_)
             | FieldIndex::NullIndex(_) => Ok(None),
+        }
+    }
+
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool> {
+        match (self, kind) {
+            (FieldIndex::IntMapIndex(index), ExactMatchKind::Integers) => {
+                let telemetry = index.get_telemetry_data();
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (FieldIndex::KeywordIndex(index), ExactMatchKind::Strings) => {
+                let telemetry = index.get_telemetry_data();
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (FieldIndex::BoolIndex(index), ExactMatchKind::Bools) => {
+                let telemetry = index.get_telemetry_data()?;
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (FieldIndex::IntMapIndex(_), ExactMatchKind::Strings | ExactMatchKind::Bools)
+            | (FieldIndex::KeywordIndex(_), ExactMatchKind::Integers | ExactMatchKind::Bools)
+            | (FieldIndex::BoolIndex(_), ExactMatchKind::Strings | ExactMatchKind::Integers)
+            | (FieldIndex::IntIndex(_), _)
+            | (FieldIndex::DatetimeIndex(_), _)
+            | (FieldIndex::FloatIndex(_), _)
+            | (FieldIndex::GeoIndex(_), _)
+            | (FieldIndex::FullTextIndex(_), _)
+            | (FieldIndex::UuidIndex(_), _)
+            | (FieldIndex::UuidMapIndex(_), _)
+            | (FieldIndex::NullIndex(_), _)
+            | (FieldIndex::Nested(_), _) => Ok(false),
         }
     }
 }
