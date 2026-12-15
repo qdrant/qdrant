@@ -232,8 +232,7 @@ async fn clean_marked_shards(
             Ok(true) => log::info!(
                 "Cleaned shard {shard_id} of collection {collection_id} after an aborted scale-down",
             ),
-            // A requested clean runs, or a transfer or resharding started. The end of either
-            // triggers another pass
+            // A transfer or resharding started, its end triggers another pass
             Ok(false) => {}
             Err(err) => log::warn!(
                 "Failed to clean shard {shard_id} of collection {collection_id}, it stays marked \

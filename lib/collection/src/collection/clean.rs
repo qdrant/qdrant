@@ -96,32 +96,40 @@ impl ShardCleanTasks {
 
     /// Clean a shard marked for cleanup, and await the result
     ///
-    /// The task removes the marker with id `marker` once the shard is clean. Returns `false` if a
-    /// requested clean of the shard is running, or if the task stopped early because a transfer
-    /// or resharding started.
+    /// The task removes the marker with id `marker` once the shard is clean. Returns `false` if
+    /// the task stopped early because a transfer or resharding started.
     pub(super) async fn clean_marked(
         &self,
         shards_holder: &SharedShardHolder,
         shard_id: ShardId,
         marker: Uuid,
     ) -> CollectionResult<bool> {
-        let mut receiver = {
-            let mut tasks = self.tasks.write();
-            match tasks.get(&shard_id) {
-                Some(task) if task.is_running() => match task.mode {
-                    // Don't cancel a clean that cluster manager waits for, it requests a clean
-                    // again while the shard is still marked
-                    CleanMode::Requested => return Ok(false),
-                    // Join, cleaning again would not delete more. A newer marker triggers again.
-                    CleanMode::Marker(_) => task.status.clone(),
-                },
-                // Never join a finished task, it may have finished before the shard was marked
-                Some(_) | None => {
-                    let task =
-                        ShardCleanTask::new(shards_holder, shard_id, CleanMode::Marker(marker));
-                    let receiver = task.status.clone();
-                    tasks.insert(shard_id, task);
-                    receiver
+        let mut receiver = loop {
+            let (mut receiver, own) = {
+                let mut tasks = self.tasks.write();
+                match tasks.get(&shard_id) {
+                    Some(task) if task.is_running() => {
+                        (task.status.clone(), task.mode == CleanMode::Marker(marker))
+                    }
+                    // Never join a finished task, it may have finished before the shard was marked
+                    Some(_) | None => {
+                        let task =
+                            ShardCleanTask::new(shards_holder, shard_id, CleanMode::Marker(marker));
+                        let receiver = task.status.clone();
+                        tasks.insert(shard_id, task);
+                        (receiver, true)
+                    }
+                }
+            };
+            if own {
+                break receiver;
+            }
+
+            // A requested clean, or one for an older marker, never removes this marker. Don't
+            // cancel it, cluster manager may wait for it. Clean again once it ended.
+            while receiver.borrow_and_update().is_running() {
+                if receiver.changed().await.is_err() {
+                    break;
                 }
             }
         };
@@ -313,12 +321,7 @@ impl ShardCleanTask {
     }
 
     fn is_running(&self) -> bool {
-        match self.status.borrow().deref() {
-            ShardCleanStatus::Started | ShardCleanStatus::Progress { .. } => true,
-            ShardCleanStatus::Done
-            | ShardCleanStatus::Cancelled
-            | ShardCleanStatus::Failed { .. } => false,
-        }
+        self.status.borrow().is_running()
     }
 
     fn abort(self) -> JoinHandle<()> {
@@ -744,6 +747,17 @@ pub(super) enum ShardCleanStatus {
     Cancelled,
 }
 
+impl ShardCleanStatus {
+    fn is_running(&self) -> bool {
+        match self {
+            ShardCleanStatus::Started | ShardCleanStatus::Progress { .. } => true,
+            ShardCleanStatus::Done
+            | ShardCleanStatus::Cancelled
+            | ShardCleanStatus::Failed { .. } => false,
+        }
+    }
+}
+
 impl From<ShardCleanStatus> for ShardCleanStatusTelemetry {
     fn from(status: ShardCleanStatus) -> Self {
         match status {
@@ -802,25 +816,40 @@ mod invalidation_tests {
     }
 
     #[tokio::test]
-    async fn clean_marked_keeps_requested_clean() {
+    async fn clean_marked_waits_for_requested_clean() {
         let dir = tempfile::tempdir().unwrap();
         let holder =
             SharedShardHolder::new(ShardHolder::new(dir.path(), ShardingMethod::Auto).unwrap());
         let tasks = ShardCleanTasks::default();
-        let (requested, mut stopped) = pending_clean_task(CleanMode::Requested);
+        let (status_sender, status) = tokio::sync::watch::channel(ShardCleanStatus::Started);
+        let cancel = CancellationToken::new();
+        let requested = ShardCleanTask {
+            handle: tokio::spawn(async {}),
+            status,
+            cancel: cancel.clone().drop_guard(),
+            mode: CleanMode::Requested,
+        };
         tasks.tasks.write().insert(1, requested);
 
-        // Cluster manager waits for this clean, and requests a clean again later
-        assert!(
-            !tasks
-                .clean_marked(&holder, 1, Uuid::new_v4())
-                .await
-                .unwrap()
-        );
-        assert!(matches!(
-            stopped.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty),
-        ));
+        // Cluster manager may wait for this clean, the pass must neither cancel nor skip it
+        let marker = Uuid::new_v4();
+        let clean = tokio::spawn({
+            let (tasks, holder) = (tasks.clone(), holder.clone());
+            async move { tasks.clean_marked(&holder, 1, marker).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!clean.is_finished());
+        assert!(!cancel.is_cancelled());
+
+        // Once it ends, the pass cleans for its own marker
+        status_sender.send(ShardCleanStatus::Done).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), clean)
+            .await
+            .expect("the pass must go on once the requested clean ends")
+            .unwrap();
+        // The shard doesn't exist here, the marker task fails
+        assert!(result.is_err());
+        assert_eq!(tasks.tasks.read()[&1].mode, CleanMode::Marker(marker));
 
         tasks.invalidate([1]).await;
     }
