@@ -1,7 +1,15 @@
 //! What a [`MirrorMode::Persistent`](super::config::MirrorMode::Persistent)
-//! mirror leaves next to itself on drop, so a later open can trust its blocks.
+//! mirror leaves on drop, so a later open can find it and trust its blocks.
+//!
+//! The meta lives at `<base>.meta`, where `<base>` is the mirror base path of
+//! the remote file (see [`DiskCacheConfig::local_path_for`]); it names the one
+//! kept mirror next to it. Taking and storing it are atomic without a lock: a
+//! take renames the meta away, so only one open gets the mirror it names, and a
+//! store hard-links the meta into place, so it never replaces another one.
+//!
+//! [`DiskCacheConfig::local_path_for`]: super::DiskCacheConfig::local_path_for
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +17,7 @@ use fs_err as fs;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+use super::fs::{is_random_suffix, random_suffix};
 use crate::universal_io::UioResult;
 
 const META_VERSION: u32 = 1;
@@ -16,6 +25,8 @@ const META_VERSION: u32 = 1;
 #[derive(Debug, Serialize, Deserialize)]
 struct MirrorMetaFile {
     version: u32,
+    /// File name of the kept mirror, next to the meta.
+    mirror: String,
     etag: String,
     len: u64,
     /// Serialized [`RoaringBitmap`] of the populated blocks.
@@ -24,13 +35,26 @@ struct MirrorMetaFile {
 
 #[derive(Debug)]
 pub(super) struct MirrorMeta {
+    /// Path of the kept mirror.
+    pub mirror: PathBuf,
     pub etag: String,
     pub len: u64,
     pub fetched: RoaringBitmap,
 }
 
-pub(super) fn meta_path(mirror: &Path) -> PathBuf {
-    with_suffix(mirror, ".meta")
+/// What [`take`] found at the meta of a mirror base.
+#[derive(Debug)]
+pub(super) enum Taken {
+    /// No meta: nothing to reuse.
+    Nothing,
+    /// A meta naming a valid mirror path, now owned by the caller.
+    Meta(MirrorMeta),
+    /// A meta that could not be decoded; the mirror it named, if any, is unknown.
+    Unreadable,
+}
+
+pub(super) fn meta_path(base: &Path) -> PathBuf {
+    with_suffix(base, ".meta")
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -39,23 +63,28 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Read and remove the meta of `mirror`: once the mirror is open again, its
-/// blocks may change and the meta no longer describes them. An error means a
-/// meta may still be there, so the mirror must be left alone.
-pub(super) fn take(mirror: &Path) -> UioResult<Option<MirrorMeta>> {
-    let path = meta_path(mirror);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+/// Take the meta of `base` out of place, so no other open can take it too: the
+/// caller then owns the mirror it names, and deletes it unless it reuses it.
+pub(super) fn take(base: &Path) -> UioResult<Taken> {
+    let path = meta_path(base);
+    let taken = with_suffix(&path, &format!(".{}.taken", random_suffix()));
+    match fs::rename(&path, &taken) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Taken::Nothing),
         Err(err) => return Err(err.into()),
-    };
-    fs::remove_file(&path)?;
-    Ok(decode(&bytes))
+    }
+    let bytes = fs::read(&taken);
+    let _ = fs::remove_file(&taken);
+    Ok(match decode(base, &bytes?) {
+        Some(meta) => Taken::Meta(meta),
+        None => Taken::Unreadable,
+    })
 }
 
-fn decode(bytes: &[u8]) -> Option<MirrorMeta> {
+fn decode(base: &Path, bytes: &[u8]) -> Option<MirrorMeta> {
     let MirrorMetaFile {
         version,
+        mirror,
         etag,
         len,
         fetched,
@@ -63,27 +92,88 @@ fn decode(bytes: &[u8]) -> Option<MirrorMeta> {
     if version != META_VERSION {
         return None;
     }
+    let mirror = mirror_path(base, &mirror)?;
     let fetched = RoaringBitmap::deserialize_from(fetched.as_slice()).ok()?;
-    Some(MirrorMeta { etag, len, fetched })
+    Some(MirrorMeta {
+        mirror,
+        etag,
+        len,
+        fetched,
+    })
 }
 
-/// Write the meta of `mirror` through a temp file and a rename, so a reader
-/// never sees a torn one. Not fsynced: a meta lost in a crash only costs a refetch.
-pub(super) fn store(mirror: &Path, meta: &MirrorMeta) -> UioResult<()> {
-    let MirrorMeta { etag, len, fetched } = meta;
+/// The path of the mirror `name`, if it is one of the mirrors of `base`, so a
+/// corrupted meta can never make an open reuse or delete any other file.
+fn mirror_path(base: &Path, name: &str) -> Option<PathBuf> {
+    let base_name = base.file_name()?.to_str()?;
+    let suffix = name.strip_prefix(base_name)?.strip_prefix('.')?;
+    is_random_suffix(suffix).then(|| base.with_file_name(name))
+}
+
+/// Write the meta of `base`, naming `meta.mirror`, unless another one is
+/// already there; `false` then, and the caller removes its own mirror.
+///
+/// Not fsynced: a meta lost in a crash only costs a refetch.
+pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<bool> {
+    let MirrorMeta {
+        mirror,
+        etag,
+        len,
+        fetched,
+    } = meta;
+    let Some(mirror) = mirror.file_name().and_then(OsStr::to_str) else {
+        return Ok(false);
+    };
     let mut serialized_fetched = Vec::with_capacity(fetched.serialized_size());
     fetched.serialize_into(&mut serialized_fetched)?;
 
     let bytes = bincode::serialize(&MirrorMetaFile {
         version: META_VERSION,
+        mirror: mirror.to_string(),
         etag: etag.clone(),
         len: *len,
         fetched: serialized_fetched,
     })?;
 
-    let path = meta_path(mirror);
-    let tmp = with_suffix(&path, ".tmp");
+    // A complete temp file linked into place, so a reader never sees a torn
+    // meta, and a link never replaces an existing one, unlike a rename.
+    let path = meta_path(base);
+    let tmp = with_suffix(&path, &format!(".{}.tmp", random_suffix()));
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    let linked = fs::hard_link(&tmp, &path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::mirror_path;
+
+    #[test]
+    fn mirror_path_accepts_only_the_mirrors_of_its_base() {
+        let base = Path::new("/cache/seg/data.bin.partial");
+        assert_eq!(
+            mirror_path(base, "data.bin.partial.k3f9x2qa"),
+            Some(Path::new("/cache/seg/data.bin.partial.k3f9x2qa").to_path_buf()),
+        );
+        for name in [
+            "data.bin.partial",
+            "data.bin.partial.",
+            "data.bin.partial.meta",
+            "data.bin.partial.K3F9X2QA",
+            "data.bin.partial.k3f9x2qa0",
+            "data.bin.partial.meta.tmp",
+            "data.bin.partial.k3/../x",
+            "other.bin.partial.k3f9x2qa",
+            "../data.bin.partial.k3f9x2qa",
+        ] {
+            assert_eq!(mirror_path(base, name), None, "{name}");
+        }
+    }
 }

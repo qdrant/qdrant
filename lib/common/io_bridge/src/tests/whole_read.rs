@@ -466,8 +466,7 @@ fn cached_fs_reopen_reads_a_persistent_mirror() {
     let counters = source.counters.clone();
     let config = DiskCacheConfig::new(PathBuf::from("bucket"), tmp.path().to_path_buf())
         .unwrap()
-        .with_mirror_mode(MirrorMode::Persistent)
-        .unwrap();
+        .with_mirror_mode(MirrorMode::Persistent);
     let fs = DiskCacheFs::<BlobFile<CountingSource>>::from_context(DiskCacheFsContext {
         config: Arc::new(config),
         remote: source.config(),

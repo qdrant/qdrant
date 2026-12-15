@@ -12,7 +12,6 @@ use futures::channel::oneshot::Receiver;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 
-use super::config::MirrorClaim;
 use super::local_state::LocalState;
 use super::meta::{self, MirrorMeta};
 use super::{DiskCacheFs, DiskCacheRemote};
@@ -51,8 +50,9 @@ type SharedFetch = Shared<BoxFuture<'static, Result<(), Arc<UniversalIoError>>>>
 /// are safe — e.g. a live-reload can open a fresh handle while the old one is
 /// still alive. Each instance fetches from the remote independently though,
 /// so per-path handles should not be multiplied without reason. The mirror
-/// file is removed on drop, unless the instance holds a
-/// [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror.
+/// file is removed on drop, unless the instance is
+/// [`MirrorMode::Persistent`](super::MirrorMode::Persistent) and leaves a meta
+/// naming it.
 #[derive(Debug)]
 pub struct DiskCache<R>
 where
@@ -77,25 +77,23 @@ where
     ///
     /// [`live_preload`]: UniversalRead::live_preload
     etag: Mutex<Option<String>>,
-    /// Set when this instance holds a stable mirror that may outlive it.
+    /// Set when this instance's mirror may outlive it.
     kept: Option<KeptMirror>,
 }
 
-/// A claimed [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror,
-/// kept on drop if its remote's etag never moved while it was open.
+/// A [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror, kept on
+/// drop if its remote's etag never moved while it was open and no other
+/// instance of the same remote file left a meta first.
 #[derive(Debug)]
 pub(crate) struct KeptMirror {
-    /// Released on drop, after the mirror was kept or removed.
-    _claim: MirrorClaim,
+    /// Mirror base path of the remote file, where the meta goes.
+    base: PathBuf,
     opened_etag: Option<String>,
 }
 
 impl KeptMirror {
-    pub(super) fn new(claim: MirrorClaim, opened_etag: Option<String>) -> Self {
-        Self {
-            _claim: claim,
-            opened_etag,
-        }
+    pub(super) fn new(base: PathBuf, opened_etag: Option<String>) -> Self {
+        Self { base, opened_etag }
     }
 }
 
@@ -281,13 +279,11 @@ where
 {
     fn drop(&mut self) {
         let kept = self.kept.take();
-        let stored = kept.as_ref().is_some_and(|kept| self.store_meta(kept));
+        let stored = kept.is_some_and(|kept| self.store_meta(kept));
         if !stored {
             // Absent (`Err`) when the state never materialized a local mirror.
             let _ = fs_err::remove_file(&self.local_path);
         }
-        // Only now may another instance claim the path.
-        drop(kept);
     }
 }
 
@@ -295,17 +291,14 @@ impl<R> DiskCache<R>
 where
     R: UniversalRead + 'static,
 {
-    fn store_meta(&mut self, kept: &KeptMirror) -> bool {
-        let KeptMirror {
-            _claim: _,
-            opened_etag,
-        } = kept;
+    fn store_meta(&mut self, kept: KeptMirror) -> bool {
+        let KeptMirror { base, opened_etag } = kept;
         let Some(opened_etag) = opened_etag else {
             return false;
         };
         // A moved etag means the remote changed under this instance, so its
         // blocks may match neither version.
-        if self.etag.get_mut().as_ref() != Some(opened_etag) {
+        if self.etag.get_mut().as_ref() != Some(&opened_etag) {
             return false;
         }
         let local = match self.state.get_mut() {
@@ -327,10 +320,12 @@ where
             return false;
         }
         let meta = MirrorMeta {
-            etag: opened_etag.clone(),
+            mirror: self.local_path.clone(),
+            etag: opened_etag,
             len,
             fetched: local.fetched_blocks(),
         };
-        meta::store(&self.local_path, &meta).is_ok()
+        // `false` if another instance of the remote file left its meta first.
+        meta::store(&base, &meta).unwrap_or(false)
     }
 }
