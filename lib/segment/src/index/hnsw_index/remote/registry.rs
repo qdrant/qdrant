@@ -20,7 +20,9 @@ use rand::RngExt as _;
 use uuid::Uuid;
 
 use super::blocks::{BlockStream, BlocksBatch};
+use super::encoding::RangeEncoder;
 use super::metrics::REMOTE_INDEXING_METRICS;
+use super::upload_cpus::UploadCpus;
 use super::wire::{GraphLimits, RemoteGraphParams, VectorSource, WireGraph};
 use crate::common::operation_error::OperationError;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
@@ -157,6 +159,12 @@ pub struct TaskState {
     /// For [`VectorSource::Quantized`]: the quantized vectors whose codes are served instead
     /// of the vectors. Taken on revoke, like `vector_storage`.
     quantized_vectors: RwLock<Option<SharedQuantizedVectors>>,
+    /// For [`VectorSource::Storage`]: encodes the vectors of `vector_storage` as served. Taken on
+    /// revoke, like `vector_storage`.
+    encoder: RwLock<Option<Arc<RangeEncoder>>>,
+    /// For tasks with an encoder of a build that lent its CPUs: the CPUs taken for encoding
+    /// while the indexer reads. Released once the last vector is served, and on revoke.
+    upload_cpus: Option<UploadCpus>,
     /// One flag per point: set if the point is not linked (deleted, or without vector).
     deleted: Arc<BitVec>,
     inner: Mutex<TaskInner>,
@@ -222,6 +230,11 @@ pub struct NewTask {
     /// For [`VectorSource::Quantized`]: the quantized vectors whose codes `read_vectors`
     /// serves.
     pub quantized_vectors: Option<SharedQuantizedVectors>,
+    /// For [`VectorSource::Storage`]: serve the vectors encoded by it, not as stored.
+    pub(crate) encoder: Option<Arc<RangeEncoder>>,
+    /// For tasks with an encoder of a build that lent its CPUs: the CPUs to encode on, taken
+    /// while the indexer reads. Without it, the encoder uses the CPUs the build holds.
+    pub(crate) upload_cpus: Option<UploadCpus>,
 }
 
 /// The quantized vectors of a segment under construction, as the vector index holds them.
@@ -238,6 +251,8 @@ impl TaskRegistry {
             vector_storage,
             deleted,
             quantized_vectors,
+            encoder,
+            upload_cpus,
         } = task;
         let task_id = Uuid::new_v4();
         let now = Instant::now();
@@ -248,6 +263,8 @@ impl TaskRegistry {
             blocks,
             vector_storage: RwLock::new(Some(vector_storage)),
             quantized_vectors: RwLock::new(quantized_vectors),
+            encoder: RwLock::new(encoder),
+            upload_cpus,
             deleted,
             inner: Mutex::new(TaskInner {
                 status: TaskStatus::Queued,
@@ -287,6 +304,10 @@ impl TaskRegistry {
             // Waits for reads in flight
             state.vector_storage.write().take();
             state.quantized_vectors.write().take();
+            state.encoder.write().take();
+            if let Some(upload_cpus) = &state.upload_cpus {
+                upload_cpus.release();
+            }
             let mut tombstones = self.tombstones.lock();
             let now = Instant::now();
             tombstones.retain(|_, (at, _)| now.duration_since(*at) < TOMBSTONE_TTL);
@@ -349,7 +370,8 @@ impl TaskRegistry {
     }
 
     /// `ReadVectors`: the vectors from `start`, until `end` or about [`READ_CHUNK_BYTES`]:
-    /// their storage-native bytes, or their quantized codes for [`VectorSource::Quantized`].
+    /// their storage-native bytes, their codes from the task's encoder, or their quantized codes
+    /// for [`VectorSource::Quantized`].
     /// An empty entry means the point has no vector, or is not linked. Returns the vectors and
     /// the offset to continue from.
     ///
@@ -380,11 +402,37 @@ impl TaskRegistry {
                     return Err(RemoteTaskError::PermissionDenied);
                 };
                 let storage = storage.borrow();
-                read_chunk(&state.deleted, start, end, |point| {
-                    Ok(storage
-                        .vector_bytes_opt::<Sequential>(point)?
-                        .unwrap_or_default())
-                })?
+                match state.encoder.read().as_ref() {
+                    Some(encoder) => {
+                        // The CPU the build keeps prepares the payload blocks until they are
+                        // all streamed, then it encodes too
+                        let build_cpu = usize::from(state.blocks.is_finished());
+                        let threads = match &state.upload_cpus {
+                            Some(upload_cpus) => upload_cpus.take() + build_cpu,
+                            // The build lent nothing: it encodes on the CPUs it holds
+                            None => encoder.max_threads() - 1 + build_cpu,
+                        };
+                        let chunk = read_encoded_chunk(
+                            &state.deleted,
+                            start,
+                            end,
+                            encoder.code_size(),
+                            |points| encoder.encode(&storage, points, threads),
+                        )?;
+                        // The indexer read the last vector: the CPUs go back to the budget
+                        if chunk.1 >= point_count
+                            && let Some(upload_cpus) = &state.upload_cpus
+                        {
+                            upload_cpus.release();
+                        }
+                        chunk
+                    }
+                    None => read_chunk(&state.deleted, start, end, |point| {
+                        Ok(storage
+                            .vector_bytes_opt::<Sequential>(point)?
+                            .unwrap_or_default())
+                    })?,
+                }
             }
             VectorSource::Quantized => {
                 let guard = state.quantized_vectors.read();
@@ -578,6 +626,49 @@ fn read_chunk(
     Ok((vectors, next))
 }
 
+/// Like [`read_chunk`], with codes of `code_size` bytes that `encode` makes for the points to
+/// link, all in one call, in order. The chunk ends where `read_chunk`'s would.
+fn read_encoded_chunk(
+    deleted: &BitVec,
+    start: PointOffsetType,
+    end: PointOffsetType,
+    code_size: usize,
+    encode: impl FnOnce(&[PointOffsetType]) -> Result<Vec<Vec<u8>>, OperationError>,
+) -> Result<(Vec<Vec<u8>>, PointOffsetType), RemoteTaskError> {
+    let mut linked = Vec::new();
+    let mut size = 0;
+    let mut next = start;
+    while next < end && size < READ_CHUNK_BYTES {
+        if deleted[next as usize] {
+            // Not linked: no need to send it
+            size += 1;
+        } else {
+            size += code_size.max(1);
+            linked.push(next);
+        }
+        next += 1;
+    }
+    let codes = encode(&linked)?;
+    if codes.len() != linked.len() {
+        return Err(RemoteTaskError::Internal(format!(
+            "{} codes for {} points",
+            codes.len(),
+            linked.len(),
+        )));
+    }
+    let mut codes = codes.into_iter();
+    let vectors = (start..next)
+        .map(|point| {
+            if deleted[point as usize] {
+                Vec::new()
+            } else {
+                codes.next().unwrap_or_default()
+            }
+        })
+        .collect();
+    Ok((vectors, next))
+}
+
 /// Why waiting on a task ended without an outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitInterrupt {
@@ -726,8 +817,62 @@ mod tests {
             vector_storage: storage.clone(),
             deleted: Arc::new(deleted),
             quantized_vectors: None,
+            encoder: None,
+            upload_cpus: None,
         };
         (task, storage)
+    }
+
+    /// Encoded reads end their chunks where storage reads do: a real build reads its vectors in
+    /// many chunks.
+    #[test]
+    fn encoded_chunks_end_where_storage_chunks_end() {
+        // About 3 codes per chunk, every third point not linked
+        let code_size = READ_CHUNK_BYTES / 3 + 1;
+        let deleted: BitVec = (0..10).map(|point| point % 3 == 1).collect();
+        let code = |point: PointOffsetType| vec![point as u8; code_size];
+        let (mut start, mut chunks) = (0, 0);
+        while start < 10 {
+            let plain = read_chunk(&deleted, start, 10, |point| Ok(code(point))).unwrap();
+            let encoded = read_encoded_chunk(&deleted, start, 10, code_size, |points| {
+                Ok(points.iter().map(|&point| code(point)).collect())
+            })
+            .unwrap();
+            assert_eq!(encoded, plain);
+            assert!(plain.1 > start);
+            (start, chunks) = (plain.1, chunks + 1);
+        }
+        assert!(chunks >= 3, "{chunks} chunks");
+    }
+    /// An encoded upload holds the CPUs it took from one read to the next, and gives them back
+    /// once the last vector is served, or when the task is revoked midway.
+    #[test]
+    fn upload_cpus_are_held_until_the_last_vector() {
+        let budget = common::budget::ResourceBudget::new(4, 4);
+        let free = |cpus| budget.has_budget_exact(cpus, 0) && !budget.has_budget_exact(cpus + 1, 0);
+        let encoded_task = || {
+            let (mut task, _storage) = new_task(5);
+            task.encoder = Some(Arc::new(RangeEncoder::turbo8(2, Distance::Dot, 4)));
+            task.upload_cpus = Some(UploadCpus::new(budget.clone(), 3));
+            REMOTE_INDEXING_TASKS.register(task)
+        };
+
+        let handle = encoded_task();
+        let token = handle.token();
+        REMOTE_INDEXING_TASKS.read_vectors(&token, 0, 2).unwrap();
+        assert!(free(1), "CPUs not held between reads");
+        let (_, next) = REMOTE_INDEXING_TASKS.read_vectors(&token, 2, 5).unwrap();
+        assert_eq!(next, 5);
+        assert!(free(4), "CPUs not given back after the last vector");
+
+        let handle = encoded_task();
+        REMOTE_INDEXING_TASKS
+            .read_vectors(&handle.token(), 0, 2)
+            .unwrap();
+        assert!(free(1));
+        // Revokes the token
+        drop(handle);
+        assert!(free(4), "CPUs not given back on revoke");
     }
 
     #[test]

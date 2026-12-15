@@ -10,6 +10,7 @@ use atomic_refcell::AtomicRefCell;
 use common::progress_tracker::ProgressTracker;
 
 use super::block_filter::BlockSkip;
+use super::build_vectors::{BuildDatatype, FallbackBuildVectors};
 use super::graph_builder::GraphBuilder;
 use crate::common::operation_error::OperationResult;
 use crate::index::hnsw_index::config::HnswGraphConfig;
@@ -36,6 +37,7 @@ pub(super) fn build_args(
     _vector_storage_ref: &VectorStorageEnum,
     _quantized_vectors: &Arc<AtomicRefCell<Option<QuantizedVectors>>>,
     _quantized_vectors_ref: Option<&QuantizedVectors>,
+    _build_datatype: BuildDatatype,
     _progress: &ProgressTracker,
 ) -> Option<RemoteBuildArgs> {
     None
@@ -58,6 +60,7 @@ pub(super) fn remote_builder<'a>(
     args: RemoteBuildArgs,
     _payload_indexes: usize,
     _main_graph: MainGraphAlgorithm,
+    _fallback_build_vectors: Option<FallbackBuildVectors<'a>>,
 ) -> GraphBuilder<'a> {
     match args.never {}
 }

@@ -1,5 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
+#[cfg(feature = "remote-indexing")]
+use common::budget::ResourceBudget;
 use common::budget::ResourcePermit;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
@@ -86,6 +88,38 @@ impl<'a> BuildPool<'a> {
                 lending,
             },
             pool: OnceCell::new(),
+        }
+    }
+
+    /// The CPUs the build works with: those it holds, and those it lent.
+    #[cfg(feature = "remote-indexing")]
+    pub fn full_cpus(&self) -> usize {
+        match &self.cpus {
+            BuildCpus::Fixed(num_threads) => *num_threads,
+            BuildCpus::Permit {
+                state,
+                stopped: _,
+                lending: _,
+            } => state.lock().permit.full_cpus() as usize,
+        }
+    }
+
+    /// The budget the build lends its CPUs to while it waits, see [`Self::lend_cpus`], to take
+    /// CPUs back from for work done for the build meanwhile. `None` if the build never lends
+    /// (it keeps its CPUs for that work), or has no budget: the indexer's own threads, or a
+    /// permit without one.
+    #[cfg(feature = "remote-indexing")]
+    pub fn lending_budget(&self) -> Option<ResourceBudget> {
+        match &self.cpus {
+            BuildCpus::Fixed(_) => None,
+            BuildCpus::Permit {
+                state,
+                stopped: _,
+                lending,
+            } => match lending {
+                CpuLending::Allowed => state.lock().permit.budget().cloned(),
+                CpuLending::Never => None,
+            },
         }
     }
 
