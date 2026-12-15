@@ -40,6 +40,7 @@ use crate::operations::types::{
 };
 use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
 use crate::shards::local_shard::LocalShard;
+use crate::shards::local_shard::shard_ops::{SubmitOutcome, await_update_result};
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::shards::telemetry::LocalShardTelemetry;
 use crate::wal_ack_pin::{WalAckPinGuard, WalAckPins};
@@ -201,6 +202,21 @@ impl QueueProxyShard {
     /// This should be fine as operations are idempotent.
     pub async fn transfer_all_missed_updates(&self) -> CollectionResult<()> {
         self.inner_unchecked().transfer_all_missed_updates().await
+    }
+
+    /// Submit an update to `wrapped_shard` without waiting for it to complete
+    ///
+    /// The result can be awaited with [`await_update_result`] after releasing outer locks.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe.
+    pub async fn submit_update(
+        &self,
+        operation: OperationWithClockTag,
+        wait: WaitUntil,
+    ) -> CollectionResult<SubmitOutcome> {
+        self.inner_unchecked().submit_update(operation, wait).await
     }
 
     pub async fn on_optimizer_config_update(&self) -> CollectionResult<()> {
@@ -536,6 +552,23 @@ impl Inner {
         }
     }
 
+    /// Submit an update to `wrapped_shard` without waiting for it to complete
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe.
+    async fn submit_update(
+        &self,
+        operation: OperationWithClockTag,
+        wait: WaitUntil,
+    ) -> CollectionResult<SubmitOutcome> {
+        // Hold the update lock while the update is written to the WAL, so the transfer of missed
+        // updates can block new updates when it finalizes. Waiting for the update to complete
+        // doesn't need the lock: the transfer only reads updates from the WAL.
+        let _update_lock = self.update_lock.lock().await;
+        self.wrapped_shard.submit_update(operation, wait).await
+    }
+
     /// Transfer all updates that the remote missed from WAL
     ///
     /// Uses pipelining to overlap WAL reads with network sends: while the current batch is being
@@ -761,14 +794,9 @@ impl ShardOperation for Inner {
         wait: WaitUntil,
         timeout: Option<Duration>,
     ) -> CollectionResult<UpdateResult> {
-        // `LocalShard::update` is cancel safe, so this is also cancel safe.
-
-        let _update_lock = self.update_lock.lock().await;
-
-        let local_shard = &self.wrapped_shard;
-        // Shard update is within a write lock scope, because we need a way to block the shard updates
-        // during the transfer restart and finalization.
-        local_shard.update(operation, wait, timeout).await
+        // Same as `LocalShard::update`, which is cancel safe, so this is also cancel safe.
+        let outcome = self.submit_update(operation, wait).await?;
+        await_update_result(outcome, timeout).await
     }
 
     /// Forward read-only `scroll_by` to `wrapped_shard`
