@@ -5,7 +5,7 @@
 //! the remote file (see [`DiskCacheConfig::local_path_for`]); it names the one
 //! kept mirror next to it. Taking and storing it are atomic without a lock: a
 //! take renames the meta away, so only one open gets the mirror it names, and a
-//! store hard-links the meta into place, so it never replaces another one.
+//! store hard-links the meta into place, taking any meta already there first.
 //!
 //! [`DiskCacheConfig::local_path_for`]: super::DiskCacheConfig::local_path_for
 
@@ -102,11 +102,11 @@ fn mirror_path(base: &Path, name: &str) -> Option<PathBuf> {
     is_random_suffix(suffix).then(|| base.with_file_name(name))
 }
 
-/// Write the meta of `base`, naming `meta.mirror`, unless another one is
-/// already there; `false` then, and the caller removes its own mirror.
+/// Write the meta of `base`, naming `meta.mirror`. A meta already there is taken and its
+/// mirror deleted: the instance that drops last usually fetched the most.
 ///
 /// Not fsynced: a meta lost in a crash only costs a refetch.
-pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<bool> {
+pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<()> {
     let MirrorMeta {
         mirror,
         etag,
@@ -114,7 +114,7 @@ pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<bool> {
         fetched,
     } = meta;
     let Some(mirror) = mirror.file_name().and_then(OsStr::to_str) else {
-        return Ok(false);
+        return Err(std::io::Error::other("a mirror path without a file name").into());
     };
     let mut serialized_fetched = Vec::with_capacity(fetched.serialized_size());
     fetched.serialize_into(&mut serialized_fetched)?;
@@ -131,13 +131,32 @@ pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<bool> {
     // meta, and a link never replaces an existing one, unlike a rename.
     let path = meta_path(base);
     let tmp = with_suffix(&path, &format!(".{}.tmp", random_suffix()));
-    fs::write(&tmp, bytes)?;
-    let linked = fs::hard_link(&tmp, &path);
+    let linked = fs::write(&tmp, bytes)
+        .map_err(Into::into)
+        .and_then(|()| link_over(base, &tmp, &path));
     let _ = fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(err.into()),
+    linked
+}
+
+/// Link `tmp` to `path`, first taking any meta there, whose mirror this call
+/// then owns and deletes.
+fn link_over(base: &Path, tmp: &Path, path: &Path) -> UioResult<()> {
+    loop {
+        match fs::hard_link(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                if let Some(MirrorMeta {
+                    mirror,
+                    etag: _,
+                    len: _,
+                    fetched: _,
+                }) = take(base)?
+                {
+                    let _ = fs::remove_file(mirror);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 }
 

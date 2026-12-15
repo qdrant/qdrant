@@ -122,29 +122,30 @@ fn partial_prefill_completes_a_kept_mirror() {
     }
 }
 
-/// A live-reload opens a fresh handle while the old one still serves. Whichever
-/// drops first leaves its meta; the other one finds it there and removes its mirror.
+/// An upgrade opens a fresh handle while the old one still serves. The old one
+/// drops first, and the new one, which fetched more, keeps its mirror.
 #[test]
-fn second_live_instance_gets_its_own_mirror() {
+fn the_instance_that_drops_last_keeps_its_mirror() {
     let _scope = ambient::test_guard();
     let scn = Scenario::persistent(BLOCK_SIZE * 2);
 
-    let first = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
-    read_block(&first, 0);
-    let second = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
-    assert_ne!(first.local_path, second.local_path);
+    let old = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&old, 0);
+    let new = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    assert_ne!(old.local_path, new.local_path);
+    read_block(&new, 0);
+    read_block(&new, 1);
 
-    let (first_path, second_path) = (first.local_path.clone(), second.local_path.clone());
-    read_block(&second, 0);
-    drop(second);
-    assert!(second_path.exists());
+    let (old_path, new_path) = (old.local_path.clone(), new.local_path.clone());
+    drop(old);
+    assert!(old_path.exists());
     assert!(scn.meta_path().exists());
-    assert_eq!(read_block(&first, 1), scn.data[BLOCK_SIZE..]);
 
-    drop(first);
-    assert!(!first_path.exists(), "a meta was already there");
+    drop(new);
+    assert!(!old_path.exists(), "the later drop takes the earlier meta");
+    assert!(new_path.exists());
     let third = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
-    assert_eq!(third.local_path, second_path);
+    assert_eq!(third.local_path, new_path);
 }
 
 /// Two persistent configs on one `local_dir` never share a mirror.

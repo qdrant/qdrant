@@ -82,8 +82,7 @@ where
 }
 
 /// A [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror, kept on
-/// drop if its remote's etag never moved while it was open and no other
-/// instance of the same remote file left a meta first.
+/// drop if its remote's etag never moved while it was open.
 #[derive(Debug)]
 pub(crate) struct KeptMirror {
     /// Mirror base path of the remote file, where the meta goes.
@@ -325,7 +324,6 @@ where
             len,
             fetched: local.fetched_blocks(),
         };
-        // `false` if another instance of the remote file left its meta first.
-        meta::store(&base, &meta).unwrap_or(false)
+        meta::store(&base, &meta).is_ok()
     }
 }
