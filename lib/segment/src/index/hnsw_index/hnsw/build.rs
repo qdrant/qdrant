@@ -37,6 +37,7 @@ mod graph_builder;
 mod healing_builder;
 mod hnsw_builder;
 mod local_builder;
+mod over_budget_links;
 mod payload_blocks;
 mod pipnn_builder;
 #[cfg(feature = "remote-indexing")]
@@ -54,6 +55,7 @@ use self::block_filter::BlockSkip;
 use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
+use self::over_budget_links::find_over_budget_links;
 use self::payload_blocks::{
     BlockLoader, FieldBlocks, field_over_budget_without_main_graph, field_payload_blocks,
     payload_block_fields,
@@ -271,6 +273,25 @@ impl HNSWIndex {
             .as_ref()
             .filter(|_| builder.seeds_payload_blocks());
 
+        // The blocks that the budget of a field leaves out get links from the main graph. Not
+        // when the blocks were prepared for a remote build that fell back: those keep the
+        // budget alone
+        let over_budget_links = match &progress_payload_blocks {
+            Some((_, fields)) if fallback_blocks.is_none() => find_over_budget_links(
+                builder.local(),
+                fields.iter().map(|(_, field, schema)| (field, schema)),
+                BlockLoader {
+                    payload_index: &payload_index_ref,
+                    vector_storage: &vector_storage_ref,
+                    config: &config,
+                    stopped,
+                },
+                payload_seed,
+                payload_m,
+            )?,
+            Some(_) | None => None,
+        };
+
         if let Some((progress_additional_links, fields)) = progress_payload_blocks {
             progress_additional_links.start();
             for (index_pos, (field_progress, field, payload_schema)) in
@@ -317,6 +338,14 @@ impl HNSWIndex {
             }
         } else {
             debug!("skip building additional HNSW links");
+        }
+
+        // Last, so that the connectivity check of the block graphs sees none of these links:
+        // it is calibrated on the main graph, and would skip nearly every block in a graph
+        // this dense
+        if let Some(over_budget_links) = over_budget_links {
+            let added = over_budget_links.merge(builder.local());
+            debug!("added {added} payload links for the blocks over the budget");
         }
 
         // Consumes the builder: what it holds is released before the graph is saved

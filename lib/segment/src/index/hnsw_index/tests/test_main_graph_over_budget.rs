@@ -19,7 +19,9 @@ use crate::entry::entry_point::SegmentEntry;
 use crate::fixtures::index_fixtures::random_vector;
 use crate::index::hnsw_index::config::HnswGraphConfig;
 use crate::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
-use crate::index::{PayloadIndex as _, VectorIndexEnum, VectorIndexRead as _};
+use crate::index::{
+    PayloadIndex as _, PayloadIndexRead as _, VectorIndexEnum, VectorIndexRead as _,
+};
 use crate::json_path::JsonPath;
 use crate::payload_json;
 use crate::segment::Segment;
@@ -303,6 +305,58 @@ fn test_field_over_budget_gets_a_main_graph() {
     assert!(unfiltered >= 0.9, "unfiltered recall {unfiltered:.3}");
     let filtered = recall(&index, &mut rng, Some(&tag_filter(left_out)));
     assert!(filtered >= 0.9, "recall {filtered:.3} with tag {left_out}");
+}
+
+/// How many links a point of `tag` has to other points of the tag on level 0, on average.
+fn links_within_tag(index: &HNSWIndex, segment: &Segment, tag: usize) -> f64 {
+    let points = segment
+        .payload_index
+        .borrow()
+        .with_view(|view| view.query_points(&tag_filter(tag), &AtomicBool::new(false)))
+        .unwrap();
+    let links = &index.graph().links;
+    let within: usize = points
+        .iter()
+        .map(|&point| {
+            links
+                .links(point, 0)
+                .filter(|link| points.contains(link))
+                .count()
+        })
+        .sum();
+    within as f64 / points.len() as f64
+}
+
+/// The blocks that the budget leaves out get no graph of their own, and get links from the
+/// main graph instead: their points have more links to each other than the main graph alone
+/// can give them.
+#[test]
+fn test_blocks_over_budget_get_links_from_the_main_graph() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new()
+        .prefix("over_budget_links")
+        .tempdir()
+        .unwrap();
+
+    let vectors = vectors(&mut rng);
+    let (segment, tag_points) = make_segment(&dir.path().join("segment"), &vectors, OVER_BUDGET);
+    let index = build_index(&mut rng, &dir.path().join("hnsw"), &segment, &[]);
+
+    // The smallest blocks stay, so the largest one is left out
+    let left_out = (0..OVER_BUDGET.count)
+        .max_by_key(|&tag| tag_points[tag])
+        .unwrap();
+
+    // A point has at most `m0` links in the main graph. Without links of its own, a block
+    // gets its share of them
+    let main_m0 = 2 * PAYLOAD_M;
+    let main_graph_alone = (main_m0 * tag_points[left_out]) as f64 / POINTS as f64;
+    let left_out_links = links_within_tag(&index, &segment, left_out);
+    assert!(
+        left_out_links >= 2.0 * main_graph_alone,
+        "{left_out_links:.1} links within the block left out, {main_graph_alone:.1} from the main graph alone",
+    );
 }
 
 /// Every field is checked against the budget, not only the first one: here the first field
