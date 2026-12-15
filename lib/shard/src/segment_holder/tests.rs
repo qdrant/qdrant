@@ -3246,6 +3246,101 @@ fn test_snapshot_absorbs_temp_segment(#[case] append_only_mutations: bool) {
     assert_eq!(vector, Some(VectorInternal::from(vec![0.0, 0.0, 1.0, 1.0])),);
 }
 
+/// Regression test for a crash-test failure: points lost after a crash while a temp segment was
+/// being absorbed into the segment its points came from.
+///
+/// A partial update (here `set_payload`) during the snapshot moves point 1 copy-on-write out of the
+/// proxied appendable segment into the temp segment. Unproxying deletes the old copy from the
+/// appendable segment, and the absorb upserts the point back into it under a new internal ID,
+/// then flushes it. A segment flush persists the ID tracker mappings first and the point versions
+/// last, see `Segment::flusher`. If the process dies between the two, the appendable segment holds
+/// the new mapping without a version, which `check_consistency_and_repair` drops on load, and the
+/// old copy is gone as well. The temp segment was never flushed, so it holds nothing either.
+///
+/// WAL replay can't bring the point back: the only operation on it after the acknowledged
+/// version is the partial update, which is skipped for a missing point. The full upsert was
+/// persisted (op 1) and acknowledged before the snapshot. So point 1 must survive on disk.
+#[test]
+fn test_absorb_into_source_segment_survives_crash_before_versions_flush() {
+    use segment::segment_constructor::load_segment;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    let segment_path = holder.get(segment_id).unwrap().get().read().data_path();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    let versions_path = segment_path.join("mutable_id_tracker.versions");
+    let mut versions_before_absorb = None;
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| {
+            // The snapshot flushed every segment before calling us: this is the versions file
+            // on disk until the absorb flushes the appendable segment again
+            versions_before_absorb = Some(fs_err::read(&versions_path).unwrap());
+            crate::update::set_payload(
+                segments,
+                101,
+                &payload_json! {"color": "black"},
+                &[1.into()],
+                &None,
+                None,
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    {
+        let holder = holder.read();
+        assert_eq!(holder.len(), 1, "temp segment must be absorbed");
+        assert_eq!(point_copies(&holder, 1.into()), [(segment_id, 101)]);
+    }
+
+    // Crash after the absorb's flush of the appendable segment wrote the ID tracker mappings, the
+    // vectors and the payloads, but before it wrote the point versions: rewind the versions file.
+    // The temp segment's files are still on disk, they are only deleted after the next flush.
+    fs_err::write(&versions_path, versions_before_absorb.unwrap()).unwrap();
+    drop(holder);
+
+    // Load every segment left on disk, as a shard load does
+    let segment_dirs: Vec<_> = [dir.path(), segments_dir.path()]
+        .into_iter()
+        .flat_map(|path| fs_err::read_dir(path).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    let mut versions_of_point_1 = Vec::new();
+    for path in &segment_dirs {
+        let mut segment = load_segment(
+            path,
+            uuid::Uuid::nil(),
+            None,
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap();
+        segment.check_consistency_and_repair().unwrap();
+        if let Some(version) = segment.point_version(1.into()) {
+            versions_of_point_1.push(version);
+        }
+    }
+
+    assert!(
+        !versions_of_point_1.is_empty(),
+        "point 1 is lost: no segment on disk holds it after a crash during the absorb flush \
+         (loaded {segment_dirs:?})",
+    );
+}
+
 /// The update during the snapshot moves point 1 copy-on-write out of the proxied appendable
 /// segment into the temp segment, so the appendable segment depends on the temp segment for
 /// flushing. Once the temp segment is absorbed, that dependency must go: left behind, it makes

@@ -87,10 +87,11 @@ impl SegmentHolder {
     /// `limits.max_points` points or deferred points, if it is proxied itself, if points moved
     /// out of it are not flushed yet, or if there is no target.
     ///
-    /// Must be called while updates are blocked. The target is flushed before the temp segment is
-    /// removed, and the temp segment's files are deleted after a later flush, see
-    /// [`Self::register_segment_drop`]. So the moved points are persisted in one of them at all
-    /// times.
+    /// Must be called while updates are blocked. The temp segment is flushed before any point is
+    /// written to the target, the target is flushed before the temp segment is removed, and the
+    /// temp segment's files are deleted after a later flush, see [`Self::register_segment_drop`].
+    /// So the moved points are persisted in one of them at all times, also if the target's flush
+    /// is cut short between its ID tracker mappings and its point versions.
     fn absorb_tmp_segment(
         &mut self,
         tmp_segment_id: SegmentId,
@@ -159,6 +160,16 @@ impl SegmentHolder {
                 payload,
             ));
         }
+
+        // Persist the temp segment completely, point versions included, before touching the
+        // target. The old copies of points moved into it are already deleted in their source
+        // segments, which may be the target itself. The target's flush below writes its ID
+        // tracker mappings before the point versions, and load drops a mapping without a
+        // version. A crash in between would lose the points from both segments, and WAL replay
+        // can't bring them back if their only later operations are partial updates. With the
+        // temp segment flushed, its files still hold the points until they are deleted, which is
+        // only after the target is flushed.
+        self.with_flush_serialized(|| tmp_read.flush(true))?;
 
         let mut target_write = target_segment.write();
         for (point_id, version, raw_vectors, payload) in &points {
