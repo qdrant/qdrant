@@ -199,10 +199,16 @@ pub(crate) fn collect_query(query: &Query, batch: &mut BatchAccumGrpc) -> Result
     Ok(())
 }
 
+/// Collect inference inputs from a prefetch tree. `depth` is the nesting depth
+/// of `prefetch`, 0 for the top-level prefetches of a request. See
+/// [`api::grpc::conversions::MAX_PREFETCH_NESTING`].
 pub(crate) fn collect_prefetch(
     prefetch: &PrefetchQuery,
     batch: &mut BatchAccumGrpc,
+    depth: usize,
 ) -> Result<(), Status> {
+    api::grpc::conversions::check_prefetch_nesting(depth)?;
+
     let PrefetchQuery {
         prefetch,
         query,
@@ -219,7 +225,7 @@ pub(crate) fn collect_prefetch(
     }
 
     for p in prefetch {
-        collect_prefetch(p, batch)?;
+        collect_prefetch(p, batch, depth + 1)?;
     }
 
     Ok(())

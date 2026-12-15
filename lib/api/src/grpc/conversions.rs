@@ -1918,6 +1918,53 @@ impl From<MultiVectorComparator> for segment::types::MultiVectorComparator {
 /// levels, as each level nests a `Filter` inside a `Condition`.
 const MAX_FILTER_NESTING: usize = 50;
 
+/// Maximum nesting depth accepted when converting a gRPC formula `Expression`
+/// into the internal representation.
+///
+/// Expressions nest (`neg`, `abs`, `sum`, `div`, ...), and the conversion
+/// recurses once per level. Reject over-deep expressions instead of overflowing
+/// the worker-thread stack. See [`MAX_FILTER_NESTING`].
+///
+/// prost's `RECURSION_LIMIT` of 100 nested messages lets a chain of unary
+/// expressions (`neg`, `abs`, ...) through at almost 100 levels. That is too
+/// deep for a debug build, where one level of this conversion takes about
+/// 24 KiB of stack, so this limit is lower. It matches the limit of the Edge
+/// FFI (`MAX_QUERY_NESTING_DEPTH`). A filter inside an expression
+/// (`Expression::Condition`) is bounded separately by [`MAX_FILTER_NESTING`].
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
+pub const MAX_EXPRESSION_NESTING: usize = 64;
+
+/// Maximum nesting depth accepted when converting gRPC prefetch trees
+/// (`PrefetchQuery` and the internal `QueryShardPoints.Prefetch`).
+///
+/// A prefetch holds further prefetches, and the conversion recurses once per
+/// level. Reject over-deep trees instead of overflowing the worker-thread
+/// stack. See [`MAX_FILTER_NESTING`].
+///
+/// prost's `RECURSION_LIMIT` of 100 nested messages lets a prefetch tree through
+/// at almost 100 levels. This limit is lower, matching
+/// [`MAX_EXPRESSION_NESTING`] and the limit of the Edge FFI
+/// (`MAX_QUERY_NESTING_DEPTH`).
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
+pub const MAX_PREFETCH_NESTING: usize = 64;
+
+/// Reject a prefetch at nesting `depth` beyond [`MAX_PREFETCH_NESTING`].
+///
+/// Call this at each level of a recursive prefetch conversion, starting at 0
+/// for the top-level prefetches of a request.
+pub fn check_prefetch_nesting(depth: usize) -> Result<(), Status> {
+    if depth > MAX_PREFETCH_NESTING {
+        return Err(Status::invalid_argument(format!(
+            "Prefetch is nested too deep, the maximum nesting depth is {MAX_PREFETCH_NESTING}",
+        )));
+    }
+    Ok(())
+}
+
 fn conditions_helper_from_grpc(
     conditions: Vec<Condition>,
     depth: usize,
