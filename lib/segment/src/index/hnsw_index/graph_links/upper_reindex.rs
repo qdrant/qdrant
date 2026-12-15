@@ -139,11 +139,16 @@ impl UpperReindex {
 
 /// Number of points on levels > 0, given the level offsets of a links file
 /// (see [`super::view::GraphLinksView::level_offsets`]).
-pub(super) fn upper_count(level_offsets: &[u64]) -> u64 {
-    match level_offsets {
-        [_, level1_start, level2_start, ..] => level2_start - level1_start,
-        _ => 0,
-    }
+pub(super) fn upper_count(level_offsets: &[u64], point_count: u64) -> OperationResult<u64> {
+    let count = match level_offsets {
+        [_, level1_start, level2_start, ..] => level2_start.checked_sub(*level1_start),
+        _ => Some(0),
+    };
+    count.filter(|&count| count <= point_count).ok_or_else(|| {
+        OperationError::inconsistent_storage(format!(
+            "Graph links level offsets do not fit {point_count} points",
+        ))
+    })
 }
 
 /// Ids of the points on levels > 0, ordered by their reindexed position.
@@ -257,8 +262,9 @@ fn decode(
 /// Write the [`UPPER_REINDEX_FILE`] sidecar for `links` into `dir`.
 pub fn save_upper_reindex(dir: &Path, links: &GraphLinks) -> OperationResult<()> {
     let view = links.view();
-    let back_index = back_index(view.reindex, upper_count(&view.level_offsets))?;
-    let bytes = encode(&back_index, view.reindex.len() as u64)?;
+    let point_count = view.reindex.len() as u64;
+    let back_index = back_index(view.reindex, upper_count(&view.level_offsets, point_count)?)?;
+    let bytes = encode(&back_index, point_count)?;
     atomic_save(&upper_reindex_path(dir), |writer| {
         writer.write_all(&bytes)?;
         OperationResult::Ok(())

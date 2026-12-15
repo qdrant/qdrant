@@ -193,7 +193,7 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         let reindex = match upper_reindex_file {
             Some(upper_reindex_file) => {
                 let bytes = upper_reindex_file.read_whole::<u8>()?;
-                let upper_count = upper_count(&level_offsets);
+                let upper_count = upper_count(&level_offsets, point_count)?;
                 ReindexLookup::Sidecar(UpperReindex::from_sidecar(
                     &bytes,
                     point_count,
