@@ -6,6 +6,7 @@ use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select};
 use common::generic_consts::Random;
 use common::top_k::TopK;
 use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
+use ordered_float::OrderedFloat;
 use smallvec::SmallVec;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
@@ -463,7 +464,7 @@ impl<'a> ExactTopK<'a> {
     }
 
     fn push(&mut self, point: ScoredPointOffset) {
-        if point.score < self.threshold {
+        if point.score.is_nan() || point.score < self.threshold {
             return;
         }
         let Some(ext_id) = self.id_lookup.lookup_external_id(point.idx) else {
@@ -497,7 +498,9 @@ fn cmp_exact_desc(
     a: &(ScoredPointOffset, PointIdType),
     b: &(ScoredPointOffset, PointIdType),
 ) -> std::cmp::Ordering {
-    b.0.score.total_cmp(&a.0.score).then_with(|| a.1.cmp(&b.1))
+    OrderedFloat(b.0.score)
+        .cmp(&OrderedFloat(a.0.score))
+        .then_with(|| a.1.cmp(&b.1))
 }
 
 enum TopKCollector<'a> {
@@ -1076,6 +1079,58 @@ mod tests {
                     "{vectors:?}, {distance:?}, point {point}, id {id}: {score} != {internal}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn exact_top_k_rejects_nan_and_treats_signed_zeros_equally() {
+        struct IdentityLookup;
+        impl ExternalIdLookup for IdentityLookup {
+            fn lookup_external_id(&self, offset: PointOffsetType) -> Option<PointIdType> {
+                Some(PointIdType::NumId(u64::from(offset)))
+            }
+        }
+
+        let lookup = IdentityLookup;
+
+        // NaN scores must be rejected rather than admitted.
+        let mut top_nan = ExactTopK::new(2, &lookup);
+        top_nan.push(ScoredPointOffset {
+            idx: 0,
+            score: ScoreType::NAN,
+        });
+        top_nan.push(ScoredPointOffset { idx: 1, score: 1.0 });
+        let res = top_nan.into_vec();
+        assert_eq!(res, vec![ScoredPointOffset { idx: 1, score: 1.0 }]);
+
+        // -0.0 and +0.0 must be treated as equal across all k values so pagination
+        // prefixes stay consistent.
+        let inputs = [
+            ScoredPointOffset {
+                idx: 0,
+                score: -1.0,
+            },
+            ScoredPointOffset {
+                idx: 1,
+                score: -0.0,
+            },
+            ScoredPointOffset { idx: 2, score: 0.0 },
+            ScoredPointOffset { idx: 3, score: 0.0 },
+        ];
+        let mut full = ExactTopK::new(inputs.len(), &lookup);
+        for p in inputs {
+            full.push(p);
+        }
+        let full_ids: Vec<_> = full.into_vec().into_iter().map(|p| p.idx).collect();
+        assert_eq!(full_ids, vec![1, 2, 3, 0]);
+
+        for k in 1..=inputs.len() {
+            let mut collector = ExactTopK::new(k, &lookup);
+            for p in inputs {
+                collector.push(p);
+            }
+            let ids: Vec<_> = collector.into_vec().into_iter().map(|p| p.idx).collect();
+            assert_eq!(ids, full_ids[..k], "k={k}");
         }
     }
 }
