@@ -366,12 +366,13 @@ impl ShardCleanTask {
     }
 }
 
-/// Submit a no-op operation to a local shard and wait for it to be visible.
+/// Submit a no-op operation to a local shard and wait for it to reach the segments.
 ///
 /// The update queue is FIFO and per-shard, so when the no-op acks at
-/// `WaitUntil::Visible` every operation queued before it has also been
+/// `WaitUntil::Segment` every operation queued before it has also been
 /// applied to segments. This is used as a barrier to flush pending
 /// operations before we read segment state directly (e.g. via scroll).
+/// Not `Visible`: that also waits for deferred points, which the scroll reads anyway.
 /// Returns `false` if the replica state rejected the barrier
 async fn drain_update_queue(
     shard_holder: &WeakShardHolder,
@@ -409,7 +410,7 @@ async fn drain_shard_update_queue(shard: &ShardReplicaSet) -> CollectionResult<b
         PointOperations::DeletePoints { ids: vec![] },
     ));
     let result = shard
-        .update_local(barrier, WaitUntil::Visible, None, false)
+        .update_local(barrier, WaitUntil::Segment, None, false)
         .unmeasured(reason("Internal operation"))
         .await
         .map_err(drain_error)?;

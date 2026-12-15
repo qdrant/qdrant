@@ -15,6 +15,7 @@ mod resharding_abort_deferred_points_test;
 mod resharding_abort_transfer_source_test;
 mod resharding_start_search_test;
 mod schema_ops_deferred_points_test;
+mod shard_cleanup_deferred_points_test;
 mod shard_transfer_atomicity_test;
 mod shard_transfer_initiation_test;
 mod shard_transfer_sender_lock_test;
