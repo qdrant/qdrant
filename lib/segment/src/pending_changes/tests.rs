@@ -103,6 +103,21 @@ fn test_list_log_files_ordered_and_gap_tolerant() {
 
     let files = list_pending_changes_log_files(dir.path());
     assert_eq!(files, vec![level_0, level_2]);
+    assert_eq!(
+        try_list_pending_changes_log_files(dir.path()).unwrap(),
+        files
+    );
+}
+
+/// A directory that can't be read has no log files for the lenient listing, but the fallible one
+/// reports the error, so a caller can't mistake an unreadable directory for one without logs.
+#[test]
+fn test_try_list_log_files_fails_on_unreadable_dir() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let missing = dir.path().join("missing");
+
+    assert!(list_pending_changes_log_files(&missing).is_empty());
+    assert!(try_list_pending_changes_log_files(&missing).is_err());
 }
 
 #[test]

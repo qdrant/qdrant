@@ -883,7 +883,7 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "took {elapsed:?} to stop"
         );
-        assert_eq!(shard.segments.read().len(), segments_before + 1); // + the empty cow segment
+        assert_eq!(shard.segments.read().len(), segments_before); // the empty cow segment is removed
         if let Some(manifest) = &shard.segment_manifest {
             let manifest = manifest.read();
             let holder = shard.segments.read();
