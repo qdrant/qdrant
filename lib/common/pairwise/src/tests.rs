@@ -111,7 +111,7 @@ fn emulated_vnni<E: TestElem + crate::x86_64::Vnni>(
     out: &mut TopK,
 ) -> bool {
     // Deeper vectors take the scalar kernel, see `x86_codes`
-    if !Kernel::Avx2.is_supported() || operands.depth * E::VALUES > crate::x86_64::MAX_CODES {
+    if !Kernel::Avx2.is_supported() || operands.depth * E::VALUES > crate::codes::MAX_CODES {
         return false;
     }
     // SAFETY: AVX2 and FMA, and the depth, checked above
@@ -429,7 +429,7 @@ fn with_codebook<E>(
 }
 
 /// [`GEMM_SHAPES`] with fewer pairs, for the slower scalar inner products: tiles of 4 and 8
-/// rows, panels of 16 and 32 columns, row blocks of 48, and column blocks of 128.
+/// rows, panels of 12, 16, and 32 columns, row blocks of 48, and column blocks of 128 and 132.
 const CODE_SHAPES: &[Shape] = &[
     Shape::Other(1, 1),
     Shape::Rows(2),
@@ -490,7 +490,7 @@ fn extreme_or<E>(rng: &mut StdRng, all_zero: E, random: impl Fn(&mut StdRng) -> 
 
 #[test]
 fn codes2_kernels_match_fallback() {
-    // Slices of the AVX2 and the VNNI tile
+    // Slices of the AVX2 and NEON tiles, and of the VNNI tile
     check_codes(4, 4, [256, 128], |rng| {
         extreme_or(rng, Codes2(0), |rng| Codes2(rng.random()))
     });

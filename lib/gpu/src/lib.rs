@@ -24,6 +24,9 @@ pub use device::*;
 pub mod instance;
 pub use instance::*;
 
+pub mod memory_budget;
+pub use memory_budget::MemoryBudget;
+
 pub mod pipeline;
 pub use pipeline::*;
 
@@ -31,8 +34,14 @@ pub mod shader;
 use ash::vk;
 pub use shader::*;
 
+pub mod shader_optimization;
+pub use shader_optimization::*;
+
 #[cfg(test)]
 mod basic_test;
+
+#[cfg(test)]
+mod memory_budget_test;
 
 #[cfg(any(test, feature = "testing"))]
 pub static GPU_TEST_INSTANCE: std::sync::LazyLock<std::sync::Arc<Instance>> =

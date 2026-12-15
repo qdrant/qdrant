@@ -62,6 +62,8 @@ pub fn mmr_from_points_with_vector(
         return Ok(candidates);
     }
 
+    check_query_dim(&mmr.vector, &vectors[0])?;
+
     let volatile_storage = create_volatile_storage(&vectors, distance, multivector_config)?;
 
     if candidates.len() < 2 {
@@ -83,6 +85,37 @@ pub fn mmr_from_points_with_vector(
         mmr.lambda.0,
         limit,
     )
+}
+
+/// Check that the query vector has the same dimension as the stored vectors.
+///
+/// Scoring takes the length from the query and assumes the stored vector is just as long, so a
+/// longer query reads out of bounds. Other queries are checked in the segment search, but MMR
+/// scores the query against fetched vectors directly.
+fn check_query_dim(query: &VectorInternal, stored: &VectorInternal) -> OperationResult<()> {
+    let expected_dim = match stored {
+        VectorInternal::Dense(vector) => vector.len(),
+        VectorInternal::MultiDense(multi_vector) => multi_vector.dim,
+        // Sparse vectors have no fixed dimension
+        VectorInternal::Sparse(_) => return Ok(()),
+    };
+
+    let received_dim = match query {
+        // A dense query on multivectors is scored as a multivector with one vector
+        VectorInternal::Dense(vector) => vector.len(),
+        VectorInternal::MultiDense(multi_vector) => multi_vector.dim,
+        // Rejected when creating the scorer, as the storage is not sparse
+        VectorInternal::Sparse(_) => return Ok(()),
+    };
+
+    if received_dim != expected_dim {
+        return Err(OperationError::WrongVectorDimension {
+            expected_dim,
+            received_dim,
+        });
+    }
+
+    Ok(())
 }
 
 /// Creates a volatile (in-memory and not persistent) vector storage and inserts the vectors in the provided order.

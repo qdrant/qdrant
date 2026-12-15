@@ -7,7 +7,7 @@
 //! values, which adds `128 · Σ row values` to every inner product. The rows are unpacked with
 //! that sum, and the tile starts its accumulators from `−128 ·` it, per depth slice. With
 //! wrapping i32 sums, the result is exact whenever the true inner product fits an i32, which
-//! [`MAX_CODES`](super::MAX_CODES) guarantees.
+//! [`MAX_CODES`](crate::codes::MAX_CODES) guarantees.
 //!
 //! The 8-bit grid stores `value + 128` already, so its columns are read packed and only the rows
 //! are unpacked, flipping the top bit. Codebook codes are looked up by `vpshufb`, the rows in

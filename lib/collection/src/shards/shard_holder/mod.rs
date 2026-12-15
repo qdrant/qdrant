@@ -49,6 +49,8 @@ pub struct ShardHolder {
     pub(crate) shard_transfers: Arc<SaveOnDisk<HashSet<ShardTransfer>>>,
     pub(crate) shard_transfer_changes: broadcast::Sender<ShardTransferChange>,
     pub(crate) resharding_state: SaveOnDisk<Option<ReshardState>>,
+    /// Replicas to clean again when their incoming transfer ends
+    pending_scale_down_cleanup: parking_lot::Mutex<HashSet<ShardId>>,
     /// Hash rings per shard key
     ///
     /// In case of auto sharding, this only hash a `None` hash ring. In case of custom sharding,
@@ -101,6 +103,7 @@ impl ShardHolder {
             shard_transfers,
             shard_transfer_changes,
             resharding_state,
+            pending_scale_down_cleanup: Default::default(),
             rings,
             key_mapping,
             shard_id_to_key_mapping,
@@ -248,8 +251,15 @@ impl ShardHolder {
         &self,
     ) -> CollectionResult<HashMap<JsonPath, PayloadFieldSchema>> {
         let mut schema = HashMap::new();
+        let mut is_first_local_shard = true;
 
-        for (shard_idx, shard) in self.all_shards().enumerate() {
+        for shard in self.all_shards() {
+            // `info(true)` below only reads the local replica,
+            // so skip shards that have no copy on this peer.
+            if !shard.has_local_shard().await {
+                continue;
+            }
+
             let shard_schema: HashMap<_, _> = shard
                 .info(true)
                 .await?
@@ -272,8 +282,9 @@ impl ShardHolder {
                 })
                 .collect();
 
-            if shard_idx == 0 {
+            if is_first_local_shard {
                 schema = shard_schema;
+                is_first_local_shard = false;
             } else {
                 schema.retain(|field, schema| {
                     let Some(shard_schema) = shard_schema.get(field) else {
@@ -356,6 +367,7 @@ common::impl_send_sync_checked!(ShardHolder {
     shard_transfers,
     shard_transfer_changes,
     resharding_state,
+    pending_scale_down_cleanup,
     rings,
     key_mapping,
     shard_id_to_key_mapping,

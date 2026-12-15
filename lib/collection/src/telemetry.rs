@@ -316,6 +316,7 @@ mod tests {
 mod internal_conversions {
     use api::grpc::conversions::{convert_shard_key_from_grpc_opt, convert_shard_key_to_grpc};
     use api::grpc::qdrant as grpc;
+    use shard::generations::ShardGenerationsInfo;
     use tonic::Status;
 
     use super::*;
@@ -660,6 +661,7 @@ mod internal_conversions {
                 async_scorer: _,  // not included in grpc
                 indexed_only_excluded_vectors,
                 update_queue: _, // not included in grpc
+                generations,
             } = value;
 
             grpc::LocalShardTelemetry {
@@ -680,6 +682,7 @@ mod internal_conversions {
                     .flatten()
                     .map(|(k, v)| (k, v as u64))
                     .collect(),
+                generations: generations.map(grpc::ShardGenerationsInfo::from),
             }
         }
     }
@@ -796,6 +799,7 @@ mod internal_conversions {
                 num_vectors,
                 num_vectors_by_name,
                 indexed_only_excluded_vectors,
+                generations,
             } = value;
 
             Ok(LocalShardTelemetry {
@@ -830,6 +834,15 @@ mod internal_conversions {
                     },
                 ),
                 update_queue: None, // Not included in grpc
+                // Optional: generations a peer reports but this version doesn't accept are left
+                // out, instead of failing the shard's whole telemetry
+                generations: generations.and_then(|generations| {
+                    ShardGenerationsInfo::try_from(generations)
+                        .inspect_err(|err| {
+                            log::debug!("Ignoring shard generations reported by a peer: {err}");
+                        })
+                        .ok()
+                }),
             })
         }
     }

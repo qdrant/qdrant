@@ -290,6 +290,18 @@ impl Shard {
         }
     }
 
+    pub async fn tagged_records(&self) -> CollectionResult<u64> {
+        match self {
+            Self::Local(local_shard) => Ok(local_shard.tagged_records().await),
+            Self::ForwardProxy(proxy_shard) => Ok(proxy_shard.wrapped_shard.tagged_records().await),
+
+            Self::QueueProxy(_) | Self::Dummy(_) => Err(CollectionError::service_error(format!(
+                "Tagged records not supported on {}",
+                self.variant_name(),
+            ))),
+        }
+    }
+
     pub async fn take_newest_clocks_snapshot(&self) -> CollectionResult<()> {
         match self {
             Self::Local(local_shard) => local_shard.take_newest_clocks_snapshot().await,

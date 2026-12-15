@@ -10,6 +10,9 @@ use collection::operations::types::PeerMetadata;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::resharding::{ReshardKey, ReshardState, ReshardingStage};
 use collection::shards::shard::{PeerId, ShardId};
+use collection::shards::transfer::helpers::{
+    check_resharding_destination, check_transfer_conflicts,
+};
 use collection::shards::transfer::{
     ShardTransfer, ShardTransferKey, ShardTransferMethod, ShardTransferRestart,
 };
@@ -23,6 +26,7 @@ use crate::content_manager::consensus_state_machine::{
     apply_collection_config_diffs,
 };
 use crate::content_manager::toc::apply_alias_actions;
+use crate::shared_indexing::SharedIndexingConfig;
 
 type Actions = Vec<Action>;
 
@@ -1323,6 +1327,13 @@ impl ClusterState {
             key,
         }];
 
+        if context.peer_id == transfer.to && !transfer.is_resharding() {
+            actions.push(Action::ScaleDownCleanupAfterTransfer {
+                collection: collection.clone(),
+                transfer: transfer.clone(),
+            });
+        }
+
         let is_resharding = transfer.is_resharding();
         let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
 
@@ -1513,6 +1524,13 @@ impl ClusterState {
             collection: collection.clone(),
             key,
         }];
+
+        if context.peer_id == transfer.to && !transfer.is_resharding() {
+            actions.push(Action::ScaleDownCleanupAfterTransfer {
+                collection: collection.clone(),
+                transfer: transfer.clone(),
+            });
+        }
 
         let destination_shard = key.to_shard_id.unwrap_or(key.shard_id);
 
@@ -1769,6 +1787,11 @@ impl ClusterState {
         // `QuotaManager::set_config` additionally clears exceeded-quota flags,
         // so we always emit the action, even if the config is the same
         Ok(vec![Action::SetQuotaConfig { config }])
+    }
+
+    pub fn plan_set_shared_indexing(&self, &config: &SharedIndexingConfig) -> Actions {
+        // Always emitted, so that a peer whose switch file diverged gets it back in line
+        vec![Action::SetSharedIndexing { config }]
     }
 
     pub fn plan_add_peer(&self, peer_id: PeerId, uri: &str) -> StorageResult<Actions> {
@@ -2152,18 +2175,13 @@ fn validate_transfer(
         }
     }
 
-    let conflicting_transfer = state
-        .transfers
-        .iter()
-        .filter(|existing| {
-            existing.key() != transfer.key() && existing.shard_id == transfer.shard_id
-        })
-        .find(|existing| {
-            existing.from == transfer.from
-                || existing.to == transfer.from
-                || existing.from == transfer.to
-                || existing.to == transfer.to
-        });
+    let conflicting_transfer = check_transfer_conflicts(
+        transfer,
+        state
+            .transfers
+            .iter()
+            .filter(|existing| existing.key() != transfer.key()),
+    );
 
     if let Some(existing) = conflicting_transfer {
         return Err(StorageError::bad_request(format!(
@@ -2219,6 +2237,17 @@ fn validate_transfer(
     if !is_resharding {
         return Ok(());
     }
+
+    check_resharding_destination(
+        transfer.to,
+        to_shard_id,
+        destination_replicas.get(&transfer.to).copied(),
+        state
+            .resharding
+            .as_ref()
+            .map(|resharding| resharding.direction),
+    )
+    .map_err(StorageError::bad_request)?;
 
     let source_key = state
         .shards_key_mapping

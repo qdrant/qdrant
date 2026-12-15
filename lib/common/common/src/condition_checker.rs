@@ -139,12 +139,11 @@ pub fn default_check_batched<K: CheckItem, E>(
             let mut w = 0;
             for i in 0..items.len() {
                 let id = items[i];
-                if pred(id.point_id())? == select.is_match() {
-                    if w != i {
-                        items[w] = id;
-                    }
-                    w += 1;
-                }
+                let keep = pred(id.point_id())? == select.is_match();
+                // Write unconditionally (`w <= i`, and `items[i]` is already read), so the
+                // compaction doesn't branch on how the item checked.
+                items[w] = id;
+                w += usize::from(keep);
             }
             Ok(w)
         }
@@ -371,5 +370,61 @@ where
     for _ in 0..5 {
         let len = rng.random_range(0..300);
         check((0..len).map(|_| rand_id(rng)).collect());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::SeedableRng as _;
+
+    use super::*;
+
+    /// `Rest::Discard` keeps the selected items on the left in their original order, at any
+    /// share of matches, with any item type.
+    #[test]
+    fn test_default_check_batched_discard_keeps_order() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for len in [0, 1, 2, 7, 64, 1000] {
+            for match_share in [0.0, 0.1, 0.5, 0.9, 1.0] {
+                let input: Vec<ScoredPointOffset> = (0..len)
+                    .map(|idx| ScoredPointOffset {
+                        idx,
+                        score: rng.random::<f32>(),
+                    })
+                    .collect();
+                let matches: Vec<bool> = (0..len).map(|_| rng.random_bool(match_share)).collect();
+                for select in [Select::Matches, Select::NonMatches] {
+                    let want: Vec<ScoredPointOffset> = input
+                        .iter()
+                        .copied()
+                        .filter(|p| matches[p.idx as usize] == select.is_match())
+                        .collect();
+                    let mut items = input.clone();
+                    let kept = default_check_batched(&mut items, select, Rest::Discard, |id| {
+                        Ok::<_, ()>(matches[id as usize])
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        kept,
+                        want.len(),
+                        "len {len}, share {match_share}, {select:?}"
+                    );
+                    assert_eq!(&items[..kept], want.as_slice());
+                }
+            }
+        }
+    }
+
+    /// A failing check stops the batch with its error.
+    #[test]
+    fn test_default_check_batched_discard_error() {
+        let mut items: Vec<PointOffsetType> = (0..10).collect();
+        let mut checked = 0;
+        let result = default_check_batched(&mut items, Select::Matches, Rest::Discard, |id| {
+            checked += 1;
+            if id == 4 { Err(id) } else { Ok(id % 2 == 0) }
+        });
+        assert_eq!(result, Err(4));
+        assert_eq!(checked, 5);
     }
 }

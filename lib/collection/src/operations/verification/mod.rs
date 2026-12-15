@@ -485,6 +485,7 @@ mod test {
         let collection = fixture().await;
 
         test_query_limit(&collection).await;
+        test_query_limit_overflow(&collection).await;
         test_scroll_query_limit(&collection).await;
         test_search_params(&collection).await;
         test_filter_read(&collection).await;
@@ -498,6 +499,54 @@ mod test {
     async fn test_query_limit(collection: &Collection) {
         assert_strict_mode_error(discover_fixture(Some(10), None, None), collection).await;
         assert_strict_mode_success(discover_fixture(Some(4), None, None), collection).await;
+    }
+
+    async fn test_query_limit_overflow(collection: &Collection) {
+        use api::rest::SearchMatrixRequestInternal;
+        use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
+        use segment::types::{WithPayloadInterface, WithVector};
+
+        use crate::collection::distance_matrix::CollectionSearchMatrixRequest;
+        use crate::operations::universal_query::collection_query::CollectionQueryGroupsRequest;
+
+        let overflow_limit = 1usize << (usize::BITS - 2);
+        let group_size = 4;
+
+        let query_groups = CollectionQueryGroupsRequest {
+            prefetch: vec![],
+            query: None,
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+            filter: None,
+            params: None,
+            score_threshold: None,
+            with_vector: WithVector::Bool(false),
+            with_payload: WithPayloadInterface::Bool(false),
+            lookup_from: None,
+            group_by: INDEXED_KEY.parse().unwrap(),
+            group_size,
+            limit: overflow_limit,
+            with_lookup: None,
+        };
+        assert_eq!(query_groups.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(query_groups, collection).await;
+
+        let matrix_internal = SearchMatrixRequestInternal {
+            filter: None,
+            sample: Some(group_size),
+            limit: Some(overflow_limit),
+            using: None,
+        };
+        assert_eq!(matrix_internal.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(matrix_internal, collection).await;
+
+        let matrix_collection = CollectionSearchMatrixRequest {
+            sample_size: group_size,
+            limit_per_sample: overflow_limit,
+            filter: None,
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+        };
+        assert_eq!(matrix_collection.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(matrix_collection, collection).await;
     }
 
     async fn test_scroll_query_limit(collection: &Collection) {

@@ -88,7 +88,7 @@ impl FullTextIndexRead for FullTextIndex {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -459,6 +459,12 @@ pub fn condition_checker<'a, T: FullTextIndexRead>(
 pub struct FullTextConditionChecker<'a, T> {
     index: &'a T,
     parsed_query: ParsedQuery,
+}
+
+impl<'a, T> FullTextConditionChecker<'a, T> {
+    pub fn index(&self) -> &'a T {
+        self.index
+    }
 }
 
 impl<T: FullTextIndexRead> ConditionChecker for FullTextConditionChecker<'_, T> {

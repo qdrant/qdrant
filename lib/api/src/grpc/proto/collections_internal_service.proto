@@ -70,6 +70,8 @@ message GetShardRecoveryPointResponse {
   RecoveryPoint recovery_point = 1;
   // Time spent to process
   double time = 2;
+  // How many records a WAL delta scan can read backwards from the end of the WAL
+  optional uint64 tagged_records = 3;
 }
 
 message RecoveryPoint {

@@ -176,6 +176,15 @@ impl fmt::Display for Action {
                 ReshardKeyDisplay(key),
             ),
 
+            Action::ScaleDownCleanupAfterTransfer {
+                collection,
+                transfer,
+            } => write!(
+                f,
+                "ScaleDownCleanupAfterTransfer(collection={collection}, {})",
+                TransferDisplay(transfer),
+            ),
+
             Action::RevertHashRing { collection, key } => write!(
                 f,
                 "RevertHashRing(collection={collection}, {})",
@@ -249,6 +258,9 @@ impl fmt::Display for Action {
             }
 
             Action::SetQuotaConfig { config: _ } => write!(f, "SetQuotaConfig"),
+            Action::SetSharedIndexing { config } => {
+                write!(f, "SetSharedIndexing enabled={}", config.enabled)
+            }
 
             #[cfg(feature = "staging")]
             Action::TestSlowDown(operation) => write!(f, "TestSlowDown({operation:?})"),

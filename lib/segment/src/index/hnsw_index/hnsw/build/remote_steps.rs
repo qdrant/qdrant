@@ -11,6 +11,7 @@ use atomic_refcell::AtomicRefCell;
 use common::progress_tracker::ProgressTracker;
 use log::debug;
 
+use super::block_budget::{block_budget, retain_within_budget};
 use super::block_filter::{BlockSkip, max_block_size};
 use super::graph_builder::GraphBuilder;
 use super::payload_blocks::{BlockLoader, PayloadBlock, field_payload_blocks};
@@ -24,7 +25,7 @@ use crate::index::hnsw_index::remote::blocks::BlockStream;
 use crate::index::hnsw_index::remote::layout::RemoteVectorLayout;
 use crate::index::hnsw_index::remote::metrics::REMOTE_INDEXING_METRICS;
 use crate::index::hnsw_index::remote::wire::{BlockPlan, PlannedBlock, VectorSource};
-use crate::index::hnsw_index::remote::{TaskScope, remote_indexer};
+use crate::index::hnsw_index::remote::{TaskScope, remote_indexer, remote_indexing_enabled};
 use crate::index::struct_payload_index::StructPayloadIndex;
 use crate::types::{PayloadFieldSchema, PayloadKeyType};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
@@ -33,9 +34,10 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 /// The payload blocks a remote build prepared before it fell back.
 pub(super) type FallbackBlocks = BlockPlan;
 
-/// What a remote build needs, if a remote indexer is configured, the storage can be built
-/// remotely, and the vector data is large enough (D3, D11). Whether the build actually goes
-/// remote is decided by `GraphBuilder::select`.
+/// What a remote build needs, if a remote indexer is configured and enabled, the storage can
+/// be built remotely, and the vector data is large enough (D3, D11). Multivector storages are
+/// always built locally. Whether the build actually goes remote is decided by
+/// `GraphBuilder::select`.
 pub(super) fn build_args(
     path: &Path,
     vector_storage: &Arc<AtomicRefCell<VectorStorageEnum>>,
@@ -44,11 +46,24 @@ pub(super) fn build_args(
     quantized_vectors_ref: Option<&QuantizedVectors>,
     progress: &ProgressTracker,
 ) -> Option<RemoteBuildArgs> {
+    // Checked for new builds only: one that already went remote keeps its indexer
+    if !remote_indexing_enabled() {
+        return None;
+    }
     let indexer = remote_indexer()?;
     let layout = RemoteVectorLayout::of(vector_storage_ref)?;
     // `total_vector_count × dim × element size`, like `indexing_threshold_kb`
     let vector_bytes = vector_storage_ref.size_of_available_vectors_in_bytes() as u64;
     if !worth_remote(indexer.config(), vector_bytes) {
+        return None;
+    }
+    // Multivector graphs are too expensive to build on shared indexers: every comparison
+    // scores all vectors of one point against all vectors of another
+    if layout.multivector_config.is_some() {
+        REMOTE_INDEXING_METRICS
+            .local_for_multivector
+            .fetch_add(1, Ordering::Relaxed);
+        debug!("multivector storage, building locally");
         return None;
     }
 
@@ -116,13 +131,13 @@ pub(super) fn kept_local_for_healing() {
 pub(super) fn remote_builder<'a>(
     cpu: GraphBuilder<'a>,
     args: RemoteBuildArgs,
-    has_payload_blocks: bool,
+    payload_indexes: usize,
     main_graph: MainGraphAlgorithm,
 ) -> GraphBuilder<'a> {
     GraphBuilder::Remote(Box::new(RemoteBuilder::new(
         cpu,
         args,
-        has_payload_blocks,
+        payload_indexes,
         main_graph,
     )))
 }
@@ -214,6 +229,10 @@ fn min_average_links(m0: usize, indexed: usize, total: usize) -> usize {
 /// limit depends on the average connectivity of the finished main graph, which is remote, so
 /// this uses a bound that is not below it, see [`min_average_links`]. The indexer applies the
 /// exact limit, and the connectivity check (O1).
+///
+/// Leaves out the blocks over the budget of their field too, like a local build. The indexer
+/// knows nothing of the budget: it links what it is sent. The looser size limit selects the
+/// same blocks as the exact one, see [`retain_within_budget`].
 fn stream_payload_blocks<'f>(
     fields: impl IntoIterator<Item = (&'f PayloadKeyType, &'f PayloadFieldSchema)>,
     payload_index: &StructPayloadIndex,
@@ -235,6 +254,8 @@ fn stream_payload_blocks<'f>(
         has_main_graph,
     );
 
+    let budget = block_budget(total_vector_count, has_main_graph);
+
     let loader = BlockLoader {
         payload_index,
         vector_storage,
@@ -244,7 +265,12 @@ fn stream_payload_blocks<'f>(
     for (index_pos, (field, schema)) in fields.into_iter().enumerate() {
         let skip = BlockSkip::for_field(index_pos, payload_index.is_tenant(field));
         let field_name = field.to_string();
-        for block in field_payload_blocks(field, schema, payload_index, None, config, stopped)? {
+        let mut blocks = field_payload_blocks(field, schema, payload_index, None, config, stopped)?;
+        retain_within_budget(&mut blocks, budget, |cardinality| {
+            cardinality <= max_block_size
+        })
+        .log(&field_name, budget);
+        for block in blocks {
             if block.cardinality > max_block_size {
                 continue;
             }

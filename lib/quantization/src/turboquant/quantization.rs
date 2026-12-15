@@ -132,6 +132,12 @@ pub(crate) struct FoldedStoredQuery {
 }
 
 impl SymmetricCorrection {
+    /// The `div` and `mm` of [`Self::centroid_dot`]: `folded / div + correction_a +
+    /// correction_b - mm`.
+    pub(crate) fn div_and_mm(self) -> (f32, f32) {
+        (self.div, self.mm)
+    }
+
     #[inline(always)]
     pub(crate) fn centroid_dot(
         self,

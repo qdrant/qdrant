@@ -463,6 +463,13 @@ message WithVectorsSelector {
   }
 }
 
+message WithPrefetchScoresSelector {
+  oneof selector_options {
+    // If `true` - return the score of each point in every prefetch, if `false` - none
+    bool enable = 1;
+  }
+}
+
 message QuantizationSearchParams {
   // If set to true, search will ignore quantized vector data
   optional bool ignore = 1;
@@ -1078,6 +1085,16 @@ message Rrf {
   repeated float weights = 2;
 }
 
+// Parameterized distribution-based score fusion
+message Dbsf {
+  // Weights for each prefetch source.
+  // Normalized scores of each prefetch are multiplied by its weight before being summed.
+  // Higher weight gives more influence on the final ranking.
+  // If not specified, all prefetches are weighted equally.
+  // The number of weights should match the number of prefetches. Weights must be non-negative.
+  repeated float weights = 1;
+}
+
 message Query {
   oneof variant {
     // Find the nearest neighbors to this vector.
@@ -1104,6 +1121,8 @@ message Query {
     RelevanceFeedbackInput relevance_feedback = 11;
     // Rank by BM25 over the text index of the payload field named by `using`.
     TextQuery text = 12;
+    // Parameterized distribution-based score fusion
+    Dbsf dbsf = 13;
   }
 }
 
@@ -1189,6 +1208,20 @@ message QueryPoints {
   optional LookupLocation lookup_from = 14;
   // If set, overrides global timeout setting for this request. Unit is seconds.
   optional uint64 timeout = 15;
+  // Options for returning the score of each point in every prefetch of the request. Default is false.
+  optional WithPrefetchScoresSelector with_prefetch_scores = 16;
+}
+
+// Defines how an error in one of the queries of a batch affects the whole batch
+enum BatchErrorMode {
+  // Default - an error in any query fails the whole batch request
+  FailBatch = 0;
+  // An error caused by a query itself (e.g. a referenced point is not found)
+  // fails only that query. Its result has the `error` field set,
+  // other queries are executed normally.
+  // Errors not related to a specific query (e.g. timeout, unavailable shards, strict mode)
+  // still fail the whole batch.
+  FailQuery = 1;
 }
 
 message QueryBatchPoints {
@@ -1198,6 +1231,8 @@ message QueryBatchPoints {
   optional ReadConsistency read_consistency = 3;
   // If set, overrides global timeout setting for this request. Unit is seconds.
   optional uint64 timeout = 4;
+  // What to do if one of the queries in the batch fails. Default: `FailBatch`
+  optional BatchErrorMode on_error = 5;
 }
 
 message QueryPointGroups {
@@ -1469,7 +1504,26 @@ message ScoredPoint {
   optional ShardKey shard_key = 7;
   // Order by value
   optional OrderValue order_value = 8;
+  // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
+  // Element `i` belongs to the prefetch `i` of the request.
+  repeated PrefetchResult prefetch = 9;
 }
+
+// Result of a point in a single prefetch of a query.
+// If `kind` is unset, the point did not come out of this prefetch.
+message PrefetchResult {
+  oneof kind {
+    // The point came out of this prefetch with this score, before it was rescored by the parent query.
+    float score = 1;
+    // The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+    PrefetchResultUnscored unscored = 3;
+  }
+  // Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+  repeated PrefetchResult prefetch = 2;
+}
+
+// Marks a point that came out of a prefetch without a score.
+message PrefetchResultUnscored {}
 
 message GroupId {
   oneof kind {
@@ -1526,6 +1580,31 @@ message QueryGroupsResponse {
 
 message BatchResult {
   repeated ScoredPoint result = 1;
+  // Error of this query, if it failed.
+  // Only set in `QueryBatch` responses requested with `on_error: FailQuery`.
+  optional QueryBatchError error = 2;
+}
+
+// Category of an error of a single query in a batch
+enum QueryBatchErrorCode {
+  // Any other error
+  Other = 0;
+  // A point referenced by the query (e.g. as a recommend example) does not exist
+  PointNotFound = 1;
+  // Some other object referenced by the query does not exist
+  NotFound = 2;
+  // The query is invalid
+  BadRequest = 3;
+}
+
+// Error of a single query in a batch
+message QueryBatchError {
+  // Category of the error
+  QueryBatchErrorCode code = 1;
+  // Human-readable description of the error
+  string message = 2;
+  // ID of the point which was not found, if `code` is `PointNotFound`
+  optional PointId point_id = 3;
 }
 
 message SearchBatchResponse {

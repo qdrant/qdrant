@@ -1,5 +1,5 @@
 //! Indexer side: run one task against a [`TaskSource`], which is core's `IndexingTask` service
-//! over gRPC in the indexing service, or the registry itself in [`super::loopback`].
+//! over gRPC in the indexing service, or the registry itself in `loopback` (tests).
 //!
 //! The graph is built by the same builders as a local build, on a storage recreated from the
 //! storage-native bytes core serves, so a remote graph has the quality of a local one.
@@ -729,6 +729,7 @@ mod tests {
                 entry_points_num: 1,
                 payload_m: 4,
                 payload_m0: 8,
+                payload_indexes: 1,
                 main_graph: MainGraphAlgorithm::Hnsw,
             }),
             point_count: 10,

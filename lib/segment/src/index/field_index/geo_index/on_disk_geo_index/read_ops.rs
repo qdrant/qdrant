@@ -31,6 +31,14 @@ impl<S: UniversalRead> GeoIndexRead for OnDiskGeoIndex<S> {
         OnDiskGeoIndex::values_of_hash(self, hash)
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        OnDiskGeoIndex::counts_of_hashes_batch(self, hashes, f)
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,

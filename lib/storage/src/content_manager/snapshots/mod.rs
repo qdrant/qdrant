@@ -2,6 +2,7 @@ pub mod download;
 pub mod download_result;
 pub mod download_tar;
 pub mod recover;
+pub mod upload;
 
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};

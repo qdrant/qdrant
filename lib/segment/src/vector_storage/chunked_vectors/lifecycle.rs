@@ -10,8 +10,9 @@ use super::ChunkedVectors;
 use super::chunks::read_chunks;
 use super::config::{Status, ensure_config, status_file};
 use super::read_only::ReadOnlyChunkedVectors;
+use super::read_only::live_reload::chunks_capacity;
 use crate::common::Flusher;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 
 impl<T, S> ChunkedVectors<T, S>
 where
@@ -49,6 +50,17 @@ where
 
         let config = ensure_config::<T, _>(&fs, directory, dim)?;
         let chunks = read_chunks(&fs, directory, advice, populate, true)?;
+
+        // Chunks are created at full size, so a status claiming more vectors than they hold is
+        // corrupt, for example from a damaged snapshot
+        let capacity = chunks_capacity(0, config.chunk_size_vectors, config.dim, &chunks)?;
+        if status.len > capacity {
+            return Err(OperationError::service_error(format!(
+                "Chunked vectors status claims {} vectors, but its chunks hold {capacity}",
+                status.len,
+            )));
+        }
+
         let inner = ReadOnlyChunkedVectors {
             config,
             len: status.len,

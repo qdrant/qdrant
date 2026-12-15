@@ -420,6 +420,12 @@ ACTION_ACCESS = {
     "delete_peer": EndpointAccess(False, False, True, "DELETE /cluster/peer/{peer_id}"),
     "get_consensus_state": EndpointAccess(False, False, True, "GET /cluster/consensus_state"),
     "patch_consensus_state": EndpointAccess(False, False, True, "PATCH /cluster/consensus_state"),
+    "get_shared_indexing": EndpointAccess(
+        True, False, True, "GET /cluster/settings/shared_indexing", coll_r=False
+    ),
+    "update_shared_indexing": EndpointAccess(
+        False, False, True, "PUT /cluster/settings/shared_indexing"
+    ),
     ### Quotas ###
     "get_quotas": EndpointAccess(True, False, True, "GET /quotas", coll_r=False),
     "update_quotas": EndpointAccess(False, False, True, "PUT /quotas"),
@@ -1568,6 +1574,16 @@ def test_patch_consensus_state():
         rest_request={},
         rest_req_kwargs={"params": {"dry_run": "true"}},
     )
+
+
+def test_get_shared_indexing():
+    check_access("get_shared_indexing")
+
+
+def test_update_shared_indexing():
+    # Shared indexing is not configured in this cluster: an authorized call is refused with
+    # 400 after the access check, and changes nothing
+    check_access("update_shared_indexing", rest_request={"enabled": False})
 
 
 def test_get_quotas():

@@ -6,6 +6,8 @@ use common::universal_io::{MmapFs, Populate, UniversalReadFs};
 
 #[cfg(feature = "testing")]
 pub use self::build::with_pipnn_min_points;
+#[cfg(all(feature = "gpu", feature = "testing"))]
+pub use self::build::{gpu_pipnn_builds, with_gpu_pipnn_share_bytes};
 use self::telemetry::HNSWSearchesTelemetry;
 use crate::common::BYTES_IN_KB;
 use crate::common::operation_error::OperationResult;

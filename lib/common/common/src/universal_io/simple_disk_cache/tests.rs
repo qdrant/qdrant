@@ -20,6 +20,8 @@ use crate::universal_io::{
     UniversalWrite, UniversalWriteFs,
 };
 
+mod persistent;
+
 // The disk cache is strictly read-only: mutating it must stay a
 // compile-time error, on top of writeable opens being rejected at runtime
 // (covered per backend variant below). This holds at the filesystem level
@@ -791,7 +793,7 @@ mod tests_mod {
         pipeline.schedule::<Random>(0, &file, 10..30, 1).unwrap();
         // Same block as above: piggybacks even if the remote queue is full.
         pipeline.schedule::<Random>(1, &file, 100..200, 1).unwrap();
-        assert_eq!(pipeline.in_flight_fetches(), 1);
+        assert_eq!(pipeline.unfinished_fetches(), 1);
 
         let results = drain_pipeline(&mut pipeline);
         assert_eq!(results.len(), 2);
@@ -816,7 +818,7 @@ mod tests_mod {
         pipeline
             .schedule::<Random>(1, &file, contained.clone(), 1)
             .unwrap();
-        assert_eq!(pipeline.in_flight_fetches(), 1);
+        assert_eq!(pipeline.unfinished_fetches(), 1);
 
         let results = drain_pipeline(&mut pipeline);
         assert_eq!(results[&0], scn.slice(&spanning));
@@ -850,7 +852,7 @@ mod tests_mod {
         pipeline
             .schedule::<Random>(2, &file, tail.clone(), 1)
             .unwrap();
-        assert_eq!(pipeline.in_flight_fetches(), 1);
+        assert_eq!(pipeline.unfinished_fetches(), 1);
 
         let results = drain_pipeline(&mut pipeline);
         assert_eq!(results[&0], scn.slice(&spanning));
@@ -877,20 +879,20 @@ mod tests_mod {
             .unwrap();
 
         let mut results = HashMap::new();
-        match pipeline.schedule::<Random>(1, &file, second.clone(), 1) {
+        match pipeline.schedule::<Sequential>(1, &file, second.clone(), 1) {
             // Queued backends: a separate fetch was scheduled.
-            Ok(()) => assert_eq!(pipeline.in_flight_fetches(), 2),
+            Ok(()) => assert_eq!(pipeline.unfinished_fetches(), 2),
             // Single-slot backends (mmap remote): the read went for the remote
             // queue and found it full — either way, it did not piggyback.
             Err(UniversalIoError::QueueIsFull) => {
-                assert_eq!(pipeline.in_flight_fetches(), 1);
+                assert_eq!(pipeline.unfinished_fetches(), 1);
                 // Free the queue and retry; the retried read must still fetch,
                 // as block 2 is not local even after the first fetch commits.
                 results.extend(drain_pipeline(&mut pipeline));
                 pipeline
-                    .schedule::<Random>(1, &file, second.clone(), 1)
+                    .schedule::<Sequential>(1, &file, second.clone(), 1)
                     .unwrap();
-                assert_eq!(pipeline.in_flight_fetches(), 1);
+                assert_eq!(pipeline.unfinished_fetches(), 1);
             }
             Err(err) => panic!("unexpected error: {err}"),
         }
@@ -911,11 +913,11 @@ mod tests_mod {
         let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
         pipeline.schedule::<Random>(0, &file_a, 10..30, 1).unwrap();
         match pipeline.schedule::<Random>(1, &file_b, 10..30, 1) {
-            Ok(()) => assert_eq!(pipeline.in_flight_fetches(), 2),
+            Ok(()) => assert_eq!(pipeline.unfinished_fetches(), 2),
             // Single-slot backends: the identical range on another file went
             // to the remote queue instead of piggybacking on `file_a`'s fetch.
             Err(UniversalIoError::QueueIsFull) => {
-                assert_eq!(pipeline.in_flight_fetches(), 1);
+                assert_eq!(pipeline.unfinished_fetches(), 1);
             }
             Err(err) => panic!("unexpected error: {err}"),
         }
@@ -939,7 +941,7 @@ mod tests_mod {
 
         pipeline.schedule::<Random>(1, &file, 40..60, 1).unwrap();
         // Served locally: no remote fetch in flight.
-        assert_eq!(pipeline.in_flight_fetches(), 0);
+        assert_eq!(pipeline.unfinished_fetches(), 0);
         let results = drain_pipeline(&mut pipeline);
         assert_eq!(results[&1], &scn.data[40..60]);
     }
@@ -962,7 +964,7 @@ mod tests_mod {
             let _scope = ambient::test_guard();
             let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
             pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
-            assert_eq!(pipeline.in_flight_fetches(), 1);
+            assert_eq!(pipeline.unfinished_fetches(), 1);
 
             t1_ready_tx.send(()).unwrap();
             t2_scheduled_rx.recv().unwrap();
@@ -978,7 +980,7 @@ mod tests_mod {
             pipeline
                 .schedule::<Random>(2, &file_clone, 20..40, 1)
                 .unwrap();
-            assert_eq!(pipeline.in_flight_fetches(), 0);
+            assert_eq!(pipeline.unfinished_fetches(), 0);
 
             t2_scheduled_tx.send(()).unwrap();
 
@@ -1008,7 +1010,7 @@ mod tests_mod {
             let _scope = ambient::test_guard();
             let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
             pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
-            assert_eq!(pipeline.in_flight_fetches(), 1);
+            assert_eq!(pipeline.unfinished_fetches(), 1);
 
             t1_scheduled_tx.send(()).unwrap();
             t2_waiting_rx.recv().unwrap();
@@ -1025,7 +1027,7 @@ mod tests_mod {
             pipeline
                 .schedule::<Random>(2, &file_clone, 20..40, 1)
                 .unwrap();
-            assert_eq!(pipeline.in_flight_fetches(), 0);
+            assert_eq!(pipeline.unfinished_fetches(), 0);
 
             t2_waiting_tx.send(()).unwrap();
             let results = drain_pipeline(&mut pipeline);
@@ -1053,7 +1055,7 @@ mod tests_mod {
             let _scope = ambient::test_guard();
             let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
             pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
-            assert_eq!(pipeline.in_flight_fetches(), 1);
+            assert_eq!(pipeline.unfinished_fetches(), 1);
 
             t1_scheduled_tx.send(()).unwrap();
             t2_waiting_rx.recv().unwrap();
@@ -1068,7 +1070,7 @@ mod tests_mod {
             pipeline
                 .schedule::<Random>(2, &file_clone, 20..40, 1)
                 .unwrap();
-            assert_eq!(pipeline.in_flight_fetches(), 0);
+            assert_eq!(pipeline.unfinished_fetches(), 0);
 
             t2_waiting_tx.send(()).unwrap();
             let results = drain_pipeline(&mut pipeline);
@@ -1153,7 +1155,7 @@ mod tests_mod {
             let _scope = ambient::test_guard();
             let mut pipeline1 = DiskCachePipeline::<R, u32>::new().unwrap();
             pipeline1.schedule::<Random>(1, &file, 10..50, 1).unwrap();
-            assert_eq!(pipeline1.in_flight_fetches(), 1);
+            assert_eq!(pipeline1.unfinished_fetches(), 1);
             t1_sched_tx.send(()).unwrap();
             t2_sched_rx.recv().unwrap();
             // Leader drops BEFORE follower enters wait()!
@@ -1167,7 +1169,7 @@ mod tests_mod {
             pipeline2
                 .schedule::<Random>(2, &file_clone, 20..40, 1)
                 .unwrap();
-            assert_eq!(pipeline2.in_flight_fetches(), 0);
+            assert_eq!(pipeline2.unfinished_fetches(), 0);
             t2_sched_tx.send(()).unwrap();
 
             // Give thread 1 time to drop
@@ -1239,11 +1241,11 @@ mod tests_mod {
 
         let mut outer = DiskCachePipeline::<R, u32>::new().unwrap();
         outer.schedule::<Random>(1, &file, 10..50, 1).unwrap();
-        assert_eq!(outer.in_flight_fetches(), 1);
+        assert_eq!(outer.unfinished_fetches(), 1);
 
         let mut inner = DiskCachePipeline::<R, u32>::new().unwrap();
         inner.schedule::<Random>(2, &file, 20..40, 1).unwrap();
-        assert_eq!(inner.in_flight_fetches(), 1);
+        assert_eq!(inner.unfinished_fetches(), 1);
 
         let inner_res = drain_pipeline(&mut inner);
         assert_eq!(inner_res[&2], &scn.data[20..40]);
@@ -1324,8 +1326,8 @@ mod tests_async {
     use crate::generic_consts::AccessPattern;
     use crate::universal_io::traits::read_from_via_read_bytes;
     use crate::universal_io::{
-        ChunkSink, ListedFile, MmapFs, UioResult, UniversalKind, UniversalReadAsync,
-        UniversalReadFsAsync, UserData,
+        ListedFile, MmapFs, UioResult, UniversalKind, UniversalReadAsync, UniversalReadFsAsync,
+        UserData,
     };
 
     fn sync_read_error() -> UniversalIoError {
@@ -1505,16 +1507,18 @@ mod tests_async {
             Ok(())
         }
 
-        fn read_from_into_async<W, I>(
+        fn read_from_into_async<Sink, I, W>(
             &self,
             from: u64,
             init: I,
-        ) -> impl Future<Output = UioResult<W>> + Send
+            write: W,
+        ) -> impl Future<Output = UioResult<Sink>> + Send
         where
-            I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-            W: ChunkSink + Send + 'static,
+            Sink: Send + 'static,
+            I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+            W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
         {
-            read_from_via_read_bytes(self, from, init)
+            read_from_via_read_bytes(self, from, init, write)
         }
     }
 

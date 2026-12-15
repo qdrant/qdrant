@@ -11,6 +11,7 @@ use segment::data_types::order_by::{
     Direction as SegmentDirection, OrderBy as SegmentOrderBy, StartFrom as SegmentStartFrom,
 };
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores as SegmentWithPrefetchScores;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::{
     Filter as SegmentFilter, SearchParams as SegmentSearchParams, WithPayloadInterface,
@@ -28,7 +29,7 @@ use crate::EdgeShard;
 use crate::error::Result;
 use crate::filter::Filter;
 use crate::ops::formula::Expression;
-use crate::types::{NamedVector, ScoredPoint, WithPayload, WithVector};
+use crate::types::{NamedVector, ScoredPoint, WithPayload, WithPrefetchScores, WithVector};
 
 #[uniffi::export]
 impl EdgeShard {
@@ -552,7 +553,13 @@ pub enum Fusion {
         weights: Option<Vec<f32>>,
     },
     /// Distribution-based Score Fusion.
-    Dbsf,
+    Dbsf {
+        /// Per-prefetch weights, aligned with `QueryRequest.prefetches`.
+        /// Each branch's normalized scores are multiplied by its weight before
+        /// summing; `None`/`null` weighs all branches equally.
+        #[uniffi(default = None)]
+        weights: Option<Vec<f32>>,
+    },
 }
 
 impl TryFrom<Fusion> for FusionInternal {
@@ -574,7 +581,19 @@ impl TryFrom<Fusion> for FusionInternal {
                         .map(|ws| ws.into_iter().map(ordered_float::OrderedFloat).collect()),
                 }
             }
-            Fusion::Dbsf => FusionInternal::Dbsf,
+            Fusion::Dbsf { weights } => {
+                if let Some(weights) = &weights
+                    && let Some(pos) = weights.iter().position(|w| !w.is_finite())
+                {
+                    return Err(crate::error::EdgeError::invalid_argument(format!(
+                        "DBSF weight at index {pos} must be finite"
+                    )));
+                }
+                FusionInternal::Dbsf {
+                    weights: weights
+                        .map(|ws| ws.into_iter().map(ordered_float::OrderedFloat).collect()),
+                }
+            }
         })
     }
 }
@@ -815,6 +834,12 @@ pub struct QueryRequest {
     /// Search tuning parameters.
     #[uniffi(default = None)]
     pub params: Option<SearchParams>,
+    /// Return the score of each point in every prefetch of the request, in
+    /// [`ScoredPoint::prefetch`](crate::types::ScoredPoint::prefetch).
+    /// Ignored by queries without `prefetches`.
+    /// Default is not to return them.
+    #[uniffi(default = None)]
+    pub with_prefetch_scores: Option<WithPrefetchScores>,
 }
 
 impl TryFrom<QueryRequest> for edge::QueryRequest {
@@ -831,6 +856,7 @@ impl TryFrom<QueryRequest> for edge::QueryRequest {
             filter,
             score_threshold,
             params,
+            with_prefetch_scores,
         } = r;
         Ok(edge::QueryRequest {
             prefetches: prefetches
@@ -850,6 +876,9 @@ impl TryFrom<QueryRequest> for edge::QueryRequest {
             filter: filter.map(SegmentFilter::try_from).transpose()?,
             score_threshold,
             params: params.map(SegmentSearchParams::from),
+            with_prefetch_scores: with_prefetch_scores
+                .map(SegmentWithPrefetchScores::from)
+                .unwrap_or(SegmentWithPrefetchScores::DISABLED),
         })
     }
 }
@@ -886,8 +915,8 @@ fn assert_every_scoring_query_is_mapped(q: shard::query::ScoringQuery) {
         shard::query::ScoringQuery::Fusion(f) => match f {
             // [`Fusion::Rrf`], including `weights`
             FusionInternal::Rrf { .. } => {}
-            // [`Fusion::Dbsf`]
-            FusionInternal::Dbsf => {}
+            // [`Fusion::Dbsf`], including `weights`
+            FusionInternal::Dbsf { .. } => {}
         },
         // [`ScoringQuery::OrderBy`]
         shard::query::ScoringQuery::OrderBy(o) => {

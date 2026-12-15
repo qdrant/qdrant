@@ -33,6 +33,17 @@ pub trait QueryScorer {
         scores: &mut [ScoreType],
     ) -> OperationResult<()>;
 
+    /// [`Self::score_stored_batch`] for random access (HNSW, filtered plain search over far-apart
+    /// ids), see
+    /// [`RawScorer::score_points_scattered`](crate::vector_storage::RawScorer::score_points_scattered).
+    /// The scores must be the same. A scorer without a faster way for random access calls
+    /// [`Self::score_stored_batch`].
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()>;
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType;
 
     type SupportsBytes: TBool;

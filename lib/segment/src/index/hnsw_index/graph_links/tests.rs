@@ -176,10 +176,15 @@ fn test_save_load(
     })
     .unwrap();
 
-    let cmp_links =
-        GraphLinks::load_universal(&MmapFs, &links_file, format, GraphLinksResidency::Cold)
-            .unwrap();
-    check_links(links, &cmp_links, &vectors);
+    for residency in [
+        GraphLinksResidency::Cold,
+        GraphLinksResidency::Cached,
+        GraphLinksResidency::Pinned,
+    ] {
+        let cmp_links =
+            GraphLinks::load_universal(&MmapFs, &links_file, format, residency).unwrap();
+        check_links(links.clone(), &cmp_links, &vectors);
+    }
 }
 
 /// Test that [`GraphLinksFile`] returns the same links as the ones passed to
@@ -354,10 +359,10 @@ fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
     })
     .unwrap();
     let remote_bytes = fs::read(&links_path).unwrap();
-    let offsets = Header::parse(&remote_bytes, format)
-        .unwrap()
-        .offsets_range()
-        .unwrap();
+    let header = Header::parse(&remote_bytes, format).unwrap();
+    let offsets = header.offsets_range().unwrap();
+    // Header, level offsets and the reindex table: past the first cache block too.
+    let reindex = 0..header.reindex_end();
 
     let fs = DiskCacheFs::<MmapFile>::from_context(DiskCacheFsContext {
         config: Arc::new(DiskCacheConfig::new(remote_dir.clone(), local_dir).unwrap()),
@@ -380,7 +385,9 @@ fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
         .write_all(&vec![0; remote_bytes.len()])
         .unwrap();
 
-    let read = file.read_bytes(offsets.clone(), Random, 1).unwrap();
-    let expected = &remote_bytes[offsets.start as usize..offsets.end as usize];
-    assert_eq!(*read == *expected, preopen);
+    for range in [offsets, reindex] {
+        let read = file.read_bytes(range.clone(), Random, 1).unwrap();
+        let expected = &remote_bytes[range.start as usize..range.end as usize];
+        assert_eq!(*read == *expected, preopen, "range {range:?}");
+    }
 }

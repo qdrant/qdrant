@@ -18,6 +18,8 @@ Payload = Dict[str, Any]
 JsonPath = str
 WithPayloadType = Union[bool, List[str], "PayloadSelector"]
 WithVectorType = Union[bool, List[str]]
+# Only a bool for now, more options may be added later
+WithPrefetchScoresType = bool
 ScoringQueryType = Union["Query", "Fusion", "OrderBy", "Formula", "Sample", "Mmr", "TextQuery"]
 ConditionType = Union[
     "FieldCondition",
@@ -275,7 +277,8 @@ class EdgeShard:
         Get the snapshot manifest.
 
         Returns:
-            Snapshot manifest as a JSON-like value.
+            Snapshot manifest as a JSON-like value, shaped as `{"segments": {...}}`. It's the
+            body of `POST .../snapshot/partial/create` on the leader.
         """
         ...
 
@@ -1183,6 +1186,34 @@ class ScoredPoint:
         """Order value for order_by queries."""
         ...
 
+    @property
+    def prefetch(self) -> Optional[List[Optional["PrefetchResult"]]]:
+        """
+        Results of the point in each prefetch of the request, if the query set
+        `with_prefetch_scores`. Element `i` belongs to `prefetches[i]` of the request,
+        `None` if the point did not come out of that prefetch.
+        """
+        ...
+
+class PrefetchResult:
+    """Result of a point in a single prefetch of a query."""
+
+    @property
+    def score(self) -> Optional[float]:
+        """
+        Score the point had in this prefetch, before its parent fused or rescored it.
+        `None` if the prefetch does not produce a score (no query, order by, sample).
+        """
+        ...
+
+    @property
+    def prefetch(self) -> Optional[List[Optional["PrefetchResult"]]]:
+        """
+        Results of this prefetch's inner prefetches, in request order.
+        `None` if this prefetch has no inner prefetches.
+        """
+        ...
+
 class Record:
     """A retrieved point record."""
 
@@ -1923,6 +1954,7 @@ class QueryRequest:
         filter: Optional["Filter"] = None,
         score_threshold: Optional[float] = None,
         params: Optional["SearchParams"] = None,
+        with_prefetch_scores: Optional[WithPrefetchScoresType] = None,
     ) -> None:
         """
         Create a QueryRequest.
@@ -1937,6 +1969,8 @@ class QueryRequest:
             filter: Filter conditions.
             score_threshold: Minimum score threshold.
             params: Search parameters.
+            with_prefetch_scores: Return the score of each point in every prefetch,
+                in `ScoredPoint.prefetch`. Default is False.
         """
         ...
 
@@ -1983,6 +2017,11 @@ class QueryRequest:
     @property
     def with_payload(self) -> WithPayloadType:
         """With payload flag."""
+        ...
+
+    @property
+    def with_prefetch_scores(self) -> WithPrefetchScoresType:
+        """Whether to return the score of each point in every prefetch."""
         ...
 
 class Prefetch:
@@ -2482,8 +2521,24 @@ class Fusion:
         def weights(self) -> Optional[List[float]]: ...
 
     class Dbsf:
-        """DBSF (Distribution-Based Score Fusion)."""
-        def __init__(self) -> None: ...
+        """
+        DBSF (Distribution-Based Score Fusion).
+
+        Args:
+            weights: Optional weights for each prefetch source.
+                     Normalized scores of each prefetch are multiplied by its weight before summing.
+                     If not specified, all prefetches are weighted equally.
+
+        Examples:
+            # Plain DBSF
+            Fusion.Dbsf()
+
+            # Weighted DBSF - first prefetch has 3x weight
+            Fusion.Dbsf(weights=[3.0, 1.0])
+        """
+        def __init__(self, weights: Optional[List[float]] = None) -> None: ...
+        @property
+        def weights(self) -> Optional[List[float]]: ...
 
 class OrderBy:
     """Order results by a payload field."""

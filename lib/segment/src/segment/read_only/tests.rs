@@ -773,6 +773,14 @@ fn vanished_segment_classifies_not_found() {
         .expect_err("live_reload over a removed directory must fail");
     assert!(err.is_not_found(), "expected not-found, got: {err}");
     assert_eq!(read_only.available_point_count(), points_before);
+
+    // Config reload of the same vanished segment: the shard-level live_reload runs it on every
+    // survivor before the point delta, so it must classify too. Its first read is the version
+    // file, whose absence used to surface as a service error (nightly edge model testing).
+    let Err(err) = read_only.config_reload_diff(&MmapFs) else {
+        panic!("config reload over a removed directory must fail");
+    };
+    assert!(err.is_not_found(), "expected not-found, got: {err}");
 }
 
 /// A load profile that never scores a vector defers its HNSW graph load: the
@@ -1475,12 +1483,7 @@ enum PartialStop {
 fn num_range_filter(lt: i64) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new("num"),
-        Range {
-            lt: Some(OrderedFloat(lt as f64)),
-            gt: None,
-            gte: None,
-            lte: None,
-        },
+        Range::from_bounds_float(..lt as f64),
     )))
 }
 

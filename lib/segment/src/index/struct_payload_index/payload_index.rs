@@ -227,7 +227,7 @@ impl PayloadIndex for StructPayloadIndex {
         Ok(deleted)
     }
 
-    fn clear_payload(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>> {
+    fn clear_payload(&mut self, point_id: PointOffsetType) -> OperationResult<()> {
         self.clear_index_for_point(point_id)?;
         self.payload.borrow_mut().clear(point_id)
     }

@@ -151,7 +151,7 @@ def main() -> None:
         # Make it callable from the main build.rs.
         (r"^fn main\(\)", "pub fn main()"),
         # Fix paths to C sources.
-        (r'"src/', r'"src/segment/'),
+        (r'(["=])src/', r'\1src/segment/'),
         # Resolve C library name conflict.
         (
             r'builder\.compile\("simd_utils"\);',

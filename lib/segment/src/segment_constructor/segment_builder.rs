@@ -52,9 +52,11 @@ use crate::segment_constructor::{
     VectorIndexBuildArgs, VectorIndexOpenArgs, build_vector_index, load_segment,
 };
 use crate::types::{
-    CompactExtendedPointId, ExtendedPointId, HnswGlobalConfig, Memory, PayloadFieldSchema,
-    PayloadKeyType, SegmentConfig, SegmentState, SeqNumberType, VectorNameBuf, VectorStorageType,
+    CompactExtendedPointId, ExtendedPointId, HnswGlobalConfig, Indexes, Memory, PayloadFieldSchema,
+    PayloadKeyType, QuantizationConfig, SegmentConfig, SegmentState, SeqNumberType, VectorNameBuf,
+    VectorStorageType,
 };
+use crate::utils::mem::total_memory_bytes;
 use crate::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
 };
@@ -357,7 +359,9 @@ impl SegmentBuilder {
         }
 
         if !self.defragment_keys.is_empty() {
-            points_to_insert.sort_unstable_by_key(|i| i.ordering);
+            // Group by defrag key, keeping external-id order within each group.
+            // External ids are unique after dedup, so this is a total order.
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.external_id));
         }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
@@ -446,6 +450,16 @@ impl SegmentBuilder {
 
             let source_refs: Vec<&VectorStorageEnum> =
                 other_vector_storages.iter().map(|s| &**s).collect();
+
+            // Points are read in external-id order, which can be a random pattern in case of
+            // appendable segments with UUIDs. Populate storage first.
+            if populate_fits_in_memory(&self.segment_config, vector_name, &source_refs) {
+                for source in &source_refs {
+                    check_process_stopped(stopped)?;
+                    source.populate()?;
+                }
+            }
+
             let internal_range = merge_from(
                 &mut vector_data.vector_storage,
                 &points_to_insert,
@@ -468,6 +482,12 @@ impl SegmentBuilder {
 
         let _scope =
             ambient::unmeasured_guard(reason("Disposable counter for internal operations."));
+
+        // Same as for vectors: payloads can be read in random storage order, populate them first.
+        for segment in segments {
+            check_process_stopped(stopped)?;
+            segment.payload_storage.borrow().populate()?;
+        }
 
         let internal_id_iter = new_internal_range.zip(points_to_insert.iter());
 
@@ -738,8 +758,8 @@ impl SegmentBuilder {
             #[cfg(not(feature = "gpu"))]
             let gpu_device = None;
 
-            // Arc permit to share it with each vector store
-            let permit = Arc::new(permit);
+            // Each vector index gets the permit in turn
+            let mut permit = permit;
             check_process_stopped(stopped)?;
 
             progress_vector_index.start();
@@ -762,7 +782,7 @@ impl SegmentBuilder {
                         quantized_vectors: quantized_vectors.clone(),
                     },
                     VectorIndexBuildArgs {
-                        permit: permit.clone(),
+                        permit: &mut permit,
                         old_indices: &old_indices.remove(vector_name).unwrap(),
                         gpu_device: gpu_device.as_ref(),
                         stopped,
@@ -860,11 +880,6 @@ impl SegmentBuilder {
             }
 
             // We're done with CPU-intensive tasks, release CPU permit
-            debug_assert_eq!(
-                Arc::strong_count(&permit),
-                1,
-                "Must release CPU permit Arc everywhere",
-            );
             drop(permit);
 
             // Finalize the newly created segment by saving config and version
@@ -950,6 +965,11 @@ impl SegmentBuilder {
                     max_threads,
                     stopped,
                 )?;
+                debug_assert!(
+                    vector_info.vector_storage.total_vector_count() == 0
+                        || quantized_vectors.builds_from_codes(0)
+                            == quantization_config.builds_from_codes(),
+                );
 
                 quantized_vectors_map.insert(vector_name.to_owned(), quantized_vectors);
 
@@ -961,11 +981,69 @@ impl SegmentBuilder {
 
     /// Populate cache of all vector storages, so it will be faster to build index
     pub fn populate_vector_storages(&self) -> OperationResult<()> {
-        for vector_data in self.vector_data.values() {
-            vector_data.vector_storage.populate()?;
+        for (vector_name, vector_data) in &self.vector_data {
+            if self.index_build_reads_only_quantized(vector_name) {
+                log::debug!(
+                    "Not populating cold vector storage {vector_name}: the index is built from its quantized vectors",
+                );
+                continue;
+            }
+            let storage = &vector_data.vector_storage;
+            if populate_fits_in_memory(&self.segment_config, vector_name, &[storage]) {
+                storage.populate()?;
+            }
         }
         Ok(())
     }
+
+    /// Whether the HNSW build of `vector_name` never reads its original vectors.
+    fn index_build_reads_only_quantized(&self, vector_name: &VectorNameBuf) -> bool {
+        let Some(config) = self.segment_config.vector_data.get(vector_name) else {
+            return false;
+        };
+        let is_cold = match config.storage_type.memory() {
+            Some(Memory::Cold) => true,
+            Some(Memory::Cached | Memory::Pinned) | None => false,
+        };
+        if !is_cold || config.multivector_config.is_some() {
+            return false;
+        }
+        let hnsw_config = match &config.index {
+            Indexes::Hnsw(hnsw_config) => hnsw_config,
+            Indexes::Plain {} => return false,
+        };
+        if hnsw_config.inline_storage.unwrap_or(false) {
+            return false;
+        }
+        config
+            .quantization_config
+            .as_ref()
+            .is_some_and(QuantizationConfig::builds_from_codes)
+    }
+}
+
+/// 🤖 Whether `storages` of `vector_name` stay in the page cache once populated. Larger ones are
+/// 🤖 evicted while they are populated, which only costs IO.
+fn populate_fits_in_memory(
+    segment_config: &SegmentConfig,
+    vector_name: &VectorNameBuf,
+    storages: &[&VectorStorageEnum],
+) -> bool {
+    // 🤖 sparse storages don't know their size
+    if !segment_config.vector_data.contains_key(vector_name) {
+        return true;
+    }
+    let bytes: usize = storages
+        .iter()
+        .map(|storage| storage.size_of_available_vectors_in_bytes())
+        .sum();
+    let fits = bytes as u64 <= total_memory_bytes() / 2;
+    if !fits {
+        log::debug!(
+            "Not populating {bytes} bytes of vector storage {vector_name}: more than half of the memory",
+        );
+    }
+    fits
 }
 
 fn uuid_hash<I>(hash: &mut u64, ids: I)

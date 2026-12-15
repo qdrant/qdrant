@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::ambient::AmbientFutureExt;
-use common::fs::read_json;
+use common::fs::{bulk_sync_dir, read_json, sync_parent_dir};
 use common::storage_version::StorageVersion as _;
 use common::tar_ext::BuilderExt;
 use common::tar_unpack::tar_unpack_file;
@@ -29,7 +29,7 @@ use crate::shards::shard_config::{self, ShardConfig};
 use crate::shards::shard_holder::recovery_guard::{RecoveryProgressHandle, ShardRecoveryGuard};
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
 use crate::shards::shard_holder::{SHARD_KEY_MAPPING_FILE, ShardHolder, shard_not_found_error};
-use crate::shards::shard_path;
+use crate::shards::{shard_initializing_flag_path, shard_path};
 
 impl Collection {
     pub fn get_snapshots_storage_manager(&self) -> CollectionResult<SnapshotStorageManager> {
@@ -215,8 +215,19 @@ impl Collection {
         config.validate_and_warn();
         let configured_shards = config.params.shard_number.get();
 
+        // The shard list comes from the archive and can be far longer than the shards in it. Check
+        // that each shard is in the archive before doing any work per shard, so the work is bounded
+        // by the archive's contents.
         let shard_ids_list: Vec<_> = match config.params.sharding_method.unwrap_or_default() {
-            ShardingMethod::Auto => (0..configured_shards).collect(),
+            ShardingMethod::Auto => {
+                // Don't collect the range upfront, the shard number can be up to `u32::MAX`
+                let mut shard_ids = Vec::new();
+                for shard_id in 0..configured_shards {
+                    ensure_snapshot_has_shard(target_dir, shard_id)?;
+                    shard_ids.push(shard_id);
+                }
+                shard_ids
+            }
             ShardingMethod::Custom => {
                 // Load shard mapping from disk
                 let mapping_path = target_dir.join(SHARD_KEY_MAPPING_FILE);
@@ -228,7 +239,11 @@ impl Collection {
                     Vec::new()
                 } else {
                     let shard_key_mapping: ShardKeyMapping = read_json(&mapping_path)?;
-                    shard_key_mapping.shard_ids()
+                    let shard_ids = shard_key_mapping.shard_ids();
+                    for &shard_id in &shard_ids {
+                        ensure_snapshot_has_shard(target_dir, shard_id)?;
+                    }
+                    shard_ids
                 }
             }
         };
@@ -239,6 +254,18 @@ impl Collection {
             shard_ids_list.iter().collect::<HashSet<_>>().len(),
             "Shard mapping must contain all shards",
         );
+
+        // Restoring validates untrusted snapshot data. Mark shards as initializing until they are
+        // restored, validated and synced to disk, so they load as dirty if we are interrupted. The
+        // target may be in the collections directory, e.g. when recovering a snapshot on startup.
+        let shard_flags = shard_ids_list
+            .iter()
+            .map(|&shard_id| shard_initializing_flag_path(target_dir, shard_id))
+            .collect::<Vec<_>>();
+        for shard_flag in &shard_flags {
+            File::create(shard_flag)?.sync_all()?;
+            sync_parent_dir(shard_flag)?;
+        }
 
         for shard_id in shard_ids_list {
             let shard_path = shard_path(target_dir, shard_id);
@@ -262,6 +289,12 @@ impl Collection {
                     shard_path.display()
                 )));
             }
+        }
+
+        bulk_sync_dir(target_dir)?;
+        for shard_flag in &shard_flags {
+            fs_err::remove_file(shard_flag)?;
+            sync_parent_dir(shard_flag)?;
         }
 
         Ok(())
@@ -537,5 +570,16 @@ impl Collection {
             .ok_or_else(|| shard_not_found_error(shard_id))?
             .get_partial_snapshot_manifest()
             .await
+    }
+}
+
+/// Error if the unpacked snapshot in `target_dir` has no config for the given shard
+fn ensure_snapshot_has_shard(target_dir: &Path, shard_id: ShardId) -> CollectionResult<()> {
+    if ShardConfig::get_config_path(&shard_path(target_dir, shard_id)).exists() {
+        Ok(())
+    } else {
+        Err(CollectionError::bad_input(format!(
+            "Snapshot archive does not contain shard {shard_id}",
+        )))
     }
 }

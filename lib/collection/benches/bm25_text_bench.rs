@@ -428,10 +428,7 @@ fn bm25_text_bench(c: &mut Criterion) {
             "filter-50pct",
             Filter::new_must(Condition::Field(FieldCondition::new_range(
                 bucket,
-                Range {
-                    lt: Some(50.0.into()),
-                    ..Range::default()
-                },
+                Range::from_bounds_float(..50.0),
             ))),
         ),
     ];

@@ -3,6 +3,8 @@ use std::cmp::max;
 use std::collections::TryReserveError;
 use std::mem;
 
+use common::mmap::HugeAllocator;
+
 use crate::common::vector_utils::{TrySetCapacity, TrySetCapacityExact};
 use crate::vector_storage::VectorOffsetType;
 use crate::vector_storage::common::CHUNK_SIZE;
@@ -17,7 +19,7 @@ pub struct VolatileChunkedVectors<T> {
     len: usize,
     /// Maximum number of vectors in each chunk.
     chunk_capacity: usize,
-    chunks: Vec<Vec<T>>,
+    chunks: Vec<Vec<T, HugeAllocator>>,
 }
 
 impl<T: Copy + Clone + Default> VolatileChunkedVectors<T> {
@@ -164,14 +166,14 @@ impl<T: Copy + Clone + Default> VolatileChunkedVectors<T> {
 
             // All skipped chunks should be fully allocated.
             for _ in 0..skipped_chunks {
-                let mut chunk = Vec::new();
+                let mut chunk = Vec::new_in(HugeAllocator);
                 chunk.try_set_capacity_exact(desired_capacity)?;
                 chunk.resize_with(desired_capacity, T::default);
                 self.chunks.push(chunk);
             }
 
             // Add new chunk with lower capacity.
-            self.chunks.push(Default::default());
+            self.chunks.push(Vec::new_in(HugeAllocator));
             assert_eq!(self.chunks.len(), chunks_len);
         }
 
@@ -235,7 +237,8 @@ impl<T: Clone> TrySetCapacityExact for VolatileChunkedVectors<T> {
         let num_chunks = capacity.div_ceil(self.chunk_capacity);
         let last_chunk_idx = num_chunks.saturating_sub(1);
         self.chunks.try_set_capacity_exact(num_chunks)?;
-        self.chunks.resize_with(num_chunks, Vec::new);
+        self.chunks
+            .resize_with(num_chunks, || Vec::new_in(HugeAllocator));
         for chunk_idx in 0..num_chunks {
             if chunk_idx == last_chunk_idx {
                 let remainder = capacity % self.chunk_capacity;

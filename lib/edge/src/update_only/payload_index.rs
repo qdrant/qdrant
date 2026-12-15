@@ -1,12 +1,12 @@
-//! Readers load an index from `payload_index/config.json`, so it is written last on create and
-//! first on delete; a segment already in the requested state is skipped, so a call resumes.
+//! Readers load an index from `payload_index/config.json`: create writes it last, a delete drops
+//! it and removes the files only after followers reload. A call skips done segments, so it resumes.
 
 use std::path::{Path, PathBuf};
 
 use common::ambient;
 use common::reason::Reason;
 use common::universal_io::{OkNotFound as _, Populate, UniversalAppendFs, UniversalWriteFsAsync};
-use segment::common::operation_error::OperationResult;
+use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::update_metering::indexed_value_bytes;
 use segment::index::payload_config::{
     FullPayloadIndexType, PayloadConfig, PayloadFieldSchemaWithIndexType,
@@ -30,6 +30,30 @@ pub struct PayloadIndexOutcome {
     pub indexed_bytes: u64,
 }
 
+/// Whether a field has index files on segments whose config no longer lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlistedFiles {
+    Present,
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnpublishOutcome {
+    pub changed: usize,
+    /// `Present` means a follower may still read them until it reloads.
+    pub unlisted_files: UnlistedFiles,
+}
+
+/// Why a field's index is unpublished, which decides what gets unpublished.
+#[derive(Clone, Copy, Debug)]
+pub enum UnpublishFor<'a> {
+    /// Before [`UpdateOnlyEdgeShard::delete_payload_index`]: unpublishes the index of any schema.
+    Delete,
+    /// Before [`UpdateOnlyEdgeShard::create_payload_index`] with this schema: unpublishes only an
+    /// index of another schema, so segments already built with this one stay published.
+    Replace(&'a PayloadFieldSchema),
+}
+
 struct SegmentRef {
     uuid: Uuid,
     path: PathBuf,
@@ -40,8 +64,10 @@ impl<Fs> UpdateOnlyEdgeShard<Fs>
 where
     Fs: UniversalAppendFs + UniversalWriteFsAsync,
 {
-    /// Replaces an index of another schema. `temp_path` is local scratch for the build; an error
-    /// loses the writer. `should_yield` is asked after each segment changed, so a call progresses.
+    /// Refuses an index of another schema, which [`Self::unpublish_payload_index`] with
+    /// [`UnpublishFor::Replace`] drops first.
+    /// `temp_path` is local scratch for the build; an error loses the writer. `should_yield` is
+    /// asked after each segment changed, so a call progresses.
     pub fn create_payload_index(
         mut self,
         field: &JsonPath,
@@ -56,12 +82,15 @@ where
         for (visited, segment) in segments.iter().enumerate() {
             let config_path = Self::config_path(&segment.path);
             let mut config = self.load_config(&config_path)?;
-            if config
-                .indices
-                .get(field)
-                .is_some_and(|indexed| indexed.schema == *schema && !indexed.types.is_empty())
-            {
-                continue;
+            if let Some(indexed) = config.indices.get(field) {
+                if indexed.schema != *schema {
+                    return Err(OperationError::service_error(format!(
+                        "payload index {field} has another schema, unpublish it first"
+                    )));
+                }
+                if !indexed.types.is_empty() {
+                    continue;
+                }
             }
 
             self.close_writer(segment);
@@ -87,10 +116,48 @@ where
         Ok((self, outcome))
     }
 
-    /// Files a crashed call leaves behind stay unloaded without a config entry, and the next
-    /// create removes them; an error loses the writer. Yields like [`Self::create_payload_index`].
-    pub fn delete_payload_index(
+    /// Drops `field` from every segment's config as `purpose` says, and keeps the files, which
+    /// followers read until they reload. An error loses the writer.
+    pub fn unpublish_payload_index(
         mut self,
+        field: &JsonPath,
+        purpose: UnpublishFor<'_>,
+    ) -> OperationResult<(Self, UnpublishOutcome)> {
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        let mut outcome = UnpublishOutcome {
+            changed: 0,
+            unlisted_files: UnlistedFiles::Absent,
+        };
+        for segment in self.segment_refs() {
+            let config_path = Self::config_path(&segment.path);
+            let mut config = self.load_config(&config_path)?;
+            let unpublish = config
+                .indices
+                .get(field)
+                .is_some_and(|indexed| match purpose {
+                    UnpublishFor::Delete => true,
+                    UnpublishFor::Replace(schema) => indexed.schema != *schema,
+                });
+            if unpublish {
+                config.indices.remove(field);
+                self.close_writer(&segment);
+                self.save_config(&config_path, &config)?;
+                self.reopen_writer(&segment)?;
+                outcome.changed += 1;
+            }
+            if !config.indices.contains_key(field)
+                && !self.field_files(&segment.path, field)?.is_empty()
+            {
+                outcome.unlisted_files = UnlistedFiles::Present;
+            }
+        }
+        Ok((self, outcome))
+    }
+
+    /// Removes the files of an unpublished field, so only once followers reloaded; refuses a field
+    /// still published. Yields like [`Self::create_payload_index`].
+    pub fn delete_payload_index(
+        self,
         field: &JsonPath,
         should_yield: impl Fn() -> bool,
     ) -> OperationResult<(Self, PayloadIndexOutcome)> {
@@ -98,16 +165,20 @@ where
         let mut outcome = PayloadIndexOutcome::default();
         let segments = self.segment_refs();
         for (visited, segment) in segments.iter().enumerate() {
-            let config_path = Self::config_path(&segment.path);
-            let mut config = self.load_config(&config_path)?;
-            if config.indices.remove(field).is_none() {
+            let config = self.load_config(&Self::config_path(&segment.path))?;
+            if config.indices.contains_key(field) {
+                return Err(OperationError::service_error(format!(
+                    "payload index {field} is still published, unpublish it first"
+                )));
+            }
+            let files = self.field_files(&segment.path, field)?;
+            if files.is_empty() {
                 continue;
             }
 
-            self.close_writer(segment);
-            self.save_config(&config_path, &config)?;
-            self.remove_field_files(&segment.path, field)?;
-            self.reopen_writer(segment)?;
+            for file in files {
+                self.fs.remove(&file)?;
+            }
             outcome.changed += 1;
             if should_yield() {
                 outcome.remaining = segments.len() - visited - 1;

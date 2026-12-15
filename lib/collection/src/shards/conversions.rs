@@ -628,6 +628,7 @@ pub fn try_scored_point_from_grpc(
         vectors,
         shard_key,
         order_value,
+        prefetch,
     } = point;
     let id = id
         .ok_or_else(|| Status::invalid_argument("scored point does not have an ID"))?
@@ -655,5 +656,6 @@ pub fn try_scored_point_from_grpc(
         order_value: order_value.map(TryFrom::try_from).transpose()?,
         // A location is only valid in the process that searched the segment.
         location: None,
+        prefetch: api::grpc::conversions::prefetch_results_from_grpc(prefetch),
     })
 }

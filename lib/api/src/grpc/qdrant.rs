@@ -2096,7 +2096,7 @@ pub mod shard_key {
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LocalShardInfo {
     /// Local shard id
     #[prost(uint32, tag = "1")]
@@ -2110,6 +2110,32 @@ pub struct LocalShardInfo {
     /// User-defined shard key
     #[prost(message, optional, tag = "4")]
     pub shard_key: ::core::option::Option<ShardKey>,
+    /// History of the replica's data, as generations of updates. Replicas that share a generation
+    /// have the same data up to where it ends on either of them.
+    #[prost(message, optional, tag = "5")]
+    pub generations: ::core::option::Option<ShardGenerationsInfo>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ShardGeneration {
+    /// Random id of the generation (UUID)
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Version the generation starts at. It covers the versions above it.
+    #[prost(uint64, tag = "2")]
+    pub start: u64,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ShardGenerationsInfo {
+    /// Highest segment version of the shard
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    /// Generations of the shard, oldest first, without an empty last generation
+    #[prost(message, repeated, tag = "2")]
+    pub generations: ::prost::alloc::vec::Vec<ShardGeneration>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -4532,6 +4558,9 @@ pub struct GetShardRecoveryPointResponse {
     /// Time spent to process
     #[prost(double, tag = "2")]
     pub time: f64,
+    /// How many records a WAL delta scan can read backwards from the end of the WAL
+    #[prost(uint64, optional, tag = "3")]
+    pub tagged_records: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -5663,6 +5692,11 @@ pub struct IndexingHnswParams {
     /// apply to, are built by HNSW insertion with `ef_construct`.
     #[prost(message, optional, tag = "7")]
     pub main_graph: ::core::option::Option<IndexingGraphAlgorithm>,
+    /// Number of payload indexes whose blocks are linked into the graph: the indexed fields with
+    /// HNSW enabled (`enable_hnsw`), none when `payload_m` is 0. How many blocks each of them
+    /// gives is decided while building. For billing and scheduling. 0 from older cores.
+    #[prost(uint64, tag = "8")]
+    pub payload_indexes: u64,
 }
 /// The algorithm of the main graph, with its parameters, as core resolved them from the
 /// collection config and its feature flags: the indexer builds what core would build locally,
@@ -8347,6 +8381,26 @@ pub mod with_vectors_selector {
     }
 }
 #[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WithPrefetchScoresSelector {
+    #[prost(oneof = "with_prefetch_scores_selector::SelectorOptions", tags = "1")]
+    pub selector_options: ::core::option::Option<
+        with_prefetch_scores_selector::SelectorOptions,
+    >,
+}
+/// Nested message and enum types in `WithPrefetchScoresSelector`.
+pub mod with_prefetch_scores_selector {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum SelectorOptions {
+        /// If `true` - return the score of each point in every prefetch, if `false` - none
+        #[prost(bool, tag = "1")]
+        Enable(bool),
+    }
+}
+#[allow(clippy::all)]
 #[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -9085,7 +9139,7 @@ pub struct RelevanceFeedbackInput {
     pub target: ::core::option::Option<VectorInput>,
     /// Previous results scored by the feedback provider.
     #[prost(message, repeated, tag = "2")]
-    #[validate(nested)]
+    #[validate(length(min = 1, max = 100), nested)]
     pub feedback: ::prost::alloc::vec::Vec<FeedbackItem>,
     /// Formula and trained coefficients to use.
     #[prost(message, optional, tag = "3")]
@@ -9235,11 +9289,13 @@ pub mod expression {
     }
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GeoDistance {
     /// The origin geo point to measure from
     #[prost(message, optional, tag = "1")]
+    #[validate(nested)]
     pub origin: ::core::option::Option<GeoPoint>,
     /// Payload field with the destination geo point. If the field holds several geo points, the distance to the nearest one is used
     #[prost(string, tag = "2")]
@@ -9386,12 +9442,28 @@ pub struct Rrf {
     #[prost(float, repeated, tag = "2")]
     pub weights: ::prost::alloc::vec::Vec<f32>,
 }
+/// Parameterized distribution-based score fusion
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Dbsf {
+    /// Weights for each prefetch source.
+    /// Normalized scores of each prefetch are multiplied by its weight before being summed.
+    /// Higher weight gives more influence on the final ranking.
+    /// If not specified, all prefetches are weighted equally.
+    /// The number of weights should match the number of prefetches. Weights must be non-negative.
+    #[prost(float, repeated, tag = "1")]
+    pub weights: ::prost::alloc::vec::Vec<f32>,
+}
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Query {
-    #[prost(oneof = "query::Variant", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "query::Variant",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
     #[validate(nested)]
     pub variant: ::core::option::Option<query::Variant>,
 }
@@ -9437,6 +9509,9 @@ pub mod query {
         /// Rank by BM25 over the text index of the payload field named by `using`.
         #[prost(message, tag = "12")]
         Text(super::TextQuery),
+        /// Parameterized distribution-based score fusion
+        #[prost(message, tag = "13")]
+        Dbsf(super::Dbsf),
     }
 }
 /// Rank by BM25 over the text index of the payload field named by `using`,
@@ -9590,6 +9665,9 @@ pub struct QueryPoints {
     #[prost(uint64, optional, tag = "15")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
+    #[prost(message, optional, tag = "16")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -9612,6 +9690,9 @@ pub struct QueryBatchPoints {
     #[prost(uint64, optional, tag = "4")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
+    /// What to do if one of the queries in the batch fails. Default: `FailBatch`
+    #[prost(enumeration = "BatchErrorMode", optional, tag = "5")]
+    pub on_error: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -10088,7 +10169,42 @@ pub struct ScoredPoint {
     /// Order by value
     #[prost(message, optional, tag = "8")]
     pub order_value: ::core::option::Option<OrderValue>,
+    /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    #[prost(message, repeated, tag = "9")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
+/// Result of a point in a single prefetch of a query.
+/// If `kind` is unset, the point did not come out of this prefetch.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PrefetchResult {
+    /// Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+    #[prost(message, repeated, tag = "2")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
+    #[prost(oneof = "prefetch_result::Kind", tags = "1, 3")]
+    pub kind: ::core::option::Option<prefetch_result::Kind>,
+}
+/// Nested message and enum types in `PrefetchResult`.
+pub mod prefetch_result {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        /// The point came out of this prefetch with this score, before it was rescored by the parent query.
+        #[prost(float, tag = "1")]
+        Score(f32),
+        /// The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+        #[prost(message, tag = "3")]
+        Unscored(super::PrefetchResultUnscored),
+    }
+}
+/// Marks a point that came out of a prefetch without a score.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefetchResultUnscored {}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -10189,6 +10305,25 @@ pub struct QueryGroupsResponse {
 pub struct BatchResult {
     #[prost(message, repeated, tag = "1")]
     pub result: ::prost::alloc::vec::Vec<ScoredPoint>,
+    /// Error of this query, if it failed.
+    /// Only set in `QueryBatch` responses requested with `on_error: FailQuery`.
+    #[prost(message, optional, tag = "2")]
+    pub error: ::core::option::Option<QueryBatchError>,
+}
+/// Error of a single query in a batch
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryBatchError {
+    /// Category of the error
+    #[prost(enumeration = "QueryBatchErrorCode", tag = "1")]
+    pub code: i32,
+    /// Human-readable description of the error
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+    /// ID of the point which was not found, if `code` is `PointNotFound`
+    #[prost(message, optional, tag = "3")]
+    pub point_id: ::core::option::Option<PointId>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -10759,6 +10894,41 @@ impl Sample {
         }
     }
 }
+/// Defines how an error in one of the queries of a batch affects the whole batch
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BatchErrorMode {
+    /// Default - an error in any query fails the whole batch request
+    FailBatch = 0,
+    /// An error caused by a query itself (e.g. a referenced point is not found)
+    /// fails only that query. Its result has the `error` field set,
+    /// other queries are executed normally.
+    /// Errors not related to a specific query (e.g. timeout, unavailable shards, strict mode)
+    /// still fail the whole batch.
+    FailQuery = 1,
+}
+impl BatchErrorMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::FailBatch => "FailBatch",
+            Self::FailQuery => "FailQuery",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FailBatch" => Some(Self::FailBatch),
+            "FailQuery" => Some(Self::FailQuery),
+            _ => None,
+        }
+    }
+}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -10796,6 +10966,45 @@ impl UpdateStatus {
             "Completed" => Some(Self::Completed),
             "ClockRejected" => Some(Self::ClockRejected),
             "WaitTimeout" => Some(Self::WaitTimeout),
+            _ => None,
+        }
+    }
+}
+/// Category of an error of a single query in a batch
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum QueryBatchErrorCode {
+    /// Any other error
+    Other = 0,
+    /// A point referenced by the query (e.g. as a recommend example) does not exist
+    PointNotFound = 1,
+    /// Some other object referenced by the query does not exist
+    NotFound = 2,
+    /// The query is invalid
+    BadRequest = 3,
+}
+impl QueryBatchErrorCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Other => "Other",
+            Self::PointNotFound => "PointNotFound",
+            Self::NotFound => "NotFound",
+            Self::BadRequest => "BadRequest",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "Other" => Some(Self::Other),
+            "PointNotFound" => Some(Self::PointNotFound),
+            "NotFound" => Some(Self::NotFound),
+            "BadRequest" => Some(Self::BadRequest),
             _ => None,
         }
     }
@@ -14102,6 +14311,8 @@ pub struct QueryShardPoints {
     pub with_payload: ::core::option::Option<WithPayloadSelector>,
     #[prost(message, optional, tag = "10")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
+    #[prost(message, optional, tag = "11")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {
@@ -14110,7 +14321,7 @@ pub mod query_shard_points {
     #[derive(serde::Serialize)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct Query {
-        #[prost(oneof = "query::Score", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+        #[prost(oneof = "query::Score", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
         pub score: ::core::option::Option<query::Score>,
     }
     /// Nested message and enum types in `Query`.
@@ -14143,6 +14354,9 @@ pub mod query_shard_points {
             /// BM25 over the text index of a payload field
             #[prost(message, tag = "8")]
             Text(super::super::TextScoringInternal),
+            /// Parameterized DBSF fusion
+            #[prost(message, tag = "9")]
+            Dbsf(super::super::Dbsf),
         }
     }
     #[allow(clippy::all)]
@@ -16394,6 +16608,9 @@ pub struct LocalShardTelemetry {
         ::prost::alloc::string::String,
         u64,
     >,
+    /// Generations of the shard
+    #[prost(message, optional, tag = "13")]
+    pub generations: ::core::option::Option<ShardGenerationsInfo>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18011,7 +18228,11 @@ pub mod raft_server {
 #[derive(serde::Serialize)]
 #[derive(validator::Validate)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CreateFullSnapshotRequest {}
+pub struct CreateFullSnapshotRequest {
+    /// Wait until the snapshot is created? Default is true. If false, the snapshot is created in the background and the response has no snapshot description.
+    #[prost(bool, optional, tag = "1")]
+    pub wait: ::core::option::Option<bool>,
+}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(validator::Validate)]
@@ -18026,6 +18247,9 @@ pub struct DeleteFullSnapshotRequest {
     #[prost(string, tag = "1")]
     #[validate(length(min = 1))]
     pub snapshot_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is deleted? Default is true. If false, the snapshot is deleted in the background.
+    #[prost(bool, optional, tag = "2")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18039,6 +18263,9 @@ pub struct CreateSnapshotRequest {
         custom(function = "common::validation::validate_collection_name_legacy")
     )]
     pub collection_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is created? Default is true. If false, the snapshot is created in the background and the response has no snapshot description.
+    #[prost(bool, optional, tag = "2")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18069,6 +18296,9 @@ pub struct DeleteSnapshotRequest {
     #[prost(string, tag = "2")]
     #[validate(length(min = 1))]
     pub snapshot_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is deleted? Default is true. If false, the snapshot is deleted in the background.
+    #[prost(bool, optional, tag = "3")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18093,6 +18323,7 @@ pub struct SnapshotDescription {
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSnapshotResponse {
+    /// Description of the created snapshot. Not set if the request had `wait` set to false.
     #[prost(message, optional, tag = "1")]
     pub snapshot_description: ::core::option::Option<SnapshotDescription>,
     /// Time spent to process

@@ -442,6 +442,8 @@ message QueryShardPoints {
       Rrf rrf = 7;
       // BM25 over the text index of a payload field
       TextScoringInternal text = 8;
+      // Parameterized DBSF fusion
+      Dbsf dbsf = 9;
     }
   }
 
@@ -465,6 +467,7 @@ message QueryShardPoints {
   uint64 offset = 8;
   WithPayloadSelector with_payload = 9;
   WithVectorsSelector with_vectors = 10;
+  optional WithPrefetchScoresSelector with_prefetch_scores = 11;
 }
 
 message QueryBatchPointsInternal {

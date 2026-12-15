@@ -110,6 +110,9 @@ pub struct HnswBuildParams {
     /// `m` and `m0` of payload block graphs.
     pub payload_m: usize,
     pub payload_m0: usize,
+    /// Payload indexes whose blocks are linked: the indexed fields with HNSW enabled, none
+    /// when `payload_m == 0`. For billing and scheduling.
+    pub payload_indexes: usize,
     /// How the main graph is built, as the local build would. Payload block graphs, and main
     /// graphs the algorithm does not apply to, are built by HNSW insertion with `ef_construct`.
     pub main_graph: MainGraphAlgorithm,
@@ -521,6 +524,7 @@ mod tests {
                 entry_points_num: 1,
                 payload_m: 2,
                 payload_m0: 4,
+                payload_indexes: 0,
                 main_graph: MainGraphAlgorithm::Hnsw,
             }),
             point_count,

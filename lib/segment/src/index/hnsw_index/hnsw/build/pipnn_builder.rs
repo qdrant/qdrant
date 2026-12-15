@@ -1,3 +1,5 @@
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
@@ -11,9 +13,21 @@ use super::context::MainGraphProgress;
 use super::graph_builder::GraphBuilderMethod;
 use super::local_builder::LocalBuilder;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+#[cfg(feature = "gpu")]
+use crate::index::hnsw_index::gpu::gpu_devices_manager::LockedGpuDevice;
+#[cfg(feature = "gpu")]
+use crate::index::hnsw_index::gpu::pipnn::prune::GpuPrune;
+#[cfg(feature = "gpu")]
+use crate::index::hnsw_index::gpu::pipnn::stats::GpuStats;
+#[cfg(feature = "gpu")]
+use crate::index::hnsw_index::gpu::pipnn::vectors::VramLimits;
+#[cfg(feature = "gpu")]
+use crate::index::hnsw_index::gpu::pipnn::{GpuScorer, new_gpu_matrix_scorer};
 use crate::index::hnsw_index::graph_algorithm::{MainGraphAlgorithm, PipnnSettings};
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::FINISH_MAIN_GRAPH_LOG_MESSAGE;
+#[cfg(feature = "gpu")]
+use crate::index::hnsw_index::pipnn::prune_backend::PruneBackend;
 use crate::index::hnsw_index::pipnn::vectors::IndexBuildVectors;
 use crate::index::hnsw_index::pipnn::{self, PipnnParams};
 use crate::types::{IndexingAlgorithm, IndexingEffort};
@@ -78,6 +92,71 @@ pub fn with_pipnn_min_points<R>(min_points: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(all(feature = "gpu", feature = "testing"))]
+thread_local! {
+    /// Set by [`with_gpu_pipnn_share_bytes`]. Thread-local as [`MIN_POINTS_OVERRIDE`] is.
+    static GPU_SHARE_BYTES_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Counted by [`PipnnBuilder::build_main`], read by [`gpu_pipnn_builds`].
+    static GPU_PIPNN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the VRAM a GPU PiPNN build may take set to `share_bytes` on this thread, in
+/// place of its share of the device, so that tests can make the vectors not fit.
+#[cfg(all(feature = "gpu", feature = "testing"))]
+pub fn with_gpu_pipnn_share_bytes<R>(share_bytes: u64, f: impl FnOnce() -> R) -> R {
+    /// Restores the previous value, also when `f` panics.
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GPU_SHARE_BYTES_OVERRIDE.set(self.0);
+        }
+    }
+    let _restore = Restore(GPU_SHARE_BYTES_OVERRIDE.replace(Some(share_bytes)));
+    f()
+}
+
+/// Main graphs built on this thread whose GPU scorer ran at least one launch, whose final prune
+/// ran at least one batch on the GPU, and which never failed on the GPU.
+#[cfg(all(feature = "gpu", feature = "testing"))]
+pub fn gpu_pipnn_builds() -> usize {
+    GPU_PIPNN_BUILDS.get()
+}
+
+/// What a GPU PiPNN build on this thread may take from `device`, see
+/// [`with_gpu_pipnn_share_bytes`].
+#[cfg(feature = "gpu")]
+fn vram_limits(device: &gpu::Device) -> VramLimits {
+    let limits = VramLimits::of_device(device);
+    #[cfg(feature = "testing")]
+    if let Some(share_bytes) = GPU_SHARE_BYTES_OVERRIDE.get() {
+        let VramLimits {
+            share_bytes: _,
+            max_buffer_bytes,
+            max_storage_bindings,
+        } = limits;
+        return VramLimits {
+            share_bytes,
+            max_buffer_bytes,
+            max_storage_bindings,
+        };
+    }
+    limits
+}
+
+/// Counts a main graph for [`gpu_pipnn_builds`] if its GPU scorer and its GPU prune both ran on
+/// the GPU without an error.
+#[cfg(all(feature = "gpu", feature = "testing"))]
+fn count_gpu_pipnn_build(stats: &GpuStats) {
+    use std::sync::atomic::Ordering;
+
+    if stats.launches.load(Ordering::Relaxed) > 0
+        && stats.prune_batches.load(Ordering::Relaxed) > 0
+        && !stats.failed.load(Ordering::Relaxed)
+    {
+        GPU_PIPNN_BUILDS.set(GPU_PIPNN_BUILDS.get() + 1);
+    }
+}
+
 /// Builds every level of the main graph with PiPNN: from overlapping leaves scored with matrix
 /// products, without searching the graph. Payload blocks are built with HNSW.
 pub(super) struct PipnnBuilder<'a> {
@@ -87,8 +166,17 @@ pub(super) struct PipnnBuilder<'a> {
     /// reads the original vector of each point to make its query where the quantization can't
     /// encode a stored point as one (TurboQuant).
     source: IndexBuildVectors<'a>,
-    /// Scores `source`.
-    scorer: MatrixScorer<'a>,
+    /// Scores `source`, on the CPU or, after [`Self::with_gpu`], on the GPU. Taken by
+    /// [`GraphBuilderMethod::build_main`], which drops it. The vectors of a GPU scorer
+    /// leave VRAM only after both the scorer and `gpu_prune` are dropped.
+    scorer: Option<MatrixScorer<'a>>,
+    /// The final prune on the GPU, if `scorer` is a GPU scorer, over its vectors. Taken and
+    /// dropped by [`GraphBuilderMethod::build_main`] together with `scorer`.
+    #[cfg(feature = "gpu")]
+    gpu_prune: Option<GpuPrune>,
+    /// The counters of the GPU scorer and the GPU prune, if `scorer` is a GPU scorer.
+    #[cfg(feature = "gpu")]
+    gpu_stats: Option<Arc<GpuStats>>,
     settings: PipnnSettings,
 }
 
@@ -122,15 +210,55 @@ impl<'a> PipnnBuilder<'a> {
         Ok(Self {
             local,
             source,
-            scorer,
+            scorer: Some(scorer),
+            #[cfg(feature = "gpu")]
+            gpu_prune: None,
+            #[cfg(feature = "gpu")]
+            gpu_stats: None,
             settings,
         })
+    }
+
+    /// Scores the main graph on `device` and prunes its levels there, if the GPU takes the
+    /// vectors: it needs a score form for them, room for them in this build's share of its
+    /// VRAM, and the limits of the kernels. Otherwise, and after any GPU error, the CPU scores
+    /// and prunes. Uploads the vectors on the build's pool. Fails only when stopped.
+    #[cfg(feature = "gpu")]
+    pub fn with_gpu(mut self, device: &LockedGpuDevice<'_>) -> OperationResult<Self> {
+        let Some(cpu) = self.scorer.take() else {
+            // The main graph is built already
+            return Ok(self);
+        };
+        let device = device.device();
+        // On this thread, whose thread-locals the pool doesn't see
+        let limits = vram_limits(&device);
+        let scorer = new_gpu_matrix_scorer(
+            self.source,
+            cpu,
+            device,
+            limits,
+            self.local.pool.get()?,
+            self.local.ctx.stopped,
+        )?;
+        self.scorer = Some(match scorer {
+            Ok(GpuScorer {
+                scorer,
+                prune,
+                stats,
+            }) => {
+                self.gpu_prune = Some(prune);
+                self.gpu_stats = Some(stats);
+                scorer
+            }
+            Err(cpu) => cpu,
+        });
+        Ok(self)
     }
 }
 
 impl GraphBuilderMethod for PipnnBuilder<'_> {
     fn build_main(&mut self) -> OperationResult<()> {
-        // `new` only picks PiPNN for a main graph, and a GPU that built it doesn't call this
+        // `new` only picks PiPNN for a main graph still to be built, which only this builds
         let progress = self
             .local
             .ctx
@@ -143,6 +271,13 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
         } = progress;
         // Nothing to heal
         drop(migrate);
+        let scorer = self.scorer.take().expect("main graph built once");
+        #[cfg(feature = "gpu")]
+        let gpu_prune = self.gpu_prune.take();
+        #[cfg(feature = "gpu")]
+        let prune_backend = gpu_prune.as_ref().map(|prune| prune as &dyn PruneBackend);
+        #[cfg(not(feature = "gpu"))]
+        let prune_backend = None;
 
         // The first draw after the levels, which `LocalBuilder::new` drew from the same rng
         let params = PipnnParams::new(self.settings.clone(), self.local.rng.random());
@@ -152,11 +287,12 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
         let local = &self.local;
         let (ctx, points, graph) = (&local.ctx, &local.points, &local.graph);
         let not_deleted = ctx.not_deleted();
-        let links = local.pool.install(|| {
+        let links = local.pool.get()?.install(|| {
             pipnn::build_links(
                 self.source,
                 &not_deleted,
-                &self.scorer,
+                &scorer,
+                prune_backend,
                 points,
                 |point| graph.get_point_level(point),
                 ctx.main_params.hnsw_m,
@@ -164,8 +300,19 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
                 ctx.stopped,
                 &main_graph,
             )
-        })?;
-        let links = links.ok_or_else(|| {
+        });
+        // Frees the VRAM of a GPU scorer and its prune for the rest of the build
+        drop(scorer);
+        #[cfg(feature = "gpu")]
+        drop(gpu_prune);
+        // Also when the build failed or was stopped
+        #[cfg(feature = "gpu")]
+        let gpu_stats = self.gpu_stats.take();
+        #[cfg(feature = "gpu")]
+        if let Some(stats) = &gpu_stats {
+            stats.log();
+        }
+        let links = links?.ok_or_else(|| {
             OperationError::service_error("PiPNN can't sketch the vectors it was selected for")
         })?;
         check_process_stopped(ctx.stopped)?;
@@ -176,6 +323,11 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
             graph.add_new_point(point, point_links);
         }
         drop(main_graph);
+        // Only now: a build stopped above has no main graph
+        #[cfg(all(feature = "gpu", feature = "testing"))]
+        if let Some(stats) = &gpu_stats {
+            count_gpu_pipnn_build(stats);
+        }
         debug!(
             "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with PiPNN",
             timer.elapsed()
@@ -190,7 +342,7 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
     ) -> OperationResult<()> {
         let block = Block::new(&self.local.ctx, points);
         let local_ids = (0..points.len() as PointOffsetType).collect::<Vec<_>>();
-        block.insert(&local_ids, self.local.pool, counter)?;
+        block.insert(&local_ids, self.local.pool.get()?, counter)?;
         block.merge_into(&mut self.local.graph);
         Ok(())
     }

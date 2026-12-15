@@ -58,6 +58,11 @@ impl VectorStatsBuilder {
             self.stats.elements_stats.len(),
             "Vector length does not match the expected dimension"
         );
+        // Skip the vector: one NaN or infinity would make the stats of its dimension non-finite,
+        // and they are stored as JSON, which cannot hold such values.
+        if vector.iter().any(|&value| !f64::from(value).is_finite()) {
+            return;
+        }
         self.count += 1;
         let count_f64 = self.count as f64;
 
@@ -92,7 +97,8 @@ impl VectorStatsBuilder {
             .zip(self.m2.iter())
         {
             element_stats.stddev = if count > 1 {
-                (*m2 / (count - 1) as f64).sqrt() as f32
+                // Finite values far apart can still exceed f32
+                (*m2 / (count - 1) as f64).sqrt().min(f64::from(f32::MAX)) as f32
             } else {
                 0.0
             };

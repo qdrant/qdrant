@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::vectors::QueryVector;
+use crate::index::hnsw_index::chunk_spread::ChunkSpread;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::quantized::quantized_query_scorer::InternalScorerUnsupported;
@@ -68,11 +69,14 @@ struct RemappedRawScorer<'a> {
     to_global: &'a [PointOffsetType],
 }
 
-impl RawScorer for RemappedRawScorer<'_> {
-    fn score_points(
+impl RemappedRawScorer<'_> {
+    /// Maps `points` to segment ids, a chunk at a time, and scores each chunk with `score` on the
+    /// inner scorer.
+    fn score_remapped(
         &self,
         points: &[PointOffsetType],
         scores: &mut [ScoreType],
+        score: impl Fn(&dyn RawScorer, &[PointOffsetType], &mut [ScoreType]) -> OperationResult<()>,
     ) -> OperationResult<()> {
         let mut global = [0; VECTOR_READ_BATCH_SIZE];
         for (points, scores) in points
@@ -83,9 +87,31 @@ impl RawScorer for RemappedRawScorer<'_> {
             for (global, &local) in global.iter_mut().zip(points) {
                 *global = self.to_global[local as usize];
             }
-            self.inner.score_points(global, scores)?;
+            score(self.inner.as_ref(), global, scores)?;
         }
         Ok(())
+    }
+}
+
+impl RawScorer for RemappedRawScorer<'_> {
+    fn score_points(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_remapped(points, scores, |inner, points, scores| {
+            inner.score_points(points, scores)
+        })
+    }
+
+    fn score_points_scattered(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_remapped(points, scores, |inner, points, scores| {
+            inner.score_points_scattered(points, scores)
+        })
     }
 
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
@@ -334,6 +360,36 @@ impl<'a> FilteredScorer<'a> {
         point_ids: &mut Vec<PointOffsetType>,
         limit: usize,
     ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
+        self.retain_matches(point_ids, limit);
+        self.score_points_unfiltered(point_ids)
+    }
+
+    /// Filters `point_ids` as [`Self::score_points`] does, without a limit, and scores the rest
+    /// with [`RawScorer::score_points`]: rescoring keeps the regular path, not the blocked kernels
+    /// of [`RawScorer::score_points_scattered`].
+    ///
+    /// **Warning**: `point_ids` will be wrecked during the execution.
+    pub fn rescore_points(
+        &mut self,
+        point_ids: &mut Vec<PointOffsetType>,
+    ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
+        self.retain_matches(point_ids, 0);
+
+        if self.scores_buffer.len() < point_ids.len() {
+            self.scores_buffer.resize(point_ids.len(), 0.0);
+        }
+
+        self.raw_scorer
+            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
+
+        Ok(std::iter::zip(point_ids.iter(), &self.scores_buffer)
+            .map(|(&idx, &score)| ScoredPointOffset { idx, score }))
+    }
+
+    /// Keeps the points of `point_ids` that pass the filters, at most `limit` of them (`0`: no
+    /// limit).
+    #[inline(always)]
+    fn retain_matches(&self, point_ids: &mut Vec<PointOffsetType>, limit: usize) {
         let mut n = self
             .filters
             .check_batched(point_ids, Select::Matches, Rest::Discard)
@@ -342,10 +398,11 @@ impl<'a> FilteredScorer<'a> {
             n = n.min(limit);
         }
         point_ids.truncate(n);
-
-        self.score_points_unfiltered(point_ids)
     }
 
+    /// Scores `point_ids` as points far apart in the storage
+    /// ([`RawScorer::score_points_scattered`]): this scorer scores HNSW neighbors, in search
+    /// (also filtered and ACORN), graph building and healing.
     pub fn score_points_unfiltered(
         &mut self,
         point_ids: &[PointOffsetType],
@@ -355,7 +412,7 @@ impl<'a> FilteredScorer<'a> {
         }
 
         self.raw_scorer
-            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
+            .score_points_scattered(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
 
         Ok(std::iter::zip(point_ids, &self.scores_buffer)
             .map(|(&idx, &score)| ScoredPointOffset { idx, score }))
@@ -379,6 +436,8 @@ struct BatchSearch<'a> {
 pub struct BatchFilteredSearcher<'a> {
     scorer_batch: SmallVec<[BatchSearch<'a>; 1]>,
     filters: ScorerFilters<'a>,
+    /// Scoring path of the chunks of [`Self::peek_top_iter`]
+    spread: ChunkSpread,
 }
 
 impl<'a> BatchFilteredSearcher<'a> {
@@ -411,9 +470,15 @@ impl<'a> BatchFilteredSearcher<'a> {
             .collect::<Result<_, _>>()?;
         let filters =
             ScorerFilters::new(filter_context, vectors.not_deleted_checker(point_deleted));
+        // Quantized scorers have no blocked kernels
+        let spread = match quantized_vectors {
+            Some(_) => ChunkSpread::Sequential,
+            None => ChunkSpread::new(queries, vectors.datatype(), vectors.dense_chunk_reads()),
+        };
         Ok(Self {
             scorer_batch,
             filters,
+            spread,
         })
     }
 
@@ -439,9 +504,15 @@ impl<'a> BatchFilteredSearcher<'a> {
                 }
             })
             .collect();
+        let queries: Vec<&QueryVector> = vectors.iter().collect();
         Self {
             scorer_batch,
             filters: ScorerFilters::new(None, vector_storage.not_deleted_checker(point_deleted)),
+            spread: ChunkSpread::new(
+                &queries,
+                vector_storage.datatype(),
+                vector_storage.dense_chunk_reads(),
+            ),
         }
     }
 
@@ -493,9 +564,11 @@ impl<'a> BatchFilteredSearcher<'a> {
         // A whole harvested 64-point block must fit into one scoring chunk.
         const { assert!(VECTOR_READ_BATCH_SIZE >= 64) };
 
+        // A scan over the ids in storage order: always the regular path
         let Self {
             mut scorer_batch,
             filters,
+            spread: _,
         } = self;
 
         // Ignore points without an entry in `point_deleted` (absent entries count as
@@ -569,9 +642,17 @@ impl<'a> BatchFilteredSearcher<'a> {
                 break;
             }
 
+            // A filter's ids come in storage order or spread over the segment (a range index)
+            let scattered = self.spread.is_scattered(&chunk[..chunk_size]);
+
             // Switching the loops improves batching performance, but slightly degrades single-query performance.
             for BatchSearch { raw_scorer, top_k } in &mut self.scorer_batch {
-                raw_scorer.score_points(&chunk[..chunk_size], &mut scores_buffer[..chunk_size])?;
+                let (ids, scores) = (&chunk[..chunk_size], &mut scores_buffer[..chunk_size]);
+                if scattered {
+                    raw_scorer.score_points_scattered(ids, scores)?;
+                } else {
+                    raw_scorer.score_points(ids, scores)?;
+                }
 
                 for i in 0..chunk_size {
                     top_k.push(ScoredPointOffset {

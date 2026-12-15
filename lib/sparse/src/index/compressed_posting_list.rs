@@ -14,6 +14,11 @@ use super::posting_list_common::{
 };
 use crate::common::types::{DimWeight, Weight};
 use crate::index::inverted_index::inverted_index_compressed_mmap::PostingListFileHeader;
+
+mod validate;
+#[cfg(test)]
+mod validate_tests;
+
 type BitPackerImpl = bitpacking::BitPacker4x;
 
 /// How many elements are packed in a single chunk.

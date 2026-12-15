@@ -12,13 +12,14 @@ use common::mmap::{AdviceSetting, Flusher, MmapBitSlice};
 use common::types::PointOffsetType;
 use common::universal_io::{
     CachedReadFs, MmapFile, OpenOptions as UniversalOpenOptions, Populate, ReadOnly, ReadRange,
-    TypedStorage, UioResult, UniversalRead, UniversalReadFs,
+    TypedStorage, UioResult, UniversalIoError, UniversalRead, UniversalReadFs,
 };
 use fs_err::{File, OpenOptions};
 
 use crate::common::error_logging::LogError;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::primitive::PrimitiveVectorElement;
+use crate::vector_storage::DenseChunkReads;
 use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::query_scorer::is_read_with_prefetch_efficient;
 
@@ -74,7 +75,12 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
         let options = Self::open_options(populate);
         let read_only =
             ReadOnly::open(fs, vectors_path, options, Default::default()).map_err(|e| {
-                crate::common::operation_error::OperationError::service_error(format!(
+                // Keep not-found structured so callers (e.g. edge `live_reload` racing an
+                // optimizer that just removed this segment) can classify and retry.
+                if let UniversalIoError::NotFound { path } = e {
+                    return OperationError::FileNotFound { path };
+                }
+                OperationError::service_error(format!(
                     "Failed to open vector mmap at {}: {e}",
                     vectors_path.display()
                 ))
@@ -201,6 +207,79 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectorData<T, S>
         Ok(())
     }
 
+    /// Like [`Self::for_each_in_batch`], but hands over up to [`VECTOR_READ_BATCH_SIZE`]
+    /// consecutive vectors of the batch at once, with the index of the first. Only random-access
+    /// scoring reads through it (HNSW, and filtered plain search over far-apart ids, see
+    /// `RawScorer::score_points_scattered`); other plain search reads through
+    /// [`Self::for_each_in_batch`].
+    pub fn for_each_chunk_in_batch<F: FnMut(usize, &[Cow<'_, [T]>])>(
+        &self,
+        keys: &[PointOffsetType],
+        mut f: F,
+    ) -> OperationResult<()> {
+        match self.chunk_reads() {
+            DenseChunkReads::Chunks => {}
+            DenseChunkReads::OneAtATime => {
+                return self.for_each_in_batch_async(keys, |idx, vector| {
+                    f(idx, std::slice::from_ref(&Cow::Borrowed(vector)));
+                });
+            }
+        }
+
+        if keys.len() > 1 {
+            self.storage.will_need(keys.iter().filter_map(|&key| {
+                Some(ReadRange {
+                    byte_offset: self.data_offset(key)? as u64,
+                    length: self.dim as u64,
+                })
+            }));
+        }
+
+        // The `f` is most likely a scorer function. Fetching all vectors first, and then scoring
+        // them is more cache friendly, than fetching and scoring in a single loop.
+
+        let mut vectors_buffer = [const { MaybeUninit::uninit() }; VECTOR_READ_BATCH_SIZE];
+
+        for (batch_idx, keys) in keys.chunks(VECTOR_READ_BATCH_SIZE).enumerate() {
+            // The first failed read ends the batch and is returned below.
+            let mut failed = None;
+            let vectors = if is_read_with_prefetch_efficient(keys) {
+                let iter = keys.iter().map_while(|&point_offset| {
+                    self.read_vector::<Sequential>(point_offset)
+                        .map_err(|err| failed = Some(err))
+                        .ok()
+                });
+
+                maybe_uninit_fill_from(&mut vectors_buffer, iter).0
+            } else {
+                let iter = keys.iter().map_while(|&point_offset| {
+                    self.read_vector::<Random>(point_offset)
+                        .map_err(|err| failed = Some(err))
+                        .ok()
+                });
+
+                maybe_uninit_fill_from(&mut vectors_buffer, iter).0
+            };
+            if let Some(err) = failed {
+                return Err(err);
+            }
+
+            f(VECTOR_READ_BATCH_SIZE * batch_idx, vectors);
+        }
+
+        Ok(())
+    }
+
+    /// Whether [`Self::for_each_chunk_in_batch`] hands over several vectors at once: on a
+    /// synchronous backend (mmap); an asynchronous one (io_uring) reads one vector at a time.
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        if TypedStorage::<ReadOnly<S>, T>::kind().can_be_async() {
+            DenseChunkReads::OneAtATime
+        } else {
+            DenseChunkReads::Chunks
+        }
+    }
+
     fn for_each_in_batch_async<F>(
         &self,
         keys: &[PointOffsetType],
@@ -321,6 +400,19 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ImmutableDenseVectors<T, S> {
         f: F,
     ) -> OperationResult<()> {
         self.data.for_each_in_batch(keys, f)
+    }
+
+    pub fn for_each_chunk_in_batch<F: FnMut(usize, &[Cow<'_, [T]>])>(
+        &self,
+        keys: &[PointOffsetType],
+        f: F,
+    ) -> OperationResult<()> {
+        self.data.for_each_chunk_in_batch(keys, f)
+    }
+
+    /// See [`ImmutableDenseVectorData::chunk_reads`].
+    pub fn chunk_reads(&self) -> DenseChunkReads {
+        self.data.chunk_reads()
     }
 
     /// Marks the key as deleted.

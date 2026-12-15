@@ -8,7 +8,6 @@ use atomic_refcell::AtomicRefCell;
 use common::ambient;
 use common::types::PointOffsetType;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use ordered_float::OrderedFloat;
 use rand::prelude::SmallRng;
 use rand::{Rng, RngExt, SeedableRng};
 use segment::fixtures::payload_context_fixture::create_id_tracker_fixture;
@@ -29,12 +28,9 @@ const MAX_RANGE: f64 = 100_000.0;
 fn random_range_filter<R: Rng + ?Sized>(rng: &mut R, key: &str) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         key.parse().unwrap(),
-        RangeCondition {
-            lt: None,
-            gt: None,
-            gte: Some(OrderedFloat(rng.random_range(0.0..MAX_RANGE / 2.0))),
-            lte: Some(OrderedFloat(rng.random_range(MAX_RANGE / 2.0..MAX_RANGE))),
-        },
+        RangeCondition::from_bounds_float(
+            rng.random_range(0.0..MAX_RANGE / 2.0)..=rng.random_range(MAX_RANGE / 2.0..MAX_RANGE),
+        ),
     )))
 }
 

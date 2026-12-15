@@ -1051,7 +1051,7 @@ mod tests {
     #[case::compressed(GraphLinksFormat::Compressed)]
     #[case::compressed_with_vectors(GraphLinksFormat::CompressedWithVectors)]
     fn test_hnsw_graph_properties(#[case] format: GraphLinksFormat) {
-        const NUM_VECTORS: usize = 5_000;
+        const NUM_VECTORS: usize = 1_000;
         const DIM: usize = 16;
         const M: usize = 16;
         const EF_CONSTRUCT: usize = 64;

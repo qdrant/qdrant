@@ -1,6 +1,6 @@
 //! In-process indexer (§7 step 3): serves tasks from the registry directly, on a thread of its
-//! own, with the same [`run_task`] the indexing service runs. For tests and debugging; can
-//! inject the failures the protocol must survive.
+//! own, with the same [`run_task`] the indexing service runs. For tests only (`testing`
+//! feature); can inject the failures the protocol must survive.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,10 +18,12 @@ use super::executor::{
 use super::registry::{
     HeartbeatAction, REMOTE_INDEXING_TASKS, RemoteTaskError, TaskProgress, TaskToken,
 };
-use super::wire::{SUPPORTED_GRAPH_FORMAT_VERSIONS, WireGraph};
+use super::wire::{RemoteIndexParams, SUPPORTED_GRAPH_FORMAT_VERSIONS, WireGraph};
 use super::{RemoteIndexer, RemoteIndexingConfig, SubmitError, TaskSubmission};
 
-/// What the loopback indexer does with a task.
+/// What the loopback indexer does with a task. For tests only (`testing` feature): every
+/// variant except [`Self::Build`] simulates a misbehaving or slow indexer, to check that the
+/// remote indexing protocol survives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackBehavior {
     /// Build and upload.
@@ -160,6 +162,8 @@ pub struct LoopbackIndexer {
     shutdown: Arc<AtomicBool>,
     /// Number of submissions received.
     pub submissions: AtomicUsize,
+    /// The index of each submission received, in order.
+    pub submitted_indexes: Mutex<Vec<RemoteIndexParams>>,
     /// Number of cancellations received.
     pub cancellations: AtomicUsize,
     /// Outcomes of finished runs, in order.
@@ -167,7 +171,6 @@ pub struct LoopbackIndexer {
     /// Reports of the runs that went through `run_task`, in order.
     pub reports: Mutex<Vec<RunReport>>,
     /// PiPNN's minimum segment size on the build threads, see [`Self::with_pipnn_min_points`].
-    #[cfg(feature = "testing")]
     pipnn_min_points: Option<usize>,
 }
 
@@ -185,17 +188,16 @@ impl LoopbackIndexer {
             work_dir: std::env::temp_dir(),
             shutdown: Arc::new(AtomicBool::new(false)),
             submissions: AtomicUsize::new(0),
+            submitted_indexes: Mutex::new(Vec::new()),
             cancellations: AtomicUsize::new(0),
             outcomes: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
-            #[cfg(feature = "testing")]
             pipnn_min_points: None,
         }
     }
 
     /// Build with PiPNN from `min_points` points, so that small test segments take the
     /// builder real (large) remote builds take on the indexer.
-    #[cfg(feature = "testing")]
     pub fn with_pipnn_min_points(mut self, min_points: usize) -> Self {
         self.pipnn_min_points = Some(min_points);
         self
@@ -233,6 +235,7 @@ impl RemoteIndexer for Arc<LoopbackIndexer> {
 
     fn submit(&self, task: &TaskSubmission) -> Result<(), SubmitError> {
         let attempt = self.submissions.fetch_add(1, Ordering::SeqCst);
+        self.submitted_indexes.lock().push(task.index.clone());
         let behavior = self.behavior(attempt);
         let token = task.token;
         let this = self.clone();
@@ -259,15 +262,12 @@ impl RemoteIndexer for Arc<LoopbackIndexer> {
         }
         std::thread::spawn(move || {
             let run = || this.run(behavior, token);
-            #[cfg(feature = "testing")]
             let outcome = match this.pipnn_min_points {
                 Some(min_points) => {
                     crate::index::hnsw_index::hnsw::with_pipnn_min_points(min_points, run)
                 }
                 None => run(),
             };
-            #[cfg(not(feature = "testing"))]
-            let outcome = run();
             this.outcomes.lock().push(outcome);
         });
         Ok(())

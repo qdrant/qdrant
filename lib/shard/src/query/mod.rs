@@ -3,6 +3,7 @@ mod conversions;
 pub mod formula;
 pub mod mmr;
 pub mod planned_query;
+pub mod prefetch_results;
 pub mod query_enum;
 pub mod scroll;
 pub mod text;
@@ -16,6 +17,7 @@ use common::types::ScoreType;
 use ordered_float::OrderedFloat;
 use segment::data_types::order_by::OrderBy;
 use segment::data_types::vectors::VectorInternal;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::*;
 use serde::Serialize;
@@ -50,6 +52,8 @@ pub struct ShardQueryRequest {
     pub params: Option<SearchParams>,
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
+    /// Return the results of each point in every prefetch of the request
+    pub with_prefetch_scores: WithPrefetchScores,
 }
 
 impl ShardQueryRequest {
@@ -177,7 +181,7 @@ pub fn query_result_order<E>(
                 }
             }
             ScoringQuery::Fusion(fusion) => match fusion {
-                FusionInternal::Rrf { k: _, weights: _ } | FusionInternal::Dbsf => {
+                FusionInternal::Rrf { k: _, weights: _ } | FusionInternal::Dbsf { weights: _ } => {
                     Some(Order::LargeBetter)
                 }
             },
@@ -208,8 +212,12 @@ pub enum FusionInternal {
         /// If None, all sources are weighted equally.
         weights: Option<Vec<ordered_float::OrderedFloat<f32>>>,
     },
-    /// Distribution-based score fusion
-    Dbsf,
+    /// Distribution-based score fusion with optional weights per prefetch
+    Dbsf {
+        /// Weights for each prefetch source. Each source's normalized scores are multiplied
+        /// by its weight before summing. If None, all sources are weighted equally.
+        weights: Option<Vec<ordered_float::OrderedFloat<f32>>>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize)]
@@ -253,6 +261,7 @@ impl From<CoreSearchRequest> for ShardQueryRequest {
             params,
             with_vector: with_vector.unwrap_or_default(),
             with_payload: with_payload.unwrap_or_default(),
+            with_prefetch_scores: WithPrefetchScores::DISABLED,
         }
     }
 }

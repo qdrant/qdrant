@@ -55,6 +55,7 @@ pub(super) fn load_mapping<R: BufRead>(
     let mut deleted = deleted.unwrap_or_else(|| BitVec::repeat(false, len));
 
     deleted.truncate(len);
+    let live = len - deleted.count_ones();
 
     let mut internal_to_external = CompressedInternalToExternal::with_capacity(len);
     let mut external_to_internal_num: Vec<(u64, PointOffsetType)> = Vec::new();
@@ -82,10 +83,10 @@ pub(super) fn load_mapping<R: BufRead>(
 
         match external_id {
             ExtendedPointId::NumId(num) => {
-                external_to_internal_num.push((num, internal_id));
+                push_presized(&mut external_to_internal_num, live, (num, internal_id));
             }
             ExtendedPointId::Uuid(uuid) => {
-                external_to_internal_uuid.push((uuid, internal_id));
+                push_presized(&mut external_to_internal_uuid, live, (uuid, internal_id));
             }
         }
     }
@@ -106,6 +107,15 @@ pub(super) fn load_mapping<R: BufRead>(
         internal_to_external,
         external_to_internal,
     ))
+}
+
+/// Allocates `capacity` on the first push, so a vector that stays empty costs nothing
+/// and one that fills up never reallocates.
+fn push_presized<T>(vec: &mut Vec<T>, capacity: usize, item: T) {
+    if vec.capacity() == 0 {
+        vec.reserve_exact(capacity);
+    }
+    vec.push(item);
 }
 
 /// Loads a single entry from a reader. Expects the reader to be aligned so, that the next read
