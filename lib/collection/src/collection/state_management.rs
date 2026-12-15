@@ -89,8 +89,10 @@ impl Collection {
         let Some(old) = shard_holder.resharding_state() else {
             return Ok(());
         };
+        // A scale-down restarted with the same uuid restarts at an earlier stage or with another
+        // key, its abort still left copies
         if old.direction != ReshardingDirection::Down
-            || new_resharding.is_some_and(|new| new.uuid == old.uuid)
+            || new_resharding.is_some_and(|new| new.continues(&old))
         {
             return Ok(());
         }
