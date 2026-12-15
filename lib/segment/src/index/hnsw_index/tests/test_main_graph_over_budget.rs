@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -378,54 +378,96 @@ fn test_graph_with_added_main_graph_is_healed() {
     assert_ne!(levels(&fresh), old_levels);
 }
 
-/// The graph of `old_segment`, and the one built of `segment` with it as the old graph.
-fn build_after(
-    rng: &mut StdRng,
-    dir: &Path,
-    old_segment: &Segment,
-    segment: &Segment,
-) -> (HNSWIndex, HNSWIndex) {
-    let old = build_index(rng, &dir.join("hnsw_old"), old_segment, &[]);
-    let old = Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(old)));
-    let index = build_index(rng, &dir.join("hnsw"), segment, std::slice::from_ref(&old));
-    let old = Arc::into_inner(old).unwrap().into_inner();
-    let VectorIndexEnum::Hnsw(old) = old else {
-        unreachable!("the old index is an HNSW index");
-    };
-    (old, index)
+/// The graph of `old_segment`, built once and reused as the old graph of every build of
+/// [`OldGraph::build_after`].
+struct OldGraph {
+    dir: PathBuf,
+    index: Arc<AtomicRefCell<VectorIndexEnum>>,
 }
 
-/// An old graph built on the other side of the budget is not reused: one has a main graph,
-/// and the other must not. A build that reuses an old graph keeps the levels of its points,
-/// as it does on the same side of the budget.
+impl OldGraph {
+    fn new(rng: &mut StdRng, dir: &Path, old_segment: &Segment) -> Self {
+        let index = build_index(rng, &dir.join("hnsw_old"), old_segment, &[]);
+        Self {
+            dir: dir.to_path_buf(),
+            index: Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(index))),
+        }
+    }
+
+    /// The graph built of `segment` at `name` with this one as the old graph, and where it is.
+    fn build_after(&self, rng: &mut StdRng, name: &str, segment: &Segment) -> (HNSWIndex, PathBuf) {
+        let path = self.dir.join(name);
+        let index = build_index(rng, &path, segment, std::slice::from_ref(&self.index));
+        (index, path)
+    }
+
+    fn tagged_levels(&self) -> Vec<usize> {
+        let VectorIndexEnum::Hnsw(old) = &*self.index.borrow() else {
+            unreachable!("the old index is an HNSW index");
+        };
+        tagged_levels(old)
+    }
+}
+
+// An old graph built on the other side of the budget is not reused: one has a main graph, and
+// the other must not. A build that reuses an old graph keeps the levels of its points, as it
+// does on the same side of the budget. One test per old graph, so that each old graph is built
+// once and the two run in parallel.
+
+/// An old graph over the budget is reused over it, in another segment of the same points, and
+/// not within it: no link of the old main graph is kept.
 #[test]
-fn test_old_graph_is_not_reused_across_the_budget() {
+fn test_old_graph_over_budget_is_not_reused_within_it() {
     let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(42);
-    let dir = Builder::new().prefix("across_budget").tempdir().unwrap();
+    let dir = Builder::new()
+        .prefix("across_budget_over")
+        .tempdir()
+        .unwrap();
     let path = |name: &str| dir.path().join(name);
 
     let vectors = vectors(&mut rng);
     let (over, _) = make_segment(&path("segment_over"), &vectors, OVER_BUDGET);
     let (over_too, _) = make_segment(&path("segment_over_too"), &vectors, OVER_BUDGET);
     let (within, _) = make_segment(&path("segment_within"), &vectors, WITHIN_BUDGET);
-    let (within_too, _) = make_segment(&path("segment_within_too"), &vectors, WITHIN_BUDGET);
+    let old = OldGraph::new(&mut rng, dir.path(), &over);
 
-    // The same side of the budget, in another segment of the same points: reused
-    let (old, index) = build_after(&mut rng, &path("over_over"), &over, &over_too);
-    assert_eq!(tagged_levels(&index), tagged_levels(&old));
-    let (old, index) = build_after(&mut rng, &path("within_within"), &within, &within_too);
-    assert_eq!(tagged_levels(&index), tagged_levels(&old));
+    // The same side of the budget: reused
+    let (index, _) = old.build_after(&mut rng, "over_over", &over_too);
+    assert_eq!(tagged_levels(&index), old.tagged_levels());
 
-    // Within the budget, then over it: the main graph is built from scratch
-    let (old, index) = build_after(&mut rng, &path("within_over"), &within, &over);
-    assert_eq!(saved_config(&path("within_over").join("hnsw")).m, PAYLOAD_M);
-    assert_eq!(linked_untagged_points(&index), POINTS / UNTAGGED_EVERY);
-    assert_ne!(tagged_levels(&index), tagged_levels(&old));
-
-    // Over the budget, then within it: no link of the old main graph is kept
-    let (old, index) = build_after(&mut rng, &path("over_within"), &over, &within);
-    assert_eq!(saved_config(&path("over_within").join("hnsw")).m, 0);
+    // Within the budget: the graph is built from scratch, without a main graph
+    let (index, hnsw_path) = old.build_after(&mut rng, "over_within", &within);
+    assert_eq!(saved_config(&hnsw_path).m, 0);
     assert_eq!(linked_untagged_points(&index), 0);
-    assert_ne!(tagged_levels(&index), tagged_levels(&old));
+    assert_ne!(tagged_levels(&index), old.tagged_levels());
+}
+
+/// An old graph within the budget is reused within it, in another segment of the same points,
+/// and not over it: the main graph is built from scratch.
+#[test]
+fn test_old_graph_within_budget_is_not_reused_over_it() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new()
+        .prefix("across_budget_within")
+        .tempdir()
+        .unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    let vectors = vectors(&mut rng);
+    let (within, _) = make_segment(&path("segment_within"), &vectors, WITHIN_BUDGET);
+    let (within_too, _) = make_segment(&path("segment_within_too"), &vectors, WITHIN_BUDGET);
+    let (over, _) = make_segment(&path("segment_over"), &vectors, OVER_BUDGET);
+    let old = OldGraph::new(&mut rng, dir.path(), &within);
+
+    // The same side of the budget: reused
+    let (index, _) = old.build_after(&mut rng, "within_within", &within_too);
+    assert_eq!(tagged_levels(&index), old.tagged_levels());
+
+    // Over the budget: the main graph is built from scratch
+    let (index, hnsw_path) = old.build_after(&mut rng, "within_over", &over);
+    assert_eq!(saved_config(&hnsw_path).m, PAYLOAD_M);
+    assert_eq!(linked_untagged_points(&index), POINTS / UNTAGGED_EVERY);
+    assert_ne!(tagged_levels(&index), old.tagged_levels());
 }
