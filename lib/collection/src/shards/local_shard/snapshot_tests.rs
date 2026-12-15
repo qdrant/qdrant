@@ -11,8 +11,8 @@ use segment::types::SnapshotFormat;
 use shard::files::{SEGMENT_MANIFEST_FILE, SEGMENTS_PATH};
 use shard::fixtures::{build_segment_1, build_segment_2};
 use shard::payload_index_schema::PayloadIndexSchema;
-use shard::segment_holder::SegmentHolder;
 use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::segment_holder::{SegmentHolder, TmpSegmentAbsorbLimits};
 use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 use tempfile::Builder;
 
@@ -59,6 +59,7 @@ fn test_snapshot_all() {
         SnapshotFormat::Regular,
         None,
         None,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -139,6 +140,7 @@ fn test_snapshot_includes_segment_manifest() {
         SnapshotFormat::Regular,
         None,
         None,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
