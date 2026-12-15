@@ -18,7 +18,7 @@ use crate::types::IndexingEffort;
 ///
 /// Linking a point of a block takes 0.5 to 0.8 of the time of a point of the main graph, as
 /// measured, so at `Medium` the blocks of one field take at most about 6 times as long as the
-/// main graph. Every effort above doubles the budget, and with it this bound.
+/// main graph. The bound of the other efforts follows their budget.
 ///
 /// With one value per point, a field whose blocks do not overlap holds every point once, a
 /// numeric field twice, and an integer field with both lookup and range three times: below
@@ -27,10 +27,10 @@ use crate::types::IndexingEffort;
 /// as the effort does for the main graph.
 fn budget_segments(effort: IndexingEffort) -> usize {
     match effort {
-        IndexingEffort::Low => 4,
+        IndexingEffort::Low => 6,
         IndexingEffort::Medium => 8,
         IndexingEffort::High => 16,
-        IndexingEffort::XHigh => 32,
+        IndexingEffort::XHigh => 24,
     }
 }
 

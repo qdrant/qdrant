@@ -61,14 +61,14 @@ const OVER_BUDGET: Tags = Tags {
 };
 
 /// About 180 points per tag, and 6.3 times the points of the segment in all the blocks: above
-/// the budget of a low effort, 4 times, and within the default one.
+/// the budget of a low effort, 6 times, and within the default one.
 const OVER_LOW_BUDGET: Tags = Tags {
     count: 70,
     per_point: 7,
 };
 
 /// About 216 points per tag, and 18 times the points of the segment in all the blocks: above
-/// the budget of a high effort, 16 times, and within the 32 times of the highest one.
+/// the budget of a high effort, 16 times, and within the 24 times of the highest one.
 const OVER_HIGH_BUDGET: Tags = Tags {
     count: 167,
     per_point: 20,
@@ -401,7 +401,7 @@ fn test_budget_follows_the_effort() {
         (
             OVER_LOW_BUDGET,
             IndexingEffort::Low,
-            4,
+            6,
             IndexingEffort::Medium,
         ),
         (OVER_BUDGET, IndexingEffort::Medium, 8, IndexingEffort::High),
