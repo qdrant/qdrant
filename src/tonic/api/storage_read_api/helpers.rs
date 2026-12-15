@@ -94,6 +94,11 @@ impl<S: UniversalRead + Send + Sync + 'static> StorageReadService<S> {
     /// Resolve a shard-scoped relative path to an absolute path, rejecting
     /// any traversal attempts.
     ///
+    /// Also returns the path relative to the storage directory, such as
+    /// `collections/my_col/0/segments/data.bin`, to name the file in error messages. It
+    /// says which collection and shard the file is in, without disclosing where the
+    /// storage directory is on this server.
+    ///
     /// `shard_base` is the absolute path to the shard directory (as returned
     /// by [`check_and_resolve_shard`]). `collections_root` is needed to detect
     /// symlink escapes at the collection directory level. We canonicalize the
@@ -110,12 +115,16 @@ impl<S: UniversalRead + Send + Sync + 'static> StorageReadService<S> {
         shard_base: &Path,
         collections_root: &Path,
         relative_path: &str,
-    ) -> Result<PathBuf, Status> {
+    ) -> Result<(PathBuf, String), Status> {
         let relative_to_root = shard_base
             .strip_prefix(collections_root)
             .map_err(|_| Status::internal("Shard base path is not under collections root"))?;
         let canonical_collections_root = fs_err::canonicalize(collections_root).map_err(|e| {
-            Status::internal(format!("Failed to canonicalize collections root: {e}"))
+            log::warn!("StorageRead failed to canonicalize collections root: {e}");
+            Status::internal(format!(
+                "Failed to canonicalize collections root: {}",
+                e.kind(),
+            ))
         })?;
         let expected_canonical_base = canonical_collections_root.join(relative_to_root);
         let canonical_base = match fs_err::canonicalize(shard_base) {
@@ -130,8 +139,10 @@ impl<S: UniversalRead + Send + Sync + 'static> StorageReadService<S> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
+                log::warn!("StorageRead failed to canonicalize shard base: {e}");
                 return Err(Status::internal(format!(
-                    "Failed to canonicalize shard base: {e}"
+                    "Failed to canonicalize shard base: {}",
+                    e.kind(),
                 )));
             }
         };
@@ -152,6 +163,13 @@ impl<S: UniversalRead + Send + Sync + 'static> StorageReadService<S> {
         }
 
         let full = shard_base.join(rel);
+        let display_path = Path::new(COLLECTIONS_DIR)
+            .join(relative_to_root)
+            .join(rel)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
 
         // Try to canonicalize and verify the path is under the shard base.
         // If the file doesn't exist yet (e.g. for an exists check), the component
@@ -162,32 +180,34 @@ impl<S: UniversalRead + Send + Sync + 'static> StorageReadService<S> {
                     && !canonical.starts_with(canonical_base)
                 {
                     return Err(Status::permission_denied(format!(
-                        "Path '{}' is outside the shard directory",
-                        full.display()
+                        "Path '{display_path}' is outside the shard directory"
                     )));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(canonical_ancestor) = canonicalize_existing_ancestor(&full)
-                    .map_err(|e| Status::internal(format!("Failed to canonicalize path: {e}")))?
+                    .map_err(|e| canonicalize_error_to_status(&e, &display_path))?
                     && let Some(canonical_base) = &canonical_base
                     && !canonical_ancestor.starts_with(canonical_base)
                 {
                     return Err(Status::permission_denied(format!(
-                        "Path '{}' is outside the shard directory",
-                        full.display()
+                        "Path '{display_path}' is outside the shard directory"
                     )));
                 }
             }
-            Err(e) => {
-                return Err(Status::internal(format!(
-                    "Failed to canonicalize path: {e}"
-                )));
-            }
+            Err(e) => return Err(canonicalize_error_to_status(&e, &display_path)),
         }
 
-        Ok(full)
+        Ok((full, display_path))
     }
+}
+
+fn canonicalize_error_to_status(err: &std::io::Error, display_path: &str) -> Status {
+    log::warn!("StorageRead failed to canonicalize '{display_path}': {err}");
+    Status::internal(format!(
+        "Failed to canonicalize path '{display_path}': {}",
+        err.kind(),
+    ))
 }
 
 fn canonicalize_existing_ancestor(path: &Path) -> std::io::Result<Option<PathBuf>> {
@@ -229,20 +249,32 @@ pub fn validate_range(range: ReadRange, data_length: u64) -> UioResult<()> {
 }
 
 /// Convert UniversalIoError to tonic Status.
-pub fn io_error_to_status(e: UniversalIoError) -> Status {
+///
+/// `path` names the file relative to the storage directory, as [`StorageReadService::resolve_path`]
+/// returns it. Messages use it instead of the path in the error, which is absolute on this
+/// server. Where that hides details of an unexpected error, the full error is logged.
+pub fn io_error_to_status(e: UniversalIoError, path: &str) -> Status {
     match e {
         UniversalIoError::Io(e) =>
         {
             #[expect(clippy::wildcard_enum_match_arm, reason = "error handling")]
             match e.kind() {
-                std::io::ErrorKind::NotFound => Status::not_found(format!("File not found: {e}")),
-                std::io::ErrorKind::PermissionDenied => {
-                    Status::permission_denied(format!("Permission denied: {e}"))
+                std::io::ErrorKind::NotFound => {
+                    Status::not_found(format!("File not found: {path}"))
                 }
-                _ => Status::internal(format!("I/O error: {e}")),
+                std::io::ErrorKind::PermissionDenied => {
+                    Status::permission_denied(format!("Permission denied: {path}"))
+                }
+                kind => {
+                    log::warn!("StorageRead I/O error on '{path}': {e}");
+                    Status::internal(format!("I/O error on '{path}': {kind}"))
+                }
             }
         }
-        UniversalIoError::Mmap(e) => Status::internal(format!("Mmap error: {e}")),
+        UniversalIoError::Mmap(e) => {
+            log::warn!("StorageRead mmap error on '{path}': {e}");
+            Status::internal(format!("Mmap error on '{path}'"))
+        }
         UniversalIoError::OutOfBounds {
             start,
             end,
@@ -250,8 +282,8 @@ pub fn io_error_to_status(e: UniversalIoError) -> Status {
         } => Status::out_of_range(format!(
             "Range {start}..{end} out of bounds (size: {elements})"
         )),
-        UniversalIoError::NotFound { path } => {
-            Status::not_found(format!("File not found: {}", path.display()))
+        UniversalIoError::NotFound { path: _ } => {
+            Status::not_found(format!("File not found: {path}"))
         }
         UniversalIoError::InvalidFileIndex { file_index, files } => Status::internal(format!(
             "Invalid file index: {file_index} (num_files: {files})"
@@ -262,17 +294,24 @@ pub fn io_error_to_status(e: UniversalIoError) -> Status {
         UniversalIoError::Uninitialized { description } => {
             Status::internal(format!("Uninitialized: {description}"))
         }
-        UniversalIoError::UnchangedOpen { .. } => Status::internal(e.to_string()),
         UniversalIoError::Bincode(e) => Status::internal(format!("Bincode error: {e}")),
         UniversalIoError::BytemuckCast(e) => Status::internal(format!("Bytemuck cast error: {e}")),
         UniversalIoError::ZerocopySize(e) => Status::internal(e),
         UniversalIoError::QueueIsFull => Status::internal(e.to_string()),
-        UniversalIoError::AppendOffsetConflict { .. } => Status::aborted(e.to_string()),
-        UniversalIoError::AppendRewriteRequired { .. } => Status::aborted(e.to_string()),
-        UniversalIoError::AppendEntityTooSmall { .. } => Status::aborted(e.to_string()),
-        UniversalIoError::AppendEtagMismatch { .. } => Status::aborted(e.to_string()),
-        UniversalIoError::S3 { .. }
-        | UniversalIoError::S3Config { .. }
-        | UniversalIoError::TaskPanicked(_) => Status::internal(e.to_string()),
+        UniversalIoError::S3Config { .. } | UniversalIoError::TaskPanicked(_) => {
+            Status::internal(e.to_string())
+        }
+        // These name the file they are about
+        UniversalIoError::UnchangedOpen { .. } | UniversalIoError::S3 { .. } => {
+            log::warn!("StorageRead error on '{path}': {e}");
+            Status::internal(format!("Failed to read '{path}'"))
+        }
+        UniversalIoError::AppendOffsetConflict { .. }
+        | UniversalIoError::AppendRewriteRequired { .. }
+        | UniversalIoError::AppendEntityTooSmall { .. }
+        | UniversalIoError::AppendEtagMismatch { .. } => {
+            log::warn!("StorageRead error on '{path}': {e}");
+            Status::aborted(format!("Failed to read '{path}'"))
+        }
     }
 }
