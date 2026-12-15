@@ -57,6 +57,9 @@ message SparseIndices {
   repeated uint32 data = 1;
 }
 
+// Text document to be embedded into a vector by the specified model.
+// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
+// Other models require Qdrant Cloud Inference.
 message Document {
   // Text of the document
   string text = 1;
@@ -66,6 +69,8 @@ message Document {
   map<string, Value> options = 4;
 }
 
+// Image to be embedded into a vector by the specified model.
+// Requires Qdrant Cloud Inference.
 message Image {
   // Image data, either base64 encoded or URL
   Value image = 1;
@@ -75,6 +80,8 @@ message Image {
   map<string, Value> options = 3;
 }
 
+// Custom object to be embedded into a vector by the specified model.
+// Requires Qdrant Cloud Inference.
 message InferenceObject {
   // Object to infer
   Value object = 1;

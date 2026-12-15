@@ -11087,7 +11087,7 @@
         ]
       },
       "Document": {
-        "description": "WARN: Work-in-progress, unimplemented\n\nText document for embedding. Requires inference infrastructure, unimplemented.",
+        "description": "Text document to be embedded into a vector by the specified model.\n\nThe `qdrant/bm25` model is computed by Qdrant itself and works everywhere. Other models require Qdrant Cloud Inference.",
         "type": "object",
         "required": [
           "model",
@@ -11209,7 +11209,7 @@
         }
       },
       "Image": {
-        "description": "WARN: Work-in-progress, unimplemented\n\nImage object for embedding. Requires inference infrastructure, unimplemented.",
+        "description": "Image to be embedded into a vector by the specified model.\n\nRequires Qdrant Cloud Inference.",
         "type": "object",
         "required": [
           "image",
@@ -11235,7 +11235,7 @@
         }
       },
       "InferenceObject": {
-        "description": "WARN: Work-in-progress, unimplemented\n\nCustom object for embedding. Requires inference infrastructure, unimplemented.",
+        "description": "Custom object to be embedded into a vector by the specified model.\n\nRequires Qdrant Cloud Inference.",
         "type": "object",
         "required": [
           "model",
