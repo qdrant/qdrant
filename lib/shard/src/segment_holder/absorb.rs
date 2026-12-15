@@ -9,6 +9,7 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::entry::{ReadSegmentEntry as _, SegmentEntry as _, StorageSegmentEntry as _};
 use segment::id_tracker::IdTrackerRead as _;
+use segment::pending_changes::list_pending_changes_log_files;
 use segment::segment::Segment;
 use segment::types::{RawPayload, WithVector};
 
@@ -176,6 +177,18 @@ impl SegmentHolder {
         // A background flush may have captured the target's flushers and not run them yet.
         // Flushing in between would corrupt the target's storage, see `with_flush_serialized`.
         self.with_flush_serialized(|| target_segment.read().flush(true))?;
+
+        // The target may have been proxied until just now, by the snapshot or the failed
+        // optimization that created the temp segment. Its pending changes log then still holds
+        // the deletes of the points moved copy-on-write into the temp segment, and a restart
+        // replays the log into the target. The points are back in the target at the same versions,
+        // so the replay would delete them again, and once the temp segment is gone, they would be
+        // lost. The flush above made every change in the log durable in the target, so remove the
+        // log now. Its removal scheduled after the next flush then finds nothing to do.
+        let target_path = target_segment.read().segment_path.clone();
+        for log_path in list_pending_changes_log_files(&target_path) {
+            fs_err::remove_file(&log_path)?;
+        }
 
         // Copy-on-write moves into the temp segment made their source segments depend on it.
         // Its points are durable in the target now, so those dependencies are satisfied. Left in
