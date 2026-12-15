@@ -101,6 +101,17 @@ pub fn process_response_error_with_inference_usage(
     let error = HttpError::from(err);
     let http_code = error.status_code();
     let headers = error.headers();
+    let mut response_builder = HttpResponse::build(http_code);
+    for header_pair in headers {
+        response_builder.insert_header(header_pair);
+    }
+
+    // 304 Not Modified must not carry a body (RFC 9110), otherwise HTTP/1.1
+    // keep-alive connections get desynchronized.
+    if http_code == http::StatusCode::NOT_MODIFIED {
+        return response_builder.finish();
+    }
+
     let json_body = ApiResponse::<()> {
         result: None,
         status: ApiStatus::Error(error.to_string()),
@@ -110,11 +121,6 @@ pub fn process_response_error_with_inference_usage(
             inference: inference_usage,
         }),
     };
-
-    let mut response_builder = HttpResponse::build(http_code);
-    for header_pair in headers {
-        response_builder.insert_header(header_pair);
-    }
     response_builder.json(json_body)
 }
 
@@ -284,5 +290,27 @@ impl From<CollectionError> for HttpError {
 impl From<std::io::Error> for HttpError {
     fn from(err: std::io::Error) -> Self {
         HttpError(err.into()) // TODO: Is this good enough?.. 🤔
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use actix_web::body::MessageBody;
+
+    use super::*;
+
+    #[test]
+    fn not_modified_response_has_no_body() {
+        let response = process_response_error_with_inference_usage(
+            StorageError::EmptyPartialSnapshot { shard_id: 0 },
+            Instant::now(),
+            None,
+            None,
+        );
+        assert_eq!(response.status(), http::StatusCode::NOT_MODIFIED);
+        assert!(matches!(
+            response.into_body().size(),
+            actix_web::body::BodySize::None | actix_web::body::BodySize::Sized(0)
+        ));
     }
 }
