@@ -16,7 +16,7 @@ use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::CollectionResult;
 use crate::shards::replica_set::ShardReplicaSet;
 
-/// When the result of an exact facet can't be proven exact, the per-shard
+/// When values no shard returned could still make the top, the per-shard
 /// limit of the shards that may have dropped values is multiplied by this.
 const ESCALATION_FACTOR: usize = 8;
 
@@ -25,26 +25,36 @@ const ESCALATION_FACTOR: usize = 8;
 /// without fetching every value (e.g. all values unique).
 const MAX_ESCALATIONS: usize = 2;
 
+/// Largest number of candidate values whose exact counts are fetched in the
+/// candidates round. Each one costs a filtered count on every shard that
+/// didn't return it.
+const MAX_CANDIDATES: usize = 4096;
+
 impl Collection {
-    /// Exact facet across shards.
+    /// Exact facet across shards, in the spirit of the TPUT algorithm
+    /// (Cao, Wang: "Efficient top-K query calculation in distributed networks").
     ///
     /// 1. Every shard returns exact counts for (up to) its top `request.limit`
-    ///    values (`request.limit` is already oversampled). Counts are summed
-    ///    and the top `response_limit` values are picked.
-    /// 2. A shard that returned `request.limit` values may have dropped some
-    ///    of the picked values. Each such shard is asked again, with a
-    ///    `match any` filter on exactly the picked values it didn't return, and
-    ///    its counts are added. The counts of the picked values are now exact.
-    /// 3. A shard that truncated its response can't have more than the count
-    ///    of its last returned value for any value it didn't return. This
-    ///    gives an upper bound for the total count of every value that wasn't
-    ///    picked. If no bound exceeds the lowest picked count, the result is
-    ///    the exact top. Otherwise the truncated shards are asked again with a
-    ///    larger limit, and we repeat from step 1.
+    ///    values (`request.limit` is already oversampled). A shard that
+    ///    truncated its response has at most the count of its last returned
+    ///    value for any value it didn't return: its *bound*.
+    /// 2. Counts are summed, the top `response_limit` values are picked, and
+    ///    the truncated shards are asked for the exact counts of the picked
+    ///    values they didn't return. `lowest` is the lowest picked count.
+    /// 3. A value no shard returned has at most the sum of the bounds. If that
+    ///    exceeds `lowest`, the truncated shards are asked again with a larger
+    ///    limit (at most [`MAX_ESCALATIONS`] times), and we repeat from step 2.
+    /// 4. A value that was returned by some shards but not picked has at most
+    ///    its partial sum plus the bounds of the truncated shards that didn't
+    ///    return it. The values for which this exceeds `lowest` are the
+    ///    candidates: their exact counts are fetched, and the top is picked
+    ///    again from the picked values and the candidates.
     ///
-    /// The returned counts are always exact. Which values are returned is
-    /// exact if the check in step 3 passes within [`MAX_ESCALATIONS`], and
-    /// best-effort (like approximate facets) otherwise. Values with the same
+    /// Any other value has at most `lowest` in total, and `lowest` can only
+    /// grow in step 4, so the result is the exact top. The returned counts are
+    /// always exact. Which values are returned is best-effort (like
+    /// approximate facets) only if step 3 fails after [`MAX_ESCALATIONS`], or
+    /// there are more than [`MAX_CANDIDATES`] candidates. Values with the same
     /// count as the lowest returned one may be left out.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn exact_facet(
@@ -87,17 +97,27 @@ impl Collection {
 
         let mut escalations = 0;
         loop {
-            let ExactTop { hits, proven } = requests.exact_top(&tops, response_limit).await?;
+            let picked = requests.pick(&tops, response_limit).await?;
 
-            if proven {
-                return Ok(FacetResponse { hits });
-            }
+            let unseen_excluded = picked.unseen_bound <= picked.lowest;
+            let candidates_fit = picked.candidates.len() <= MAX_CANDIDATES;
 
-            if escalations == MAX_ESCALATIONS {
-                log::debug!(
-                    "Exact facet on {}: could not prove the top {response_limit} values after {escalations} escalations, returning best effort",
-                    requests.key,
-                );
+            if (unseen_excluded && candidates_fit) || escalations == MAX_ESCALATIONS {
+                if !(unseen_excluded && candidates_fit) {
+                    log::debug!(
+                        "Exact facet on {}: could not prove the top {response_limit} values after {escalations} escalations ({} candidates), returning best effort",
+                        requests.key,
+                        picked.candidates.len(),
+                    );
+                }
+
+                let hits = if candidates_fit {
+                    requests
+                        .add_candidates(&tops, picked, response_limit)
+                        .await?
+                } else {
+                    picked.hits
+                };
                 return Ok(FacetResponse { hits });
             }
             escalations += 1;
@@ -128,11 +148,17 @@ struct ShardTop {
     unseen_bound: usize,
 }
 
-struct ExactTop {
-    /// Top values, with exact counts.
+/// Top values picked from the shard tops, with exact counts.
+struct Picked {
+    /// Sorted by count, descending.
     hits: Vec<FacetValueHit>,
-    /// Whether no value left out can have a higher count than the returned ones.
-    proven: bool,
+    /// Count a value left out needs to exceed to belong in the result.
+    lowest: usize,
+    /// Upper bound for the total count of a value that no shard returned.
+    unseen_bound: usize,
+    /// Values returned by some shards, not picked, but whose upper bound
+    /// exceeds `lowest`.
+    candidates: Vec<FacetValue>,
 }
 
 /// Parameters shared by all shard requests of one exact facet.
@@ -201,12 +227,8 @@ impl ShardRequests {
     }
 
     /// Picks the top `response_limit` values from the shard tops, makes their
-    /// counts exact, and checks whether a value left out could outrank them.
-    async fn exact_top(
-        &self,
-        tops: &[ShardTop],
-        response_limit: usize,
-    ) -> CollectionResult<ExactTop> {
+    /// counts exact, and finds the values that could still outrank them.
+    async fn pick(&self, tops: &[ShardTop], response_limit: usize) -> CollectionResult<Picked> {
         // Partial sums: exact on the shards that returned the value, missing
         // for the shards that didn't.
         let mut partial_counts: HashMap<&FacetValue, usize> = HashMap::new();
@@ -216,24 +238,94 @@ impl ShardRequests {
             }
         }
 
-        let mut hits: Vec<FacetValueHit> = partial_counts
+        let picked_values = partial_counts
             .iter()
             .map(|(&value, &count)| FacetValueHit {
                 value: value.clone(),
                 count,
             })
             .k_largest(response_limit)
+            .map(|hit| hit.value);
+
+        let hits = self.exact_hits(tops, picked_values).await?;
+
+        let lowest = if hits.len() < response_limit {
+            0
+        } else {
+            hits.iter().map(|hit| hit.count).min().unwrap_or(0)
+        };
+
+        let unseen_bound = tops.iter().map(|top| top.unseen_bound).sum();
+
+        let picked: HashSet<&FacetValue> = hits.iter().map(|hit| &hit.value).collect();
+        let candidates = partial_counts
+            .iter()
+            .filter(|(value, _)| !picked.contains(*value))
+            .filter(|(value, partial_count)| {
+                let missing_bound: usize = tops
+                    .iter()
+                    .filter(|top| !top.counts.contains_key(**value))
+                    .map(|top| top.unseen_bound)
+                    .sum();
+                **partial_count + missing_bound > lowest
+            })
+            .map(|(&value, _)| value.clone())
             .collect();
 
-        // Ask the shards that may have dropped some of the picked values for
-        // their counts.
+        Ok(Picked {
+            hits,
+            lowest,
+            unseen_bound,
+            candidates,
+        })
+    }
+
+    /// Fetches the exact counts of the candidates and picks the top
+    /// `response_limit` values again.
+    async fn add_candidates(
+        &self,
+        tops: &[ShardTop],
+        picked: Picked,
+        response_limit: usize,
+    ) -> CollectionResult<Vec<FacetValueHit>> {
+        let Picked {
+            mut hits,
+            lowest: _,
+            unseen_bound: _,
+            candidates,
+        } = picked;
+
+        if candidates.is_empty() {
+            return Ok(hits);
+        }
+
+        hits.extend(self.exact_hits(tops, candidates).await?);
+
+        Ok(hits.into_iter().k_largest(response_limit).collect())
+    }
+
+    /// Exact total counts of `values`, which were returned by some shards,
+    /// sorted by count, descending. The shards that may have dropped some of
+    /// them are asked for their counts.
+    async fn exact_hits(
+        &self,
+        tops: &[ShardTop],
+        values: impl IntoIterator<Item = FacetValue>,
+    ) -> CollectionResult<Vec<FacetValueHit>> {
+        let mut counts: HashMap<FacetValue, usize> = values
+            .into_iter()
+            .map(|value| {
+                let count = tops.iter().filter_map(|top| top.counts.get(&value)).sum();
+                (value, count)
+            })
+            .collect();
+
         let mut missing_counts_f = tops
             .iter()
             .filter(|top| top.unseen_bound > 0)
             .filter_map(|top| {
-                let missing_values: HashSet<FacetValue> = hits
-                    .iter()
-                    .map(|hit| &hit.value)
+                let missing_values: HashSet<FacetValue> = counts
+                    .keys()
                     .filter(|value| !top.counts.contains_key(*value))
                     .cloned()
                     .collect();
@@ -249,54 +341,24 @@ impl ShardRequests {
             })
             .collect::<FuturesUnordered<_>>();
 
-        let mut extra_counts: HashMap<FacetValue, usize> = HashMap::new();
         while let Some((missing_values, response)) = missing_counts_f.try_next().await? {
             for FacetValueHit { value, count } in response.hits {
                 // Only take the counts we asked for: the others are already
-                // accounted for, or are not picked.
-                if missing_values.contains(&value) {
-                    *extra_counts.entry(value).or_insert(0) += count;
+                // accounted for, or were not asked for.
+                if missing_values.contains(&value)
+                    && let Some(total) = counts.get_mut(&value)
+                {
+                    *total += count;
                 }
             }
         }
 
-        if !extra_counts.is_empty() {
-            for hit in &mut hits {
-                if let Some(extra) = extra_counts.get(&hit.value) {
-                    hit.count += extra;
-                }
-            }
-            hits.sort_unstable_by(|a, b| b.cmp(a));
-        }
-
-        // Count a left out value needs to reach to make it into the result.
-        let lowest_count = if hits.len() < response_limit {
-            0
-        } else {
-            hits.iter().map(|hit| hit.count).min().unwrap_or(0)
-        };
-
-        // Values that no shard returned.
-        let unseen_bound: usize = tops.iter().map(|top| top.unseen_bound).sum();
-        let mut proven = unseen_bound <= lowest_count;
-
-        // Values that some shards returned, but weren't picked.
-        if proven {
-            let picked: HashSet<&FacetValue> = hits.iter().map(|hit| &hit.value).collect();
-            proven = partial_counts
-                .iter()
-                .filter(|(value, _)| !picked.contains(*value))
-                .all(|(value, &partial_count)| {
-                    let missing_bound: usize = tops
-                        .iter()
-                        .filter(|top| !top.counts.contains_key(*value))
-                        .map(|top| top.unseen_bound)
-                        .sum();
-                    partial_count + missing_bound <= lowest_count
-                });
-        }
-
-        Ok(ExactTop { hits, proven })
+        let mut hits = counts
+            .into_iter()
+            .map(|(value, count)| FacetValueHit { value, count })
+            .collect_vec();
+        hits.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(hits)
     }
 
     /// Exact counts on `shard` of the given values.

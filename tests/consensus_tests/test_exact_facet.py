@@ -22,6 +22,16 @@ FILLER_POINTS_PER_VALUE = 3
 HIDDEN = "hidden"
 HIDDEN_PER_SHARD = 2
 
+# Key `near`: `CANDIDATE` has `CANDIDATE_PER_SHARD` points on the shards. On the
+# shards where it has 1 point, it ties with `NEAR_FILLERS` values of 1 point and
+# sorts after them, so those shards leave it out of their top. `NEAR_TOP` has
+# more points than `CANDIDATE` on the first shard, but fewer in total.
+CANDIDATE = "zz-candidate"
+CANDIDATE_PER_SHARD = [3, 1, 1]
+NEAR_TOP = "m-top"
+NEAR_TOP_POINTS = 4
+NEAR_FILLERS = 300
+
 
 def upsert(peer_url, shard_key, points):
     for start in range(0, len(points), 500):
@@ -97,6 +107,11 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
         json={"field_name": "uid", "field_schema": "keyword"},
     )
     assert_http_ok(r)
+    r = requests.put(
+        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/index?wait=true",
+        json={"field_name": "near", "field_schema": "keyword"},
+    )
+    assert_http_ok(r)
 
     point_id = 0
 
@@ -120,6 +135,10 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
                 for _ in range(FILLER_POINTS_PER_VALUE)
             ]
         points += [make_point(HIDDEN, key="tag") for _ in range(HIDDEN_PER_SHARD)]
+        points += [make_point(CANDIDATE, key="near") for _ in range(CANDIDATE_PER_SHARD[i])]
+        points += [make_point(f"n-{i}-{value:03}", key="near") for value in range(NEAR_FILLERS)]
+        if i == 0:
+            points += [make_point(NEAR_TOP, key="near") for _ in range(NEAR_TOP_POINTS)]
         points += [
             make_point(f"tag-{i}-{value}", key="tag")
             for value in range(FILLER_VALUES)
@@ -133,6 +152,7 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
     expected_hidden = HIDDEN_PER_SHARD * len(shard_keys)
     assert count(peer_api_uris[0], HIDDEN, key="tag") == expected_hidden
     assert expected_hidden > FILLER_POINTS_PER_VALUE
+    assert sum(CANDIDATE_PER_SHARD) > NEAR_TOP_POINTS > CANDIDATE_PER_SHARD[0]
 
     # A user filter with a single `should` condition
     parity_filter = {"should": [{"key": "parity", "match": {"value": 0}}]}
@@ -154,6 +174,12 @@ def test_exact_facet_counts_values_truncated_by_remote_shards(tmp_path: pathlib.
         assert hits[0] == {"value": COMMON, "count": expected_common_even}, hits
         for hit in hits:
             assert hit["count"] == count(peer_url, hit["value"], parity_filter), hit
+
+        # `CANDIDATE` is left out of the top of the remote shards where it has
+        # 1 point, but it is returned by the first shard, so its exact count is
+        # fetched as a candidate.
+        hits = facet(peer_url, limit=1, exact=True, key="near")
+        assert hits == [{"value": CANDIDATE, "count": sum(CANDIDATE_PER_SHARD)}], hits
 
         hits = facet(peer_url, limit=1, exact=True, key="tag")
         assert hits == [{"value": HIDDEN, "count": expected_hidden}], hits
