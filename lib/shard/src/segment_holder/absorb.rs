@@ -49,7 +49,7 @@ impl SegmentHolder {
         &mut self,
         tmp_segment_id: SegmentId,
         absorb_limits: TmpSegmentAbsorbLimits,
-    ) -> OperationResult<()> {
+    ) {
         let absorbed = self
             .absorb_tmp_segment(tmp_segment_id, absorb_limits)
             .unwrap_or_else(|err| {
@@ -58,10 +58,8 @@ impl SegmentHolder {
             });
 
         if !absorbed {
-            self.remove_segment_if_not_needed(tmp_segment_id)?;
+            self.remove_segment_if_not_needed(tmp_segment_id);
         }
-
-        Ok(())
     }
 
     /// Move the points of a temp segment into another appendable segment, and remove the temp

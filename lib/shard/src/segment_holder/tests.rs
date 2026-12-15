@@ -3374,6 +3374,64 @@ fn test_absorbed_temp_segment_leaves_segment_manifest() {
     assert_eq!(listed, [segment_uuid]);
 }
 
+/// An empty temp segment is removed like an absorbed one: it leaves the segment manifest right
+/// away, and its files are deleted after the next flush, not while updates are blocked, so
+/// removing it never waits for readers that still use it.
+#[test]
+fn test_empty_temp_segment_is_dropped_after_flush() {
+    use crate::segment_manifest::SegmentsManifest;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let manifest = Arc::new(
+        SaveOnDisk::<SegmentsManifest>::load_or_init_default(
+            dir.path().join("segments_manifest.json"),
+        )
+        .unwrap(),
+    );
+    let mut holder = SegmentHolder::default();
+    holder.set_segment_manifest(Some(manifest.clone()));
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    holder.sync_segment_manifest(None).unwrap();
+    let segment_uuid = holder.get(segment_id).unwrap().get().read().segment_uuid();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    let segment_dirs = || {
+        fs_err::read_dir(segments_dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+
+    assert_eq!(holder.read().len(), 1, "empty temp segment must be removed");
+    let listed: Vec<_> = manifest.read().iter().map(|(uuid, _)| *uuid).collect();
+    assert_eq!(listed, [segment_uuid]);
+    assert_eq!(
+        segment_dirs(),
+        1,
+        "temp segment files must stay until a flush"
+    );
+
+    holder.read().flush_all(FlushMode::Sync, true).unwrap();
+    assert_eq!(
+        segment_dirs(),
+        0,
+        "temp segment files must be deleted by the flush"
+    );
+}
+
 /// The update during the snapshot moves point 1 copy-on-write into the temp segment, and the
 /// proxy logs the delete of the old copy at that version in its pending changes log. The absorb
 /// moves point 1 back into the same segment at the same version, so a restart that replays that
@@ -3494,9 +3552,7 @@ fn test_absorb_skips_target_with_unflushed_moves_out(
         .lock()
         .add_dependency(segment_id, depends_on, 1);
 
-    holder
-        .release_tmp_segment(tmp_segment_id, absorb_up_to(10))
-        .unwrap();
+    holder.release_tmp_segment(tmp_segment_id, absorb_up_to(10));
 
     assert_eq!(holder.get(tmp_segment_id).is_none(), absorbed);
     let expected_segment_id = if absorbed { segment_id } else { tmp_segment_id };

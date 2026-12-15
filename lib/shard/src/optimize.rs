@@ -131,7 +131,7 @@ pub fn unwrap_proxy(
     // Updates are still blocked here, as required. The temp segment may be gone already: taken
     // by a parallel optimization, or released by `finish_optimization` before it failed.
     if let Some(tmp_segment_id) = tmp_segment_id {
-        write_segments.release_tmp_segment(tmp_segment_id, absorb_limits)?;
+        write_segments.release_tmp_segment(tmp_segment_id, absorb_limits);
     }
 
     drop(write_segments); // Release the segment holder lock before the updates lock
@@ -579,7 +579,7 @@ fn finish_optimization(
         // it, so the optimization doesn't leave an extra segment behind. Otherwise the temp
         // segment is the shard's only appendable segment and is kept as such. Updates are still
         // blocked here, as required.
-        writable_segment_holder.release_tmp_segment(cow_segment_id, absorb_limits)?;
+        writable_segment_holder.release_tmp_segment(cow_segment_id, absorb_limits);
     }
 
     let read_segment_holder = RwLockWriteGuard::downgrade(writable_segment_holder);
