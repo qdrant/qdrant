@@ -3246,7 +3246,7 @@ fn test_snapshot_absorbs_temp_segment(#[case] append_only_mutations: bool) {
     assert_eq!(vector, Some(VectorInternal::from(vec![0.0, 0.0, 1.0, 1.0])),);
 }
 
-/// Regression test for a crasher failure: points lost after a crash while a temp segment was
+/// Regression test for a crash-test failure: points lost after a crash while a temp segment was
 /// being absorbed into the segment its points came from.
 ///
 /// A partial update (here `set_payload`) during the snapshot moves point 1 copy-on-write out of the
