@@ -35,9 +35,12 @@ where
         let memory = memory.clamp_to_low_memory();
 
         let populate = Populate::from(memory.populate_on_open());
-        let Some(on_disk_index) =
+        let on_disk_index = if memory.is_heap() {
+            OnDiskNumericIndex::open_for_heap_load(&MmapFs, path, populate, deleted_points)?
+        } else {
             OnDiskNumericIndex::open(&MmapFs, path, populate, deleted_points)?
-        else {
+        };
+        let Some(on_disk_index) = on_disk_index else {
             // Files don't exist, cannot load
             return Ok(None);
         };

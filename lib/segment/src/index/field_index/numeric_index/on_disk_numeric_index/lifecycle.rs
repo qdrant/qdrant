@@ -145,6 +145,32 @@ where
         populate: Populate,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        Self::open_impl(fs, path, populate, populate, deleted_points)
+    }
+
+    /// Open the index as the backing storage of an in-RAM [`ImmutableNumericIndex`].
+    ///
+    /// The in-RAM load only walks point-to-values, so populating the sorted pairs file
+    /// would read it only to evict it right after.
+    ///
+    /// [`ImmutableNumericIndex`]: super::super::immutable_numeric_index::ImmutableNumericIndex
+    pub fn open_for_heap_load(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+        populate: Populate,
+        deleted_points: &BitSlice,
+    ) -> OperationResult<Option<Self>> {
+        Self::open_impl(fs, path, populate, Populate::No, deleted_points)
+    }
+
+    /// `populate_unused_by_heap_load` applies to the files that an in-RAM load doesn't read.
+    fn open_impl(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+        populate: Populate,
+        populate_unused_by_heap_load: Populate,
+        deleted_points: &BitSlice,
+    ) -> OperationResult<Option<Self>> {
         let pairs_path = path.join(PAIRS_PATH);
         let config_path = path.join(CONFIG_PATH);
 
@@ -159,7 +185,7 @@ where
 
         let pairs = TypedStorage::new(fs.open(
             &pairs_path,
-            Self::open_options(populate),
+            Self::open_options(populate_unused_by_heap_load),
             Default::default(),
         )?);
 

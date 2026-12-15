@@ -83,6 +83,35 @@ where
         populate: Populate,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        Self::open_impl(fs, path, populate, populate, deleted_points)
+    }
+
+    /// Open the index as the backing storage of an in-RAM [`ImmutableMapIndex`].
+    ///
+    /// [`ImmutableMapIndex::load_from_on_disk`] only scans the value-to-points hashmap and
+    /// rebuilds point-to-values and the sorted keys in RAM, so populating the on-disk
+    /// point-to-values and prefix index files would read them only to evict them right after.
+    /// On slow disks that is about half of the bytes read to load a keyword index.
+    ///
+    /// [`ImmutableMapIndex`]: super::super::immutable_map_index::ImmutableMapIndex
+    /// [`ImmutableMapIndex::load_from_on_disk`]: super::super::immutable_map_index::ImmutableMapIndex::load_from_on_disk
+    pub fn open_for_heap_load(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+        populate: Populate,
+        deleted_points: &BitSlice,
+    ) -> OperationResult<Option<Self>> {
+        Self::open_impl(fs, path, populate, Populate::No, deleted_points)
+    }
+
+    /// `populate_unused_by_heap_load` applies to the files that an in-RAM load doesn't read.
+    fn open_impl(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+        populate: Populate,
+        populate_unused_by_heap_load: Populate,
+        deleted_points: &BitSlice,
+    ) -> OperationResult<Option<Self>> {
         let hashmap_path = path.join(HASHMAP_PATH);
         let config_path = path.join(CONFIG_PATH);
 
@@ -99,8 +128,8 @@ where
             Self::open_options(populate),
             Default::default(),
         )?;
-        let point_to_values = OnDiskPointToValues::open(fs, path, populate)?;
-        let prefix_index = PrefixIndex::open(fs, path, populate)?;
+        let point_to_values = OnDiskPointToValues::open(fs, path, populate_unused_by_heap_load)?;
+        let prefix_index = PrefixIndex::open(fs, path, populate_unused_by_heap_load)?;
 
         let mut deleted = deleted_points.to_owned();
 

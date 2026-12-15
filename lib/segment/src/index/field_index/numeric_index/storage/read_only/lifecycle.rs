@@ -91,7 +91,12 @@ where
         let memory = memory.clamp_to_low_memory();
 
         let populate = Populate::from(memory.populate_on_open());
-        let Some(mmap_index) = OnDiskNumericIndex::open(fs, path, populate, deleted_points)? else {
+        let mmap_index = if memory.is_heap() {
+            OnDiskNumericIndex::open_for_heap_load(fs, path, populate, deleted_points)?
+        } else {
+            OnDiskNumericIndex::open(fs, path, populate, deleted_points)?
+        };
+        let Some(mmap_index) = mmap_index else {
             return Ok(None);
         };
 
