@@ -69,6 +69,15 @@ pub struct PerformanceConfig {
     pub io_uring: Option<IoUringMode>,
     #[serde(default, flatten)]
     pub load_concurrency: LoadConcurrencyConfig,
+    /// Points written while a shard snapshot is taken go into a temporary segment. If it holds
+    /// at most this many points when the snapshot is done, they are moved into an existing
+    /// appendable segment and the temporary segment is removed, unless that would take the
+    /// appendable segment to the indexing threshold. Otherwise it is kept as a regular segment.
+    /// `0` always keeps it. Unset uses the default of 512.
+    ///
+    /// The shard blocks reads and writes while the points are moved, so keep this small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_segment_absorb_max_points: Option<usize>,
 }
 
 const fn default_io_shard_transfers_limit() -> Option<usize> {
@@ -215,6 +224,7 @@ impl StorageConfig {
             self.hnsw_global_config.clone(),
             self.performance.load_concurrency.clone(),
             common::defaults::search_thread_count(self.performance.max_search_threads),
+            self.performance.temp_segment_absorb_max_points,
         )
     }
 }
