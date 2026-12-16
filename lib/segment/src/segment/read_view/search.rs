@@ -74,26 +74,8 @@ where
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecord>> {
-        let cutoff = deferred_behavior.apply(self.deferred_internal_id());
-        let mut versions = AHashMap::with_capacity(points.len());
-        self.id_tracker.internal_versions_batch(
-            points.iter().map(|point| point.offset),
-            |offset, version| {
-                versions.insert(offset, version);
-            },
-        )?;
-        let (resolved_ids, resolved_offsets): (Vec<_>, Vec<_>) = points
-            .iter()
-            .filter(|point| {
-                let PointAtOffset {
-                    id: _,
-                    offset,
-                    version,
-                } = **point;
-                !cutoff.is_some_and(|cutoff| offset >= cutoff)
-                    && !self.id_tracker.is_deleted_point(offset)
-                    && versions.get(&offset) == Some(&version)
-            })
+        let (resolved_ids, resolved_offsets): (Vec<_>, Vec<_>) = self
+            .points_held_at(points, deferred_behavior)?
             .map(|point| (point.id, point.offset))
             .unzip();
         self.retrieve_resolved(
@@ -103,6 +85,33 @@ where
             with_vector,
             is_stopped,
         )
+    }
+
+    /// The `points` this segment still holds at their offset and version: not deleted, not
+    /// rewritten, and not deferred where `deferred_behavior` hides it.
+    pub(super) fn points_held_at<'a>(
+        &self,
+        points: &'a [PointAtOffset],
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<impl Iterator<Item = &'a PointAtOffset>> {
+        let cutoff = deferred_behavior.apply(self.deferred_internal_id());
+        let mut versions = AHashMap::with_capacity(points.len());
+        self.id_tracker.internal_versions_batch(
+            points.iter().map(|point| point.offset),
+            |offset, version| {
+                versions.insert(offset, version);
+            },
+        )?;
+        Ok(points.iter().filter(move |point| {
+            let PointAtOffset {
+                id: _,
+                offset,
+                version,
+            } = **point;
+            !cutoff.is_some_and(|cutoff| offset >= cutoff)
+                && !self.id_tracker.is_deleted_point(offset)
+                && versions.get(&offset) == Some(&version)
+        }))
     }
 
     /// Builds the records for points whose internal offsets the caller already

@@ -21,16 +21,19 @@ where
     TVD: VectorDataRead,
 {
     /// Scores `points` against `query_vector` with the original (not quantized) vectors of
-    /// `vector_name`, best first.
+    /// `vector_name`, and returns the best `top`, best first. Payload and vectors are read for
+    /// those only.
     ///
     /// The points are addressed by their offsets in this segment, as a search of this segment
     /// located them. A point the segment no longer holds there at its version (deleted, rewritten,
     /// or deferred), or whose vector was deleted, is left out.
+    #[allow(clippy::too_many_arguments)]
     pub fn rescore_at(
         &self,
         vector_name: &VectorName,
         query_vector: &QueryVector,
         points: &[PointAtOffset],
+        top: usize,
         with_payload: &WithPayload,
         with_vector: &WithVector,
         query_context: &SegmentQueryContext,
@@ -42,26 +45,8 @@ where
             .get(vector_name)
             .ok_or_else(|| OperationError::vector_name_not_exists(vector_name))?;
 
-        let cutoff = DeferredBehavior::VisibleOnly.apply(self.deferred_internal_id());
-        let mut versions = ahash::AHashMap::with_capacity(points.len());
-        self.id_tracker.internal_versions_batch(
-            points.iter().map(|point| point.offset),
-            |offset, version| {
-                versions.insert(offset, version);
-            },
-        )?;
-        let mut offsets: Vec<_> = points
-            .iter()
-            .filter(|point| {
-                let PointAtOffset {
-                    id: _,
-                    offset,
-                    version,
-                } = **point;
-                !cutoff.is_some_and(|cutoff| offset >= cutoff)
-                    && !self.id_tracker.is_deleted_point(offset)
-                    && versions.get(&offset) == Some(&version)
-            })
+        let mut offsets: Vec<_> = self
+            .points_held_at(points, DeferredBehavior::VisibleOnly)?
             .map(|point| point.offset)
             .collect();
 
@@ -81,6 +66,7 @@ where
         check_stopped(is_stopped)?;
 
         scored.sort_unstable_by(|a, b| b.cmp(a));
+        scored.truncate(top);
         self.process_search_result(scored, with_payload, with_vector, is_stopped)
     }
 }
