@@ -80,8 +80,9 @@ pub async fn stream_shard_snapshot(
     if let Some(old_manifest) = &manifest {
         let current_manifest = collection.get_partial_snapshot_manifest(shard_id).await?;
 
-        // If `old_manifest` is *exactly* the same, as `current_manifest`, return specialized error
-        // instead of creating partial snapshot.
+        // If the reader's manifest, prepared the same way as for the snapshot below, is *exactly*
+        // the same as `current_manifest`, return specialized error instead of creating partial
+        // snapshot.
         //
         // Snapshot manifest format is flexible, so it *might* be possible that manifests are *not*
         // exactly the same, but resulting partial snapshot will still be "empty", but:
