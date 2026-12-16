@@ -8,14 +8,16 @@ mod query_context;
 mod rescore;
 /// Point reads: [`SegmentsSearcher::retrieve`], [`SegmentsSearcher::read_filtered`]
 mod retrieve;
-/// Per-segment share of the limit and of the rescoring candidates, when a sampled search rescores
-mod sampled_rescore;
 /// Probabilistic per-segment limit
 mod sampling;
 /// Batch search across segments and merging of their results: [`SegmentsSearcher::search`]
 mod search;
 /// Batch search within one segment
 mod segment_search;
+/// Rescoring of quantized results once per shard, after merging the segments (`by_shard`)
+mod shard_rescore;
+#[cfg(test)]
+mod shard_rescore_tests;
 #[cfg(test)]
 mod shared_filter_tests;
 #[cfg(test)]
@@ -34,7 +36,7 @@ type SegmentBatchSearchResult = Vec<Vec<ScoredPoint>>;
 type BatchSearchResult = Vec<SegmentBatchSearchResult>;
 
 // Result of batch search in one segment
-type SegmentSearchExecutedResult = CollectionResult<(SegmentBatchSearchResult, Vec<bool>)>;
+type SegmentSearchExecutedResult = CollectionResult<segment_search::SegmentBatchResult>;
 
 /// Simple implementation of segment manager
 ///  - rebuild segment for memory optimization purposes

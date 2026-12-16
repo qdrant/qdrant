@@ -2979,8 +2979,8 @@ pub enum RescoringStrategy {
     /// Each segment rescores `oversampling` times its own result count.
     /// Collections created before this setting existed use it.
     RescoringBySegment = 1,
-    /// `oversampling` applies to the shard: each segment rescores its share of
-    /// `oversampling * limit`.
+    /// `oversampling` applies to the shard: the shard keeps the best
+    /// `oversampling * limit` candidates of all segments by quantized score and rescores only those.
     RescoringByShard = 2,
 }
 impl RescoringStrategy {

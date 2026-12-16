@@ -141,6 +141,23 @@ pub trait ReadSegmentEntry {
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecord>>;
 
+    /// Scores `points` against `query_vector` with the original vectors of `vector_name`,
+    /// skipping quantization, and returns them best first, with `with_payload` and
+    /// `with_vector` read.
+    ///
+    /// The points are addressed by the offsets a search of this segment located them at
+    /// ([`ScoredPoint::location`]). A point the segment no longer holds there at its version,
+    /// or no longer shows to a query, is left out.
+    fn rescore_at(
+        &self,
+        vector_name: &VectorName,
+        query_vector: &QueryVector,
+        points: &[PointAtOffset],
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>>;
+
     /// Byte-blob analogue of [`ReadSegmentEntry::retrieve`]: returns vectors and
     /// payload as stored ([`SegmentRecordRaw`]), to avoid a lossy round-trip and
     /// a needless parse when relocating points (copy-on-write moves, shard

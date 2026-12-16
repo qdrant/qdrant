@@ -7945,7 +7945,7 @@
             ]
           },
           {
-            "description": "`oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.",
+            "description": "`oversampling` applies to the shard: segments return their best candidates by quantized score, the shard keeps the best `oversampling * limit` of them and rescores only those with the original vectors.",
             "type": "string",
             "enum": [
               "by_shard"

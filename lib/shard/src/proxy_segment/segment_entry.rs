@@ -519,6 +519,49 @@ impl ReadSegmentEntry for ProxySegment {
         )
     }
 
+    /// The wrapped segment's scores, without the points marked for deletion here.
+    fn rescore_at(
+        &self,
+        vector_name: &VectorName,
+        query_vector: &QueryVector,
+        points: &[PointAtOffset],
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>> {
+        // Same as `search_batch`: the wrapped vector is being deleted or replaced, so it holds
+        // no point of the new vector
+        if self
+            .pending_changes
+            .vector_name_changes()
+            .is_wrapped_data_stale(vector_name)
+        {
+            return Ok(Vec::new());
+        }
+        let with_vector = self
+            .pending_changes
+            .vector_name_changes()
+            .redact_with_vector(with_vector, &self.wrapped_config);
+        let points: Vec<_> = points
+            .iter()
+            .filter(|point| {
+                !self
+                    .pending_changes
+                    .deleted_points()
+                    .contains_key(&point.id)
+            })
+            .copied()
+            .collect();
+        self.wrapped_segment.get().read().rescore_at(
+            vector_name,
+            query_vector,
+            &points,
+            with_payload,
+            with_vector.as_ref(),
+            query_context,
+        )
+    }
+
     fn retrieve_raw(
         &self,
         point_ids: &[PointIdType],
