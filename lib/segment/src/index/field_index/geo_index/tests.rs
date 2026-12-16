@@ -1304,7 +1304,7 @@ fn test_block_index_fallback_equivalence() {
 fn test_block_index_preopen() {
     let _scope = ambient::test_guard();
     use common::universal_io::{
-        CachedFs, CachedReadFs as _, Populate, ReadOnly, UniversalRead, UniversalReadFs as _,
+        CachedFs, CachedReadFs as _, ReadOnly, UniversalRead, UniversalReadFs as _,
     };
 
     type Storage = ReadOnly<MmapFile>;
@@ -1325,8 +1325,7 @@ fn test_block_index_preopen() {
     let mut cached_fs = CachedFs::new(fs.clone(), temp_dir.path()).unwrap();
     cached_fs.cache_file_info().unwrap();
     assert!(
-        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Populate::PreferBackground)
-            .unwrap()
+        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Memory::Cached).unwrap()
     );
     futures::executor::block_on(cached_fs.wait_all());
 
@@ -1334,14 +1333,10 @@ fn test_block_index_preopen() {
     fs_err::remove_file(&counts_sidecar).unwrap();
     fs_err::remove_file(&points_map_sidecar).unwrap();
 
-    let index = OnDiskGeoIndex::<Storage>::open(
-        &cached_fs,
-        temp_dir.path(),
-        Populate::PreferBackground,
-        &deleted,
-    )
-    .unwrap()
-    .unwrap();
+    let index =
+        OnDiskGeoIndex::<Storage>::open(&cached_fs, temp_dir.path(), Memory::Cached, &deleted)
+            .unwrap()
+            .unwrap();
     assert!(index.storage.counts_per_hash_block_index.is_some());
     assert!(index.storage.points_map_block_index.is_some());
     drop(index);
@@ -1351,17 +1346,12 @@ fn test_block_index_preopen() {
     let mut cached_fs = CachedFs::new(fs, temp_dir.path()).unwrap();
     cached_fs.cache_file_info().unwrap();
     assert!(
-        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Populate::PreferBackground)
-            .unwrap()
+        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Memory::Cached).unwrap()
     );
-    let index = OnDiskGeoIndex::<Storage>::open(
-        &cached_fs,
-        temp_dir.path(),
-        Populate::PreferBackground,
-        &deleted,
-    )
-    .unwrap()
-    .unwrap();
+    let index =
+        OnDiskGeoIndex::<Storage>::open(&cached_fs, temp_dir.path(), Memory::Cached, &deleted)
+            .unwrap()
+            .unwrap();
     assert!(index.storage.counts_per_hash_block_index.is_none());
     assert!(index.storage.points_map_block_index.is_none());
 }

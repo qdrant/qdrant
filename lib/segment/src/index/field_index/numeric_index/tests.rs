@@ -952,7 +952,7 @@ fn test_block_index_fallback_equivalence() {
 #[test]
 fn test_block_index_preopen() {
     let _scope = ambient::test_guard();
-    use common::universal_io::{CachedFs, CachedReadFs as _, MmapFile, Populate, ReadOnly};
+    use common::universal_io::{CachedFs, CachedReadFs as _, MmapFile, ReadOnly};
 
     use crate::index::field_index::numeric_index::on_disk_numeric_index::OnDiskNumericIndex;
 
@@ -975,7 +975,7 @@ fn test_block_index_preopen() {
         OnDiskNumericIndex::<FloatPayloadType, Storage>::preopen(
             &cached_fs,
             temp_dir.path(),
-            Populate::PreferBackground,
+            Memory::Cached,
         )
         .unwrap()
     );
@@ -987,7 +987,7 @@ fn test_block_index_preopen() {
     let index = OnDiskNumericIndex::<FloatPayloadType, Storage>::open(
         &cached_fs,
         temp_dir.path(),
-        Populate::PreferBackground,
+        Memory::Cached,
         &deleted,
     )
     .unwrap()
@@ -1003,14 +1003,14 @@ fn test_block_index_preopen() {
         OnDiskNumericIndex::<FloatPayloadType, Storage>::preopen(
             &cached_fs,
             temp_dir.path(),
-            Populate::PreferBackground,
+            Memory::Cached,
         )
         .unwrap()
     );
     let index = OnDiskNumericIndex::<FloatPayloadType, Storage>::open(
         &cached_fs,
         temp_dir.path(),
-        Populate::PreferBackground,
+        Memory::Cached,
         &deleted,
     )
     .unwrap()

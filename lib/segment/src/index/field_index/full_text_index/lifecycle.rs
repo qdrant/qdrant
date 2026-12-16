@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{MmapFs, Populate};
+use common::universal_io::MmapFs;
 use itertools::Itertools as _;
 use serde::Serialize;
 use serde_json::Value;
@@ -54,7 +54,6 @@ impl FullTextIndex {
         // configuration is untouched.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
         let scoring = config.scoring();
 
         // Checked before the open, not after: opening populates the whole file
@@ -69,10 +68,10 @@ impl FullTextIndex {
         }
 
         let opened = if memory.is_heap() {
-            ImmutableFullTextIndex::open(&MmapFs, path, config, populate, deleted_points)?
+            ImmutableFullTextIndex::open(&MmapFs, path, config, memory, deleted_points)?
                 .map(|index| (index.can_score(), Self::Immutable(index)))
         } else {
-            OnDiskFullTextIndex::open(&MmapFs, path, config, populate, deleted_points)?
+            OnDiskFullTextIndex::open(&MmapFs, path, config, memory, deleted_points)?
                 .map(|index| (index.can_score(), Self::OnDisk(index)))
         };
         let Some((can_score, index)) = opened else {

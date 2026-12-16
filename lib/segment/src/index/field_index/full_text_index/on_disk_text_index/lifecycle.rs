@@ -16,8 +16,24 @@ use super::{FullTextMmapIndexBuilder, OnDiskFullTextIndex};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::index::TextIndexParams;
+use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::{FieldIndexBuilderTrait, ValueIndexer};
 use crate::types::Memory;
+
+/// What `memory` means for the files of a full-text index, opened on disk or loaded in RAM.
+///
+/// `ImmutableInvertedIndex::open` reads every file into RAM, so they all follow the
+/// placement.
+fn file_load(memory: Memory) -> FileLoad {
+    match memory {
+        Memory::Cold => FileLoad::Lazy,
+        Memory::Cached | Memory::Pinned => FileLoad::Populate,
+    }
+}
+
+pub(in super::super) fn text_index_populate(memory: Memory, stage: OpenStage) -> Populate {
+    file_load(memory).populate(stage)
+}
 
 impl<S: UniversalRead> OnDiskFullTextIndex<S> {
     /// Schedule background prefetch of every file [`open`](Self::open) will read.
@@ -26,19 +42,20 @@ impl<S: UniversalRead> OnDiskFullTextIndex<S> {
     pub fn preopen(
         fs: &impl CachedReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
     ) -> OperationResult<bool> {
         // Inverted index
-        OnDiskInvertedIndex::<S>::preopen(fs, path, populate)
+        OnDiskInvertedIndex::<S>::preopen(fs, path, text_index_populate(memory, OpenStage::Preopen))
     }
 
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: PathBuf,
         config: TextIndexParams,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        let populate = text_index_populate(memory, OpenStage::Open);
         // Restoring a snapshot validates the postings loaded here, keep `has_positions` in sync
         // with `validate_postings`
         let has_positions = config.phrase_matching == Some(true);
@@ -49,7 +66,7 @@ impl<S: UniversalRead> OnDiskFullTextIndex<S> {
         Ok(inverted_index.map(|inverted_index| Self {
             inverted_index,
             tokenizer,
-            cold: !populate.to_bool::<S>(),
+            cold: memory.is_cold(),
         }))
     }
 
@@ -198,12 +215,11 @@ impl FieldIndexBuilderTrait for FullTextMmapIndexBuilder {
 
         // Same placement a later open would apply, so the built index can serve as-is.
         let memory = memory.clamp_to_low_memory();
-        let populate = Populate::from(memory.populate_on_open());
         let text_index = if memory.is_heap() {
-            ImmutableFullTextIndex::open(&MmapFs, path, config, populate, &deleted_points)?
+            ImmutableFullTextIndex::open(&MmapFs, path, config, memory, &deleted_points)?
                 .map(FullTextIndex::Immutable)
         } else {
-            OnDiskFullTextIndex::open(&MmapFs, path, config, populate, &deleted_points)?
+            OnDiskFullTextIndex::open(&MmapFs, path, config, memory, &deleted_points)?
                 .map(FullTextIndex::OnDisk)
         };
 

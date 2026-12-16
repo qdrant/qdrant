@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use blobstore::Blob;
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{MmapFs, Populate};
+use common::universal_io::MmapFs;
 
 use super::super::Encodable;
 use super::super::immutable_numeric_index::ImmutableNumericIndex;
@@ -34,13 +34,8 @@ where
         // configuration is untouched.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
-        let on_disk_index = if memory.is_heap() {
-            OnDiskNumericIndex::open_for_heap_load(&MmapFs, path, populate, deleted_points)?
-        } else {
-            OnDiskNumericIndex::open(&MmapFs, path, populate, deleted_points)?
-        };
-        let Some(on_disk_index) = on_disk_index else {
+        let Some(on_disk_index) = OnDiskNumericIndex::open(&MmapFs, path, memory, deleted_points)?
+        else {
             // Files don't exist, cannot load
             return Ok(None);
         };

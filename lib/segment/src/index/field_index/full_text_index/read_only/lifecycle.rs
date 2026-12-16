@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use common::universal_io::{CachedReadFs, UniversalRead, UniversalReadFs};
 
 use super::super::mutable_text_index::read_only::ReadOnlyAppendableFullTextIndex;
 use super::super::on_disk_text_index::OnDiskFullTextIndex;
@@ -63,12 +63,7 @@ impl<S: UniversalRead> ReadOnlyFullTextIndex<S> {
         path: &Path,
         memory: Memory,
     ) -> OperationResult<bool> {
-        let populate = match memory.clamp_to_low_memory().populate_on_open() {
-            true => Populate::PreferBackground,
-            false => Populate::No,
-        };
-
-        OnDiskFullTextIndex::preopen(fs, path, populate)
+        OnDiskFullTextIndex::preopen(fs, path, memory.clamp_to_low_memory())
     }
 
     /// Read-only mirror of [`FullTextIndex::new_mmap`][1]: open the immutable
@@ -93,7 +88,6 @@ impl<S: UniversalRead> ReadOnlyFullTextIndex<S> {
         // Low-memory mode degrades the placement, as the writable open does.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
         let scoring = config.scoring();
 
         // Same probe as `new_mmap`, same answer: an index that records no
@@ -110,10 +104,10 @@ impl<S: UniversalRead> ReadOnlyFullTextIndex<S> {
         }
 
         let opened = if memory.is_heap() {
-            ImmutableFullTextIndex::open(fs, path, config, populate, deleted_points)?
+            ImmutableFullTextIndex::open(fs, path, config, memory, deleted_points)?
                 .map(|index| (index.can_score(), Self::Immutable(index)))
         } else {
-            OnDiskFullTextIndex::open(fs, path, config, populate, deleted_points)?
+            OnDiskFullTextIndex::open(fs, path, config, memory, deleted_points)?
                 .map(|index| (index.can_score(), Self::OnDisk(index)))
         };
         let Some((can_score, index)) = opened else {

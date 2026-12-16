@@ -10,6 +10,7 @@ pub mod bool_index;
 mod deleted_mask;
 pub(super) mod facet_index;
 mod field_index_base;
+mod file_load;
 pub mod full_text_index;
 pub mod geo_hash;
 pub mod geo_index;
