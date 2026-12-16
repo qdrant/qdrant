@@ -584,3 +584,54 @@ def test_snapshot_upload_is_stored(collection_name):
     assert 'uploaded.snapshot' in snapshots
     uploaded = _download_snapshot(collection_name, 'uploaded.snapshot')
     assert uploaded == snapshot
+
+
+def _edit_snapshot_file(snapshot: bytes, file_name: str, edit) -> bytes:
+    # The snapshot with one top-level file passed through `edit` (None if absent)
+    import io
+    import tarfile
+
+    content = None
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(snapshot)) as src, tarfile.open(fileobj=out, mode='w') as dst:
+        for info in src.getmembers():
+            data = src.extractfile(info).read() if info.isfile() else None
+            if info.name.removeprefix('./') == file_name:
+                content = data
+                continue
+            if data is not None:
+                # Python can't write sparse entries back, store them as regular files
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                data = io.BytesIO(data)
+            dst.addfile(info, data)
+        content = edit(content)
+        info = tarfile.TarInfo(name=file_name)
+        info.size = len(content)
+        dst.addfile(info, io.BytesIO(content))
+    return out.getvalue()
+
+
+def test_upload_snapshot_with_invalid_config_is_bad_request(collection_name):
+    import json
+
+    def drop_hnsw_config(raw):
+        config = json.loads(raw)
+        del config['hnsw_config']
+        return json.dumps(config).encode()
+
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = _edit_snapshot_file(snapshot, 'config.json', drop_hnsw_config)
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot collection config is invalid: missing field `hnsw_config`' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_with_invalid_payload_index_schema_is_bad_request(collection_name):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = _edit_snapshot_file(snapshot, 'payload_index.json', lambda _: b'{"schema": 1}')
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot payload index schema is invalid' in response.text
+    assert 'recovery-' not in response.text
