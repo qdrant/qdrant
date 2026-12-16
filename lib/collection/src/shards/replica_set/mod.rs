@@ -28,7 +28,7 @@ use segment::types::{
     CustomIdCheckerCondition as _, ExtendedPointId, SeqNumberType, ShardKey, StrictModeConfig,
 };
 use serde::{Deserialize, Serialize};
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::ShardHistory;
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
 };
@@ -467,15 +467,15 @@ impl ShardReplicaSet {
         self.local.read().await.is_some()
     }
 
-    /// Generations of the local shard, if this peer has one with local data.
+    /// History of the local shard, if this peer has one with local data.
     ///
-    /// `None` without a local shard, for a dummy shard, or if they can't be read.
-    pub async fn local_generations_info(&self, timeout: Duration) -> Option<ShardGenerationsInfo> {
+    /// `None` without a local shard, for a dummy shard, or if it can't be read.
+    pub async fn local_history(&self, timeout: Duration) -> Option<ShardHistory> {
         // Don't hold `local` while waiting on segment locks: a pending writer of `local` would
         // block every other reader of it for that long
         let reader = {
             let local = self.local.read().await;
-            local.as_ref()?.local_shard()?.generations_info_reader()
+            local.as_ref()?.local_shard()?.history_reader()
         };
 
         match reader.read(timeout).await {

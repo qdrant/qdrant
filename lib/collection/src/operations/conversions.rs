@@ -1561,7 +1561,7 @@ impl From<LocalShardInfo> for api::grpc::qdrant::LocalShardInfo {
             points_count: points_count as u64,
             state: state as i32,
             shard_key: shard_key.map(convert_shard_key_to_grpc),
-            generations: generations.map(api::grpc::qdrant::ShardGenerationsInfo::from),
+            generations: generations.map(api::grpc::qdrant::ShardHistory::from),
         }
     }
 }

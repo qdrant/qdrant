@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use segment::types::ShardKey;
 use serde::Serialize;
 use shard::PeerId;
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::ShardHistory;
 use storage::content_manager::errors::{StorageError, StorageResult};
 use storage::rbac::Access;
 use storage::types::{ConsensusThreadStatus, StateRole};
@@ -108,7 +108,7 @@ pub struct DistributedReplicaTelemetry {
     /// have the same data up to where it ends on either of them, so they can be synced with
     /// partial snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
-    generations: Option<ShardGenerationsInfo>,
+    generations: Option<ShardHistory>,
 }
 
 #[derive(Serialize, JsonSchema)]

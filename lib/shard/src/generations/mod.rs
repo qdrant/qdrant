@@ -11,7 +11,7 @@
 //!
 //! - A new, empty shard starts with one generation at version 0.
 //! - Any snapshot recovery copies the source's list and adds a new generation, starting at the
-//!   recovered version, see [`ShardGenerations::recovered`] and [`SnapshotGenerations`].
+//!   recovered version, see [`ShardGenerations::recovered`] and [`ShardHistory::restore`].
 //! - Restarts and transfers that apply updates through the shard's own WAL don't change the list.
 //!
 //! So the updates of each generation happen on one replica only.
@@ -28,15 +28,12 @@ use crate::files::generations_path;
 
 #[cfg(feature = "api")]
 mod grpc;
-
-mod info;
-mod snapshot;
+mod history;
 
 #[cfg(test)]
 mod tests;
 
-pub use self::info::ShardGenerationsInfo;
-pub use self::snapshot::SnapshotGenerations;
+pub use self::history::ShardHistory;
 
 /// The most generations a shard keeps. Older ones are dropped.
 ///

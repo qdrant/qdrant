@@ -10,9 +10,7 @@ use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use rstest::rstest;
 use segment::types::{Distance, WithPayloadInterface, WithVector};
 use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
-use shard::generations::{
-    Generation, ShardGenerations, ShardGenerationsInfo, SnapshotGenerations, SyncKind,
-};
+use shard::generations::{Generation, ShardGenerations, ShardHistory, SyncKind};
 use shard::snapshots::snapshot_manifest::max_version;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
@@ -484,7 +482,7 @@ async fn test_snapshot_recovery_adds_generation() {
     assert_eq!(target_manifest.generations(), &source_generations);
 
     // So do cluster info and telemetry, with the version they are judged against
-    let reported = ShardGenerationsInfo {
+    let reported = ShardHistory {
         version: snapshot_generations.version,
         generations: source_generations.clone(),
     };
@@ -731,7 +729,7 @@ async fn take_snapshot(
 }
 
 /// Reads the generations of an unpacked snapshot, before it's restored.
-fn read_snapshot_generations(snapshot_path: &Path) -> SnapshotGenerations {
+fn read_snapshot_generations(snapshot_path: &Path) -> ShardHistory {
     assert!(
         !generations_path(snapshot_path).exists(),
         "a snapshot carries no shard generations file",
@@ -762,7 +760,7 @@ async fn recover(
 }
 
 /// `recovered` is the list of a shard recovered from a snapshot with `snapshot` generations.
-fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &SnapshotGenerations) {
+fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &ShardHistory) {
     let (last, previous) = recovered.as_slice().split_last().unwrap();
     assert_eq!(previous, snapshot.generations.as_slice());
     assert_eq!(last.start, snapshot.version);
@@ -785,9 +783,9 @@ async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
 }
 
 /// Generations of the local shard of `replica_set`, checking that cluster info and telemetry agree.
-async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardGenerationsInfo {
+async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardHistory {
     let info = replica_set
-        .local_generations_info(Duration::from_secs(10))
+        .local_history(Duration::from_secs(10))
         .await
         .unwrap();
 

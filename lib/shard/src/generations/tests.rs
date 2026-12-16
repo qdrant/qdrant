@@ -368,28 +368,27 @@ fn test_json_format() {
 mod snapshot {
     use super::*;
     use crate::files::snapshot_generations_path;
-    use crate::generations::SnapshotGenerations;
 
     #[test]
     fn test_snapshot_generations_are_visible() {
         let generations = list(&[(A, 0), (B, 100)]);
 
-        let snapshot = SnapshotGenerations::new(130, &generations);
+        let snapshot = ShardHistory::new(130, &generations);
         assert_eq!(snapshot.version, 130);
         assert_eq!(snapshot.generations, generations);
 
         // Taken before the shard's first update after its recovery
-        let snapshot = SnapshotGenerations::new(100, &generations);
+        let snapshot = ShardHistory::new(100, &generations);
         assert_eq!(snapshot.generations, list(&[(A, 0)]));
     }
 
     #[test]
     fn test_restore() {
         let dir = tempfile::Builder::new().tempdir().unwrap();
-        let snapshot = SnapshotGenerations::new(130, &list(&[(A, 0), (B, 100)]));
+        let snapshot = ShardHistory::new(130, &list(&[(A, 0), (B, 100)]));
         common::fs::atomic_save_json(&snapshot_generations_path(dir.path()), &snapshot).unwrap();
 
-        SnapshotGenerations::restore(dir.path()).unwrap();
+        ShardHistory::restore(dir.path()).unwrap();
 
         assert!(!snapshot_generations_path(dir.path()).exists());
         let restored: ShardGenerations =
@@ -406,13 +405,13 @@ mod snapshot {
         list(&[(A, 0)]).save(dir.path()).unwrap();
 
         // Without snapshot generations, from an older version
-        SnapshotGenerations::restore(dir.path()).unwrap();
+        ShardHistory::restore(dir.path()).unwrap();
         assert!(!generations_path(dir.path()).exists());
 
         // With snapshot generations that can't be read
         list(&[(A, 0)]).save(dir.path()).unwrap();
         fs::write(snapshot_generations_path(dir.path()), "not json").unwrap();
-        SnapshotGenerations::restore(dir.path()).unwrap();
+        ShardHistory::restore(dir.path()).unwrap();
         assert!(!generations_path(dir.path()).exists());
         assert!(!snapshot_generations_path(dir.path()).exists());
     }
@@ -422,13 +421,13 @@ mod snapshot {
     #[test]
     fn test_restore_drops_generations_after_version() {
         let dir = tempfile::Builder::new().tempdir().unwrap();
-        let snapshot = SnapshotGenerations {
+        let snapshot = ShardHistory {
             version: 100,
             generations: list(&[(A, 0), (B, 120), (C, 150)]),
         };
         common::fs::atomic_save_json(&snapshot_generations_path(dir.path()), &snapshot).unwrap();
 
-        SnapshotGenerations::restore(dir.path()).unwrap();
+        ShardHistory::restore(dir.path()).unwrap();
 
         assert!(!snapshot_generations_path(dir.path()).exists());
         let restored: ShardGenerations =
@@ -470,24 +469,24 @@ fn test_parse_rejects_decreasing_starts() {
 }
 
 #[test]
-fn test_info_drops_empty_generation() {
+fn test_history_drops_empty_generation() {
     let generations = list(&[(A, 0), (R, 100)]);
 
     // The shard hasn't applied an update since its recovery at 100
-    let info = ShardGenerationsInfo::new(100, &generations);
-    assert_eq!(info.version, 100);
-    assert_eq!(info.generations, list(&[(A, 0)]));
+    let history = ShardHistory::new(100, &generations);
+    assert_eq!(history.version, 100);
+    assert_eq!(history.generations, list(&[(A, 0)]));
 
-    let info = ShardGenerationsInfo::new(120, &generations);
-    assert_eq!(info.version, 120);
-    assert_eq!(info.generations, generations);
+    let history = ShardHistory::new(120, &generations);
+    assert_eq!(history.version, 120);
+    assert_eq!(history.generations, generations);
 }
 
 #[test]
-fn test_info_json_format() {
-    let info = ShardGenerationsInfo::new(120, &list(&[(A, 0), (B, 100)]));
+fn test_history_json_format() {
+    let history = ShardHistory::new(120, &list(&[(A, 0), (B, 100)]));
     assert_eq!(
-        serde_json::to_value(&info).unwrap(),
+        serde_json::to_value(&history).unwrap(),
         json!({
             "version": 120,
             "generations": [
@@ -506,12 +505,12 @@ mod grpc {
 
     #[test]
     fn test_roundtrip() {
-        for info in [
-            ShardGenerationsInfo::new(0, &list(&[(A, 0)])),
-            ShardGenerationsInfo::new(130, &list(&[(A, 0), (B, 100), (C, 100)])),
+        for history in [
+            ShardHistory::new(0, &list(&[(A, 0)])),
+            ShardHistory::new(130, &list(&[(A, 0), (B, 100), (C, 100)])),
         ] {
-            let grpc_info = grpc::ShardGenerationsInfo::from(info.clone());
-            assert_eq!(ShardGenerationsInfo::try_from(grpc_info).unwrap(), info);
+            let grpc_history = grpc::ShardHistory::from(history.clone());
+            assert_eq!(ShardHistory::try_from(grpc_history).unwrap(), history);
         }
     }
 
@@ -525,11 +524,11 @@ mod grpc {
             // Decreasing starts
             vec![generation(id.clone(), 10), generation(id, 5)],
         ] {
-            let info = grpc::ShardGenerationsInfo {
+            let history = grpc::ShardHistory {
                 version: 10,
                 generations,
             };
-            assert!(ShardGenerationsInfo::try_from(info).is_err());
+            assert!(ShardHistory::try_from(history).is_err());
         }
     }
 
@@ -542,13 +541,13 @@ mod grpc {
                 start: i as SeqNumberType,
             })
             .collect();
-        let info = grpc::ShardGenerationsInfo {
+        let history = grpc::ShardHistory {
             version: 100,
             generations,
         };
 
-        let info = ShardGenerationsInfo::try_from(info).unwrap();
-        assert_eq!(info.generations.as_slice().len(), MAX_GENERATIONS + 1);
-        assert_eq!(info.generations.as_slice()[0], generation(0, 0));
+        let history = ShardHistory::try_from(history).unwrap();
+        assert_eq!(history.generations.as_slice().len(), MAX_GENERATIONS + 1);
+        assert_eq!(history.generations.as_slice()[0], generation(0, 0));
     }
 }

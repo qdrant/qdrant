@@ -13,7 +13,7 @@ use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
 use segment::types::{SegmentConfig, SeqNumberType, SnapshotFormat};
 use shard::files::{APPLIED_SEQ_FILE, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
-use shard::generations::{ShardGenerations, SnapshotGenerations};
+use shard::generations::{ShardGenerations, ShardHistory};
 use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
@@ -62,7 +62,7 @@ impl LocalShard {
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {
         log::info!("Restoring shard snapshot {}", snapshot_path.display());
         SnapshotUtils::restore_unpacked_snapshot(snapshot_path)?;
-        SnapshotGenerations::restore(snapshot_path)?;
+        ShardHistory::restore(snapshot_path)?;
         Ok(())
     }
 
@@ -225,22 +225,19 @@ impl LocalShard {
 
                 // The generations are judged against the snapshotted segments, so that the
                 // recovered shard's new generation starts where its data does
-                let snapshot_generations = SnapshotGenerations::new(snapshot_version, &generations);
+                let snapshot_generations = ShardHistory::new(snapshot_version, &generations);
                 let snapshot_generations_json =
                     serde_json::to_vec(&snapshot_generations).map_err(|err| {
                         CollectionError::service_error(format!(
                             "failed to serialize shard generations into JSON: {err}"
                         ))
                     })?;
-                tar.blocking_append_data(
-                    &snapshot_generations_json,
-                    SnapshotGenerations::file_name(),
-                )
-                .map_err(|err| {
-                    CollectionError::service_error(format!(
-                        "failed to archive shard generations: {err}"
-                    ))
-                })?;
+                tar.blocking_append_data(&snapshot_generations_json, ShardHistory::file_name())
+                    .map_err(|err| {
+                        CollectionError::service_error(format!(
+                            "failed to archive shard generations: {err}"
+                        ))
+                    })?;
 
                 // Staging delay: widen the window between snapshotting the segments and archiving
                 // the clocks for WAL-less snapshots. The WAL lock is not held yet, so concurrent

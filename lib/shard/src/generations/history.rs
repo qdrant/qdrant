@@ -1,39 +1,48 @@
-//! Generations in shard snapshots.
+//! Generations of a shard together with its version, as the shard reports them in cluster info
+//! and telemetry, and stores them in its snapshots.
 //!
-//! A shard snapshot carries the shard's visible generations, together with the version they were
-//! judged against: the highest segment version in the snapshot, before the WAL replays. Full
-//! snapshots have no segment manifests, so the version can't be read back from the segments
-//! without loading them.
-//!
-//! The snapshot keeps them in a file of its own, [`SNAPSHOT_GENERATIONS_FILE`], not in the
-//! shard's [`GENERATIONS_FILE`](crate::files::GENERATIONS_FILE). Recovering the snapshot turns it
-//! into the recovered shard's generations, see [`SnapshotGenerations::restore`].
+//! A shard snapshot stores its history in a file of its own, [`SNAPSHOT_GENERATIONS_FILE`],
+//! not in the shard's [`GENERATIONS_FILE`](crate::files::GENERATIONS_FILE). There, the version
+//! is the highest segment version in the snapshot, before the WAL replays: full snapshots have
+//! no segment manifests, so the version can't be read back from the segments without loading
+//! them. Recovering the snapshot turns this history into the recovered shard's generations,
+//! see [`ShardHistory::restore`].
 
 use std::io;
 use std::path::Path;
 
+use schemars::JsonSchema;
 use segment::types::SeqNumberType;
 use serde::{Deserialize, Serialize};
 
-use super::ShardGenerations;
+use super::{Generation, ShardGenerations};
 use crate::files::{SNAPSHOT_GENERATIONS_FILE, generations_path, snapshot_generations_path};
 
-/// Generations stored in a shard snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct SnapshotGenerations {
-    /// Highest segment version in the snapshot, before the WAL replays
+/// Generations of a shard, with the version they were judged against. Both are needed to tell how
+/// much history two replicas share.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct ShardHistory {
+    /// Highest segment version of the shard
     pub version: SeqNumberType,
-    /// Visible generations of the snapshotted shard, judged against `version`
+    /// Generations of the shard, oldest first, without an empty last generation. Each covers the
+    /// versions above its start, up to the start of the next one, or up to `version` for the last.
+    #[schemars(with = "Vec<Generation>")]
     pub generations: ShardGenerations,
 }
 
-impl SnapshotGenerations {
-    /// Generations of a snapshot at `version` of a shard with `generations`.
+impl ShardHistory {
+    /// History of a shard at `version` with `generations`, without the generations that start at
+    /// or after `version`, see [`ShardGenerations::visible`].
     pub fn new(version: SeqNumberType, generations: &ShardGenerations) -> Self {
         Self {
             version,
             generations: generations.visible(version),
         }
+    }
+
+    /// Path of the file in the snapshot
+    pub fn file_name() -> &'static Path {
+        Path::new(SNAPSHOT_GENERATIONS_FILE)
     }
 
     /// Turns the generations of the shard snapshot unpacked at `snapshot_path` into the
@@ -83,10 +92,5 @@ impl SnapshotGenerations {
     /// Generations of the shard recovered from this snapshot, see [`ShardGenerations::recovered`].
     pub fn recovered(&self) -> ShardGenerations {
         ShardGenerations::recovered(&self.generations, self.version)
-    }
-
-    /// Path of the file in the snapshot
-    pub fn file_name() -> &'static Path {
-        Path::new(SNAPSHOT_GENERATIONS_FILE)
     }
 }

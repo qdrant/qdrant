@@ -316,7 +316,7 @@ mod tests {
 mod internal_conversions {
     use api::grpc::conversions::{convert_shard_key_from_grpc_opt, convert_shard_key_to_grpc};
     use api::grpc::qdrant as grpc;
-    use shard::generations::ShardGenerationsInfo;
+    use shard::generations::ShardHistory;
     use tonic::Status;
 
     use super::*;
@@ -682,7 +682,7 @@ mod internal_conversions {
                     .flatten()
                     .map(|(k, v)| (k, v as u64))
                     .collect(),
-                generations: generations.map(grpc::ShardGenerationsInfo::from),
+                generations: generations.map(grpc::ShardHistory::from),
             }
         }
     }
@@ -837,7 +837,7 @@ mod internal_conversions {
                 // Optional: generations a peer reports but this version doesn't accept are left
                 // out, instead of failing the shard's whole telemetry
                 generations: generations.and_then(|generations| {
-                    ShardGenerationsInfo::try_from(generations)
+                    ShardHistory::try_from(generations)
                         .inspect_err(|err| {
                             log::debug!("Ignoring shard generations reported by a peer: {err}");
                         })

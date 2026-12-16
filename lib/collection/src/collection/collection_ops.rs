@@ -593,7 +593,7 @@ impl Collection {
 
                 let points_count = count_result.map(|x| x.count).unwrap_or(0);
                 let generations = replica_set
-                    .local_generations_info(self.shared_storage_config.search_timeout)
+                    .local_history(self.shared_storage_config.search_timeout)
                     .await;
                 local_shards.push(LocalShardInfo {
                     shard_id,
