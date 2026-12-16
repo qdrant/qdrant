@@ -6,9 +6,9 @@ import pytest
 import requests
 
 from .helpers.collection_setup import basic_collection_setup, drop_collection
-from .helpers.helpers import qdrant_host_headers, request_with_validation
+from .helpers.helpers import qdrant_host_headers, request_with_validation, skip_if_distributed_mode
 from .helpers.settings import QDRANT_HOST
-from .helpers.snapshot import edit_snapshot_file
+from .helpers.snapshot import edit_snapshot_file, rewrite_snapshot
 
 
 @pytest.fixture(autouse=True)
@@ -609,4 +609,52 @@ def test_upload_snapshot_with_invalid_payload_index_schema_is_bad_request(collec
     response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
     assert response.status_code == 400
     assert 'Snapshot payload index schema is invalid' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_with_invalid_shard_config_is_bad_request(collection_name):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = edit_snapshot_file(snapshot, '0/shard_config.json', lambda _: b'{"type": 1}')
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot shard config is invalid' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_without_local_data_in_local_mode_is_bad_request(collection_name):
+    import json
+
+    skip_if_distributed_mode()
+
+    def drop_local_data(raw):
+        state = json.loads(raw)
+        state['is_local'] = False
+        return json.dumps(state).encode()
+
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = edit_snapshot_file(snapshot, '0/replica_state.json', drop_local_data)
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'snapshot has a shard without local data' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_without_segments_is_bad_request(collection_name):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = rewrite_snapshot(snapshot, drop=lambda name: name.startswith('0/segments'))
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot shard has local data, but no segments' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_with_corrupt_segment_hides_path(collection_name):
+    def corrupt_segments(name, data):
+        return b'corrupt' if name.startswith('0/segments/') else data
+
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = rewrite_snapshot(snapshot, edit=corrupt_segments)
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 500
+    assert 'from snapshot, see server logs' in response.text
     assert 'recovery-' not in response.text

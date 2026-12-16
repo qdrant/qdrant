@@ -1,15 +1,17 @@
 use std::collections::HashSet;
+use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
 use common::ambient::AmbientFutureExt;
-use common::fs::{bulk_sync_dir, read_json, sync_parent_dir};
+use common::fs::{bulk_sync_dir, sync_parent_dir};
 use common::storage_version::StorageVersion as _;
 use common::tar_ext::BuilderExt;
 use common::tar_unpack::tar_unpack_file;
 use fs_err::File;
 use segment::types::SnapshotFormat;
 use segment::utils::fs::move_all;
+use serde::de::DeserializeOwned;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
@@ -211,7 +213,10 @@ impl Collection {
             ));
         }
 
-        let config = CollectionConfigInternal::load_from_snapshot(target_dir)?;
+        let config: CollectionConfigInternal = read_snapshot_json(
+            &target_dir.join(COLLECTION_CONFIG_FILE),
+            "collection config",
+        )?;
         config.validate_and_warn();
         let configured_shards = config.params.shard_number.get();
 
@@ -238,7 +243,8 @@ impl Collection {
                 if !mapping_path.exists() {
                     Vec::new()
                 } else {
-                    let shard_key_mapping: ShardKeyMapping = read_json(&mapping_path)?;
+                    let shard_key_mapping: ShardKeyMapping =
+                        read_snapshot_json(&mapping_path, "shard key mapping")?;
                     let shard_ids = shard_key_mapping.shard_ids();
                     for &shard_id in &shard_ids {
                         ensure_snapshot_has_shard(target_dir, shard_id)?;
@@ -269,25 +275,18 @@ impl Collection {
 
         for shard_id in shard_ids_list {
             let shard_path = shard_path(target_dir, shard_id);
-            let shard_config_opt = ShardConfig::load(&shard_path)?;
-            if let Some(shard_config) = shard_config_opt {
-                match shard_config.r#type {
-                    shard_config::ShardType::Local => LocalShard::restore_snapshot(&shard_path)?,
-                    shard_config::ShardType::Remote { .. } => {
-                        RemoteShard::restore_snapshot(&shard_path)
-                    }
-                    shard_config::ShardType::Temporary => {}
-                    shard_config::ShardType::ReplicaSet => ShardReplicaSet::restore_snapshot(
-                        &shard_path,
-                        this_peer_id,
-                        is_distributed,
-                    )?,
+            // Exists, see `ensure_snapshot_has_shard`
+            let shard_config: ShardConfig =
+                read_snapshot_json(&ShardConfig::get_config_path(&shard_path), "shard config")?;
+            match shard_config.r#type {
+                shard_config::ShardType::Local => LocalShard::restore_snapshot(&shard_path)?,
+                shard_config::ShardType::Remote { .. } => {
+                    RemoteShard::restore_snapshot(&shard_path)
                 }
-            } else {
-                return Err(CollectionError::service_error(format!(
-                    "Can't read shard config at {}",
-                    shard_path.display()
-                )));
+                shard_config::ShardType::Temporary => {}
+                shard_config::ShardType::ReplicaSet => {
+                    ShardReplicaSet::restore_snapshot(&shard_path, this_peer_id, is_distributed)?
+                }
             }
         }
 
@@ -582,4 +581,20 @@ fn ensure_snapshot_has_shard(target_dir: &Path, shard_id: ShardId) -> Collection
             "Snapshot archive does not contain shard {shard_id}",
         )))
     }
+}
+
+/// Read a JSON file of an unpacked snapshot: a malformed file is bad input.
+///
+/// Errors don't include the path: it's a server-side temporary directory, and they end up in the
+/// API response.
+fn read_snapshot_json<T: DeserializeOwned>(path: &Path, name: &str) -> CollectionResult<T> {
+    let file = File::open(path).map_err(|err| {
+        CollectionError::service_error(format!("Failed to open snapshot {name}: {}", err.kind()))
+    })?;
+    serde_json::from_reader(BufReader::new(file)).map_err(|err| match err.io_error_kind() {
+        Some(kind) => {
+            CollectionError::service_error(format!("Failed to read snapshot {name}: {kind}"))
+        }
+        None => CollectionError::bad_input(format!("Snapshot {name} is invalid: {err}")),
+    })
 }

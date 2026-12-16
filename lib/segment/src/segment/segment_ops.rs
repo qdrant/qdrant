@@ -750,9 +750,25 @@ impl Segment {
     /// - `segment.restore_snapshot("foo/bar/segment-id")`      (directory)
     pub fn restore_snapshot_in_place(snapshot_path: &Path) -> OperationResult<()> {
         restore_snapshot_in_place(snapshot_path).map_err(|err| {
-            OperationError::service_error(format!(
-                "Failed to restore snapshot from {snapshot_path:?}: {err}",
-            ))
+            // The details of other errors can hold the path, keep them in the log. The path is a
+            // server-side temporary directory and errors end up in the API response.
+            let segment = snapshot_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            if let OperationError::ValidationError { description } = err {
+                OperationError::validation_error(format!(
+                    "Invalid segment {segment} in snapshot: {description}",
+                ))
+            } else {
+                log::error!(
+                    "Failed to restore segment snapshot from {}: {err}",
+                    snapshot_path.display(),
+                );
+                OperationError::service_error(format!(
+                    "Failed to restore segment {segment} from snapshot, see server logs",
+                ))
+            }
         })
     }
 

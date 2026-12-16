@@ -84,10 +84,9 @@ pub async fn check_shard_path(
     if shard_config_opt.is_some() {
         Ok(path)
     } else {
+        // No path: it can be a server-side temporary directory, and end up in the API response
         Err(CollectionError::service_error(format!(
-            "No shard found: {shard_id} at {collection_path}",
-            shard_id = shard_id,
-            collection_path = collection_path.display()
+            "No shard found: {shard_id}"
         )))
     }
 }

@@ -160,7 +160,8 @@ impl ShardReplicaSet {
         this_peer_id: PeerId,
         is_distributed: bool,
     ) -> CollectionResult<()> {
-        // A snapshot is untrusted, a malformed replica state is bad input
+        // A snapshot is untrusted, a malformed replica state is bad input. Don't put the
+        // server-side temporary path from IO errors into the API response.
         let replica_state: SaveOnDisk<ReplicaSetState> = SaveOnDisk::load_or_init_default(
             snapshot_path.join(REPLICA_STATE_FILE),
         )
@@ -170,17 +171,18 @@ impl ShardReplicaSet {
             }
             save_on_disk::Error::AtomicWrite(_)
             | save_on_disk::Error::IoError(_)
-            | save_on_disk::Error::FromClosure(_) => CollectionError::from(err),
+            | save_on_disk::Error::FromClosure(_) => {
+                CollectionError::service_error("Failed to load snapshot replica state")
+            }
         })?;
 
         // If this shard have local data
         let is_snapshot_local = replica_state.read().is_local;
 
         if !is_distributed && !is_snapshot_local {
-            return Err(CollectionError::service_error(format!(
-                "Can't restore snapshot in local mode with missing data at shard: {}",
-                snapshot_path.display()
-            )));
+            return Err(CollectionError::bad_input(
+                "Can't restore snapshot in local mode: snapshot has a shard without local data",
+            ));
         }
 
         replica_state.write(|state| {

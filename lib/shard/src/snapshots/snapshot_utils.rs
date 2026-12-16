@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use common::tar_unpack::tar_unpack_file;
 use fs_err as fs;
-use segment::common::operation_error::OperationResult;
+use segment::common::operation_error::{OperationError, OperationResult};
 use segment::segment::Segment;
 
 use crate::files::{
@@ -40,8 +40,16 @@ impl SnapshotUtils {
     ///
     /// `snapshot_path` - path to the directory, where snapshot was unpacked to.
     pub fn restore_unpacked_snapshot(snapshot_path: &Path) -> OperationResult<()> {
+        // Error without the path: it's a server-side temporary directory
+        let segments_path = segments_path(snapshot_path);
+        if !segments_path.is_dir() {
+            return Err(OperationError::validation_error(
+                "Snapshot shard has local data, but no segments",
+            ));
+        }
+
         // Read dir first as the directory contents would change during restore
-        let entries = fs::read_dir(segments_path(snapshot_path))?.collect::<Result<Vec<_>, _>>()?;
+        let entries = fs::read_dir(segments_path)?.collect::<Result<Vec<_>, _>>()?;
 
         // Filter out hidden entries. The segment manifest (`segments_manifest.json`) lives next to
         // the `segments/` directory rather than inside it, so it is not encountered here; it is
