@@ -143,6 +143,48 @@ fn transfer_start_replay_rejects_completed() {
     assert_eq!(machine.state(), &state);
 }
 
+// Replay safety of a transfer start whose destination already is in a transfer state: 43 set ManualRecovery (as a
+// collection snapshot recovery does on its peer), then a stream-records start from 42 to 43; and 43 set Partial,
+// then a snapshot start. After a crash past `RegisterTransfer`, the replay finds the name registered and the
+// destination in a transfer state. It must not be rejected before the destination reaches the transfer's state.
+#[test]
+fn start_to_destination_in_transfer_state_is_replay_safe() {
+    for (before, method) in [
+        (ReplicaState::ManualRecovery, ShardTransferMethod::StreamRecords),
+        (ReplicaState::Partial, ShardTransferMethod::Snapshot),
+    ] {
+        let mut setup = state_machine(transfer_state());
+        setup
+            .apply(&set_replica_state_op(0, OTHER_PEER_ID, before, None))
+            .expect("destination state");
+        let state = setup.state().clone();
+        let operation = collection_meta_op(CollectionMetaOperations::TransferShard(
+            COLLECTION.into(),
+            ShardTransferOperations::Start(shard_transfer(PEER_ID, OTHER_PEER_ID, true, method)),
+        ));
+        let mut uncrashed = state_machine(state.clone());
+        let Ok(Plan { actions, .. }) = uncrashed.apply(&operation) else {
+            continue;
+        };
+        let goal = uncrashed.state().clone();
+        for crash_after in 0..=actions.len() {
+            let mut crashed = state.clone();
+            for action in &actions[..crash_after] {
+                crashed.apply_action(action);
+            }
+            let reached_goal = crashed == goal;
+            let replay = state_machine(crashed).apply(&operation);
+            assert!(
+                replay.is_ok() || reached_goal,
+                "{before:?}/{method:?}: replay after {crash_after} of {} actions rejected before \
+                 reaching the goal: {:?}",
+                actions.len(),
+                replay.err(),
+            );
+        }
+    }
+}
+
 #[test]
 fn transfer_start_applies_optimizer_override_to_default_method() {
     let mut state = auto_resharding_state(1);

@@ -2148,12 +2148,27 @@ fn validate_transfer(
         .and_then(|shard_id| state.shards.get(&shard_id))
         .map(|shard| &shard.replicas);
 
-    if transfer_by_key(state, transfer.key()).is_some() {
+    if let Some(registered) = transfer_by_key(state, transfer.key()) {
         let destination_replicas = destination_replicas.unwrap_or(source_replicas);
 
-        if let Some(replica_state) = destination_replicas.get(&transfer.to)
-            && replica_state.is_partial_or_recovery()
-        {
+        let same_record = registered.sync == transfer.sync
+            && registered.filter == transfer.filter
+            && (registered.method.is_none()
+                || transfer.method.is_none()
+                || registered.method == transfer.method);
+
+        let destination_is_in_transfer_state = same_record
+            && match transfer.method.or(registered.method) {
+                Some(method) => {
+                    let initial_state = initial_replica_state_for_transfer(state, method)?;
+                    destination_replicas.get(&transfer.to) == Some(&initial_state)
+                }
+                None => destination_replicas
+                    .get(&transfer.to)
+                    .is_some_and(|replica_state| replica_state.is_partial_or_recovery()),
+            };
+
+        if !same_record || destination_is_in_transfer_state {
             return Err(StorageError::bad_request(format!(
                 "Shard {} is already involved in transfer {} -> {}",
                 transfer.shard_id, transfer.from, transfer.to,
