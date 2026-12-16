@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,10 @@ use crate::common::operation_error::OperationResult;
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
+};
+use crate::index::query_optimization::rescore_formula::FormulaScorer;
+use crate::index::query_optimization::rescore_formula::parsed_formula::{
+    ParsedExpression, VariableId,
 };
 use crate::json_path::JsonPath;
 use crate::types::{FieldCondition, FloatPayloadType, Memory, Range, RangeInterface};
@@ -430,6 +435,60 @@ fn test_on_disk_numeric_index_reports_unreadable_values() {
     // The failure was transient: nothing was cached as "no values".
     fail_reads.store(false, Ordering::Relaxed);
     check_healthy();
+}
+
+/// A formula reading a variable from a cold numeric index must fail when the
+/// read fails: neither score the point with the variable's default, nor
+/// report the value as missing.
+#[rstest]
+#[case::without_default(None)]
+#[case::with_default(Some(-1.0))]
+fn test_formula_reports_unreadable_numeric_values(#[case] default: Option<f64>) {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::Mmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let deleted = empty_deleted();
+    let index = ReadOnlyNumericIndex::<
+        FloatPayloadType,
+        FloatPayloadType,
+        BlobFile<FlakyLocalSource>,
+    >::open_immutable(&fs, temp_dir.path(), Memory::Cold, &deleted)
+    .unwrap()
+    .unwrap();
+
+    let path = JsonPath::new("value");
+    let defaults = default
+        .map(|default| (VariableId::Payload(path.clone()), Value::from(default)))
+        .into_iter()
+        .collect();
+    let scorer = FormulaScorer::new(
+        ParsedExpression::new_payload_id(path.clone()),
+        &[],
+        HashMap::from([(path, index.value_retriever())]),
+        Vec::new(),
+        defaults,
+    );
+
+    assert_eq!(scorer.score(3).unwrap(), 3.0);
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(scorer.score(3), "formula score");
+
+    // The failure was transient: nothing was cached as "no values".
+    fail_reads.store(false, Ordering::Relaxed);
+    assert_eq!(scorer.score(3).unwrap(), 3.0);
 }
 
 #[rstest]
