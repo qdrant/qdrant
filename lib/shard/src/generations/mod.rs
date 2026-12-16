@@ -200,6 +200,7 @@ impl ShardGenerations {
     /// Matching one generation is enough: an id is created at one recovery, and the list before
     /// it is copied together with it. So it also works when old generations were dropped from one
     /// of the lists.
+    #[must_use]
     pub fn fork_point(
         reader: &Self,
         reader_version: SeqNumberType,
@@ -230,6 +231,7 @@ impl ShardGenerations {
     }
 
     /// How a reader at `reader_version` syncs from a source at `source_version`.
+    #[must_use]
     pub fn sync_kind(
         reader: &Self,
         reader_version: SeqNumberType,
