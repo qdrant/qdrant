@@ -11,7 +11,7 @@ use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Random, Sequential};
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
 use crate::universal_io::simple_disk_cache::{
-    DiskCache, DiskCacheRemote, block_aligned_fetch, to_block_range,
+    BLOCK_SIZE, DiskCache, DiskCacheRemote, block_aligned_fetch, to_block_range,
 };
 use crate::universal_io::{ReadPipeline, UioResult, UniversalIoError, UniversalRead, UserData};
 
@@ -136,6 +136,18 @@ where
             is_sequential: P::IS_SEQUENTIAL,
         });
     }
+
+    // Only from the first to the last missing block:
+    // a read reaching into a cached neighbor block doesn't fetch it again.
+    let Some(missing) = local.missing_span(blocks_range) else {
+        return Ok(Source::Local {
+            range,
+            is_sequential: P::IS_SEQUENTIAL,
+        });
+    };
+    let block_bytes = |block: u32| u64::from(block) * BLOCK_SIZE as u64;
+    let range =
+        range.start.max(block_bytes(missing.start))..range.end.min(block_bytes(missing.end));
 
     // BLOCK_SIZE aligned, clamped to EOF. `range` is non-empty here, so the
     // block range is non-empty and `block_aligned_fetch` yields `Some`.
