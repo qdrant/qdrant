@@ -279,20 +279,61 @@ fn test_load_or_create_at() {
     assert_eq!(loaded, recovered);
 }
 
+/// A shard created before generations existed: its history is unknown
+#[test]
+fn test_load_or_create_at_replaces_empty() {
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+    fs::write(generations_path(dir.path()), "[]").unwrap();
+
+    let generations = ShardGenerations::load_or_create_at(dir.path(), 7);
+    assert_eq!(generations.as_slice().len(), 1);
+    assert_eq!(generations.as_slice()[0].start, 7);
+
+    let loaded = ShardGenerations::load_or_create_at(dir.path(), 8);
+    assert_eq!(loaded, generations);
+}
+
+/// A shard whose list is lost: its new history starts at 0
 #[test]
 fn test_load_or_create_at_replaces_unreadable() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
 
-    for content in ["not json", "[]"] {
+    // Not JSON, and a list a shard can't have
+    let decreasing = json!([
+        { "id": Uuid::from_u128(A), "start": 10 },
+        { "id": Uuid::from_u128(B), "start": 5 },
+    ])
+    .to_string();
+
+    for content in ["not json", decreasing.as_str()] {
         fs::write(generations_path(dir.path()), content).unwrap();
 
         let generations = ShardGenerations::load_or_create_at(dir.path(), 7);
-        assert_eq!(generations.as_slice().len(), 1);
-        assert_eq!(generations.as_slice()[0].start, 7);
+        assert_eq!(generations.as_slice().len(), 1, "{content}");
+        assert_eq!(generations.as_slice()[0].start, 0, "{content}");
 
         let loaded = ShardGenerations::load_or_create_at(dir.path(), 8);
-        assert_eq!(loaded, generations);
+        assert_eq!(loaded, generations, "{content}");
     }
+}
+
+/// A reader whose list was lost shares no history with any source, so it syncs in full. A reader
+/// created before generations existed keeps its manifest, see `for_partial_snapshot`.
+#[test]
+fn test_load_or_create_at_sync_kind() {
+    let source = list(&[(A, 0), (B, 100)]);
+
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+    fs::write(generations_path(dir.path()), "not json").unwrap();
+    let lost = ShardGenerations::load_or_create_at(dir.path(), 120);
+    assert_eq!(
+        ShardGenerations::sync_kind(&lost.visible(120), 120, &source, 130),
+        SyncKind::Full,
+    );
+
+    let dir = tempfile::Builder::new().tempdir().unwrap();
+    let unknown = ShardGenerations::load_or_create_at(dir.path(), 120);
+    assert!(unknown.visible(120).is_empty());
 }
 
 /// A shard whose list can't be saved still loads
