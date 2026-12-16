@@ -593,13 +593,13 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         Ok(Some(Box::new(move |point_id| {
             let mut values = MultiValue::new();
             for element in map.point_elements(point_id) {
-                for value in inner(element) {
+                for value in inner(element)? {
                     if !dedup || !values.contains(&value) {
                         values.push(value);
                     }
                 }
             }
-            values
+            Ok(values)
         })))
     }
 

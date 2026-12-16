@@ -48,7 +48,8 @@ fn payload_variable_retriever<'a, P: PayloadStorageRead + 'a>(
     json_path: JsonPath,
 ) -> VariableRetrieverFn<'a> {
     let retriever_fn = move |point_id: PointOffsetType| {
-        payload_provider.with_payload(point_id, |payload| {
+        // `with_payload` panics on a read error rather than returning it.
+        let values = payload_provider.with_payload(point_id, |payload| {
             let values = payload.get_value_cloned(&json_path);
 
             if json_path.has_wildcard_suffix() {
@@ -68,7 +69,8 @@ fn payload_variable_retriever<'a, P: PayloadStorageRead + 'a>(
                 }
             }
             multi_value
-        })
+        });
+        Ok(values)
     };
     Box::new(retriever_fn)
 }
@@ -161,7 +163,7 @@ mod tests {
         )
         .unwrap();
         for id in 0..=3 {
-            let value = retriever(id);
+            let value = retriever(id).unwrap();
             match id {
                 0 => assert_eq!(value, [json!(42)].into()),
                 1 => assert_eq!(value, MultiValue::<Value>::new()),
@@ -179,7 +181,7 @@ mod tests {
         )
         .unwrap();
         for id in 0..=3 {
-            let value = retriever(id);
+            let value = retriever(id).unwrap();
             match id {
                 0 => assert_eq!(value, MultiValue::<Value>::new()),
                 1 => assert_eq!(value, [json!({ "lat": 10.0, "lon": 20.0 })].into()),
@@ -251,7 +253,7 @@ mod tests {
         )
         .unwrap();
         for id in 0..=2 {
-            let value = retriever(id);
+            let value = retriever(id).unwrap();
             match id {
                 0 => assert_eq!(value, [json!(42)].into()),
                 1 => assert_eq!(value, MultiValue::<Value>::new()),
@@ -268,7 +270,7 @@ mod tests {
         )
         .unwrap();
         for id in 0..=2 {
-            let value = retriever(id);
+            let value = retriever(id).unwrap();
             match id {
                 0 => assert_eq!(value, MultiValue::<Value>::new()),
                 1 => assert_eq!(value, [json!({ "lat": 10.0, "lon": 20.0 })].into()),
@@ -285,7 +287,7 @@ mod tests {
         )
         .unwrap();
         for id in 0..=2 {
-            let value = retriever(id);
+            let value = retriever(id).unwrap();
             match id {
                 0 => assert_eq!(value, [json!("2023-01-01T00:00:00Z")].into()),
                 1 => assert_eq!(

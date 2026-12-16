@@ -337,17 +337,20 @@ impl FormulaScorer<'_> {
         }
     }
 
-    fn get_payload_value(&self, json_path: &JsonPath, point_id: PointOffsetType) -> Option<Value> {
-        self.payload_retrievers
-            .get(json_path)
-            .and_then(|retriever| {
-                let mut multi_value = retriever(point_id);
-                match multi_value.len() {
-                    0 => None,
-                    1 => Some(multi_value.pop().unwrap()),
-                    _ => Some(Value::Array(multi_value.into_iter().collect())),
-                }
-            })
+    fn get_payload_value(
+        &self,
+        json_path: &JsonPath,
+        point_id: PointOffsetType,
+    ) -> OperationResult<Option<Value>> {
+        let Some(retriever) = self.payload_retrievers.get(json_path) else {
+            return Ok(None);
+        };
+        let mut multi_value = retriever(point_id)?;
+        Ok(match multi_value.len() {
+            0 => None,
+            1 => multi_value.pop(),
+            _ => Some(Value::Array(multi_value.into_iter().collect())),
+        })
     }
 
     /// Tries to get a value from payload or from the defaults. Then tries to convert it to the desired type.
@@ -363,7 +366,7 @@ impl FormulaScorer<'_> {
         T: FriendlyName,
     {
         let value = self
-            .get_payload_value(json_path, point_id)
+            .get_payload_value(json_path, point_id)?
             .or_else(|| {
                 self.defaults
                     .get(&VariableId::Payload(json_path.clone()))
@@ -446,43 +449,45 @@ mod tests {
             let mut payload_retrievers: HashMap<JsonPath, VariableRetrieverFn> = HashMap::new();
             payload_retrievers.insert(
                 JsonPath::new(FIELD_NAME),
-                Box::new(|_| smallvec![json!(85.0)]),
+                Box::new(|_| Ok(smallvec![json!(85.0)])),
             );
             payload_retrievers.insert(
                 JsonPath::new(ARRAY_OF_ONE_FIELD_NAME),
-                Box::new(|_| smallvec![json!(1.2)]),
+                Box::new(|_| Ok(smallvec![json!(1.2)])),
             );
             payload_retrievers.insert(
                 JsonPath::new(ARRAY_FIELD_NAME),
-                Box::new(|_| smallvec![json!(1.2), json!(2.3)]),
+                Box::new(|_| Ok(smallvec![json!(1.2), json!(2.3)])),
             );
             payload_retrievers.insert(
                 JsonPath::new(GEO_FIELD_NAME),
                 Box::new(|_| {
-                    smallvec![json!({"lat": 25.628482424190565, "lon": -100.23881855976})]
+                    Ok(smallvec![
+                        json!({"lat": 25.628482424190565, "lon": -100.23881855976})
+                    ])
                 }),
             );
             payload_retrievers.insert(
                 JsonPath::new(GEO_POINTS_FIELD_NAME),
                 Box::new(|_| {
-                    smallvec![
+                    Ok(smallvec![
                         json!({"lat": 52.52, "lon": 13.40}),
                         json!({"lat": 50.73, "lon": 7.10}),
-                    ]
+                    ])
                 }),
             );
             // A `[lon, lat]` payload reaches the scorer flattened into two numbers
             payload_retrievers.insert(
                 JsonPath::new(GEO_LON_LAT_FIELD_NAME),
-                Box::new(|_| smallvec![json!(6.96), json!(50.94)]),
+                Box::new(|_| Ok(smallvec![json!(6.96), json!(50.94)])),
             );
             payload_retrievers.insert(
                 JsonPath::new(GEO_LON_LAT_POINTS_FIELD_NAME),
-                Box::new(|_| smallvec![json!([13.40, 52.52]), json!([7.10, 50.73])]),
+                Box::new(|_| Ok(smallvec![json!([13.40, 52.52]), json!([7.10, 50.73])])),
             );
             payload_retrievers.insert(
                 JsonPath::new(GEO_POINTS_WITH_NUMBER_FIELD_NAME),
-                Box::new(|_| smallvec![json!({"lat": 52.52, "lon": 13.40}), json!(1.2)]),
+                Box::new(|_| Ok(smallvec![json!({"lat": 52.52, "lon": 13.40}), json!(1.2)])),
             );
 
             let condition_checkers = vec![

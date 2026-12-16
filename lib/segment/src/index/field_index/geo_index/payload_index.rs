@@ -65,17 +65,15 @@ impl ValueIndexer for GeoIndex {
 
 impl GeoIndex {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            // A failed read yields no values: `VariableRetrieverFn`, shared by
-            // every index type, has no way to report it.
-            GeoIndexRead::get_values(self, point_id)
-                .ok()
-                .flatten()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| serde_json::to_value(v).ok())
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(GeoIndexRead::get_values(self, point_id)?
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| serde_json::to_value(v).ok())
+                    .collect())
+            },
+        )
     }
 }
 
