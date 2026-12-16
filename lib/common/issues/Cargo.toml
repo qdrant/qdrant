@@ -20,4 +20,6 @@ http-serde = "2.1.1"
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
 serial_test = { version = "4.0.1", default-features = false }

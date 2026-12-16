@@ -15,6 +15,9 @@ gpu = [
     "dep:ash",
     "dep:gpu-allocator",
     "dep:shaderc",
+    "dep:log",
+    "dep:parking_lot",
+    "dep:zerocopy",
 ]
 testing = []
 
@@ -22,7 +25,6 @@ testing = []
 ash = { version = "0.38.0", optional = true, default-features = false, features = ["loaded", "debug"] }
 gpu-allocator = { version = "0.28.0", optional = true, default-features = false, features = ["std", "vulkan"] }
 shaderc = { version = "0.10.1", optional = true, features = ["build-from-source"]}
-zerocopy = { workspace = true }
-
-log = { workspace = true }
-parking_lot = { workspace = true }
+zerocopy = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
