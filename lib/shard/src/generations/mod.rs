@@ -101,18 +101,20 @@ impl ShardGenerations {
 
             Ok(None) => {
                 log::warn!(
-                    "Starting a new shard generation at version {version}, history unknown: {} \
-                     does not exist or has no generations",
+                    "Starting a new shard generation at version {version}, history unknown: \
+                    {} does not exist or has no generations",
                     path.display(),
                 );
+
                 version
             }
 
             Err(err) => {
                 log::warn!(
-                    "Starting a new shard generation at version 0, the next partial snapshot sync \
-                     copies the whole shard: {err}",
+                    "Starting a new shard generation at version 0, \
+                     the next partial snapshot sync copies the whole shard: {err}",
                 );
+
                 0
             }
         };

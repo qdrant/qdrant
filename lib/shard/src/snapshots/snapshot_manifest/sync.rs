@@ -1,5 +1,7 @@
 //! Preparing a reader's manifest for a partial snapshot, from the generations of both sides.
 
+use std::collections::HashMap;
+
 use segment::types::SeqNumberType;
 
 use super::SnapshotManifest;
@@ -40,17 +42,7 @@ impl SnapshotManifest {
         let manifest = match sync_kind {
             SyncKind::Forward { fork_point: _ } => self,
             SyncKind::Rewind { fork_point } => self.without_files_above(fork_point),
-            SyncKind::Full => {
-                let Self {
-                    generations,
-                    segments: _,
-                } = self;
-
-                Self {
-                    generations,
-                    segments: Default::default(),
-                }
-            }
+            SyncKind::Full => self.without_any_files(),
         };
 
         (Some(sync_kind), manifest)
@@ -62,11 +54,22 @@ impl SnapshotManifest {
     fn without_files_above(mut self, version: SeqNumberType) -> Self {
         for segment in self.segments.values_mut() {
             let segment_version = segment.segment_version;
+
             segment.file_versions.retain(|_, file_version| {
                 file_version.or_segment_version(segment_version) <= version
             });
         }
 
         self
+    }
+
+    /// The manifest without any segments, so the source sends all of its files.
+    fn without_any_files(self) -> Self {
+        let Self {
+            generations,
+            segments: _,
+        } = self;
+
+        Self::new(generations, HashMap::new())
     }
 }

@@ -87,10 +87,7 @@ pub async fn stream_shard_snapshot(
         // exactly the same, but resulting partial snapshot will still be "empty", but:
         // - it should *not* happen in practice currently
         // - we intentionally use exact equality as the most "conservative" comparison, just in case
-        //
-        // Equal versions only mean equal files as far as both shards share a history, so the
-        // reader's manifest is compared as the snapshot will compare it.
-        let (sync_kind, old_manifest) = old_manifest
+        let (sync_kind, filtered_manifest) = old_manifest
             .clone()
             .for_partial_snapshot(&current_manifest.history());
 
@@ -104,7 +101,7 @@ pub async fn stream_shard_snapshot(
             Some(SyncKind::Rewind { fork_point: _ } | SyncKind::Full) => false,
         };
 
-        if may_be_up_to_date && old_manifest.same_segments(&current_manifest) {
+        if may_be_up_to_date && filtered_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
     }
