@@ -59,15 +59,14 @@ fn test_filtering_context_consistency() {
 
     let mut payload_storage = InMemoryPayloadStorage::default();
 
-    let mut points = HashMap::new();
+    let payloads = nested_payloads();
 
     let _scope = ambient::test_guard();
     let is_stopped = AtomicBool::new(false);
 
-    for (idx, payload) in nested_payloads().into_iter().enumerate() {
-        points.insert(idx, payload.clone());
+    for (idx, payload) in payloads.iter().enumerate() {
         payload_storage
-            .set(idx as PointOffsetType, &payload)
+            .set(idx as PointOffsetType, payload)
             .unwrap();
     }
 
@@ -103,6 +102,33 @@ fn test_filtering_context_consistency() {
         .set_indexed(&JsonPath::new("arr1[].text"), PayloadSchemaType::Text)
         .unwrap();
 
+    // Evaluate each filter directly on the original payloads so a bug shared by
+    // query_points and filter_context cannot make the test pass.
+    let check_filter = |filter: &Filter, matches: fn(&Payload) -> bool| {
+        index.with_view(|v| {
+            let context = v.filter_context(filter).unwrap();
+            let mut expected = Vec::new();
+            for (idx, payload) in payloads.iter().enumerate() {
+                let id = idx as PointOffsetType;
+                let matched = matches(payload);
+                assert_eq!(
+                    context.check(id).unwrap(),
+                    matched,
+                    "point {id}, {filter:?}"
+                );
+                if matched {
+                    expected.push(id);
+                }
+            }
+            assert!(!expected.is_empty());
+            assert_eq!(
+                v.query_points(filter, &is_stopped).unwrap(),
+                expected,
+                "{filter:?}"
+            );
+        });
+    };
+
     {
         let nested_condition_0 = Condition::new_nested(
             JsonPath::new("arr1"),
@@ -122,25 +148,13 @@ fn test_filtering_context_consistency() {
         );
 
         let nested_filter_0 = Filter::new_must(nested_condition_0);
-        let (res0, check_res0) = index.with_view(|v| {
-            let res0 = v.query_points(&nested_filter_0, &is_stopped).unwrap();
-            let filter_context = v.filter_context(&nested_filter_0).unwrap();
-            let check_res0: Vec<_> = (0..NUM_POINTS as PointOffsetType)
-                .filter(|point_id| filter_context.check(*point_id as PointOffsetType).unwrap())
-                .collect();
-            (res0, check_res0)
+        check_filter(&nested_filter_0, |payload| {
+            payload.0["arr1"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["a"] == 1 && item["c"] == 1 && item["d"].as_i64().unwrap() > 1)
         });
-
-        assert_eq!(res0, check_res0);
-        assert!(!res0.is_empty());
-
-        // i % 2 + 1 == 1
-        // i % 3 == 2
-
-        // result = 2, 8, 14, ...
-        assert!(res0.contains(&2));
-        assert!(res0.contains(&8));
-        assert!(res0.contains(&14));
     }
 
     {
@@ -161,19 +175,13 @@ fn test_filtering_context_consistency() {
 
         let nested_filter_1 = Filter::new_must(nested_condition_1);
 
-        let (res1, check_res1) = index.with_view(|v| {
-            let res1 = v.query_points(&nested_filter_1, &is_stopped).unwrap();
-            let filter_context = v.filter_context(&nested_filter_1).unwrap();
-            let check_res1: Vec<_> = (0..NUM_POINTS as PointOffsetType)
-                .filter(|point_id| filter_context.check(*point_id as PointOffsetType).unwrap())
-                .collect();
-            (res1, check_res1)
+        check_filter(&nested_filter_1, |payload| {
+            payload.0["arr1"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["a"] == 1 && item["c"] == 1 && item["d"] == 0)
         });
-
-        assert_eq!(res1, check_res1);
-
-        assert!(!res1.is_empty());
-        assert!(res1.contains(&6));
     }
 
     {
@@ -197,18 +205,17 @@ fn test_filtering_context_consistency() {
 
         let nested_filter_2 = Filter::new_must(nested_condition_2);
 
-        let (res2, check_res2) = index.with_view(|v| {
-            let res2 = v.query_points(&nested_filter_2, &is_stopped).unwrap();
-            let filter_context = v.filter_context(&nested_filter_2).unwrap();
-            let check_res2: Vec<_> = (0..NUM_POINTS as PointOffsetType)
-                .filter(|point_id| filter_context.check(*point_id as PointOffsetType).unwrap())
-                .collect();
-            (res2, check_res2)
+        check_filter(&nested_filter_2, |payload| {
+            payload.0["arr1"].as_array().unwrap().iter().any(|item| {
+                item["a"] == 1
+                    && item["text"]
+                        .as_str()
+                        .unwrap()
+                        .split_whitespace()
+                        .any(|token| token == "c1")
+                    && item["d"] == 0
+            })
         });
-
-        assert_eq!(res2, check_res2);
-
-        assert!(!res2.is_empty());
     }
 
     {
@@ -243,16 +250,19 @@ fn test_filtering_context_consistency() {
             must_not: None,
         };
 
-        let (res3, check_res3) = index.with_view(|v| {
-            let res3 = v.query_points(&nested_filter_3, &is_stopped).unwrap();
-            let filter_context = v.filter_context(&nested_filter_3).unwrap();
-            let check_res3: Vec<_> = (0..NUM_POINTS as PointOffsetType)
-                .filter(|point_id| filter_context.check(*point_id as PointOffsetType).unwrap())
-                .collect();
-            (res3, check_res3)
+        check_filter(&nested_filter_3, |payload| {
+            payload.0["arr1"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["b"] == 1)
+                && payload.0["arr2"].as_array().unwrap().iter().any(|item| {
+                    item["arr3"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|inner| inner["b"] == 10)
+                })
         });
-
-        assert_eq!(res3, check_res3);
-        assert!(!res3.is_empty());
     }
 }

@@ -1302,20 +1302,14 @@ fn test_update_payload_index_type() {
     let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
     let mut payload_storage = InMemoryPayloadStorage::default();
 
-    let point_num = 10;
-    let mut points = HashMap::new();
-
-    let mut payloads: Vec<Payload> = vec![];
-    for i in 0..point_num {
-        payloads.push(payload_json! {"field": i});
-    }
-
+    let payloads: Vec<_> = (0..10).map(|i| payload_json! {"field": 100 + i}).collect();
+    let point_num = payloads.len();
     let _scope = ambient::test_guard();
+    let is_stopped = AtomicBool::new(false);
 
-    for (idx, payload) in payloads.into_iter().enumerate() {
-        points.insert(idx, payload.clone());
+    for (idx, payload) in payloads.iter().enumerate() {
         payload_storage
-            .set(idx as PointOffsetType, &payload)
+            .set(idx as PointOffsetType, payload)
             .unwrap();
     }
 
@@ -1334,34 +1328,36 @@ fn test_update_payload_index_type() {
 
     let field = JsonPath::new("field");
 
-    // set field to Integer type
-    index.set_indexed(&field, Integer).unwrap();
-    assert_eq!(
-        *index.with_view(|v| v.indexed_fields()).get(&field).unwrap(),
-        FieldType(Integer)
-    );
-    let field_index = index.field_indexes.get(&field).unwrap();
-    assert_eq!(field_index[0].count_indexed_points().unwrap(), point_num);
-    assert_eq!(field_index[1].count_indexed_points().unwrap(), point_num);
+    for schema in [Integer, Keyword, Integer] {
+        index.set_indexed(&field, schema).unwrap();
+        let field_index = index.field_indexes.get(&field).unwrap();
+        if schema == Integer {
+            assert_eq!(field_index[0].count_indexed_points().unwrap(), point_num);
+            assert_eq!(field_index[1].count_indexed_points().unwrap(), point_num);
+        } else {
+            assert_eq!(field_index[0].count_indexed_points().unwrap(), 0);
+        }
 
-    // update field to Keyword type
-    index.set_indexed(&field, Keyword).unwrap();
-    assert_eq!(
-        *index.with_view(|v| v.indexed_fields()).get(&field).unwrap(),
-        FieldType(Keyword)
-    );
-    let field_index = index.field_indexes.get(&field).unwrap();
-    assert_eq!(field_index[0].count_indexed_points().unwrap(), 0); // only one field index for Keyword
-
-    // set field to Integer type (again)
-    index.set_indexed(&field, Integer).unwrap();
-    assert_eq!(
-        *index.with_view(|v| v.indexed_fields()).get(&field).unwrap(),
-        FieldType(Integer)
-    );
-    let field_index = index.field_indexes.get(&field).unwrap();
-    assert_eq!(field_index[0].count_indexed_points().unwrap(), point_num);
-    assert_eq!(field_index[1].count_indexed_points().unwrap(), point_num);
+        index.with_view(|v| {
+            assert_eq!(v.indexed_fields().get(&field), Some(&FieldType(schema)));
+            for (idx, payload) in payloads.iter().enumerate() {
+                let id = idx as PointOffsetType;
+                assert_eq!(
+                    &v.get_payload(id).unwrap(),
+                    payload,
+                    "{schema:?}, point {id}"
+                );
+                if schema == Integer {
+                    let value = payload.0["field"].as_i64().unwrap();
+                    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+                        field.clone(),
+                        value.into(),
+                    )));
+                    assert_eq!(v.query_points(&filter, &is_stopped).unwrap(), [id]);
+                }
+            }
+        });
+    }
 }
 
 /// An appendable segment with a bool payload index must still accept updates
