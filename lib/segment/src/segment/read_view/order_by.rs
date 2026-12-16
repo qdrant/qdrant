@@ -58,27 +58,26 @@ where
             });
 
         points_values.process_results(|mut points_values| {
-            // The distinct values of the current point, not listed yet
-            let mut point_values = Vec::new();
-            let mut point_id = None;
+            // The pairs of the current point with distinct values, not listed yet
+            let mut point_pairs = Vec::new();
             let values_ids_iterator = std::iter::from_fn(|| {
                 loop {
-                    if let Some(value) = point_values.pop() {
-                        return Some((value, point_id?));
+                    if let Some(pair) = point_pairs.pop() {
+                        return Some(pair);
                     }
                     let (external_id, values) = points_values.next()?;
-                    point_id = Some(external_id);
                     // Repeat a point for as many distinct values as it has.
-                    point_values.extend(
+                    point_pairs.extend(
                         values
                             // But only those which start from `start_from`.
                             .filter(|value| match order_by.direction() {
                                 Direction::Asc => value >= &start_from,
                                 Direction::Desc => value <= &start_from,
-                            }),
+                            })
+                            .map(|value| (value, external_id)),
                     );
-                    point_values.sort_unstable();
-                    point_values.dedup();
+                    point_pairs.sort_unstable_by_key(|(value, _)| *value);
+                    point_pairs.dedup_by_key(|(value, _)| *value);
                 }
             });
 
