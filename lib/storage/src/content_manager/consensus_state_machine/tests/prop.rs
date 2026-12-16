@@ -778,6 +778,7 @@ fn arb_sparse_vectors_diff() -> impl Strategy<Value = SparseVectorsConfig> {
         let params = SparseVectorParams {
             index: None,
             modifier: Some(Modifier::Idf),
+            datatype: None,
         };
 
         SparseVectorsConfig(BTreeMap::from([(vector_name, params)]))

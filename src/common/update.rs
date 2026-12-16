@@ -30,6 +30,9 @@ use crate::common::inference::params::InferenceParams;
 use crate::common::inference::service::InferenceType;
 use crate::common::inference::update_requests::*;
 use crate::common::strict_mode::*;
+use crate::common::validate_sparse_values::{
+    validate_sparse_update_values, validate_sparse_upsert_values,
+};
 use crate::common::validate_vectors::validate_vector_dimensions;
 
 #[serde_with::serde_as]
@@ -407,6 +410,8 @@ pub async fn do_upsert_points(
         let collection = toc.get_collection(&collection_pass).await?;
         let vectors_config = collection.vectors_config().await;
         validate_vector_dimensions(&operation, &vectors_config)?;
+        let sparse_vectors_config = collection.sparse_vectors_config().await;
+        validate_sparse_upsert_values(&operation, sparse_vectors_config.as_ref())?;
     }
 
     // Decide which operation to use based on update_filter and update_mode
@@ -519,6 +524,16 @@ pub async fn do_update_vectors(
 
     let (points, usage) =
         convert_point_vectors(points, InferenceType::Update, inference_params).await?;
+
+    // Reject values the sparse storage can't keep, before writing to WAL
+    {
+        let collection_pass = auth
+            .unlogged_access()
+            .check_collection_access(&collection_name, AccessRequirements::new())?;
+        let collection = toc.get_collection(&collection_pass).await?;
+        let sparse_vectors_config = collection.sparse_vectors_config().await;
+        validate_sparse_update_values(&points, sparse_vectors_config.as_ref())?;
+    }
 
     let operation = CollectionUpdateOperations::VectorOperation(VectorOperations::UpdateVectors(
         UpdateVectorsOp {

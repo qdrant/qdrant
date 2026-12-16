@@ -7473,6 +7473,17 @@
                 "nullable": true
               }
             ]
+          },
+          "datatype": {
+            "description": "Defines which datatype should be used to store the vector values. Unlike `index.datatype`, which only affects the inverted index, this sets how the original vectors are kept, and so the values returned and used for rescoring.\n\n- For `float32` datatype - values are stored as single-precision floating point numbers, 4 bytes. - For `float16` datatype - values are stored as half-precision floating point numbers, 2 bytes. Values are rounded to half precision. Updates with values outside the float16 range (±65504), infinities or NaN are rejected.\n\nOther datatypes are not supported. Can only be set at collection creation. Default: float32",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Datatype"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -13325,6 +13336,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/Modifier"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "datatype": {
+            "description": "Datatype of the stored vector values, independent of `index.datatype`. Default: float32",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VectorStorageDatatype"
               },
               {
                 "nullable": true

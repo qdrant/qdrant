@@ -175,6 +175,7 @@ impl EdgeSparseVectorParams {
             index_datatype: *datatype,
             storage_type: SparseVectorStorageType::Mmap,
             modifier: *modifier,
+            storage_datatype: None, // edge stores sparse vectors as float32 only
         }
     }
 
@@ -184,6 +185,7 @@ impl EdgeSparseVectorParams {
             index,
             storage_type: _, // edge uses on_disk from index_type
             modifier,
+            datatype: _, // edge stores sparse vectors as float32 only
         } = s;
         let SparseIndexConfig {
             full_scan_threshold,

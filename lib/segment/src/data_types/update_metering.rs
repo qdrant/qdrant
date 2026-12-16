@@ -17,7 +17,8 @@ use crate::types::{
     SparseVectorDataConfig, TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization,
     VectorDataConfig, VectorStorageDatatype,
 };
-use crate::vector_storage::sparse::StoredSparseVector;
+use crate::vector_storage::sparse::SparseStorageDatatype;
+use crate::vector_storage::sparse::sparse_blobs::decode_untrusted_sparse_bytes;
 use crate::vector_storage::turbo::shared;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +54,8 @@ struct DenseMeter {
 }
 
 struct SparseMeter {
+    /// Datatype of the stored values, the encoding of carried-over raw bytes
+    storage_datatype: VectorStorageDatatype,
     storage_bytes_per_element: usize,
     index_bytes_per_element: usize,
 }
@@ -124,9 +127,7 @@ impl UpdateMetering {
             bytes += if let Some(dense_meter) = dense.get(name) {
                 dense_meter.bytes(dense_meter.count_rows(name, raw)?)
             } else if let Some(sparse_meter) = sparse.get(name) {
-                let SparseVector { indices, values: _ } =
-                    StoredSparseVector::decode_untrusted_bytes(raw)?;
-                sparse_meter.bytes(indices.len())
+                sparse_meter.bytes(sparse_meter.count_elements(raw)?)
             } else {
                 return Err(unknown_vector(name));
             };
@@ -238,29 +239,33 @@ impl SparseMeter {
                 SparseIndexConfig {
                     full_scan_threshold: _,
                     index_type: _,
-                    datatype,
+                    datatype: index_datatype,
                     memory: _,
                 },
             storage_type: _,
             modifier: _,
+            datatype: storage_datatype,
         } = config;
-        let value_bytes = match datatype.unwrap_or_default() {
-            VectorStorageDatatype::Float16 => 2,
-            VectorStorageDatatype::Uint8 => 1,
-            VectorStorageDatatype::Float32
-            | VectorStorageDatatype::Turbo4
-            | VectorStorageDatatype::Turbo8
-            | VectorStorageDatatype::Turbo16 => 4,
-        };
+        let storage_datatype = storage_datatype.unwrap_or_default();
         Self {
-            // Storage keeps the logical element regardless of the index datatype.
-            storage_bytes_per_element: size_of::<u32>() + size_of::<f32>(),
-            index_bytes_per_element: size_of::<u32>() + value_bytes,
+            storage_datatype,
+            // Storage and index each keep values in their own datatype.
+            storage_bytes_per_element: size_of::<u32>() + sparse_value_bytes(storage_datatype),
+            index_bytes_per_element: size_of::<u32>()
+                + sparse_value_bytes(index_datatype.unwrap_or_default()),
         }
+    }
+
+    /// Number of elements in raw bytes carried over from storage.
+    fn count_elements(&self, raw: &[u8]) -> OperationResult<usize> {
+        let datatype = SparseStorageDatatype::try_from(self.storage_datatype)?;
+        let SparseVector { indices, values: _ } = decode_untrusted_sparse_bytes(datatype, raw)?;
+        Ok(indices.len())
     }
 
     fn bytes(&self, elements: usize) -> UpdateBytes {
         let Self {
+            storage_datatype: _,
             storage_bytes_per_element,
             index_bytes_per_element,
         } = self;
@@ -268,6 +273,18 @@ impl SparseMeter {
             updated_bytes: elements as u64 * *storage_bytes_per_element as u64,
             indexed_bytes: elements as u64 * *index_bytes_per_element as u64,
         }
+    }
+}
+
+/// Bytes of one sparse vector value stored as `datatype`.
+fn sparse_value_bytes(datatype: VectorStorageDatatype) -> usize {
+    match datatype {
+        VectorStorageDatatype::Float16 => 2,
+        VectorStorageDatatype::Uint8 => 1,
+        VectorStorageDatatype::Float32
+        | VectorStorageDatatype::Turbo4
+        | VectorStorageDatatype::Turbo8
+        | VectorStorageDatatype::Turbo16 => 4,
     }
 }
 

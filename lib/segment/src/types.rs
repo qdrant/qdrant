@@ -62,6 +62,7 @@ use crate::spaces::metric::{Metric, MetricPostProcessing};
 use crate::spaces::simple::{CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric};
 use crate::types::utils::unordered_hash_unique;
 use crate::utils::maybe_arc::MaybeArc;
+use crate::vector_storage::sparse::SparseStorageDatatype;
 
 pub type PayloadKeyType = JsonPath;
 pub type PayloadKeyTypeRef<'a> = &'a JsonPath;
@@ -2509,6 +2510,11 @@ pub struct SparseVectorDataConfig {
     /// Default: none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifier: Option<Modifier>,
+
+    /// Datatype of the stored vector values, independent of `index.datatype`.
+    /// Default: float32
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datatype: Option<VectorStorageDatatype>,
 }
 
 /// If the storage type is not in config, it means it is the OnDisk variant
@@ -2521,20 +2527,37 @@ impl SparseVectorDataConfig {
         true
     }
 
+    /// Datatype of the stored vector values; absent means float32.
+    ///
+    /// Fails for a datatype sparse storages do not support.
+    pub fn storage_datatype(&self) -> OperationResult<SparseStorageDatatype> {
+        SparseStorageDatatype::try_from(self.datatype.unwrap_or(VectorStorageDatatype::Float32))
+    }
+
     pub fn check_compatible(&self, other: &Self) -> Result<(), String> {
-        // Both index and storage type can be different for two segments to be compatible
+        // Both index and storage type can be different for two segments to be compatible.
+        // The storage datatype can not: raw vector bytes are in its format.
 
         // Assert sparse vector config fields
         let Self {
             index: _,
             storage_type: _,
             modifier,
+            datatype,
         } = self;
 
         if modifier != &other.modifier {
             return Err(format!(
                 "Incompatible configs: expected sparse vector modifier {modifier:?}, but got {other_modifier:?}",
                 other_modifier = other.modifier
+            ));
+        }
+
+        let left_datatype = datatype.unwrap_or(VectorStorageDatatype::Float32);
+        let right_datatype = other.datatype.unwrap_or(VectorStorageDatatype::Float32);
+        if left_datatype != right_datatype {
+            return Err(format!(
+                "Incompatible configs: expected sparse vector storage datatype {left_datatype:?}, but got {right_datatype:?}",
             ));
         }
 

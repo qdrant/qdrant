@@ -1688,6 +1688,7 @@ async fn test_malformed_sparse_raw_upsert_is_skipped_on_wal_replay() {
             SparseVectorParams {
                 index: None,
                 modifier: None,
+                datatype: None,
             },
         )])),
         ..CollectionParams::empty()

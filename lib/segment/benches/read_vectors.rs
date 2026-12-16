@@ -18,6 +18,7 @@ use segment::vector_storage::dense::appendable_dense_vector_storage::{
 use segment::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::{
     AppendableMmapMultiDenseVectorStorage, open_appendable_memmap_multi_vector_storage_impl,
 };
+use segment::vector_storage::sparse::SparseStorageDatatype;
 use segment::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use segment::vector_storage::{VectorStorage, VectorStorageRead};
 use sparse::common::sparse_vector_fixture::random_sparse_vector;
@@ -156,8 +157,8 @@ fn storage_multi(path: &Path) -> AppendableMmapMultiDenseVectorStorage<VectorEle
 }
 
 fn storage_sparse(path: &Path) -> MmapSparseVectorStorage {
-    let mut storage =
-        MmapSparseVectorStorage::open_or_create(path).expect("mmap sparse storage opened");
+    let mut storage = MmapSparseVectorStorage::open_or_create(path, SparseStorageDatatype::Float32)
+        .expect("mmap sparse storage opened");
 
     let mut rng = SmallRng::seed_from_u64(RNG_SEED);
     let _scope = ambient::test_guard();

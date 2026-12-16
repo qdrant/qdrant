@@ -15,6 +15,7 @@ mod sha_256_test;
 mod shard_query;
 mod shard_telemetry;
 mod snapshot_test;
+mod sparse_storage_datatype_tests;
 mod sparse_vectors_validation_tests;
 mod wal_recovery_test;
 

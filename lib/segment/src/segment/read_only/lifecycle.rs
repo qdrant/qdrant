@@ -317,6 +317,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             ReadOnlySparseVectorStorage::<S>::preopen(
                 fs,
                 &path,
+                sparse_vector_config.storage_datatype()?,
                 sparse_storage_populate(sparse_vector_config),
             )?;
             check_process_stopped(is_stopped)?;
@@ -448,6 +449,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
                 VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
                     &fs,
                     &path,
+                    sparse_vector_config.storage_datatype()?,
                     sparse_storage_populate(sparse_vector_config),
                 )?));
             vector_storages.insert(vector_name.clone(), Arc::new(AtomicRefCell::new(storage)));

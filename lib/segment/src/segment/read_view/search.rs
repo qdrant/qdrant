@@ -625,6 +625,7 @@ mod tests {
                     index: SparseIndexConfig::new(Some(1), SparseIndexType::MutableRam, None, None),
                     storage_type: SparseVectorStorageType::Mmap,
                     modifier: None,
+                    datatype: None,
                 },
             )]),
             payload_storage_type: Default::default(),

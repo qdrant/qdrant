@@ -114,6 +114,7 @@ fn segment_config(optimized: bool) -> SegmentConfig {
         },
         storage_type: SparseVectorStorageType::default(),
         modifier: None,
+        datatype: None,
     };
     SegmentConfig {
         vector_data: HashMap::from([dense(VECTOR1_NAME), dense(VECTOR2_NAME)]),

@@ -16,7 +16,8 @@ use crate::data_types::vector_name_config::{
 use crate::index::field_index::CardinalityEstimation;
 use crate::types::{
     Condition, CustomIdCheckerCondition, ExtendedPointId, Filter, SegmentConfig, SeqNumberType,
-    SparseVectorDataConfig, VectorDataConfig, VectorName, VectorNameBuf, WithVector,
+    SparseVectorDataConfig, VectorDataConfig, VectorName, VectorNameBuf, VectorStorageDatatype,
+    WithVector,
 };
 
 /// A [`CustomIdCheckerCondition`] that never matches any point. Used to
@@ -417,7 +418,7 @@ impl ProxyVectorNameChanges {
 ///
 /// The check intentionally only looks at user-controlled, immutable schema
 /// fields (`size` / `distance` / `multivector_config` / `datatype` for dense,
-/// `modifier` / `index.datatype` for sparse) and ignores tunable fields like
+/// `modifier` / `index.datatype` / storage `datatype` for sparse) and ignores tunable fields like
 /// HNSW or quantization config that can be updated independently after
 /// creation. A wrapped segment that doesn't have the name at all has nothing
 /// stale to carry, so the function returns `false` in that case.
@@ -471,5 +472,62 @@ fn wrapped_sparse_schema_matches(
     new_config: &SparseVectorConfig,
 ) -> bool {
     let SparseVectorConfig { modifier, datatype } = new_config;
-    existing.modifier == *modifier && existing.index.datatype == *datatype
+    // Compare with what creating the vector would store; unset means float32
+    let stored_as =
+        |config: &SparseVectorDataConfig| config.datatype.unwrap_or(VectorStorageDatatype::Float32);
+    existing.modifier == *modifier
+        && existing.index.datatype == *datatype
+        && stored_as(existing) == stored_as(&new_config.to_internal())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::data_types::vector_name_config::SparseVectorNameConfig;
+
+    /// Creating a named sparse vector stores it as float32, so a wrapped
+    /// segment holding it as float16 carries a stale schema.
+    #[test]
+    fn sparse_storage_datatype_makes_wrapped_schema_stale() {
+        let request = VectorNameConfig::Sparse(SparseVectorNameConfig {
+            sparse: SparseVectorConfig {
+                modifier: None,
+                datatype: None,
+            },
+        });
+        let wrapped = |datatype| SegmentConfig {
+            vector_data: HashMap::new(),
+            sparse_vector_data: HashMap::from([(
+                "sparse".to_owned(),
+                SparseVectorDataConfig {
+                    datatype,
+                    ..request_internal(&request)
+                },
+            )]),
+            payload_storage_type: Default::default(),
+            id_tracker_memory: None,
+        };
+
+        for datatype in [None, Some(VectorStorageDatatype::Float32)] {
+            assert!(!wrapped_carries_stale_schema(
+                &wrapped(datatype),
+                "sparse",
+                &request
+            ));
+        }
+        assert!(wrapped_carries_stale_schema(
+            &wrapped(Some(VectorStorageDatatype::Float16)),
+            "sparse",
+            &request,
+        ));
+    }
+
+    fn request_internal(request: &VectorNameConfig) -> SparseVectorDataConfig {
+        let VectorNameConfig::Sparse(SparseVectorNameConfig { sparse }) = request else {
+            panic!("sparse request expected");
+        };
+        sparse.to_internal()
+    }
 }

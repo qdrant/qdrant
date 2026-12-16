@@ -166,7 +166,7 @@ impl Segment {
         let mut vector_storage = if self.appendable_flag {
             // Appendable: create real sparse mmap storage
             let storage_path = get_vector_storage_path(&self.segment_path, vector_name);
-            create_sparse_vector_storage(&storage_path, &effective_config.storage_type)?
+            create_sparse_vector_storage(&storage_path, &effective_config)?
         } else {
             // Immutable: empty placeholder
             new_empty_sparse_vector_storage(num_points)

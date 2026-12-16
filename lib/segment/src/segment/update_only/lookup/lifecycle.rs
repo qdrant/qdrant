@@ -177,11 +177,15 @@ impl<Fs: UniversalReadFsAsync> LookupSegment<Fs> {
             })?;
             vector_data.insert(vector_name.clone(), Arc::new(AtomicRefCell::new(storage)));
         }
-        for vector_name in config.sparse_vector_data.keys() {
+        for (vector_name, sparse_vector_config) in &config.sparse_vector_data {
             let path = get_vector_storage_path(segment_path, vector_name);
-            let storage = VectorStorageReadEnum::Sparse(Box::new(
-                ReadOnlySparseVectorStorage::open(&fs, &path, WRITER_POPULATE)?,
-            ));
+            let storage =
+                VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
+                    &fs,
+                    &path,
+                    sparse_vector_config.storage_datatype()?,
+                    WRITER_POPULATE,
+                )?));
             vector_data.insert(vector_name.clone(), Arc::new(AtomicRefCell::new(storage)));
         }
 
@@ -223,9 +227,14 @@ impl<Fs: UniversalReadFsAsync> LookupSegment<Fs> {
                 Some(WRITER_POPULATE),
             )?;
         }
-        for vector_name in config.sparse_vector_data.keys() {
+        for (vector_name, sparse_vector_config) in &config.sparse_vector_data {
             let path = get_vector_storage_path(segment_path, vector_name);
-            ReadOnlySparseVectorStorage::<Fs::File>::preopen(fs, &path, WRITER_POPULATE)?;
+            ReadOnlySparseVectorStorage::<Fs::File>::preopen(
+                fs,
+                &path,
+                sparse_vector_config.storage_datatype()?,
+                WRITER_POPULATE,
+            )?;
         }
 
         Ok(config)

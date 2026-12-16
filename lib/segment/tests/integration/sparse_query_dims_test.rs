@@ -49,6 +49,7 @@ fn build_test_segment(path: &std::path::Path) -> Segment {
                 },
                 storage_type: SparseVectorStorageType::default(),
                 modifier: None,
+                datatype: None,
             },
         )]),
         payload_storage_type: Default::default(),

@@ -205,6 +205,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         let storage = VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
             fs,
             &path,
+            config.storage_datatype()?,
             super::lifecycle::sparse_storage_populate(config),
         )?));
         let storage = Arc::new(AtomicRefCell::new(storage));

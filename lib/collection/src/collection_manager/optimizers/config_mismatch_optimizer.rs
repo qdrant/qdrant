@@ -83,6 +83,7 @@ mod tests {
                     index_datatype: sparse_data.index.datatype,
                     storage_type: sparse_data.storage_type,
                     modifier: sparse_data.modifier,
+                    storage_datatype: sparse_data.datatype,
                 };
                 (name.clone(), cfg)
             })

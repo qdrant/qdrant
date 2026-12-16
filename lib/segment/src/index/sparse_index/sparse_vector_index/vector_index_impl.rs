@@ -21,7 +21,8 @@ use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseI
 use crate::index::{PayloadIndexRead, VectorIndex, VectorIndexRead};
 use crate::telemetry::VectorIndexSearchesTelemetry;
 use crate::types::{Filter, SearchParams};
-use crate::vector_storage::sparse::StoredSparseVector;
+use crate::vector_storage::sparse::SparseStorageDatatype;
+use crate::vector_storage::sparse::sparse_blobs::{decode_untrusted_sparse_bytes, round_to_stored};
 use crate::vector_storage::{VectorStorage, VectorStorageRead};
 
 impl<TInvertedIndex: InvertedIndex> SparseVectorIndex<TInvertedIndex> {
@@ -140,8 +141,9 @@ impl<TInvertedIndex: InvertedIndex> VectorIndex for SparseVectorIndex<TInvertedI
         id: PointOffsetType,
         vector: Option<VectorRef>,
     ) -> OperationResult<()> {
-        let (old_vector, new_vector) = {
+        let (old_vector, new_vector, storage_datatype) = {
             let mut vector_storage = self.vector_storage.borrow_mut();
+            let storage_datatype = SparseStorageDatatype::try_from(vector_storage.datatype())?;
             let old_vector = vector_storage
                 .get_vector_opt::<Random>(id)
                 .map(CowVector::to_owned);
@@ -158,7 +160,7 @@ impl<TInvertedIndex: InvertedIndex> VectorIndex for SparseVectorIndex<TInvertedI
                 vector_storage.delete_vector(id)?;
                 default_vector
             };
-            (old_vector, new_vector)
+            (old_vector, new_vector, storage_datatype)
         };
 
         if self.config.index_type != SparseIndexType::MutableRam {
@@ -177,7 +179,9 @@ impl<TInvertedIndex: InvertedIndex> VectorIndex for SparseVectorIndex<TInvertedI
             return Ok(());
         }
 
-        let vector = SparseVector::try_from(new_vector)?;
+        let mut vector = SparseVector::try_from(new_vector)?;
+        // Index what the storage keeps, as an index rebuilt from storage would
+        round_to_stored(storage_datatype, &mut vector);
         let old_vector: Option<SparseVector> =
             old_vector.map(SparseVector::try_from).transpose()?;
 
@@ -203,11 +207,12 @@ impl<TInvertedIndex: InvertedIndex> VectorIndex for SparseVectorIndex<TInvertedI
         id: PointOffsetType,
         vector: Option<&[u8]>,
     ) -> OperationResult<()> {
-        // The raw form is the lossless `StoredSparseVector` encoding; the
-        // inverted index needs the decoded values anyway, so decode and
-        // delegate to the regular path.
+        // The raw form is the storage-native encoding of the storage's
+        // datatype; the inverted index needs the decoded values anyway, so
+        // decode and delegate to the regular path.
+        let datatype = SparseStorageDatatype::try_from(self.vector_storage.borrow().datatype())?;
         let sparse = vector
-            .map(StoredSparseVector::decode_untrusted_bytes)
+            .map(|bytes| decode_untrusted_sparse_bytes(datatype, bytes))
             .transpose()?;
         self.update_vector(id, sparse.as_ref().map(VectorRef::from))
     }

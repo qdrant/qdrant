@@ -5,6 +5,7 @@ use common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, Universal
 use super::ReadOnlySparseVectorStorage;
 use crate::common::live_reload::LiveReload;
 use crate::common::operation_error::OperationResult;
+use crate::vector_storage::sparse::sparse_blobs::with_sparse_blobs;
 
 impl<S: UniversalRead> LiveReload for ReadOnlySparseVectorStorage<S> {
     type File = S;
@@ -13,7 +14,7 @@ impl<S: UniversalRead> LiveReload for ReadOnlySparseVectorStorage<S> {
         &self,
         fs: &Fs,
     ) -> OperationResult<Vec<PreloadFuture>> {
-        let futs = self.storage.live_preload(fs)?;
+        let futs = with_sparse_blobs!(&self.storage, s => s.live_preload(fs))?;
         self.deleted.live_preload(fs)?;
         Ok(futs)
     }
@@ -37,7 +38,7 @@ impl<S: UniversalRead> LiveReload for ReadOnlySparseVectorStorage<S> {
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
     ) -> OperationResult<()> {
-        self.storage.live_reload(fs)?;
+        with_sparse_blobs!(&mut self.storage, s => s.live_reload(fs))?;
         self.deleted.insert_all(deleted_points);
         self.deleted.reload_appended::<S>(fs, new_points)?;
 
@@ -46,7 +47,9 @@ impl<S: UniversalRead> LiveReload for ReadOnlySparseVectorStorage<S> {
             .as_bitslice()
             .last_one()
             .map(|i| i + 1)
-            .max(Some(self.storage.max_point_offset()? as usize))
+            .max(Some(
+                with_sparse_blobs!(&self.storage, s => s.max_point_offset())? as usize,
+            ))
             .unwrap_or_default();
 
         Ok(())

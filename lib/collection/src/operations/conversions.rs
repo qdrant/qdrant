@@ -876,7 +876,11 @@ impl TryFrom<api::grpc::qdrant::SparseVectorParams> for SparseVectorParams {
     fn try_from(
         sparse_vector_params: api::grpc::qdrant::SparseVectorParams,
     ) -> Result<Self, Self::Error> {
-        let api::grpc::qdrant::SparseVectorParams { index, modifier } = sparse_vector_params;
+        let api::grpc::qdrant::SparseVectorParams {
+            index,
+            modifier,
+            datatype,
+        } = sparse_vector_params;
         Ok(Self {
             index: index
                 .map(|index_config| -> Result<_, Status> {
@@ -893,13 +897,18 @@ impl TryFrom<api::grpc::qdrant::SparseVectorParams> for SparseVectorParams {
                     // XXX: Invalid values silently converted to None
                     api::grpc::qdrant::Modifier::try_from(x).ok())
                 .map(Modifier::from),
+            datatype: convert_datatype_from_proto(datatype)?,
         })
     }
 }
 
 impl From<SparseVectorParams> for api::grpc::qdrant::SparseVectorParams {
     fn from(sparse_vector_params: SparseVectorParams) -> Self {
-        let SparseVectorParams { index, modifier } = sparse_vector_params;
+        let SparseVectorParams {
+            index,
+            modifier,
+            datatype,
+        } = sparse_vector_params;
         Self {
             index: index.map(|index_config| {
                 let SparseIndexParams {
@@ -916,6 +925,7 @@ impl From<SparseVectorParams> for api::grpc::qdrant::SparseVectorParams {
                 }
             }),
             modifier: modifier.map(|modifier| api::grpc::qdrant::Modifier::from(modifier) as i32),
+            datatype: datatype.map(|dt| i32::from(api::grpc::qdrant::Datatype::from(dt))),
         }
     }
 }

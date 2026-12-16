@@ -140,10 +140,8 @@ impl SegmentBuilder {
         for (vector_name, sparse_vector_config) in &segment_config.sparse_vector_data {
             let vector_storage_path = get_vector_storage_path(temp_dir.path(), vector_name);
 
-            let mut vector_storage = create_sparse_vector_storage(
-                &vector_storage_path,
-                &sparse_vector_config.storage_type,
-            )?;
+            let mut vector_storage =
+                create_sparse_vector_storage(&vector_storage_path, sparse_vector_config)?;
             if let VectorStorageEnum::SparseMmap(storage) = &mut vector_storage {
                 storage.disable_journal();
             }

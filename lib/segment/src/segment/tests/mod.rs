@@ -2,6 +2,7 @@ mod test_facets;
 mod test_immutable_payload_index_files;
 mod test_max_available_vectors_size;
 mod test_snapshot_validation;
+mod test_sparse_float16_storage;
 mod test_vector_name_ops;
 
 use std::assert_matches;
@@ -922,6 +923,7 @@ fn test_retrieve_raw_sparse_bytes() {
                     index: SparseIndexConfig::new(Some(1), SparseIndexType::MutableRam, None, None),
                     storage_type: SparseVectorStorageType::Mmap,
                     modifier: None,
+                    datatype: None,
                 },
             )]),
             payload_storage_type: Default::default(),
@@ -1356,6 +1358,7 @@ fn test_upsert_raw_sparse_roundtrip() {
                 index: SparseIndexConfig::new(Some(1), SparseIndexType::MutableRam, None, None),
                 storage_type: SparseVectorStorageType::Mmap,
                 modifier: None,
+                datatype: None,
             },
         )]),
         payload_storage_type: Default::default(),
@@ -2308,6 +2311,7 @@ fn create_deferred_segment(
                         ),
                         storage_type: SparseVectorStorageType::Mmap,
                         modifier: None,
+                        datatype: None,
                     },
                 ),
                 (
@@ -2321,6 +2325,7 @@ fn create_deferred_segment(
                         ),
                         storage_type: SparseVectorStorageType::Mmap,
                         modifier: None,
+                        datatype: None,
                     },
                 ),
             ]),

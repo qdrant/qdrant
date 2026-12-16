@@ -26,6 +26,7 @@ use segment::types::{
     SegmentConfig, SparseVectorDataConfig, SparseVectorStorageType, VectorDataConfig,
     VectorStorageType,
 };
+use segment::vector_storage::sparse::SparseStorageDatatype;
 use segment::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use segment::vector_storage::{
     SparseVectorStorageRead as _, VectorStorage as _, VectorStorageRead as _,
@@ -408,7 +409,9 @@ fn sparse_storage_is_append_only() {
         .unwrap();
     let _scope = ambient::test_guard();
 
-    let mut storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+    let mut storage =
+        MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+            .unwrap();
     assert_eq!(storage_mode(&dir.path().join("store")), "append_only");
 
     let vector = SparseVector::new(vec![1, 3], vec![1.0, 2.0]).unwrap();
@@ -461,6 +464,7 @@ fn append_only_segment_deletes_sparse_vector() {
                 index: SparseIndexConfig::new(None, SparseIndexType::MutableRam, None, None),
                 storage_type: SparseVectorStorageType::default(),
                 modifier: None,
+                datatype: None,
             },
         )]),
         payload_storage_type: Default::default(),
@@ -552,6 +556,7 @@ fn optimizer_makes_non_appendable_payload_storage_immutable() {
                 index: SparseIndexConfig::new(None, sparse_index_type, None, None),
                 storage_type: SparseVectorStorageType::default(),
                 modifier: None,
+                datatype: None,
             },
         )]),
         payload_storage_type: Default::default(),

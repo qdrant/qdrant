@@ -1550,6 +1550,19 @@ fn validate_sparse_datatype(datatype: &Datatype) -> Result<(), ValidationError> 
     Ok(())
 }
 
+/// Accept only the datatypes sparse vector storage supports: `float32` and `float16`.
+/// `validator` unwraps `Option<Datatype>` before calling, so we receive `&Datatype`.
+fn validate_sparse_storage_datatype(datatype: &Datatype) -> Result<(), ValidationError> {
+    let unsupported = match datatype {
+        Datatype::Float32 | Datatype::Float16 => return Ok(()),
+        Datatype::Uint8 => "uint8",
+        Datatype::Turbo4 => "turbo4",
+        Datatype::Turbo8 => "turbo8",
+        Datatype::Turbo16 => "turbo16",
+    };
+    Err(common::validation::sparse_storage_datatype_unsupported_error(unsupported))
+}
+
 /// Reject memory placements not supported by dense vector storage.
 /// `validator` unwraps `Option<Memory>` before calling, so we receive `&Memory`.
 fn validate_dense_vector_memory(memory: &Memory) -> Result<(), ValidationError> {
@@ -1585,6 +1598,22 @@ pub struct SparseVectorParams {
     /// Default: none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifier: Option<Modifier>,
+
+    /// Defines which datatype should be used to store the vector values.
+    /// Unlike `index.datatype`, which only affects the inverted index, this sets how the
+    /// original vectors are kept, and so the values returned and used for rescoring.
+    ///
+    /// - For `float32` datatype - values are stored as single-precision floating point
+    ///   numbers, 4 bytes.
+    /// - For `float16` datatype - values are stored as half-precision floating point
+    ///   numbers, 2 bytes. Values are rounded to half precision. Updates with values
+    ///   outside the float16 range (±65504), infinities or NaN are rejected.
+    ///
+    /// Other datatypes are not supported. Can only be set at collection creation.
+    /// Default: float32
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[validate(custom(function = "validate_sparse_storage_datatype"))]
+    pub datatype: Option<Datatype>,
 }
 
 impl SparseVectorParams {
