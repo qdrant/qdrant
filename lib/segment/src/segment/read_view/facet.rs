@@ -438,22 +438,32 @@ where
 
         let mut seen_streak: usize = 0;
         let is_finished = AtomicBool::new(false);
-        facet_index.for_points_values(
-            id_stream.stop_if(is_stopped).stop_if(&is_finished),
-            |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
-                for v in vals_iter {
-                    if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
-                        is_finished.store(true, Ordering::Relaxed);
-                        break;
+        // A batched index reads all its input before calling back: chunks let `is_finished` stop it.
+        // A chunk of `sample_target` points overshoots the sample by at most one sample.
+        let mut id_stream = id_stream
+            .stop_if(is_stopped)
+            .stop_if(&is_finished)
+            .peekable();
+        while id_stream.peek().is_some() {
+            facet_index.for_points_values(
+                id_stream
+                    .by_ref()
+                    .take(MAX_NO_NEW_POINTS.min(sample_target)),
+                |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
+                    for v in vals_iter {
+                        if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
+                            is_finished.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if seen.insert(v.to_owned()) {
+                            seen_streak = 0;
+                        } else {
+                            seen_streak += 1;
+                        }
                     }
-                    if seen.insert(v.to_owned()) {
-                        seen_streak = 0;
-                    } else {
-                        seen_streak += 1;
-                    }
-                }
-            },
-        )?;
+                },
+            )?;
+        }
 
         Ok(seen)
     }
