@@ -389,54 +389,72 @@ fn test_field_within_budget_gets_no_main_graph() {
 /// The budget follows the effort of the build. Tags over the budget of one effort get a main
 /// graph there, and the blocks within that budget. They are within the budget of the next
 /// effort, where they get no main graph, and every block.
-#[test]
-fn test_budget_follows_the_effort() {
+///
+/// One test per effort, so that they run in parallel: each builds two graphs of the blocks of
+/// up to 18 times the points of the segment.
+fn check_budget_follows_the_effort(
+    tags: Tags,
+    effort: IndexingEffort,
+    budget_segments: usize,
+    next_effort: IndexingEffort,
+) {
     let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(42);
     let dir = Builder::new().prefix("budget_effort").tempdir().unwrap();
 
     let vectors = vectors(&mut rng);
-    // Tags, the effort whose budget they are over, that budget in segments, the next effort
-    let cases = [
-        (
-            OVER_LOW_BUDGET,
-            IndexingEffort::Low,
-            6,
-            IndexingEffort::Medium,
-        ),
-        (OVER_BUDGET, IndexingEffort::Medium, 8, IndexingEffort::High),
-        (
-            OVER_HIGH_BUDGET,
-            IndexingEffort::High,
-            16,
-            IndexingEffort::XHigh,
-        ),
-    ];
-    for (tags, effort, budget_segments, next_effort) in cases {
-        let path = dir.path().join(format!("{effort:?}"));
-        let (segment, tag_points) = make_segment(&path.join("segment"), &vectors, tags);
-        let block_total = tag_points.iter().sum::<usize>();
-        let budget = budget_segments * POINTS;
-        assert!(
-            (budget + 1..=2 * budget).contains(&block_total),
-            "{block_total} points in blocks, budget {budget} with {effort:?}",
-        );
+    let (segment, tag_points) = make_segment(&dir.path().join("segment"), &vectors, tags);
+    let block_total = tag_points.iter().sum::<usize>();
+    let budget = budget_segments * POINTS;
+    assert!(
+        (budget + 1..=2 * budget).contains(&block_total),
+        "{block_total} points in blocks, budget {budget} with {effort:?}",
+    );
 
-        let over_path = path.join("hnsw_over");
-        let args = open_args_with_effort(&over_path, &segment, Some(effort));
-        let (_, block_points) = build_counting(&mut rng, args, &[]);
-        assert_eq!(saved_config(&over_path).m, PAYLOAD_M, "{effort:?}");
-        assert!(
-            (budget / 2..=budget).contains(&block_points),
-            "{block_points} points linked in blocks, budget {budget} with {effort:?}",
-        );
+    // Only which blocks are linked is checked, not the recall: the lowest `ef_construct` that
+    // still fills the links is enough, and the builds take a fraction of the time
+    let open_args = |path, effort| {
+        open_args_with_effort(path, &segment, Some(effort))
+            .tap_mut(|args| args.hnsw_config.ef_construct = Some(PAYLOAD_M))
+    };
 
-        let within_path = path.join("hnsw_within");
-        let args = open_args_with_effort(&within_path, &segment, Some(next_effort));
-        let (_, block_points) = build_counting(&mut rng, args, &[]);
-        assert_eq!(saved_config(&within_path).m, 0, "{next_effort:?}");
-        assert_eq!(block_points, block_total, "{next_effort:?}");
-    }
+    let over_path = dir.path().join("hnsw_over");
+    let (_, block_points) = build_counting(&mut rng, open_args(&over_path, effort), &[]);
+    assert_eq!(saved_config(&over_path).m, PAYLOAD_M, "{effort:?}");
+    assert!(
+        (budget / 2..=budget).contains(&block_points),
+        "{block_points} points linked in blocks, budget {budget} with {effort:?}",
+    );
+
+    let within_path = dir.path().join("hnsw_within");
+    let (_, block_points) = build_counting(&mut rng, open_args(&within_path, next_effort), &[]);
+    assert_eq!(saved_config(&within_path).m, 0, "{next_effort:?}");
+    assert_eq!(block_points, block_total, "{next_effort:?}");
+}
+
+#[test]
+fn test_budget_follows_the_low_effort() {
+    check_budget_follows_the_effort(
+        OVER_LOW_BUDGET,
+        IndexingEffort::Low,
+        6,
+        IndexingEffort::Medium,
+    );
+}
+
+#[test]
+fn test_budget_follows_the_medium_effort() {
+    check_budget_follows_the_effort(OVER_BUDGET, IndexingEffort::Medium, 8, IndexingEffort::High);
+}
+
+#[test]
+fn test_budget_follows_the_high_effort() {
+    check_budget_follows_the_effort(
+        OVER_HIGH_BUDGET,
+        IndexingEffort::High,
+        16,
+        IndexingEffort::XHigh,
+    );
 }
 
 /// The next build of a segment over budget decides the same, so it heals the graph with the
