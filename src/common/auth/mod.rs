@@ -17,11 +17,11 @@ use storage::content_manager::errors::StorageError;
 use storage::content_manager::toc::TableOfContent;
 use storage::rbac::Access;
 
+use self::api_keys::ApiKeyStore;
 use self::claims::{Claims, ValueExists};
-use self::jwt_parser::JwtParser;
-use super::strings::ct_eq;
 use crate::common::inference::api_keys::InferenceToken;
 use crate::settings::ServiceConfig;
+pub mod api_keys;
 pub mod claims;
 pub mod jwt_parser;
 
@@ -29,24 +29,11 @@ pub mod jwt_parser;
 pub use storage::rbac::AuthType;
 pub use storage::rbac::auth::Auth;
 
-/// The API keys used for auth
+/// Checks requests against the API keys of this node
 #[derive(Clone)]
 pub struct AuthKeys {
-    /// A key allowing Read or Write operations
-    read_write: Option<String>,
-
-    /// Alternative to `read_write` key
-    alt_read_write: Option<String>,
-
-    /// A key allowing Read operations
-    read_only: Option<String>,
-
-    /// A JWT parser, based on `jwt_secret`, or the read_write key if no JWT secret is set
-    jwt_parser: Option<JwtParser>,
-
-    /// Alternative JWT parser, based on `alt_jwt_secret`, or the alt_read_write key if no JWT
-    /// secret is set
-    alt_jwt_parser: Option<JwtParser>,
+    /// The accepted keys, reloaded at runtime when read from a directory
+    keys: ApiKeyStore,
 
     /// Reject JWTs without an `access` claim, instead of giving them manage access
     jwt_require_access_claim: bool,
@@ -120,56 +107,15 @@ fn warn_missing_access_claim(subject: Option<&str>) {
 }
 
 impl AuthKeys {
-    fn get_jwt_parser(service_config: &ServiceConfig) -> (Option<JwtParser>, Option<JwtParser>) {
-        if service_config.jwt_rbac.unwrap_or_default() {
-            let [(config_key, secret), (alt_config_key, alt_secret)] = service_config.jwt_secrets();
-            (
-                Self::new_jwt_parser(secret, config_key),
-                Self::new_jwt_parser(alt_secret, alt_config_key),
-            )
-        } else {
-            (None, None)
-        }
-    }
-
-    /// An unset or empty secret means no parser.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a non-empty secret is rejected as a JWT key, so a misconfigured key fails
-    /// at startup instead of silently disabling JWT RBAC.
-    fn new_jwt_parser(secret: Option<&str>, config_key: &str) -> Option<JwtParser> {
-        let secret = secret.filter(|s| !s.is_empty())?;
-        match JwtParser::new(secret) {
-            Ok(parser) => Some(parser),
-            Err(err) => panic!("invalid `service.{config_key}` for JWT RBAC: {err}"),
-        }
-    }
-
-    /// Defines the auth scheme given the service config
-    ///
-    /// Returns None if no scheme is specified.
-    pub fn try_create(service_config: &ServiceConfig, toc: Arc<TableOfContent>) -> Option<Self> {
-        let non_empty = |k: Option<String>| k.filter(|k| !k.is_empty());
-        match (
-            non_empty(service_config.api_key.clone()),
-            non_empty(service_config.alt_api_key.clone()),
-            non_empty(service_config.read_only_api_key.clone()),
-        ) {
-            (None, None, None) => None,
-            (read_write, alt_read_write, read_only) => {
-                let (jwt_parser, alt_jwt_parser) = Self::get_jwt_parser(service_config);
-
-                Some(Self {
-                    read_write,
-                    alt_read_write,
-                    read_only,
-                    jwt_parser,
-                    alt_jwt_parser,
-                    jwt_require_access_claim: service_config.jwt_require_access_claim(),
-                    toc,
-                })
-            }
+    pub fn new(
+        keys: ApiKeyStore,
+        service_config: &ServiceConfig,
+        toc: Arc<TableOfContent>,
+    ) -> Self {
+        Self {
+            keys,
+            jwt_require_access_claim: service_config.jwt_require_access_claim(),
+            toc,
         }
     }
 
@@ -186,79 +132,81 @@ impl AuthKeys {
             ));
         };
 
-        if self.can_write(key) {
-            return Ok((
-                Access::full("Read-write access by key"),
-                InferenceToken(None),
-                AuthType::ApiKey,
-                None,
-            ));
-        }
+        let claims = {
+            let keys = self.keys.current();
 
-        if self.can_read(key) {
-            return Ok((
-                Access::full_ro("Read-only access by key"),
-                InferenceToken(None),
-                AuthType::ApiKey,
-                None,
-            ));
-        }
+            if keys.match_read_write(key).is_some() {
+                return Ok((
+                    Access::full("Read-write access by key"),
+                    InferenceToken(None),
+                    AuthType::ApiKey,
+                    None,
+                ));
+            }
 
-        let (claims, errors): (Vec<_>, Vec<_>) =
-            [self.jwt_parser.as_ref(), self.alt_jwt_parser.as_ref()]
-                .into_iter()
-                .flatten()
+            if keys.match_read_only(key).is_some() {
+                return Ok((
+                    Access::full_ro("Read-only access by key"),
+                    InferenceToken(None),
+                    AuthType::ApiKey,
+                    None,
+                ));
+            }
+
+            let (claims, errors): (Vec<_>, Vec<_>) = keys
+                .jwt_parsers()
+                .iter()
                 .filter_map(|p| p.decode(key))
                 .partition_result();
 
-        if let Some(claims) = claims.into_iter().next() {
-            let Claims {
-                sub,
-                exp: _, // already validated on decoding
-                access,
-                value_exists,
-                subject,
-            } = claims;
-
-            if let Some(value_exists) = value_exists {
-                // Route the stateful existence check with the caller's routing token
-                // (the same header used for their reads) so it lands on the same replica
-                // and stays consistent with what those reads see. Seeding from the claim
-                // instead would be useless when claims are shared across tokens — it would
-                // pin every validation to a single replica.
-                let routing_token = get_header(api::HTTP_HEADER_ROUTING_TOKEN)
-                    .filter(|token| !token.is_empty())
-                    .map(|token| RoutingToken::from_bytes(token.as_bytes()));
-
-                self.validate_value_exists(&value_exists, routing_token)
-                    .await?;
-            }
-
-            let access = match access {
-                Some(access) => access,
-                None if self.jwt_require_access_claim => {
-                    return Err(AuthError::Unauthorized(
-                        "JWT has no `access` claim, which this server requires".to_string(),
-                    ));
-                }
+            match claims.into_iter().next() {
+                Some(claims) => claims,
                 None => {
-                    warn_missing_access_claim(subject.as_deref());
-                    Access::full("JWT without an `access` claim")
+                    // A JWT parser rejected the token, or no JWT parser is configured
+                    let error = errors.into_iter().next().unwrap_or_else(|| {
+                        AuthError::Unauthorized("Invalid API key or JWT".to_string())
+                    });
+                    return Err(error);
                 }
-            };
+            }
+        };
 
-            return Ok((access, InferenceToken(sub), AuthType::Jwt, subject));
+        let Claims {
+            sub,
+            exp: _, // already validated on decoding
+            access,
+            value_exists,
+            subject,
+        } = claims;
+
+        if let Some(value_exists) = value_exists {
+            // Route the stateful existence check with the caller's routing token
+            // (the same header used for their reads) so it lands on the same replica
+            // and stays consistent with what those reads see. Seeding from the claim
+            // instead would be useless when claims are shared across tokens — it would
+            // pin every validation to a single replica.
+            let routing_token = get_header(api::HTTP_HEADER_ROUTING_TOKEN)
+                .filter(|token| !token.is_empty())
+                .map(|token| RoutingToken::from_bytes(token.as_bytes()));
+
+            self.validate_value_exists(&value_exists, routing_token)
+                .await?;
         }
 
-        // JTW parser exists, but can't decode the token
-        if let Some(error) = errors.into_iter().next() {
-            return Err(error);
-        }
+        let access = match access {
+            Some(access) => access,
+            None if self.jwt_require_access_claim => {
+                return Err(AuthError::Unauthorized(
+                    "JWT has no `access` claim, which this server requires".to_string(),
+                ));
+            }
+            None => {
+                warn_missing_access_claim(subject.as_deref());
+                Access::full("JWT without an `access` claim")
+            }
+        };
 
-        // No JTW parser configured
-        Err(AuthError::Unauthorized(
-            "Invalid API key or JWT".to_string(),
-        ))
+        Ok((access, InferenceToken(sub), AuthType::Jwt, subject))
     }
 
     /// Validate a request to the internal (p2p) API.
@@ -277,7 +225,7 @@ impl AuthKeys {
             ));
         };
 
-        if self.can_write(key) {
+        if self.keys.current().match_read_write(key).is_some() {
             return Ok((
                 Access::full("Read-write access by key on internal API"),
                 AuthType::ApiKey,
@@ -339,28 +287,6 @@ impl AuthKeys {
 
         Ok(())
     }
-
-    /// Check if a key is allowed to read
-    #[inline]
-    fn can_read(&self, key: &str) -> bool {
-        self.read_only
-            .as_ref()
-            .is_some_and(|ro_key| ct_eq(ro_key, key))
-    }
-
-    /// Check if a key is allowed to write
-    #[inline]
-    fn can_write(&self, key: &str) -> bool {
-        let can_write = self
-            .read_write
-            .as_ref()
-            .is_some_and(|rw_key| ct_eq(rw_key, key));
-        let alt_can_write = self
-            .alt_read_write
-            .as_ref()
-            .is_some_and(|alt_rw_key| ct_eq(alt_rw_key, key));
-        can_write || alt_can_write
-    }
 }
 
 #[cfg(test)]
@@ -383,7 +309,7 @@ mod tests {
         cfg
     }
 
-    /// An empty, temp-dir backed `TableOfContent`. `try_create` only stores it,
+    /// An empty, temp-dir backed `TableOfContent`. `AuthKeys` only stores it,
     /// so this is enough to exercise key parsing. `TempDir` must outlive `toc`.
     fn test_toc() -> (Arc<TableOfContent>, TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -402,6 +328,12 @@ mod tests {
         (Arc::new(toc), dir)
     }
 
+    fn auth_keys(cfg: &ServiceConfig, toc: Arc<TableOfContent>) -> Option<AuthKeys> {
+        ApiKeyStore::init(cfg)
+            .unwrap()
+            .map(|keys| AuthKeys::new(keys, cfg, toc))
+    }
+
     #[test]
     fn empty_api_keys_are_treated_as_unset() {
         let (toc, _dir) = test_toc();
@@ -410,7 +342,7 @@ mod tests {
             config(None, None, Some("")),
             config(Some(""), Some(""), Some("")),
         ] {
-            assert!(AuthKeys::try_create(&cfg, toc.clone()).is_none());
+            assert!(auth_keys(&cfg, toc.clone()).is_none());
         }
     }
 
@@ -418,15 +350,17 @@ mod tests {
     fn single_char_api_keys_are_used() {
         let (toc, _dir) = test_toc();
 
-        let rw = AuthKeys::try_create(&config(Some("x"), None, None), toc.clone()).unwrap();
-        assert!(rw.can_write("x"));
-        assert!(!rw.can_write(""));
-        assert!(!rw.can_write("y"));
+        let rw = auth_keys(&config(Some("x"), None, None), toc.clone()).unwrap();
+        let rw = rw.keys.current();
+        assert!(rw.match_read_write("x").is_some());
+        assert!(rw.match_read_write("").is_none());
+        assert!(rw.match_read_write("y").is_none());
 
-        let ro = AuthKeys::try_create(&config(None, None, Some("r")), toc).unwrap();
-        assert!(ro.can_read("r"));
-        assert!(!ro.can_read(""));
-        assert!(!ro.can_write("r"));
+        let ro = auth_keys(&config(None, None, Some("r")), toc).unwrap();
+        let ro = ro.keys.current();
+        assert!(ro.match_read_only("r").is_some());
+        assert!(ro.match_read_only("").is_none());
+        assert!(ro.match_read_write("r").is_none());
     }
 
     #[test]
@@ -434,7 +368,7 @@ mod tests {
         let (toc, _dir) = test_toc();
         let mut cfg = config(Some("rw"), Some("alt"), Some("ro"));
         cfg.jwt_rbac = Some(true);
-        let keys = AuthKeys::try_create(&cfg, toc).unwrap();
+        let keys = auth_keys(&cfg, toc).unwrap();
 
         let header = |value: &'static str| move |name: &str| (name == "api-key").then_some(value);
         let bearer =
@@ -470,31 +404,31 @@ mod tests {
         assert!(matches!(auth_type, AuthType::ApiKey));
     }
 
+    fn jwt_parser_count(cfg: &ServiceConfig) -> usize {
+        ApiKeyStore::init(cfg)
+            .unwrap()
+            .map_or(0, |keys| keys.current().jwt_parsers().len())
+    }
+
     #[test]
     fn empty_jwt_secret_is_treated_as_unset() {
         let mut cfg = config(Some(""), Some(""), None);
         cfg.jwt_rbac = Some(true);
-        let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
-        assert!(parser.is_none());
-        assert!(alt_parser.is_none());
+        assert_eq!(jwt_parser_count(&cfg), 0);
     }
 
     #[test]
     fn empty_jwt_secret_does_not_affect_other_key() {
         let mut cfg = config(Some(""), Some("x"), None);
         cfg.jwt_rbac = Some(true);
-        let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
-        assert!(parser.is_none());
-        assert!(alt_parser.is_some());
+        assert_eq!(jwt_parser_count(&cfg), 1);
     }
 
     #[test]
     fn single_char_jwt_secret_is_used() {
         let mut cfg = config(Some("x"), None, None);
         cfg.jwt_rbac = Some(true);
-        let (parser, alt_parser) = AuthKeys::get_jwt_parser(&cfg);
-        assert!(parser.is_some());
-        assert!(alt_parser.is_none());
+        assert_eq!(jwt_parser_count(&cfg), 1);
     }
 
     /// Sign `claims` as an HS256 JWT, like a client would.
@@ -525,7 +459,7 @@ mod tests {
         let mut cfg = config(Some(secret), None, None);
         cfg.jwt_rbac = Some(true);
         cfg.jwt_require_access_claim = require_access;
-        (AuthKeys::try_create(&cfg, toc).unwrap(), dir)
+        (auth_keys(&cfg, toc).unwrap(), dir)
     }
 
     /// JWT RBAC keys with API key `key` and the given JWT secrets.
@@ -538,7 +472,7 @@ mod tests {
         cfg.jwt_rbac = Some(true);
         cfg.jwt_secret = jwt_secret.map(String::from);
         cfg.alt_jwt_secret = alt_jwt_secret.map(String::from);
-        (AuthKeys::try_create(&cfg, toc).unwrap(), dir)
+        (auth_keys(&cfg, toc).unwrap(), dir)
     }
 
     #[test]

@@ -48,6 +48,7 @@ use storage::rbac::Access;
 #[cfg(jemalloc)]
 use tikv_jemallocator::Jemalloc;
 
+use crate::common::auth::api_keys::ApiKeyStore;
 use crate::common::helpers::load_tls_client_config;
 use crate::common::inference::service::InferenceService;
 use crate::common::telemetry::TelemetryCollector;
@@ -488,6 +489,9 @@ fn main() -> anyhow::Result<()> {
     // Validate as soon as possible, but we must initialize logging first
     settings.validate_and_warn();
 
+    // API keys, shared by the REST, gRPC and internal gRPC servers
+    let api_keys = ApiKeyStore::init(&settings.service)?;
+
     //
     // Remote indexing
     //
@@ -651,6 +655,7 @@ fn main() -> anyhow::Result<()> {
             bootstrap,
             args.uri.map(|uri| uri.to_string()),
             settings.clone(),
+            api_keys.clone(),
             channel_service,
             propose_receiver,
             telemetry_collector.clone(),
@@ -764,6 +769,7 @@ fn main() -> anyhow::Result<()> {
         let dispatcher_arc = dispatcher_arc.clone();
         let telemetry_collector = telemetry_collector.clone();
         let settings = settings.clone();
+        let api_keys = api_keys.clone();
         let handle = thread::Builder::new()
             .name("web".to_string())
             .spawn(move || {
@@ -774,6 +780,7 @@ fn main() -> anyhow::Result<()> {
                         telemetry_collector,
                         health_checker,
                         settings,
+                        api_keys,
                         logger_handle,
                     ),
                 )
@@ -820,6 +827,7 @@ fn main() -> anyhow::Result<()> {
                         dispatcher_arc,
                         tonic_telemetry_collector,
                         settings,
+                        api_keys,
                         grpc_port,
                         runtime_handle,
                     )
