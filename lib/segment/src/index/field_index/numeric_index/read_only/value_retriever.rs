@@ -80,7 +80,11 @@ where
     /// `NumericIndex::value_retriever` on the writable side.
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             self.get_values(point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .filter_map(Self::value_to_json)

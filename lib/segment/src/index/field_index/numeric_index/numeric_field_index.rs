@@ -65,23 +65,23 @@ where
     pub fn get_ordering_values(
         &self,
         idx: PointOffsetType,
-    ) -> impl Iterator<Item = OrderValue> + 'a {
-        match self {
+    ) -> OperationResult<impl Iterator<Item = OrderValue> + 'a> {
+        Ok(match self {
             NumericFieldIndexView::IntIndex(index) => Either::Left(
                 index
-                    .get_values(idx)
+                    .get_values(idx)?
                     .into_iter()
                     .flatten()
                     .map(OrderValue::Int),
             ),
             NumericFieldIndexView::FloatIndex(index) => Either::Right(
                 index
-                    .get_values(idx)
+                    .get_values(idx)?
                     .into_iter()
                     .flatten()
                     .map(OrderValue::Float),
             ),
-        }
+        })
     }
 }
 
@@ -94,7 +94,10 @@ where
 /// Returned iterators borrow from `&self` — callers hold them within the
 /// scope of the borrow.
 pub trait NumericFieldIndexRead {
-    fn get_ordering_values(&self, idx: PointOffsetType) -> impl Iterator<Item = OrderValue> + '_;
+    fn get_ordering_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_>;
 
     fn stream_range(
         &self,
@@ -107,7 +110,10 @@ where
     I: NumericIndexRead<IntPayloadType> + StreamRange<IntPayloadType>,
     F: NumericIndexRead<FloatPayloadType> + StreamRange<FloatPayloadType>,
 {
-    fn get_ordering_values(&self, idx: PointOffsetType) -> impl Iterator<Item = OrderValue> + '_ {
+    fn get_ordering_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_> {
         NumericFieldIndexView::get_ordering_values(self, idx)
     }
 

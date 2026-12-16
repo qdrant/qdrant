@@ -110,15 +110,18 @@ where
         self.inner.get_telemetry_data()
     }
 
-    pub fn values_count(&self, idx: PointOffsetType) -> usize {
-        self.inner.values_count(idx).unwrap_or_default()
+    pub fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        Ok(self.inner.values_count(idx)?.unwrap_or_default())
     }
 
-    pub fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
+    pub fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
         self.inner.get_values(idx)
     }
 
-    pub fn values_is_empty(&self, idx: PointOffsetType) -> bool {
+    pub fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
         self.inner.values_is_empty(idx)
     }
 
