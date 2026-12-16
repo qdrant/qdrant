@@ -255,7 +255,7 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
                 NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
             }
             ReadOnlyFieldIndex::FullTextIndex(idx) => {
-                FullTextIndexRead::values_count(idx, point_id)
+                FullTextIndexRead::values_count(idx, point_id)?
             }
             ReadOnlyFieldIndex::UuidMapIndex(idx) => {
                 MapIndexRead::values_count(idx, point_id).unwrap_or(0)
@@ -278,7 +278,7 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_is_empty(idx, point_id),
             ReadOnlyFieldIndex::UuidIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
             ReadOnlyFieldIndex::FullTextIndex(idx) => {
-                FullTextIndexRead::values_is_empty(idx, point_id)
+                FullTextIndexRead::values_is_empty(idx, point_id)?
             }
             ReadOnlyFieldIndex::UuidMapIndex(idx) => MapIndexRead::values_is_empty(idx, point_id),
             ReadOnlyFieldIndex::NullIndex(idx) => NullIndexRead::values_is_empty(idx, point_id)?,
