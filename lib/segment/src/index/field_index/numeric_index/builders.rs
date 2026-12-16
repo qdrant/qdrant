@@ -5,7 +5,7 @@ use blobstore::Blob;
 use common::ambient::hw::HwMetric;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
-use common::universal_io::{MmapFs, Populate};
+use common::universal_io::MmapFs;
 use serde_json::Value;
 
 use super::mutable_numeric_index::InMemoryNumericIndex;
@@ -116,12 +116,11 @@ where
     fn finalize(self) -> OperationResult<Self::FieldIndexType> {
         // Same placement a later open would apply, so the built index can serve as-is.
         let memory = self.memory.clamp_to_low_memory();
-        let populate = Populate::from(memory.populate_on_open());
         let on_disk_index = OnDiskNumericIndex::build(
             &MmapFs,
             self.in_memory_index,
             &self.path,
-            populate,
+            memory,
             &self.deleted_points,
         )?;
 

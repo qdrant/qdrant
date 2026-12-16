@@ -2113,6 +2113,9 @@ impl Memory {
 
     /// Whether the backing mmap should be populated on open: the cached placement primes the
     /// page cache, and the pinned placement reads the whole file into heap right after anyway.
+    ///
+    /// Components with several files decide per file instead: payload field indexes take the
+    /// placement itself and skip the files their in-RAM load doesn't read.
     pub fn populate_on_open(self) -> bool {
         match self {
             Self::Cold => false,

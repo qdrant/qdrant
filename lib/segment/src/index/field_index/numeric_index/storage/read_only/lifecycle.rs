@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use blobstore::Blob;
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use common::universal_io::{CachedReadFs, UniversalRead, UniversalReadFs};
 
 use super::super::super::Encodable;
 use super::super::super::mutable_numeric_index::read_only::ReadOnlyAppendableNumericIndex;
@@ -39,12 +39,7 @@ where
         path: &Path,
         memory: Memory,
     ) -> OperationResult<bool> {
-        let populate = match memory.clamp_to_low_memory().populate_on_open() {
-            true => Populate::PreferBackground,
-            false => Populate::No,
-        };
-
-        OnDiskNumericIndex::<T, S>::preopen(fs, path, populate)
+        OnDiskNumericIndex::<T, S>::preopen(fs, path, memory.clamp_to_low_memory())
     }
 
     /// Read-only mirror of [`NumericIndexInner::new_gridstore`][1]: open the
@@ -90,8 +85,7 @@ where
         // Low-memory mode degrades the placement, as the writable open does.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
-        let Some(mmap_index) = OnDiskNumericIndex::open(fs, path, populate, deleted_points)? else {
+        let Some(mmap_index) = OnDiskNumericIndex::open(fs, path, memory, deleted_points)? else {
             return Ok(None);
         };
 

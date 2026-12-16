@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use blobstore::Blob;
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{MmapFs, Populate};
+use common::universal_io::MmapFs;
 
 use super::MapIndex;
 use super::builders::MapIndexMmapBuilder;
@@ -30,8 +30,7 @@ where
         // configuration is untouched.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
-        let Some(on_disk_index) = OnDiskMapIndex::open(&MmapFs, path, populate, deleted_points)?
+        let Some(on_disk_index) = OnDiskMapIndex::open(&MmapFs, path, memory, deleted_points)?
         else {
             return Ok(None);
         };
