@@ -796,6 +796,16 @@ impl Settings {
                      `enforce_internal_auth`.",
                 ));
             }
+
+            // TLS on the external API does not cover the internal (p2p) gRPC API,
+            // which only uses TLS with `cluster.p2p.enable_tls`
+            if self.service.enable_tls && !self.cluster.p2p.enable_tls {
+                warnings.push(String::from(
+                    "`service.enable_tls` is enabled, but `cluster.p2p.enable_tls` is \
+                     disabled. Traffic between peers, including the API key, is not \
+                     encrypted. Enable `cluster.p2p.enable_tls`.",
+                ));
+            }
         }
 
         //
@@ -1277,12 +1287,20 @@ mod tests {
             "service: { enable_tls: true, verify_https_client_certificate: true, api_key: key }",
             "service: { api_key: key, jwt_secret: secret }",
             "service: { api_key: key, jwt_require_access_claim: true }",
+            "{ service: { api_key: key, enable_tls: true }, cluster: { enabled: true } }",
         ] {
             assert_eq!(warnings(yaml).len(), 1, "{yaml}");
         }
         assert!(
             warnings(
                 "service: { enable_tls: true, verify_https_client_certificate: true, grpc_port: null }"
+            )
+            .is_empty()
+        );
+        assert!(
+            warnings(
+                "{ service: { api_key: key, enable_tls: true }, \
+                 cluster: { enabled: true, p2p: { enable_tls: true } } }"
             )
             .is_empty()
         );
