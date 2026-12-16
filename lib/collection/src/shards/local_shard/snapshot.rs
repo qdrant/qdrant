@@ -189,12 +189,13 @@ impl LocalShard {
                 }
 
                 // Compare the reader's manifest with this shard's files only as far as both share
-                // a history. The source manifest is taken before snapshotting: if updates arrive
-                // meanwhile, the fork point can only come out lower, and more files are sent.
+                // a history. This shard's history is read before its segments are snapshotted.
+                // Updates in between only raise its version, so the fork point here is never above
+                // the fork point of the snapshotted data: at worst, more files are sent.
                 let manifest = match manifest {
                     Some(manifest) => {
-                        let source = Self::build_snapshot_manifest(&segments.read(), &generations)?
-                            .history();
+                        let source =
+                            ShardHistory::new(segments.read().max_segment_version(), &generations);
                         let (sync_kind, manifest) = manifest.for_partial_snapshot(&source);
                         log::debug!(
                             "Partial snapshot of shard at version {}: {sync_kind:?}",
