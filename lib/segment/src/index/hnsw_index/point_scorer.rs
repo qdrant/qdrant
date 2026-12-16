@@ -360,7 +360,7 @@ impl<'a> FilteredScorer<'a> {
         point_ids: &mut Vec<PointOffsetType>,
         limit: usize,
     ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
-        self.retain_matches(point_ids, limit);
+        self.retain_matches(point_ids, limit)?;
         self.score_points_unfiltered(point_ids)
     }
 
@@ -373,7 +373,7 @@ impl<'a> FilteredScorer<'a> {
         &mut self,
         point_ids: &mut Vec<PointOffsetType>,
     ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
-        self.retain_matches(point_ids, 0);
+        self.retain_matches(point_ids, 0)?;
 
         if self.scores_buffer.len() < point_ids.len() {
             self.scores_buffer.resize(point_ids.len(), 0.0);
@@ -389,15 +389,19 @@ impl<'a> FilteredScorer<'a> {
     /// Keeps the points of `point_ids` that pass the filters, at most `limit` of them (`0`: no
     /// limit).
     #[inline(always)]
-    fn retain_matches(&self, point_ids: &mut Vec<PointOffsetType>, limit: usize) {
+    fn retain_matches(
+        &self,
+        point_ids: &mut Vec<PointOffsetType>,
+        limit: usize,
+    ) -> OperationResult<()> {
         let mut n = self
             .filters
-            .check_batched(point_ids, Select::Matches, Rest::Discard)
-            .unwrap_or(0 /* TODO(uio): propagate error */);
+            .check_batched(point_ids, Select::Matches, Rest::Discard)?;
         if limit != 0 {
             n = n.min(limit);
         }
         point_ids.truncate(n);
+        Ok(())
     }
 
     /// Scores `point_ids` as points far apart in the storage
