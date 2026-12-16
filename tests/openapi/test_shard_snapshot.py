@@ -6,6 +6,7 @@ import requests
 from .helpers.collection_setup import basic_collection_setup, drop_collection
 from .helpers.helpers import qdrant_host_headers, request_with_validation
 from .helpers.settings import QDRANT_HOST
+from .helpers.snapshot import edit_snapshot_file
 
 
 @pytest.fixture(autouse=True)
@@ -353,3 +354,40 @@ def test_shard_snapshot_security(collection_name):
     )
     assert not response.ok
     assert response.status_code == 404
+
+
+def _upload_with_invalid_replica_state(snapshot, endpoint):
+    snapshot = edit_snapshot_file(snapshot, 'replica_state.json', lambda _: b'{"is_local": 1}')
+    response = requests.post(
+        f"{QDRANT_HOST}{endpoint}",
+        params={'wait': 'true'},
+        files={'snapshot': ('bad.snapshot', snapshot, 'application/octet-stream')},
+        headers=qdrant_host_headers(),
+    )
+    assert response.status_code == 400
+    assert 'Snapshot replica state is invalid' in response.text
+
+
+def test_upload_shard_snapshot_with_invalid_replica_state_is_bad_request(collection_name):
+    response = requests.get(
+        f"{QDRANT_HOST}/collections/{collection_name}/shards/0/snapshot",
+        headers=qdrant_host_headers(),
+    )
+    assert response.ok
+    _upload_with_invalid_replica_state(
+        response.content,
+        f"/collections/{collection_name}/shards/0/snapshots/upload",
+    )
+
+
+def test_recover_partial_snapshot_with_invalid_replica_state_is_bad_request(collection_name):
+    response = requests.post(
+        f"{QDRANT_HOST}/collections/{collection_name}/shards/0/snapshot/partial/create",
+        json={'segments': {}},
+        headers=qdrant_host_headers(),
+    )
+    assert response.ok
+    _upload_with_invalid_replica_state(
+        response.content,
+        f"/collections/{collection_name}/shards/0/snapshot/partial/recover",
+    )
