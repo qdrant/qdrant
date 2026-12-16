@@ -663,6 +663,19 @@ fn main() -> anyhow::Result<()> {
 
         handles.push(handle);
 
+        // Marker cleanup needs an up-to-date hash ring, the health checker enables it once this
+        // peer caught up. It only advances on `/readyz` calls, drive it until then. This ends
+        // right after startup, and doesn't wait for readiness: a shard that never heals would
+        // keep marker cleanup off.
+        if let Some(health_checker) = health_checker.clone() {
+            let _catch_up_handle = runtime_handle.spawn(async move {
+                while !health_checker.is_caught_up() {
+                    health_checker.notify_task();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
+
         let toc_arc_clone = toc_arc.clone();
         let consensus_state_clone = consensus_state.clone();
         let _cancel_transfer_handle = runtime_handle.spawn(async move {
@@ -717,6 +730,9 @@ fn main() -> anyhow::Result<()> {
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
         telemetry_collector = Arc::new(telemetry);
         health_checker = None;
+
+        // No consensus to catch up with
+        runtime_handle.block_on(toc_arc.enable_marker_cleanup());
     };
 
     //

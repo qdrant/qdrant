@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use common::fs::safe_delete_with_suffix;
 use common::save_on_disk::{self, SaveOnDisk};
@@ -17,6 +18,7 @@ use crate::shards::local_shard::LocalShard;
 use crate::shards::replica_set::replica_set_state::ReplicaSetState;
 use crate::shards::shard::{PeerId, Shard};
 use crate::shards::shard_config::ShardConfig;
+use crate::shards::shard_holder::cleanup_marker::{read_marker, snapshot_marker};
 use crate::shards::shard_trait::ShardOperation as _;
 use crate::shards::{remove_shard_initializing_flag, shard_initializing_flag_path};
 
@@ -80,6 +82,23 @@ impl ShardReplicaSet {
             ))
         })?;
 
+        // Carry the cleanup marker, the archived data holds the stray points it stands for. Check
+        // before the data is archived: a cleanup may remove the marker before its deletes reach
+        // the archive. Once archived, check whether the shard was marked meanwhile: the data may
+        // hold copies whose marker a cleanup already removed again.
+        let marks_before = self.cleanup_marks.load(Ordering::Acquire);
+        let (cleanup_marker, recheck_marks) = match &*local_read {
+            Some(Shard::Local(_) | Shard::ForwardProxy(_) | Shard::QueueProxy(_))
+                if replica_state.is_local =>
+            {
+                match read_marker(&self.shard_path) {
+                    Some(_) => (Some(snapshot_marker()?), None),
+                    None => (None, Some(self.cleanup_marks.clone())),
+                }
+            }
+            Some(_) | None => (None, None),
+        };
+
         // Don't archive local data the captured replica state doesn't claim,
         // restore would skip it anyway
         let maybe_local_snapshot_future = match &*local_read {
@@ -98,6 +117,17 @@ impl ShardReplicaSet {
 
             if let Some(local_snapshot_future) = maybe_local_snapshot_future {
                 local_snapshot_future.await?;
+            }
+
+            let marked_meanwhile =
+                recheck_marks.is_some_and(|marks| marks.load(Ordering::Acquire) != marks_before);
+            let cleanup_marker = match cleanup_marker {
+                Some(marker) => Some(marker),
+                None if marked_meanwhile => Some(snapshot_marker()?),
+                None => None,
+            };
+            if let Some((marker, marker_path)) = cleanup_marker {
+                tar.append_data(marker, marker_path).await?;
             }
 
             tar.append_data(replica_state_bytes, Path::new(REPLICA_STATE_FILE))

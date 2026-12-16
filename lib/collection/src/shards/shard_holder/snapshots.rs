@@ -23,6 +23,7 @@ use crate::operations::snapshot_ops::{SnapshotDescription, unique_snapshot_times
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::{PeerId, ShardId};
+use crate::shards::shard_holder::cleanup_marker::read_marker;
 use crate::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
 use crate::shards::transfer::RecoveryStage;
 
@@ -343,10 +344,39 @@ impl ShardHolder {
             .get_shard(shard_id)
             .ok_or_else(|| shard_not_found_error(shard_id))?;
 
+        // A snapshot of a marked shard holds its stray points, clean them here too. Restoring only
+        // moves the data files, the marker of the snapshot doesn't come along.
+        let cleanup = match recovery_type {
+            RecoveryType::Full => read_marker(snapshot_shard_path).is_some(),
+            // Read replicas must not change their segments. Once the source is cleaned, the next
+            // partial snapshot brings its deletes.
+            RecoveryType::Partial => false,
+        };
+
+        // Mark before restoring, so a crash right after the restore still leaves a marker
+        if cleanup {
+            self.cleanup_markers.mark(replica_set)?;
+        }
+
         // `ShardReplicaSet::restore_local_replica_from` is *not* cancel safe
         let res = replica_set
             .restore_local_replica_from(snapshot_shard_path, recovery_type, collection_path, cancel)
             .await?;
+
+        // Mark again, a cleanup may have cleaned the replaced data and removed the first marker
+        if cleanup && res {
+            self.cleanup_markers.mark(replica_set)?;
+        }
+
+        // A partial recovery makes the data a copy of its source, an older marker doesn't apply
+        // anymore and its cleanup would change the segments
+        if res
+            && recovery_type.is_partial()
+            && let Some(marker) = self.cleanup_markers.read(&replica_set.shard_path)
+        {
+            self.cleanup_markers
+                .unmark(&replica_set.shard_path, marker)?;
+        }
 
         Ok(res)
     }
