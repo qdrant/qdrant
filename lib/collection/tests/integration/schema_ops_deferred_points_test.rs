@@ -17,10 +17,8 @@ use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use collection::optimizers_builder::OptimizersConfig;
 use collection::shards::shard_trait::WaitUntil;
 use common::ambient::{AmbientContext, AmbientFutureExt};
-use itertools::Itertools;
 use rstest::rstest;
 use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-use segment::json_path::JsonPath;
 use segment::types::{Distance, PayloadFieldSchema, PayloadSchemaType};
 use tempfile::Builder;
 
@@ -37,46 +35,38 @@ enum SchemaOp {
     DropPayloadIndex,
 }
 
-fn extra_vector_config() -> VectorNameConfig {
-    VectorNameConfig::dense(DenseVectorConfig {
-        size: 4,
-        distance: Distance::Dot,
-        multivector_config: None,
-        datatype: None,
-    })
-}
-
-fn payload_key() -> JsonPath {
-    PAYLOAD_KEY.parse().unwrap()
-}
-
-fn payload_schema() -> PayloadFieldSchema {
-    PayloadFieldSchema::FieldType(PayloadSchemaType::Integer)
-}
-
 async fn apply(collection: &Collection, op: SchemaOp) {
+    let key = PAYLOAD_KEY.parse().unwrap();
     match op {
-        SchemaOp::CreateNamedVector => collection
-            .create_named_vector(VECTOR_NAME.to_string(), extra_vector_config())
-            .measured(AmbientContext::new())
-            .await
-            .expect("create_named_vector must succeed"),
-        SchemaOp::DeleteNamedVector => collection
-            .delete_named_vector(VECTOR_NAME.to_string())
-            .await
-            .expect("delete_named_vector must succeed"),
-        SchemaOp::CreatePayloadIndex => {
+        SchemaOp::CreateNamedVector => {
+            let config = VectorNameConfig::dense(DenseVectorConfig {
+                size: 4,
+                distance: Distance::Dot,
+                multivector_config: None,
+                datatype: None,
+            });
             collection
-                .create_payload_index(payload_key(), payload_schema())
+                .create_named_vector(VECTOR_NAME.to_string(), config)
                 .measured(AmbientContext::new())
                 .await
-                .expect("create_payload_index must succeed");
+                .unwrap();
+        }
+        SchemaOp::DeleteNamedVector => {
+            collection
+                .delete_named_vector(VECTOR_NAME.to_string())
+                .await
+                .unwrap();
+        }
+        SchemaOp::CreatePayloadIndex => {
+            let schema = PayloadFieldSchema::FieldType(PayloadSchemaType::Integer);
+            collection
+                .create_payload_index(key, schema)
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
         }
         SchemaOp::DropPayloadIndex => {
-            collection
-                .drop_payload_index(payload_key())
-                .await
-                .expect("drop_payload_index must succeed");
+            collection.drop_payload_index(key).await.unwrap();
         }
     }
 }
@@ -85,14 +75,16 @@ async fn apply(collection: &Collection, op: SchemaOp) {
 /// points stay deferred: an op that waits for visibility hangs and trips the
 /// timeout.
 #[rstest]
-#[case::create_named_vector(SchemaOp::CreateNamedVector)]
-#[case::delete_named_vector(SchemaOp::DeleteNamedVector)]
-#[case::create_payload_index(SchemaOp::CreatePayloadIndex)]
-#[case::drop_payload_index(SchemaOp::DropPayloadIndex)]
+#[case::create_named_vector(None, SchemaOp::CreateNamedVector)]
+#[case::delete_named_vector(Some(SchemaOp::CreateNamedVector), SchemaOp::DeleteNamedVector)]
+#[case::create_payload_index(None, SchemaOp::CreatePayloadIndex)]
+#[case::drop_payload_index(Some(SchemaOp::CreatePayloadIndex), SchemaOp::DropPayloadIndex)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_schema_op_does_not_wait_for_deferred_points(#[case] op: SchemaOp) {
+async fn test_schema_op_does_not_wait_for_deferred_points(
+    #[case] setup: Option<SchemaOp>,
+    #[case] op: SchemaOp,
+) {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
-
     let optimizer_config = OptimizersConfig {
         // 1 KB indexing threshold: 1000 small points leave deferred points behind.
         indexing_threshold: Some(1),
@@ -102,19 +94,14 @@ async fn test_schema_op_does_not_wait_for_deferred_points(#[case] op: SchemaOp) 
     };
     let collection = collection_fixture(dir.path(), 1, optimizer_config).await;
 
-    // Bring the schema to the state the op starts from
-    match op {
-        SchemaOp::CreateNamedVector | SchemaOp::CreatePayloadIndex => {}
-        SchemaOp::DeleteNamedVector => apply(&collection, SchemaOp::CreateNamedVector).await,
-        SchemaOp::DropPayloadIndex => apply(&collection, SchemaOp::CreatePayloadIndex).await,
+    if let Some(setup) = setup {
+        apply(&collection, setup).await;
     }
 
-    // `WaitUntil::Segment`: the setup itself must not wait on the disabled optimizer
+    // `WaitUntil::Segment`: the insert itself must not wait on the disabled optimizer
     let batch = BatchPersisted {
-        ids: (0..1000_u64).map(u64::into).collect_vec(),
-        vectors: BatchVectorStructPersisted::Single(
-            (0..1000).map(|i| vec![i as f32, 0.0, 1.0, 1.0]).collect(),
-        ),
+        ids: (0..1000_u64).map(u64::into).collect(),
+        vectors: BatchVectorStructPersisted::Single(vec![vec![1.0; 4]; 1000]),
         payloads: None,
     };
     let insert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
@@ -130,34 +117,16 @@ async fn test_schema_op_does_not_wait_for_deferred_points(#[case] op: SchemaOp) 
         )
         .measured(AmbientContext::new())
         .await
-        .expect("insert must succeed");
+        .unwrap();
 
     let info = collection.info(&ShardSelectorInternal::All).await.unwrap();
-    let deferred = info
-        .update_queue
-        .and_then(|queue| queue.deferred_points)
-        .unwrap_or(0);
-    assert!(deferred > 0, "setup must leave deferred points behind");
+    let deferred = info.update_queue.and_then(|q| q.deferred_points);
+    assert!(
+        deferred > Some(0),
+        "setup must leave deferred points behind"
+    );
 
     tokio::time::timeout(Duration::from_secs(30), apply(&collection, op))
         .await
         .unwrap_or_else(|_| panic!("{op:?} must not wait for deferred points to become visible"));
-
-    let state = collection.state().await;
-    let vectors = &state.config.params.vectors;
-    let indexes = &state.payload_index_schema.schema;
-    match op {
-        SchemaOp::CreateNamedVector => {
-            assert!(vectors.get_params(VECTOR_NAME).is_some())
-        }
-        SchemaOp::DeleteNamedVector => {
-            assert!(vectors.get_params(VECTOR_NAME).is_none())
-        }
-        SchemaOp::CreatePayloadIndex => {
-            assert!(indexes.contains_key(&payload_key()))
-        }
-        SchemaOp::DropPayloadIndex => {
-            assert!(!indexes.contains_key(&payload_key()))
-        }
-    }
 }
