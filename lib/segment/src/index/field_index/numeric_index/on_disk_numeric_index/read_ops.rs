@@ -5,7 +5,7 @@ use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{BLOCK_SIZE_BYTES, ReadRange, UniversalRead, UserData};
-use itertools::Either;
+use itertools::{Either, Itertools};
 
 use super::super::Encodable;
 use super::super::numeric_index_read::NumericIndexRead;
@@ -92,7 +92,7 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
     {
         let positions = self.range_positions(&start_bound, &end_bound)?;
         Ok(LazyRange::new(self, start_bound, end_bound, positions)
-            .map(|point| point.map(|Point { val, idx, .. }| (val, idx))))
+            .map_ok(|Point { val, idx, .. }| (val, idx)))
     }
 
     /// Cheap `O(log n)` boundary search over the on-disk sorted pairs.

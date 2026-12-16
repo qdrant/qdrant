@@ -1,5 +1,5 @@
 use common::types::PointOffsetType;
-use itertools::Either;
+use itertools::{Either, Itertools};
 
 use super::numeric_index_read::NumericIndexRead;
 use super::{NumericIndexInner, ReadOnlyNumericIndexInner, StreamRange};
@@ -48,12 +48,12 @@ where
             NumericFieldIndexView::IntIndex(index) => Either::Left(
                 index
                     .stream_range(range)?
-                    .map(|item| item.map(|(v, p)| (OrderValue::from(v), p))),
+                    .map_ok(|(v, p)| (OrderValue::from(v), p)),
             ),
             NumericFieldIndexView::FloatIndex(index) => Either::Right(
                 index
                     .stream_range(range)?
-                    .map(|item| item.map(|(v, p)| (OrderValue::from(v), p))),
+                    .map_ok(|(v, p)| (OrderValue::from(v), p)),
             ),
         })
     }
