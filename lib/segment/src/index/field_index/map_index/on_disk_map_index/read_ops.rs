@@ -198,6 +198,10 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         })
     }
 
+    fn for_each_value_skips_postings(&self) -> bool {
+        self.storage.value_to_points.for_each_key_skips_values()
+    }
+
     fn for_each_count_per_value(
         &self,
         deferred_internal_id: Option<PointOffsetType>,

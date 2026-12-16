@@ -109,6 +109,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()>;
 
+    /// Whether [`Self::for_each_value`] reads the values without their postings.
+    /// If not, it reads as much as [`Self::for_each_value_map`].
+    fn for_each_value_skips_postings(&self) -> bool {
+        true
+    }
+
     /// Iterate `(value, count)` pairs.
     ///
     /// `deferred_internal_id` (mutable / mmap only) restricts the count to
@@ -267,8 +273,9 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         })?;
         let max_points = self.get_values_count().saturating_sub(excluded_values);
         let bitset_bytes = self.get_indexed_points().div_ceil(8);
-        // Most postings are excluded: look the kept values up rather than read every posting.
-        let read = if excluded_values > max_points {
+        // Most postings are excluded: look the kept values up rather than read every posting,
+        // unless the walk over the values reads every posting anyway.
+        let read = if excluded_values > max_points && self.for_each_value_skips_postings() {
             ExceptRead::KeptValues
         } else {
             ExceptRead::AllPostings
@@ -531,6 +538,14 @@ where
             MapIndex::Mutable(index) => index.iter_for_values(values),
             MapIndex::Immutable(index) => index.iter_for_values(values),
             MapIndex::OnDisk(index) => index.iter_for_values(values),
+        }
+    }
+
+    fn for_each_value_skips_postings(&self) -> bool {
+        match self {
+            MapIndex::Mutable(index) => index.for_each_value_skips_postings(),
+            MapIndex::Immutable(index) => index.for_each_value_skips_postings(),
+            MapIndex::OnDisk(index) => index.for_each_value_skips_postings(),
         }
     }
 

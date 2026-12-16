@@ -117,6 +117,12 @@ where
         self.header.buckets_count as usize
     }
 
+    /// Whether [`Self::for_each_key`] reads only the keys. If not, it reads the whole file,
+    /// as [`Self::for_each_entry`] does.
+    pub fn for_each_key_skips_values(&self) -> bool {
+        self.average_entry_size >= SEQUENTIAL_READ_THRESHOLD
+    }
+
     /// Populate the RAM cache for the backing file.
     pub fn populate(&self) -> UioResult<()> {
         self.storage.populate()
@@ -189,7 +195,7 @@ where
         F: FnMut(&K) -> Result<(), E>,
         E: From<UniversalIoError>,
     {
-        if self.average_entry_size < SEQUENTIAL_READ_THRESHOLD {
+        if !self.for_each_key_skips_values() {
             self.for_each_entry(|key, _| f(key))
         } else {
             let buckets = self.storage.read(

@@ -1122,7 +1122,8 @@ fn test_uuid_except_filter(#[case] index_type: IndexType) {
 
     let _scope = ambient::test_guard();
     let uuids: Vec<UuidIntType> = (1..=4).map(|i| i * 1_000_000_007).collect();
-    let data: Vec<Vec<UuidIntType>> = (0..200)
+    // Enough points for the on-disk walk over the values to skip the postings.
+    let data: Vec<Vec<UuidIntType>> = (0..10_000)
         .map(|point| match point % 4 {
             0 => vec![uuids[0]],
             1 => vec![uuids[0], uuids[1]],
@@ -1136,6 +1137,7 @@ fn test_uuid_except_filter(#[case] index_type: IndexType) {
     let mut index = load_map_index::<UuidIntType>(&data, temp_dir.path(), index_type);
     // Point 2 would match; a deleted point must not be returned.
     index.remove_point(2).unwrap();
+    assert!(index.for_each_value_skips_postings());
 
     // The second set excludes most postings.
     for excluded in [vec![uuids[0]], vec![uuids[0], uuids[2], uuids[3]]] {

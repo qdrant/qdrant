@@ -182,6 +182,14 @@ where
         }
     }
 
+    fn for_each_value_skips_postings(&self) -> bool {
+        match self {
+            ReadOnlyMapIndex::Appendable(index) => index.for_each_value_skips_postings(),
+            ReadOnlyMapIndex::Immutable(index) => index.for_each_value_skips_postings(),
+            ReadOnlyMapIndex::OnDisk(index) => index.for_each_value_skips_postings(),
+        }
+    }
+
     fn storage_type(&self) -> StorageType {
         match self {
             ReadOnlyMapIndex::Appendable(index) => index.storage_type(),
