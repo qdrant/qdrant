@@ -10,10 +10,9 @@ use common::types::{DeferredBehavior, PointOffsetType, ScoreType, ScoredPointOff
 
 use super::StructPayloadIndexReadView;
 use super::materialization::MaterializationHint;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::id_tracker::IdTrackerRead;
-use crate::index::PayloadIndexRead;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::index::field_index::{
@@ -26,6 +25,7 @@ use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
+use crate::index::{FilterCandidates, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -303,6 +303,49 @@ where
 
             Ok(EitherVariant::D(iter.take(first_n)))
         }
+    }
+
+    fn filter_candidates(
+        &self,
+        filter: &Filter,
+        query_cardinality: &CardinalityEstimation,
+        max_points: usize,
+        is_stopped: &AtomicBool,
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<Option<FilterCandidates>> {
+        if query_cardinality.primary_clauses.is_empty() {
+            return Ok(None);
+        }
+        let primary_iterators: Option<Vec<_>> = query_cardinality
+            .primary_clauses
+            .iter()
+            // Read lazily: the listing stops after `max_points + 1` candidates
+            .map(|clause| self.query_field(&clause.condition, Some(max_points.saturating_add(1))))
+            .collect::<OperationResult<_>>()?;
+        let Some(primary_iterators) = primary_iterators else {
+            return Ok(None);
+        };
+        let mut visited_list = self.visited_pool.get(self.id_tracker.total_point_count());
+        // Primary clause iterators come from field indexes and don't go through the mapping
+        let points: Vec<PointOffsetType> = self
+            .id_tracker
+            .point_mappings()
+            .filter_deferred_and_deleted(primary_iterators.into_iter().flatten(), deferred_behavior)
+            .stop_if(is_stopped)
+            .filter(|&id| !visited_list.check_and_update_visited(id))
+            .take(max_points.saturating_add(1))
+            .collect();
+        check_process_stopped(is_stopped)?;
+        if points.len() > max_points {
+            return Ok(None);
+        }
+        let primary_clauses_match_filter =
+            self.primary_clauses_match_filter(filter, query_cardinality)?;
+        Ok(Some(if primary_clauses_match_filter {
+            FilterCandidates::Matches(points)
+        } else {
+            FilterCandidates::Superset(points)
+        }))
     }
 
     fn indexed_points(&self, field: PayloadKeyTypeRef) -> OperationResult<usize> {
