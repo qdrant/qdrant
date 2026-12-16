@@ -11,6 +11,7 @@ use common::tar_unpack::tar_unpack_file;
 use common::types::{DeferredBehavior, PointOffsetType};
 use fs_err as fs;
 
+use super::snapshot_validation::validate_restored_segment;
 use super::{
     DEPRECATED_PAYLOAD_ROCKSDB_BACKUP_PATH, DEPRECATED_ROCKSDB_BACKUP_PATH, SEGMENT_STATE_FILE,
     SNAPSHOT_FILES_PATH, SNAPSHOT_PATH, Segment,
@@ -643,9 +644,10 @@ impl Segment {
         Ok(applied)
     }
 
-    /// `op_num` is only used to bump the payload-storage entry in
-    /// `Segment::version_tracker`, so pass `None` when there is no
-    /// associated operation (e.g. repair on load).
+    /// `op_num` is the version the id tracker records the delete with, if it
+    /// records delete versions, and bumps the payload-storage entry in
+    /// `Segment::version_tracker`. Pass `None` when there is no associated
+    /// operation (e.g. repair on load).
     pub fn delete_point_internal(
         &mut self,
         internal_id: PointOffsetType,
@@ -658,7 +660,10 @@ impl Segment {
             // deleted bitslice (see
             // `PointMappingsRefEnum::filter_deferred_and_deleted`). Payload
             // storage is untouched, so the version tracker is not bumped.
-            return self.id_tracker.borrow_mut().drop_internal(internal_id);
+            return self
+                .id_tracker
+                .borrow_mut()
+                .drop_internal(internal_id, op_num);
         }
 
         // Mark point as deleted, drop mapping
@@ -669,7 +674,7 @@ impl Segment {
         // `drop_internal` updates the id tracker's deferred-deleted counter when
         // the point sits at or above the deferred threshold, with double-delete
         // protection inside `PointMappings::drop`.
-        id_tracker.drop_internal(internal_id)?;
+        id_tracker.drop_internal(internal_id, op_num)?;
         drop(id_tracker);
 
         self.version_tracker.set_payload(op_num);
@@ -735,6 +740,8 @@ impl Segment {
 
     /// Unpacks and restores the segment snapshot in-place. The original
     /// snapshot is destroyed in the process.
+    ///
+    /// A snapshot is untrusted, so the restored segment is validated before it may be loaded.
     ///
     /// Both of the following calls would result in a directory
     /// `foo/bar/segment-id/` with the segment data:
@@ -841,6 +848,7 @@ impl Segment {
     ///
     /// Returns an error if any inconsistency is found
     pub fn check_data_consistency(&self) -> OperationResult<()> {
+        let _scope = ambient::unmeasured_guard(reason("Internal operation"));
         let id_tracker = self.id_tracker.borrow();
 
         // dangling internal ids
@@ -960,13 +968,14 @@ fn restore_snapshot_in_place(snapshot_path: &Path) -> OperationResult<()> {
         }
     };
 
-    if !is_tar {
+    let segment_path = if !is_tar {
         log::debug!(
             "Extracting segment {} from {:?} snapshot",
             segment_id,
             SnapshotFormat::Streamable
         );
         unpack_snapshot(snapshot_path)?;
+        snapshot_path.to_path_buf()
     } else {
         let segment_path = segments_dir.join(segment_id);
         tar_unpack_file(snapshot_path, &segment_path)?;
@@ -991,7 +1000,11 @@ fn restore_snapshot_in_place(snapshot_path: &Path) -> OperationResult<()> {
         }
 
         fs::remove_file(snapshot_path)?;
-    }
+        segment_path
+    };
+
+    // A snapshot is untrusted, check it before the segment can be loaded
+    validate_restored_segment(&segment_path)?;
 
     Ok(())
 }

@@ -17,7 +17,7 @@ use collection::shards::CollectionId;
 use collection::shards::shard::PeerId;
 use common::defaults;
 use futures::future::join_all;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, ReentrantMutex, RwLock};
 use raft::eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, Entry as RaftEntry, EntryType};
 use raft::{GetEntriesContext, RaftState, RawNode, SoftState, Storage};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use tokio::time::error::Elapsed;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::transport::Uri;
 
-use self::state_machine::CachedStateMachine;
+use self::state_machine::{CachedStateMachine, Invalidation};
 use super::CollectionContainer;
 use super::alias_mapping::AliasMapping;
 use super::consensus_ops::{ConsensusOperations, SnapshotStatus};
@@ -38,12 +38,14 @@ use crate::content_manager::consensus::entry_queue::EntryId;
 use crate::content_manager::consensus::operation_sender::OperationSender;
 use crate::content_manager::consensus::persistent::Persistent;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 use crate::types::{
     ClusterInfo, ClusterStatus, ConsensusThreadStatus, MessageSendErrors, PeerAddressById,
     PeerInfo, PeerMetadataById, RaftInfo,
 };
 
 mod action_applier;
+pub mod local_patch;
 pub mod state_machine;
 mod validation;
 
@@ -53,8 +55,13 @@ pub mod prelude {
     pub type ConsensusState = super::ConsensusManager<TableOfContent>;
 }
 
-/// Allow us updating our peer metadata once every 60 seconds
-const CONSENSUS_PEER_METADATA_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
+/// Applying an entry blocks Raft ticks and messages on the consensus thread, so log slower entries.
+const SLOW_ENTRY_APPLY: Duration = Duration::from_secs(1);
+
+/// Minimum delay between proposals of our peer metadata while it is outdated in consensus.
+///
+/// A proposal is dropped if the leader changes before it commits, so this is also the retry delay.
+const CONSENSUS_PEER_METADATA_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SnapshotData {
@@ -68,6 +75,9 @@ pub struct SnapshotData {
     /// `None` when the snapshot was taken by a peer that predates global quotas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_config: Option<QuotaConfig>,
+    /// `None` when the snapshot was taken by a peer that predates the shared indexing switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_indexing: Option<SharedIndexingConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -116,6 +126,11 @@ pub struct ConsensusManager<C: CollectionContainer> {
     applied_log: AppliedEntryRing,
     /// Consensus state machine used to plan application and check applied state
     state_machine: Mutex<CachedStateMachine>,
+    /// Serializes changes to applied state (entries, Raft snapshots, local state patches)
+    /// with each other and with reads of the whole applied state.
+    ///
+    /// Reentrant, because Raft can call `Storage::snapshot` while entries are applied.
+    apply_lock: ReentrantMutex<()>,
 }
 
 impl<C: CollectionContainer> ConsensusManager<C> {
@@ -147,6 +162,10 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         }
 
         let state_machine = CachedStateMachine::new(toc.as_ref(), &persistent_state);
+        log::info!(
+            "Consensus state machine initialized: {}",
+            state_machine.summary(),
+        );
 
         Ok(Self {
             persistent: RwLock::new(persistent_state),
@@ -163,6 +182,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             next_peer_metadata_update_attempt: Mutex::new(Instant::now()),
             applied_log: Default::default(),
             state_machine: Mutex::new(state_machine),
+            apply_lock: ReentrantMutex::new(()),
         })
     }
 
@@ -209,9 +229,17 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     }
 
     pub fn record_message_send_success(&self, peer_address: &Uri) {
-        self.message_send_failures
+        let failures = self
+            .message_send_failures
             .write()
             .remove(&peer_address.to_string());
+
+        if let Some(failures) = failures {
+            log::info!(
+                "Sent message to {peer_address} after {} failed attempts",
+                failures.count,
+            );
+        }
     }
 
     pub fn record_consensus_working(&self) {
@@ -376,6 +404,8 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     /// Return `true` if consensus should be stopped (peer removed)
     /// Return `false` if everything is ok.
     pub fn apply_entries<T: Storage>(&self, raw_node: &mut RawNode<T>) -> anyhow::Result<bool> {
+        let _apply_guard = self.apply_lock.lock();
+
         let result = self.apply_entries_impl(raw_node);
 
         // Consensus reapplies a failed entry after restart.
@@ -384,7 +414,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         // while the in-memory state machine has applied it completely.
         // Reload the state those writes left behind before planning the retry.
         if result.is_err() {
-            self.invalidate_state_machine();
+            self.invalidate_state_machine(Invalidation::EntryFailed);
         }
 
         result
@@ -405,69 +435,47 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                 break;
             };
 
-            log::debug!("Applying committed entry with index {entry_index}");
-
             let entry = self
                 .wal
                 .lock()
                 .entry(entry_index)
-                .context(format!("Failed to get entry at index {entry_index}"))?;
+                .with_context(|| format!("Failed to get entry at index {entry_index}"))?;
 
             let apply_started = Instant::now();
 
-            let stop_consensus: bool = if entry.data.is_empty() {
-                // Empty entry, when the peer becomes Leader it will send an empty entry.
-                false
-            } else {
-                match entry.get_entry_type() {
-                    EntryType::EntryNormal => {
-                        let operation_result = self.apply_normal_entry(&entry);
+            let stop_consensus = match entry.get_entry_type() {
+                // When the peer becomes leader it will send an empty entry.
+                _ if entry.data.is_empty() => false,
 
-                        match operation_result {
-                            Ok(status) => {
-                                log::debug!(
-                                    "Successfully applied consensus operation entry. \
-                                     Index: {}, status: {status}",
-                                    entry.index,
-                                );
+                EntryType::EntryNormal => {
+                    let operation_result = self.apply_normal_entry(&entry);
 
-                                false
-                            }
+                    match operation_result {
+                        Ok(_) => false,
 
-                            Err(err @ StorageError::ServiceError { .. }) => {
-                                // This is a service error - stop consensus. Peer can be restarted when the problem is fixed.
-                                return Err(err)
-                                    .context("Failed to apply collection meta operation entry");
-                            }
-
-                            Err(err) => {
-                                log::warn!(
-                                    "Failed to apply collection meta operation entry with user error: {err}",
-                                );
-
-                                // This is a user error so we can safely consider it applied but with error as it was incorrect.
-                                false
-                            }
+                        Err(err @ StorageError::ServiceError { .. }) => {
+                            // This is a service error - stop consensus. Peer can be restarted when the problem is fixed.
+                            return Err(err).with_context(|| {
+                                format!("Failed to apply consensus entry index={entry_index}")
+                            });
                         }
+
+                        // This is a user error so we can safely consider it applied but with error as it was incorrect.
+                        // The state machine has already logged the rejection.
+                        Err(_) => false,
                     }
+                }
 
-                    EntryType::EntryConfChangeV2 => {
-                        let stop_consensus = self
-                            .apply_conf_change_entry(&entry, raw_node)
-                            .context("Failed to apply configuration change entry")?;
+                EntryType::EntryConfChangeV2 => self
+                    .apply_conf_change_entry(&entry, raw_node)
+                    .with_context(|| {
+                        format!("Failed to apply consensus configuration entry index={entry_index}")
+                    })?,
 
-                        log::debug!(
-                            "Successfully applied configuration change entry. \
-                             Index: {}, stop consensus: {stop_consensus}",
-                            entry.index,
-                        );
-
-                        stop_consensus
-                    }
-
-                    ty @ EntryType::EntryConfChange => {
-                        return Err(anyhow!("Unexpected entry type: {ty:?}"));
-                    }
+                ty @ EntryType::EntryConfChange => {
+                    return Err(anyhow!(
+                        "Unexpected consensus entry type {ty:?} index={entry_index}"
+                    ));
                 }
             };
 
@@ -480,7 +488,15 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                 .entry_applied()
                 .context("Failed to save new state of applied entries queue")?;
 
-            self.applied_log.record(&entry, apply_started.elapsed());
+            let elapsed = apply_started.elapsed();
+            if elapsed >= SLOW_ENTRY_APPLY {
+                log::warn!(
+                    "Consensus thread blocked for {elapsed:?} \
+                     while applying consensus entry index={entry_index}",
+                );
+            }
+
+            self.applied_log.record(&entry, elapsed);
         }
 
         Ok(false) // do not stop consensus
@@ -612,7 +628,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             ));
         }
 
-        let result = self.apply_with_state_machine(&operation);
+        let result = self.apply_with_state_machine(entry.index, &operation);
         self.notify_operation(&operation, result.clone());
         result
     }
@@ -662,6 +678,11 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                 true
             }
 
+            ConsensusOperations::SetSharedIndexing(config) => {
+                self.toc.set_shared_indexing_config(config)?;
+                true
+            }
+
             ConsensusOperations::AddPeer { .. } | ConsensusOperations::RemovePeer(_) => {
                 // `AddPeer` and `RemovePeer` carry peer changes to consensus thread.
                 // Consensus thread converts them into `ConfChangeV2` Raft entries
@@ -686,11 +707,13 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         &self,
         snapshot: &raft::eraftpb::Snapshot,
     ) -> Result<Result<(), StorageError>, StorageError> {
+        let _apply_guard = self.apply_lock.lock();
+
         let meta = snapshot.get_metadata();
 
         // Snapshot recovery replaces applied state without updating consensus state machine.
         // Invalidate it so it rebuilds from recovered state on next entry.
-        self.invalidate_state_machine();
+        self.invalidate_state_machine(Invalidation::RaftSnapshot);
 
         let SnapshotData {
             collections_data,
@@ -698,11 +721,15 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             metadata_by_id,
             cluster_metadata,
             quota_config,
+            shared_indexing,
         } = snapshot.get_data().try_into()?;
 
         self.toc.apply_collections_snapshot(collections_data)?;
         if let Some(quota_config) = quota_config {
             self.toc.set_quota_config(quota_config)?;
+        }
+        if let Some(shared_indexing) = shared_indexing {
+            self.toc.set_shared_indexing_config(shared_indexing)?;
         }
         self.persistent.write().update_from_snapshot(
             meta,
@@ -759,6 +786,9 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                     ConsensusOperations::SetQuotaConfig(config) => {
                         self.toc.quota_config() == *config
                     }
+                    ConsensusOperations::SetSharedIndexing(config) => {
+                        self.toc.shared_indexing_config() == Some(*config)
+                    }
                     // Snapshot state can't be inspected to confirm these are satisfied — leave
                     // their awaiters pending so they fall back to the regular timeout path.
                     ConsensusOperations::CollectionMeta(_)
@@ -811,13 +841,16 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     }
 
     pub fn add_peer(&self, peer_id: PeerId, uri: Uri) -> Result<(), StorageError> {
+        // Bootstrap adds peers outside of entry application
+        let _apply_guard = self.apply_lock.lock();
+
         let mut persistent = self.persistent.write();
         let result = persistent.insert_peer(peer_id, uri);
         // Peer discovery updates addresses without going through consensus.
         // Invalidate the CSM cache so the next operation reloads the new address.
         // Keep the persistent lock until invalidation finishes, so planning cannot start
         // between the address update and cache invalidation.
-        self.invalidate_state_machine();
+        self.invalidate_state_machine(Invalidation::PeerAddress);
         result
     }
 
@@ -841,6 +874,21 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     ) -> Result<bool, StorageError> {
         let Ok(receiver_res) = tokio::time::timeout(wait_timeout, receiver.recv()).await else {
             forget_operation_awaiter(&mut self.on_consensus_op_apply.lock(), operation, receiver);
+
+            // An applied index behind the commit index means application is slow or stuck.
+            // Otherwise, the proposal was likely dropped, e.g. by a leader change.
+            let (commit, last_applied) = {
+                let persistent = self.persistent.read();
+                let commit = persistent.state.hard_state.commit;
+                let last_applied = persistent.last_applied_entry();
+                (commit, last_applied)
+            };
+            log::warn!(
+                "Timed out after {wait_timeout:?} waiting for consensus to apply {operation:?}: \
+                 commit={commit}, last_applied={}, leader_established={}",
+                last_applied.map_or_else(|| "none".to_string(), |index| index.to_string()),
+                self.is_leader_established.check_ready(),
+            );
 
             return Err(StorageError::service_error(format!(
                 "Waiting for consensus operation commit failed. Timeout set at: {} seconds",
@@ -977,6 +1025,31 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         Ok(res)
     }
 
+    /// Current applied consensus state, in the same form a Raft snapshot carries it
+    pub fn consensus_state_data(&self) -> SnapshotData {
+        let _apply_guard = self.apply_lock.lock();
+
+        let collections_data = self.toc.collections_snapshot();
+        let persistent = self.persistent.read();
+        self.snapshot_data(collections_data, &persistent)
+    }
+
+    fn snapshot_data(
+        &self,
+        collections_data: CollectionsSnapshot,
+        persistent: &Persistent,
+    ) -> SnapshotData {
+        SnapshotData {
+            collections_data,
+            address_by_id: persistent.peer_address_by_id(),
+            metadata_by_id: persistent.peer_metadata_by_id(),
+            cluster_metadata: persistent.cluster_metadata.clone(),
+            quota_config: Some(self.toc.quota_config()),
+            // `None` until set through the API: then each peer keeps its own default
+            shared_indexing: self.toc.shared_indexing_config(),
+        }
+    }
+
     pub fn peer_address_by_id(&self) -> PeerAddressById {
         self.persistent.read().peer_address_by_id()
     }
@@ -1003,6 +1076,8 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     }
 
     pub fn sync_local_state(&self) -> Result<(), StorageError> {
+        let _apply_guard = self.apply_lock.lock();
+
         self.try_update_peer_metadata();
         self.toc.sync_local_state()
     }
@@ -1299,7 +1374,7 @@ impl<C: CollectionContainer> Storage for ConsensusManager<C> {
             return Err(raft::Error::Store(raft::StorageError::Compacted));
         }
 
-        log::debug!("Requesting entries from {low} to {high}");
+        log::trace!("Requesting entries from {low} to {high}");
 
         if high > self.last_index()? + 1 {
             panic!(
@@ -1338,6 +1413,9 @@ impl<C: CollectionContainer> Storage for ConsensusManager<C> {
     }
 
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<raft::eraftpb::Snapshot> {
+        // Don't send a partially applied state patch to other peers
+        let _apply_guard = self.apply_lock.lock();
+
         let collections_data = self.toc.collections_snapshot();
 
         // Lock first WAL and then persistent to avoid deadlock
@@ -1352,13 +1430,7 @@ impl<C: CollectionContainer> Storage for ConsensusManager<C> {
             ));
         }
 
-        let data = SnapshotData {
-            collections_data,
-            address_by_id: persistent.peer_address_by_id(),
-            metadata_by_id: persistent.peer_metadata_by_id(),
-            cluster_metadata: persistent.cluster_metadata.clone(),
-            quota_config: Some(self.toc.quota_config()),
-        };
+        let data = self.snapshot_data(collections_data, &persistent);
 
         let raft_state = persistent.state();
 
@@ -1657,6 +1729,17 @@ mod tests {
             Ok(())
         }
 
+        fn shared_indexing_config(&self) -> Option<crate::shared_indexing::SharedIndexingConfig> {
+            None
+        }
+
+        fn set_shared_indexing_config(
+            &self,
+            _config: crate::shared_indexing::SharedIndexingConfig,
+        ) -> Result<(), crate::content_manager::errors::StorageError> {
+            Ok(())
+        }
+
         fn node_context(&self) -> crate::content_manager::consensus_state_machine::NodeContext {
             let mut context =
                 crate::content_manager::consensus_state_machine::tests::node_context();
@@ -1721,10 +1804,13 @@ mod tests {
 
         let error = manager.apply_entries(&mut raw).unwrap_err();
 
+        let error = format!("{error:#}");
         assert!(
-            error
-                .to_string()
-                .contains("Failed to apply collection meta operation entry")
+            error.starts_with(
+                "Failed to apply consensus entry index=1: Service internal error: \
+                 Failed to apply action 1/1 SetClusterMetadataKey(key=\"owner\"): ",
+            ),
+            "{error}",
         );
         assert!(
             !manager
@@ -2273,6 +2359,7 @@ mod tests {
             metadata_by_id: PeerMetadataById::new(),
             cluster_metadata: HashMap::new(),
             quota_config: None,
+            shared_indexing: None,
         };
 
         let mut conf_state = ConfState::default();
@@ -2345,6 +2432,7 @@ mod tests {
             metadata_by_id: PeerMetadataById::new(),
             cluster_metadata: HashMap::new(),
             quota_config: None,
+            shared_indexing: None,
         };
 
         let snapshot = Snapshot {

@@ -221,6 +221,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("WaitForShardStateRequest.timeout", "range(min = 1)"),
             ("GetShardRecoveryPointRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("UpdateShardCutoffPointRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
+            ("GetShardOrphanPointsRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("GetShardOptimizationsRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("GetShardMemoryReportRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
         ], &[])
@@ -278,6 +279,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("SearchParams.quantization", ""),
             ("SearchParams.acorn", ""),
             ("SearchParams.idf", ""),
+            ("SearchParams.max_sparse_dims", "range(min = 1)"),
             ("IdfParams.corpus", ""),
             ("QuantizationSearchParams.oversampling", "range(min = 1.0)"),
             ("ScrollPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
@@ -317,6 +319,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("GeoPolygon.exterior", "custom(function = \"crate::grpc::validate::validate_geo_polygon_exterior\"), nested"),
             ("GeoPolygon.interiors", "custom(function = \"crate::grpc::validate::validate_geo_polygon_interiors\"), nested"),
             ("GeoRadius.center", ""),
+            ("GeoDistance.origin", ""),
             ("Filter.should", ""),
             ("Filter.must", ""),
             ("Filter.must_not", ""),
@@ -341,7 +344,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ContextInputPair.negative", ""),
             ("ContextInput.pairs", ""),
             ("RelevanceFeedbackInput.target", ""),
-            ("RelevanceFeedbackInput.feedback", ""),
+            ("RelevanceFeedbackInput.feedback", "length(min = 1, max = 100), nested"),
             ("RelevanceFeedbackInput.strategy", ""),
             ("FeedbackStrategy.variant", ""),
             ("FeedbackItem.example", ""),
@@ -488,6 +491,8 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ReadBatchRequest.path", "length(min = 1)"),
             ("ReadBatchRequest.ranges", "length(min = 1)"),
         ], &[])
+        // Cross-field validation: `exact` cannot be combined with `max_sparse_dims`
+        .type_attribute("SearchParams", "#[validate(schema(function = \"crate::grpc::validate::validate_search_params\"))]")
 }
 
 fn append_to_file(path: &str, line: &str) {

@@ -14,11 +14,11 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use bm25::{Bm25Accept, Bm25Query};
 use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::UserData;
 use itertools::Itertools;
 
+use self::bm25::{Bm25Accept, Bm25Query};
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
 use crate::index::query_estimator::expected_should_estimation;
@@ -226,7 +226,7 @@ pub trait InvertedIndex {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>>;
@@ -282,11 +282,12 @@ pub trait InvertedIndex {
             .product();
         let exp = (expected_frac * points_count as f64) as usize;
         Ok(CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            primary_clauses: vec![],
             min: 0, // ToDo: make better estimation
             exp,
             max: smallest_posting,
-        })
+        }
+        .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))))
     }
 
     fn estimate_has_any_cardinality(
@@ -321,11 +322,12 @@ pub trait InvertedIndex {
         let exp = expected_should_estimation(posting_lengths.into_iter(), points_count);
 
         Ok(CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            primary_clauses: vec![],
             min: largest_posting,
             exp,
             max: min(sum, points_count),
-        })
+        }
+        .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))))
     }
 
     fn estimate_has_phrase_cardinality(
@@ -346,17 +348,28 @@ pub trait InvertedIndex {
         let phrase_sq = phrase.len() * phrase.len();
 
         Ok(CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            primary_clauses: vec![],
             min: subset_estimation.min / phrase_sq,
             exp: subset_estimation.exp / phrase_sq,
             max: subset_estimation.max / phrase_sq,
-        })
+        }
+        .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))))
     }
 
     fn for_each_vocab_with_postings_len(
         &self,
         f: impl FnMut(&str, usize) -> OperationResult<()>,
     ) -> OperationResult<()>;
+
+    /// Each vocabulary token's length times its posting length, summed.
+    fn token_bytes(&self) -> OperationResult<u64> {
+        let mut total = 0u64;
+        self.for_each_vocab_with_postings_len(|token, postings_len| {
+            total += token.len() as u64 * postings_len as u64;
+            Ok(())
+        })?;
+        Ok(total)
+    }
 
     fn for_each_payload_block(
         &self,
@@ -383,9 +396,9 @@ pub trait InvertedIndex {
         point_id: PointOffsetType,
     ) -> OperationResult<bool>;
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool;
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool>;
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize;
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;
 
     fn points_count(&self) -> usize;
 
@@ -994,7 +1007,7 @@ mod tests {
             .sum();
 
         // The on-disk backend holds its lengths in RAM too, so answering
-        // reads nothing and bills nothing.
+        // reads nothing from disk.
         let mmap_acc = AmbientContext::new();
         mmap_acc.measure(|| doc_lens(&mmap, &shuffled));
         assert_eq!(mmap_acc.hw_data()[HwMetric::PayloadIndexIoRead], 0);
@@ -1222,7 +1235,16 @@ mod tests {
                 continue;
             };
             let mut_filtered = mut_index.filter(mut_query).unwrap().collect::<Vec<_>>();
+            // Pushed into a sink, the on-disk index reads postings chunk by chunk, one
+            // after another: same points, in any order and possibly repeated.
+            let mut pushed = Vec::new();
+            mmap_index
+                .filter_into(imm_query.clone(), &mut pushed)
+                .unwrap();
+            pushed.sort_unstable();
+            pushed.dedup();
             let imm_filtered = mmap_index.filter(imm_query).unwrap().collect::<Vec<_>>();
+            assert_eq!(pushed, imm_filtered);
             let imm_mmap_filtered = imm_mmap_index
                 .filter(imm_mmap_query)
                 .unwrap()

@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use common::persisted_hashmap::Key;
 use ecow::EcoString;
+use memchr::memmem::Finder;
 
 use super::BLOCK_SIZE_KEYWORD;
 use crate::data_types::facets::FacetValue;
@@ -37,9 +38,9 @@ pub trait MapIndexKey: Key + StoredValue + Eq + Display + Debug + 'static {
         false
     }
 
-    /// Whether a key of this type contains the given key as a substring.
+    /// Whether a key of this type contains the substring searched by `finder`.
     /// `false` for key types without substring matching semantics.
-    fn contains(&self, _needle: &Self) -> bool {
+    fn contains(&self, _finder: &Finder<'_>) -> bool {
         false
     }
 
@@ -75,8 +76,8 @@ impl MapIndexKey for str {
         str::starts_with(self, prefix)
     }
 
-    fn contains(&self, needle: &Self) -> bool {
-        str::contains(self, needle)
+    fn contains(&self, finder: &Finder<'_>) -> bool {
+        finder.find(self.as_bytes()).is_some()
     }
 
     fn from_facet_value(value: FacetValue) -> Option<<Self as MapIndexKey>::Owned> {

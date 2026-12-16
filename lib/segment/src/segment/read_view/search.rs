@@ -16,7 +16,8 @@ use crate::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use crate::data_types::vectors::{QueryVector, VectorStructInternal};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
-use crate::index::{PayloadIndexRead, VectorIndexRead};
+use crate::index::query_optimization::resolved_points::check_resolved_points;
+use crate::index::{FilterCandidates, PayloadIndexRead, VectorIndexRead};
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -402,6 +403,7 @@ where
                     segment: self.segment_uuid,
                     offset: idx,
                 }),
+                prefetch: None,
             });
         }
 
@@ -422,6 +424,9 @@ where
     ) -> OperationResult<Vec<Vec<ScoredPoint>>> {
         let _scope = query_context.handoff().enter_guard();
         check_query_vectors(vector_name, query_vectors, self.segment_config)?;
+        if let Some(filter) = filter {
+            check_resolved_points(filter, self.segment_uuid)?;
+        }
         let vector_data = self
             .vector_data
             .get(vector_name)
@@ -429,7 +434,9 @@ where
         let idf_corpus = params
             .and_then(|params| params.idf.as_ref())
             .and_then(|idf| idf.corpus());
-        let vector_query_context = query_context.get_vector_context(vector_name, idf_corpus);
+        let vector_query_context = query_context
+            .get_vector_context(vector_name, idf_corpus)
+            .with_max_sparse_dims(params.and_then(|params| params.max_sparse_dims));
         let internal_results = vector_data.vector_index().search(
             query_vectors,
             filter,
@@ -481,9 +488,6 @@ where
                 "no text statistics were gathered for field {field}",
             ))
         })?;
-        let filter_context = filter
-            .map(|filter| self.payload_index.filter_context(filter))
-            .transpose()?;
         let (cutoff, deleted, shadowed) = self.id_tracker.point_mappings().visible_scan_masks();
         let deleted = context.deleted_points().unwrap_or(deleted);
         let visible = |point_id: PointOffsetType| {
@@ -492,7 +496,34 @@ where
                 && !deleted.get_bit(bit).unwrap_or(false)
                 && !shadowed.get_bit(bit).unwrap_or(false)
         };
-        let accept = Bm25Accept::new(&visible, filter_context.as_ref());
+        let filter_builder = filter
+            .map(|filter| move || self.payload_index.filter_context_for_serial_checks(filter));
+        let mut accept = Bm25Accept::new(&visible, None);
+        if let Some(filter_builder) = &filter_builder {
+            accept = accept.with_filter_builder(filter_builder);
+        }
+
+        let list;
+        if let Some(filter) = filter {
+            // The candidates of the filter's indexed clauses, unchecked: when the filter has
+            // more conditions, BM25 checks them only on the candidates that contain a query
+            // term, as its walk would, since a check can read the payload.
+            list = |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+                let cardinality = self.payload_index.estimate_cardinality(filter)?;
+                let cost = self.payload_index.materialization_cost(&cardinality)?;
+                if cardinality.max.max(cost) > budget {
+                    return Ok(None);
+                }
+                self.payload_index.filter_candidates(
+                    filter,
+                    &cardinality,
+                    budget,
+                    context.is_stopped(),
+                    DeferredBehavior::VisibleOnly,
+                )
+            };
+            accept = accept.with_filtered_points(&list);
+        }
 
         let internal_result = self
             .payload_index

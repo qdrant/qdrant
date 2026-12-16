@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use common::ambient;
 use common::fs::atomic_save;
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
@@ -10,7 +11,7 @@ use common::types::PointOffsetType;
 use common::universal_io::IoUringFs;
 use common::universal_io::{
     CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile,
-    MmapFs, UniversalRead, UniversalReadFs,
+    MmapFs, Populate, UniversalRead, UniversalReadFs,
 };
 use fs_err as fs;
 use rand::RngExt;
@@ -175,10 +176,15 @@ fn test_save_load(
     })
     .unwrap();
 
-    let cmp_links =
-        GraphLinks::load_universal(&MmapFs, &links_file, format, GraphLinksResidency::Cold)
-            .unwrap();
-    check_links(links, &cmp_links, &vectors);
+    for residency in [
+        GraphLinksResidency::Cold,
+        GraphLinksResidency::Cached,
+        GraphLinksResidency::Pinned,
+    ] {
+        let cmp_links =
+            GraphLinks::load_universal(&MmapFs, &links_file, format, residency).unwrap();
+        check_links(links.clone(), &cmp_links, &vectors);
+    }
 }
 
 /// Test that [`GraphLinksFile`] returns the same links as the ones passed to
@@ -199,6 +205,8 @@ fn test_links_file_links<F: UniversalReadFs>(
         Some((1, 64)), Some((64, 1)), Some((64, 64)))
     ]
     aligns: Option<(usize, usize)>,
+    #[values(UpperReindexSource::LinksFile, UpperReindexSource::Sidecar)]
+    upper_reindex_source: UpperReindexSource,
 ) {
     let format = match aligns {
         None => GraphLinksFormat::Compressed,
@@ -228,9 +236,36 @@ fn test_links_file_links<F: UniversalReadFs>(
             Default::default(),
         )
         .unwrap();
-    let view = GraphLinksFile::<F::File>::open(file, format).unwrap();
+    let upper_reindex_file = match upper_reindex_source {
+        UpperReindexSource::LinksFile => None,
+        UpperReindexSource::Sidecar => {
+            let links =
+                GraphLinks::load_universal(&MmapFs, &links_file, format, GraphLinksResidency::Cold)
+                    .unwrap();
+            save_upper_reindex(path.path(), &links).unwrap();
+            let options = GraphLinksFile::<F::File>::upper_reindex_open_options(Populate::Blocking);
+            Some(
+                fs.open(upper_reindex_path(path.path()), options, Default::default())
+                    .unwrap(),
+            )
+        }
+    };
+    let view = GraphLinksFile::<F::File>::open(file, format, upper_reindex_file).unwrap();
+    assert_eq!(view.upper_reindex_source(), upper_reindex_source);
+    for (point_id, levels) in (0..).zip(&links) {
+        assert_eq!(view.point_level(point_id).unwrap(), levels.len() - 1);
+    }
+    assert!(view.point_level(links.len() as PointOffsetType).is_err());
     let arena = stumpalo::Arena::new();
     let max_levels = links.iter().map(|levels| levels.len()).max().unwrap_or(0);
+    // Asking for a level a point is not on fails instead of reading the entry
+    // of another point.
+    for level in 1..max_levels {
+        if let Some((below, _)) = (0..).zip(&links).find(|(_, levels)| levels.len() == level) {
+            let result = view.links(&arena, &[below], level, |_, _| {});
+            assert!(result.is_err(), "point {below} is not on level {level}");
+        }
+    }
     for level in 0..max_levels {
         let level_m = hnsw_m.level_m(level);
         let point_ids = (0..links.len() as PointOffsetType)
@@ -335,6 +370,7 @@ fn test_graph_links_construction(#[case] format: GraphLinksFormat) {
 #[case::preopen(true)]
 #[case::plain_open(false)]
 fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
+    let _scope = ambient::test_guard();
     let format = GraphLinksFormat::Compressed;
     let residency = GraphLinksResidency::Cold;
     let hnsw_m = HnswM::new2(8);
@@ -352,10 +388,10 @@ fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
     })
     .unwrap();
     let remote_bytes = fs::read(&links_path).unwrap();
-    let offsets = Header::parse(&remote_bytes, format)
-        .unwrap()
-        .offsets_range()
-        .unwrap();
+    let header = Header::parse(&remote_bytes, format).unwrap();
+    let offsets = header.offsets_range().unwrap();
+    // Header, level offsets and the reindex table: past the first cache block too.
+    let reindex = 0..header.reindex_end();
 
     let fs = DiskCacheFs::<MmapFile>::from_context(DiskCacheFsContext {
         config: Arc::new(DiskCacheConfig::new(remote_dir.clone(), local_dir).unwrap()),
@@ -378,7 +414,9 @@ fn test_preopen_prefetches_offsets(#[case] preopen: bool) {
         .write_all(&vec![0; remote_bytes.len()])
         .unwrap();
 
-    let read = file.read_bytes(offsets.clone(), Random, 1).unwrap();
-    let expected = &remote_bytes[offsets.start as usize..offsets.end as usize];
-    assert_eq!(*read == *expected, preopen);
+    for range in [offsets, reindex] {
+        let read = file.read_bytes(range.clone(), Random, 1).unwrap();
+        let expected = &remote_bytes[range.start as usize..range.end as usize];
+        assert_eq!(*read == *expected, preopen, "range {range:?}");
+    }
 }

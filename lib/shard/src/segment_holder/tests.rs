@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use common::ambient;
-use common::flags::{FeatureFlags, init_feature_flags};
 use rand::RngExt;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal};
 use segment::json_path::JsonPath;
@@ -92,6 +91,78 @@ fn test_apply_to_appendable() {
 
     assert!(!immutable_segment.has_point(11.into(), common::types::DeferredBehavior::WithDeferred));
     assert!(!immutable_segment.has_point(12.into(), common::types::DeferredBehavior::WithDeferred));
+}
+
+/// A whole-point replace (upsert) must not read the moved point's old data:
+/// the CoW callback gets empty buffers, while the regular move pre-fills them.
+#[test]
+fn test_conditional_replace_does_not_read_source_point() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut immutable_segment = build_segment_2(dir.path()); // has points 11 and 12
+    immutable_segment.appendable_flag = false;
+
+    let mut holder = SegmentHolder::default();
+    let appendable_id = holder.add_new(empty_segment(dir.path()));
+    let immutable_id = holder.add_new(immutable_segment);
+
+    let new_vector = vec![0.0, 0.0, 1.0, 0.0];
+    let new_payload = payload_json! {"replaced": true};
+
+    // Regular move: the callback sees the existing vector.
+    ambient::test(|| {
+        holder.apply_points_with_conditional_move(
+            100,
+            &[11.into()],
+            |_, _| unreachable!("point is in a non-appendable segment"),
+            |_, raw_vectors, _, _| {
+                assert_eq!(raw_vectors.len(), 1, "move must hand over the old vector");
+            },
+            None,
+        )
+    })
+    .unwrap();
+
+    // Replace: the callback gets nothing of the old point and writes it whole.
+    let mut moved = Vec::new();
+    ambient::test(|| {
+        holder.apply_points_with_conditional_replace(
+            101,
+            &[12.into()],
+            |_, _| unreachable!("point is in a non-appendable segment"),
+            |point_id, raw_vectors, updated_vectors, payload| {
+                assert!(raw_vectors.is_empty(), "replace must not read old vectors");
+                assert!(payload.is_empty(), "replace must not read old payload");
+                updated_vectors.insert(
+                    DEFAULT_VECTOR_NAME.into(),
+                    VectorInternal::from(new_vector.clone()),
+                );
+                *payload = new_payload.clone();
+                moved.push(point_id);
+            },
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(moved, vec![PointIdType::from(12)]);
+
+    let immutable_segment = holder.get(immutable_id).unwrap().get();
+    assert!(
+        !immutable_segment
+            .read()
+            .has_point(12.into(), common::types::DeferredBehavior::WithDeferred)
+    );
+
+    let appendable_segment = holder.get(appendable_id).unwrap().get();
+    let appendable_segment = appendable_segment.read();
+    assert_eq!(
+        appendable_segment
+            .vector(DEFAULT_VECTOR_NAME, 12.into())
+            .unwrap(),
+        Some(VectorInternal::from(new_vector)),
+    );
+    assert_eq!(appendable_segment.payload(12.into()).unwrap(), new_payload);
 }
 
 /// Test applying points and conditionally moving them if operation versions are off
@@ -1860,6 +1931,7 @@ fn test_double_proxies() {
         outer_segments_lock,
         &outer_proxy_ids,
         outer_tmp_segment,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -1875,6 +1947,7 @@ fn test_double_proxies() {
         holder.upgradable_read(),
         &inner_proxy_ids,
         inner_tmp_segment,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -2466,11 +2539,6 @@ fn test_flush_up_to_keeps_cow_dependency_past_the_bound() {
 fn test_proxy_segment_does_not_hold_back_wal_ack() {
     use crate::proxy_segment::ProxySegment;
 
-    init_feature_flags(FeatureFlags {
-        persist_proxy_segments: true,
-        ..Default::default()
-    });
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let mut holder = SegmentHolder::default();
@@ -2541,7 +2609,7 @@ fn test_unwrap_proxy_propagates_pending_changes() {
             .has_point(2.into(), DeferredBehavior::VisibleOnly)
     );
 
-    unwrap_proxy(&holder, &[proxy_id]).unwrap();
+    unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED).unwrap();
 
     let segments = holder.read();
     assert!(matches!(
@@ -2600,7 +2668,7 @@ fn test_unwrap_proxy_reports_failed_propagation() {
     let proxy_id = holder.add_new_locked(LockedSegment::from(proxy_segment));
     let holder = LockedSegmentHolder::new(holder);
 
-    let result = unwrap_proxy(&holder, &[proxy_id]);
+    let result = unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED);
 
     assert!(
         !wrapped_segment
@@ -2624,11 +2692,6 @@ fn test_unwrap_proxy_reports_failed_propagation() {
 #[test]
 fn test_flush_all_up_to_does_not_claim_unfinished_operation_through_proxy() {
     use crate::proxy_segment::ProxySegment;
-
-    init_feature_flags(FeatureFlags {
-        persist_proxy_segments: true,
-        ..Default::default()
-    });
 
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
@@ -2663,6 +2726,7 @@ fn snapshot_all_segments_with(
     holder: &LockedSegmentHolder,
     segments_dir: &Path,
     schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
+    absorb_limits: TmpSegmentAbsorbLimits,
     mut operation: impl FnMut(&SegmentHolder, &RwLock<dyn SegmentEntry>) -> OperationResult<()>,
 ) -> OperationResult<()> {
     let segments_lock = holder.upgradable_read();
@@ -2677,7 +2741,21 @@ fn snapshot_all_segments_with(
         operation(&segments_lock, wrapped.get())?;
     }
     let proxy_ids: Vec<_> = proxies.iter().map(|(segment_id, _)| *segment_id).collect();
-    SegmentHolder::unproxy_all_segments(holder, segments_lock, &proxy_ids, tmp_segment_id)
+    SegmentHolder::unproxy_all_segments(
+        holder,
+        segments_lock,
+        &proxy_ids,
+        tmp_segment_id,
+        absorb_limits,
+    )
+}
+
+/// Absorb limits that move up to `max_points` points, with no indexing threshold
+fn absorb_up_to(max_points: usize) -> TmpSegmentAbsorbLimits {
+    TmpSegmentAbsorbLimits {
+        max_points,
+        indexing_threshold_kb: usize::MAX,
+    }
 }
 
 fn delete_through_proxies(
@@ -2709,11 +2787,6 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
     use segment::segment_constructor::load_segment;
     use segment::types::SnapshotFormat;
 
-    init_feature_flags(FeatureFlags {
-        persist_proxy_segments: true,
-        ..Default::default()
-    });
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let segment = build_segment_1(dir.path());
     let segment_path = segment.segment_path.clone();
@@ -2729,6 +2802,7 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
         &holder,
         segments_dir.path(),
         schema.clone(),
+        TmpSegmentAbsorbLimits::DISABLED,
         |segments, wrapped| {
             delete_through_proxies(segments, 100, 1.into())?;
             segments.flush_all(FlushMode::Sync, true)?;
@@ -2759,11 +2833,17 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
         fs_err::File::create(snapshot_file.path()).unwrap(),
     );
     let temp_dir = Builder::new().prefix("temp_dir").tempdir().unwrap();
-    snapshot_all_segments_with(&holder, segments_dir.path(), schema, |_, wrapped| {
-        wrapped
-            .read()
-            .take_snapshot(temp_dir.path(), &tar, SnapshotFormat::Streamable, None)
-    })
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        TmpSegmentAbsorbLimits::DISABLED,
+        |_, wrapped| {
+            wrapped
+                .read()
+                .take_snapshot(temp_dir.path(), &tar, SnapshotFormat::Streamable, None)
+        },
+    )
     .unwrap();
     tar.blocking_finish().unwrap();
 
@@ -2795,11 +2875,6 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
 #[test]
 fn test_nested_proxies_pending_changes_logs() {
     use segment::entry::SnapshotEntry as _;
-
-    init_feature_flags(FeatureFlags {
-        persist_proxy_segments: true,
-        ..Default::default()
-    });
 
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
@@ -2876,17 +2951,13 @@ pub(crate) fn between_unproxy_phases_hook() {
 /// `test_unwrap_proxy_reports_failed_propagation`, or the change is recoverable from nowhere.
 #[test]
 fn unproxy_phase_two_propagation_failure_keeps_change_recoverable() {
+    let _scope = ambient::test_guard();
     use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
     use segment::pending_changes::list_pending_changes_log_files;
     use segment::segment_constructor::get_vector_storage_path;
 
     use crate::optimize::unwrap_proxy;
     use crate::proxy_segment::ProxySegment;
-
-    init_feature_flags(FeatureFlags {
-        persist_proxy_segments: true,
-        ..Default::default()
-    });
 
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let vector_config = VectorNameConfig::dense(DenseVectorConfig {
@@ -2932,7 +3003,7 @@ fn unproxy_phase_two_propagation_failure_keeps_change_recoverable() {
         .create_vector_name(100, "v2", &vector_config)
         .unwrap();
 
-    let result = unwrap_proxy(&holder, &[proxy_id]);
+    let result = unwrap_proxy(&holder, &[proxy_id], None, TmpSegmentAbsorbLimits::DISABLED);
     BETWEEN_UNPROXY_PHASES_HOOK.with(|hook| *hook.borrow_mut() = None);
 
     assert!(
@@ -2964,5 +3035,721 @@ fn unproxy_phase_two_propagation_failure_keeps_change_recoverable() {
         !list_pending_changes_log_files(&wrapped.get().read().data_path()).is_empty(),
         "WAL acknowledged {acknowledged}, so operation 100 must be persisted in the pending \
          changes log",
+    );
+}
+
+/// A copy-on-write move must not pick a destination that already depends on the
+/// source in the flush topology: the new edge would close a cycle no flush order can
+/// honor (#11184). The move goes to another appendable segment instead, and only when
+/// every candidate would close a cycle does it fall back to the previous choice.
+#[test]
+fn test_cow_move_skips_destinations_that_would_form_a_flush_cycle() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let mut source = build_segment_2(dir.path());
+    source.appendable_flag = false;
+
+    let mut holder = SegmentHolder::default();
+    // Added first, so `aloha_random_write` would pick it without the cycle check
+    let looping_id = holder.add_new(build_segment_1(dir.path()));
+    let free_id = holder.add_new(empty_segment(dir.path()));
+    let source_id = holder.add_new(source);
+
+    // `looping_id` still waits on `source_id`, e.g. an unflushed move out of it while it
+    // was proxied.
+    holder
+        .flush_dependency
+        .lock()
+        .add_dependency(looping_id, source_id, 5);
+
+    let _scope = ambient::test_guard();
+    holder
+        .apply_points_with_conditional_move(
+            100,
+            &[11.into()],
+            |_, _| unreachable!("the point's segment is non-appendable, it must be moved"),
+            |_, _, _, _| {},
+            None,
+        )
+        .unwrap();
+
+    let has_point = |id| {
+        holder
+            .get(id)
+            .unwrap()
+            .get()
+            .read()
+            .has_point(11.into(), common::types::DeferredBehavior::WithDeferred)
+    };
+    assert!(
+        has_point(free_id),
+        "the move should avoid the looping segment"
+    );
+    assert!(!has_point(looping_id));
+    let flush_dependency = holder.flush_dependency.lock();
+    assert!(!flush_dependency.reaches(&source_id, &source_id));
+    assert!(!flush_dependency.reaches(&looping_id, &looping_id));
+    drop(flush_dependency);
+
+    // With the looping segment as the only candidate, the move still happens.
+    assert_eq!(
+        holder
+            .acyclic_cow_destinations(source_id, &[looping_id])
+            .as_ref(),
+        &[looping_id],
+    );
+}
+
+/// When every destination would close a cycle, the move still goes through instead of
+/// failing the update, keeping the behavior from before the cycle check.
+#[test]
+fn test_cow_move_falls_back_when_every_destination_would_form_a_cycle() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let mut source = build_segment_2(dir.path());
+    source.appendable_flag = false;
+
+    let mut holder = SegmentHolder::default();
+    let looping_id = holder.add_new(build_segment_1(dir.path()));
+    let source_id = holder.add_new(source);
+    holder
+        .flush_dependency
+        .lock()
+        .add_dependency(looping_id, source_id, 5);
+
+    let _scope = ambient::test_guard();
+    holder
+        .apply_points_with_conditional_move(
+            100,
+            &[11.into()],
+            |_, _| unreachable!("the point's segment is non-appendable, it must be moved"),
+            |_, _, _, _| {},
+            None,
+        )
+        .unwrap();
+
+    // Not flushed: the topology is cyclic on purpose, which a debug flush asserts against.
+    assert!(
+        holder
+            .get(looping_id)
+            .unwrap()
+            .get()
+            .read()
+            .has_point(11.into(), common::types::DeferredBehavior::WithDeferred),
+        "the move should land in the only destination",
+    );
+}
+
+/// An appendable segment that still waits on a move out of it (left from a time it was
+/// proxied) does not count as a usable destination, so a fresh one gets provisioned.
+#[test]
+fn test_appendable_segment_with_outgoing_moves_does_not_count() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let mut source = build_segment_2(dir.path());
+    source.appendable_flag = false;
+
+    let mut holder = SegmentHolder::default();
+    let appendable_id = holder.add_new(build_segment_1(dir.path()));
+    let below_cap = NonZeroUsize::new(segment_size(&holder, appendable_id) + 1);
+    let source_id = holder.add_new(source);
+    assert!(holder.has_appendable_segment_with_capacity(None));
+    assert!(holder.has_appendable_segment_with_capacity(below_cap));
+
+    holder
+        .flush_dependency
+        .lock()
+        .add_dependency(appendable_id, source_id, 5);
+    assert!(!holder.has_appendable_segment_with_capacity(None));
+    // Being below the size cap does not make up for the outgoing move.
+    assert!(!holder.has_appendable_segment_with_capacity(below_cap));
+
+    // Once a flush retires the edge, the segment counts again.
+    holder.flush_dependency.lock().retain(|_, _, _| false);
+    assert!(holder.has_appendable_segment_with_capacity(None));
+}
+
+/// Writes made while a snapshot runs, for the temp segment tests: insert point 100 and update
+/// point 1, which lives in the snapshotted segment. Runs once, for the single proxied segment.
+fn write_during_snapshot(segments: &SegmentHolder) -> OperationResult<()> {
+    use crate::operations::point_ops::{PointStructPersisted, VectorStructPersisted};
+    use crate::update::upsert_points;
+
+    let inserted = PointStructPersisted {
+        id: 100.into(),
+        vector: VectorStructPersisted::Single(vec![0.0, 1.0, 0.0, 1.0]),
+        payload: Some(payload_json! {"color": "green"}),
+    };
+    let updated = PointStructPersisted {
+        id: 1.into(),
+        vector: VectorStructPersisted::Single(vec![0.0, 0.0, 1.0, 1.0]),
+        payload: Some(payload_json! {"color": "black"}),
+    };
+
+    upsert_points(segments, 100, [&inserted], None)?;
+    upsert_points(segments, 101, [&updated], None)?;
+    Ok(())
+}
+
+/// The segments of `holder` holding `point_id`, with the point's version in each
+fn point_copies(holder: &SegmentHolder, point_id: PointIdType) -> Vec<(SegmentId, SeqNumberType)> {
+    holder
+        .iter()
+        .filter_map(|(segment_id, segment)| {
+            let version = segment.get().read().point_version(point_id)?;
+            Some((segment_id, version))
+        })
+        .collect()
+}
+
+/// A snapshot under write load moves the points of its temp segment into the existing
+/// appendable segment and removes the temp segment, so the shard keeps its segment count. Each
+/// point keeps the version of the write, including point 1, which was deleted from that same
+/// segment at that version when the proxy propagated its changes. With append-only mutations,
+/// moving a point clones it to a fresh slot instead of writing in place.
+#[rstest::rstest]
+#[case::in_place(false)]
+#[case::append_only(true)]
+fn test_snapshot_absorbs_temp_segment(#[case] append_only_mutations: bool) {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = build_segment_1(dir.path());
+    segment.append_only_mutations = append_only_mutations;
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    let holder = holder.read();
+    let segment_ids: Vec<_> = holder.iter().map(|(segment_id, _)| segment_id).collect();
+    assert_eq!(segment_ids, [segment_id], "temp segment must be removed");
+
+    assert_eq!(point_copies(&holder, 100.into()), [(segment_id, 100)]);
+    assert_eq!(point_copies(&holder, 1.into()), [(segment_id, 101)]);
+
+    let segment = holder.get(segment_id).unwrap().get();
+    let segment = segment.read();
+    let payload = segment.payload(1.into()).unwrap();
+    assert_eq!(payload, payload_json! {"color": "black"});
+    let vector = segment.vector(DEFAULT_VECTOR_NAME, 1.into()).unwrap();
+    assert_eq!(vector, Some(VectorInternal::from(vec![0.0, 0.0, 1.0, 1.0])),);
+}
+
+/// Regression test for a crash-test failure: points lost after a crash while a temp segment was
+/// being absorbed into the segment its points came from.
+///
+/// A partial update (here `set_payload`) during the snapshot moves point 1 copy-on-write out of the
+/// proxied appendable segment into the temp segment. Unproxying deletes the old copy from the
+/// appendable segment, and the absorb upserts the point back into it under a new internal ID,
+/// then flushes it. A segment flush persists the ID tracker mappings first and the point versions
+/// last, see `Segment::flusher`. If the process dies between the two, the appendable segment holds
+/// the new mapping without a version, which `check_consistency_and_repair` drops on load, and the
+/// old copy is gone as well. The temp segment was never flushed, so it holds nothing either.
+///
+/// WAL replay can't bring the point back: the only operation on it after the acknowledged
+/// version is the partial update, which is skipped for a missing point. The full upsert was
+/// persisted (op 1) and acknowledged before the snapshot. So point 1 must survive on disk.
+#[test]
+fn test_absorb_into_source_segment_survives_crash_before_versions_flush() {
+    use segment::segment_constructor::load_segment;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    let segment_path = holder.get(segment_id).unwrap().get().read().data_path();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    let versions_path = segment_path.join("mutable_id_tracker.versions");
+    let mut versions_before_absorb = None;
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| {
+            // The snapshot flushed every segment before calling us: this is the versions file
+            // on disk until the absorb flushes the appendable segment again
+            versions_before_absorb = Some(fs_err::read(&versions_path).unwrap());
+            crate::update::set_payload(
+                segments,
+                101,
+                &payload_json! {"color": "black"},
+                &[1.into()],
+                &None,
+                None,
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    {
+        let holder = holder.read();
+        assert_eq!(holder.len(), 1, "temp segment must be absorbed");
+        assert_eq!(point_copies(&holder, 1.into()), [(segment_id, 101)]);
+    }
+
+    // Crash after the absorb's flush of the appendable segment wrote the ID tracker mappings, the
+    // vectors and the payloads, but before it wrote the point versions: rewind the versions file.
+    // The temp segment's files are still on disk, they are only deleted after the next flush.
+    fs_err::write(&versions_path, versions_before_absorb.unwrap()).unwrap();
+    drop(holder);
+
+    // Load every segment left on disk, as a shard load does
+    let segment_dirs: Vec<_> = [dir.path(), segments_dir.path()]
+        .into_iter()
+        .flat_map(|path| fs_err::read_dir(path).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    let mut versions_of_point_1 = Vec::new();
+    for path in &segment_dirs {
+        let mut segment = load_segment(
+            path,
+            uuid::Uuid::nil(),
+            None,
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap();
+        segment.check_consistency_and_repair().unwrap();
+        if let Some(version) = segment.point_version(1.into()) {
+            versions_of_point_1.push(version);
+        }
+    }
+
+    assert!(
+        !versions_of_point_1.is_empty(),
+        "point 1 is lost: no segment on disk holds it after a crash during the absorb flush \
+         (loaded {segment_dirs:?})",
+    );
+}
+
+/// The update during the snapshot moves point 1 copy-on-write out of the proxied appendable
+/// segment into the temp segment, so the appendable segment depends on the temp segment for
+/// flushing. Once the temp segment is absorbed, that dependency must go: left behind, it makes
+/// the appendable segment count as full, and the next update creates a new appendable segment,
+/// the extra segment the absorb is meant to avoid.
+#[test]
+fn test_snapshot_absorb_keeps_appendable_capacity() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| {
+            write_during_snapshot(segments)?;
+            let has_dependency = segments
+                .flush_dependency
+                .lock()
+                .dependencies_of(&segment_id)
+                .next()
+                .is_some();
+            assert!(
+                has_dependency,
+                "test setup must move a point out of the proxied segment"
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let holder = holder.read();
+    assert_eq!(holder.len(), 1, "temp segment must be absorbed");
+    assert!(
+        holder.has_appendable_segment_with_capacity(None),
+        "the absorbed temp segment must not leave the appendable segment counted as full",
+    );
+}
+
+/// The files of an absorbed temp segment are deleted after the next flush, not while updates are
+/// blocked, so the absorb never waits for readers that still use the segment.
+#[test]
+fn test_absorbed_temp_segment_is_dropped_after_flush() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    holder.add_new(build_segment_1(dir.path()));
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    let segment_dirs = || {
+        fs_err::read_dir(segments_dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+
+    assert_eq!(holder.read().len(), 1, "temp segment must be absorbed");
+    assert_eq!(
+        segment_dirs(),
+        1,
+        "temp segment files must stay until a flush"
+    );
+
+    holder.read().flush_all(FlushMode::Sync, true).unwrap();
+    assert_eq!(
+        segment_dirs(),
+        0,
+        "temp segment files must be deleted by the flush"
+    );
+}
+
+/// The snapshot lists its temp segment in the segment manifest. An absorbed temp segment must
+/// leave the manifest before its files are deleted after the next flush.
+#[test]
+fn test_absorbed_temp_segment_leaves_segment_manifest() {
+    use crate::segment_manifest::SegmentsManifest;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let manifest = Arc::new(
+        SaveOnDisk::<SegmentsManifest>::load_or_init_default(
+            dir.path().join("segments_manifest.json"),
+        )
+        .unwrap(),
+    );
+    let mut holder = SegmentHolder::default();
+    holder.set_segment_manifest(Some(manifest.clone()));
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    holder.sync_segment_manifest(None).unwrap();
+    let segment_uuid = holder.get(segment_id).unwrap().get().read().segment_uuid();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    assert_eq!(holder.read().len(), 1, "temp segment must be absorbed");
+    let listed: Vec<_> = manifest.read().iter().map(|(uuid, _)| *uuid).collect();
+    assert_eq!(listed, [segment_uuid]);
+}
+
+/// An empty temp segment is removed like an absorbed one: it leaves the segment manifest right
+/// away, and its files are deleted after the next flush, not while updates are blocked, so
+/// removing it never waits for readers that still use it.
+#[test]
+fn test_empty_temp_segment_is_dropped_after_flush() {
+    use crate::segment_manifest::SegmentsManifest;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let manifest = Arc::new(
+        SaveOnDisk::<SegmentsManifest>::load_or_init_default(
+            dir.path().join("segments_manifest.json"),
+        )
+        .unwrap(),
+    );
+    let mut holder = SegmentHolder::default();
+    holder.set_segment_manifest(Some(manifest.clone()));
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    holder.sync_segment_manifest(None).unwrap();
+    let segment_uuid = holder.get(segment_id).unwrap().get().read().segment_uuid();
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    let segment_dirs = || {
+        fs_err::read_dir(segments_dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+
+    assert_eq!(holder.read().len(), 1, "empty temp segment must be removed");
+    let listed: Vec<_> = manifest.read().iter().map(|(uuid, _)| *uuid).collect();
+    assert_eq!(listed, [segment_uuid]);
+    assert_eq!(
+        segment_dirs(),
+        1,
+        "temp segment files must stay until a flush"
+    );
+
+    holder.read().flush_all(FlushMode::Sync, true).unwrap();
+    assert_eq!(
+        segment_dirs(),
+        0,
+        "temp segment files must be deleted by the flush"
+    );
+}
+
+/// The update during the snapshot moves point 1 copy-on-write into the temp segment, and the
+/// proxy logs the delete of the old copy at that version in its pending changes log. The absorb
+/// moves point 1 back into the same segment at the same version, so a restart that replays that
+/// log would delete it again, and the temp segment holding the other copy is gone by then. The
+/// absorb must remove the log once it flushed the segment.
+#[test]
+fn test_absorb_removes_pending_changes_log_of_target() {
+    use segment::pending_changes::{
+        PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
+    };
+    use segment::segment_constructor::{load_segment, normalize_segment_dir};
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let segment = build_segment_1(dir.path());
+    let segment_path = segment.segment_path.clone();
+    let mut holder = SegmentHolder::default();
+    holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| {
+            write_during_snapshot(segments)?;
+            segments.flush_all(FlushMode::Sync, true)?;
+            assert!(
+                !list_pending_changes_log_files(&segment_path).is_empty(),
+                "test setup must persist the proxy's pending changes log",
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(holder.read().len(), 1, "temp segment must be absorbed");
+    assert!(list_pending_changes_log_files(&segment_path).is_empty());
+
+    // Restart before any flush, after the temp segment's files are gone
+    drop(holder);
+    let (path, uuid) = normalize_segment_dir(&segment_path).unwrap().unwrap();
+    let mut segment = load_segment(&path, uuid, None, &AtomicBool::new(false), false).unwrap();
+    recover_pending_changes(&mut segment, PersistedProxyChanges::Replay).unwrap();
+    assert_eq!(segment.point_version(1.into()), Some(101));
+}
+
+/// A temp segment holding more points than the limit is kept as a regular segment, as before.
+#[test]
+fn test_snapshot_keeps_temp_segment_over_absorb_limit() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(1),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    let holder = holder.read();
+    assert_eq!(holder.len(), 2, "temp segment must be kept");
+
+    let [(tmp_segment_id, version)] = point_copies(&holder, 100.into())[..] else {
+        panic!("point 100 must have exactly one copy");
+    };
+    assert_ne!(tmp_segment_id, segment_id);
+    assert_eq!(version, 100);
+}
+
+/// An appendable segment that depends on another segment for flushing is not an absorb target:
+/// it moved points into that segment, and their copies there may not be flushed yet. The absorb
+/// flushes its target on its own, which would persist those points as gone before their copies.
+/// Depending on the temp segment itself is fine, the absorb brings those points back.
+#[rstest::rstest]
+#[case::on_other_segment(false, false)]
+#[case::on_temp_segment(true, true)]
+fn test_absorb_skips_target_with_unflushed_moves_out(
+    #[case] depends_on_temp_segment: bool,
+    #[case] absorbed: bool,
+) {
+    use segment::data_types::vectors::only_default_vector;
+
+    use crate::fixtures::empty_segment;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(build_segment_1(dir.path()));
+
+    let mut tmp_segment = empty_segment(dir.path());
+    tmp_segment
+        .upsert_point(100, 100.into(), only_default_vector(&[0.0, 1.0, 0.0, 1.0]))
+        .unwrap();
+    let tmp_segment_id = holder.add_new(tmp_segment);
+
+    // Without the temp segment, stands in for a segment that received points from
+    // `segment_id` and hasn't flushed them
+    let depends_on = if depends_on_temp_segment {
+        tmp_segment_id
+    } else {
+        tmp_segment_id + 1000
+    };
+    holder
+        .flush_dependency
+        .lock()
+        .add_dependency(segment_id, depends_on, 1);
+
+    holder.release_tmp_segment(tmp_segment_id, absorb_up_to(10));
+
+    assert_eq!(holder.get(tmp_segment_id).is_none(), absorbed);
+    let expected_segment_id = if absorbed { segment_id } else { tmp_segment_id };
+    assert_eq!(
+        point_copies(&holder, 100.into()),
+        [(expected_segment_id, 100)],
+    );
+}
+
+/// The temp segment is kept if moving its points would take the vector storage of the
+/// appendable segment to the indexing threshold of 1 KB, 64 vectors of 4 dimensions. The
+/// appendable segment counts the 5 vectors of `build_segment_1` plus `extra_points`, and the
+/// temp segment 2.
+#[rstest::rstest]
+#[case::reaches_threshold(57, 2)]
+#[case::below_threshold(56, 1)]
+fn test_snapshot_absorb_respects_indexing_threshold(
+    #[case] extra_points: u64,
+    #[case] expected_segments: usize,
+) {
+    use segment::data_types::vectors::only_default_vector;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = build_segment_1(dir.path());
+    for point_id in 1000..1000 + extra_points {
+        segment
+            .upsert_point(
+                10,
+                point_id.into(),
+                only_default_vector(&[1.0, 1.0, 1.0, 1.0]),
+            )
+            .unwrap();
+    }
+    let mut holder = SegmentHolder::default();
+    holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    let limits = TmpSegmentAbsorbLimits {
+        max_points: 10,
+        indexing_threshold_kb: 1,
+    };
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        limits,
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    assert_eq!(holder.read().len(), expected_segments);
+}
+
+/// The temp segment is kept if its points would get internal IDs at or past the deferred
+/// threshold of the appendable segment, where they would be hidden from search. The appendable
+/// segment holds 5 points, internal IDs 0 to 4, and the 2 moved points take IDs 5 and 6.
+#[rstest::rstest]
+#[case::reaches_deferred(6, 2)]
+#[case::below_deferred(7, 1)]
+fn test_snapshot_absorb_respects_deferred_threshold(
+    #[case] deferred_internal_id: u32,
+    #[case] expected_segments: usize,
+) {
+    use segment::data_types::vectors::only_default_vector;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = empty_segment_with_deferred(dir.path(), deferred_internal_id);
+    for point_id in 1..=5u64 {
+        segment
+            .upsert_point(
+                point_id,
+                point_id.into(),
+                only_default_vector(&[1.0, 0.0, 1.0, 0.0]),
+            )
+            .unwrap();
+    }
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(segment);
+    let holder = LockedSegmentHolder::new(holder);
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let schema =
+        Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
+
+    snapshot_all_segments_with(
+        &holder,
+        segments_dir.path(),
+        schema,
+        absorb_up_to(10),
+        |segments, _| write_during_snapshot(segments),
+    )
+    .unwrap();
+
+    let holder = holder.read();
+    assert_eq!(holder.len(), expected_segments);
+    let segment = holder.get(segment_id).unwrap().get();
+    assert!(
+        !segment.read().has_deferred_points(),
+        "moved points must not become deferred",
     );
 }

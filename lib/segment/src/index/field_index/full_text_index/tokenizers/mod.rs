@@ -14,6 +14,7 @@ use code::CodeTokenizer;
 use multilingual::MultilingualTokenizer;
 pub use stemmer::Stemmer;
 pub use tokens_processor::TokensProcessor;
+use tokens_processor::truncate_to_max_token_chars;
 
 use crate::data_types::index::{TextIndexParams, TokenizerType};
 use crate::index::field_index::full_text_index::inverted_index::ARRAY_BOUNDARY_SENTINEL;
@@ -71,9 +72,10 @@ impl PrefixTokenizer {
                 return;
             };
 
-            for n in min_ngram..=max_ngram {
-                let ngram = word_cow.as_ref().char_indices().map(|(i, _)| i).nth(n);
-                match ngram {
+            // Byte offsets where the ngrams of `min_ngram`, `min_ngram + 1`, ... chars end
+            let mut ngram_ends = word_cow.char_indices().map(|(i, _)| i).skip(min_ngram);
+            for _ in min_ngram..=max_ngram {
+                match ngram_ends.next() {
                     Some(end) => callback(truncate_cow_ref(&word_cow, end)),
                     None => {
                         callback(word_cow);
@@ -110,8 +112,10 @@ impl PrefixTokenizer {
         text.split(|c| !char::is_alphanumeric(c))
             .filter(|token| !token.is_empty())
             .for_each(|word| {
+                let word_cow = truncate_to_max_token_chars(Cow::Borrowed(word));
+
                 // Apply ASCII folding if enabled
-                let mut word_cow = tokens_processor.fold_if_enabled(Cow::Borrowed(word));
+                let mut word_cow = tokens_processor.fold_if_enabled(word_cow);
 
                 // Handle lowercase
                 if tokens_processor.lowercase {
@@ -387,6 +391,35 @@ mod tests {
         assert_eq!(tokens.get(4), Some(&Cow::Borrowed("м")));
         assert_eq!(tokens.get(5), Some(&Cow::Borrowed("ми")));
         assert_eq!(tokens.get(6), Some(&Cow::Borrowed("мир")));
+    }
+
+    #[test]
+    fn test_prefix_tokenizer_short_words() {
+        // Words shorter than `min_token_len` are dropped, words of `min_token_len` to
+        // `max_token_len` chars end with the whole word, longer words are cut at `max_token_len`.
+        // Uppercase words get lowercased into owned strings, `мир` and `ми` take 2 bytes per char.
+        let text = "a an The four Hello planets мир ми";
+        let mut tokens_processor =
+            TokensProcessor::new(true, false, Default::default(), None, Some(3), Some(5));
+
+        let mut tokens = Vec::new();
+        PrefixTokenizer::tokenize(text, &tokens_processor, |t| tokens.push(t.into_owned()));
+        assert_eq!(
+            tokens,
+            [
+                "the", // exactly `min_token_len`
+                "fou", "four", // shorter than `max_token_len`
+                "hel", "hell", "hello", // exactly `max_token_len`
+                "pla", "plan", "plane", // longer than `max_token_len`
+                "мир",   // exactly `min_token_len`, multi-byte
+            ],
+        );
+
+        // `min_token_len` above every word length: no tokens at all
+        tokens_processor.min_token_len = Some(8);
+        tokens.clear();
+        PrefixTokenizer::tokenize(text, &tokens_processor, |t| tokens.push(t.into_owned()));
+        assert!(tokens.is_empty(), "unexpected tokens: {tokens:?}");
     }
 
     #[test]
@@ -945,5 +978,26 @@ mod tests {
         tokens_processor.max_token_len = Some(4);
         PrefixTokenizer::tokenize(input, &tokens_processor, |i| out.push(i.to_string()));
         assert_eq!(out, vec!["int", "inte", "pro", "proc", "liv", "live"]);
+    }
+
+    #[test]
+    fn test_prefix_tokenizer_max_token_chars() {
+        use tokens_processor::MAX_TOKEN_CHARS;
+
+        // Counted in characters, not bytes: `β` takes two
+        let cut = "β".repeat(MAX_TOKEN_CHARS);
+        let text = format!("{cut}βββ");
+        let tokens_processor =
+            TokensProcessor::new(true, false, Default::default(), None, None, None);
+
+        let mut doc = Vec::new();
+        PrefixTokenizer::tokenize(&text, &tokens_processor, |t| doc.push(t.into_owned()));
+        assert_eq!(doc.len(), MAX_TOKEN_CHARS);
+        assert_eq!(doc.last(), Some(&cut));
+
+        // The query path doesn't go through `process_token`, but cuts the same way
+        let mut query = Vec::new();
+        PrefixTokenizer::tokenize_query(&text, &tokens_processor, |t| query.push(t.into_owned()));
+        assert_eq!(query, [cut]);
     }
 }

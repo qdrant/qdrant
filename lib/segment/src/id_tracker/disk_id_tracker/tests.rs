@@ -208,12 +208,15 @@ fn iter_from_boundaries() {
     let dir = Builder::new().prefix("disk").tempdir().unwrap();
     let disk = DiskIdTracker::<MmapFile>::new(&MmapFs, dir.path(), &versions, mappings).unwrap();
 
+    let ids: Vec<_> = immutable.point_mappings().iter_external().collect();
     let starts = [
         None,
         Some(PointIdType::NumId(0)),
         Some(PointIdType::NumId(u64::MAX)),
         Some(PointIdType::Uuid(uuid::Uuid::from_u128(0))),
         Some(PointIdType::Uuid(uuid::Uuid::from_u128(u128::MAX))),
+        Some(ids[ids.len() / 4]),
+        Some(ids[ids.len() * 3 / 4]),
     ];
     for start in starts {
         let expected: Vec<_> = immutable.point_mappings().iter_from(start).collect();
@@ -330,7 +333,7 @@ fn deletion_and_live_reload() {
         disk.point_mappings().iter_from(None).take(50).collect();
 
     for (external_id, _) in &to_delete {
-        disk.drop(*external_id).unwrap();
+        disk.drop(*external_id, None).unwrap();
     }
     // Writable tracker: deletions are hidden immediately.
     for (external_id, offset) in &to_delete {
@@ -374,6 +377,7 @@ fn deletion_and_live_reload() {
 /// actually reproduces (mmap readers are read-through and can't catch it).
 #[test]
 fn deletion_and_live_reload_disk_cache() {
+    let _scope = common::ambient::test_guard();
     use std::sync::Arc;
 
     use common::universal_io::{
@@ -423,8 +427,8 @@ fn deletion_and_live_reload_disk_cache() {
         .take(50)
         .collect();
     for (external_id, _) in &to_delete {
-        immutable.drop(*external_id).unwrap();
-        disk.drop(*external_id).unwrap();
+        immutable.drop(*external_id, None).unwrap();
+        disk.drop(*external_id, None).unwrap();
     }
     immutable.mapping_flusher()().unwrap();
     immutable.versions_flusher()().unwrap();
@@ -539,7 +543,7 @@ fn compact_versions_roundtrip() {
     let (updated, dropped) = (live.next().unwrap(), live.next().unwrap());
     drop(live);
     disk.set_internal_version(updated, 1_000_000).unwrap();
-    disk.drop_internal(dropped).unwrap();
+    disk.drop_internal(dropped, None).unwrap();
     disk.versions_flusher()().unwrap();
     disk.mapping_flusher()().unwrap();
 

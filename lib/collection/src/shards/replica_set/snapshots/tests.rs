@@ -1,17 +1,22 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
-use common::ambient::{AmbientContext, AmbientFutureExt};
+use common::ambient::{self, AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
-use common::types::DeferredBehavior;
+use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
+use rstest::rstest;
 use segment::types::Distance;
+use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
+use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo, SnapshotGenerations};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 
 use super::*;
+use crate::collection::Collection;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
@@ -24,10 +29,13 @@ use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
+use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
 use crate::shards::shard::ShardId;
 use crate::shards::shard_trait::WaitUntil;
+use crate::tests::fixtures::create_collection_config;
+use crate::update_handler::UpdateSignal;
 
 const TEST_COLLECTION_ID: &str = "test_collection";
 const TEST_TARGET_SHARD_ID: ShardId = 1;
@@ -37,6 +45,111 @@ const TEST_PEER_ID: PeerId = 1;
 /// How long the abandoned recovery stalls before restoring, once it is clear the
 /// retry is not going to finish because it is queued behind it.
 const STALLED_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[rstest]
+#[case::file(false)]
+#[case::stream(true)]
+#[tokio::test]
+async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] streaming: bool) {
+    let collection_dir = tempfile::tempdir().unwrap();
+    let snapshots_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = create_collection_config();
+    let distribution = CollectionShardDistribution::all_local(Some(1), TEST_PEER_ID);
+    let collection = Collection::new(
+        TEST_COLLECTION_ID.to_string(),
+        TEST_PEER_ID,
+        collection_dir.path(),
+        snapshots_dir.path(),
+        &config,
+        Arc::new(Default::default()),
+        distribution,
+        None,
+        ChannelService::default(),
+        Arc::new(|_, _, _| {}),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let shard = collection
+        .shards_holder()
+        .read()
+        .await
+        .get_shard(0)
+        .cloned()
+        .unwrap();
+    let local_read = shard.local.read().await;
+    let Some(Shard::Local(local)) = local_read.as_ref() else {
+        panic!("fixture must have a local shard");
+    };
+
+    // Replace the sender with a full queue whose receiver we control. Snapshot setup
+    // must wait here until we make room for its plunger.
+    let (sender, mut receiver) = mpsc::channel(1);
+    sender.try_send(UpdateSignal::Nop).unwrap();
+    let original_sender = local.update_sender.swap(Arc::new(sender));
+    let mut snapshot = Box::pin(async {
+        if streaming {
+            use actix_web::Responder as _;
+
+            let stream = collection
+                .stream_shard_snapshot(0, None, temp_dir.path())
+                .await?;
+            let request = actix_web::test::TestRequest::default().to_http_request();
+            let response = stream.respond_to(&request);
+            let body = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            assert!(!body.is_empty());
+        } else {
+            let description = collection.create_shard_snapshot(0, temp_dir.path()).await?;
+            let snapshot_path = snapshots_dir.path().join("shards/0").join(description.name);
+            assert!(snapshot_path.is_file());
+        }
+        CollectionResult::Ok(())
+    });
+
+    assert!(futures::poll!(snapshot.as_mut()).is_pending());
+
+    // Probe the holder directly: a strict-mode update also needs the local-shard
+    // write lock, which waits for snapshot setup's local-shard read lock.
+    let holder = collection.shards_holder();
+    let writer = tokio::time::timeout(Duration::from_secs(10), holder.write())
+        .await
+        .expect("holder writer must complete while snapshot setup waits for queue capacity");
+    drop(writer);
+    tokio::time::timeout(Duration::from_secs(10), collection.state())
+        .await
+        .expect("collection reader must complete while snapshot setup waits for queue capacity");
+
+    // Restore the worker's sender before completing setup. The pending send must
+    // still use our full queue, proving setup reached that send before the writer ran.
+    local.update_sender.store(original_sender);
+    assert!(matches!(receiver.try_recv(), Ok(UpdateSignal::Nop)));
+    let signal = tokio::select! {
+        result = &mut snapshot => panic!("snapshot finished before sending its plunger: {result:?}"),
+        signal = tokio::time::timeout(Duration::from_secs(10), receiver.recv()) => {
+            signal.unwrap().unwrap()
+        }
+    };
+    let UpdateSignal::Plunger(notify) = signal else {
+        panic!("snapshot setup must send a plunger");
+    };
+
+    notify.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), snapshot)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(local_read);
+    collection.stop_gracefully().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_cancel_snapshot_recovery_before_initializing_flag_does_not_mark_dirty() {
@@ -124,6 +237,7 @@ async fn test_cancel_snapshot_recovery_before_initializing_flag_does_not_mark_di
 /// ```
 #[tokio::test(flavor = "multi_thread")]
 async fn test_abandoned_snapshot_recovery_does_not_roll_back_the_retry() {
+    let _scope = ambient::async_test_guard();
     let target_collection_dir = Builder::new()
         .prefix("concurrent-recovery-target")
         .tempdir()
@@ -153,30 +267,33 @@ async fn test_abandoned_snapshot_recovery_does_not_roll_back_the_retry() {
         let replica_set = Arc::clone(&target_replica_set);
         let collection_path = target_collection_dir.path().to_path_buf();
 
-        tokio::spawn(async move {
-            let _recovery_lock = replica_set.take_snapshot_recovery_lock().await;
+        tokio::spawn(
+            async move {
+                let _recovery_lock = replica_set.take_snapshot_recovery_lock().await;
 
-            replica_set
-                .clear_local_for_snapshot_recovery(&collection_path)
-                .await
-                .unwrap();
+                replica_set
+                    .clear_local_for_snapshot_recovery(&collection_path)
+                    .await
+                    .unwrap();
 
-            let _ = stalled_cleared_tx.send(());
+                let _ = stalled_cleared_tx.send(());
 
-            // Stall until the retry is done - or, once recoveries are serialized, until
-            // it is clear the retry cannot proceed because it is waiting on this lock.
-            let _ = tokio::time::timeout(STALLED_RECOVERY_TIMEOUT, retry_done_rx).await;
+                // Stall until the retry is done - or, once recoveries are serialized, until
+                // it is clear the retry cannot proceed because it is waiting on this lock.
+                let _ = tokio::time::timeout(STALLED_RECOVERY_TIMEOUT, retry_done_rx).await;
 
-            replica_set
-                .restore_local_replica_from(
-                    &stalled_snapshot,
-                    RecoveryType::Full,
-                    &collection_path,
-                    cancel::CancellationToken::new(),
-                )
-                .await
-                .unwrap()
-        })
+                replica_set
+                    .restore_local_replica_from(
+                        &stalled_snapshot,
+                        RecoveryType::Full,
+                        &collection_path,
+                        cancel::CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+            }
+            .in_current_ambient(),
+        )
     };
 
     // The retry lands while the stalled recovery is in flight.
@@ -186,36 +303,39 @@ async fn test_abandoned_snapshot_recovery_does_not_roll_back_the_retry() {
         let replica_set = Arc::clone(&target_replica_set);
         let collection_path = target_collection_dir.path().to_path_buf();
 
-        tokio::spawn(async move {
-            let _recovery_lock = replica_set.take_snapshot_recovery_lock().await;
+        tokio::spawn(
+            async move {
+                let _recovery_lock = replica_set.take_snapshot_recovery_lock().await;
 
-            replica_set
-                .clear_local_for_snapshot_recovery(&collection_path)
-                .await
-                .unwrap();
+                replica_set
+                    .clear_local_for_snapshot_recovery(&collection_path)
+                    .await
+                    .unwrap();
 
-            let restored = replica_set
-                .restore_local_replica_from(
-                    &retry_snapshot,
-                    RecoveryType::Full,
-                    &collection_path,
-                    cancel::CancellationToken::new(),
-                )
-                .await
-                .unwrap();
+                let restored = replica_set
+                    .restore_local_replica_from(
+                        &retry_snapshot,
+                        RecoveryType::Full,
+                        &collection_path,
+                        cancel::CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
 
-            // The retry reported success, so its caller acts on it: the sender switches
-            // the transfer to `Partial` and flushes its queue proxy into the shard.
-            replica_set
-                .set_replica_state(TEST_PEER_ID, ReplicaState::Partial)
-                .await
-                .unwrap();
-            upsert_point(&replica_set, 42).await;
+                // The retry reported success, so its caller acts on it: the sender switches
+                // the transfer to `Partial` and flushes its queue proxy into the shard.
+                replica_set
+                    .set_replica_state(TEST_PEER_ID, ReplicaState::Partial)
+                    .await
+                    .unwrap();
+                upsert_point(&replica_set, 42).await;
 
-            let _ = retry_done_tx.send(());
+                let _ = retry_done_tx.send(());
 
-            restored
-        })
+                restored
+            }
+            .in_current_ambient(),
+        )
     };
 
     assert!(
@@ -235,6 +355,348 @@ async fn test_abandoned_snapshot_recovery_does_not_roll_back_the_retry() {
     );
 
     target_replica_set.stop_gracefully().await;
+}
+
+/// A restored shard snapshot may hold deferred points. They must become visible without
+/// further writes, so the restore has to trigger the optimizers.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restored_shard_makes_deferred_points_visible_without_writes() {
+    let _scope = ambient::async_test_guard();
+    const NUM_POINTS: u64 = 200;
+
+    let deferred_optimizers = |max_optimization_threads| OptimizersConfig {
+        prevent_unoptimized: Some(true),
+        // One segment with a 1 KB threshold, so most of the points stay deferred
+        default_segment_number: 1,
+        indexing_threshold: Some(1),
+        max_optimization_threads,
+        ..OptimizersConfig::fixture()
+    };
+
+    // Source has optimizers disabled, so its points stay deferred
+    let source_collection_dir = Builder::new()
+        .prefix("deferred-restore-source")
+        .tempdir()
+        .unwrap();
+    let source_replica_set = new_shard_replica_set_with_optimizers(
+        &source_collection_dir,
+        TEST_SOURCE_SHARD_ID,
+        deferred_optimizers(Some(0)),
+    )
+    .await;
+    for id in 0..NUM_POINTS {
+        upsert_point_until(&source_replica_set, id, WaitUntil::Segment).await;
+    }
+    let source_visible = count_points(&source_replica_set).await;
+    assert!(
+        source_visible < NUM_POINTS as usize,
+        "fixture must hold deferred points, but all {source_visible} are visible",
+    );
+    source_replica_set.force_flush_local_for_test().await;
+    source_replica_set.stop_gracefully().await;
+    let source_shard_path = source_collection_dir
+        .path()
+        .join(TEST_SOURCE_SHARD_ID.to_string());
+
+    // Target has optimizers enabled and receives no writes after the restore
+    let target_collection_dir = Builder::new()
+        .prefix("deferred-restore-target")
+        .tempdir()
+        .unwrap();
+    let target_replica_set = new_shard_replica_set_with_optimizers(
+        &target_collection_dir,
+        TEST_TARGET_SHARD_ID,
+        deferred_optimizers(Some(1)),
+    )
+    .await;
+    let restored = target_replica_set
+        .restore_local_replica_from(
+            &source_shard_path,
+            RecoveryType::Full,
+            target_collection_dir.path(),
+            cancel::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(restored, "the shard snapshot should have been restored");
+
+    let mut visible = count_points(&target_replica_set).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while visible < NUM_POINTS as usize && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        visible = count_points(&target_replica_set).await;
+    }
+    assert_eq!(
+        visible, NUM_POINTS as usize,
+        "restored shard kept deferred points hidden (source showed {source_visible})",
+    );
+
+    target_replica_set.stop_gracefully().await;
+}
+
+/// Every recovery copies the source's generations and adds one of its own, starting at the
+/// snapshot's version. Updates through the shard's own WAL keep the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_recovery_adds_generation() {
+    let _scope = ambient::async_test_guard();
+
+    let source_dir = Builder::new()
+        .prefix("generations-source")
+        .tempdir()
+        .unwrap();
+    let source = new_shard_replica_set(&source_dir, TEST_SOURCE_SHARD_ID).await;
+    let source_generations = local_generations(&source).await;
+    for id in 0..10 {
+        upsert_point(&source, id).await;
+    }
+    // Updates keep the list
+    assert_eq!(local_generations(&source).await, source_generations);
+
+    // Full snapshot of the source
+    let (_snapshot_dir, snapshot_path) = take_snapshot(&source, None).await;
+    let snapshot_generations = read_snapshot_generations(&snapshot_path);
+    assert!(snapshot_generations.version > 0);
+    assert_eq!(snapshot_generations.generations, source_generations);
+
+    let target_dir = Builder::new()
+        .prefix("generations-target")
+        .tempdir()
+        .unwrap();
+    let target = new_shard_replica_set(&target_dir, TEST_TARGET_SHARD_ID).await;
+    let target_built = local_generations(&target).await;
+    recover(&target, &target_dir, &snapshot_path, RecoveryType::Full).await;
+
+    let target_generations = local_generations(&target).await;
+    assert_recovered_from(&target_generations, &snapshot_generations);
+    assert!(!contains_id(
+        &target_built,
+        target_generations.as_slice().last().unwrap()
+    ));
+
+    // The manifests carry the visible generations: the target's own is empty, so both replicas
+    // show the same history
+    let source_manifest = local_manifest(&source).await;
+    assert_eq!(source_manifest.generations(), &source_generations);
+    let target_manifest = local_manifest(&target).await;
+    assert_eq!(target_manifest.generations(), &source_generations);
+
+    // So do cluster info and telemetry, with the version they are judged against
+    let reported = ShardGenerationsInfo {
+        version: snapshot_generations.version,
+        generations: source_generations.clone(),
+    };
+    assert_eq!(reported_generations(&source).await, reported);
+    assert_eq!(reported_generations(&target).await, reported);
+
+    // Partial snapshot of the source, after more updates, recovered by the target
+    for id in 10..20 {
+        upsert_point(&source, id).await;
+    }
+    let (_partial_dir, partial_path) = take_snapshot(&source, Some(target_manifest)).await;
+    let partial_generations = read_snapshot_generations(&partial_path);
+    assert!(partial_generations.version > snapshot_generations.version);
+    assert_eq!(partial_generations.generations, source_generations);
+
+    recover(&target, &target_dir, &partial_path, RecoveryType::Partial).await;
+    let partial_recovered = local_generations(&target).await;
+    assert_recovered_from(&partial_recovered, &partial_generations);
+    assert!(!contains_id(
+        &target_generations,
+        partial_recovered.as_slice().last().unwrap()
+    ));
+    assert_eq!(count_points(&target).await, 20);
+
+    // A snapshot of the target, which has no updates of its own: its empty generation is left
+    // out, so a shard recovered from it doesn't write under the target's id
+    let (_chain_dir, chain_path) = take_snapshot(&target, None).await;
+    let chain_generations = read_snapshot_generations(&chain_path);
+    assert_eq!(chain_generations.generations, source_generations);
+
+    let chain_dir = Builder::new()
+        .prefix("generations-chain")
+        .tempdir()
+        .unwrap();
+    let chain = new_shard_replica_set(&chain_dir, TEST_TARGET_SHARD_ID).await;
+    recover(&chain, &chain_dir, &chain_path, RecoveryType::Full).await;
+    let chain_recovered = local_generations(&chain).await;
+    assert_recovered_from(&chain_recovered, &chain_generations);
+    assert!(!contains_id(
+        &partial_recovered,
+        chain_recovered.as_slice().last().unwrap()
+    ));
+
+    source.stop_gracefully().await;
+    target.stop_gracefully().await;
+    chain.stop_gracefully().await;
+}
+
+/// A snapshot without generations, from an older version, starts a fresh list, in both full and
+/// partial recovery.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_recovery_without_generations_starts_fresh() {
+    let _scope = ambient::async_test_guard();
+
+    let source_dir = Builder::new()
+        .prefix("generations-source")
+        .tempdir()
+        .unwrap();
+    let source = new_shard_replica_set(&source_dir, TEST_SOURCE_SHARD_ID).await;
+    for id in 0..10 {
+        upsert_point(&source, id).await;
+    }
+    let source_generations = local_generations(&source).await;
+
+    let target_dir = Builder::new()
+        .prefix("generations-target")
+        .tempdir()
+        .unwrap();
+    let target = new_shard_replica_set(&target_dir, TEST_TARGET_SHARD_ID).await;
+
+    for recovery_type in [RecoveryType::Full, RecoveryType::Partial] {
+        let before = local_generations(&target).await;
+
+        let manifest = match recovery_type {
+            RecoveryType::Full => None,
+            RecoveryType::Partial => Some(local_manifest(&target).await),
+        };
+        let (_snapshot_dir, snapshot_path) = take_snapshot(&source, manifest).await;
+        let version = read_snapshot_generations(&snapshot_path).version;
+        fs_err::remove_file(snapshot_path.join(SNAPSHOT_GENERATIONS_FILE)).unwrap();
+
+        recover(&target, &target_dir, &snapshot_path, recovery_type).await;
+
+        let recovered = local_generations(&target).await;
+        assert_eq!(recovered.as_slice().len(), 1, "{recovery_type:?}");
+        let generation = recovered.as_slice().last().unwrap();
+        assert_eq!(generation.start, version, "{recovery_type:?}");
+        assert!(
+            !contains_id(&source_generations, generation),
+            "{recovery_type:?}"
+        );
+        assert!(!contains_id(&before, generation), "{recovery_type:?}");
+    }
+
+    source.stop_gracefully().await;
+    target.stop_gracefully().await;
+}
+
+/// Takes a snapshot of the local shard of `replica_set`, partial if `manifest` is given, and
+/// unpacks it.
+///
+/// Returns the temp dir - which the caller must keep alive - and the unpacked snapshot path.
+async fn take_snapshot(
+    replica_set: &ShardReplicaSet,
+    manifest: Option<SnapshotManifest>,
+) -> (TempDir, std::path::PathBuf) {
+    let dir = Builder::new()
+        .prefix("generations-snapshot")
+        .tempdir()
+        .unwrap();
+    let temp_path = dir.path().join("temp");
+    let tar_path = dir.path().join("snapshot.tar");
+    let unpacked_path = dir.path().join("unpacked");
+    fs_err::create_dir_all(&temp_path).unwrap();
+
+    let tar = tar_ext::BuilderExt::new_seekable_owned(fs_err::File::create(&tar_path).unwrap());
+    replica_set
+        .create_snapshot(
+            &temp_path,
+            tar.clone(),
+            SnapshotFormat::Streamable,
+            manifest,
+            false,
+            true,
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    tar.finish().await.unwrap();
+
+    common::tar_unpack::tar_unpack_file(&tar_path, &unpacked_path).unwrap();
+
+    (dir, unpacked_path)
+}
+
+/// Reads the generations of an unpacked snapshot, before it's restored.
+fn read_snapshot_generations(snapshot_path: &Path) -> SnapshotGenerations {
+    assert!(
+        !generations_path(snapshot_path).exists(),
+        "a snapshot carries no shard generations file",
+    );
+    common::fs::read_json(&snapshot_path.join(SNAPSHOT_GENERATIONS_FILE))
+        .expect("snapshot must have generations")
+}
+
+/// Recovers `replica_set` from an unpacked snapshot, the way snapshot recovery does.
+async fn recover(
+    replica_set: &ShardReplicaSet,
+    collection_dir: &TempDir,
+    snapshot_path: &Path,
+    recovery_type: RecoveryType,
+) {
+    ShardReplicaSet::restore_snapshot(snapshot_path, TEST_PEER_ID, false).unwrap();
+
+    let restored = replica_set
+        .restore_local_replica_from(
+            snapshot_path,
+            recovery_type,
+            collection_dir.path(),
+            cancel::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(restored, "the shard snapshot should have been restored");
+}
+
+/// `recovered` is the list of a shard recovered from a snapshot with `snapshot` generations.
+fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &SnapshotGenerations) {
+    let (last, previous) = recovered.as_slice().split_last().unwrap();
+    assert_eq!(previous, snapshot.generations.as_slice());
+    assert_eq!(last.start, snapshot.version);
+    assert!(!contains_id(&snapshot.generations, last));
+}
+
+fn contains_id(generations: &ShardGenerations, generation: &Generation) -> bool {
+    generations
+        .as_slice()
+        .iter()
+        .any(|other| other.id == generation.id)
+}
+
+async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.generations().clone(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
+}
+
+/// Generations of the local shard of `replica_set`, checking that cluster info and telemetry agree.
+async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardGenerationsInfo {
+    let info = replica_set
+        .local_generations_info(Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    let telemetry = replica_set
+        .get_telemetry_data(
+            TelemetryDetail::new(DetailsLevel::Level0, false),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(telemetry.local.unwrap().generations, Some(info.clone()));
+
+    info
+}
+
+async fn local_manifest(replica_set: &ShardReplicaSet) -> SnapshotManifest {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.snapshot_manifest().await.unwrap(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
 }
 
 /// Build a valid unpacked shard snapshot to recover from.
@@ -261,18 +723,26 @@ async fn new_shard_snapshot() -> (TempDir, std::path::PathBuf) {
 }
 
 async fn upsert_point(replica_set: &ShardReplicaSet, id: u64) {
+    upsert_point_until(replica_set, id, WaitUntil::Visible).await;
+}
+
+async fn upsert_point_until(replica_set: &ShardReplicaSet, id: u64, wait: WaitUntil) {
+    upsert(replica_set, id, 0.1, wait).await;
+}
+
+async fn upsert(replica_set: &ShardReplicaSet, id: u64, value: f32, wait: WaitUntil) {
     let operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::UpsertPoints(PointInsertOperationsInternal::PointsList(vec![
             PointStructPersisted {
                 id: id.into(),
-                vector: VectorStructPersisted::Single(vec![0.1, 0.2, 0.3, 0.4]),
+                vector: VectorStructPersisted::Single(vec![value, 0.2, 0.3, 0.4]),
                 payload: None,
             },
         ])),
     ));
 
     replica_set
-        .update_local(operation, WaitUntil::Visible, None, false)
+        .update_local(operation, wait, None, false)
         .measured(AmbientContext::new())
         .await
         .expect("failed to upsert point")
@@ -310,6 +780,15 @@ fn install_restore_local_replica_before_flag_hook(
 }
 
 async fn new_shard_replica_set(collection_dir: &TempDir, shard_id: ShardId) -> ShardReplicaSet {
+    new_shard_replica_set_with_optimizers(collection_dir, shard_id, OptimizersConfig::fixture())
+        .await
+}
+
+async fn new_shard_replica_set_with_optimizers(
+    collection_dir: &TempDir,
+    shard_id: ShardId,
+    optimizers_config: OptimizersConfig,
+) -> ShardReplicaSet {
     let update_runtime = Handle::current();
     let search_runtime = AdaptiveSearchHandle::current_for_tests();
 
@@ -327,7 +806,6 @@ async fn new_shard_replica_set(collection_dir: &TempDir, shard_id: ShardId) -> S
         ..CollectionParams::empty()
     };
 
-    let optimizers_config = OptimizersConfig::fixture();
     let config = CollectionConfigInternal {
         params: collection_params,
         optimizer_config: optimizers_config.clone(),

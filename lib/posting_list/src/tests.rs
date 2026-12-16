@@ -27,8 +27,7 @@ impl UnsizedValue for TestString {
     }
 
     fn from_bytes(data: &[u8]) -> Self {
-        let s = String::from_utf8(data.to_vec()).expect("Failed to convert bytes to string");
-        TestString(s)
+        TestString(String::from_utf8_lossy(data).into_owned())
     }
 }
 
@@ -148,7 +147,9 @@ fn test_len_iter_matches_values() {
                 loop {
                     end += window;
                     let more = cursor.for_each_below(end, |elem| out.push(elem));
-                    let first_past = lens.iter().find(|elem| elem.id >= end).copied();
+                    let first_past = lens
+                        .get(lens.partition_point(|elem| elem.id < end))
+                        .copied();
                     assert_eq!(cursor.current(), first_past, "window {window}, end {end}");
                     assert_eq!(more, first_past.is_some());
                     if !more {
@@ -305,4 +306,28 @@ fn next_after_seek_yields_the_seeked_element_again() {
     let mut lens = posting_list.view().len_iter();
     assert_eq!(lens.advance_until_greater_or_equal(5).unwrap().id, 9);
     assert_eq!(lens.next().unwrap().id, 9);
+}
+
+#[test]
+fn test_for_each_id_chunk_yields_all_ids_in_order() {
+    check_various_lengths(|len| {
+        let mut builder = PostingBuilder::new();
+        // Gaps of 1..=3, so the chunks are bitpacked with more than one bit.
+        let ids: Vec<PointOffsetType> = (0..len).map(|i| i * 2 + i % 3).collect();
+        for &id in &ids {
+            builder.add_id(id);
+        }
+        let list: PostingList<()> = builder.build();
+
+        let mut chunks = Vec::new();
+        list.view()
+            .for_each_id_chunk(|chunk| chunks.push(chunk.to_vec()));
+
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| !chunk.is_empty() && chunk.len() <= CHUNK_LEN)
+        );
+        assert_eq!(chunks.concat(), ids);
+    });
 }

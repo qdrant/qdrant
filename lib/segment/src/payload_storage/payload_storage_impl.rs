@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::json_path::JsonPath;
+use crate::payload_storage::partial_payload::payload_field_from_bytes;
 use crate::payload_storage::{PayloadStorage, PayloadStorageRead};
 use crate::types::{OwnedPayloadRef, Payload, PayloadKeyTypeRef};
 
@@ -71,9 +72,8 @@ where
             crate::common::blobstore_config::storage_config(CreateOptions::DEFAULT),
         )?;
 
-        if populate {
-            storage.populate()?;
-        }
+        // No populate here: a freshly created storage is all holes, populating its
+        // preallocated pages only maps zero pages.
 
         Ok(Self { storage, populate })
     }
@@ -115,14 +115,20 @@ where
     S::Fs: Default,
 {
     fn get(&self, point_offset: PointOffsetType) -> OperationResult<Payload> {
-        match self.storage.get_value::<Random>(point_offset)? {
+        match self
+            .storage
+            .get_value::<Random>(point_offset, HwMetric::PayloadIoRead)?
+        {
             Some(payload) => Ok(payload),
             None => Ok(Default::default()),
         }
     }
 
     fn get_sequential(&self, point_offset: PointOffsetType) -> OperationResult<Payload> {
-        match self.storage.get_value::<Sequential>(point_offset)? {
+        match self
+            .storage
+            .get_value::<Sequential>(point_offset, HwMetric::PayloadIoRead)?
+        {
             Some(payload) => Ok(payload),
             None => Ok(Default::default()),
         }
@@ -131,6 +137,17 @@ where
     fn payload_ref(&self, point_offset: PointOffsetType) -> OperationResult<OwnedPayloadRef<'_>> {
         let payload = self.get(point_offset)?;
         Ok(OwnedPayloadRef::from(payload))
+    }
+
+    fn payload_ref_field(
+        &self,
+        point_offset: PointOffsetType,
+        field: &str,
+    ) -> OperationResult<OwnedPayloadRef<'_>> {
+        let bytes = self
+            .storage
+            .get_value_bytes::<Random>(point_offset, HwMetric::PayloadIoRead)?;
+        payload_field_from_bytes(bytes.as_deref(), field)
     }
 
     fn read_payloads<P: AccessPattern, U: common::universal_io::UserData>(
@@ -156,6 +173,18 @@ where
         self.storage.read_values_bytes::<P, _, _>(
             point_offsets,
             |user_data, _, bytes| callback(user_data, bytes),
+            Some(HwMetric::PayloadIoRead),
+        )
+    }
+
+    fn read_payload_lens<P: AccessPattern, U: common::universal_io::UserData>(
+        &self,
+        point_offsets: impl Iterator<Item = (U, PointOffsetType)>,
+        mut callback: impl FnMut(U, Option<usize>) -> OperationResult<()>,
+    ) -> OperationResult<()> {
+        self.storage.read_value_lens::<P, _, _>(
+            point_offsets,
+            |user_data, _, len| callback(user_data, len),
             Some(HwMetric::PayloadIoRead),
         )
     }
@@ -191,7 +220,10 @@ where
     }
 
     fn set(&mut self, point_id: PointOffsetType, payload: &Payload) -> OperationResult<()> {
-        match self.storage.get_value::<Random>(point_id)? {
+        match self
+            .storage
+            .get_value::<Random>(point_id, HwMetric::PayloadIoRead)?
+        {
             Some(mut point_payload) => {
                 point_payload.merge(payload);
                 self.storage
@@ -211,7 +243,10 @@ where
         payload: &Payload,
         key: &JsonPath,
     ) -> OperationResult<()> {
-        match self.storage.get_value::<Random>(point_id)? {
+        match self
+            .storage
+            .get_value::<Random>(point_id, HwMetric::PayloadIoRead)?
+        {
             Some(mut point_payload) => {
                 point_payload.merge_by_key(payload, key);
                 self.storage
@@ -232,7 +267,10 @@ where
         point_id: PointOffsetType,
         key: PayloadKeyTypeRef,
     ) -> OperationResult<Vec<Value>> {
-        match self.storage.get_value::<Random>(point_id)? {
+        match self
+            .storage
+            .get_value::<Random>(point_id, HwMetric::PayloadIoRead)?
+        {
             Some(mut payload) => {
                 let res = payload.remove(key);
                 if !res.is_empty() {
@@ -245,9 +283,9 @@ where
         }
     }
 
-    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>> {
-        let res = self.storage.delete_value(point_id)?;
-        Ok(res)
+    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<()> {
+        self.storage.delete_value(point_id)?;
+        Ok(())
     }
 
     #[cfg(test)]

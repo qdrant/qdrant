@@ -13,6 +13,7 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, GeoPoint, PayloadKeyType};
 
 /// Dispatcher impl: forwards every [`GeoIndexRead`] method to the active
@@ -60,6 +61,18 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyGeoIndex::Appendable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::Immutable(index) => index.counts_of_hashes_batch(hashes, f),
+            ReadOnlyGeoIndex::OnDisk(index) => index.counts_of_hashes_batch(hashes, f),
+        }
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,
@@ -95,7 +108,7 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
         match self {
             ReadOnlyGeoIndex::Appendable(index) => GeoIndexRead::values_count(index, idx),
             ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::values_count(index, idx),
@@ -103,7 +116,10 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
         match self {
             ReadOnlyGeoIndex::Appendable(index) => GeoIndexRead::get_values(index, idx),
             ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::get_values(index, idx),
@@ -213,7 +229,20 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
-        read_ops::filter(self, condition)
+        match self {
+            ReadOnlyGeoIndex::OnDisk(index) => read_ops::filter_eager(index, condition),
+            ReadOnlyGeoIndex::Appendable(_) | ReadOnlyGeoIndex::Immutable(_) => {
+                read_ops::filter(self, condition)
+            }
+        }
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        read_ops::filter_into(self, condition, sink)
     }
 
     fn estimate_cardinality(

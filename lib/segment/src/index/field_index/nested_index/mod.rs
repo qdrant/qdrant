@@ -44,15 +44,17 @@ use super::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use super::stat_tools::estimate_multi_value_selection_cardinality;
 use super::{
     CardinalityEstimation, FacetIndex, FieldIndex, FieldIndexRead, PayloadBlockCondition,
-    PayloadFieldIndex, PayloadFieldIndexRead,
+    PayloadFieldIndex, PayloadFieldIndexRead, PrimaryClause,
 };
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::MultiValue;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
+use crate::index::FilterCandidates;
 use crate::index::condition_checker::ConditionCheckerEnum;
-use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
+use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params, ListFilteredPoints};
 use crate::index::payload_config::{FullPayloadIndexType, PayloadIndexType};
+use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -83,8 +85,6 @@ pub trait NestedInnerIndex: FieldIndexRead {
 
     fn ram_usage_bytes(&self) -> usize;
 
-    fn is_cold(&self) -> bool;
-
     fn populate(&self) -> OperationResult<()>;
 
     fn clear_cache(&self) -> OperationResult<()>;
@@ -108,10 +108,6 @@ impl NestedInnerIndex for FieldIndex {
 
     fn ram_usage_bytes(&self) -> usize {
         FieldIndex::ram_usage_bytes(self)
-    }
-
-    fn is_cold(&self) -> bool {
-        FieldIndex::is_cold(self)
     }
 
     fn populate(&self) -> OperationResult<()> {
@@ -210,10 +206,6 @@ impl<I: NestedInnerIndex, M: ElementMapRead> NestedFieldIndex<I, M> {
 
     pub fn ram_usage_bytes(&self) -> usize {
         self.inner.ram_usage_bytes() + self.element_map.ram_usage_bytes()
-    }
-
-    pub fn is_cold(&self) -> bool {
-        self.inner.is_cold()
     }
 
     pub fn populate(&self) -> OperationResult<()> {
@@ -320,19 +312,30 @@ impl<I: NestedInnerIndex, M: ElementMapRead> NestedFieldIndex<I, M> {
         };
         let max = max.min(points);
         let min = min.div_ceil(map.max_elements_per_point()).min(max);
-        let exp = if points == 0 {
-            0
-        } else {
-            // Assume matching elements spread randomly among points
-            estimate_multi_value_selection_cardinality(points, elements, exp.min(elements)).round()
-                as usize
+        let to_points = |exp: usize| {
+            let exp = if points == 0 {
+                0
+            } else {
+                // Assume matching elements spread randomly among points
+                estimate_multi_value_selection_cardinality(points, elements, exp.min(elements))
+                    .round() as usize
+            };
+            exp.clamp(min, max)
         };
 
+        // Field conditions resolve through this index, so they select points too
+        let primary_clauses = primary_clauses
+            .into_iter()
+            .map(|PrimaryClause { condition, exp }| PrimaryClause {
+                condition,
+                exp: to_points(exp),
+            })
+            .collect();
+
         Ok(CardinalityEstimation {
-            // Field conditions resolve through this index, so they select points too
             primary_clauses,
             min,
-            exp: exp.clamp(min, max),
+            exp: to_points(exp),
             max,
         })
     }
@@ -432,6 +435,14 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
             let point = map.element_point(element)?;
             (!seen.replace(point as usize, true)).then_some(point)
         }))))
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        Ok(push_filtered(self.filter(condition)?, sink))
     }
 
     fn estimate_cardinality(
@@ -544,6 +555,10 @@ impl PayloadFieldIndex for NestedFieldIndex {
 }
 
 impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex<I, M> {
+    fn is_cold(&self) -> bool {
+        self.inner.is_cold()
+    }
+
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {
         let telemetry = self.inner.get_telemetry_data()?;
         Ok(PayloadIndexTelemetry {
@@ -619,7 +634,7 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Option<Vec<ScoredPointOffset>>> {
         if !self.is_text() {
@@ -631,7 +646,37 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
             map.element_point(element)
                 .is_some_and(|point| accept.is_visible(point))
         };
-        let element_accept = accept.for_elements(&visible, &element_point);
+        let list_elements;
+        let filtered_elements = match accept.filtered_points() {
+            Some(list_points) => {
+                // The elements of the listed points, which stay matches or candidates as their
+                // points were: the filter is checked on an element's point.
+                list_elements = move |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+                    let Some(candidates) = list_points(budget)? else {
+                        return Ok(None);
+                    };
+                    let elements_of = |points: Vec<PointOffsetType>| {
+                        let elements: Vec<ElementOffsetType> = points
+                            .iter()
+                            .flat_map(|&point| map.point_elements(point))
+                            .take(budget.saturating_add(1))
+                            .collect();
+                        (elements.len() <= budget).then_some(elements)
+                    };
+                    Ok(match candidates {
+                        FilterCandidates::Matches(points) => {
+                            elements_of(points).map(FilterCandidates::Matches)
+                        }
+                        FilterCandidates::Superset(points) => {
+                            elements_of(points).map(FilterCandidates::Superset)
+                        }
+                    })
+                };
+                Some(&list_elements as ListFilteredPoints)
+            }
+            None => None,
+        };
+        let element_accept = accept.for_elements(&visible, &element_point, filtered_elements);
 
         // Every point above the `limit`-th best point has at most
         // `max_elements_per_point` elements, so the best element of each of the

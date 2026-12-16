@@ -10,7 +10,9 @@ use uuid::Uuid;
 use super::MappingOperation::{Delete, Insert};
 use super::{PendingInsert, UpdateOnlyAppendableIdTracker};
 use crate::id_tracker::mutable_id_tracker::MutableIdTracker;
-use crate::id_tracker::mutable_id_tracker::mappings_storage::{load_mappings, mappings_path};
+use crate::id_tracker::mutable_id_tracker::mappings_storage::{
+    LoadedMappings, load_mappings, mappings_path,
+};
 use crate::id_tracker::mutable_id_tracker::read_only::ReadOnlyAppendableIdTracker;
 use crate::id_tracker::mutable_id_tracker::versions_storage::{
     load_versions, store_version_changes, versions_path,
@@ -120,7 +122,11 @@ fn heals_a_torn_mappings_tail() {
     let healed = fs_err::read(&path).unwrap();
     assert_eq!(healed[..committed.len()], committed);
 
-    let (mappings, read_to) = load_mappings(&path, None).unwrap();
+    let LoadedMappings {
+        mappings,
+        abandoned_relocations: _,
+        read_to,
+    } = load_mappings(&path, None, |_| true).unwrap();
     assert_eq!(read_to, healed.len() as u64, "log must parse to its end");
     assert_eq!(
         mappings.internal_id_with_behavior(&num(10), DeferredBehavior::VisibleOnly),
@@ -708,13 +714,13 @@ fn matches_the_mutable_tracker() {
         mutable.set_link(*external_id, *slot).unwrap();
         mutable.set_internal_version(*slot, *version).unwrap();
     }
-    mutable.drop(num(99)).unwrap();
+    mutable.drop(num(99), None).unwrap();
 
     // Then retire a live point through both.
     writer
         .insert_operations(&MmapFs, &[Delete(uuid(11))])
         .unwrap();
-    mutable.drop(uuid(11)).unwrap();
+    mutable.drop(uuid(11), None).unwrap();
 
     mutable.mapping_flusher()().unwrap();
     mutable.versions_flusher()().unwrap();
@@ -746,7 +752,7 @@ fn matches_the_mutable_tracker() {
     assert_eq!(from_appended.internal_version(2), Some(102));
 }
 
-/// A recording writer logs its deletes with their version, a legacy one as plain deletes. Every
+/// A versioned writer logs its deletes with their version, an unversioned one as plain deletes. Every
 /// reader that does not gate deletes applies both at once, the regular tracker included.
 #[test]
 fn versioned_deletes_read_as_deletes() {
@@ -765,10 +771,10 @@ fn versioned_deletes_read_as_deletes() {
         .unwrap();
 
     tracker
-        .delete_points(&MmapFs, [num(1), uuid(2)], 7, DeleteVersioning::Record)
+        .delete_points(&MmapFs, [num(1), uuid(2)], 7, DeleteVersioning::Versioned)
         .unwrap();
     tracker
-        .delete_points(&MmapFs, [num(3)], 8, DeleteVersioning::Legacy)
+        .delete_points(&MmapFs, [num(3)], 8, DeleteVersioning::Unversioned)
         .unwrap();
 
     let file = fs_err::File::open(mappings_path(dir.path())).unwrap();

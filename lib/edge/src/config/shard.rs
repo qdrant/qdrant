@@ -5,6 +5,7 @@ use std::path::Path;
 
 use common::fs::{atomic_save_json, read_json};
 use segment::common::operation_error::{OperationError, OperationResult};
+use segment::segment_constructor::cache_after_build::CacheAfterBuild;
 use segment::types::{
     Distance, HnswConfig, Memory, PayloadStorageType, QuantizationConfig, SegmentConfig,
     VectorName, VectorNameBuf,
@@ -327,10 +328,19 @@ impl EdgeConfig {
             dense_vectors,
             sparse_vectors,
             live_vector_names: None,
+            payload_schema: None,
+            // The serverless indexer reads the built segment to meter and upload it, then deletes
+            // it. Evicting its cache would only make both reads go to disk.
+            cache_after_build: if cfg!(feature = "serverless") {
+                CacheAfterBuild::Keep
+            } else {
+                CacheAfterBuild::Drop
+            },
+            temp_segment_absorb_max_points: 0,
         }
     }
 
-    fn dense_vector_optimizer_config(
+    pub(super) fn dense_vector_optimizer_config(
         &self,
         params: &EdgeVectorParams,
     ) -> DenseVectorOptimizerConfig {

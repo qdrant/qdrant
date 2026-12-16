@@ -10,6 +10,7 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::order_by::{Direction, OrderBy, OrderValue};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
+use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
@@ -29,6 +30,7 @@ where
         order_by: &OrderBy,
         limit: Option<usize>,
         condition: &Filter,
+        cardinality_estimation: &CardinalityEstimation,
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Vec<(OrderValue, PointIdType)>> {
@@ -39,51 +41,56 @@ where
                 key: order_by.key.to_string(),
             })?;
 
-        let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
-
         let start_from = order_by.start_from();
 
-        let values_ids_iterator = self
+        let points_values = self
             .payload_index
             .iter_filtered_points(
                 condition,
-                &cardinality_estimation,
+                cardinality_estimation,
                 is_stopped,
                 deferred_behavior,
             )?
-            .flat_map(|internal_id| {
-                // Repeat a point for as many values as it has.
-                numeric_index
-                    .get_ordering_values(internal_id)
-                    // But only those which start from `start_from`.
-                    .filter(|value| match order_by.direction() {
-                        Direction::Asc => value >= &start_from,
-                        Direction::Desc => value <= &start_from,
-                    })
-                    .map(move |ordering_value| (ordering_value, internal_id))
-            })
-            .filter_map(|(value, internal_id)| {
-                self.id_tracker
-                    .external_id(internal_id)
-                    .map(|external_id| (value, external_id))
+            .map(|internal_id| {
+                let values = numeric_index.get_ordering_values(internal_id)?;
+                Ok((internal_id, values))
             });
 
-        Ok(match order_by.direction() {
-            Direction::Asc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| *value);
-                page
-            }
-            Direction::Desc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| Reverse(*value));
-                page
+        points_values.process_results(|points_values| {
+            let values_ids_iterator = points_values
+                .flat_map(|(internal_id, values)| {
+                    // Repeat a point for as many values as it has.
+                    values
+                        // But only those which start from `start_from`.
+                        .filter(|value| match order_by.direction() {
+                            Direction::Asc => value >= &start_from,
+                            Direction::Desc => value <= &start_from,
+                        })
+                        .map(move |ordering_value| (ordering_value, internal_id))
+                })
+                .filter_map(|(value, internal_id)| {
+                    self.id_tracker
+                        .external_id(internal_id)
+                        .map(|external_id| (value, external_id))
+                });
+
+            match order_by.direction() {
+                Direction::Asc => {
+                    let mut page = match limit {
+                        Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
+                        None => values_ids_iterator.collect(),
+                    };
+                    page.sort_unstable_by_key(|(value, _)| *value);
+                    page
+                }
+                Direction::Desc => {
+                    let mut page = match limit {
+                        Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
+                        None => values_ids_iterator.collect(),
+                    };
+                    page.sort_unstable_by_key(|(value, _)| Reverse(*value));
+                    page
+                }
             }
         })
     }
@@ -157,11 +164,13 @@ where
                 deferred_behavior,
             ),
             Some(filter) => {
-                if self.should_pre_filter(filter, limit)? {
+                let cardinality_estimation = self.payload_index.estimate_cardinality(filter)?;
+                if self.should_pre_filter(filter, &cardinality_estimation, limit) {
                     self.filtered_read_by_index_ordered(
                         order_by,
                         limit,
                         filter,
+                        &cardinality_estimation,
                         is_stopped,
                         deferred_behavior,
                     )

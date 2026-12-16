@@ -281,7 +281,7 @@ where
     /// Deleting values is not supported in append-only mode.
     // Takes &mut self for signature parity with the mutable variant
     #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
-    pub(super) fn delete_value(&mut self, _point_offset: PointOffset) -> Result<Option<V>> {
+    pub(super) fn delete_value(&mut self, _point_offset: PointOffset) -> Result<bool> {
         Err(BlobstoreError::unsupported_operation("deleting values"))
     }
 
@@ -361,8 +361,9 @@ where
     pub(super) fn get_value<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
+        hw_metric: HwMetric,
     ) -> Result<Option<V>> {
-        self.with_view(|view| view.get_value::<P>(point_offset))
+        self.with_view(|view| view.get_value::<P>(point_offset, hw_metric))
     }
 
     /// Get the serialized value for a given point offset.
@@ -371,9 +372,10 @@ where
     pub(super) fn get_value_bytes<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
+        hw_metric: HwMetric,
     ) -> Result<Option<Vec<u8>>> {
         self.with_view(|view| {
-            let bytes = view.get_value_bytes::<P>(point_offset)?;
+            let bytes = view.get_value_bytes::<P>(point_offset, hw_metric)?;
             Ok(bytes.map(Cow::into_owned))
         })
     }

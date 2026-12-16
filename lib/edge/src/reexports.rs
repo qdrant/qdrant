@@ -1,4 +1,6 @@
 mod reexports_from_qdrant_crates {
+    #[cfg(feature = "serverless")]
+    pub use common::ambient::hw::{HardwareData, HwMetric, HwSharedDrain};
     pub use common::budget::ResourceBudget;
     pub use segment::common::operation_error::{OperationError, OperationResult};
     pub use segment::data_types::facets::{FacetHit, FacetResponse, FacetValue, FacetValueHit};
@@ -17,6 +19,7 @@ mod reexports_from_qdrant_crates {
     pub use segment::data_types::vectors::{
         DEFAULT_VECTOR_NAME, NamedQuery, TypedMultiDenseVector,
     };
+    pub use segment::data_types::with_prefetch_scores::WithPrefetchScores;
     pub use segment::index::payload_config::{PAYLOAD_INDEX_CONFIG_FILE, PayloadConfig};
     pub use segment::index::query_optimization::rescore_formula::parsed_formula::DecayKind;
     pub use segment::json_path::JsonPath;
@@ -27,16 +30,16 @@ mod reexports_from_qdrant_crates {
         BinaryQuantizationQueryEncoding, CompressionRatio, Condition, DateTimeWrapper, Distance,
         ExtendedPointId as PointId, FieldCondition, Filter, GeoBoundingBox, GeoLineString,
         GeoPoint, GeoPolygon, GeoRadius, HasIdCondition, HasVectorCondition,
-        HnswConfig as HnswIndexConfig, IdfCorpusParams, IdfParams, IdfScope, IsEmptyCondition,
-        IsNullCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchSubstring,
-        MatchText, MatchTextAny, MatchValue, Memory, MinShould, MultiVectorComparator,
-        MultiVectorConfig, Nested, NestedCondition, Payload, PayloadFieldSchema, PayloadIndexInfo,
-        PayloadSchemaParams, PayloadSchemaType, PayloadSelector, PayloadSelectorExclude,
-        PayloadSelectorInclude, ProductQuantizationConfig, QuantizationConfig,
-        QuantizationSearchParams, Range, RangeInterface, ScalarQuantizationConfig, ScalarType,
-        ScoredPoint, SearchParams, SegmentConfig, SegmentState, Slice, SliceCondition,
-        SparseVectorDataConfig, ValueVariants, ValuesCount, VectorDataConfig,
-        VectorStorageDatatype, WithPayloadInterface, WithVector,
+        HnswConfig as HnswIndexConfig, IdfCorpusParams, IdfParams, IdfScope, IndexingAlgorithm,
+        IndexingEffort, IsEmptyCondition, IsNullCondition, Match, MatchAny, MatchExcept,
+        MatchPhrase, MatchPrefix, MatchSubstring, MatchText, MatchTextAny, MatchValue, Memory,
+        MinShould, MultiVectorComparator, MultiVectorConfig, Nested, NestedCondition, Payload,
+        PayloadFieldSchema, PayloadIndexInfo, PayloadSchemaParams, PayloadSchemaType,
+        PayloadSelector, PayloadSelectorExclude, PayloadSelectorInclude, PrefetchResult,
+        PrefetchResults, ProductQuantizationConfig, QuantizationConfig, QuantizationSearchParams,
+        Range, RangeInterface, ScalarQuantizationConfig, ScalarType, ScoredPoint, SearchParams,
+        SegmentConfig, SegmentState, Slice, SliceCondition, SparseVectorDataConfig, ValueVariants,
+        ValuesCount, VectorDataConfig, VectorStorageDatatype, WithPayloadInterface, WithVector,
     };
     pub use segment::vector_storage::query::{
         ContextPair, ContextQuery, DiscoverQuery, FeedbackItem,

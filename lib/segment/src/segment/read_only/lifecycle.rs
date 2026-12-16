@@ -237,7 +237,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     ) -> OperationResult<StagedSegmentOpen<'a, S>> {
         check_process_stopped(is_stopped)?;
         let (config, payload_config) =
-            Self::first_preopen(&fs, segment_path, load_profile, gating, is_stopped)?;
+            Self::first_preopen(&fs, segment_path, load_profile, is_stopped)?;
         Ok(StagedSegmentOpen {
             fs,
             segment_path: segment_path.to_path_buf(),
@@ -258,7 +258,6 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         fs: &impl CachedReadFs<File = S>,
         segment_path: &Path,
         load_profile: Option<&LoadProfile>,
-        gating: DeleteGating,
         is_stopped: &AtomicBool,
     ) -> OperationResult<(SegmentConfig, PayloadConfig)> {
         let SegmentState {
@@ -280,7 +279,6 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             fs,
             segment_path,
             id_tracker_populate(&config, fs, segment_path),
-            gating,
         )?;
 
         // Vector storages
@@ -600,9 +598,14 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
         let vector_index_path = get_vector_index_path(segment_path, vector_name);
 
         let quantized_vectors = if segment_config.quantization_config(vector_name).is_some() {
-            let (distance, datatype, on_disk) = {
+            let (distance, datatype, on_disk, points_count) = {
                 let storage = vector_storage.borrow();
-                (storage.distance(), storage.datatype(), storage.is_cold())
+                (
+                    storage.distance(),
+                    storage.datatype(),
+                    storage.is_cold(),
+                    storage.total_vector_count(),
+                )
             };
             let quantized_populate =
                 load_profile.and_then(|profile| profile.quantized_vectors_placement(vector_name));
@@ -611,8 +614,10 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
                 &vector_storage_path,
                 distance,
                 datatype,
+                vector_config.size,
                 vector_config.multivector_config.as_ref(),
                 on_disk,
+                points_count,
                 quantized_populate,
             )?
         } else {

@@ -62,11 +62,6 @@ where
         let filtered_points_reader = first_filtered_points.as_ref().map(|f| f as &FilteredPoints);
 
         let search_with_vectors = || -> OperationResult<Option<Vec<ScoredPointOffset>>> {
-            match algorithm {
-                SearchAlgorithm::Hnsw => (),
-                // ACORN is not implemented for graph with vectors yet (but possible)
-                SearchAlgorithm::Acorn => return Ok(None),
-            }
             if !self.graph.has_inline_vectors()
                 || !is_quantized_search(self.quantized_vectors, params)
             {
@@ -81,9 +76,7 @@ where
                 vector.to_owned(),
                 self.vector_storage,
                 Some(quantized_vectors),
-                filter
-                    .map(|f| self.payload_index.filter_context(f))
-                    .transpose()?,
+                filter.map(|f| self.graph_filter_context(f)).transpose()?,
                 deleted_points,
             )?;
             let Some(link_scorer_filtered_bytes) = link_scorer_filtered.scorer_bytes() else {
@@ -100,7 +93,7 @@ where
             let result = self.graph.search(GraphSearchArgs {
                 top,
                 ef: std::cmp::max(ef, oversampled_top),
-                algorithm: SearchAlgorithm::Hnsw,
+                algorithm,
                 scorers: SearchScorers::WithVectors(GraphWithVectorsScorers {
                     links: &link_scorer_filtered,
                     links_bytes: &link_scorer_filtered_bytes,
@@ -115,9 +108,7 @@ where
 
         let regular_search = || -> OperationResult<Vec<ScoredPointOffset>> {
             trace::mark!("filter_context begin");
-            let filter_context = filter
-                .map(|f| self.payload_index.filter_context(f))
-                .transpose()?;
+            let filter_context = filter.map(|f| self.graph_filter_context(f)).transpose()?;
             trace::mark!("search_scorer begin");
             let points_scorer = construct_search_scorer(
                 vector,
@@ -311,6 +302,15 @@ where
             params,
             vector_query_context,
         )
+    }
+
+    /// Filter context for a graph search. The walk checks one point at a time and can't
+    /// go on until the check returns, so conditions on cold indexes are read up front.
+    fn graph_filter_context<'f>(
+        &'f self,
+        filter: &'f Filter,
+    ) -> OperationResult<OptimizedFilter<'f>> {
+        self.payload_index.filter_context_for_serial_checks(filter)
     }
 
     /// The first `n` points matching `filter`, in payload index order.

@@ -187,6 +187,14 @@ storage:
     # Maximum number of segments to load concurrently when loading a local shard.
     #max_concurrent_segment_loads: 8
 
+    # Points written while a shard snapshot is taken, or while segments are optimized,
+    # go into a temporary segment. If it holds at most this many points when that is
+    # done, they are moved into another appendable segment and the temporary segment
+    # is removed, unless that would take the appendable segment to the indexing
+    # threshold. Otherwise it is kept as a regular segment. 0 always keeps it.
+    # The shard blocks reads and writes while the points are moved, so keep this small.
+    #temp_segment_absorb_max_points: 512
+
   optimizers:
     # The minimal fraction of deleted vectors in a segment, required to perform segment optimization
     deleted_threshold: 0.2
@@ -250,7 +258,10 @@ storage:
     m: 16
 
     # Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build index.
-    ef_construct: 100
+    # If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium` (the default), 200 for `high`,
+    # 400 for `xhigh`.
+    # Setting it here makes it explicit for every new collection, so that `indexing_effort` no longer changes it.
+    # ef_construct: 100
 
     # Minimal size threshold (in KiloBytes) below which full-scan is preferred over HNSW search.
     # This measures the total size of vectors being queried against.
@@ -328,6 +339,10 @@ storage:
       # Allow usage of unindexed fields in filtered updates (eg. delete by payload).
       #unindexed_filtering_update: null
 
+      # Require filter-based reads (eg. search, scroll) to have a top-level `must` match condition
+      # on a tenant key, if the collection has a payload index with `is_tenant: true`.
+      #require_tenant_filter: null
+
       # Max HNSW value allowed in search parameters.
       #search_max_hnsw_ef: null
 
@@ -340,6 +355,21 @@ storage:
   # Maximum number of collections allowed to be created
   # If null - no limit.
   max_collections: null
+
+  # Limits on what a single request may create.
+  limits:
+    # Maximum number of shards a single request may create: the `shard_number` of a new
+    # collection, or the number of shards of a new shard key. Creating shards holds up all other
+    # collection operations until it is done, and after a restart the API only opens once it is
+    # done.
+    # If null - no limit.
+    max_shard_number: 1000
+
+    # Maximum number of vectors in a collection, dense and sparse together. Every vector has its
+    # own storage in each segment of each shard, which a new collection creates before other
+    # collection operations can continue.
+    # If null - no limit.
+    max_named_vectors: 1000
 
   # Cluster-wide resource quotas.
   #
@@ -451,6 +481,23 @@ service:
   #
   # jwt_rbac: true
 
+  # Reject JWT tokens that have no `access` claim.
+  # By default, a token without an `access` claim gets manage access.
+  #
+  # Uncomment to enable.
+  # jwt_require_access_claim: true
+
+  # Secret to sign JWT tokens with, instead of `api_key`.
+  # If set, tokens signed with `api_key` or `alt_api_key` are no longer valid,
+  # and the Web UI hides its token generator.
+  # To rotate it, first set the new secret as `alt_jwt_secret` on every node,
+  # then swap the two. To keep existing tokens working while you replace them,
+  # set `alt_jwt_secret` to the API key they were signed with.
+  #
+  # Uncomment to enable.
+  # jwt_secret: your_secret_jwt_signing_key_here
+  # alt_jwt_secret: your_other_secret_jwt_signing_key_here
+
   # Enforce API key authentication on the internal (p2p) gRPC API.
   # Only `api_key` and `alt_api_key` are accepted there; the read-only key
   # and JWT tokens are rejected, since peers joining consensus and moving
@@ -480,8 +527,50 @@ service:
   # If disabled, snapshot recovery will only work with local files and uploads.
   # Disabling this can mitigate SSRF risks in environments where the Qdrant node
   # has access to internal resources that should not be reachable by users.
+  # Snapshot shard transfers between cluster peers keep working.
   # Default: true
   # enable_snapshot_url_recovery: true
+
+  # Restrict snapshot recovery from remote HTTP/HTTPS URLs to a list of allowed targets.
+  # Use this if untrusted users can call the snapshot recovery API, and the Qdrant node
+  # can reach resources they should not be able to reach.
+  #
+  # Each entry has the format `scheme://host[:port][/path/prefix]`. A URL is allowed if
+  # it matches at least one entry, all of these must be the same:
+  # - scheme: `http` or `https`
+  # - host: exact match, case insensitive. Subdomains do not match.
+  #   Host names are not resolved, a host name does not match its IP address.
+  # - port: if not set, the default port of the scheme (80 or 443)
+  # - path: the URL path must be the path of the entry or below it, `/snapshots` matches
+  #   `/snapshots` and `/snapshots/a.snapshot` but not `/snapshots-other`. Case sensitive.
+  #   Without a path all paths are allowed. With a path, URLs with an encoded slash or
+  #   backslash (`%2F`, `%5C`) in their path are rejected.
+  # Credentials (`user:password@`), query string and fragment of a URL are ignored.
+  #
+  # The host and the path may contain `*` as wildcard, the scheme and the port may not:
+  # - in a host it matches any number of characters, including dots. `*.example.com`
+  #   matches `a.example.com` and `a.b.example.com`, but not `example.com`.
+  #   Be careful with a wildcard that is not next to a dot: `*example.com` also matches
+  #   `other-example.com`, and `example.*` also matches `example.com.other.net`.
+  # - a host with wildcards that otherwise has only digits and dots, like `10.0.*`, only
+  #   matches IPv4 addresses. Any other host with wildcards only matches host names.
+  #   Wildcards are not supported in IPv6 addresses.
+  # - in a path it matches any number of characters within one path segment, not a `/`.
+  #
+  # Redirects are only followed to URLs that also match an entry.
+  # An empty list allows no remote URLs at all.
+  # Snapshot shard transfers between cluster peers keep working. Recovering a partial
+  # snapshot from a peer through the REST API requires the REST URL of that peer in this list.
+  # Recovery from local files (`file://`) is not affected.
+  #
+  # Can be set as comma separated list in an environment variable:
+  # QDRANT__SERVICE__SNAPSHOT_URL_RECOVERY_ALLOWLIST=https://a.example.com,https://b.example.com
+  #
+  # Default: not set, all remote URLs are allowed
+  # snapshot_url_recovery_allowlist:
+  #   - https://snapshots.example.com
+  #   - https://storage.example.com:9000/my-bucket/snapshots
+  #   - https://*.storage.example.com/snapshots-*
 
 cluster:
   # Use `enabled: true` to run Qdrant in distributed deployment mode
@@ -515,6 +604,16 @@ cluster:
     # replaying a huge amount of operations.
     # If 0 - disable compaction
     compact_wal_entries: 128
+
+# Wait this many seconds after startup, before loading any data.
+# For debugging: gives time to inspect the storage of a node that fails on startup.
+# startup_delay_sec: 0
+
+# Process resource limits (like `ulimit`) applied at startup. Unix only.
+# resource_limits:
+#   # Raise the soft limit on open files (RLIMIT_NOFILE) to the hard limit,
+#   # like `ulimit -n $(ulimit -Hn)` does.
+#   raise_open_files_limit: false
 
 # Set to true to prevent service from sending usage statistics to the developers.
 # Read more: https://qdrant.tech/documentation/guides/telemetry

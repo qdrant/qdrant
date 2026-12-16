@@ -4,6 +4,10 @@ use std::sync::Arc;
 use atomic_refcell::AtomicRefCell;
 use common::universal_io::{MmapFs, Populate, UniversalReadFs};
 
+#[cfg(feature = "testing")]
+pub use self::build::with_pipnn_min_points;
+#[cfg(all(feature = "gpu", feature = "testing"))]
+pub use self::build::{gpu_pipnn_builds, with_gpu_pipnn_share_bytes};
 use self::telemetry::HNSWSearchesTelemetry;
 use crate::common::BYTES_IN_KB;
 use crate::common::operation_error::OperationResult;
@@ -19,6 +23,8 @@ use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 mod build;
+#[cfg(feature = "remote-indexing")]
+pub(crate) use build::remote_executor::build_requested_graph;
 mod old_index;
 pub mod read_only;
 mod read_view;
@@ -27,7 +33,7 @@ mod vector_index_impl;
 
 use self::read_view::{HNSWIndexReadView, HNSWIndexReadViewEnum};
 
-const HNSW_USE_HEURISTIC: bool = true;
+pub(crate) const HNSW_USE_HEURISTIC: bool = true;
 const FINISH_MAIN_GRAPH_LOG_MESSAGE: &str = "Finish main graph in time";
 
 /// Build first N points in HNSW graph using only a single thread, to avoid
@@ -202,7 +208,7 @@ fn derive_config(
 
     HnswGraphConfig::new(
         hnsw_config.m,
-        hnsw_config.ef_construct,
+        hnsw_config.ef_construct(),
         full_scan_threshold,
         hnsw_config.max_indexing_threads,
         hnsw_config.payload_m,

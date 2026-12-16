@@ -38,7 +38,8 @@ where
         | Condition::HasVector(_)
         | Condition::Slice(_)
         | Condition::Nested(_)
-        | Condition::CustomIdChecker(_) => checker(condition),
+        | Condition::CustomIdChecker(_)
+        | Condition::ResolvedPoints(_) => checker(condition),
     }
 }
 
@@ -183,6 +184,8 @@ where
             .and_then(|id_tracker| id_tracker.external_id(point_id))
             .is_some_and(|point_id| cond.0.check(point_id)),
 
+        Condition::ResolvedPoints(resolved) => resolved.points().contains(point_id),
+
         Condition::Filter(_) => unreachable!(),
     };
 
@@ -321,7 +324,6 @@ mod tests {
     use std::str::FromStr;
 
     use ahash::AHashSet;
-    use ordered_float::OrderedFloat;
 
     use super::*;
     use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
@@ -452,21 +454,17 @@ mod tests {
         ));
         let shipped_in_february = Condition::Field(FieldCondition::new_datetime_range(
             JsonPath::new("shipped_at"),
-            Range {
-                lt: Some(DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()),
-                gt: None,
-                gte: Some(DateTimeWrapper::from_str("2020-02-01T00:00:00Z").unwrap()),
-                lte: None,
-            },
+            Range::from_bounds(
+                DateTimeWrapper::from_str("2020-02-01T00:00:00Z").unwrap()
+                    ..DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap(),
+            ),
         ));
         let shipped_in_march = Condition::Field(FieldCondition::new_datetime_range(
             JsonPath::new("shipped_at"),
-            Range {
-                lt: Some(DateTimeWrapper::from_str("2020-04-01T00:00:00Z").unwrap()),
-                gt: None,
-                gte: Some(DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()),
-                lte: None,
-            },
+            Range::from_bounds(
+                DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()
+                    ..DateTimeWrapper::from_str("2020-04-01T00:00:00Z").unwrap(),
+            ),
         ));
         let with_delivery = Condition::Field(FieldCondition::new_match(
             JsonPath::new("has_delivery"),
@@ -476,24 +474,14 @@ mod tests {
         let many_value_count_condition =
             Filter::new_must(Condition::Field(FieldCondition::new_values_count(
                 JsonPath::new("rating"),
-                ValuesCount {
-                    lt: None,
-                    gt: None,
-                    gte: Some(10),
-                    lte: None,
-                },
+                ValuesCount::from_bounds(10..),
             )));
         assert!(!payload_checker.check(0, &many_value_count_condition));
 
         let few_value_count_condition =
             Filter::new_must(Condition::Field(FieldCondition::new_values_count(
                 JsonPath::new("rating"),
-                ValuesCount {
-                    lt: Some(5),
-                    gt: None,
-                    gte: None,
-                    lte: None,
-                },
+                ValuesCount::from_bounds(..5),
             )));
         assert!(payload_checker.check(0, &few_value_count_condition));
 
@@ -515,12 +503,7 @@ mod tests {
 
         let with_bad_rating = Condition::Field(FieldCondition::new_range(
             JsonPath::new("rating"),
-            Range {
-                lt: None,
-                gt: None,
-                gte: None,
-                lte: Some(OrderedFloat(5.)),
-            },
+            Range::from_bounds_float(..=5.0),
         ));
 
         let query = Filter::new_must(match_red.clone());

@@ -3,8 +3,9 @@ use common::generic_consts::{AccessPattern, Random, Sequential};
 use common::types::PointOffsetType;
 use common::universal_io::UniversalRead;
 
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::payload_storage::PayloadStorageRead;
+use crate::payload_storage::partial_payload::payload_field_from_bytes;
 use crate::payload_storage::read_only::ReadOnlyPayloadStorage;
 use crate::types::{IoBackend, OwnedPayloadRef, Payload};
 
@@ -14,14 +15,20 @@ impl<S: UniversalRead> PayloadStorageRead for ReadOnlyPayloadStorage<S> {
     }
 
     fn get(&self, point_offset: PointOffsetType) -> OperationResult<Payload> {
-        match self.storage.get_value::<Random>(point_offset)? {
+        match self
+            .storage
+            .get_value::<Random>(point_offset, HwMetric::PayloadIoRead)?
+        {
             Some(payload) => Ok(payload),
             None => Ok(Default::default()),
         }
     }
 
     fn get_sequential(&self, point_offset: PointOffsetType) -> OperationResult<Payload> {
-        match self.storage.get_value::<Sequential>(point_offset)? {
+        match self
+            .storage
+            .get_value::<Sequential>(point_offset, HwMetric::PayloadIoRead)?
+        {
             Some(payload) => Ok(payload),
             None => Ok(Default::default()),
         }
@@ -30,6 +37,17 @@ impl<S: UniversalRead> PayloadStorageRead for ReadOnlyPayloadStorage<S> {
     fn payload_ref(&self, point_offset: PointOffsetType) -> OperationResult<OwnedPayloadRef<'_>> {
         let payload = self.get(point_offset)?;
         Ok(OwnedPayloadRef::from(payload))
+    }
+
+    fn payload_ref_field(
+        &self,
+        point_offset: PointOffsetType,
+        field: &str,
+    ) -> OperationResult<OwnedPayloadRef<'_>> {
+        let bytes = self
+            .storage
+            .get_value_bytes::<Random>(point_offset, HwMetric::PayloadIoRead)?;
+        payload_field_from_bytes(bytes.as_deref(), field)
     }
 
     fn read_payloads<P: AccessPattern, U: common::universal_io::UserData>(
@@ -59,6 +77,24 @@ impl<S: UniversalRead> PayloadStorageRead for ReadOnlyPayloadStorage<S> {
             |user_data, _, bytes| callback(user_data, bytes),
             Some(HwMetric::PayloadIoRead),
         )
+    }
+
+    fn read_payload_lens<P: AccessPattern, U: common::universal_io::UserData>(
+        &self,
+        point_offsets: impl Iterator<Item = (U, PointOffsetType)>,
+        mut callback: impl FnMut(U, Option<usize>) -> OperationResult<()>,
+    ) -> OperationResult<()> {
+        self.storage
+            .view()
+            .read_value_lens::<P, _, OperationError>(
+                point_offsets,
+                |user_data, _, len| {
+                    callback(user_data, len)?;
+                    Ok(true)
+                },
+                Some(HwMetric::PayloadIoRead),
+            )?;
+        Ok(())
     }
 
     fn iter<F>(&self, mut callback: F) -> OperationResult<()>

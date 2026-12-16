@@ -29,6 +29,18 @@ pub trait PayloadStorageRead {
     /// `OwnedPayloadRef::Owned(...)` so the caller never has to handle `None`.
     fn payload_ref(&self, point_offset: PointOffsetType) -> OperationResult<OwnedPayloadRef<'_>>;
 
+    /// Like [`Self::payload_ref`], but the payload may hold only the top-level `field`.
+    ///
+    /// Lets storages that parse on read skip materializing the other values.
+    fn payload_ref_field(
+        &self,
+        point_offset: PointOffsetType,
+        field: &str,
+    ) -> OperationResult<OwnedPayloadRef<'_>> {
+        let _ = field;
+        self.payload_ref(point_offset)
+    }
+
     fn read_payloads<P: AccessPattern, U: common::universal_io::UserData>(
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffsetType)>,
@@ -42,6 +54,14 @@ pub trait PayloadStorageRead {
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffsetType)>,
         callback: impl FnMut(U, Option<&[u8]>) -> OperationResult<()>,
+    ) -> OperationResult<()>;
+
+    /// Length of each payload's [`Self::read_payloads_raw`] bytes, without decoding the
+    /// payload where the storage knows it.
+    fn read_payload_lens<P: AccessPattern, U: common::universal_io::UserData>(
+        &self,
+        point_offsets: impl Iterator<Item = (U, PointOffsetType)>,
+        callback: impl FnMut(U, Option<usize>) -> OperationResult<()>,
     ) -> OperationResult<()>;
 
     /// Iterate over all stored payload and apply the provided callback.
@@ -89,7 +109,7 @@ pub trait PayloadStorage: PayloadStorageRead {
     fn delete(&mut self, point_id: PointOffsetType, key: &JsonPath) -> OperationResult<Vec<Value>>;
 
     /// Clear all payload of the point
-    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>>;
+    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<()>;
 
     /// Completely delete payload storage, without keeping allocated memory. Pufff!
     #[cfg(test)]

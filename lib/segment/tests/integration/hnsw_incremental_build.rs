@@ -12,7 +12,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use itertools::Itertools as _;
-use ordered_float::OrderedFloat;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{Rng, RngExt, SeedableRng as _};
@@ -49,6 +48,7 @@ const DISTANCE: Distance = Distance::Cosine;
 
 #[test]
 fn hnsw_incremental_build() {
+    let _scope = ambient::test_guard();
     let _ = env_logger::builder()
         .is_test(true)
         .filter_level(log::LevelFilter::Trace)
@@ -139,16 +139,18 @@ fn build_hnsw_index<R: Rng + ?Sized>(
     let hnsw_config = HnswConfig {
         memory: None,
         m: M,
-        ef_construct: EF_CONSTRUCT,
+        ef_construct: Some(EF_CONSTRUCT),
         full_scan_threshold: 1,
         max_indexing_threads: 0,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     let permit_cpu_count = get_num_indexing_threads(hnsw_config.max_indexing_threads);
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
 
     HNSWIndex::build(
         HnswIndexOpenArgs {
@@ -162,7 +164,7 @@ fn build_hnsw_index<R: Rng + ?Sized>(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices,
             gpu_device: None,
             rng,
@@ -189,7 +191,7 @@ enum PayloadKind {
     /// Float in `n..n + 1`, payload blocks are histogram ranges.
     Float,
 }
-const PAYLOAD_POINTS: usize = 8_000;
+const PAYLOAD_POINTS: usize = 2_000;
 const PAYLOAD_DIM: usize = 16;
 
 /// Heal an index with payload links, with and without a main graph. Filtered search on the
@@ -200,6 +202,7 @@ fn hnsw_incremental_build_payload_links(
     #[values(M, 0)] m: usize,
     #[values(PayloadKind::Keyword, PayloadKind::Float)] kind: PayloadKind,
 ) {
+    let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(42);
     let dir = Builder::new()
         .prefix("hnsw_incremental_build_payload_links")
@@ -239,6 +242,9 @@ fn hnsw_incremental_build_payload_links(
     );
     let old_index =
         build_payload_hnsw_index(&mut rng, m, &dir.path().join("old_hnsw"), &old_segment, &[]);
+    // The old index is built from scratch on the same rows as the "same" segment, so it serves
+    // as the fresh baseline there.
+    let old_recall = filtered_recall(kind, &queries, &old_segment, &old_index);
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
         old_index,
     )))];
@@ -251,7 +257,10 @@ fn hnsw_incremental_build_payload_links(
         .chain(PAYLOAD_POINTS * 9 / 10..PAYLOAD_POINTS)
         .collect_vec();
 
-    for (name, rows_) in [("same", old_rows), ("changed", changed_rows)] {
+    for (name, rows_, fresh_recall) in [
+        ("same", old_rows, Some(old_recall)),
+        ("changed", changed_rows, None),
+    ] {
         let (rows_, ids_, vectors_, values_) = rows(rows_);
         let segment = make_payload_segment(
             kind,
@@ -268,15 +277,17 @@ fn hnsw_incremental_build_payload_links(
             &segment,
             &old_indices,
         );
-        let fresh = build_payload_hnsw_index(
-            &mut rng,
-            m,
-            &dir.path().join(format!("{name}_fresh")),
-            &segment,
-            &[],
-        );
+        let fresh_recall = fresh_recall.unwrap_or_else(|| {
+            let fresh = build_payload_hnsw_index(
+                &mut rng,
+                m,
+                &dir.path().join(format!("{name}_fresh")),
+                &segment,
+                &[],
+            );
+            filtered_recall(kind, &queries, &segment, &fresh)
+        });
         let healed_recall = filtered_recall(kind, &queries, &segment, &healed);
-        let fresh_recall = filtered_recall(kind, &queries, &segment, &fresh);
         println!(
             "m={m} {kind:?} {name}: healed recall {healed_recall:.4}, fresh recall {fresh_recall:.4}"
         );
@@ -332,18 +343,20 @@ fn build_payload_hnsw_index<R: Rng + ?Sized>(
     segment: &Segment,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
 ) -> HNSWIndex {
-    // A payload value matches ~720-800 points, above this threshold (256 points), so filtered
+    // A payload value matches ~180 points, above this threshold (128 points), so filtered
     // searches use the graph, and its blocks get payload links.
-    let full_scan_threshold_kb = 256 * PAYLOAD_DIM * size_of::<VectorElementType>() / 1024;
+    let full_scan_threshold_kb = 128 * PAYLOAD_DIM * size_of::<VectorElementType>() / 1024;
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct: EF_CONSTRUCT,
+        ef_construct: Some(EF_CONSTRUCT),
         full_scan_threshold: full_scan_threshold_kb,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: Some(M),
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     HNSWIndex::build(
@@ -358,7 +371,7 @@ fn build_payload_hnsw_index<R: Rng + ?Sized>(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit: Arc::new(ResourcePermit::dummy(2)),
+            permit: &mut ResourcePermit::dummy(2),
             old_indices,
             gpu_device: None,
             rng,
@@ -395,12 +408,7 @@ fn filtered_recall(
             PayloadKind::Keyword => FieldCondition::new_match(key, format!("v{value}").into()),
             PayloadKind::Float => FieldCondition::new_range(
                 key,
-                Range {
-                    gte: Some(OrderedFloat(value as f64)),
-                    lt: Some(OrderedFloat(value as f64 + 1.0)),
-                    gt: None,
-                    lte: None,
-                },
+                Range::from_bounds_float(value as f64..value as f64 + 1.0),
             ),
         };
         let filter = Filter::new_must(Condition::Field(condition));

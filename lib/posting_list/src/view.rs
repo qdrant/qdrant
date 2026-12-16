@@ -104,18 +104,15 @@ impl<'a, V: PostingValue> PostingListView<'a, V> {
         decompressed_chunk: &mut [PointOffsetType; CHUNK_LEN],
     ) {
         let chunk = &self.chunks[chunk_index];
-        let compressed_size =
-            PostingChunk::get_compressed_size(self.chunks, self.id_data, chunk_index);
-        let chunk_bits = compressed_size * u8::BITS as usize / CHUNK_LEN;
-
-        let start_offset = chunk.offset.get() as usize;
-        let end_offset = start_offset + compressed_size;
+        let (range, bits) =
+            PostingChunk::compressed_ids(self.chunks, self.id_data.len(), chunk_index)
+                .unwrap_or_else(|reason| panic!("corrupt posting list: {reason}"));
 
         BitPackerImpl::new().decompress_sorted(
             chunk.initial_id.get(),
-            &self.id_data[start_offset..end_offset],
+            &self.id_data[range],
             decompressed_chunk,
-            chunk_bits as u8,
+            bits,
         );
     }
 
@@ -206,6 +203,27 @@ impl<'a, V: PostingValue> PostingListView<'a, V> {
     pub(crate) fn search_in_remainders(&self, id: PointOffsetType) -> Result<usize, usize> {
         self.remainders
             .binary_search_by(|elem| elem.id.get().cmp(&id))
+    }
+
+    /// Call `f` with the ids of the posting list in ascending order, one decompressed
+    /// chunk of [`CHUNK_LEN`] ids at a time, then the remainder.
+    ///
+    /// Cheaper than iterating the ids one by one when the caller only needs the ids.
+    pub fn for_each_id_chunk(&self, mut f: impl FnMut(&[PointOffsetType])) {
+        let mut ids = [0; CHUNK_LEN];
+        for chunk_index in 0..self.chunks.len() {
+            self.decompress_chunk(chunk_index, &mut ids);
+            f(&ids);
+        }
+        // The remainder holds fewer than `CHUNK_LEN` elements.
+        debug_assert!(self.remainders.len() < CHUNK_LEN);
+        let remainder = &mut ids[..self.remainders.len()];
+        for (id, element) in remainder.iter_mut().zip(self.remainders) {
+            *id = element.id.get();
+        }
+        if !remainder.is_empty() {
+            f(remainder);
+        }
     }
 
     /// The total number of elements in the posting list.

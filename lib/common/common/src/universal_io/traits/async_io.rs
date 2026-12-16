@@ -28,40 +28,37 @@ pub trait UniversalReadAsync: UniversalRead {
     fn populate_range_async(&self, range: Range<u64>)
     -> impl Future<Output = UioResult<()>> + Send;
 
-    /// Read the file from byte `from` to its end into a sink: `init` receives the total length
-    /// of the file as read and returns the sink, which then gets the bytes from `from` onwards
-    /// as `(offset, bytes)` chunks at their absolute file offsets as they arrive, each byte
-    /// exactly once. `from == 0` reads the whole file; `from` at or past the end builds the sink
-    /// and writes nothing. Yields the sink once every byte was written.
-    fn read_from_into_async<W, I>(
+    /// Async [`UniversalRead::read_whole_into`] that skips the bytes before `from`.
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static;
-}
-
-/// Destination of [`UniversalReadAsync::read_from_into_async`]'s chunks.
-pub trait ChunkSink {
-    /// Write the chunk of `bytes` at byte `offset` of the file.
-    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()>;
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static;
 }
 
 /// [`UniversalReadAsync::read_from_into_async`] for files that read the tail with a single
 /// [`UniversalReadAsync::read_bytes_async`].
-pub(crate) async fn read_from_via_read_bytes<F, W, I>(file: &F, from: u64, init: I) -> UioResult<W>
+pub(crate) async fn read_from_via_read_bytes<F, Sink, I, W>(
+    file: &F,
+    from: u64,
+    init: I,
+    mut write: W,
+) -> UioResult<Sink>
 where
     F: UniversalReadAsync + Sync,
-    I: FnOnce(u64) -> UioResult<W>,
-    W: ChunkSink,
+    I: FnOnce(u64) -> UioResult<Sink>,
+    W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()>,
 {
     let len = file.len::<u8>()?;
     let mut sink = init(len)?;
     if from < len {
         let bytes = file.read_bytes_async(from..len, Sequential, 1).await?;
-        sink.write_chunk(from, &bytes)?;
+        write(&mut sink, from, &bytes)?;
     }
     Ok(sink)
 }
@@ -86,8 +83,14 @@ pub trait UniversalReadFsAsync: UniversalReadFs<File: UniversalReadAsync> {
         extra: Self::OpenExtra,
     ) -> impl Future<Output = UioResult<Self::File>> + Send + '_;
 
-    /// List files matching `prefix_path` asynchronously.
+    /// List all files under directory `dir` asynchronously.
     fn list_files_async<'a>(
+        &'a self,
+        dir: &'a Path,
+    ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + use<'a, Self>;
+
+    /// List files matching `prefix_path` asynchronously.
+    fn prefix_list_files_async<'a>(
         &'a self,
         prefix_path: &'a Path,
     ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + use<'a, Self>;

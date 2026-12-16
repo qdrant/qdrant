@@ -10,6 +10,7 @@ use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface, OrderV
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, NamedQuery, VectorInternal, VectorStructInternal,
 };
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::index::field_index::full_text_index::tokenizers::Tokenizer;
 use segment::types::{
@@ -24,8 +25,9 @@ use shard::scroll::ScrollRequestInternal;
 use shard::segment_holder::SegmentId;
 
 use super::super::op::{
-    FusionKind, NamedVectors, Prefetch, QUERY_TEXT_ALL, ScrollFilter, canonical_sparse, dense_diff,
-    dense_matches, has_num, match_has_id_filter, match_has_vector_filter,
+    FilterExpr, FusionKind, ModelFilter, NamedVectors, Prefetch, QUERY_TEXT_ALL, ScrollFilter,
+    canonical_sparse, dense_diff, dense_matches, has_num, is_empty_filter, is_empty_matches,
+    is_null_filter, is_null_matches, match_has_id_filter, match_has_vector_filter,
     match_num_and_slice_filter, match_num_filter, match_slice_filter, match_tag_filter,
     match_url_prefix_filter, num_matches, optional_read_filter, passes_read_filters, tag_matches,
     url_prefix_matches,
@@ -633,6 +635,7 @@ pub(super) async fn apply_query(
                     }),
                     with_vector: WithVector::Bool(false),
                     with_payload: WithPayloadInterface::Bool(false),
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
                 },
                 None,
                 None,
@@ -718,7 +721,7 @@ pub(super) async fn apply_query_fusion(
             k: DEFAULT_RRF_K,
             weights: None,
         },
-        FusionKind::Dbsf => FusionInternal::Dbsf,
+        FusionKind::Dbsf => FusionInternal::Dbsf { weights: None },
     };
     let returned = collection
         .query(
@@ -732,6 +735,7 @@ pub(super) async fn apply_query_fusion(
                 params: None,
                 with_vector: WithVector::Bool(false),
                 with_payload: WithPayloadInterface::Bool(false),
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             },
             None,
             None,
@@ -999,15 +1003,15 @@ pub(super) async fn apply_scroll_filtered_by_tag(
     assert_id_sets_eq(&returned, &expected, &format!("scroll(tag=={tag:?})"));
 }
 
-pub(super) async fn apply_count_by_url_prefix(
+pub(super) async fn apply_count_matching(
     collection: &Collection,
     model: &Model,
-    prefix: &str,
+    model_filter: &impl ModelFilter,
 ) {
     let actual = collection
         .count(
             CountRequestInternal {
-                filter: Some(match_url_prefix_filter(prefix)),
+                filter: Some(model_filter.filter()),
                 exact: true,
             },
             None,
@@ -1017,26 +1021,26 @@ pub(super) async fn apply_count_by_url_prefix(
         )
         .measured(AmbientContext::new())
         .await
-        .expect("count by url prefix failed")
+        .unwrap_or_else(|e| panic!("count({model_filter:?}) failed: {e:?}"))
         .count;
     let expected = model
         .values()
-        .filter(|entry| url_prefix_matches(&entry.payload, prefix))
+        .filter(|entry| model_filter.matches(&entry.payload))
         .count();
-    assert_eq!(actual, expected, "count(url prefix={prefix:?}) mismatch");
+    assert_eq!(actual, expected, "count({model_filter:?}) mismatch");
 }
 
-pub(super) async fn apply_scroll_filtered_by_url_prefix(
+pub(super) async fn apply_scroll_matching(
     collection: &Collection,
     model: &Model,
-    prefix: &str,
+    model_filter: &impl ModelFilter,
 ) {
     let scroll = collection
         .scroll_by(
             ScrollRequestInternal {
                 offset: None,
                 limit: Some(usize::MAX),
-                filter: Some(match_url_prefix_filter(prefix)),
+                filter: Some(model_filter.filter()),
                 with_payload: Some(WithPayloadInterface::Bool(false)),
                 with_vector: WithVector::Bool(false),
                 order_by: None,
@@ -1048,18 +1052,14 @@ pub(super) async fn apply_scroll_filtered_by_url_prefix(
         )
         .measured(AmbientContext::new())
         .await
-        .expect("scroll(filtered by url prefix) failed");
+        .unwrap_or_else(|e| panic!("scroll({model_filter:?}) failed: {e:?}"));
     let returned: AHashSet<PointIdType> = scroll.points.iter().map(|r| r.id).collect();
     let expected: AHashSet<PointIdType> = model
         .iter()
-        .filter(|(_, entry)| url_prefix_matches(&entry.payload, prefix))
+        .filter(|(_, entry)| model_filter.matches(&entry.payload))
         .map(|(id, _)| *id)
         .collect();
-    assert_id_sets_eq(
-        &returned,
-        &expected,
-        &format!("scroll(url prefix={prefix:?})"),
-    );
+    assert_id_sets_eq(&returned, &expected, &format!("scroll({model_filter:?})"));
 }
 
 pub(super) async fn apply_scroll_paged(
@@ -1079,6 +1079,8 @@ pub(super) async fn apply_scroll_paged(
         ScrollFilter::NumAndSlice { num, total, index } => {
             Some(match_num_and_slice_filter(*num, *total, *index))
         }
+        ScrollFilter::IsEmpty(key) => Some(is_empty_filter(key)),
+        ScrollFilter::IsNull(key) => Some(is_null_filter(key)),
     };
     // Precompute the `has_id` set once so the per-point predicate is O(1).
     let has_id_set: AHashSet<PointIdType> = match filter {
@@ -1089,7 +1091,9 @@ pub(super) async fn apply_scroll_paged(
         | ScrollFilter::UrlPrefix(_)
         | ScrollFilter::HasVector(_)
         | ScrollFilter::Slice { .. }
-        | ScrollFilter::NumAndSlice { .. } => AHashSet::new(),
+        | ScrollFilter::NumAndSlice { .. }
+        | ScrollFilter::IsEmpty(_)
+        | ScrollFilter::IsNull(_) => AHashSet::new(),
     };
     let expected: AHashSet<PointIdType> = model
         .iter()
@@ -1113,6 +1117,8 @@ pub(super) async fn apply_scroll_paged(
                     }
                     .check(**id)
             }
+            ScrollFilter::IsEmpty(key) => is_empty_matches(&entry.payload, key),
+            ScrollFilter::IsNull(key) => is_null_matches(&entry.payload, key),
         })
         .map(|(id, _)| *id)
         .collect();
@@ -1455,6 +1461,7 @@ pub(super) async fn apply_query_text(
                     params: None,
                     with_vector: WithVector::Bool(false),
                     with_payload: WithPayloadInterface::Bool(false),
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
                 },
                 None,
                 None,
@@ -1946,6 +1953,84 @@ fn check_scores_by_definition(
             doc.len,
             point.score,
             shard_docs.len(),
+        );
+    }
+}
+
+/// Nearest search restricted by a generated boolean filter. Every result has the vector and
+/// matches the filter in the model, and an exact scan returns exactly `limit` of the candidates
+/// (or all of them). Scores are not compared, like in `Search`.
+pub(super) async fn apply_search_by_expr(
+    collection: &Collection,
+    model: &Model,
+    vector_name: &str,
+    query: &VectorValue,
+    limit: usize,
+    exact: bool,
+    expr: &FilterExpr,
+) {
+    let ctx = format!("search_by_expr(name={vector_name}, exact={exact}, limit={limit}, {expr:?})");
+    let named_query = NamedQuery::new(nearest_internal_query(query), vector_name);
+    let results: Vec<PointIdType> = collection
+        .search(
+            CoreSearchRequest {
+                query: QueryEnum::Nearest(named_query),
+                filter: Some(expr.filter()),
+                params: Some(SearchParams {
+                    exact,
+                    ..Default::default()
+                }),
+                limit,
+                offset: 0,
+                with_payload: None,
+                with_vector: None,
+                score_threshold: None,
+            },
+            None,
+            None,
+            &ShardSelectorInternal::All,
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap_or_else(|e| panic!("{ctx} failed: {e:?}"))
+        .iter()
+        .map(|r| r.id)
+        .collect();
+
+    let candidates: AHashSet<PointIdType> = model
+        .iter()
+        .filter(|(_, entry)| entry.vectors.contains_key(vector_name))
+        .filter(|(_, entry)| expr.matches(&entry.payload))
+        .map(|(id, _)| *id)
+        .collect();
+    let returned: AHashSet<PointIdType> = results.iter().copied().collect();
+    assert_eq!(
+        returned.len(),
+        results.len(),
+        "{ctx}: an id is returned twice"
+    );
+    let mut extra: Vec<_> = returned.difference(&candidates).copied().collect();
+    extra.sort();
+    assert!(
+        extra.is_empty(),
+        "{ctx}: returned ids that do not match in the model: {extra:?}",
+    );
+    let expected_len = limit.min(candidates.len());
+    if nearest_is_strict(exact, query) {
+        let mut missing: Vec<_> = candidates.difference(&returned).copied().collect();
+        missing.sort();
+        assert_eq!(
+            results.len(),
+            expected_len,
+            "{ctx}: {} candidates in the model, not returned: {missing:?}",
+            candidates.len(),
+        );
+    } else {
+        assert!(
+            results.len() <= expected_len,
+            "{ctx}: returned {} points, expected at most {expected_len}",
+            results.len(),
         );
     }
 }

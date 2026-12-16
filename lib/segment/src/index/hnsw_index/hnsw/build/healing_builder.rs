@@ -15,6 +15,7 @@ use super::local_builder::LocalBuilder;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::graph_layers_healer::GraphLayersHealer;
+use crate::index::hnsw_index::hnsw::FINISH_MAIN_GRAPH_LOG_MESSAGE;
 use crate::index::hnsw_index::hnsw::old_index::{OldIndex, payload_links_reusable};
 use crate::vector_storage::VectorStorageRead as _;
 
@@ -90,7 +91,7 @@ impl GraphBuilderMethod for HealingBuilder<'_> {
 
         let counter = migrate.track_progress(Some(healer.to_heal_count() as u64));
         healer.heal(
-            local.pool,
+            local.pool.get()?,
             &old_vector_storage,
             old_quantized_vectors.as_ref(),
             local.ctx.stopped,
@@ -109,7 +110,13 @@ impl GraphBuilderMethod for HealingBuilder<'_> {
         debug!("Migrated in {:?}", timer.elapsed());
         drop(migrate);
 
-        self.hnsw.insert(&missing_points, main_graph)
+        let timer = std::time::Instant::now();
+        self.hnsw.insert(&missing_points, main_graph)?;
+        debug!(
+            "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with healing",
+            timer.elapsed()
+        );
+        Ok(())
     }
 
     fn finalize(self) -> OperationResult<(GraphLayersBuilder, usize)> {
@@ -147,10 +154,10 @@ impl GraphBuilderMethod for HealingBuilder<'_> {
             )
         });
         let block = Block::new(&local.ctx, points);
-        let to_insert = seeds.seed_block(&block, &local.graph, local.pool, counter)?;
+        let to_insert = seeds.seed_block(&block, &local.graph, local.pool.get()?, counter)?;
         self.block_points += points.len();
         self.seeded_points += points.len() - to_insert.len();
-        block.insert(&to_insert, local.pool, counter)?;
+        block.insert(&to_insert, local.pool.get()?, counter)?;
         block.merge_into(&mut local.graph);
         Ok(())
     }

@@ -4,7 +4,7 @@ use common::validation::validate_multi_vector;
 use segment::index::query_optimization::rescore_formula::parsed_formula::VariableId;
 use validator::{Validate, ValidationError, ValidationErrors};
 
-use super::schema::validate_non_empty_dense;
+use super::schema::{validate_finite_vector, validate_non_empty_dense};
 use super::{
     Batch, BatchVectorStruct, ContextInput, Expression, FormulaQuery, Fusion, NamedVectorStruct,
     PointVectors, Query, QueryInterface, RecommendInput, RelevanceFeedbackInput, Sample,
@@ -40,6 +40,7 @@ impl Validate for Query {
             Query::Context(context) => context.validate(),
             Query::Fusion(fusion) => fusion.validate(),
             Query::Rrf(rrf) => rrf.validate(),
+            Query::Dbsf(dbsf) => dbsf.validate(),
             Query::Formula(formula) => formula.validate(),
             Query::OrderBy(order_by) => order_by.validate(),
             Query::Sample(sample) => sample.validate(),
@@ -164,12 +165,14 @@ impl Validate for BatchVectorStruct {
             BatchVectorStruct::Single(vectors) => {
                 for vector in vectors {
                     validate_non_empty_dense(vector)?;
+                    validate_finite_vector(vector)?;
                 }
                 Ok(())
             }
             BatchVectorStruct::MultiDense(vectors) => {
                 for vector in vectors {
                     validate_multi_vector(vector)?;
+                    validate_finite_vector(vector.iter().flatten())?;
                 }
                 Ok(())
             }
@@ -289,6 +292,15 @@ impl Validate for Expression {
     }
 }
 
+/// Artificial maximum number of feedback items in a relevance feedback query.
+///
+/// Feedback items expand into `n * (n - 1)` ordered context pairs, each holding
+/// clones of two query vectors, so an uncapped list amplifies a small request
+/// into a quadratic memory spike. Real-world feedback is human-labeled and
+/// stays in the tens, so this leaves generous headroom.
+/// The gRPC API applies the same limit to `RelevanceFeedbackInput.feedback` in `build.rs`.
+pub const MAX_FEEDBACK_ITEMS: usize = 100;
+
 /// Struct level validation for `FeedbackInput`
 pub fn validate_relevance_feedback_input(
     relevance_feedback_input: &RelevanceFeedbackInput,
@@ -299,12 +311,89 @@ pub fn validate_relevance_feedback_input(
         return Err(err);
     }
 
+    if relevance_feedback_input.feedback.len() > MAX_FEEDBACK_ITEMS {
+        let mut err = ValidationError::new("feedback");
+        err.message = Some(Cow::from(format!(
+            "feedback elements must not exceed {MAX_FEEDBACK_ITEMS} items"
+        )));
+        return Err(err);
+    }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rest::VectorStruct;
+    use crate::rest::schema::{
+        FeedbackItem, FeedbackStrategy, NaiveFeedbackStrategy, NaiveFeedbackStrategyParams,
+        RelevanceFeedbackInput,
+    };
+
+    #[test]
+    fn test_vectors_reject_non_finite_values() {
+        // A JSON number out of the f32 range is parsed as an infinity
+        let vectors = [
+            "[1.0, 1e39]",
+            "[[1.0, 2.0], [1.0, -1e39]]",
+            r#"{"dense": [1.0, 1e39]}"#,
+            r#"{"sparse": {"indices": [1, 2], "values": [1.0, 1e39]}}"#,
+            r#"{"multi": [[1.0, 2.0], [1.0, 1e39]]}"#,
+        ];
+        for json in vectors {
+            let vector: VectorStruct = serde_json::from_str(json).unwrap();
+            assert!(vector.validate().is_err(), "{json}");
+        }
+
+        let batches = [
+            r#"{"ids": [1, 2], "vectors": [[1.0, 2.0], [1.0, 1e39]]}"#,
+            r#"{"ids": [1], "vectors": [[[1.0, 2.0], [1.0, 1e39]]]}"#,
+            r#"{"ids": [1], "vectors": {"dense": [[1.0, 1e39]]}}"#,
+        ];
+        for json in batches {
+            let batch: Batch = serde_json::from_str(json).unwrap();
+            assert!(batch.validate().is_err(), "{json}");
+        }
+
+        // Large finite values are allowed
+        let vector: VectorStruct = serde_json::from_str("[3.4e38, -3.4e38]").unwrap();
+        assert!(vector.validate().is_ok());
+    }
+
+    fn feedback_input_with_len(len: usize) -> RelevanceFeedbackInput {
+        RelevanceFeedbackInput {
+            target: crate::rest::schema::VectorInput::DenseVector(vec![0.0; 4]),
+            feedback: (0..len)
+                .map(|i| FeedbackItem {
+                    example: crate::rest::schema::VectorInput::DenseVector(vec![0.0; 4]),
+                    score: i as f32,
+                })
+                .collect(),
+            strategy: FeedbackStrategy::Naive(NaiveFeedbackStrategy {
+                naive: NaiveFeedbackStrategyParams {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 1.0,
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn relevance_feedback_rejects_too_many_items() {
+        let input = feedback_input_with_len(MAX_FEEDBACK_ITEMS + 1);
+        assert!(validate_relevance_feedback_input(&input).is_err());
+
+        let input = feedback_input_with_len(MAX_FEEDBACK_ITEMS);
+        assert!(validate_relevance_feedback_input(&input).is_ok());
+    }
+
+    #[test]
+    fn relevance_feedback_rejects_empty() {
+        let input = feedback_input_with_len(0);
+        assert!(validate_relevance_feedback_input(&input).is_err());
+    }
 
     fn formula_query_with_defaults(defaults: serde_json::Value) -> FormulaQuery {
         serde_json::from_value(serde_json::json!({

@@ -1,7 +1,10 @@
 use std::path::Path;
 
 use blobstore::BlobstoreReader;
-use common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use blobstore::error::BlobstoreError;
+use common::universal_io::{
+    CachedReadFs, IsNotFound as _, Populate, UniversalRead, UniversalReadFs,
+};
 
 use super::ReadOnlySparseVectorStorage;
 use crate::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
@@ -26,11 +29,7 @@ impl<S: UniversalRead> ReadOnlySparseVectorStorage<S> {
     ) -> OperationResult<()> {
         // Blobstore reader
         BlobstoreReader::<StoredSparseVector, S>::preopen(fs, path.join(STORAGE_DIRNAME), populate)
-            .map_err(|err| {
-                OperationError::service_error(format!(
-                    "Failed to preopen read-only sparse vector storage: {err}"
-                ))
-            })?;
+            .map_err(|err| blobstore_error(err, path, "preopen"))?;
 
         // Deleted flags
         InMemoryBitvecFlags::preopen(fs, &path.join(DELETED_DIRNAME))?;
@@ -54,11 +53,7 @@ impl<S: UniversalRead> ReadOnlySparseVectorStorage<S> {
             path.join(STORAGE_DIRNAME),
             populate,
         )
-        .map_err(|err| {
-            OperationError::service_error(format!(
-                "Failed to open read-only sparse vector storage: {err}"
-            ))
-        })?;
+        .map_err(|err| blobstore_error(err, path, "open"))?;
 
         let deleted = InMemoryBitvecFlags::open::<S>(fs, &path.join(DELETED_DIRNAME))?;
 
@@ -75,4 +70,18 @@ impl<S: UniversalRead> ReadOnlySparseVectorStorage<S> {
             next_point_offset,
         })
     }
+}
+
+/// Convert a failed Blobstore (pre)open of the storage under `path`, keeping not-found
+/// structured: a follower racing the leader's removal of this segment must be able to
+/// classify it and retry against a fresh manifest, instead of failing hard.
+fn blobstore_error(err: BlobstoreError, path: &Path, action: &str) -> OperationError {
+    if err.is_not_found() {
+        return OperationError::FileNotFound {
+            path: path.join(STORAGE_DIRNAME),
+        };
+    }
+    OperationError::service_error(format!(
+        "Failed to {action} read-only sparse vector storage: {err}"
+    ))
 }

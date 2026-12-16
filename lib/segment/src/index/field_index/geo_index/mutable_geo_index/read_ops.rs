@@ -32,6 +32,14 @@ impl GeoIndexRead for MutableGeoIndex {
         self.in_memory_index.values_of_hash(hash)
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        self.in_memory_index.counts_of_hashes_batch(hashes, f)
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,
@@ -49,11 +57,14 @@ impl GeoIndexRead for MutableGeoIndex {
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
         self.in_memory_index.values_count(idx)
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
         self.in_memory_index.get_values(idx)
     }
 

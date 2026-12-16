@@ -7,16 +7,53 @@ use reqwest::header::{HeaderMap, HeaderValue, InvalidHeaderValue};
 use storage::content_manager::errors::StorageError;
 
 use super::auth::HTTP_HEADER_API_KEY;
+use super::snapshot_url_allowlist::SnapshotUrlAllowlist;
 use crate::settings::{Settings, TlsConfig};
 
 #[derive(Clone)]
 pub struct HttpClient {
     tls_config: Option<TlsConfig>,
     verify_https_client_certificate: bool,
+    server_cert_verification: ServerCertVerification,
+    redirects: Redirects,
+    /// If set, only follow redirects to URLs in this allowlist.
+    redirect_allowlist: Option<SnapshotUrlAllowlist>,
+}
+
+/// How to verify the server certificate of outgoing HTTPS requests.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ServerCertVerification {
+    /// Always verify the server certificate and hostname.
+    ///
+    /// Use this for any URL a user can provide.
+    Strict,
+    /// Accept any server certificate and hostname if TLS is enabled without a CA certificate.
+    ///
+    /// Only use this for requests to other peers in this cluster. Without a CA certificate we
+    /// cannot verify their certificates, and their certificates may not match peer hostnames.
+    /// Peer-to-peer TLS requires a CA certificate, so peer communication is unencrypted in this
+    /// case anyway.
+    SkipForPeersWithoutCaCert,
+}
+
+/// Whether outgoing requests follow HTTP redirects.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Redirects {
+    /// Follow redirects to any URL, with reqwest's default limit.
+    Follow,
+    /// Don't follow redirects, a redirect response is returned as is.
+    ///
+    /// Use this if the request URL is checked against what is allowed. A redirect is not checked,
+    /// and could point anywhere.
+    Refuse,
 }
 
 impl HttpClient {
-    pub fn from_settings(settings: &Settings) -> Result<Self> {
+    pub fn from_settings(
+        settings: &Settings,
+        server_cert_verification: ServerCertVerification,
+        redirects: Redirects,
+    ) -> Result<Self> {
         let tls_config = if settings.service.enable_tls {
             let Some(tls_config) = settings.tls.clone() else {
                 return Err(Error::TlsConfigUndefined);
@@ -32,6 +69,9 @@ impl HttpClient {
         let http_client = Self {
             tls_config,
             verify_https_client_certificate,
+            server_cert_verification,
+            redirects,
+            redirect_allowlist: settings.service.snapshot_url_recovery_allowlist.clone(),
         };
 
         Ok(http_client)
@@ -49,11 +89,19 @@ impl HttpClient {
     ///
     /// For this reason the API key is not set by default as provided in the configuration. It must
     /// be explicitly provided when creating the HTTP client.
+    ///
+    /// # Redirects
+    ///
+    /// If redirects are refused, the client never follows them. Otherwise, if a snapshot URL
+    /// allowlist is configured, the client only follows redirects to URLs that match it. The URL of the request itself is not checked here, that is up to the caller.
     pub fn client(&self, api_key: Option<&str>) -> Result<reqwest::Client> {
         https_client(
             api_key,
             self.tls_config.as_ref(),
             self.verify_https_client_certificate,
+            self.server_cert_verification,
+            self.redirects,
+            self.redirect_allowlist.as_ref(),
         )
     }
 }
@@ -62,8 +110,20 @@ fn https_client(
     api_key: Option<&str>,
     tls_config: Option<&TlsConfig>,
     verify_https_client_certificate: bool,
+    server_cert_verification: ServerCertVerification,
+    redirects: Redirects,
+    redirect_allowlist: Option<&SnapshotUrlAllowlist>,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().user_agent(APP_USER_AGENT.as_str());
+
+    match (redirects, redirect_allowlist) {
+        (Redirects::Follow, None) => {}
+        // Redirects must not leave the allowlist
+        (Redirects::Follow, Some(redirect_allowlist)) => {
+            builder = builder.redirect(redirect_policy(redirect_allowlist.clone()));
+        }
+        (Redirects::Refuse, _) => builder = builder.redirect(reqwest::redirect::Policy::none()),
+    }
 
     // Configure TLS root certificate and validation
     if let Some(tls_config) = tls_config {
@@ -88,13 +148,19 @@ fn https_client(
                 }
             }
         } else if !verify_https_client_certificate {
-            // If ca_cert is not provided, and we are not verifying client certificate,
-            // there is no way to verify https connection.
-            //
-            // So we have to disable certificate verification in order to be able to connect to the server.
-            builder = builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
+            match server_cert_verification {
+                // Verify against the system root certificates
+                ServerCertVerification::Strict => {}
+                // If ca_cert is not provided, and we are not verifying client certificate,
+                // there is no way to verify https connection to other peers.
+                //
+                // So we have to disable certificate verification in order to be able to connect to the peer.
+                ServerCertVerification::SkipForPeersWithoutCaCert => {
+                    builder = builder
+                        .danger_accept_invalid_certs(true)
+                        .danger_accept_invalid_hostnames(true);
+                }
+            }
         }
 
         if verify_https_client_certificate {
@@ -117,6 +183,17 @@ fn https_client(
     let client = builder.build()?;
 
     Ok(client)
+}
+
+/// Same as the default redirect policy, but fail on a redirect to a URL that is not allowed.
+fn redirect_policy(allowlist: SnapshotUrlAllowlist) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if allowlist.is_allowed(attempt.url()) {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        } else {
+            attempt.error("redirect target does not match the snapshot URL allowlist")
+        }
+    })
 }
 
 fn https_client_ca_cert(ca_cert: impl AsRef<Path>) -> Result<reqwest::tls::Certificate> {
@@ -184,3 +261,6 @@ impl From<Error> for io::Error {
         io::Error::other(err)
     }
 }
+
+#[cfg(test)]
+mod tests;

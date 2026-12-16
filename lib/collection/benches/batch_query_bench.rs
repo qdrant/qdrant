@@ -18,10 +18,10 @@ use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use criterion::{Criterion, criterion_group, criterion_main};
-use ordered_float::OrderedFloat;
 use rand::rngs::SmallRng;
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::vectors::{VectorStructInternal, only_default_vector};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::fixtures::payload_fixtures::random_vector;
 use segment::types::{
     Condition, Distance, FieldCondition, Filter, Payload, Range, WithPayloadInterface, WithVector,
@@ -138,15 +138,7 @@ fn some_filters() -> Vec<Option<Filter>> {
             FieldCondition::new_match("a".parse().unwrap(), 3.into()),
         ))),
         Some(Filter::new_must(Condition::Field(
-            FieldCondition::new_range(
-                "a".parse().unwrap(),
-                Range {
-                    lt: None,
-                    gt: Some(OrderedFloat(-1.)),
-                    gte: None,
-                    lte: Some(OrderedFloat(100.0)),
-                },
-            ),
+            FieldCondition::new_range("a".parse().unwrap(), Range::from_bounds_float(-1.0..=100.0)),
         ))),
     ]
 }
@@ -179,6 +171,7 @@ fn batch_search_bench(c: &mut Criterion) {
                             with_payload: WithPayloadInterface::Bool(true),
                             with_vector: WithVector::Bool(false),
                             score_threshold: None,
+                            with_prefetch_scores: WithPrefetchScores::DISABLED,
                         };
                         searches.push(search_query);
                     }
@@ -282,6 +275,7 @@ fn batch_rrf_query_bench(c: &mut Criterion) {
                             with_payload: WithPayloadInterface::Bool(true),
                             with_vector: WithVector::Bool(false),
                             score_threshold: None,
+                            with_prefetch_scores: WithPrefetchScores::DISABLED,
                         };
                         searches.push(search_query);
                     }
@@ -340,6 +334,7 @@ fn batch_rescore_bench(c: &mut Criterion) {
                             with_payload: WithPayloadInterface::Bool(true),
                             with_vector: WithVector::Bool(false),
                             score_threshold: None,
+                            with_prefetch_scores: WithPrefetchScores::DISABLED,
                         };
                         searches.push(search_query);
                     }

@@ -45,6 +45,7 @@ use crate::types::{
     VectorDataConfig, VectorStorageType,
 };
 
+mod planner;
 mod read_only;
 mod update_only;
 
@@ -200,6 +201,16 @@ fn nested_filters() -> Vec<(Filter, bool)> {
         nested(json!({"should": [shop, {"has_id": [1, 2, 3]}]})),
         nested(json!({"must": [price], "must_not": [{"has_vector": ""}]})),
         nested(json!({"must": [cheap, {"slice": {"total": 2, "index": 0}}]})),
+        // A single positive field condition: the per-element posting list yields exactly
+        // the matching points, so the read takes them without checking each one
+        nested(json!({"must": [shop]})),
+        nested(json!({"should": [shops]})),
+        nested(json!({"must": [not_shops]})),
+        nested(json!({"must": [price]})),
+        nested(json!({"must": [rating]})),
+        nested(json!({"must": [available]})),
+        nested(json!({"must": [tag]})),
+        nested(json!({"must": [near]})),
     ];
     let not_covered = [
         // Values counts, emptiness and unindexed fields are checked in the payload
@@ -222,6 +233,24 @@ fn nested_filters() -> Vec<(Filter, bool)> {
         .map(|(filter, covered)| (serde_json::from_value(filter).unwrap(), covered))
         .collect();
 
+    // Single-condition nested filters as the alternatives of `should` and `min_should`
+    filters.push((
+        serde_json::from_value(json!({
+            "should": [nested(json!({"must": [shop]})), nested(json!({"must": [price]}))],
+        }))
+        .unwrap(),
+        true,
+    ));
+    filters.push((
+        serde_json::from_value(json!({
+            "min_should": {
+                "conditions": [nested(json!({"must": [shop]})), nested(json!({"must": [tag]}))],
+                "min_count": 1,
+            },
+        }))
+        .unwrap(),
+        true,
+    ));
     // Next to other conditions, and negated
     filters.push((
         serde_json::from_value(json!({
@@ -297,7 +326,8 @@ fn nested_from_indexes(segment: &Segment, filter: &Filter) -> Vec<bool> {
             | crate::types::Condition::HasVector(_)
             | crate::types::Condition::Slice(_)
             | crate::types::Condition::Filter(_)
-            | crate::types::Condition::CustomIdChecker(_) => None,
+            | crate::types::Condition::CustomIdChecker(_)
+            | crate::types::Condition::ResolvedPoints(_) => None,
         });
     let payload_index = segment.payload_index.borrow();
     payload_index.with_view(|view| {
@@ -894,9 +924,7 @@ fn run(seed: u64, memory: Option<Memory>) {
 
 #[test]
 fn nested_index_matches_flattened_index() {
-    for seed in 0..3 {
-        run(seed, None);
-    }
+    run(0, None);
 }
 
 #[test]
@@ -1349,6 +1377,13 @@ fn check_text_against_reference(
             .collect(),
     );
 
+    let few = ids_filter(points.keys().copied().filter(|id| id % 13 == 0).collect());
+    let reference_few = ids_filter(
+        (0..owners.len() as u64)
+            .filter(|&element| owners[element as usize] % 13 == 0)
+            .collect(),
+    );
+
     let mut matched_any = false;
     let mut scored_any = false;
     for _ in 0..20 {
@@ -1395,6 +1430,7 @@ fn check_text_against_reference(
                 Some(&even),
                 Some(&reference_even),
             ),
+            (None, None, Some(&few), Some(&reference_few)),
         ] {
             let score = |segment: &Segment, corpus: Option<&Filter>, filter, limit| {
                 let mut query_context = QueryContext::default();

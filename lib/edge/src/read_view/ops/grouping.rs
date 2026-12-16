@@ -1,7 +1,6 @@
 use ahash::AHashMap;
-use common::ambient;
-use common::reason::Reason;
 use segment::common::operation_error::{OperationError, OperationResult};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{ScoredPoint, WithVector};
 pub use shard::grouping::Group;
 use shard::grouping::{GroupByDriver, RequestBudget};
@@ -13,7 +12,6 @@ use crate::requests::GroupRequest;
 impl<H: ReadSegmentHandle> EdgeReadView<H> {
     pub(crate) fn query_groups(&self, request: GroupRequest) -> OperationResult<Vec<Group>> {
         self.check_stopped()?;
-        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let GroupRequest {
             query,
             group_by,
@@ -21,6 +19,8 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             group_size,
         } = request;
         let mut query = ShardQueryRequest::from(query);
+        // Groups don't return prefetch scores, like the groups API of the server
+        query.with_prefetch_scores = WithPrefetchScores::DISABLED;
 
         // Groups are enriched with the user-requested payload and vectors at the end,
         // so candidates are fetched bare.

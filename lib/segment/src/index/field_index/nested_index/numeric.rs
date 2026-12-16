@@ -25,10 +25,15 @@ impl<'a, N, M> NestedNumericView<'a, N, M> {
 impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead
     for NestedNumericView<'_, N, M>
 {
-    fn get_ordering_values(&self, idx: PointOffsetType) -> impl Iterator<Item = OrderValue> + '_ {
-        self.element_map
-            .point_elements(idx)
-            .flat_map(|element| self.inner.get_ordering_values(element))
+    fn get_ordering_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_> {
+        let mut values = Vec::new();
+        for element in self.element_map.point_elements(idx) {
+            values.extend(self.inner.get_ordering_values(element)?);
+        }
+        Ok(values.into_iter())
     }
 
     fn stream_range(
@@ -52,11 +57,14 @@ pub enum NumericView<'a, N = NumericFieldIndex<'a>, M = ElementMap> {
 }
 
 impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead for NumericView<'_, N, M> {
-    fn get_ordering_values(&self, idx: PointOffsetType) -> impl Iterator<Item = OrderValue> + '_ {
-        match self {
-            NumericView::Plain(index) => Either::Left(index.get_ordering_values(idx)),
-            NumericView::Nested(index) => Either::Right(index.get_ordering_values(idx)),
-        }
+    fn get_ordering_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<impl Iterator<Item = OrderValue> + '_> {
+        Ok(match self {
+            NumericView::Plain(index) => Either::Left(index.get_ordering_values(idx)?),
+            NumericView::Nested(index) => Either::Right(index.get_ordering_values(idx)?),
+        })
     }
 
     fn stream_range(

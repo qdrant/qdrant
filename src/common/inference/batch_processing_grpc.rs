@@ -61,18 +61,15 @@ fn collect_vector_input(vector: &VectorInput, batch: &mut BatchAccumGrpc) -> Res
         Variant::Sparse(_) => {}
         Variant::MultiDense(_) => {}
         Variant::Document(document) => {
-            let doc = rest::Document::try_from(document.clone())
-                .map_err(|e| Status::internal(format!("Document conversion error: {e:?}")))?;
+            let doc = rest::Document::try_from(document.clone())?;
             batch.add(InferenceData::Document(doc));
         }
         Variant::Image(image) => {
-            let img = rest::Image::try_from(image.clone())
-                .map_err(|e| Status::internal(format!("Image conversion error: {e:?}")))?;
+            let img = rest::Image::try_from(image.clone())?;
             batch.add(InferenceData::Image(img));
         }
         Variant::Object(object) => {
-            let obj = rest::InferenceObject::try_from(object.clone())
-                .map_err(|e| Status::internal(format!("Object conversion error: {e:?}")))?;
+            let obj = rest::InferenceObject::try_from(object.clone())?;
             batch.add(InferenceData::Object(obj));
         }
     }
@@ -185,6 +182,7 @@ pub(crate) fn collect_query(query: &Query, batch: &mut BatchAccumGrpc) -> Result
         query::Variant::OrderBy(_) => {}
         query::Variant::Fusion(_) => {}
         query::Variant::Rrf(_) => {}
+        query::Variant::Dbsf(_) => {}
         query::Variant::Sample(_) => {}
         query::Variant::Formula(_) => {}
         query::Variant::Text(_) => {}
@@ -201,10 +199,16 @@ pub(crate) fn collect_query(query: &Query, batch: &mut BatchAccumGrpc) -> Result
     Ok(())
 }
 
+/// Collect inference inputs from a prefetch tree. `depth` is the nesting depth
+/// of `prefetch`, 0 for the top-level prefetches of a request. See
+/// [`api::grpc::conversions::MAX_PREFETCH_NESTING`].
 pub(crate) fn collect_prefetch(
     prefetch: &PrefetchQuery,
     batch: &mut BatchAccumGrpc,
+    depth: usize,
 ) -> Result<(), Status> {
+    api::grpc::conversions::check_prefetch_nesting(depth)?;
+
     let PrefetchQuery {
         prefetch,
         query,
@@ -221,7 +225,7 @@ pub(crate) fn collect_prefetch(
     }
 
     for p in prefetch {
-        collect_prefetch(p, batch)?;
+        collect_prefetch(p, batch, depth + 1)?;
     }
 
     Ok(())
@@ -312,5 +316,21 @@ mod tests {
         batch.add(InferenceData::Document(doc2));
 
         assert_eq!(batch.objects.len(), 2);
+    }
+
+    #[test]
+    fn an_image_input_without_its_image_is_an_invalid_argument() {
+        let query = Query {
+            variant: Some(query::Variant::Nearest(VectorInput {
+                variant: Some(Variant::Image(api::grpc::qdrant::Image {
+                    image: None,
+                    model: "test-model".to_string(),
+                    options: Default::default(),
+                })),
+            })),
+        };
+
+        let err = collect_query(&query, &mut BatchAccumGrpc::new()).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

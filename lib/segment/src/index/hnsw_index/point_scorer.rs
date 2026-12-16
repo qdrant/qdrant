@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::vectors::QueryVector;
+use crate::index::hnsw_index::chunk_spread::ChunkSpread;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::quantized::quantized_query_scorer::InternalScorerUnsupported;
@@ -68,11 +69,14 @@ struct RemappedRawScorer<'a> {
     to_global: &'a [PointOffsetType],
 }
 
-impl RawScorer for RemappedRawScorer<'_> {
-    fn score_points(
+impl RemappedRawScorer<'_> {
+    /// Maps `points` to segment ids, a chunk at a time, and scores each chunk with `score` on the
+    /// inner scorer.
+    fn score_remapped(
         &self,
         points: &[PointOffsetType],
         scores: &mut [ScoreType],
+        score: impl Fn(&dyn RawScorer, &[PointOffsetType], &mut [ScoreType]) -> OperationResult<()>,
     ) -> OperationResult<()> {
         let mut global = [0; VECTOR_READ_BATCH_SIZE];
         for (points, scores) in points
@@ -83,9 +87,31 @@ impl RawScorer for RemappedRawScorer<'_> {
             for (global, &local) in global.iter_mut().zip(points) {
                 *global = self.to_global[local as usize];
             }
-            self.inner.score_points(global, scores)?;
+            score(self.inner.as_ref(), global, scores)?;
         }
         Ok(())
+    }
+}
+
+impl RawScorer for RemappedRawScorer<'_> {
+    fn score_points(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_remapped(points, scores, |inner, points, scores| {
+            inner.score_points(points, scores)
+        })
+    }
+
+    fn score_points_scattered(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_remapped(points, scores, |inner, points, scores| {
+            inner.score_points_scattered(points, scores)
+        })
     }
 
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
@@ -218,36 +244,33 @@ impl<'a> FilteredScorer<'a> {
         })
     }
 
+    /// Scorer against stored point `point_id`, for graph building. `not_deleted` tells which
+    /// points it may return: a build passes its own flags, not necessarily those of `vectors`.
     pub fn new_internal<V, Q>(
         point_id: PointOffsetType,
         vectors: &'a V,
         quantized_vectors: Option<&'a Q>,
         filter_context: Option<OptimizedFilter<'a>>,
-        point_deleted: &'a BitSlice,
+        not_deleted: NotDeletedChecker<'a>,
     ) -> OperationResult<Self>
     where
         V: VectorStorageRead + RawScorerBuilder,
         Q: QuantizedVectorsRead,
     {
-        // This is a fallback function, which is used if quantized vector storage
-        // is not capable of reconstructing the query vector.
-        let original_query_fn = || {
-            let query = vectors.get_vector::<Random>(point_id);
-            let query: QueryVector = query.as_vec_ref().into();
-            query
-        };
         let raw_scorer = match quantized_vectors {
+            // Quantizations that can't score from their codes alone, such as PQ, score a copy of
+            // the stored vector as a query.
             Some(quantized_vectors) => quantized_vectors.raw_internal_scorer(point_id).or_else(
-                |InternalScorerUnsupported| quantized_vectors.raw_scorer(original_query_fn()),
+                |InternalScorerUnsupported| {
+                    let query = vectors.get_vector::<Random>(point_id);
+                    quantized_vectors.raw_scorer(QueryVector::from(query.as_vec_ref()))
+                },
             )?,
-            None => {
-                let query = original_query_fn();
-                vectors.build_raw_scorer(query)?
-            }
+            None => vectors.build_raw_internal_scorer(point_id)?,
         };
         Ok(FilteredScorer {
             raw_scorer,
-            filters: ScorerFilters::new(filter_context, vectors.not_deleted_checker(point_deleted)),
+            filters: ScorerFilters::new(filter_context, not_deleted),
             scores_buffer: Vec::new(),
         })
     }
@@ -266,19 +289,23 @@ impl<'a> FilteredScorer<'a> {
         V: VectorStorageRead + RawScorerBuilder,
         Q: QuantizedVectorsRead,
     {
-        let scorer = Self::new_internal(point_id, vectors, quantized_vectors, None, block_deleted)?;
+        let block_not_deleted = NotDeletedChecker {
+            point_deleted: block_deleted,
+            vec_deleted: block_deleted,
+        };
+        let scorer = Self::new_internal(
+            point_id,
+            vectors,
+            quantized_vectors,
+            None,
+            block_not_deleted,
+        )?;
         Ok(FilteredScorer {
             raw_scorer: Box::new(RemappedRawScorer {
                 inner: scorer.raw_scorer,
                 to_global,
             }),
-            filters: ScorerFilters::new(
-                None,
-                NotDeletedChecker {
-                    point_deleted: block_deleted,
-                    vec_deleted: block_deleted,
-                },
-            ),
+            filters: ScorerFilters::new(None, block_not_deleted),
             scores_buffer: Vec::new(),
         })
     }
@@ -333,18 +360,53 @@ impl<'a> FilteredScorer<'a> {
         point_ids: &mut Vec<PointOffsetType>,
         limit: usize,
     ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
+        self.retain_matches(point_ids, limit)?;
+        self.score_points_unfiltered(point_ids)
+    }
+
+    /// Filters `point_ids` as [`Self::score_points`] does, without a limit, and scores the rest
+    /// with [`RawScorer::score_points`]: rescoring keeps the regular path, not the blocked kernels
+    /// of [`RawScorer::score_points_scattered`].
+    ///
+    /// **Warning**: `point_ids` will be wrecked during the execution.
+    pub fn rescore_points(
+        &mut self,
+        point_ids: &mut Vec<PointOffsetType>,
+    ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
+        self.retain_matches(point_ids, 0)?;
+
+        if self.scores_buffer.len() < point_ids.len() {
+            self.scores_buffer.resize(point_ids.len(), 0.0);
+        }
+
+        self.raw_scorer
+            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
+
+        Ok(std::iter::zip(point_ids.iter(), &self.scores_buffer)
+            .map(|(&idx, &score)| ScoredPointOffset { idx, score }))
+    }
+
+    /// Keeps the points of `point_ids` that pass the filters, at most `limit` of them (`0`: no
+    /// limit).
+    #[inline(always)]
+    fn retain_matches(
+        &self,
+        point_ids: &mut Vec<PointOffsetType>,
+        limit: usize,
+    ) -> OperationResult<()> {
         let mut n = self
             .filters
-            .check_batched(point_ids, Select::Matches, Rest::Discard)
-            .unwrap_or(0 /* TODO(uio): propagate error */);
+            .check_batched(point_ids, Select::Matches, Rest::Discard)?;
         if limit != 0 {
             n = n.min(limit);
         }
         point_ids.truncate(n);
-
-        self.score_points_unfiltered(point_ids)
+        Ok(())
     }
 
+    /// Scores `point_ids` as points far apart in the storage
+    /// ([`RawScorer::score_points_scattered`]): this scorer scores HNSW neighbors, in search
+    /// (also filtered and ACORN), graph building and healing.
     pub fn score_points_unfiltered(
         &mut self,
         point_ids: &[PointOffsetType],
@@ -354,7 +416,7 @@ impl<'a> FilteredScorer<'a> {
         }
 
         self.raw_scorer
-            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
+            .score_points_scattered(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
 
         Ok(std::iter::zip(point_ids, &self.scores_buffer)
             .map(|(&idx, &score)| ScoredPointOffset { idx, score }))
@@ -378,6 +440,8 @@ struct BatchSearch<'a> {
 pub struct BatchFilteredSearcher<'a> {
     scorer_batch: SmallVec<[BatchSearch<'a>; 1]>,
     filters: ScorerFilters<'a>,
+    /// Scoring path of the chunks of [`Self::peek_top_iter`]
+    spread: ChunkSpread,
 }
 
 impl<'a> BatchFilteredSearcher<'a> {
@@ -410,9 +474,15 @@ impl<'a> BatchFilteredSearcher<'a> {
             .collect::<Result<_, _>>()?;
         let filters =
             ScorerFilters::new(filter_context, vectors.not_deleted_checker(point_deleted));
+        // Quantized scorers have no blocked kernels
+        let spread = match quantized_vectors {
+            Some(_) => ChunkSpread::Sequential,
+            None => ChunkSpread::new(queries, vectors.datatype(), vectors.dense_chunk_reads()),
+        };
         Ok(Self {
             scorer_batch,
             filters,
+            spread,
         })
     }
 
@@ -438,9 +508,15 @@ impl<'a> BatchFilteredSearcher<'a> {
                 }
             })
             .collect();
+        let queries: Vec<&QueryVector> = vectors.iter().collect();
         Self {
             scorer_batch,
             filters: ScorerFilters::new(None, vector_storage.not_deleted_checker(point_deleted)),
+            spread: ChunkSpread::new(
+                &queries,
+                vector_storage.datatype(),
+                vector_storage.dense_chunk_reads(),
+            ),
         }
     }
 
@@ -492,9 +568,11 @@ impl<'a> BatchFilteredSearcher<'a> {
         // A whole harvested 64-point block must fit into one scoring chunk.
         const { assert!(VECTOR_READ_BATCH_SIZE >= 64) };
 
+        // A scan over the ids in storage order: always the regular path
         let Self {
             mut scorer_batch,
             filters,
+            spread: _,
         } = self;
 
         // Ignore points without an entry in `point_deleted` (absent entries count as
@@ -568,9 +646,17 @@ impl<'a> BatchFilteredSearcher<'a> {
                 break;
             }
 
+            // A filter's ids come in storage order or spread over the segment (a range index)
+            let scattered = self.spread.is_scattered(&chunk[..chunk_size]);
+
             // Switching the loops improves batching performance, but slightly degrades single-query performance.
             for BatchSearch { raw_scorer, top_k } in &mut self.scorer_batch {
-                raw_scorer.score_points(&chunk[..chunk_size], &mut scores_buffer[..chunk_size])?;
+                let (ids, scores) = (&chunk[..chunk_size], &mut scores_buffer[..chunk_size]);
+                if scattered {
+                    raw_scorer.score_points_scattered(ids, scores)?;
+                } else {
+                    raw_scorer.score_points(ids, scores)?;
+                }
 
                 for i in 0..chunk_size {
                     top_k.push(ScoredPointOffset {
@@ -622,13 +708,24 @@ fn score_chunk(
 mod tests {
     use common::ambient;
     use common::bitvec::{BitSliceExt as _, BitVec};
+    use quantization::turboquant::TQBits;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
     use super::*;
-    use crate::types::Distance;
+    use crate::data_types::vectors::{MultiDenseVectorInternal, VectorElementType, VectorRef};
+    use crate::types::{
+        Distance, MultiVectorConfig, QuantizationConfig, TurboQuantBitSize,
+        TurboQuantQuantizationConfig, TurboQuantization,
+    };
     use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
-    use crate::vector_storage::{DEFAULT_STOPPED, VectorStorage as _};
+    use crate::vector_storage::multi_dense::volatile_multi_dense_vector_storage::new_volatile_multi_dense_vector_storage;
+    use crate::vector_storage::quantized::quantized_vectors::{
+        QuantizedVectors, QuantizedVectorsStorageType,
+    };
+    use crate::vector_storage::turbo::appendable_turbo_vector_storage::open_appendable_turbo_vector_storage;
+    use crate::vector_storage::turbo::multi_turbo::appendable_mmap_multi_turbo_vector_storage::open_appendable_turbo_multi_vector_storage;
+    use crate::vector_storage::{DEFAULT_STOPPED, VectorStorage as _, VectorStorageEnum};
 
     fn random_mask(rng: &mut StdRng, len: usize, rate: f64) -> BitVec {
         let mut mask = BitVec::repeat(false, len);
@@ -745,6 +842,136 @@ mod tests {
                     .unwrap();
 
             assert_eq!(visible, reference, "case {case_idx}");
+        }
+    }
+
+    /// Where the build's vectors are TurboQuant codes.
+    #[derive(Clone, Copy, Debug)]
+    enum TurboVectors {
+        /// TurboQuant quantization of dense f32 vectors
+        Quantized(TurboQuantBitSize),
+        /// TurboQuant quantization of multivectors
+        MultiQuantized(TurboQuantBitSize),
+        /// A dense Turbo datatype storage
+        Datatype(TQBits),
+        /// A multivector Turbo datatype storage
+        MultiDatatype(TQBits),
+    }
+
+    /// The build scores from a stored point exactly as `score_internal` scores two stored points:
+    /// TurboQuant codes against codes, never an original vector against codes.
+    #[rstest::rstest]
+    fn internal_scorer_scores_turbo_codes_symmetrically(
+        #[values(
+            TurboVectors::Quantized(TurboQuantBitSize::Bits1),
+            TurboVectors::Quantized(TurboQuantBitSize::Bits2),
+            TurboVectors::Quantized(TurboQuantBitSize::Bits4),
+            TurboVectors::Quantized(TurboQuantBitSize::Bits8),
+            TurboVectors::MultiQuantized(TurboQuantBitSize::Bits4),
+            TurboVectors::Datatype(TQBits::Bits4),
+            TurboVectors::Datatype(TQBits::Bits8),
+            TurboVectors::Datatype(TQBits::Bits16),
+            TurboVectors::MultiDatatype(TQBits::Bits8)
+        )]
+        vectors: TurboVectors,
+        #[values(Distance::Dot, Distance::Cosine, Distance::Euclid, Distance::Manhattan)]
+        distance: Distance,
+    ) {
+        const POINTS: usize = 80;
+        const DIM: usize = 48;
+        const INNER: usize = 3;
+
+        let _scope = ambient::test_guard();
+        let mut rng = StdRng::seed_from_u64(42);
+        let dir = tempfile::tempdir().unwrap();
+        let multi_config = MultiVectorConfig::default();
+        let mut storage = match vectors {
+            TurboVectors::Quantized(_) => new_volatile_dense_vector_storage(DIM, distance),
+            TurboVectors::MultiQuantized(_) => {
+                new_volatile_multi_dense_vector_storage(DIM, distance, multi_config)
+            }
+            TurboVectors::Datatype(bits) => {
+                VectorStorageEnum::DenseTurboAppendableMemmap(Box::new(
+                    open_appendable_turbo_vector_storage(dir.path(), DIM, distance, bits, true)
+                        .unwrap(),
+                ))
+            }
+            TurboVectors::MultiDatatype(bits) => VectorStorageEnum::MultiDenseTurbo(Box::new(
+                open_appendable_turbo_multi_vector_storage(
+                    dir.path(),
+                    DIM,
+                    distance,
+                    bits,
+                    multi_config,
+                    true,
+                )
+                .unwrap(),
+            )),
+        };
+        let mut random_vector = || -> Vec<f32> {
+            let vector = (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+            distance.preprocess_vector::<VectorElementType>(vector)
+        };
+        for id in 0..POINTS as PointOffsetType {
+            match vectors {
+                TurboVectors::Quantized(_) | TurboVectors::Datatype(_) => {
+                    let vector = random_vector();
+                    storage.insert_vector(id, VectorRef::from(&vector)).unwrap();
+                }
+                TurboVectors::MultiQuantized(_) | TurboVectors::MultiDatatype(_) => {
+                    let flattened: Vec<f32> = (0..INNER).flat_map(|_| random_vector()).collect();
+                    let multivector = MultiDenseVectorInternal::new(flattened, DIM);
+                    storage
+                        .insert_vector(id, VectorRef::from(&multivector))
+                        .unwrap();
+                }
+            }
+        }
+        let quantization_bits = match vectors {
+            TurboVectors::Quantized(bits) | TurboVectors::MultiQuantized(bits) => Some(bits),
+            TurboVectors::Datatype(_) | TurboVectors::MultiDatatype(_) => None,
+        };
+        #[expect(deprecated, reason = "always_ram")]
+        let quantized = quantization_bits.map(|bits| {
+            let config = QuantizationConfig::Turbo(TurboQuantization {
+                turbo: TurboQuantQuantizationConfig {
+                    always_ram: None,
+                    memory: None,
+                    bits: Some(bits),
+                },
+            });
+            QuantizedVectors::create(
+                &storage,
+                &config,
+                QuantizedVectorsStorageType::Immutable,
+                &dir.path().join("quantized"),
+                1,
+                &DEFAULT_STOPPED,
+            )
+            .unwrap()
+        });
+
+        let deleted = BitVec::repeat(false, POINTS);
+        let ids: Vec<PointOffsetType> = (0..POINTS as PointOffsetType).collect();
+        for point in [0, 13] {
+            let scorer = FilteredScorer::new_internal(
+                point,
+                &storage,
+                quantized.as_ref(),
+                None,
+                storage.not_deleted_checker(&deleted),
+            )
+            .unwrap();
+            let mut scores = vec![0.0; POINTS];
+            scorer.raw_scorer.score_points(&ids, &mut scores).unwrap();
+            for (&id, &score) in ids.iter().zip(&scores) {
+                // Equal values: the sums of a multivector may differ in the sign of a zero
+                let internal = scorer.raw_scorer.score_internal(point, id);
+                assert!(
+                    score == internal,
+                    "{vectors:?}, {distance:?}, point {point}, id {id}: {score} != {internal}",
+                );
+            }
         }
     }
 }

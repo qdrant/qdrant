@@ -22,10 +22,7 @@ const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Timeout for receiving response headers. A server that accepts the connection but never
 /// responds (e.g. a handler blocked on a lock) would otherwise stall the download forever,
 /// as `STREAM_READ_TIMEOUT` only covers the response body.
-#[cfg(not(test))]
 const RESPONSE_TIMEOUT: Duration = STREAM_READ_TIMEOUT;
-#[cfg(test)]
-const RESPONSE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Read buffer between the HTTP body and the tar unpacker, so the unpacker
 /// doesn't block on the async runtime for every small read.
@@ -172,15 +169,34 @@ pub async fn download_and_unpack_tar(
     compute_checksum: bool,
     recovery_progress: Option<RecoveryProgressHandle>,
 ) -> Result<Option<String>, StorageError> {
+    download_and_unpack_tar_with_response_timeout(
+        client,
+        url,
+        target_dir,
+        compute_checksum,
+        recovery_progress,
+        RESPONSE_TIMEOUT,
+    )
+    .await
+}
+
+async fn download_and_unpack_tar_with_response_timeout(
+    client: &reqwest::Client,
+    url: &Url,
+    target_dir: &Path,
+    compute_checksum: bool,
+    recovery_progress: Option<RecoveryProgressHandle>,
+    response_timeout: Duration,
+) -> Result<Option<String>, StorageError> {
     log::debug!(
         "Streaming tar download from {url} to {}",
         target_dir.display()
     );
 
-    let response = tokio::time::timeout(RESPONSE_TIMEOUT, client.get(url.clone()).send())
+    let response = tokio::time::timeout(response_timeout, client.get(url.clone()).send())
         .await
         .map_err(|_| {
-            StorageError::timeout(RESPONSE_TIMEOUT, format!("waiting for response from {url}"))
+            StorageError::timeout(response_timeout, format!("waiting for response from {url}"))
         })??;
 
     if !response.status().is_success() {
@@ -252,12 +268,14 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use collection::shards::transfer::RecoveryStage;
+    use common::ambient;
     use futures::StreamExt;
 
     use super::*;
 
     #[tokio::test]
     async fn test_download_and_unpack_tar() {
+        let _scope = ambient::async_test_guard();
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", "/test-shard.snapshot")
@@ -291,6 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_download_and_unpack_tar_reports_transfer_in_comment() {
+        let _scope = ambient::async_test_guard();
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", "/test-shard.snapshot")
@@ -343,10 +362,19 @@ mod tests {
 
         let url = Url::parse(&format!("http://{addr}/test-shard.snapshot")).unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
+        // Short timeout only for this test; happy-path tests use the production value.
+        let response_timeout = Duration::from_millis(100);
 
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            download_and_unpack_tar(&reqwest::Client::new(), &url, temp_dir.path(), false, None),
+            download_and_unpack_tar_with_response_timeout(
+                &reqwest::Client::new(),
+                &url,
+                temp_dir.path(),
+                false,
+                None,
+                response_timeout,
+            ),
         )
         .await
         .expect("download must time out on its own");
@@ -359,6 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_async_cancellation() {
+        let _scope = ambient::async_test_guard();
         let is_finished: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let is_finished_clone = is_finished.clone();
 

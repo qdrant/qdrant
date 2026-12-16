@@ -32,16 +32,18 @@ futures = { workspace = true }
 humantime = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
+memchr = { workspace = true }
 memmap2 = { workspace = true }
 nix = { workspace = true }
 num-traits = { workspace = true }
-num_cpus = "1.17"
+num_cpus = { workspace = true }
 ordered-float = { workspace = true }
 parking_lot = { workspace = true }
 ph = { workspace = true }
 pin-project-lite = { workspace = true }
-quick_cache = "0.7.0"
+quick_cache = "0.8.0"
 rand = { workspace = true }
+rayon = { workspace = true }
 roaring = { workspace = true }
 schemars = { workspace = true }
 self_cell = { workspace = true }

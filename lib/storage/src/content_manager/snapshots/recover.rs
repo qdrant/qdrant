@@ -11,9 +11,11 @@ use collection::shards::replica_set::replica_set_state::{
     MANUAL_RECOVERY_SHARD_STATE_VERSION, ReplicaState,
 };
 use collection::shards::shard::{PeerId, ShardId};
-use common::save_on_disk::SaveOnDisk;
+use common::ambient::AmbientFutureExt;
+use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
+use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
 
 use crate::content_manager::collection_meta_ops::{
@@ -79,9 +81,12 @@ pub async fn do_recover_from_snapshot(
 
     let res = toc
         .general_runtime_handle()
-        .spawn(async move {
-            _do_recover_from_snapshot(dispatcher, auth, collection_pass, source, &client).await
-        })
+        .spawn(
+            async move {
+                _do_recover_from_snapshot(dispatcher, auth, collection_pass, source, &client).await
+            }
+            .in_current_ambient(),
+        )
         .await??;
 
     Ok(res)
@@ -116,10 +121,6 @@ async fn _do_recover_from_snapshot(
         .running_snapshot_recovery
         .measure_scope();
 
-    let this_peer_id = toc.this_peer_id;
-
-    let is_distributed = toc.is_distributed();
-
     let DownloadResult {
         snapshot: snapshot_data,
         hash: snapshot_hash,
@@ -147,6 +148,37 @@ async fn _do_recover_from_snapshot(
         }
     }
 
+    recover_from_snapshot_data(
+        &dispatcher,
+        &auth,
+        &collection_pass,
+        snapshot_data,
+        priority,
+    )
+    .await
+}
+
+/// Recover a collection from a snapshot that is already on this node.
+///
+/// # Cancel safety
+///
+/// This method is *not* cancel safe.
+pub(super) async fn recover_from_snapshot_data(
+    dispatcher: &Dispatcher,
+    auth: &Auth,
+    collection_pass: &CollectionPass<'_>,
+    snapshot_data: SnapshotData,
+    priority: Option<SnapshotPriority>,
+) -> Result<bool, StorageError> {
+    // All checks should've been done at this point.
+    let pass = new_unchecked_verification_pass();
+
+    let toc = dispatcher.toc(auth, &pass);
+
+    let this_peer_id = toc.this_peer_id;
+
+    let is_distributed = toc.is_distributed();
+
     let temp_storage_path = toc.optional_temp_or_storage_temp_path()?;
 
     let tmp_collection_dir = tempfile::Builder::new()
@@ -162,7 +194,6 @@ async fn _do_recover_from_snapshot(
             this_peer_id,
             is_distributed,
         )?;
-        common::fs::bulk_sync_dir(&tmp_collection_dir_clone)?;
         Ok::<(), StorageError>(())
     });
     restoring.await??;
@@ -180,24 +211,31 @@ async fn _do_recover_from_snapshot(
 
     let payload_index_file = tmp_collection_dir.path().join(PAYLOAD_INDEX_CONFIG_FILE);
 
+    // Don't put the server-side temporary path into the API response
     let payload_schema: SaveOnDisk<PayloadIndexSchema> =
-        SaveOnDisk::load_or_init_default(&payload_index_file).map_err(|err| {
-            StorageError::service_error(format!(
-                "Failed to load payload index schema from {payload_index_file:?}: {err}"
-            ))
+        SaveOnDisk::load_or_init_default(&payload_index_file).map_err(|err| match err {
+            save_on_disk::Error::JsonError(err) => {
+                StorageError::bad_input(format!("Snapshot payload index schema is invalid: {err}"))
+            }
+            save_on_disk::Error::AtomicWrite(_)
+            | save_on_disk::Error::IoError(_)
+            | save_on_disk::Error::FromClosure(_) => {
+                StorageError::service_error("Failed to load snapshot payload index schema")
+            }
         })?;
 
     let schema = payload_schema.read().schema.clone();
 
-    let collection = match toc.get_collection(&collection_pass).await.ok() {
+    let collection = match toc.get_collection(collection_pass).await.ok() {
         Some(collection) => collection,
         None => {
             log::debug!("Collection {collection_pass} does not exist, creating it");
-            let operation =
-                CollectionMetaOperations::CreateCollection(CreateCollectionOperation::new(
+            let operation = CollectionMetaOperations::CreateCollection(
+                CreateCollectionOperation::for_existing_collection(
                     collection_pass.to_string(),
                     snapshot_config.clone().into(),
-                )?);
+                )?,
+            );
             dispatcher
                 .submit_collection_meta_op(operation, auth.clone(), None)
                 .await?;
@@ -218,7 +256,7 @@ async fn _do_recover_from_snapshot(
                     .await?;
             }
 
-            toc.get_collection(&collection_pass).await?
+            toc.get_collection(collection_pass).await?
         }
     };
 
@@ -290,6 +328,10 @@ async fn _do_recover_from_snapshot(
             snapshot_shard_path.display(),
         );
 
+        // Restoring the shard also triggers its optimizers, so an unoptimized snapshot does not
+        // remain in grey state (see `ShardReplicaSet::restore_local_replica_from`).
+        // See: <https://github.com/qdrant/qdrant/issues/5139>
+        //
         // TODO:
         //   `_do_recover_from_snapshot` is not *yet* analyzed/organized for cancel safety,
         //   but `recover_local_shard_from` requires `cancel::CancellationToken` argument *now*,
@@ -436,11 +478,6 @@ async fn _do_recover_from_snapshot(
             }
         }
     }
-
-    // Explicitly trigger optimizers for the collection we have recovered. This prevents them from
-    // remaining in grey state if the snapshot is not optimized.
-    // See: <https://github.com/qdrant/qdrant/issues/5139>
-    collection.trigger_optimizers().await;
 
     // Remove tmp collection dir
     tokio_fs::remove_dir_all(&tmp_collection_dir).await?;

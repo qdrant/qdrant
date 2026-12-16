@@ -35,6 +35,45 @@ paths:
             default: 60
       responses: #@ response(reference("DistributedTelemetryData"))
 
+  /cluster/settings/shared_indexing:
+    get:
+      tags:
+        - Distributed
+      summary: Get shared indexing switch
+      description: |
+        Get whether new index builds may go to the shared indexing service. The switch is the same on every peer;
+        `configured` tells whether the peer serving this request has a usable indexing service configured.
+      operationId: get_shared_indexing
+      responses: #@ response(reference("SharedIndexingStatus"))
+
+    put:
+      tags:
+        - Distributed
+      summary: Enable or disable shared indexing
+      description: |
+        Let new index builds go to the shared indexing service, or keep them local, on every peer of the cluster.
+        The switch is propagated through consensus and persisted, so it survives restarts.
+        Only the switch can be changed: the indexing service and its parameters come from the configuration,
+        and the request fails if it is not configured on the peer serving it.
+        Index builds already running on the shared indexing service are not affected.
+      operationId: update_shared_indexing
+      requestBody:
+        description: Shared indexing switch
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetSharedIndexing"
+      parameters:
+        - name: wait
+          in: query
+          description: |
+            If true, wait until the switch is confirmed by consensus on this peer.
+            If false - the request returns as soon as the change is proposed.
+          schema:
+            type: boolean
+            default: false
+      responses: #@ response(type("boolean"))
+
   /cluster/recover:
     post:
       tags:

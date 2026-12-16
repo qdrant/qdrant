@@ -249,8 +249,10 @@ impl TableOfContent {
         {
             let mut write_collections = self.collections.write().await;
             write_collections.validate_collection_not_exists(collection_name)?;
+            let collection = Arc::new(collection);
+            self.enable_marker_cleanup_if_enabled(&collection);
             let existing_collection =
-                write_collections.insert(collection_name.to_string(), Arc::new(collection));
+                write_collections.insert(collection_name.to_string(), collection);
             if let Some(existing_collection) = existing_collection {
                 debug_assert!(
                     false,

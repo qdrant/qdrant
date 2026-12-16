@@ -114,10 +114,20 @@ fn condition_for_geo_box(key: &str, geo_bounding_box: GeoBoundingBox) -> FieldCo
 }
 
 /// Run a filter query and return the matching point offsets, sorted.
+/// Also checks that `filter_into` yields the same point set.
 fn filtered_points(index: &GeoIndex, condition: &FieldCondition) -> Vec<PointOffsetType> {
     let _scope = ambient::test_guard();
     let mut points: Vec<PointOffsetType> = index.filter(condition).unwrap().unwrap().collect();
     points.sort_unstable();
+
+    let mut pushed = Vec::new();
+    assert!(index.filter_into(condition, &mut pushed).unwrap());
+    pushed.sort_unstable();
+    pushed.dedup();
+    let mut unique = points.clone();
+    unique.dedup();
+    assert_eq!(pushed, unique, "filter_into vs filter for {condition:?}");
+
     points
 }
 
@@ -302,6 +312,7 @@ fn test_polygon_interior_exceeds_exterior_cardinality(#[case] index_type: IndexT
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn test_polygon_with_exclusion(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let europe = GeoLineString {
         points: vec![
             GeoPoint::new_unchecked(19.415558242000287, 69.18533258102943),
@@ -351,6 +362,7 @@ fn test_polygon_with_exclusion(#[case] index_type: IndexType) {
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn match_cardinality(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let r_meters = 500_000.0;
     let geo_radius = GeoRadius {
         center: NYC,
@@ -401,6 +413,7 @@ fn check_cardinality_match(
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn geo_indexed_filtering(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     fn check_geo_indexed_filtering<F>(
         field_condition: FieldCondition,
         check_fn: F,
@@ -464,6 +477,7 @@ fn geo_indexed_filtering(#[case] index_type: IndexType) {
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn test_payload_blocks(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let (field_index, _, _) = build_random_index(1000, 5, index_type);
     let _scope = ambient::test_guard();
     let top_level_points = field_index.points_of_hash(Default::default()).unwrap();
@@ -526,6 +540,7 @@ fn match_cardinality_point_with_multi_close_geo_payload(#[case] index_type: Inde
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn load_from_disk(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let temp_dir = {
         let (mut builder, temp_dir, _) = create_builder(index_type);
 
@@ -557,6 +572,7 @@ fn load_from_disk(#[case] index_type: IndexType) {
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn same_geo_index_between_points_test(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let temp_dir = {
         let (mut builder, temp_dir, _) = create_builder(index_type);
 
@@ -590,6 +606,7 @@ fn same_geo_index_between_points_test(#[case] index_type: IndexType) {
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn same_geo_index_between_points_with_dups_test(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let temp_dir = {
         let (mut builder, temp_dir, _) = create_builder(index_type);
 
@@ -862,6 +879,7 @@ fn test_frequent_add_remove_geo_points(#[case] index_type: IndexType) {
 #[case(&[IndexType::Mutable, IndexType::OnDisk, IndexType::Immutable], false)]
 #[case(&[IndexType::Mutable, IndexType::Immutable], true)]
 fn test_congruence(#[case] types: &[IndexType], #[case] deleted: bool) {
+    let _scope = ambient::test_guard();
     const POINT_COUNT: usize = 500;
 
     let (mut indices, _data): (Vec<_>, Vec<_>) = types
@@ -948,9 +966,11 @@ fn test_congruence(#[case] types: &[IndexType], #[case] deleted: bool) {
                     indices[0]
                         .get_values(point_id as PointOffsetType)
                         .unwrap()
+                        .unwrap()
                         .collect::<BTreeSet<_>>(),
                     index
                         .get_values(point_id as PointOffsetType)
+                        .unwrap()
                         .unwrap()
                         .collect::<BTreeSet<_>>(),
                 );
@@ -967,6 +987,7 @@ fn test_congruence(#[case] types: &[IndexType], #[case] deleted: bool) {
 /// point set as the mutable and immutable index implementations.
 #[test]
 fn test_all_points_congruence() {
+    let _scope = ambient::test_guard();
     const POINT_COUNT: usize = 500;
 
     let (mut mutable_index, _mutable_tmp, _) =
@@ -1099,6 +1120,7 @@ fn test_all_points_congruence() {
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn test_geo_index_reload(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let temp_dir = {
         let (mut builder, temp_dir, _) = create_builder(index_type);
 
@@ -1164,6 +1186,7 @@ fn test_geo_index_reload(#[case] index_type: IndexType) {
 #[case(IndexType::OnDisk)]
 #[case(IndexType::Immutable)]
 fn test_geo_index_reload_short_deleted_bitslice(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
     let temp_dir = {
         let (mut builder, temp_dir, _) = create_builder(index_type);
 
@@ -1281,6 +1304,7 @@ fn test_block_index_fallback_equivalence() {
 /// must not fail `preopen` and must open in fallback mode.
 #[test]
 fn test_block_index_preopen() {
+    let _scope = ambient::test_guard();
     use common::universal_io::{
         CachedFs, CachedReadFs as _, Populate, ReadOnly, UniversalRead, UniversalReadFs as _,
     };
@@ -1342,4 +1366,86 @@ fn test_block_index_preopen() {
     .unwrap();
     assert!(index.storage.counts_per_hash_block_index.is_none());
     assert!(index.storage.points_map_block_index.is_none());
+}
+
+/// A value read that fails under the on-disk index must fail the filter,
+/// not drop the point from the result.
+#[test]
+fn test_on_disk_filter_reports_unreadable_values() {
+    let (mut builder, temp_dir, _db) = create_builder(IndexType::OnDisk);
+    for (idx, point) in [BERLIN, POTSDAM, TOKYO].into_iter().enumerate() {
+        let payload = json!({ "lon": point.lon, "lat": point.lat });
+        ambient::test(|| builder.add_point(idx as PointOffsetType, &[&payload])).unwrap();
+    }
+    drop(builder.finalize().unwrap());
+
+    // Keep the header and the per-point ranges, 16 bytes for each of the 3
+    // points after the 4096 byte header, but cut off the values. So the index
+    // opens, and every per-point read runs past the end of the file.
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(temp_dir.path().join("point_to_values.bin"))
+        .unwrap()
+        .set_len(4096 + 3 * 16)
+        .unwrap();
+
+    let index = reload_index(IndexType::OnDisk, &temp_dir, &empty_deleted());
+    let condition = condition_for_geo_radius(
+        "test",
+        GeoRadius {
+            center: BERLIN,
+            radius: OrderedFloat(50_000.0),
+        },
+    );
+
+    let _scope = ambient::test_guard();
+    assert!(index.filter(&condition).is_err());
+}
+
+/// A value read that fails under the on-disk index must surface as an error,
+/// not as a point without values.
+#[test]
+fn test_on_disk_index_reports_unreadable_values() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
+
+    use super::read_only::ReadOnlyGeoIndex;
+    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
+
+    let (mut builder, temp_dir, _db) = create_builder(IndexType::OnDisk);
+    let payload = json!({ "lon": BERLIN.lon, "lat": BERLIN.lat });
+    ambient::test(|| builder.add_point(0, &[&payload])).unwrap();
+    drop(builder.finalize().unwrap());
+
+    let _scope = ambient::test_guard();
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let index = ReadOnlyGeoIndex::<BlobFile<FlakyLocalSource>>::open_immutable(
+        &fs,
+        temp_dir.path(),
+        Memory::Cold,
+        &BitVec::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let ReadOnlyGeoIndex::OnDisk(_) = &index else {
+        panic!("a cold immutable geo index must be served from storage");
+    };
+
+    assert_eq!(index.values_count(0).unwrap(), 1);
+    assert!(!index.values_is_empty(0).unwrap());
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(index.get_values(0).map(|_| ()), "get_values");
+    assert_injected(index.values_count(0), "values_count");
+    assert_injected(index.values_is_empty(0), "values_is_empty");
+
+    // The failure was transient.
+    fail_reads.store(false, Ordering::Relaxed);
+    assert_eq!(index.values_count(0).unwrap(), 1);
 }

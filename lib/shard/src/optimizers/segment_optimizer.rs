@@ -17,7 +17,9 @@ use segment::index::sparse_index::sparse_index_config::SparseIndexType;
 use segment::segment::Segment;
 use segment::segment_constructor::build_segment;
 use segment::segment_constructor::segment_builder::SegmentBuilder;
-use segment::types::{HnswGlobalConfig, Memory, VectorNameBuf, VectorStorageType};
+use segment::types::{
+    HnswGlobalConfig, Memory, PayloadFieldSchema, PayloadKeyType, VectorNameBuf, VectorStorageType,
+};
 use uuid::Uuid;
 
 use super::config::SegmentOptimizerConfig;
@@ -25,7 +27,7 @@ use crate::locked_segment::LockedSegment;
 use crate::operations::optimization::OptimizerThresholds;
 use crate::optimize::{OptimizationPaths, OptimizationStrategy, execute_optimization};
 use crate::segment_holder::locked::LockedSegmentHolder;
-use crate::segment_holder::{SegmentHolder, SegmentId};
+use crate::segment_holder::{SegmentHolder, SegmentId, TmpSegmentAbsorbLimits};
 use crate::segment_manifest::NewSegmentToken;
 
 const BYTES_IN_KB: usize = 1024;
@@ -67,6 +69,13 @@ impl<O: SegmentOptimizer + ?Sized> OptimizationStrategy for ShardOptimizationStr
         self.optimizer
             .segment_optimizer_config()
             .live_vector_names()
+    }
+
+    fn payload_schema(&self) -> Option<HashMap<PayloadKeyType, PayloadFieldSchema>> {
+        self.optimizer
+            .segment_optimizer_config()
+            .payload_schema
+            .clone()
     }
 }
 
@@ -331,12 +340,14 @@ pub trait SegmentOptimizer: Sync {
             id_tracker_memory: segment_optimizer_config.id_tracker_memory,
         };
 
-        SegmentBuilder::new(
+        let mut builder = SegmentBuilder::new(
             self.temp_path(),
             &optimized_config,
             self.hnsw_global_config(),
             feature_flags(),
-        )
+        )?;
+        builder.set_cache_after_build(self.segment_optimizer_config().cache_after_build);
+        Ok(builder)
     }
 
     /// Test wrapper for [`SegmentOptimizer::optimize`].
@@ -403,6 +414,12 @@ pub trait SegmentOptimizer: Sync {
             self.get_telemetry_counter(),
             &optimization_strategy,
             on_successful_start,
+            TmpSegmentAbsorbLimits {
+                max_points: self
+                    .segment_optimizer_config()
+                    .temp_segment_absorb_max_points,
+                indexing_threshold_kb: self.threshold_config().indexing_threshold_kb,
+            },
         )?;
 
         Ok(result.points_count)

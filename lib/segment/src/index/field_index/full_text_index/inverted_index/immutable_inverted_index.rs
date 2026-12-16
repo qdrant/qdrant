@@ -13,7 +13,7 @@ use common::universal_io::{Populate, TypedStorage, UniversalRead, UniversalReadF
 use itertools::Either;
 use posting_list::{PostingBuilder, PostingList, PostingListView, PostingValue};
 
-use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, score_top_k};
+use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, score};
 use super::doc_len::{decode_doc_len, encode_doc_len};
 use super::immutable_postings_enum::ImmutablePostings;
 use super::mutable_inverted_index::MutableInvertedIndex;
@@ -179,13 +179,19 @@ impl ImmutableInvertedIndex {
         }
     }
 
+    fn has_no_tokens(&self, point_id: PointOffsetType) -> bool {
+        self.point_to_tokens_count
+            .get(point_id as usize)
+            .is_none_or(|count| *count == 0)
+    }
+
     fn check_has_subset(&self, tokens: &TokenSet, point_id: PointOffsetType) -> bool {
         if tokens.is_empty() {
             return false;
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.has_no_tokens(point_id) {
             return false;
         }
 
@@ -194,11 +200,22 @@ impl ImmutableInvertedIndex {
             tokens: &TokenSet,
             point_id: PointOffsetType,
         ) -> bool {
-            // Check that all tokens are in document
-            tokens.tokens().iter().all(|token_id| {
-                let posting_list = &postings[*token_id as usize];
-                posting_list.visitor().contains(point_id)
-            })
+            // Check that all tokens are in document, the rarest first: it rejects the most points
+            let contains =
+                |token_id: &TokenId| postings[*token_id as usize].visitor().contains(point_id);
+            let Some(rarest) = tokens
+                .tokens()
+                .iter()
+                .min_by_key(|token_id| postings[**token_id as usize].len())
+            else {
+                return false;
+            };
+            contains(rarest)
+                && tokens
+                    .tokens()
+                    .iter()
+                    .filter(|token_id| *token_id != rarest)
+                    .all(contains)
         }
 
         match &self.postings {
@@ -215,7 +232,7 @@ impl ImmutableInvertedIndex {
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.has_no_tokens(point_id) {
             return false;
         }
 
@@ -224,11 +241,13 @@ impl ImmutableInvertedIndex {
             tokens: &TokenSet,
             point_id: PointOffsetType,
         ) -> bool {
-            // Check that at least one token is in document
-            tokens.tokens().iter().any(|token_id| {
-                let posting_list = &postings[*token_id as usize];
-                posting_list.visitor().contains(point_id)
-            })
+            // Check that at least one token is in document. Token ids follow first
+            // appearance, so common tokens usually come first already: picking the most
+            // common one per point costs more than it saves.
+            tokens
+                .tokens()
+                .iter()
+                .any(|token_id| postings[*token_id as usize].visitor().contains(point_id))
         }
 
         match &self.postings {
@@ -313,7 +332,7 @@ impl InvertedIndex for ImmutableInvertedIndex {
     }
 
     fn remove(&mut self, idx: PointOffsetType) -> bool {
-        if self.values_is_empty(idx) {
+        if self.has_no_tokens(idx) {
             return false; // Already removed or never actually existed
         }
         self.point_to_tokens_count[idx as usize] = 0;
@@ -344,7 +363,7 @@ impl InvertedIndex for ImmutableInvertedIndex {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -391,7 +410,7 @@ impl InvertedIndex for ImmutableInvertedIndex {
         }
         let accept = accept.with_visible(&visible);
         match &self.postings {
-            ImmutablePostings::Ids(postings) => score_top_k::<_, 1>(
+            ImmutablePostings::Ids(postings) => score::<_, 1>(
                 query,
                 &mut cursors(postings, &frequencies, query)?,
                 self.point_to_tokens_count.len(),
@@ -400,7 +419,7 @@ impl InvertedIndex for ImmutableInvertedIndex {
                 limit,
                 is_stopped,
             ),
-            ImmutablePostings::WithPositions(postings) => score_top_k::<_, 1>(
+            ImmutablePostings::WithPositions(postings) => score::<_, 1>(
                 query,
                 &mut cursors(postings, &frequencies, query)?,
                 self.point_to_tokens_count.len(),
@@ -441,16 +460,15 @@ impl InvertedIndex for ImmutableInvertedIndex {
         Ok(matched)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
-        self.point_to_tokens_count
-            .get(point_id as usize)
-            .is_none_or(|count| *count == 0)
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.has_no_tokens(point_id))
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
-        self.point_to_tokens_count
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
+        Ok(self
+            .point_to_tokens_count
             .get(point_id as usize)
-            .map_or(0, |&count| count as usize)
+            .map_or(0, |&count| count as usize))
     }
 
     fn points_count(&self) -> usize {

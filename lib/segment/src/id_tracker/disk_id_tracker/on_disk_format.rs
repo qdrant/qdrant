@@ -364,12 +364,15 @@ pub fn decode_num_block(bytes: &[u8]) -> Vec<(u128, PointOffsetType)> {
         .as_chunks::<{ NUM_ENTRY_SIZE as usize }>()
         .0
         .iter()
-        .map(|entry| {
-            let key = u64::from_le_bytes(entry[0..8].try_into().unwrap());
-            let offset = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-            (u128::from(key), offset)
-        })
+        .map(decode_num_entry)
         .collect()
+}
+
+/// Decode one numeric run entry.
+pub fn decode_num_entry(entry: &[u8; NUM_ENTRY_SIZE as usize]) -> (u128, PointOffsetType) {
+    let key = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+    let offset = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+    (u128::from(key), offset)
 }
 
 /// Decode a UUID run block (`(u128 key, u32 offset)` entries) from raw bytes.
@@ -378,10 +381,13 @@ pub fn decode_uuid_block(bytes: &[u8]) -> Vec<(u128, PointOffsetType)> {
         .as_chunks::<{ UUID_ENTRY_SIZE as usize }>()
         .0
         .iter()
-        .map(|entry| {
-            let key = u128::from_le_bytes(entry[0..16].try_into().unwrap());
-            let offset = u32::from_le_bytes(entry[16..20].try_into().unwrap());
-            (key, offset)
-        })
+        .map(decode_uuid_entry)
         .collect()
+}
+
+/// Decode one UUID run entry.
+pub fn decode_uuid_entry(entry: &[u8; UUID_ENTRY_SIZE as usize]) -> (u128, PointOffsetType) {
+    let key = u128::from_le_bytes(entry[0..16].try_into().unwrap());
+    let offset = u32::from_le_bytes(entry[16..20].try_into().unwrap());
+    (key, offset)
 }

@@ -1,9 +1,8 @@
 use std::ops::Deref as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use common::ambient;
+use common::ambient::ThreadPoolExt;
 use common::progress_tracker::ProgressTracker;
-use common::reason::reason;
 use common::types::PointOffsetType;
 use log::debug;
 use rayon::prelude::*;
@@ -13,7 +12,6 @@ use super::context::{GraphBuildContext, MainGraphProgress};
 use super::graph_builder::GraphBuilderMethod;
 use super::local_builder::LocalBuilder;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
-use crate::id_tracker::IdTrackerRead;
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::{
     FINISH_MAIN_GRAPH_LOG_MESSAGE, HNSW_BUILD_MAX_PAR_LEN, SINGLE_THREADED_HNSW_BUILD_THRESHOLD,
@@ -35,11 +33,12 @@ impl HnswBuilder<'_> {
     ) -> OperationResult<()> {
         // Parts of the builder, so that the inserts do not borrow the rng, which is not `Sync`
         let local = &self.0;
-        let pool = local.pool;
         let graph = &local.graph;
+        let not_deleted = local.ctx.not_deleted();
         let GraphBuildContext {
-            id_tracker,
+            id_tracker: _,
             vector_storage,
+            vector_deleted: _,
             quantized_vectors,
             progress: _,
             main_params: _,
@@ -47,24 +46,19 @@ impl HnswBuilder<'_> {
             stopped,
         } = local.ctx;
 
-        let timer = std::time::Instant::now();
-
         progress.start();
         let counter = progress.track_progress(Some(points.len() as u64));
         let counter = counter.deref();
 
         let insert_point = |&vector_id: &PointOffsetType| {
             check_process_stopped(stopped)?;
-            let _scope = ambient::unmeasured_guard(reason(
-                "No need to accumulate hardware, since this is an internal operation",
-            ));
 
             let points_scorer = FilteredScorer::new_internal(
                 vector_id,
                 vector_storage,
                 quantized_vectors,
                 None,
-                id_tracker.deleted_point_bitslice(),
+                not_deleted,
             )?;
 
             graph.link_new_point(vector_id, points_scorer);
@@ -78,15 +72,17 @@ impl HnswBuilder<'_> {
             points.split_at(points.len().min(SINGLE_THREADED_HNSW_BUILD_THRESHOLD));
         first_few.iter().try_for_each(insert_point)?;
         if !rest.is_empty() {
-            pool.install(|| {
+            local.pool.get()?.ambient_install(|handoff| {
                 rest.par_iter()
                     .with_max_len(HNSW_BUILD_MAX_PAR_LEN)
-                    .try_for_each(insert_point)
+                    .try_for_each(|vector_id| {
+                        let _scope = handoff.enter_guard();
+                        insert_point(vector_id)
+                    })
             })?;
         }
 
         drop(progress);
-        debug!("{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?}", timer.elapsed());
         Ok(())
     }
 }
@@ -99,7 +95,7 @@ impl GraphBuilderMethod for HnswBuilder<'_> {
     ) -> OperationResult<()> {
         let block = Block::new(&self.0.ctx, points);
         let local_ids = (0..points.len() as PointOffsetType).collect::<Vec<_>>();
-        block.insert(&local_ids, self.0.pool, counter)?;
+        block.insert(&local_ids, self.0.pool.get()?, counter)?;
         block.merge_into(&mut self.0.graph);
         Ok(())
     }
@@ -116,7 +112,13 @@ impl GraphBuilderMethod for HnswBuilder<'_> {
         } = progress;
         // Nothing to heal
         drop(migrate);
-        self.insert(&self.0.points, main_graph)
+        let timer = std::time::Instant::now();
+        self.insert(&self.0.points, main_graph)?;
+        debug!(
+            "{FINISH_MAIN_GRAPH_LOG_MESSAGE} {:?} with HNSW",
+            timer.elapsed()
+        );
+        Ok(())
     }
 
     fn finalize(self) -> OperationResult<(GraphLayersBuilder, usize)> {

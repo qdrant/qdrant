@@ -1,6 +1,6 @@
 use segment::types::Filter;
 
-use super::StrictModeVerification;
+use super::{ReadScope, StrictModeVerification};
 use crate::operations::types::{RecommendGroupsRequestInternal, RecommendRequestInternal};
 
 impl StrictModeVerification for RecommendRequestInternal {
@@ -16,6 +16,10 @@ impl StrictModeVerification for RecommendRequestInternal {
         None
     }
 
+    fn read_scope(&self) -> ReadScope<'_> {
+        ReadScope::Filtered(self.filter.as_ref())
+    }
+
     fn request_exact(&self) -> Option<bool> {
         None
     }
@@ -27,7 +31,10 @@ impl StrictModeVerification for RecommendRequestInternal {
 
 impl StrictModeVerification for RecommendGroupsRequestInternal {
     fn query_limit(&self) -> Option<usize> {
-        Some(self.group_request.limit as usize * self.group_request.group_size as usize)
+        Some(
+            (self.group_request.limit as usize)
+                .saturating_mul(self.group_request.group_size as usize),
+        )
     }
 
     fn indexed_filter_read(&self) -> Option<&Filter> {
@@ -36,6 +43,10 @@ impl StrictModeVerification for RecommendGroupsRequestInternal {
 
     fn indexed_filter_write(&self) -> Option<&Filter> {
         None
+    }
+
+    fn read_scope(&self) -> ReadScope<'_> {
+        ReadScope::Filtered(self.filter.as_ref())
     }
 
     fn request_exact(&self) -> Option<bool> {

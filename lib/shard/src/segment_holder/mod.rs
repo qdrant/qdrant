@@ -1,3 +1,5 @@
+mod absorb;
+pub use absorb::TmpSegmentAbsorbLimits;
 mod flush;
 pub mod locked;
 pub use flush::FlushMode;
@@ -7,6 +9,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroUsize;
@@ -270,6 +273,14 @@ impl SegmentHolder {
         self.appendable_segments.len() + self.non_appendable_segments.len()
     }
 
+    /// Highest version among the segments, or 0 without segments.
+    pub fn max_segment_version(&self) -> SeqNumberType {
+        self.iter()
+            .map(|(_, segment)| segment.get().read().version())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.appendable_segments.is_empty() && self.non_appendable_segments.is_empty()
     }
@@ -467,19 +478,29 @@ impl SegmentHolder {
             .collect()
     }
 
-    /// Whether at least one appendable segment is smaller than `max_segment_size_bytes`.
-    /// Also `false` when there is no appendable segment at all.
+    /// Whether at least one appendable segment is smaller than `max_segment_size_bytes` and
+    /// has no pending outgoing copy-on-write move. Also `false` when there is no appendable
+    /// segment at all.
+    ///
+    /// A segment with an outgoing move (left from a time it was proxied) may close a flush
+    /// cycle as a destination, see [`Self::acyclic_cow_destinations`]. Requiring one without
+    /// makes the caller provision a fresh segment, so moves can avoid the cycle.
     pub fn has_appendable_segment_with_capacity(
         &self,
         max_segment_size_bytes: Option<NonZeroUsize>,
     ) -> bool {
-        let Some(max_segment_size_bytes) = max_segment_size_bytes else {
-            return !self.appendable_segments.is_empty();
-        };
-
+        let flush_dependency = self.flush_dependency.lock();
         self.appendable_segments
-            .values()
-            .any(|segment| Self::segment_has_capacity(segment, max_segment_size_bytes))
+            .iter()
+            .any(|(segment_id, segment)| {
+                let has_capacity = max_segment_size_bytes
+                    .is_none_or(|max| Self::segment_has_capacity(segment, max));
+                has_capacity
+                    && flush_dependency
+                        .dependencies_of(segment_id)
+                        .next()
+                        .is_none()
+            })
     }
 
     /// Candidate destinations for copy-on-write moves, computed lazily on the first move and
@@ -500,6 +521,47 @@ impl SegmentHolder {
                 eligible
             }
         })
+    }
+
+    /// Drop the `candidates` a copy-on-write move out of `source` must not target.
+    ///
+    /// The move makes `source` depend on its destination in the flush topology. A
+    /// destination that already depends on `source`, directly or transitively, would close a
+    /// cycle that no flush order can honor (#11184). This happens when an appendable segment
+    /// is restored by unproxying while it still has unflushed outgoing moves: it is a
+    /// destination again before those moves are persisted.
+    ///
+    /// Such candidates are skipped until a flush retires their edges. Normally none qualify: a
+    /// segment only gets outgoing edges while proxied, and before each update
+    /// [`Self::has_appendable_segment_with_capacity`] makes the update worker provision a fresh
+    /// segment if every appendable one has outgoing edges. If every candidate would still
+    /// close a cycle (the fresh segment got proxied in between), the full list is returned,
+    /// keeping the previous behavior rather than failing the update.
+    fn acyclic_cow_destinations<'a>(
+        &self,
+        source: SegmentId,
+        candidates: &'a [SegmentId],
+    ) -> Cow<'a, [SegmentId]> {
+        let flush_dependency = self.flush_dependency.lock();
+        if !candidates
+            .iter()
+            .any(|candidate| flush_dependency.reaches(candidate, &source))
+        {
+            return Cow::Borrowed(candidates);
+        }
+        let acyclic: Vec<SegmentId> = candidates
+            .iter()
+            .copied()
+            .filter(|candidate| !flush_dependency.reaches(candidate, &source))
+            .collect();
+        if acyclic.is_empty() {
+            log::warn!(
+                "Every copy-on-write destination of segment {source} would form a flush cycle, \
+                 moving anyway",
+            );
+            return Cow::Borrowed(candidates);
+        }
+        Cow::Owned(acyclic)
     }
 
     /// Return non-appendable segment IDs sorted by IDs
@@ -1070,9 +1132,74 @@ impl SegmentHolder {
         &self,
         op_num: SeqNumberType,
         ids: &[PointIdType],
+        point_operation: F,
+        point_cow_operation: G,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> OperationResult<AHashSet<PointIdType>>
+    where
+        F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
+        G: FnMut(
+            PointIdType,
+            &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
+            &mut NamedVectors<'op>,
+            &mut Payload,
+        ),
+    {
+        self.apply_points_with_conditional_move_impl(
+            op_num,
+            ids,
+            point_operation,
+            point_cow_operation,
+            max_segment_size_bytes,
+            true,
+        )
+    }
+
+    /// Same as [`Self::apply_points_with_conditional_move`], for operations that
+    /// replace the whole point (upsert).
+    ///
+    /// A moved point's existing vectors and payload are not read from the source
+    /// segment: `point_cow_operation` receives empty buffers and must fill in the
+    /// complete new point. This avoids reading data that would be discarded anyway,
+    /// which on cold (evicted) storages means random disk reads per moved point.
+    pub fn apply_points_with_conditional_replace<'op, F, G>(
+        &self,
+        op_num: SeqNumberType,
+        ids: &[PointIdType],
+        point_operation: F,
+        point_cow_operation: G,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> OperationResult<AHashSet<PointIdType>>
+    where
+        F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
+        G: FnMut(
+            PointIdType,
+            &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
+            &mut NamedVectors<'op>,
+            &mut Payload,
+        ),
+    {
+        self.apply_points_with_conditional_move_impl(
+            op_num,
+            ids,
+            point_operation,
+            point_cow_operation,
+            max_segment_size_bytes,
+            false,
+        )
+    }
+
+    /// `read_source_point`: whether the CoW move reads the point's existing
+    /// vectors and payload from the source segment and hands them to
+    /// `point_cow_operation`. If `false`, the callback gets empty buffers.
+    fn apply_points_with_conditional_move_impl<'op, F, G>(
+        &self,
+        op_num: SeqNumberType,
+        ids: &[PointIdType],
         mut point_operation: F,
         mut point_cow_operation: G,
         max_segment_size_bytes: Option<NonZeroUsize>,
+        read_source_point: bool,
     ) -> OperationResult<AHashSet<PointIdType>>
     where
         F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
@@ -1101,11 +1228,10 @@ impl SegmentHolder {
             let is_applied = if can_apply_operation {
                 point_operation(point_id, write_segment)?
             } else {
+                let candidates =
+                    self.cow_destination_candidates(&mut destination_cache, max_segment_size_bytes);
                 self.aloha_random_write(
-                    self.cow_destination_candidates(
-                        &mut destination_cache,
-                        max_segment_size_bytes,
-                    ),
+                    &self.acyclic_cow_destinations(idx, candidates),
                     |appendable_idx, appendable_write_segment| {
                         // If we are moving point from one segment to another,
                         // we must guarantee, that data in new segment will be persisted before
@@ -1126,28 +1252,41 @@ impl SegmentHolder {
                         // operation does not touch travel verbatim, avoiding
                         // the lossy dequantize→requantize round-trip of
                         // TurboQuant-as-datatype storages.
-                        let mut record = write_segment
-                            .retrieve_raw(
-                                &[point_id],
-                                &WithVector::Bool(true),
+                        let (mut raw_vectors, mut payload) = if read_source_point {
+                            let mut record = write_segment
+                                .retrieve_raw(
+                                    &[point_id],
+                                    &WithVector::Bool(true),
 
-                                &stopped,
-                                DeferredBehavior::WithDeferred,
-                            )?
-                            .remove(&point_id)
-                            .ok_or(OperationError::PointIdError {
-                                missed_point_id: point_id,
-                            })?;
+                                    &stopped,
+                                    DeferredBehavior::WithDeferred,
+                                )?
+                                .remove(&point_id)
+                                .ok_or(OperationError::PointIdError {
+                                    missed_point_id: point_id,
+                                })?;
 
-                        let mut raw_vectors = record.vectors.take().unwrap_or_default();
-                        // The `SetPayload` callback below merges into the parsed
-                        // payload, so a stored blob is decoded here.
-                        let mut payload = record
-                            .payload
-                            .as_ref()
-                            .map(RawPayload::decode)
-                            .transpose()?
-                            .unwrap_or_default();
+                            let raw_vectors = record.vectors.take().unwrap_or_default();
+                            // The `SetPayload` callback below merges into the parsed
+                            // payload, so a stored blob is decoded here.
+                            let payload = record
+                                .payload
+                                .as_ref()
+                                .map(RawPayload::decode)
+                                .transpose()?
+                                .unwrap_or_default();
+                            (raw_vectors, payload)
+                        } else {
+                            // The whole point is replaced: nothing of the source
+                            // survives, so only check that the point exists here
+                            // (including a deferred head, like the read branch).
+                            if !write_segment.has_point(point_id, DeferredBehavior::WithDeferred) {
+                                return Err(OperationError::PointIdError {
+                                    missed_point_id: point_id,
+                                });
+                            }
+                            (SmallVec::new(), Payload::default())
+                        };
                         let mut updated_vectors = NamedVectors::default();
 
                         point_cow_operation(
@@ -1340,13 +1479,16 @@ impl SegmentHolder {
     /// - The segment is empty.
     /// - We are not removing the last appendable segment.
     ///
+    /// A removed segment leaves the segment manifest now, and its files are deleted after the next
+    /// flush, see [`Self::register_segment_drop`].
+    ///
     /// Returns `true` if the segment was removed, `false` otherwise.
-    pub fn remove_segment_if_not_needed(&mut self, segment_id: SegmentId) -> OperationResult<bool> {
+    pub fn remove_segment_if_not_needed(&mut self, segment_id: SegmentId) -> bool {
         let tmp_segment = {
             let mut segments = self.remove(&[segment_id]);
             if segments.is_empty() {
                 // Seems like segment is already removed, ignore
-                return Ok(false);
+                return false;
             }
             assert_eq!(segments.len(), 1, "expected exactly one segment");
             segments.pop().unwrap()
@@ -1362,11 +1504,25 @@ impl SegmentHolder {
                 tmp_segment.get().read().available_point_count(),
             );
             self.add_existing_locked(segment_id, tmp_segment);
-            Ok(false)
+            false
         } else {
             log::trace!("Dropping temporary segment with no changes");
-            tmp_segment.drop_data()?;
-            Ok(true)
+
+            // This runs while updates are blocked. Deleting the files waits for readers that
+            // still use the segment, so do it after the next flush, outside the holder lock.
+            let ack_pin = tmp_segment.get().read().persistent_version();
+            self.register_segment_drop(0, ack_pin, tmp_segment);
+
+            // A temp segment is listed in the segment manifest. Remove it there before its files
+            // are deleted, so a reader that reloads never finds a listed segment without files.
+            if let Err(err) = self.sync_segment_manifest(None) {
+                log::warn!(
+                    "Failed to update segment manifest after removing temporary segment \
+                     {segment_id}: {err}",
+                );
+            }
+
+            true
         }
     }
 

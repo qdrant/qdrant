@@ -13,6 +13,7 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndex, PayloadFieldIndexRead,
     ValueIndexer,
 };
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::types::{FieldCondition, GeoPoint, PayloadKeyType};
 
@@ -65,7 +66,11 @@ impl ValueIndexer for GeoIndex {
 impl GeoIndex {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
+            // A failed read yields no values: `VariableRetrieverFn`, shared by
+            // every index type, has no way to report it.
             GeoIndexRead::get_values(self, point_id)
+                .ok()
+                .flatten()
                 .into_iter()
                 .flatten()
                 .filter_map(|v| serde_json::to_value(v).ok())
@@ -109,7 +114,18 @@ impl PayloadFieldIndexRead for GeoIndex {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
-        read_ops::filter(self, condition)
+        match self {
+            GeoIndex::OnDisk(index) => read_ops::filter_eager(index, condition),
+            GeoIndex::Mutable(_) | GeoIndex::Immutable(_) => read_ops::filter(self, condition),
+        }
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        read_ops::filter_into(self, condition, sink)
     }
 
     fn estimate_cardinality(

@@ -145,8 +145,12 @@ impl FormulaScorer<'_> {
                 }
             },
             ParsedExpression::GeoDistance { origin, key } => {
-                let GeoPoints(points) =
-                    self.get_parsed_payload_value(key, point_id, GeoPoints::from_value)?;
+                let GeoPoints(points) = self.get_parsed_payload_value(key, point_id, |value| {
+                    // Don't pass on the serde error: it quotes the stored payload value, and
+                    // this error is returned to the client and may end up in logs.
+                    GeoPoints::from_value(value)
+                        .map_err(|_| "Value is not a valid geo point or a list of geo points")
+                })?;
 
                 Ok(points
                     .into_iter()

@@ -81,28 +81,33 @@ pub struct FeatureFlags {
     /// Read on the sending side only: nodes accept raw payloads regardless.
     pub transfer_raw_payloads: bool,
 
-    /// Persist proxy segment changes on disk. Prevents pinning the WAL while proxy segments are
-    /// open. Replays the persisted changes on startup to guarantee data consistency. Required for
-    /// serverless deployments where storage and compute is separated.
-    pub persist_proxy_segments: bool,
-
     /// When `hnsw_config.inline_storage` enabled, use the `GraphInline` vector storage
     /// (aka inline-storage without standalone vector storage) for new segments.
     ///
     /// Existing `GraphInline` segments are always readable, regardless of this flag.
     pub combined_vector_storage: bool,
 
-    /// Record the version of every delete a serverless writer makes, in formats older readers
-    /// cannot parse: versioned delete entries in appendable mappings logs, and a delete log next to
-    /// the deleted mask of immutable segments. Followers use the versions to never apply the delete
-    /// of a moved point before they see its new copy. Gates writing only: both formats are always
-    /// readable, and a delete log that exists is always appended to.
+    /// Record the version of every delete, in formats older readers cannot parse: versioned
+    /// delete entries in appendable mappings logs, and a delete log next to the deleted mask of
+    /// immutable segments, which takes their deletes in place of the mask. Followers use the
+    /// versions to never apply the delete of a moved point before they see its new copy. Gates
+    /// writing only: both formats are always read, and the deletes of an immutable segment are the
+    /// union of its mask and its log.
     pub versioned_deletes: bool,
+
+    /// Build the main HNSW graph of large segments with PiPNN instead of inserting point by
+    /// point. When disabled, PiPNN is *never* used and graphs are built with HNSW, whatever
+    /// the `indexing_algorithm` of the HNSW config. When enabled, the `auto` algorithm uses
+    /// PiPNN where it applies: segments that are large enough, have no older graph to build
+    /// from, and whose vectors support it. Only changes how graphs are built: the resulting
+    /// graph has the same format either way.
+    ///
+    /// Enabled by default.
+    pub pipnn_graph_building: bool,
 
     /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],
     /// [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`],
-    /// [`Self::compact_logstore_tracker`], [`Self::persist_proxy_segments`] and
-    /// [`Self::versioned_deletes`].
+    /// [`Self::compact_logstore_tracker`] and [`Self::versioned_deletes`].
     ///
     /// Note that this will only be applied when passed into [`init_feature_flags`].
     pub serverless_compatible: bool,
@@ -124,9 +129,9 @@ impl Default for FeatureFlags {
             compact_logstore_tracker: false,
             transfer_raw_points: true,
             transfer_raw_payloads: true,
-            persist_proxy_segments: false,
             combined_vector_storage: true,
             versioned_deletes: false,
+            pipnn_graph_building: true,
             serverless_compatible: false,
         }
     }
@@ -142,6 +147,12 @@ impl FeatureFlags {
     /// the disk-resident id-tracker format). See the field docs for implications.
     pub fn serverless_compatible(self) -> bool {
         self.serverless_compatible
+    }
+
+    /// Turn on serverless-compatible mode. The implied sub-flags are applied
+    /// when the flags are passed to [`init_feature_flags`].
+    pub fn enable_serverless_compatible(&mut self) {
+        self.serverless_compatible = true;
     }
 
     fn all() -> Self {
@@ -161,10 +172,10 @@ impl FeatureFlags {
             compact_bitmask: true,
             transfer_raw_points: true,
             transfer_raw_payloads: true,
-            persist_proxy_segments: true,
             combined_vector_storage: true,
             // Deliberately not enabled by `all`: it changes the persisted storage format.
             versioned_deletes: false,
+            pipnn_graph_building: true,
             serverless_compatible: false,
         }
     }
@@ -183,7 +194,6 @@ impl FeatureFlags {
             self.compact_bitmask = true;
             self.append_only_storages = true;
             self.compact_logstore_tracker = true;
-            self.persist_proxy_segments = true;
             self.versioned_deletes = true;
         }
 
@@ -245,7 +255,6 @@ mod tests {
         assert!(flags.compact_bitmask);
         assert!(flags.append_only_storages);
         assert!(flags.compact_logstore_tracker);
-        assert!(flags.persist_proxy_segments);
         assert!(flags.versioned_deletes);
     }
 
@@ -263,7 +272,6 @@ mod tests {
         assert!(flags.compact_bitmask);
         assert!(flags.append_only_storages);
         assert!(flags.compact_logstore_tracker);
-        assert!(flags.persist_proxy_segments);
         assert!(flags.versioned_deletes);
     }
 

@@ -33,6 +33,15 @@ pub struct VerificationPass {
     _inner: (),
 }
 
+/// Points a request reads, for the `require_tenant_filter` check.
+pub enum ReadScope<'a> {
+    /// Reads the points matching this filter, or all points if `None`.
+    Filtered(Option<&'a Filter>),
+    /// Reads no points, reads points by explicit ids, or is scoped by an enclosing request
+    /// (e.g. a prefetch, which inherits the filter of its query).
+    NotApplicable,
+}
+
 /// Trait to verify strict mode for requests.
 /// This trait ignores the `enabled` parameter in `StrictModeConfig`.
 pub trait StrictModeVerification {
@@ -70,6 +79,10 @@ pub trait StrictModeVerification {
     /// if the filter is used for filtered-UPDATES like delete by payload.
     /// For read only filters implement `request_indexed_filter_read`!
     fn indexed_filter_write(&self) -> Option<&Filter>;
+
+    /// Points this request reads. Filtered reads must be scoped to tenants if
+    /// `require_tenant_filter` is set.
+    fn read_scope(&self) -> ReadScope<'_>;
 
     fn request_exact(&self) -> Option<bool>;
 
@@ -163,6 +176,36 @@ pub trait StrictModeVerification {
         Ok(())
     }
 
+    /// Checks that a filtered read is restricted to tenants, if the collection has tenant indexes.
+    fn check_tenant_filter(
+        &self,
+        collection: &Collection,
+        strict_mode_config: &StrictModeConfig,
+    ) -> CollectionResult<()> {
+        if strict_mode_config.require_tenant_filter != Some(true) {
+            return Ok(());
+        }
+
+        let filter = match self.read_scope() {
+            ReadScope::Filtered(filter) => filter,
+            ReadScope::NotApplicable => return Ok(()),
+        };
+
+        let Some(tenant_keys) = collection.tenant_keys_if_unscoped(filter) else {
+            return Ok(());
+        };
+
+        let tenant_keys_str = tenant_keys
+            .iter()
+            .map(|key| format!("\"{key}\""))
+            .join(", ");
+
+        Err(CollectionError::strict_mode(
+            format!("Request is not restricted to tenants, tenant keys: [{tenant_keys_str}]"),
+            "Add a `match` condition on a tenant key to the top-level `must` of the filter.",
+        ))
+    }
+
     /// Does the verification of all configured parameters. Only implement this function if you know what
     /// you are doing. In most cases implementing `check_custom` is sufficient.
     #[allow(async_fn_in_trait)]
@@ -174,6 +217,7 @@ pub trait StrictModeVerification {
         self.check_custom(collection, strict_mode_config).await?;
         self.check_request_query_limit(strict_mode_config)?;
         self.check_request_filter(collection, strict_mode_config)?;
+        self.check_tenant_filter(collection, strict_mode_config)?;
         self.check_request_exact(strict_mode_config)?;
         self.check_search_params(collection, strict_mode_config)
             .await?;
@@ -371,6 +415,10 @@ impl StrictModeVerification for SearchParams {
         None
     }
 
+    fn read_scope(&self) -> ReadScope<'_> {
+        ReadScope::NotApplicable
+    }
+
     fn request_search_params(&self) -> Option<&SearchParams> {
         None
     }
@@ -437,6 +485,7 @@ mod test {
         let collection = fixture().await;
 
         test_query_limit(&collection).await;
+        test_query_limit_overflow(&collection).await;
         test_scroll_query_limit(&collection).await;
         test_search_params(&collection).await;
         test_filter_read(&collection).await;
@@ -450,6 +499,54 @@ mod test {
     async fn test_query_limit(collection: &Collection) {
         assert_strict_mode_error(discover_fixture(Some(10), None, None), collection).await;
         assert_strict_mode_success(discover_fixture(Some(4), None, None), collection).await;
+    }
+
+    async fn test_query_limit_overflow(collection: &Collection) {
+        use api::rest::SearchMatrixRequestInternal;
+        use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
+        use segment::types::{WithPayloadInterface, WithVector};
+
+        use crate::collection::distance_matrix::CollectionSearchMatrixRequest;
+        use crate::operations::universal_query::collection_query::CollectionQueryGroupsRequest;
+
+        let overflow_limit = 1usize << (usize::BITS - 2);
+        let group_size = 4;
+
+        let query_groups = CollectionQueryGroupsRequest {
+            prefetch: vec![],
+            query: None,
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+            filter: None,
+            params: None,
+            score_threshold: None,
+            with_vector: WithVector::Bool(false),
+            with_payload: WithPayloadInterface::Bool(false),
+            lookup_from: None,
+            group_by: INDEXED_KEY.parse().unwrap(),
+            group_size,
+            limit: overflow_limit,
+            with_lookup: None,
+        };
+        assert_eq!(query_groups.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(query_groups, collection).await;
+
+        let matrix_internal = SearchMatrixRequestInternal {
+            filter: None,
+            sample: Some(group_size),
+            limit: Some(overflow_limit),
+            using: None,
+        };
+        assert_eq!(matrix_internal.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(matrix_internal, collection).await;
+
+        let matrix_collection = CollectionSearchMatrixRequest {
+            sample_size: group_size,
+            limit_per_sample: overflow_limit,
+            filter: None,
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+        };
+        assert_eq!(matrix_collection.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(matrix_collection, collection).await;
     }
 
     async fn test_scroll_query_limit(collection: &Collection) {

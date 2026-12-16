@@ -12,7 +12,9 @@ use common::universal_io::{
 };
 
 use crate::fs::BlobFs;
-use crate::pipeline::{BlobReadPipeline, read_into_byte_buffer, read_whole_into_byte_buffer};
+use crate::pipeline::{
+    BlobReadPipeline, read_from_into_sink, read_into_byte_buffer, read_whole_into_byte_buffer,
+};
 use crate::read::AsyncRead;
 use crate::runtime::BridgeRuntime;
 use crate::stats::RemoteIoStats;
@@ -146,6 +148,18 @@ impl<A: AsyncRead + Clone> UniversalRead for BlobFile<A> {
         Ok(ACow::Owned(buf)
             .try_cast_bytemuck()
             .expect("buffer has compatible layout"))
+    }
+
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        let (sink, _len) = self
+            .runtime
+            .block_on(read_from_into_sink(self, 0, init, write))?;
+        Ok(sink)
     }
 
     fn len<T>(&self) -> UioResult<u64> {
@@ -297,6 +311,13 @@ mod tests {
 
         fn list_files(
             &self,
+            _dir: &Path,
+        ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
+            std::future::ready(Ok(vec![]))
+        }
+
+        fn prefix_list_files(
+            &self,
             _prefix: &Path,
         ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
             std::future::ready(Ok(vec![]))
@@ -441,6 +462,13 @@ mod tests {
         }
 
         fn list_files(
+            &self,
+            _dir: &Path,
+        ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
+            std::future::ready(Ok(vec![]))
+        }
+
+        fn prefix_list_files(
             &self,
             _prefix: &Path,
         ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
@@ -798,6 +826,13 @@ mod tests {
 
         fn list_files(
             &self,
+            _dir: &Path,
+        ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
+            std::future::ready(Ok(vec![]))
+        }
+
+        fn prefix_list_files(
+            &self,
             _prefix: &Path,
         ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
             std::future::ready(Ok(vec![]))
@@ -842,7 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_select_files_async() {
-        let _scope = ambient::test_guard();
+        let _scope = ambient::async_test_guard();
         let source = MultiMockSource::default();
         source.insert(Path::new("file1.dat"), b"hello".to_vec());
         source.insert(Path::new("file2.dat"), b"world".to_vec());

@@ -45,7 +45,7 @@ where
         if memory.is_heap() {
             // Load into RAM, use on-disk as backing storage
             Ok(Some(NumericIndexInner::Immutable(
-                ImmutableNumericIndex::load_from_on_disk(on_disk_index),
+                ImmutableNumericIndex::load_from_on_disk(on_disk_index)?,
             )))
         } else {
             // Use on-disk directly

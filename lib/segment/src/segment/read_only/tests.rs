@@ -257,6 +257,7 @@ fn assert_query_equivalence(reference: &impl ReadSegmentEntry, candidate: &impl 
 
 #[test]
 fn read_only_segment_matches_mutable() {
+    let _scope = ambient::test_guard();
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder").tempdir().unwrap();
 
@@ -277,6 +278,7 @@ fn read_only_segment_matches_mutable() {
 
 #[test]
 fn read_only_segment_graph_inline_matches_mutable() {
+    let _scope = ambient::test_guard();
     let segments_dir = Builder::new().prefix("ro_segments_gi").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder_gi").tempdir().unwrap();
 
@@ -322,6 +324,7 @@ fn read_only_segment_graph_inline_matches_mutable() {
 #[case::mmap(false)]
 #[case::graph_inline(true)]
 fn read_only_segment_with_load_profile_matches_mutable(#[case] inline_storage: bool) {
+    let _scope = ambient::test_guard();
     let segments_dir = Builder::new().prefix("ro_segments_lp").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder_lp").tempdir().unwrap();
 
@@ -335,10 +338,10 @@ fn read_only_segment_with_load_profile_matches_mutable(#[case] inline_storage: b
         LoadProfile::for_retrieve(),
         // Scroll filtered on "kw": vector components and the "num" index are
         // demoted, the "kw" index and payload storage keep their placement.
-        LoadProfile::for_scroll(Some(&keyword_filter("red")), None, true),
+        LoadProfile::for_scroll(Some(&keyword_filter("red")), None),
         // Search on the default vector: payload storage and both payload
         // indexes are demoted, the vector components keep their placement.
-        LoadProfile::for_search(DEFAULT_VECTOR_NAME, None, false),
+        LoadProfile::for_search(DEFAULT_VECTOR_NAME, None),
     ];
     for profile in &profiles {
         let read_only = ReadOnlySegment::<MmapFile>::open(
@@ -655,6 +658,7 @@ fn preload_then_reload(
 /// keeps answering queries identically to the reference.
 #[test]
 fn read_only_segment_config_reload_payload_index() {
+    let _scope = ambient::test_guard();
     use crate::index::payload_config::PayloadConfig;
     use crate::segment_constructor::get_payload_index_path;
 
@@ -694,7 +698,7 @@ fn read_only_segment_config_reload_payload_index() {
         .config_reload_diff(&MmapFs)
         .expect("config reload diff");
     assert!(!diff.is_empty());
-    read_only.apply_config_reload(diff);
+    let _retired = read_only.apply_config_reload(diff);
     {
         let payload_index = read_only.payload_index.borrow();
         assert!(payload_index.field_indexes.contains_key(&kw_field));
@@ -708,13 +712,17 @@ fn read_only_segment_config_reload_payload_index() {
         .expect("config reload diff");
     assert!(diff.is_empty());
 
-    // Drop `num` again on disk and reload: the index is removed.
+    // Drop `num` again on disk and reload: the index is removed, and handed back
+    // to the caller instead of being dropped inside the apply.
     reduced_config.save(&config_path).unwrap();
     let diff = read_only
         .config_reload_diff(&MmapFs)
         .expect("config reload diff");
     assert!(!diff.is_empty());
-    read_only.apply_config_reload(diff);
+    let (retired_vectors, retired_field_indexes) = read_only.apply_config_reload(diff);
+    assert!(retired_vectors.is_empty());
+    assert!(!retired_field_indexes.is_empty());
+    drop(retired_field_indexes);
     {
         let payload_index = read_only.payload_index.borrow();
         assert!(payload_index.field_indexes.contains_key(&kw_field));
@@ -730,6 +738,7 @@ fn read_only_segment_config_reload_payload_index() {
 /// re-check the segment manifest instead of escalating.
 #[test]
 fn vanished_segment_classifies_not_found() {
+    let _scope = ambient::test_guard();
     use common::universal_io::IsNotFound as _;
 
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
@@ -764,6 +773,14 @@ fn vanished_segment_classifies_not_found() {
         .expect_err("live_reload over a removed directory must fail");
     assert!(err.is_not_found(), "expected not-found, got: {err}");
     assert_eq!(read_only.available_point_count(), points_before);
+
+    // Config reload of the same vanished segment: the shard-level live_reload runs it on every
+    // survivor before the point delta, so it must classify too. Its first read is the version
+    // file, whose absence used to surface as a service error (nightly edge model testing).
+    let Err(err) = read_only.config_reload_diff(&MmapFs) else {
+        panic!("config reload over a removed directory must fail");
+    };
+    assert!(err.is_not_found(), "expected not-found, got: {err}");
 }
 
 /// A load profile that never scores a vector defers its HNSW graph load: the
@@ -773,6 +790,7 @@ fn vanished_segment_classifies_not_found() {
 /// first use runs the deferred graph load) surfaces the missing files.
 #[test]
 fn deferred_index_reads_nothing_at_open() {
+    let _scope = ambient::test_guard();
     use crate::data_types::load_profile::LoadProfile;
     use crate::segment_constructor::get_vector_index_path;
 
@@ -787,7 +805,7 @@ fn deferred_index_reads_nothing_at_open() {
     fs_err::remove_dir_all(get_vector_index_path(&segment_path, DEFAULT_VECTOR_NAME)).unwrap();
 
     let filter = keyword_filter("red");
-    let profile = LoadProfile::for_scroll(Some(&filter), None, true);
+    let profile = LoadProfile::for_scroll(Some(&filter), None);
     let read_only = ReadOnlySegment::<MmapFile>::open(
         &MmapFs,
         &segment_path,
@@ -827,6 +845,7 @@ fn deferred_index_reads_nothing_at_open() {
 /// payload reads identically to an eagerly opened one.
 #[test]
 fn deferred_index_opens_on_first_search() {
+    let _scope = ambient::test_guard();
     use crate::data_types::load_profile::LoadProfile;
 
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
@@ -840,7 +859,7 @@ fn deferred_index_opens_on_first_search() {
     let eager = ReadOnlySegment::<MmapFile>::open(&MmapFs, &segment_path, segment_uuid, None, None)
         .expect("eager open");
 
-    let profile = LoadProfile::for_scroll(None, None, true);
+    let profile = LoadProfile::for_scroll(None, None);
     let deferred = ReadOnlySegment::<MmapFile>::open(
         &MmapFs,
         &segment_path,
@@ -857,6 +876,7 @@ fn deferred_index_opens_on_first_search() {
 /// it, and an unset flag changes nothing.
 #[test]
 fn schedule_open_and_finish_observe_the_stop_flag() {
+    let _scope = ambient::test_guard();
     let segments_dir = Builder::new().prefix("ro_segments_stop").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder_stop").tempdir().unwrap();
 
@@ -1463,12 +1483,7 @@ enum PartialStop {
 fn num_range_filter(lt: i64) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new("num"),
-        Range {
-            lt: Some(OrderedFloat(lt as f64)),
-            gt: None,
-            gte: None,
-            lte: None,
-        },
+        Range::from_bounds_float(..lt as f64),
     )))
 }
 
@@ -2348,6 +2363,7 @@ fn text_stats_ignore_load_history_optimized(
 /// opener's id tracker, for held and unknown points.
 #[test]
 fn read_only_segment_batched_lookups_match_single() {
+    let _scope = ambient::test_guard();
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder").tempdir().unwrap();
     let mutable = build_immutable_segment(segments_dir.path(), temp_dir.path(), false);

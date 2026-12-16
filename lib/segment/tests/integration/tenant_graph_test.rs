@@ -1,6 +1,5 @@
 #![allow(deprecated)]
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
@@ -87,16 +86,18 @@ fn test_tenant_graph_with_second_condition(#[case] acorn: bool) {
             hnsw_config: HnswConfig {
                 memory: None,
                 m: 0,
-                ef_construct: 32,
+                ef_construct: Some(32),
                 full_scan_threshold: 0,
                 max_indexing_threads: 1,
                 on_disk: Some(false),
                 payload_m: Some(8),
                 inline_storage: None,
+                indexing_algorithm: None,
+                indexing_effort: None,
             },
         },
         VectorIndexBuildArgs {
-            permit: Arc::new(ResourcePermit::dummy(1)),
+            permit: &mut ResourcePermit::dummy(1),
             old_indices: &[],
             gpu_device: None,
             rng: &mut rng,

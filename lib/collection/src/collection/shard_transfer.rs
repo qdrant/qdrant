@@ -17,6 +17,7 @@ use crate::shards::local_shard::LocalShard;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_holder::ShardHolder;
+use crate::shards::shard_holder::cleanup_marker::TransferCleanup;
 use crate::shards::transfer;
 use crate::shards::transfer::transfer_tasks_pool::{
     TaskResult, TransferTaskItem, TransferTaskProgress,
@@ -711,23 +712,26 @@ impl Collection {
             .await
     }
 
-    /// Initiate local partial shard
+    /// Wait until the shard transfer is started through consensus, and initialize the local shard
+    /// to receive the transfer.
+    ///
+    /// If `from_peer_id` is given, only a transfer from that peer is accepted.
     ///
     /// # Cancel safety
     ///
-    /// This is cancel safe. If the future is dropped, initialization is aborted.
+    /// This method is cancel safe.
     ///
-    /// If the shard was in dummy state, it will be recreated. Aborting this may leave it in
-    /// partial state. In that case it will remain a dummy shard, signaled by the initialization
-    /// flag on disk. It may then be fully reinitialized on the next transfer attempt.
+    /// If the future is dropped, initialization is cancelled. If the local shard was a dummy,
+    /// it stays a dummy, which should be recovered on transfer retry.
     ///
-    /// If `from_peer_id` is given, only a transfer from that peer is accepted. A sender that
-    /// drives a transfer consensus has since aborted must not be able to piggyback on another
-    /// transfer into this shard.
+    /// See [`ShardReplicaSet::init_empty_local_shard`].
+    ///
+    /// [`ShardReplicaSet::init_empty_local_shard`]: crate::shards::replica_set::ShardReplicaSet::init_empty_local_shard
     pub fn initiate_shard_transfer(
         &self,
         shard_id: ShardId,
         from_peer_id: Option<PeerId>,
+        cleanup: TransferCleanup,
     ) -> impl Future<Output = CollectionResult<()>> + 'static {
         let shards_holder = self.shards_holder.clone();
         let collection_path = self.path.clone();
@@ -892,6 +896,15 @@ impl Collection {
                 // Also removes the initializing flag. We can do this without waiting for the
                 // transfer to finish, because if the transfer fails in between, Qdrant will retry it.
                 replica_set.init_empty_local_shard(&collection_path).await?;
+            }
+
+            // After the reset above, the marker lives outside the shard data files, so the
+            // transferred data and snapshot restores keep it
+            match cleanup {
+                TransferCleanup::Required => {
+                    shard_holder.cleanup_markers.mark(&replica_set)?;
+                }
+                TransferCleanup::NotRequired => {}
             }
 
             Ok(())

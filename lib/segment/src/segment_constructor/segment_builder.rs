@@ -21,7 +21,8 @@ use common::types::{DeferredBehavior, PointOffsetType};
 use common::universal_io::MmapFs;
 use fs_err as fs;
 use itertools::Itertools;
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng as _};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -46,17 +47,24 @@ use crate::payload_storage::payload_storage_enum::PayloadStorageEnum;
 use crate::payload_storage::{PayloadStorage, PayloadStorageRead};
 use crate::segment::{Segment, SegmentVersion};
 use crate::segment_constructor::batched_reader::{PointData, merge_from};
+use crate::segment_constructor::cache_after_build::CacheAfterBuild;
 use crate::segment_constructor::{
     VectorIndexBuildArgs, VectorIndexOpenArgs, build_vector_index, load_segment,
 };
 use crate::types::{
-    CompactExtendedPointId, ExtendedPointId, HnswGlobalConfig, Memory, PayloadFieldSchema,
-    PayloadKeyType, SegmentConfig, SegmentState, SeqNumberType, VectorNameBuf, VectorStorageType,
+    CompactExtendedPointId, ExtendedPointId, HnswGlobalConfig, Indexes, Memory, PayloadFieldSchema,
+    PayloadKeyType, QuantizationConfig, SegmentConfig, SegmentState, SeqNumberType, VectorNameBuf,
+    VectorStorageType,
 };
+use crate::utils::mem::total_memory_bytes;
 use crate::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
 };
 use crate::vector_storage::{VectorStorage, VectorStorageEnum, VectorStorageRead, graph_inline};
+
+/// Seed of the random number generator of the index builds. Fixed, so that building the same
+/// segment again gives the same graph wherever the builder is deterministic, as PiPNN is.
+pub const INDEX_BUILD_SEED: u64 = 42;
 
 /// Structure for constructing segment out of several other segments
 pub struct SegmentBuilder {
@@ -81,6 +89,8 @@ pub struct SegmentBuilder {
     // - absent here => a previously deleted vector whose data still lingers in older segment
     //   files, safe to prune. See the merge loop in `update`.
     live_vector_names: Option<HashSet<VectorNameBuf>>,
+
+    cache_after_build: CacheAfterBuild,
 }
 
 struct VectorData {
@@ -158,6 +168,7 @@ impl SegmentBuilder {
             temp_dir,
             indexed_fields: Default::default(),
             defragment_keys: vec![],
+            cache_after_build: CacheAfterBuild::Drop,
             live_vector_names: None,
         })
     }
@@ -176,6 +187,10 @@ impl SegmentBuilder {
     /// source-superset mismatch cancels (the conservative default).
     pub fn set_live_vector_names(&mut self, names: HashSet<VectorNameBuf>) {
         self.live_vector_names = Some(names);
+    }
+
+    pub fn set_cache_after_build(&mut self, cache_after_build: CacheAfterBuild) {
+        self.cache_after_build = cache_after_build;
     }
 
     pub fn remove_indexed_field(&mut self, field: &PayloadKeyType) {
@@ -198,6 +213,11 @@ impl SegmentBuilder {
         self.indexed_fields.insert(field, schema);
     }
 
+    /// Replaces the indexes gathered from the source segments.
+    pub fn set_indexed_fields(&mut self, fields: HashMap<PayloadKeyType, PayloadFieldSchema>) {
+        self.indexed_fields = fields;
+    }
+
     /// Get ordering value from the payload index
     ///
     /// Ordering value is used to sort points to keep points with the same payload together
@@ -206,7 +226,10 @@ impl SegmentBuilder {
     ///
     /// Note: This value doesn't guarantee strict ordering in ambiguous cases.
     ///       It should only be used in optimization purposes, not for correctness.
-    fn _get_ordering_value(internal_id: PointOffsetType, indices: &[FieldIndex]) -> u64 {
+    fn _get_ordering_value(
+        internal_id: PointOffsetType,
+        indices: &[FieldIndex],
+    ) -> OperationResult<u64> {
         let mut ordering = 0;
         for payload_index in indices {
             match payload_index {
@@ -229,7 +252,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::IntIndex(index) => {
-                    if let Some(numbers) = index.get_values(internal_id) {
+                    if let Some(numbers) = index.get_values(internal_id)? {
                         for number in numbers {
                             ordering = ordering.wrapping_add(number as u64);
                         }
@@ -237,7 +260,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::FloatIndex(index) => {
-                    if let Some(numbers) = index.get_values(internal_id) {
+                    if let Some(numbers) = index.get_values(internal_id)? {
                         for number in numbers {
                             // Bit-level conversion of f64 to u64 preserves ordering
                             // (for positive numbers)
@@ -255,7 +278,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::DatetimeIndex(index) => {
-                    if let Some(dates) = index.get_values(internal_id) {
+                    if let Some(dates) = index.get_values(internal_id)? {
                         for date in dates {
                             ordering = ordering.wrapping_add(date as u64);
                         }
@@ -269,7 +292,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::UuidIndex(index) => {
-                    if let Some(ids) = index.get_values(internal_id) {
+                    if let Some(ids) = index.get_values(internal_id)? {
                         uuid_hash(&mut ordering, ids);
                     }
                     break;
@@ -282,7 +305,7 @@ impl SegmentBuilder {
                 FieldIndex::Nested(_) => {}
             }
         }
-        ordering
+        Ok(ordering)
     }
 
     /// Update current segment builder with all (not deleted) vectors and payload from `segments`.
@@ -334,12 +357,14 @@ impl SegmentBuilder {
                 point_data.ordering = point_data.ordering.wrapping_add(Self::_get_ordering_value(
                     point_data.internal_id,
                     payload_indices,
-                ));
+                )?);
             }
         }
 
         if !self.defragment_keys.is_empty() {
-            points_to_insert.sort_unstable_by_key(|i| i.ordering);
+            // Group by defrag key, keeping external-id order within each group.
+            // External ids are unique after dedup, so this is a total order.
+            points_to_insert.sort_unstable_by_key(|i| (i.ordering, i.external_id));
         }
 
         let src_segment_max_version = segments.iter().map(|i| i.version()).max().unwrap();
@@ -428,6 +453,16 @@ impl SegmentBuilder {
 
             let source_refs: Vec<&VectorStorageEnum> =
                 other_vector_storages.iter().map(|s| &**s).collect();
+
+            // Points are read in external-id order, which can be a random pattern in case of
+            // appendable segments with UUIDs. Populate storage first.
+            if populate_fits_in_memory(&self.segment_config, vector_name, &source_refs) {
+                for source in &source_refs {
+                    check_process_stopped(stopped)?;
+                    source.populate()?;
+                }
+            }
+
             let internal_range = merge_from(
                 &mut vector_data.vector_storage,
                 &points_to_insert,
@@ -450,6 +485,12 @@ impl SegmentBuilder {
 
         let _scope =
             ambient::unmeasured_guard(reason("Disposable counter for internal operations."));
+
+        // Same as for vectors: payloads can be read in random storage order, populate them first.
+        for segment in segments {
+            check_process_stopped(stopped)?;
+            segment.payload_storage.borrow().populate()?;
+        }
 
         let internal_id_iter = new_internal_range.zip(points_to_insert.iter());
 
@@ -481,7 +522,7 @@ impl SegmentBuilder {
                     let remove_id = if existing_external_version < point_data.version {
                         // Other version is the newest, remove the existing one and replace
                         self.id_tracker
-                            .drop(ExtendedPointId::from(point_data.external_id))?;
+                            .drop(ExtendedPointId::from(point_data.external_id), None)?;
                         self.id_tracker.set_link(
                             ExtendedPointId::from(point_data.external_id),
                             new_internal_id,
@@ -539,7 +580,7 @@ impl SegmentBuilder {
             true,
             ResourcePermit::dummy(get_num_indexing_threads(0) as u32),
             &AtomicBool::new(false),
-            &mut rand::rng(),
+            &mut StdRng::seed_from_u64(INDEX_BUILD_SEED),
             ProgressTracker::new_for_test(),
         )
         .unwrap()
@@ -575,6 +616,7 @@ impl SegmentBuilder {
                 indexed_fields,
                 defragment_keys: _,
                 live_vector_names: _,
+                cache_after_build,
             } = self;
 
             let progress_quantization = progress_segment.subtask("quantization");
@@ -719,11 +761,14 @@ impl SegmentBuilder {
             #[cfg(not(feature = "gpu"))]
             let gpu_device = None;
 
-            // Arc permit to share it with each vector store
-            let permit = Arc::new(permit);
+            // Each vector index gets the permit in turn
+            let mut permit = permit;
             check_process_stopped(stopped)?;
 
             progress_vector_index.start();
+            // Every vector's index gets a generator with this same seed, so that it does not
+            // depend on the other vectors of the segment or the order they are built in
+            let vector_seed = rng.next_u64();
             for (vector_name, vector_config) in segment_config.vector_data.iter_mut() {
                 let vector_storage_path = get_vector_storage_path(temp_dir.path(), vector_name);
                 let vector_storage = vector_storages_arc.remove(vector_name).unwrap();
@@ -740,11 +785,11 @@ impl SegmentBuilder {
                         quantized_vectors: quantized_vectors.clone(),
                     },
                     VectorIndexBuildArgs {
-                        permit: permit.clone(),
+                        permit: &mut permit,
                         old_indices: &old_indices.remove(vector_name).unwrap(),
                         gpu_device: gpu_device.as_ref(),
                         stopped,
-                        rng,
+                        rng: &mut StdRng::seed_from_u64(vector_seed),
                         hnsw_global_config: &hnsw_global_config,
                         feature_flags,
                         inline_vectors: vector_config.inline_vectors_in_graph(),
@@ -752,19 +797,21 @@ impl SegmentBuilder {
                     },
                 )?;
 
-                if vector_storage.borrow().is_cold() {
-                    // If vector storage is expected to be on-disk, we need to clear cache
-                    // to avoid cache pollution
-                    vector_storage.borrow().clear_cache()?;
-                }
+                if cache_after_build.is_drop() {
+                    if vector_storage.borrow().is_cold() {
+                        // If vector storage is expected to be on-disk, we need to clear cache
+                        // to avoid cache pollution
+                        vector_storage.borrow().clear_cache()?;
+                    }
 
-                if let Some(quantized_vectors) = quantized_vectors.borrow().as_ref() {
-                    quantized_vectors.clear_cache()?;
-                }
+                    if let Some(quantized_vectors) = quantized_vectors.borrow().as_ref() {
+                        quantized_vectors.clear_cache()?;
+                    }
 
-                // Index if always loaded on-disk=true from build function
-                // So we may clear unconditionally
-                index.clear_cache()?;
+                    // Index if always loaded on-disk=true from build function
+                    // So we may clear unconditionally
+                    index.clear_cache()?;
+                }
 
                 if feature_flags.combined_vector_storage && vector_config.inline_vectors_in_graph()
                 {
@@ -803,14 +850,16 @@ impl SegmentBuilder {
                     tick_progress: || (),
                 })?;
 
-                if vector_storage_arc.borrow().is_cold() {
-                    // If vector storage is expected to be on-disk, we need to clear cache
-                    // to avoid cache pollution
-                    vector_storage_arc.borrow().clear_cache()?;
-                }
+                if cache_after_build.is_drop() {
+                    if vector_storage_arc.borrow().is_cold() {
+                        // If vector storage is expected to be on-disk, we need to clear cache
+                        // to avoid cache pollution
+                        vector_storage_arc.borrow().clear_cache()?;
+                    }
 
-                if index.is_cold() {
-                    index.clear_cache()?;
+                    if index.is_cold() {
+                        index.clear_cache()?;
+                    }
                 }
 
                 // Ensure we don't use the sparse vector index in future because it's missing proper setup of deferred points.
@@ -818,25 +867,22 @@ impl SegmentBuilder {
             }
             drop(progress_sparse_vector_index);
 
-            if payload_storage_arc.borrow().is_cold() {
-                // If payload storage is expected to be on-disk, we need to clear cache
-                // to avoid cache pollution
-                payload_storage_arc.borrow().clear_cache()?;
+            if cache_after_build.is_drop() {
+                if payload_storage_arc.borrow().is_cold() {
+                    // If payload storage is expected to be on-disk, we need to clear cache
+                    // to avoid cache pollution
+                    payload_storage_arc.borrow().clear_cache()?;
+                }
+
+                // Clear cache for payload index to avoid cache pollution
+                payload_index_arc.borrow().clear_cache_if_on_disk()?;
+
+                // The id tracker is loaded into RAM but its on-disk files are written
+                // during the build; drop their page cache to avoid cache pollution.
+                id_tracker_arc.borrow().clear_cache_if_on_disk()?;
             }
 
-            // Clear cache for payload index to avoid cache pollution
-            payload_index_arc.borrow().clear_cache_if_on_disk()?;
-
-            // The id tracker is loaded into RAM but its on-disk files are written
-            // during the build; drop their page cache to avoid cache pollution.
-            id_tracker_arc.borrow().clear_cache_if_on_disk()?;
-
             // We're done with CPU-intensive tasks, release CPU permit
-            debug_assert_eq!(
-                Arc::strong_count(&permit),
-                1,
-                "Must release CPU permit Arc everywhere",
-            );
             drop(permit);
 
             // Finalize the newly created segment by saving config and version
@@ -859,7 +905,7 @@ impl SegmentBuilder {
 
         // Move fully constructed segment into collection directory and load back to RAM
         let destination_path = segments_path.join(segment_uuid.to_string());
-        fs::rename(temp_dir.keep(), &destination_path)
+        common::fs::rename_while_held(&temp_dir.keep(), &destination_path)
             .describe("Moving segment data after optimization")?;
 
         load_segment(
@@ -922,6 +968,11 @@ impl SegmentBuilder {
                     max_threads,
                     stopped,
                 )?;
+                debug_assert!(
+                    vector_info.vector_storage.total_vector_count() == 0
+                        || quantized_vectors.builds_from_codes(0)
+                            == quantization_config.builds_from_codes(),
+                );
 
                 quantized_vectors_map.insert(vector_name.to_owned(), quantized_vectors);
 
@@ -933,11 +984,69 @@ impl SegmentBuilder {
 
     /// Populate cache of all vector storages, so it will be faster to build index
     pub fn populate_vector_storages(&self) -> OperationResult<()> {
-        for vector_data in self.vector_data.values() {
-            vector_data.vector_storage.populate()?;
+        for (vector_name, vector_data) in &self.vector_data {
+            if self.index_build_reads_only_quantized(vector_name) {
+                log::debug!(
+                    "Not populating cold vector storage {vector_name}: the index is built from its quantized vectors",
+                );
+                continue;
+            }
+            let storage = &vector_data.vector_storage;
+            if populate_fits_in_memory(&self.segment_config, vector_name, &[storage]) {
+                storage.populate()?;
+            }
         }
         Ok(())
     }
+
+    /// Whether the HNSW build of `vector_name` never reads its original vectors.
+    fn index_build_reads_only_quantized(&self, vector_name: &VectorNameBuf) -> bool {
+        let Some(config) = self.segment_config.vector_data.get(vector_name) else {
+            return false;
+        };
+        let is_cold = match config.storage_type.memory() {
+            Some(Memory::Cold) => true,
+            Some(Memory::Cached | Memory::Pinned) | None => false,
+        };
+        if !is_cold || config.multivector_config.is_some() {
+            return false;
+        }
+        let hnsw_config = match &config.index {
+            Indexes::Hnsw(hnsw_config) => hnsw_config,
+            Indexes::Plain {} => return false,
+        };
+        if hnsw_config.inline_storage.unwrap_or(false) {
+            return false;
+        }
+        config
+            .quantization_config
+            .as_ref()
+            .is_some_and(QuantizationConfig::builds_from_codes)
+    }
+}
+
+/// 🤖 Whether `storages` of `vector_name` stay in the page cache once populated. Larger ones are
+/// 🤖 evicted while they are populated, which only costs IO.
+fn populate_fits_in_memory(
+    segment_config: &SegmentConfig,
+    vector_name: &VectorNameBuf,
+    storages: &[&VectorStorageEnum],
+) -> bool {
+    // 🤖 sparse storages don't know their size
+    if !segment_config.vector_data.contains_key(vector_name) {
+        return true;
+    }
+    let bytes: usize = storages
+        .iter()
+        .map(|storage| storage.size_of_available_vectors_in_bytes())
+        .sum();
+    let fits = bytes as u64 <= total_memory_bytes() / 2;
+    if !fits {
+        log::debug!(
+            "Not populating {bytes} bytes of vector storage {vector_name}: more than half of the memory",
+        );
+    }
+    fits
 }
 
 fn uuid_hash<I>(hash: &mut u64, ids: I)

@@ -13,11 +13,13 @@ use common::typelevel::True;
 use common::types::PointOffsetType;
 use common::universal_io::{UioResult, UniversalReadFs, read_json_via};
 use fs_err as fs;
+use pairwise::{Aux, Bits, Combine, MatrixOperands};
 use serde::{Deserialize, Serialize};
 use strum::EnumIter;
 
 use crate::encoded_storage::validate_storage_vector_size;
 use crate::encoded_vectors::{calibration_vectors, validate_vector_parameters};
+use crate::symmetric_vectors::{DuplicateKey, SymmetricVectors};
 use crate::vector_stats::{VectorElementStats, VectorStats};
 use crate::{
     DistanceType, EncodedStorage, EncodedStorageBuilder, EncodedStorageWrite, EncodedVectors,
@@ -97,15 +99,21 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         EncodedBinVector { encoded_vector }
     }
 
-    fn encode_one_bit_vector(vector: &[f32], encoded_vector: &mut [TBitsStoreType]) {
+    /// ORs `bit` into bit `index` of `encoded_vector`, without branching on it: the bits of a
+    /// vector are close to random, so a branch would be mispredicted on about every other one.
+    /// A `false` bit never clears a set one, so the buffer must start zeroed. The 1.5-bit
+    /// encoding relies on the OR to merge two values into one shared bit.
+    #[inline(always)]
+    fn set_bit(encoded_vector: &mut [TBitsStoreType], index: usize, bit: bool) {
         let bits_count = u8::BITS as usize * std::mem::size_of::<TBitsStoreType>();
-        let one = TBitsStoreType::one();
+        encoded_vector[index / bits_count] |= TBitsStoreType::from(bit) << (index % bits_count);
+    }
+
+    fn encode_one_bit_vector(vector: &[f32], encoded_vector: &mut [TBitsStoreType]) {
         for (i, &v) in vector.iter().enumerate() {
             // flag is true if the value is positive
             // It's expected that the vector value is in range [-1; 1]
-            if v > 0.0 {
-                encoded_vector[i / bits_count] |= one << (i % bits_count);
-            }
+            Self::set_bit(encoded_vector, i, v > 0.0);
         }
     }
 
@@ -114,19 +122,12 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         encoded_vector: &mut [TBitsStoreType],
         vector_stats: &Option<VectorStats>,
     ) {
-        let bits_count = u8::BITS as usize * std::mem::size_of::<TBitsStoreType>();
-        let one = TBitsStoreType::one();
         for i in 0..vector.len() {
             let value = vector[i];
             let stats = vector_stats.as_ref().map(|stats| &stats.elements_stats[i]);
             let (b1, b2) = Self::encode_two_bits_value(value, stats);
-            if b1 {
-                encoded_vector[i / bits_count] |= one << (i % bits_count);
-            }
-            if b2 {
-                let j = vector.len() + i;
-                encoded_vector[j / bits_count] |= one << (j % bits_count);
-            }
+            Self::set_bit(encoded_vector, i, b1);
+            Self::set_bit(encoded_vector, vector.len() + i, b2);
         }
     }
 
@@ -147,19 +148,12 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         // Example 2:
         // `Value1` has `[0,0]` 2bits encoding, value `Value2` has `[1,0]` 2bits encoding.
         // The resulting 1.5bit encoding will be `[value1[0], value2[0], value1[1] | value2[1]] = [0, 1, 0]`.
-        let bits_count = u8::BITS as usize * std::mem::size_of::<TBitsStoreType>();
-        let one = TBitsStoreType::one();
         for i in 0..vector.len() {
             let value = vector[i];
             let stats = vector_stats.as_ref().map(|stats| &stats.elements_stats[i]);
             let (b1, b2) = Self::encode_two_bits_value(value, stats);
-            if b1 {
-                encoded_vector[i / bits_count] |= one << (i % bits_count);
-            }
-            if b2 {
-                let j = vector.len() + i / 2;
-                encoded_vector[j / bits_count] |= one << (j % bits_count);
-            }
+            Self::set_bit(encoded_vector, i, b1);
+            Self::set_bit(encoded_vector, vector.len() + i / 2, b2);
         }
     }
 
@@ -176,11 +170,8 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         //
         // Scoring for 2bit quantization is the same as for 1bit quantization.
         let Some(element_stats) = element_stats else {
-            return if value > 0.0 {
-                (true, true)
-            } else {
-                (false, false)
-            };
+            let positive = value > 0.0;
+            return (positive, positive);
         };
         let VectorElementStats {
             min: _,
@@ -203,13 +194,13 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         // Define sigmas count which describes a zero range for 2bit encoding.
         const SIGMAS: f32 = 2.0 / 3.0;
 
-        if v_z <= -SIGMAS {
-            (false, false) // (-inf; -SIGMAS]
-        } else if v_z < SIGMAS {
-            (true, false) // (-SIGMAS; SIGMAS)
-        } else {
-            (true, true) // [SIGMAS; +inf)
-        }
+        // Compared without branching, as the bits are close to random:
+        // (false, false) - (-inf; -SIGMAS]
+        // (true, false)  - (-SIGMAS; SIGMAS)
+        // (true, true)   - [SIGMAS; +inf)
+        // A NaN z-score falls into the top range, as it always did.
+        let nan = v_z.is_nan();
+        (v_z > -SIGMAS || nan, v_z >= SIGMAS || nan)
     }
 }
 
@@ -251,6 +242,15 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
 /// This idea was taken from http://arxiv.org/pdf/2405.12497, see Figure 2.
 pub struct EncodedScalarVector<TBitsStoreType: BitsStoreType> {
     pub encoded_vector: Vec<TBitsStoreType>,
+}
+
+/// Encoder parameters of binary quantization: with the vector parameters, everything needed
+/// to score its codes. See [`EncodedVectorsBin::from_parameters`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinaryParameters {
+    pub encoding: Encoding,
+    pub query_encoding: QueryEncoding,
+    pub vector_stats: Option<VectorStats>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -301,6 +301,7 @@ pub trait BitsStoreType:
     + std::ops::Shr<usize, Output = Self>
     + std::ops::BitAnd<Output = Self>
     + num_traits::identities::One
+    + From<bool>
     + num_traits::cast::FromPrimitive
     + num_traits::cast::ToPrimitive
     + bytemuck::Pod
@@ -717,6 +718,61 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage>
         Ok(result)
     }
 
+    /// The encoder parameters, to rebuild this storage elsewhere with
+    /// [`Self::from_parameters`] from its codes.
+    pub fn parameters(&self) -> BinaryParameters {
+        let Metadata {
+            vector_parameters: _,
+            encoding,
+            query_encoding,
+            vector_stats,
+        } = &self.metadata;
+        BinaryParameters {
+            encoding: *encoding,
+            query_encoding: *query_encoding,
+            vector_stats: vector_stats.clone(),
+        }
+    }
+
+    /// A storage of the codes in `encoded_vectors`, encoded with `parameters`. Not persisted:
+    /// it has no metadata file.
+    pub fn from_parameters(
+        encoded_vectors: TStorage,
+        vector_parameters: VectorParameters,
+        parameters: BinaryParameters,
+    ) -> std::io::Result<Self> {
+        let BinaryParameters {
+            encoding,
+            query_encoding,
+            vector_stats,
+        } = parameters;
+        if let Some(stats) = &vector_stats
+            && stats.elements_stats.len() != vector_parameters.dim
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "binary quantization: {} element stats for dim {}",
+                    stats.elements_stats.len(),
+                    vector_parameters.dim,
+                ),
+            ));
+        }
+        let result = Self {
+            metadata: Metadata {
+                vector_parameters,
+                encoding,
+                query_encoding,
+                vector_stats,
+            },
+            metadata_path: None,
+            encoded_vectors,
+            bits_store_type: PhantomData,
+        };
+        validate_storage_vector_size(&result.encoded_vectors, result.get_quantized_vector_size())?;
+        Ok(result)
+    }
+
     fn get_quantized_vector_size(&self) -> usize {
         get_quantized_vector_size_from_params::<TBitsStoreType>(
             self.metadata.vector_parameters.dim,
@@ -818,23 +874,6 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage>
         query: &[TBitsStoreType],
         query_bits_count: usize,
     ) -> f32 {
-        // Dot product in a range [-1; 1] is approximated by NXOR in a range [0; 1]
-        // L1 distance in range [-1; 1] (alpha=2) is approximated by alpha*XOR in a range [0; 1]
-        // L2 distance in range [-1; 1] (alpha=2) is approximated by alpha*sqrt(XOR) in a range [0; 1]
-        // For example:
-
-        // |  A   |  B   | Dot product | L1 | L2 |
-        // | -0.5 | -0.5 |  0.25       | 0  | 0  |
-        // | -0.5 |  0.5 | -0.25       | 1  | 1  |
-        // |  0.5 | -0.5 | -0.25       | 1  | 1  |
-        // |  0.5 |  0.5 |  0.25       | 0  | 0  |
-
-        // | A | B | NXOR | XOR
-        // | 0 | 0 | 1    | 0
-        // | 0 | 1 | 0    | 1
-        // | 1 | 0 | 0    | 1
-        // | 1 | 1 | 1    | 0
-
         let xor_product = if query_bits_count == 1 {
             TBitsStoreType::xor_popcnt(vector, query) as f32
         } else {
@@ -842,20 +881,7 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage>
             (xor_product as f32) / (((1 << query_bits_count) - 1) as f32)
         };
 
-        let dim = self.metadata.vector_parameters.dim as f32;
-        let zeros_count = dim - xor_product;
-
-        match (
-            self.metadata.vector_parameters.distance_type,
-            self.metadata.vector_parameters.invert,
-        ) {
-            // So if `invert` is true we return XOR, otherwise we return (dim - XOR)
-            (DistanceType::Dot | DistanceType::Cosine, true) => xor_product - zeros_count,
-            (DistanceType::Dot | DistanceType::Cosine, false) => zeros_count - xor_product,
-            // This also results in exact ordering as L1 and L2 but reversed.
-            (DistanceType::L1 | DistanceType::L2, true) => zeros_count - xor_product,
-            (DistanceType::L1 | DistanceType::L2, false) => xor_product - zeros_count,
-        }
+        xor_metric(&self.metadata.vector_parameters, xor_product)
     }
 
     pub fn get_quantized_vector(&self, i: PointOffsetType) -> Cow<'_, [u8]> {
@@ -875,15 +901,48 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage>
     }
 }
 
+/// Each stored bit as 1 if set and -1 if not, over the bits a vector stores. Two such vectors of
+/// `n` bits have the dot product `n - 2 · differing bits` and the squared distance
+/// `4 · differing bits`.
+impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage> SymmetricVectors
+    for EncodedVectorsBin<TBitsStoreType, TStorage>
+{
+    fn symmetric_dim(&self) -> usize {
+        stored_bits(self.metadata.vector_parameters.dim, self.metadata.encoding)
+    }
+
+    fn symmetric_vector<'a>(&'a self, code: &'a [u8]) -> impl Iterator<Item = f32> + 'a {
+        let word_bits = u8::BITS as usize * size_of::<TBitsStoreType>();
+        let one = TBitsStoreType::one();
+        // Bit `i` is bit `i % word_bits` of word `i / word_bits`, as the encoders set it
+        code.chunks_exact(size_of::<TBitsStoreType>())
+            .flat_map(move |word| {
+                let word: TBitsStoreType = bytemuck::pod_read_unaligned(word);
+                (0..word_bits).map(move |bit| (word >> bit) & one)
+            })
+            .take(self.symmetric_dim())
+            .map(|bit| if bit.to_u8() == Some(1) { 1.0 } else { -1.0 })
+    }
+
+    fn duplicate_key<'c>(&self, code: &'c [u8]) -> DuplicateKey<'c> {
+        DuplicateKey::Bytes(code)
+    }
+}
+
+/// Bits a vector of `dim` dimensions stores in `encoding`, without the padding of its last word.
+fn stored_bits(dim: usize, encoding: Encoding) -> usize {
+    match encoding {
+        Encoding::OneBit => dim,
+        Encoding::TwoBits => dim * 2,
+        Encoding::OneAndHalfBits => (dim * 3).div_ceil(2), // ceil(dim * 1.5)
+    }
+}
+
 pub fn get_quantized_vector_size_from_params<TBitsStoreType: BitsStoreType>(
     dim: usize,
     encoding: Encoding,
 ) -> usize {
-    let extended_dim = match encoding {
-        Encoding::OneBit => dim,
-        Encoding::TwoBits => dim * 2,
-        Encoding::OneAndHalfBits => (dim * 3).div_ceil(2), // ceil(dim * 1.5)
-    };
+    let extended_dim = stored_bits(dim, encoding);
     TBitsStoreType::get_storage_size(extended_dim.max(1)) * std::mem::size_of::<TBitsStoreType>()
 }
 
@@ -901,7 +960,14 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage> EncodedVectors
     }
 
     fn encode_query(&self, query: &[f32]) -> EncodedQueryBQ<TBitsStoreType> {
-        debug_assert!(query.len() == self.metadata.vector_parameters.dim);
+        // Scoring reads the encoded query as far as a stored vector reaches, so the query must
+        // have the dimension the vectors were encoded with. Check once per query rather than on
+        // every score.
+        assert_eq!(
+            query.len(),
+            self.metadata.vector_parameters.dim,
+            "query dimension does not match the binary quantized vectors",
+        );
         Self::encode_query_vector(
             query,
             &self.metadata.vector_stats,
@@ -1162,4 +1228,261 @@ unsafe fn impl_xor_popcnt_avx512_uint128(
     let high64 = _mm_extract_epi64(sum128, 1);
 
     (low64 + high64) as u32
+}
+
+/// The score of two vectors from the number of their differing bits: the last step of
+/// [`EncodedVectorsBin::calculate_metric`], and of [`BinaryCombine`].
+#[inline(always)]
+fn xor_metric(params: &VectorParameters, xor_product: f32) -> f32 {
+    // Dot product in a range [-1; 1] is approximated by NXOR in a range [0; 1]
+    // L1 distance in range [-1; 1] (alpha=2) is approximated by alpha*XOR in a range [0; 1]
+    // L2 distance in range [-1; 1] (alpha=2) is approximated by alpha*sqrt(XOR) in a range [0; 1]
+    // For example:
+
+    // |  A   |  B   | Dot product | L1 | L2 |
+    // | -0.5 | -0.5 |  0.25       | 0  | 0  |
+    // | -0.5 |  0.5 | -0.25       | 1  | 1  |
+    // |  0.5 | -0.5 | -0.25       | 1  | 1  |
+    // |  0.5 |  0.5 |  0.25       | 0  | 0  |
+
+    // | A | B | NXOR | XOR
+    // | 0 | 0 | 1    | 0
+    // | 0 | 1 | 0    | 1
+    // | 1 | 0 | 0    | 1
+    // | 1 | 1 | 1    | 0
+
+    let dim = params.dim as f32;
+    let zeros_count = dim - xor_product;
+
+    let xor_first = match params.distance_type {
+        // So if `invert` is true we return XOR, otherwise we return (dim - XOR)
+        DistanceType::Dot | DistanceType::Cosine => params.invert,
+        // This also results in exact ordering as L1 and L2 but reversed.
+        DistanceType::L1 | DistanceType::L2 => !params.invert,
+    };
+    // One subtraction with the operands swapped, rather than one per case: the matrix kernels
+    // then branch once per block of pairs instead of blending both results per pair
+    if xor_first {
+        xor_product - zeros_count
+    } else {
+        zeros_count - xor_product
+    }
+}
+
+/// Binary quantized vectors as matrix operands: the stored bits, with no `aux`, combined by
+/// [`BinaryCombine`].
+///
+/// Covers every encoding: `score_internal` counts the differing bits over the whole stored
+/// vector, whether it holds one, one and a half, or two bits per dimension.
+pub struct BinaryOperands<'a, TBitsStoreType: BitsStoreType, TStorage: EncodedStorage> {
+    vectors: &'a EncodedVectorsBin<TBitsStoreType, TStorage>,
+    depth: usize,
+}
+
+/// Combines the number of differing bits as `score_internal` does, through the same
+/// `xor_metric`.
+#[derive(Clone, Copy)]
+pub struct BinaryCombine(VectorParameters);
+
+impl Combine for BinaryCombine {
+    #[inline(always)]
+    fn score(self, dot: f32, _: &Aux, _: &Aux) -> f32 {
+        xor_metric(&self.0, dot)
+    }
+}
+
+impl<'a, TBitsStoreType: BitsStoreType, TStorage: EncodedStorage>
+    BinaryOperands<'a, TBitsStoreType, TStorage>
+{
+    pub fn new(vectors: &'a EncodedVectorsBin<TBitsStoreType, TStorage>) -> Self {
+        Self {
+            vectors,
+            depth: get_quantized_vector_size_from_params::<TBitsStoreType>(
+                vectors.metadata.vector_parameters.dim,
+                vectors.metadata.encoding,
+            ),
+        }
+    }
+}
+
+impl<TBitsStoreType, TStorage> MatrixOperands for BinaryOperands<'_, TBitsStoreType, TStorage>
+where
+    TBitsStoreType: BitsStoreType + Sync,
+    TStorage: EncodedStorage + Sync,
+{
+    type Elem = Bits;
+    type Combine = BinaryCombine;
+    type Error = std::io::Error;
+
+    /// Bytes per vector.
+    fn depth(&self) -> usize {
+        self.depth
+    }
+
+    fn combine(&self) -> BinaryCombine {
+        BinaryCombine(self.vectors.metadata.vector_parameters)
+    }
+
+    fn param(&self) {}
+
+    fn decode_batch(
+        &self,
+        ids: &[PointOffsetType],
+        out: &mut [Bits],
+        _aux: &mut [Aux],
+    ) -> std::io::Result<()> {
+        let depth = self.depth;
+        self.vectors.encoded_vectors.for_each_batch(ids, |i, data| {
+            for (o, &byte) in out[i * depth..(i + 1) * depth]
+                .iter_mut()
+                .zip(&data[..depth])
+            {
+                *o = Bits(byte);
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
+    use strum::IntoEnumIterator as _;
+
+    use super::*;
+
+    /// The encoding as it was written before it went branch-free, bit by bit.
+    fn reference_bits(
+        vector: &[f32],
+        stats: &Option<VectorStats>,
+        encoding: Encoding,
+    ) -> Vec<bool> {
+        let two_bits = |i: usize| -> (bool, bool) {
+            let value = vector[i];
+            let Some(element) = stats.as_ref().map(|stats| &stats.elements_stats[i]) else {
+                return if value > 0.0 {
+                    (true, true)
+                } else {
+                    (false, false)
+                };
+            };
+            if element.stddev < f32::EPSILON {
+                return (value > 0.0, false);
+            }
+            let v_z = (value - element.mean) / element.stddev;
+            const SIGMAS: f32 = 2.0 / 3.0;
+            if v_z <= -SIGMAS {
+                (false, false)
+            } else if v_z < SIGMAS {
+                (true, false)
+            } else {
+                (true, true)
+            }
+        };
+        let len = vector.len();
+        match encoding {
+            Encoding::OneBit => vector.iter().map(|&v| v > 0.0).collect(),
+            Encoding::TwoBits => {
+                let mut bits = vec![false; 2 * len];
+                for i in 0..len {
+                    let (b1, b2) = two_bits(i);
+                    bits[i] |= b1;
+                    bits[len + i] |= b2;
+                }
+                bits
+            }
+            Encoding::OneAndHalfBits => {
+                let mut bits = vec![false; len + len.div_ceil(2)];
+                for i in 0..len {
+                    let (b1, b2) = two_bits(i);
+                    bits[i] |= b1;
+                    bits[len + i / 2] |= b2;
+                }
+                bits
+            }
+        }
+    }
+
+    fn check_matches_reference<T: BitsStoreType>() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let bits_count = u8::BITS as usize * size_of::<T>();
+        // Values on the boundaries: zeros, NaN, infinities and exactly ±SIGMAS z-scores.
+        let special = [
+            0.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.0 / 3.0,
+            -2.0 / 3.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+        ];
+        for dim in [1, 2, 3, 7, 8, 9, 127, 128, 129, 300] {
+            let stats_options = [
+                None,
+                Some(VectorStats {
+                    elements_stats: (0..dim)
+                        .map(|i| VectorElementStats {
+                            min: -1.0,
+                            max: 1.0,
+                            // Unit z-scores on even dims, a zero stddev on every fifth.
+                            mean: if i % 2 == 0 {
+                                0.0
+                            } else {
+                                rng.random_range(-0.5..0.5)
+                            },
+                            stddev: match i {
+                                _ if i % 5 == 0 => 0.0,
+                                _ if i % 2 == 0 => 1.0,
+                                _ => rng.random_range(0.01..1.0),
+                            },
+                        })
+                        .collect(),
+                }),
+            ];
+            for stats in &stats_options {
+                for _ in 0..20 {
+                    let vector: Vec<f32> = (0..dim)
+                        .map(|_| match rng.random_range(0..4) {
+                            0 => special[rng.random_range(0..special.len())],
+                            _ => rng.random_range(-1.5..1.5),
+                        })
+                        .collect();
+                    for encoding in Encoding::iter() {
+                        let encoded = EncodedBinVector::<T>::encode(&vector, stats, encoding);
+                        let expected = reference_bits(&vector, stats, encoding);
+                        let one = T::one();
+                        let zero = T::default();
+                        for (index, &bit) in expected.iter().enumerate() {
+                            let word = encoded.encoded_vector[index / bits_count];
+                            let actual = (word >> (index % bits_count)) & one;
+                            assert_eq!(
+                                bytemuck::bytes_of(&actual) != bytemuck::bytes_of(&zero),
+                                bit,
+                                "dim {dim}, {encoding:?}, bit {index}, stats {}",
+                                stats.is_some(),
+                            );
+                        }
+                        // No bit set past the encoded ones.
+                        for index in expected.len()..encoded.encoded_vector.len() * bits_count {
+                            let word = encoded.encoded_vector[index / bits_count];
+                            let actual = (word >> (index % bits_count)) & one;
+                            assert_eq!(bytemuck::bytes_of(&actual), bytemuck::bytes_of(&zero));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_encode_matches_reference_u8() {
+        check_matches_reference::<u8>();
+    }
+
+    #[test]
+    fn test_encode_matches_reference_u128() {
+        check_matches_reference::<u128>();
+    }
 }

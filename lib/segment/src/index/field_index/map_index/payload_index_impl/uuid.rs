@@ -3,8 +3,6 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use blobstore::Blob;
-use common::ambient;
-use common::reason::reason;
 use common::types::PointOffsetType;
 use indexmap::IndexSet;
 use uuid::Uuid;
@@ -22,6 +20,7 @@ use crate::index::field_index::{
     PrimaryCondition,
 };
 use crate::index::query_estimator::combine_should_estimations;
+use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{
     AnyVariants, FieldCondition, Match, MatchAny, MatchExcept, MatchValue, PayloadKeyType,
     UuidIntType, ValueVariants,
@@ -55,6 +54,14 @@ impl PayloadFieldIndexRead for MapIndex<UuidIntType> {
         condition: &'a FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
         filter_impl(self, condition)
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        Ok(push_filtered(self.filter(condition)?, sink))
     }
 
     fn estimate_cardinality(
@@ -96,6 +103,14 @@ where
         filter_impl(self, condition)
     }
 
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        Ok(push_filtered(self.filter(condition)?, sink))
+    }
+
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
@@ -133,7 +148,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let Ok(uuid) = Uuid::from_str(uuid_string) else {
                     return Ok(None);
                 };
-                Some(Box::new(index.get_iterator(&uuid.as_u128())))
+                Some(index.get_iterator(&uuid.as_u128())?)
             }
             ValueVariants::Integer(_) => None,
             ValueVariants::Bool(_) => None,
@@ -167,16 +182,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 else {
                     return Ok(None);
                 };
-                let mut points = IndexSet::new();
-                index.for_each_value(|key| {
-                    if !excluded_uuids.contains(key) {
-                        index.get_iterator(key).for_each(|p| {
-                            points.insert(p);
-                        });
-                    }
-                    Ok(())
-                })?;
-                Some(Box::new(points.into_iter()))
+                Some(index.except_set(&excluded_uuids)?)
             }
             AnyVariants::Integers(_) => None,
         },
@@ -196,10 +202,9 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let Some(uuid) = Uuid::from_str(uuid_string).ok() else {
                     return Ok(None);
                 };
-                let mut estimation = index.match_cardinality(&uuid.as_u128());
+                let mut estimation = index.match_cardinality(&uuid.as_u128())?;
                 estimation
-                    .primary_clauses
-                    .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                    .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
                 Some(estimation)
             }
             ValueVariants::Integer(_) => None,
@@ -216,10 +221,10 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                let estimations = uuids
-                    .into_iter()
-                    .map(|uuid| index.match_cardinality(&uuid))
-                    .collect::<Vec<_>>();
+                let mut estimations = Vec::with_capacity(uuids.len());
+                index.count_for_values_batch(uuids.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
@@ -252,7 +257,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                Some(index.except_cardinality(excluded_uuids.iter()))
+                Some(index.except_cardinality(&excluded_uuids)?)
             }
             AnyVariants::Integers(_) => None,
         },
@@ -267,11 +272,7 @@ fn for_each_payload_block_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
     f: &mut dyn FnMut(PayloadBlockCondition) -> OperationResult<()>,
 ) -> OperationResult<()> {
     index.for_each_value(|value| {
-        let count = ambient::unmeasured(
-            reason("payload_blocks only used in HNSW building, which is unmeasured."),
-            || index.get_count_for_value(value),
-        )
-        .unwrap_or(0);
+        let count = index.get_count_for_value(value)?.unwrap_or(0);
         if count >= threshold {
             f(PayloadBlockCondition {
                 condition: FieldCondition::new_match(

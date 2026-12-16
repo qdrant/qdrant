@@ -3,6 +3,7 @@ use std::ops::Deref;
 use ahash::AHashSet;
 use common::types::PointOffsetType;
 
+use crate::index::query_optimization::resolved_points::ResolvedPoints;
 use crate::types::{Condition, FieldCondition, PointIdType, VectorNameBuf};
 
 pub mod bool_index;
@@ -22,6 +23,7 @@ pub mod null_index;
 pub mod numeric_index;
 mod numeric_point;
 mod on_disk_point_to_values;
+mod primary_clause;
 pub mod schema_transition;
 mod stat_tools;
 #[cfg(test)]
@@ -30,6 +32,7 @@ mod utils;
 
 pub use facet_index::FacetIndex;
 pub use field_index_base::*;
+pub use primary_clause::PrimaryClause;
 
 use crate::utils::maybe_arc::MaybeArc;
 
@@ -47,6 +50,8 @@ pub enum PrimaryCondition {
     Condition(Box<FieldCondition>),
     Ids(ResolvedHasId),
     HasVector(VectorNameBuf),
+    /// A filter already resolved to the points of this segment
+    Points(ResolvedPoints),
 }
 
 impl From<FieldCondition> for PrimaryCondition {
@@ -64,7 +69,7 @@ pub struct PayloadBlockCondition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardinalityEstimation {
     /// Conditions that could be used to make a primary point selection.
-    pub primary_clauses: Vec<PrimaryCondition>,
+    pub primary_clauses: Vec<PrimaryClause>,
     /// Minimal possible matched points in best case for a query
     pub min: usize,
     /// Expected number of matched points for a query, assuming even random distribution if stored data
@@ -113,10 +118,17 @@ impl CardinalityEstimation {
         }
     }
 
-    /// Push a primary clause to the estimation
-    pub fn with_primary_clause(mut self, clause: PrimaryCondition) -> Self {
-        self.primary_clauses.push(clause);
+    /// Push `condition` as a primary clause of this estimation, which is the estimation of
+    /// `condition` alone: the clause selects `exp` points.
+    pub fn with_primary_clause(mut self, condition: PrimaryCondition) -> Self {
+        self.push_primary_clause(condition);
         self
+    }
+
+    /// See [`Self::with_primary_clause`].
+    pub fn push_primary_clause(&mut self, condition: PrimaryCondition) {
+        let exp = self.exp;
+        self.primary_clauses.push(PrimaryClause { condition, exp });
     }
 
     #[cfg(test)]
@@ -126,9 +138,11 @@ impl CardinalityEstimation {
 
     /// Checks that the given condition is a primary condition of the estimation.
     pub fn is_primary(&self, condition: &Condition) -> bool {
-        self.primary_clauses
-            .iter()
-            .any(|primary_condition| match primary_condition {
+        self.primary_clauses.iter().any(
+            |PrimaryClause {
+                 condition: primary_condition,
+                 exp: _,
+             }| match primary_condition {
                 PrimaryCondition::Condition(primary_field_condition) => match condition {
                     Condition::Field(field_condition) => {
                         primary_field_condition.as_ref() == field_condition
@@ -140,7 +154,8 @@ impl CardinalityEstimation {
                     | Condition::Slice(_)
                     | Condition::Nested(_)
                     | Condition::Filter(_)
-                    | Condition::CustomIdChecker(_) => false,
+                    | Condition::CustomIdChecker(_)
+                    | Condition::ResolvedPoints(_) => false,
                 },
                 PrimaryCondition::Ids(ids) => match condition {
                     Condition::HasId(has_id) => ids.point_ids.deref() == has_id.has_id.deref(),
@@ -151,7 +166,8 @@ impl CardinalityEstimation {
                     | Condition::Slice(_)
                     | Condition::Nested(_)
                     | Condition::Filter(_)
-                    | Condition::CustomIdChecker(_) => false,
+                    | Condition::CustomIdChecker(_)
+                    | Condition::ResolvedPoints(_) => false,
                 },
                 PrimaryCondition::HasVector(has_vector) => match condition {
                     Condition::HasVector(vector_condition) => {
@@ -164,9 +180,23 @@ impl CardinalityEstimation {
                     | Condition::Slice(_)
                     | Condition::Nested(_)
                     | Condition::Filter(_)
+                    | Condition::CustomIdChecker(_)
+                    | Condition::ResolvedPoints(_) => false,
+                },
+                PrimaryCondition::Points(points) => match condition {
+                    Condition::ResolvedPoints(resolved) => points == resolved,
+                    Condition::Field(_)
+                    | Condition::IsEmpty(_)
+                    | Condition::IsNull(_)
+                    | Condition::HasId(_)
+                    | Condition::HasVector(_)
+                    | Condition::Slice(_)
+                    | Condition::Nested(_)
+                    | Condition::Filter(_)
                     | Condition::CustomIdChecker(_) => false,
                 },
-            })
+            },
+        )
     }
 
     /// Expected number of filter evaluations if we were to scan every point.

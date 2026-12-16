@@ -25,21 +25,25 @@ const HEADER_LEN: usize = 8;
 /// The length of a CRC value.
 const CRC_LEN: usize = 4;
 
-pub struct Entry {
-    view: MmapViewSync,
+/// An entry read from a segment.
+///
+/// Borrows the segment, so the segment cannot be mutated (truncated or appended to) while the
+/// entry is alive.
+pub struct Entry<'a> {
+    data: &'a [u8],
 }
 
-impl Deref for Entry {
+impl Deref for Entry<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        unsafe { self.view.as_slice() }
+        self.data
     }
 }
 
-impl fmt::Debug for Entry {
+impl fmt::Debug for Entry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let Self { view } = self;
-        f.debug_struct("Entry").field("len", &view.len()).finish()
+        let Self { data } = self;
+        f.debug_struct("Entry").field("len", &data.len()).finish()
     }
 }
 
@@ -316,15 +320,11 @@ impl Segment {
 
     /// Returns the segment entry at the specified index, or `None` if no such
     /// entry exists.
-    pub fn entry(&self, index: usize) -> Option<Entry> {
-        self.index.get(index).map(|&(offset, len)| {
-            let mut view = unsafe { self.mmap.clone() };
-            // restrict only fails on bounds errors, but an invariant of
-            // Segment is that the index always holds valid offset and
-            // length bounds.
-            view.restrict(offset, len)
-                .expect("illegal segment offset or length");
-            Entry { view }
+    pub fn entry(&self, index: usize) -> Option<Entry<'_>> {
+        self.index.get(index).map(|&(offset, len)| Entry {
+            // An invariant of Segment is that the index always holds valid offset and length
+            // bounds.
+            data: &self.as_slice()[offset..offset + len],
         })
     }
 
@@ -889,6 +889,38 @@ mod test {
         for (index, entry) in entries.iter().enumerate() {
             assert_eq!(*entry, &*segment.entry(index).unwrap());
         }
+    }
+
+    /// A torn last entry is dropped on open; earlier entries survive and appends resume.
+    #[test]
+    fn test_open_drops_torn_last_entry() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let (mut segment, dir) = create_segment(4096);
+        for entry in [b"0", b"1", b"2"] {
+            segment.append(&entry.as_slice()).unwrap();
+        }
+        segment.flush().unwrap();
+        let path = segment.path().to_path_buf();
+        drop(segment);
+
+        // Damage the data of the last entry, keeping its stored CRC
+        let last_data = HEADER_LEN + entry_size_disk(1) * 2 + HEADER_LEN;
+        let mut file = fs_err::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(last_data as u64)).unwrap();
+        file.write_all(b"X").unwrap();
+        drop(file);
+
+        let mut segment = load_segment(&dir);
+        assert_eq!(segment.len(), 2);
+        assert_eq!(&*segment.entry(0).unwrap(), b"0");
+        assert_eq!(&*segment.entry(1).unwrap(), b"1");
+
+        assert_eq!(segment.append(&b"3".as_slice()), Some(2));
+        segment.flush().unwrap();
+        let segment = load_segment(&dir);
+        assert_eq!(segment.len(), 3);
+        assert_eq!(&*segment.entry(2).unwrap(), b"3");
     }
 
     #[test]

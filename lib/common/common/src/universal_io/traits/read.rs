@@ -1,3 +1,4 @@
+use std::alloc::Allocator;
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -128,6 +129,61 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
         };
 
         self.read(range, Sequential)
+    }
+
+    /// Read the whole file into a sink, so the caller chooses the memory the bytes land in.
+    /// `init` gets the file length and builds the sink; `write` gets `(offset, bytes)` chunks
+    /// at absolute file offsets, each byte exactly once.
+    /// Override it alongside [`Self::read_whole`]: the default starts with `len()` too.
+    fn read_whole_into<Sink, I, W>(&self, init: I, mut write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        // Pipelined 1 MiB chunks: in-flight memory is bounded by the pipeline depth.
+        const CHUNK_BYTES: u64 = 1024 * 1024;
+
+        let len = self.len::<u8>()?;
+        let mut sink = init(len)?;
+        let chunks = (0..len.div_ceil(CHUNK_BYTES)).map(|i| {
+            let start = i * CHUNK_BYTES;
+            ReadBytesItem {
+                user_data: start,
+                range: start..len.min(start + CHUNK_BYTES),
+                align: 1,
+            }
+        });
+        for chunk in self.read_bytes_iter(chunks, Sequential)? {
+            let (offset, bytes) = chunk?;
+            write(&mut sink, offset, &bytes)?;
+        }
+        Ok(sink)
+    }
+
+    /// [`Self::read_whole_into`] a [`Vec`] in `alloc`.
+    fn read_whole_in<T: Item, A: Allocator + Send + 'static>(
+        &self,
+        alloc: A,
+    ) -> UioResult<Vec<T, A>> {
+        self.read_whole_into(
+            move |len| {
+                if !len.is_multiple_of(size_of::<T>() as u64) {
+                    return Err(UniversalIoError::BytemuckCast(
+                        bytemuck::PodCastError::OutputSliceWouldHaveSlop,
+                    ));
+                }
+                let items = (len / size_of::<T>() as u64) as usize;
+                let mut vec = Vec::with_capacity_in(items, alloc);
+                vec.resize(items, T::zeroed());
+                Ok(vec)
+            },
+            |vec, offset, chunk| {
+                let bytes: &mut [u8] = bytemuck::cast_slice_mut(vec);
+                bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            },
+        )
     }
 
     fn read_batch<P, T, U, E>(

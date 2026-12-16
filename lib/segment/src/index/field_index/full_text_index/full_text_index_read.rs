@@ -15,6 +15,7 @@ use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, ValueIndexer};
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{FieldCondition, PayloadKeyType};
 
@@ -70,19 +71,23 @@ pub fn fill_text_statistics<T: FullTextIndexRead>(
     // nonzero length wherever lengths are recorded.
     let mut documents = Vec::new();
     let mut total_tokens = Some(0);
+    // Points without a recorded length, checked after the batch so a failed
+    // read can be returned.
+    let mut unknown_len = Vec::new();
     index.doc_len_batch(corpus, |at, doc_len| match doc_len {
         Some(0) => {}
         Some(doc_len) => {
             documents.push(corpus[at]);
             total_tokens = total_tokens.map(|total| total + u64::from(doc_len));
         }
-        None => {
-            if !index.values_is_empty(corpus[at]) {
-                documents.push(corpus[at]);
-                total_tokens = None;
-            }
-        }
+        None => unknown_len.push(corpus[at]),
     })?;
+    for point_id in unknown_len {
+        if !index.values_is_empty(point_id)? {
+            documents.push(point_id);
+            total_tokens = None;
+        }
+    }
 
     // No corpus point here holds a token, so none holds a query term either.
     if documents.is_empty() {
@@ -156,7 +161,7 @@ pub fn score_bm25<T: FullTextIndexRead>(
     terms: &[String],
     context: &TextQueryContext<'_>,
     params: Bm25Params,
-    accept: &Bm25Accept<'_>,
+    accept: &Bm25Accept<'_, '_>,
     limit: usize,
     is_stopped: &AtomicBool,
 ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -182,6 +187,7 @@ pub fn score_bm25<T: FullTextIndexRead>(
     }
 
     let query = Bm25Query::new(resolved, params, context.avg_doc_len())?;
+    check_process_stopped(is_stopped)?;
     index.score_bm25(&query, accept, limit, is_stopped)
 }
 
@@ -233,8 +239,8 @@ pub trait FullTextIndexRead {
     /// `N` for BM25: the documents holding a token. An immutable index counts
     /// its build, deleted documents included, until the segment is rebuilt.
     fn document_count(&self) -> usize;
-    fn values_count(&self, point_id: PointOffsetType) -> usize;
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool;
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool>;
 
     /// Number of tokens indexed for each of `point_ids`, repetitions included:
     /// `|d|` in BM25. `f(index, doc_len)` once per entry, with `index` into
@@ -261,6 +267,11 @@ pub trait FullTextIndexRead {
     /// [`Self::posting_len`] counts them.
     fn total_tokens(&self) -> Option<u64>;
 
+    /// Bytes of the tokens indexed per document: each vocabulary token's length times
+    /// [`Self::posting_len`], so a token repeated in a document counts once and deleted
+    /// documents count as `posting_len` counts them.
+    fn token_bytes(&self) -> OperationResult<u64>;
+
     /// The `limit` best documents for `query` by BM25, highest first, among
     /// those `accept` allows. `query` carries corpus-wide `IDF` and `avgdl`
     /// and this segment's token ids; see [`score_bm25`] for how it is built.
@@ -269,7 +280,7 @@ pub trait FullTextIndexRead {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>>;
@@ -293,6 +304,14 @@ pub trait FullTextIndexRead {
         &'a self,
         query: ParsedQuery,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>>;
+
+    /// Push the points matching `query` into `sink`: those of [`Self::filter_query`], in
+    /// any order and possibly repeated.
+    fn filter_query_into(
+        &self,
+        query: ParsedQuery,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()>;
 
     fn estimate_query_cardinality(
         &self,

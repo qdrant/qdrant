@@ -101,6 +101,7 @@
 mod backend;
 mod cli;
 mod parse;
+mod phases;
 mod report;
 mod request;
 
@@ -111,7 +112,7 @@ use clap::Parser as _;
 use common::ambient::{self, AmbientContext, trace};
 use common::reason::Reason;
 use common::universal_io::DiskCache;
-use edge::{EdgeConfig, ReadOnlyEdgeShard};
+use edge::{EdgeConfig, EdgeScope, ReadOnlyEdgeShard, ReadOnlyEdgeShardPools, ReadOnlyOpenOptions};
 use io_bridge_object_store::{AsyncRead, BlobFile, ObjectStoreSource};
 use io_bridge_uio_grpc::UioGrpcSource;
 use object_store::aws::AmazonS3;
@@ -119,7 +120,8 @@ use object_store::gcp::GoogleCloudStorage;
 
 use crate::backend::{build_aws_config, build_cached_fs, build_gcs_config, build_uio_config};
 use crate::cli::{Backend, Cli, ConnectionArgs, ReloadTrigger};
-use crate::report::{print_diff, print_io_stats};
+use crate::phases::PhaseLog;
+use crate::report::print_diff;
 use crate::request::PreparedRequest;
 
 /// Open the read-only shard over backend `A` and dispatch the requested command.
@@ -135,7 +137,10 @@ where
     // Segment data — and the segment manifest used for discovery — are read through a disk cache:
     // fetched from object storage once, then served from the local mirror directory afterwards.
     let cached_fs = build_cached_fs::<A>(remote_config, prefix, cache_dir)?;
-    let stats = cached_fs.remote_fs().stats();
+    let mut phases = PhaseLog::new(
+        cached_fs.remote_fs().stats(),
+        cli.connection.stats_json.clone(),
+    );
     log::info!("caching segment reads under {}", cache_dir.display());
 
     // Build the request before the open: the shard is opened for exactly this request, so the
@@ -160,29 +165,32 @@ where
 
     log::info!("Load profile: {load_profile:?}");
 
-    let before_open = stats.snapshot();
+    let options = ReadOnlyOpenOptions {
+        config,
+        load_profile,
+        pools: ReadOnlyEdgeShardPools::default(),
+        waterline: None,
+    };
+
+    let before_open = phases.start();
     let shard = trace::span!("open")
         .enter(|| {
-            ReadOnlyEdgeShard::<DiskCache<BlobFile<A>>>::open(
-                cached_fs,
-                prefix,
-                config,
-                load_profile,
-            )
+            let scope = current_scope();
+            ReadOnlyEdgeShard::<DiskCache<BlobFile<A>>>::open(cached_fs, prefix, options, &scope)
         })
         .context("failed to open read-only edge shard over object storage");
-    print_io_stats("open", &stats.snapshot().delta_since(&before_open));
+    phases.finish("open", before_open)?;
     let shard = shard?;
     log::info!("opened shard with {} segment(s)", shard.segments_count());
 
-    let before_prepare = stats.snapshot();
+    let before_prepare = phases.start();
     let result = trace::span!("prepare").enter(|| request.fill_random_vector(&shard));
-    print_io_stats("prepare", &stats.snapshot().delta_since(&before_prepare));
+    phases.finish("prepare", before_prepare)?;
     result?;
 
-    let before_query = stats.snapshot();
-    let result = trace::span!("query").enter(|| request.run(&shard));
-    print_io_stats("query", &stats.snapshot().delta_since(&before_query));
+    let before_query = phases.start();
+    let result = trace::span!("query").enter(|| request.run(&shard.with(&current_scope())));
+    phases.finish("query", before_query)?;
     let (rows, next_offset) = result?;
     request.print_full(&rows, next_offset.as_ref())?;
 
@@ -201,9 +209,9 @@ where
             return Ok(());
         }
 
-        let before_reload = stats.snapshot();
-        let result = trace::span!("reload").enter(|| shard.live_reload());
-        print_io_stats("reload", &stats.snapshot().delta_since(&before_reload));
+        let before_reload = phases.start();
+        let result = trace::span!("reload").enter(|| shard.with(&current_scope()).live_reload());
+        phases.finish("reload", before_reload)?;
         if let Err(err) = result {
             // The shard keeps serving its previous state; retry on the next trigger.
             log::error!("live_reload failed (will retry on next reload): {err}");
@@ -214,9 +222,9 @@ where
             shard.segments_count(),
         );
 
-        let before_query = stats.snapshot();
-        let result = trace::span!("query").enter(|| request.run(&shard));
-        print_io_stats("query", &stats.snapshot().delta_since(&before_query));
+        let before_query = phases.start();
+        let result = trace::span!("query").enter(|| request.run(&shard.with(&current_scope())));
+        phases.finish("query", before_query)?;
         let (rows, _) = result?;
         println!("--- live_reload #{iteration}: diff vs previous results ---");
         print_diff(&previous, &rows)?;
@@ -270,11 +278,26 @@ fn main() -> Result<()> {
 
     let sink = trace::Sink::file(trace_path.clone())?;
     sink.start()?;
+    // Search and IO worker threads carry no ambient context; without a global sink their events are dropped.
+    if trace::install(sink.clone()).is_err() {
+        log::warn!("a global trace sink is already installed; worker-thread events go there");
+    }
     let cpu_sampler = trace::CpuSampler::start()?;
     let result = AmbientContext::root("shard_query", None, Some(sink.clone())).measure(run_backend);
     sink.send(cpu_sampler.finish());
     sink.stop();
     result
+}
+
+/// An [`EdgeScope`] running in the current ambient context, so that shard IO
+/// lands under the current trace span with `--uio-trace`. A plain
+/// [`EdgeScope::new`] would start its own untraced root and hide every request
+/// from the trace.
+fn current_scope() -> EdgeScope {
+    ambient::current()
+        .context()
+        .cloned()
+        .map_or_else(EdgeScope::new, EdgeScope::from_context)
 }
 
 /// Default local mirror directory. The mirror is keyed by `--prefix`-relative

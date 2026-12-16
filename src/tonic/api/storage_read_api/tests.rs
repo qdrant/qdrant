@@ -21,10 +21,11 @@ use storage::rbac::auth::Auth;
 use storage::rbac::{
     Access, AuthType, CollectionAccess, CollectionAccessList, CollectionAccessMode,
 };
-use storage::types::{PerformanceConfig, StorageConfig};
+use storage::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 use tempfile::TempDir;
 use tonic::Code;
 
+use super::limits::{MAX_READ_BATCH_RANGES, MAX_READ_BYTES_PER_REQUEST};
 use super::*;
 
 #[cfg(unix)]
@@ -66,6 +67,7 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
             async_scorer: None,
             io_uring: None,
             load_concurrency: LoadConcurrencyConfig::default(),
+            temp_segment_absorb_max_points: None,
         },
         hnsw_index: HnswConfig::default(),
         hnsw_global_config: HnswGlobalConfig::default(),
@@ -79,6 +81,10 @@ fn test_storage_config(storage_path: &Path) -> StorageConfig {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        limits: LimitsConfig {
+            max_shard_number: None,
+            max_named_vectors: None,
+        },
         quotas: Default::default(),
     }
 }
@@ -541,6 +547,150 @@ async fn read_batch_returns_each_requested_slice() {
 }
 
 #[tokio::test]
+async fn read_bytes_rejects_length_over_limit() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    write_shard_file(&shard_dir, "limit/data.bin", b"tiny");
+
+    let err = service
+        .read_bytes(Request::new(ReadBytesRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: "limit/data.bin".to_string(),
+            byte_offset: 0,
+            length: MAX_READ_BYTES_PER_REQUEST + 1,
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    drop_service(service, storage_dir).await;
+}
+
+#[tokio::test]
+async fn read_whole_rejects_file_over_limit() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    let path = write_shard_file(&shard_dir, "limit/large.bin", b"");
+    // Sparse file, so the test doesn't write the whole limit to disk
+    fs_err::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(MAX_READ_BYTES_PER_REQUEST + 1)
+        .unwrap();
+
+    let err = service
+        .read_whole(Request::new(ReadWholeRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: "limit/large.bin".to_string(),
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert!(
+        err.message().contains("ReadBytesStream"),
+        "unexpected error message: {}",
+        err.message(),
+    );
+
+    drop_service(service, storage_dir).await;
+}
+
+#[tokio::test]
+async fn read_batch_returns_slices_in_request_order() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    write_shard_file(&shard_dir, "batch/data.bin", b"0123456789");
+
+    let response = service
+        .read_batch(Request::new(ReadBatchRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: "batch/data.bin".to_string(),
+            ranges: vec![
+                ReadBatchRange {
+                    byte_offset: 7,
+                    length: 3,
+                },
+                ReadBatchRange {
+                    byte_offset: 0,
+                    length: 2,
+                },
+                ReadBatchRange {
+                    byte_offset: 2,
+                    length: 1,
+                },
+            ],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(
+        response.data,
+        vec![b"789".to_vec(), b"01".to_vec(), b"2".to_vec()]
+    );
+
+    drop_service(service, storage_dir).await;
+}
+
+async fn read_batch_error(ranges: &[(u64, u64)]) -> Status {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    write_shard_file(&shard_dir, "batch/data.bin", b"0123456789");
+
+    let err = service
+        .read_batch(Request::new(ReadBatchRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: "batch/data.bin".to_string(),
+            ranges: ranges
+                .iter()
+                .map(|&(byte_offset, length)| ReadBatchRange {
+                    byte_offset,
+                    length,
+                })
+                .collect(),
+        }))
+        .await
+        .unwrap_err();
+
+    drop_service(service, storage_dir).await;
+    err
+}
+
+#[tokio::test]
+async fn read_batch_rejects_duplicate_ranges() {
+    let err = read_batch_error(&[(0, 4), (6, 2), (0, 4)]).await;
+    assert_eq!(err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn read_batch_rejects_overlapping_ranges() {
+    let err = read_batch_error(&[(0, 4), (3, 2)]).await;
+    assert_eq!(err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn read_batch_rejects_too_many_ranges() {
+    let ranges = (0..=MAX_READ_BATCH_RANGES as u64)
+        .map(|byte_offset| (byte_offset, 0))
+        .collect::<Vec<_>>();
+    let err = read_batch_error(&ranges).await;
+    assert_eq!(err.code(), Code::ResourceExhausted);
+}
+
+#[tokio::test]
+async fn read_batch_rejects_too_many_bytes() {
+    let err = read_batch_error(&[
+        (0, MAX_READ_BYTES_PER_REQUEST),
+        (MAX_READ_BYTES_PER_REQUEST, 1),
+    ])
+    .await;
+    assert_eq!(err.code(), Code::ResourceExhausted);
+}
+
+#[tokio::test]
 async fn access_denied_for_wrong_collection() {
     let (service, storage_dir, shard_dir) = create_service_async().await;
     write_shard_file(&shard_dir, "secret.bin", b"data");
@@ -680,6 +830,120 @@ async fn shard_id_scopes_file_access_to_that_shard() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
+
+    drop_service(service, storage_dir).await;
+}
+
+/// Errors name the file relative to the storage directory, never by its absolute path.
+fn assert_names_storage_relative_path(err: &Status, path: &str, storage_dir: &Path) {
+    let message = err.message();
+    let expected = format!("{COLLECTIONS_DIR}/{TEST_COLLECTION_NAME}/{TEST_SHARD_ID}/{path}");
+    assert!(message.contains(&expected), "{message}");
+    for server_path in [
+        storage_dir.to_path_buf(),
+        fs_err::canonicalize(storage_dir).unwrap(),
+    ] {
+        let server_path = server_path.to_str().unwrap();
+        assert!(!message.contains(server_path), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn missing_file_errors_do_not_disclose_server_path() {
+    let (service, storage_dir, _shard_dir) = create_service_async().await;
+    let path = "missing/file.bin";
+
+    let errors = [
+        service
+            .file_length(Request::new(FileLengthRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_bytes(Request::new(ReadBytesRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+                byte_offset: 0,
+                length: 1,
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_whole(Request::new(ReadWholeRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_batch(Request::new(ReadBatchRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+                ranges: vec![ReadBatchRange {
+                    byte_offset: 0,
+                    length: 1,
+                }],
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .read_bytes_stream(Request::new(ReadBytesStreamRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                path: path.to_string(),
+                byte_offset: 0,
+                length: 1,
+            }))
+            .await
+            .err()
+            .unwrap(),
+        service
+            .list_files(Request::new(ListFilesRequest {
+                collection_name: TEST_COLLECTION_NAME.to_string(),
+                shard_id: TEST_SHARD_ID,
+                prefix_path: path.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+    ];
+
+    for err in &errors {
+        assert_eq!(err.code(), Code::NotFound, "{}", err.message());
+        assert_names_storage_relative_path(err, path, storage_dir.path());
+    }
+
+    drop_service(service, storage_dir).await;
+}
+
+#[tokio::test]
+async fn io_errors_do_not_disclose_server_path() {
+    let (service, storage_dir, shard_dir) = create_service_async().await;
+    // Reading a directory as a file fails with an I/O error
+    write_shard_file(&shard_dir, "segments/data.bin", b"data");
+    let path = "segments";
+
+    let err = service
+        .read_whole(Request::new(ReadWholeRequest {
+            collection_name: TEST_COLLECTION_NAME.to_string(),
+            shard_id: TEST_SHARD_ID,
+            path: path.to_string(),
+        }))
+        .await
+        .unwrap_err();
+
+    // Windows refuses to open a directory as a file with access denied
+    #[cfg(windows)]
+    let expected_code = Code::PermissionDenied;
+    #[cfg(not(windows))]
+    let expected_code = Code::Internal;
+    assert_eq!(err.code(), expected_code, "{}", err.message());
+    assert_names_storage_relative_path(&err, path, storage_dir.path());
 
     drop_service(service, storage_dir).await;
 }

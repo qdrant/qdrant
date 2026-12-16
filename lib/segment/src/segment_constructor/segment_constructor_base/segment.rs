@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use common::ambient;
 use common::defaults::log_load_timing;
 use common::fs::{safe_delete_with_suffix, sync_parent_dir};
+use common::reason::reason;
 use common::storage_version::StorageVersion;
 use common::types::PointOffsetType;
 use common::universal_io::MmapFs;
@@ -12,7 +14,6 @@ use log::info;
 use uuid::Uuid;
 
 use super::create_segment::create_segment;
-use super::legacy_state::{load_segment_state_v3, load_segment_state_v5};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::struct_payload_index::IndexLoadMode;
 use crate::segment::{Segment, SegmentVersion};
@@ -94,7 +95,7 @@ pub fn normalize_segment_dir(path: &Path) -> OperationResult<Option<(PathBuf, Uu
                 "Segment name is not a valid UUID: {}. Renaming to {segment_uuid}",
                 path.display(),
             );
-            fs::rename(path, &new_path)?;
+            common::fs::rename_while_held(path, &new_path)?;
             sync_parent_dir(&new_path)?;
             Ok(Some((new_path, segment_uuid)))
         }
@@ -118,6 +119,7 @@ pub fn load_segment(
     stopped: &AtomicBool,
     ignore_missing_version: bool,
 ) -> OperationResult<Segment> {
+    let _scope = ambient::unmeasured_guard(reason("Internal operation"));
     let total_started = Instant::now();
 
     let stored_version = SegmentVersion::load_universal(&MmapFs, path)?;
@@ -127,8 +129,6 @@ pub fn load_segment(
             let app_version = SegmentVersion::current();
 
             if stored_version != app_version {
-                info!("Migrating segment {stored_version} -> {app_version}");
-
                 if stored_version > app_version {
                     return Err(OperationError::service_error(format!(
                         "Data version {stored_version} is newer than application version {app_version}. \
@@ -136,20 +136,15 @@ pub fn load_segment(
                     )));
                 }
 
-                if stored_version.major == 0 && stored_version.minor < 3 {
+                // Segments before 0.6.0 were written by Qdrant v1.1 and older, and are no longer
+                // migrated
+                if stored_version.major == 0 && stored_version.minor < 6 {
                     return Err(OperationError::service_error(format!(
                         "Segment version({stored_version}) is not compatible with current version({app_version})"
                     )));
                 }
 
-                if stored_version.major == 0 && stored_version.minor == 3 {
-                    let segment_state = load_segment_state_v3(path)?;
-                    Segment::save_state(&segment_state, path)?;
-                } else if stored_version.major == 0 && stored_version.minor <= 5 {
-                    let segment_state = load_segment_state_v5(path)?;
-                    Segment::save_state(&segment_state, path)?;
-                }
-
+                info!("Migrating segment {stored_version} -> {app_version}");
                 SegmentVersion::save(path)?
             }
         }

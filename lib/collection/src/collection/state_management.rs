@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 
 use ahash::AHashMap;
 use common::ambient::AmbientFutureExt;
@@ -10,6 +11,7 @@ use crate::collection::Collection;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::collection_state::{ShardInfo, State};
 use crate::config::{CollectionConfigInternal, CollectionParams};
+use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::resharding::ReshardState;
@@ -50,18 +52,63 @@ impl Collection {
 
         // Apply config first — this updates the collection-level vector definitions
         let new_config = config.clone();
+
+        // A higher shard_number is persisted in `apply_shard_info`, once the new shards exist
+        let target_shard_number = config.params.shard_number;
+        let mut config = config;
+        config.params.shard_number = old_collection_config.shard_number.min(target_shard_number);
+
         self.apply_config(config).await?;
         self.apply_shard_transfers(transfers, this_peer_id, abort_transfer)
             .await?;
+        self.mark_receivers_of_missed_abort(resharding.as_ref(), &shards)
+            .await?;
         self.apply_reshard_state(resharding).await?;
-        self.apply_shard_info(shards, shards_key_mapping).await?;
+        self.apply_shard_info(shards, shards_key_mapping, target_shard_number)
+            .await?;
         self.apply_payload_index_schema(payload_index_schema)
             .await?;
         // Reconcile named vectors at the segment level to match the new config.
         // This ensures segments have the correct vector storages after a Raft snapshot.
         self.apply_vector_name_schema(old_collection_config, &new_config)
             .await?;
+        // The snapshot may have ended transfers or a resharding that blocked a marked shard
+        self.trigger_marker_cleanup();
         Ok(())
+    }
+
+    /// Mark receivers of a scale-down that consensus aborted while this peer was behind
+    ///
+    /// The regular abort marks them, but a Raft snapshot skips it.
+    async fn mark_receivers_of_missed_abort(
+        &self,
+        new_resharding: Option<&ReshardState>,
+        new_shards: &AHashMap<ShardId, ShardInfo>,
+    ) -> CollectionResult<()> {
+        let shard_holder = self.shards_holder.read().await;
+        let Some(old) = shard_holder.resharding_state() else {
+            return Ok(());
+        };
+        // A scale-down restarted with the same uuid restarts at an earlier stage or with another
+        // key, its abort still left copies
+        if old.direction != ReshardingDirection::Down
+            || new_resharding.is_some_and(|new| new.continues(&old))
+        {
+            return Ok(());
+        }
+        // The leaving shard is gone if the scale-down finished
+        if !new_shards.contains_key(&old.shard_id) {
+            return Ok(());
+        }
+
+        log::info!(
+            "Marking shards of collection {} for cleanup, consensus aborted resharding {} while this peer was behind",
+            self.id,
+            old.uuid,
+        );
+        shard_holder
+            .mark_receivers(old.shard_key.as_ref(), old.shard_id)
+            .await
     }
 
     async fn apply_shard_transfers(
@@ -147,20 +194,33 @@ impl Collection {
         Ok(())
     }
 
-    async fn apply_config(&self, new_config: CollectionConfigInternal) -> CollectionResult<()> {
+    async fn apply_config(&self, mut new_config: CollectionConfigInternal) -> CollectionResult<()> {
         let recreate_optimizers;
 
         {
             let mut config = self.collection_config.write().await;
 
-            if config.uuid != new_config.uuid {
-                return Err(CollectionError::service_error(format!(
-                    "collection {} UUID mismatch: \
-                     UUID of existing collection is different from UUID of collection in Raft snapshot: \
-                     existing collection UUID: {:?}, Raft snapshot collection UUID: {:?}",
-                    self.id, config.uuid, new_config.uuid,
-                )));
-            }
+            // A missing UUID on either side belongs to a collection created outside of consensus,
+            // so take whichever UUID is known
+            let is_uuid_assigned = match (config.uuid, new_config.uuid) {
+                (Some(existing), Some(snapshot)) => {
+                    if existing != snapshot {
+                        return Err(CollectionError::service_error(format!(
+                            "collection {} UUID mismatch: \
+                             UUID of existing collection is different from UUID of collection in Raft snapshot: \
+                             existing collection UUID: {existing}, Raft snapshot collection UUID: {snapshot}",
+                            self.id,
+                        )));
+                    }
+                    false
+                }
+                (Some(existing), None) => {
+                    new_config.uuid = Some(existing);
+                    false
+                }
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
 
             if let Err(err) = config.params.check_compatible(&new_config.params) {
                 // Stop consensus with a service error, if new config is incompatible with current one.
@@ -196,7 +256,8 @@ impl Collection {
             let is_wal_config_updated = wal_config != &config.wal_config;
             let is_strict_mode_config_updated = strict_mode_config != &config.strict_mode_config;
 
-            let is_config_updated = is_core_config_updated
+            let is_config_updated = is_uuid_assigned
+                || is_core_config_updated
                 || is_wal_config_updated
                 || is_strict_mode_config_updated
                 || is_metadata_updated;
@@ -213,13 +274,15 @@ impl Collection {
                 );
             }
 
+            // Save before updating config in memory. If saving fails, the in-memory config
+            // must stay unchanged, so retrying the same state applies and saves it again,
+            // instead of seeing no changes.
+            new_config.save(&self.path)?;
             *config = new_config;
 
             // We need to recreate optimizers, if "core" config was updated
             recreate_optimizers = is_core_config_updated;
         }
-
-        self.collection_config.read().await.save(&self.path)?;
 
         self.print_warnings().await;
 
@@ -237,6 +300,7 @@ impl Collection {
         &self,
         shards: AHashMap<ShardId, ShardInfo>,
         shards_key_mapping: ShardKeyMapping,
+        shard_number: NonZeroU32,
     ) -> CollectionResult<()> {
         let mut extra_shards: AHashMap<ShardId, ShardReplicaSet> = AHashMap::new();
 
@@ -270,6 +334,15 @@ impl Collection {
                     extra_shards.insert(shard_id, replica_set);
                 }
             }
+        }
+
+        // Persist shard_number before registering new shards, so no shard takes writes
+        // while config.json does not list it
+        if let Err(err) = self.set_shard_number(shard_number).await {
+            for replica_set in extra_shards.into_values() {
+                replica_set.stop_gracefully().await;
+            }
+            return Err(err);
         }
 
         // On the second step, we register missing shards and remove extra shards

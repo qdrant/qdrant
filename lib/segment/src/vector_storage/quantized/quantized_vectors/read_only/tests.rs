@@ -142,8 +142,10 @@ fn read_only_matches_read_write(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -202,8 +204,10 @@ fn score_point_reports_a_failed_read(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         storage.is_cold(),
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -253,8 +257,10 @@ fn cold_override_demotes_pinned_to_mmap(#[case] config: QuantizationConfig) {
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
+        storage.total_vector_count(),
         Some(Populate::No),
     )
     .unwrap()
@@ -337,8 +343,10 @@ fn read_only_matches_read_write_multivector(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -397,10 +405,12 @@ fn multivector_score_point_reports_a_failed_read(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         // Cold, so the scalar storage is mapped rather than loaded into RAM:
         // a read past offsets held in RAM is an index panic, not a failed read.
         true,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -485,6 +495,7 @@ fn preopen_then_open_through_cached_fs(
     #[case] config: QuantizationConfig,
     #[case] storage_type: QuantizedVectorsStorageType,
 ) {
+    let _scope = ambient::test_guard();
     let dir = tempfile::Builder::new().prefix("src").tempdir().unwrap();
     let quant_dir = tempfile::Builder::new().prefix("quant").tempdir().unwrap();
     let mut rng = StdRng::seed_from_u64(SEED);
@@ -509,8 +520,10 @@ fn preopen_then_open_through_cached_fs(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -570,8 +583,10 @@ fn preopen_then_open_multivector_through_cached_fs(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()
@@ -628,6 +643,7 @@ fn live_reload_chunked_preserves_scores() {
 /// the prefetch pool (parked mmap handles keep reading deleted files on unix).
 #[test]
 fn live_preload_then_reload_chunked_preserves_scores() {
+    let _scope = ambient::test_guard();
     reload_chunked_preserves_scores(true);
 }
 
@@ -658,8 +674,10 @@ fn reload_chunked_preserves_scores(preload: bool) {
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
+        storage.total_vector_count(),
         None,
     )
     .unwrap()

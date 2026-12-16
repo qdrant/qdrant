@@ -34,8 +34,12 @@ impl UniversalReadFs for MmapFs {
         Ok(MmapFs)
     }
 
-    fn list_files(&self, prefix_path: &Path) -> UioResult<Vec<ListedFile>> {
-        local_file_ops::local_list_files(prefix_path)
+    fn list_files(&self, dir: &Path) -> UioResult<Vec<ListedFile>> {
+        local_file_ops::local_list_files(dir)
+    }
+
+    fn prefix_list_files(&self, prefix_path: &Path) -> UioResult<Vec<ListedFile>> {
+        local_file_ops::local_prefix_list_files(prefix_path)
     }
 
     fn exists(&self, path: &Path) -> UioResult<bool> {
@@ -94,6 +98,12 @@ pub struct MmapFile {
     /// The whole mapping was faulted into RAM.
     /// Lets `will_need` skip its per-batch `thread_faulted` syscall.
     resident: AtomicBool,
+    /// The file lives on a RAM-backed filesystem (tmpfs, ramfs), see [`is_on_ram_fs`].
+    ///
+    /// Its page cache is its only storage, so there is nothing to read ahead or populate.
+    /// Populating would only cost time and, on tmpfs, allocate zero-filled pages for the
+    /// file's holes, which then stay in the file and use memory.
+    on_ram_fs: bool,
     #[cfg_attr(target_os = "linux", expect(dead_code))]
     advice: AdviceSetting,
 
@@ -114,6 +124,41 @@ pub struct MmapFile {
     ptr: SendSyncPtr,
     /// Points to [`Self::mmap_seq`] (if present) or fallbacks to [`Self::mmap`].
     ptr_seq: SendSyncPtr,
+
+    /// Identity of the file [`Self::mmap`] maps. The path may later name a different file (the
+    /// writer deleted and recreated it), which [`UniversalRead::live_reload`] must not mistake for
+    /// growth of the mapped one.
+    file_id: FileId,
+}
+
+/// Identity of a file on disk, telling it apart from a different file that later took its path.
+///
+/// Device and inode number on Unix. Elsewhere every file compares equal, so nothing is detected
+/// there: Windows does not let a mapped file be deleted to begin with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileId {
+    fn of(metadata: &fs::Metadata) -> Self {
+        cfg_select! {
+            unix => {
+                use std::os::unix::fs::MetadataExt as _;
+                Self {
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                }
+            }
+            _ => {
+                let _ = metadata;
+                Self {}
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,24 +176,22 @@ impl MmapFile {
             advice,
         } = options;
 
-        let populate = match populate {
-            Populate::Auto => Self::populate_auto(),
-            Populate::Partial(_) | // mmap does not support partial populate
-            Populate::No => false,
+        let (populate, populate_range) = match populate {
+            Populate::Auto => (Self::populate_auto(), None),
+            Populate::No => (false, None),
+            // Sub-range is populated asynchronously with `MADV_WILLNEED` (see below)
+            Populate::Partial(range) => (false, Some(range)),
             Populate::PreferBackground | // mmap does not yet implement background populate
-            Populate::Blocking => true,
+            Populate::Blocking => (true, None),
         };
 
-        let mmap = open_mmap(path.as_ref(), writeable, populate, advice)?;
+        let (file, file_id) = open_file(path.as_ref(), writeable)?;
+        let on_ram_fs = is_on_ram_fs(&file);
+        let mmap = map_file(&file, writeable, populate && !on_ram_fs, advice)?;
         let ptr = SendSyncPtr(mmap.as_mut_ptr());
 
         let (mmap_seq, len, ptr_seq) = if need_sequential && *MULTI_MMAP_IS_SUPPORTED {
-            let mmap_seq = open_mmap(
-                path.as_ref(),
-                false,
-                false,
-                AdviceSetting::Advice(Advice::Sequential),
-            )?;
+            let mmap_seq = map_file_sequential(&file)?;
 
             let len = std::cmp::min(mmap.len(), mmap_seq.len());
             let ptr_seq = SendSyncPtr(mmap_seq.as_mut_ptr());
@@ -161,6 +204,7 @@ impl MmapFile {
             path: path.as_ref().into(),
             writeable,
             resident: AtomicBool::new(populate),
+            on_ram_fs,
             advice,
             append_file: Arc::new(OnceLock::new()),
             mmap: Arc::new(Mutex::new(mmap)),
@@ -168,7 +212,21 @@ impl MmapFile {
             len,
             ptr,
             ptr_seq,
+            file_id,
         };
+
+        // `MADV_WILLNEED` reads the range ahead in a few large I/Os, even under `MADV_RANDOM`
+        if let Some(range) = populate_range
+            && !on_ram_fs
+            && !crate::low_memory::low_memory_mode().skip_populate()
+        {
+            let bytes = mmap.as_bytes::<Random>();
+            let range = range.into_byte_range::<u8>();
+            let end = (range.end as usize).min(bytes.len());
+            if let Some(region) = bytes.get(range.start as usize..end) {
+                crate::mmap::advice::will_need_multiple_pages(region);
+            }
+        }
 
         Ok(mmap)
     }
@@ -185,10 +243,19 @@ impl UniversalRead for MmapFile {
 
     fn live_reload(&mut self) -> UioResult<()> {
         let old_len = self.len as u64;
-        let new_len = fs_err::File::open(self.path())
+        let metadata = fs_err::File::open(self.path())
             .map_err(|err| UniversalIoError::extract_not_found(err, self.path()))?
-            .metadata()?
-            .len();
+            .metadata()?;
+        // The length below is the new file's, while the mapping stays on the old one: growing the
+        // mapping to it would fault (SIGBUS) on reads past the old file's end, and serve the old
+        // file's contents before that. The caller has to open the new file instead.
+        if FileId::of(&metadata) != self.file_id {
+            return Err(UniversalIoError::Io(io::Error::other(format!(
+                "{} was replaced by a different file since it was mapped, it must be reopened",
+                self.path.display(),
+            ))));
+        }
+        let new_len = metadata.len();
         if new_len < old_len {
             return Err(UniversalIoError::Io(io::Error::new(
                 ErrorKind::UnexpectedEof,
@@ -250,7 +317,9 @@ impl UniversalRead for MmapFile {
     }
 
     fn populate(&self) -> UioResult<()> {
-        self.mmap.lock().populate();
+        if !self.on_ram_fs {
+            self.mmap.lock().populate();
+        }
         self.resident.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -260,7 +329,7 @@ impl UniversalRead for MmapFile {
     }
 
     fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
-        if self.resident.load(Ordering::Relaxed) {
+        if self.on_ram_fs || self.resident.load(Ordering::Relaxed) {
             // Already in RAM
             return;
         }
@@ -283,7 +352,7 @@ impl UniversalRead for MmapFile {
         // first leaves the page cache evictable — the mappings stay valid and refault
         // on access. Dirty pages are kept, not lost; flushing first evicts them too.
         //
-        // SAFETY: `open_mmap` only creates `MAP_SHARED` file-backed mappings
+        // SAFETY: `map_file` only creates `MAP_SHARED` file-backed mappings
         // (`map_raw`/`map_raw_read_only`), for which `MADV_DONTNEED` only drops
         // the page-table entries and never discards data.
         unsafe {
@@ -303,7 +372,7 @@ impl UniversalRead for MmapFile {
 
 impl UniversalWrite for MmapFile {
     fn write<T: bytemuck::Pod>(&mut self, byte_offset: ByteOffset, items: &[T]) -> UioResult<()> {
-        let mmap = self.as_bytes_mut();
+        let mmap = self.as_bytes_mut()?;
         write(mmap, byte_offset, items)?;
         Ok(())
     }
@@ -312,7 +381,7 @@ impl UniversalWrite for MmapFile {
         &mut self,
         offset_data: impl IntoIterator<Item = (ByteOffset, &'a [T])>,
     ) -> UioResult<()> {
-        let mmap = self.as_bytes_mut();
+        let mmap = self.as_bytes_mut()?;
 
         for (byte_offset, items) in offset_data {
             write(mmap, byte_offset, items)?;
@@ -429,16 +498,17 @@ impl MmapFile {
                 // documented on `MmapFile` they must `reopen()` before reading after
                 // any growth, so no live reference into the old location exists.
                 let remap_options = memmap2::RemapOptions::new().may_move(true);
-                unsafe {
-                    mmap.remap(new_len, remap_options)?;
-                    mmap_seq
-                        .as_mut()
-                        .map(|m| m.remap(new_len, remap_options))
-                        .transpose()?;
-                };
+                unsafe { mmap.remap(new_len, remap_options)? };
 
-                // Whether or not `remap` moved the memory region let's update the pointers
+                // `remap` may have moved the primary mapping. Update its pointer before
+                // remapping the sequential one, so a failure there can't leave it dangling.
                 let ptr = SendSyncPtr(mmap.as_mut_ptr());
+                self.ptr = ptr;
+
+                if let Some(mmap_seq) = mmap_seq.as_mut() {
+                    unsafe { mmap_seq.remap(new_len, remap_options)? };
+                }
+
                 let ptr_seq = mmap_seq
                     .as_ref()
                     .map(|m| SendSyncPtr(m.as_mut_ptr()))
@@ -450,27 +520,35 @@ impl MmapFile {
             // otherwise, let's open again
             _ => {
                 let _ = new_len; // suppress unused variable lint.
-                *mmap = open_mmap(self.path.as_ref(), self.writeable, populate, self.advice)?;
+                // Map both before replacing either: on error the handle stays untouched,
+                // instead of `ptr`/`ptr_seq` pointing into a dropped mapping.
+                let (file, file_id) = open_file(self.path(), self.writeable)?;
+                let new_mmap = map_file(
+                    &file,
+                    self.writeable,
+                    populate && !self.on_ram_fs,
+                    self.advice,
+                )?;
+                let new_mmap_seq = mmap_seq
+                    .as_mut()
+                    .map(|mmap_seq| map_file_sequential(&file).map(|new| (mmap_seq, new)))
+                    .transpose()?;
+
+                *mmap = new_mmap;
+                self.file_id = file_id;
                 let resident = populate;
                 let ptr = SendSyncPtr(mmap.as_mut_ptr());
 
-                let ptr_seq;
-                let len;
-                if let Some(mmap_seq) = mmap_seq.as_mut() {
-                    let mmap_seq_ = open_mmap(
-                        self.path(),
-                        false,
-                        false,
-                        AdviceSetting::Advice(Advice::Sequential),
-                    )?;
-                    **mmap_seq = mmap_seq_;
-
-                    len = std::cmp::min(mmap.len(), mmap_seq.len());
-                    ptr_seq = SendSyncPtr(mmap_seq.as_mut_ptr());
-                } else {
-                    len = mmap.len();
-                    ptr_seq = ptr;
-                }
+                let (len, ptr_seq) = match new_mmap_seq {
+                    Some((mmap_seq, new_mmap_seq)) => {
+                        **mmap_seq = new_mmap_seq;
+                        (
+                            std::cmp::min(mmap.len(), mmap_seq.len()),
+                            SendSyncPtr(mmap_seq.as_mut_ptr()),
+                        )
+                    }
+                    None => (mmap.len(), ptr),
+                };
             }
         }
 
@@ -502,12 +580,7 @@ impl MmapFile {
     /// grow+write at the file's current end, so growth cannot leave a
     /// zero-filled window behind.
     fn append_fd(&self) -> UioResult<&fs_err::File> {
-        if !self.writeable {
-            return Err(UniversalIoError::Io(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "append requires a handle opened with writeable=true",
-            )));
-        }
+        self.require_writeable("append")?;
 
         if let Some(file) = self.append_file.get() {
             return Ok(file);
@@ -525,24 +598,78 @@ impl MmapFile {
     }
 }
 
-fn open_mmap(
-    path: &Path,
-    write: bool,
-    populate: bool,
-    advice: AdviceSetting,
-) -> UioResult<MmapRaw> {
+/// Opens `path` and returns the handle with the identity of the file it opened.
+///
+/// Every mapping of an [`MmapFile`] is made from this one handle, never by opening the path again:
+/// the writer may replace the file at `path` in between, and the mappings and the identity must
+/// all be of the same file.
+#[expect(clippy::disallowed_types)]
+fn open_file(path: &Path, write: bool) -> UioResult<(fs::File, FileId)> {
     // TODO: `fs_err` can cause panic when run on a single-threaded Tokio runtime
-    #[expect(clippy::disallowed_types)]
     let file = fs::OpenOptions::new()
         .read(true)
         .write(write)
         .open(path)
         .map_err(|err| UniversalIoError::extract_not_found(err, path))?;
 
+    // Same `std` handle as above, see the `fs_err` TODO
+    #[expect(clippy::disallowed_methods)]
+    let metadata = file.metadata()?;
+
+    Ok((file, FileId::of(&metadata)))
+}
+
+/// Whether `file` is on a RAM-backed filesystem: tmpfs or ramfs.
+///
+/// The page cache of such a file is its storage: its pages are never read from a device, so
+/// populating or reading them ahead gains nothing. On tmpfs, populating a hole even allocates
+/// a zero-filled page that stays in the file. `false` if unknown, or on other platforms.
+#[expect(clippy::disallowed_types)] // see the `fs_err` TODO in `open_file`
+fn is_on_ram_fs(file: &fs::File) -> bool {
+    cfg_select! {
+        target_os = "linux" => {
+            use nix::sys::statfs::{FsType, TMPFS_MAGIC, fstatfs};
+
+            /// `RAMFS_MAGIC` of `linux/magic.h`, which neither `nix` nor `libc` define.
+            const RAMFS_MAGIC: FsType = FsType(0x8584_58f6);
+
+            match fstatfs(file) {
+                Ok(stat) => {
+                    let fs_type = stat.filesystem_type();
+                    fs_type == TMPFS_MAGIC || fs_type == RAMFS_MAGIC
+                }
+                Err(_) => false,
+            }
+        }
+        _ => {
+            let _ = file;
+            false
+        }
+    }
+}
+
+/// The read-only [`Advice::Sequential`] mapping of a `need_sequential` file.
+#[expect(clippy::disallowed_types)] // see the `fs_err` TODO in `open_file`
+fn map_file_sequential(file: &fs::File) -> UioResult<MmapRaw> {
+    map_file(
+        file,
+        false,
+        false,
+        AdviceSetting::Advice(Advice::Sequential),
+    )
+}
+
+#[expect(clippy::disallowed_types)] // see the `fs_err` TODO in `open_file`
+fn map_file(
+    file: &fs::File,
+    write: bool,
+    populate: bool,
+    advice: AdviceSetting,
+) -> UioResult<MmapRaw> {
     let mmap = if write {
-        memmap2::MmapOptions::new().map_raw(&file)?
+        memmap2::MmapOptions::new().map_raw(file)?
     } else {
-        memmap2::MmapOptions::new().map_raw_read_only(&file)?
+        memmap2::MmapOptions::new().map_raw_read_only(file)?
     };
 
     if populate {
@@ -617,9 +744,22 @@ impl MmapFile {
         unsafe { slice::from_raw_parts(ptr.0, self.len) }
     }
 
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
+    fn as_bytes_mut(&mut self) -> UioResult<&mut [u8]> {
+        self.require_writeable("as_bytes_mut")?;
+
         // SAFETY: see `as_bytes`.
-        unsafe { slice::from_raw_parts_mut(self.ptr.0, self.len) }
+        unsafe { Ok(slice::from_raw_parts_mut(self.ptr.0, self.len)) }
+    }
+
+    fn require_writeable(&self, operation: &str) -> UioResult<()> {
+        if !self.writeable {
+            return Err(UniversalIoError::Io(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{operation} requires a handle opened with writeable=true"),
+            )));
+        }
+
+        Ok(())
     }
 }
 
@@ -683,7 +823,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     use super::*;
 
     /// `populate` marks the file resident until its RAM cache is cleared or it grows.
@@ -714,6 +854,92 @@ mod tests {
         io::Write::write_all(&mut file, &[1u8; 64 * 1024]).unwrap();
         mmap.live_reload().unwrap();
         assert!(!mmap.resident.load(Ordering::Relaxed));
+    }
+
+    /// On tmpfs, populating a file allocates its holes as zero-filled pages that stay in the
+    /// file. A file there is not populated, neither at open nor later, so its holes stay holes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn populate_skipped_on_tmpfs() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        const LEN: u64 = 4 * 1024 * 1024;
+
+        let shm = Path::new("/dev/shm");
+        let on_tmpfs = nix::sys::statfs::statfs(shm)
+            .is_ok_and(|stat| stat.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC);
+        if !on_tmpfs {
+            eprintln!("skipping: /dev/shm is not a tmpfs");
+            return;
+        }
+        let dir = tempfile::tempdir_in(shm).unwrap();
+        let path = dir.path().join("holes.dat");
+        fs_err::File::create(&path).unwrap().set_len(LEN).unwrap();
+        let allocated = || fs_err::metadata(&path).unwrap().blocks();
+
+        let options = OpenOptions {
+            writeable: false,
+            need_sequential: false,
+            populate: Populate::Blocking,
+            advice: AdviceSetting::Global,
+        };
+        let mmap = MmapFs.open(&path, options, ()).unwrap();
+        assert!(mmap.on_ram_fs);
+        assert_eq!(allocated(), 0, "populated at open");
+
+        mmap.populate().unwrap();
+        assert!(mmap.resident.load(Ordering::Relaxed));
+        assert_eq!(allocated(), 0, "populated by populate()");
+
+        // Reads of the holes still see zeros
+        let bytes = mmap.as_bytes::<Random>();
+        assert!(bytes.iter().step_by(4096).all(|&b| b == 0));
+    }
+
+    /// A file deleted and recreated at the same path is a different file, not a grown one:
+    /// growing the old mapping to the new length would fault past the old file's end. With
+    /// `need_sequential` the file is mapped twice, and both mappings must stay on the same file.
+    #[cfg(unix)]
+    #[test]
+    fn live_reload_rejects_a_replaced_file() {
+        use crate::generic_consts::Sequential;
+
+        for need_sequential in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("replaced.dat");
+            fs_err::write(&path, [1u8; 16]).unwrap();
+
+            let options = OpenOptions {
+                writeable: false,
+                need_sequential,
+                populate: Populate::No,
+                advice: AdviceSetting::Global,
+            };
+            let mut mmap = MmapFs.open(&path, options, ()).unwrap();
+
+            // Both access patterns serve the file the handle maps.
+            let expected = [[1u8; 16], [2u8; 16]].concat();
+            let assert_serves_mapped_file = |mmap: &MmapFile| {
+                assert_eq!(mmap.len::<u8>().unwrap(), 32);
+                assert_eq!(&*mmap.read_bytes(0..32, Random, 1).unwrap(), expected);
+                assert_eq!(&*mmap.read_bytes(0..32, Sequential, 1).unwrap(), expected);
+            };
+
+            // Growth of the mapped file itself still reloads.
+            let mut file = fs_err::OpenOptions::new().append(true).open(&path).unwrap();
+            io::Write::write_all(&mut file, &[2u8; 16]).unwrap();
+            mmap.live_reload().unwrap();
+            assert_serves_mapped_file(&mmap);
+
+            fs_err::remove_file(&path).unwrap();
+            fs_err::write(&path, vec![3u8; 64 * 1024]).unwrap();
+            let err = mmap.live_reload().unwrap_err();
+            assert!(
+                err.to_string().contains("replaced"),
+                "unexpected error: {err}",
+            );
+            assert_serves_mapped_file(&mmap);
+        }
     }
 
     /// A `need_sequential` file is mapped twice, and `MADV_PAGEOUT` refuses pages

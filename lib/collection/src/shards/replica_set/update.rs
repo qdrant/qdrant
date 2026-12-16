@@ -8,6 +8,8 @@ use common::reason::reason;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use itertools::Itertools as _;
+#[cfg(feature = "testing")]
+use shard::locked_segment::LockedSegment;
 use tokio::sync::oneshot;
 use tokio::task::yield_now;
 use tokio_util::task::AbortOnDropHandle;
@@ -16,6 +18,8 @@ use super::{RemoteShard, ShardReplicaSet, clock_set};
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
+#[cfg(feature = "staging")]
+use crate::shards::local_shard::shard_ops::SubmitOutcome;
 use crate::shards::local_shard::shard_ops::await_update_result;
 use crate::shards::replica_set::clock_set::ClockGuard;
 use crate::shards::replica_set::replica_set_state::{ReplicaSetState, ReplicaState};
@@ -95,7 +99,8 @@ impl ShardReplicaSet {
                     );
                 } else {
                     log::debug!(
-                        "Operation {operation:?} rejected on this peer, force flag required in recovery state",
+                        "Operation {} rejected on this peer, force flag required in recovery state",
+                        operation.operation.log_summary(),
                     );
                 }
             }
@@ -116,11 +121,10 @@ impl ShardReplicaSet {
                 .await?;
         }
 
-        // For a plain `Shard::Local`, submit the operation while the read
-        // guard is held (brief), then drop the guard before awaiting
-        // completion. Holding the guard across a deferred-points wait would
-        // deadlock concurrent shard transfers that need `local.write()`.
-        // Proxy variants are transient and keep the inline-await path.
+        // For a plain `Shard::Local` or `Shard::QueueProxy`, submit the operation while the read
+        // guard is held (brief), then drop the guard before awaiting completion. Holding the guard
+        // across a deferred-points wait would deadlock concurrent shard transfers that need
+        // `local.write()`. Other proxy variants are transient and keep the inline-await path.
         let result = match shard {
             Shard::Local(local_shard) => {
                 let outcome = local_shard
@@ -130,7 +134,15 @@ impl ShardReplicaSet {
                 drop(local);
                 await_update_result(outcome, effective_timeout).await?
             }
-            Shard::Proxy(_) | Shard::ForwardProxy(_) | Shard::QueueProxy(_) | Shard::Dummy(_) => {
+            Shard::QueueProxy(queue_proxy) => {
+                let outcome = queue_proxy
+                    .submit_update(operation, effective_wait)
+                    .in_ambient(handoff)
+                    .await?;
+                drop(local);
+                await_update_result(outcome, effective_timeout).await?
+            }
+            Shard::ForwardProxy(_) | Shard::Dummy(_) => {
                 shard
                     .get()
                     .update(operation, effective_wait, effective_timeout)
@@ -301,17 +313,19 @@ impl ShardReplicaSet {
                     );
                 } else {
                     log::warn!(
-                        "Operation {operation:?} was rejected by some node(s), retrying... \
-                         (attempt {attempt}/{UPDATE_MAX_CLOCK_REJECTED_RETRIES})"
+                        "Operation {} was rejected by some node(s), retrying... \
+                         (attempt {attempt}/{UPDATE_MAX_CLOCK_REJECTED_RETRIES})",
+                        operation.log_summary(),
                     );
                 }
             }
         }
 
         Err(CollectionError::service_error(format!(
-            "Failed to apply operation {operation:?} \
+            "Failed to apply operation {} \
              after {UPDATE_MAX_CLOCK_REJECTED_RETRIES} attempts, \
              all attempts were rejected",
+            operation.log_summary(),
         )))
     }
 
@@ -419,7 +433,31 @@ impl ShardReplicaSet {
         let mut all_res: Vec<Result<(PeerId, UpdateResult), (PeerId, CollectionError)>> =
             match local.deref() {
                 Some(Shard::Local(local_shard)) if local_is_updatable => {
+                    #[cfg(feature = "staging")]
+                    let abort_after_local_update =
+                        super::staging::abort_after_local_update(&operation.operation);
+
                     let outcome = local_shard.submit_update(operation, local_wait).await?;
+
+                    // A rejected clock tick is not written to the local WAL,
+                    // so we don't abort and let the update retry with a newer tick
+                    #[cfg(feature = "staging")]
+                    let is_written_to_wal = match &outcome {
+                        SubmitOutcome::Submitted { .. } => true,
+                        SubmitOutcome::ClockRejected { .. } => false,
+                    };
+
+                    #[cfg(feature = "staging")]
+                    if abort_after_local_update && is_written_to_wal {
+                        log::warn!(
+                            "Aborting after local update of shard {}:{}, \
+                             before sending it to remote replicas",
+                            self.collection_id,
+                            self.shard_id,
+                        );
+                        std::process::abort();
+                    }
+
                     drop(local);
 
                     let mut update_futures = Vec::with_capacity(remote_futures.len() + 1);
@@ -436,7 +474,6 @@ impl ShardReplicaSet {
                 }
                 None
                 | Some(Shard::Local(_))
-                | Some(Shard::Proxy(_))
                 | Some(Shard::ForwardProxy(_))
                 | Some(Shard::QueueProxy(_))
                 | Some(Shard::Dummy(_)) => {
@@ -861,6 +898,55 @@ impl ShardReplicaSet {
         match self.local.read().await.deref() {
             Some(local) => local.plunge_async().await.map(Some),
             None => Ok(None),
+        }
+    }
+
+    /// Synchronously force-flush the local shard's segments (WAL-applied state → disk).
+    ///
+    /// Model-testing helper: an Edge read-only follower only sees flushed state, so the
+    /// soak flushes before comparing follower reads against its model. Panics on a
+    /// missing or proxied local shard: the soak never transfers shards, so anything but
+    /// a plain local shard is a harness bug.
+    #[cfg(feature = "testing")]
+    pub async fn full_flush_local(&self) {
+        let local = self.local.read().await;
+        match local.as_ref() {
+            Some(Shard::Local(shard)) => shard.full_flush(),
+            Some(shard @ (Shard::ForwardProxy(_) | Shard::QueueProxy(_) | Shard::Dummy(_))) => {
+                panic!(
+                    "full_flush_local: expected a plain local shard, got {}",
+                    shard.variant_name(),
+                )
+            }
+            None => panic!("full_flush_local: replica set has no local shard"),
+        }
+    }
+
+    /// Whether the local shard currently holds any proxy segments, i.e. an optimization is
+    /// in flight.
+    ///
+    /// Model-testing helper, like [`Self::full_flush_local`]: deletes against a proxied
+    /// segment are buffered in the proxy's in-memory `deleted_points` map and reach segment
+    /// files only when the optimization finishes, so no flush can make an Edge follower see
+    /// them; edge checkpoints wait for this to clear before comparing. Same local-shard
+    /// contract as `full_flush_local`: panics on a missing or proxied (shard-level) local
+    /// shard.
+    #[cfg(feature = "testing")]
+    pub async fn local_has_proxy_segments(&self) -> bool {
+        let local = self.local.read().await;
+        match local.as_ref() {
+            Some(Shard::Local(shard)) => shard
+                .segments
+                .read()
+                .iter()
+                .any(|(_id, segment)| matches!(segment, LockedSegment::Proxy(_))),
+            Some(shard @ (Shard::ForwardProxy(_) | Shard::QueueProxy(_) | Shard::Dummy(_))) => {
+                panic!(
+                    "local_has_proxy_segments: expected a plain local shard, got {}",
+                    shard.variant_name(),
+                )
+            }
+            None => panic!("local_has_proxy_segments: replica set has no local shard"),
         }
     }
 }

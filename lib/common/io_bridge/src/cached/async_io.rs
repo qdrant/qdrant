@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use common::ext::aligned_vec::ACow;
 use common::generic_consts::AccessPattern;
 use common::universal_io::{
-    ChunkSink, ListedFile, OpenOptions, UioResult, UniversalReadAsync, UniversalReadFsAsync,
+    ListedFile, OpenOptions, UioResult, UniversalReadAsync, UniversalReadFsAsync,
     UniversalWriteFsAsync,
 };
 
@@ -41,10 +41,18 @@ where
 
     fn list_files_async<'a>(
         &'a self,
+        dir: &'a Path,
+    ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + use<'a, A> {
+        // The remote is the source of truth; mirrors are ephemeral.
+        self.blob_fs.list_files_async(dir)
+    }
+
+    fn prefix_list_files_async<'a>(
+        &'a self,
         prefix_path: &'a Path,
     ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + use<'a, A> {
         // The remote is the source of truth; mirrors are ephemeral.
-        self.blob_fs.list_files_async(prefix_path)
+        self.blob_fs.prefix_list_files_async(prefix_path)
     }
 
     fn select_files_async<'a, P: AsRef<Path> + Send + Sync>(
@@ -68,16 +76,18 @@ where
         self.cache.read_bytes_async(range, access_pattern, align)
     }
 
-    fn read_from_into_async<W, I>(
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static,
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
     {
-        self.cache.read_from_into_async(from, init)
+        self.cache.read_from_into_async(from, init, write)
     }
 
     #[inline]

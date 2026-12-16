@@ -17,6 +17,7 @@ mod tests {
     use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
     use segment::entry::{ReadSegmentEntry, StorageSegmentEntry};
     use segment::id_tracker::IdTrackerFormat;
+    use segment::segment_constructor::cache_after_build::CacheAfterBuild;
     use segment::segment_constructor::simple_segment_constructor::{VECTOR1_NAME, VECTOR2_NAME};
     use segment::types::{
         CompressionRatio, HnswConfig, HnswGlobalConfig, Indexes, Memory, ProductQuantization,
@@ -93,6 +94,9 @@ mod tests {
             dense_vectors,
             sparse_vectors,
             live_vector_names: None,
+            payload_schema: None,
+            cache_after_build: CacheAfterBuild::Drop,
+            temp_segment_absorb_max_points: 0,
         }
     }
 
@@ -135,12 +139,14 @@ mod tests {
         let hnsw_config = HnswConfig {
             memory: None,
             m: 16,
-            ef_construct: 100,
+            ef_construct: Some(100),
             full_scan_threshold: 10,
             max_indexing_threads: 0,
             on_disk: None,
             payload_m: None,
             inline_storage: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
         };
 
         let mut dense_overrides = HashMap::new();
@@ -191,7 +197,7 @@ mod tests {
         // Create changed HNSW config with other m/ef_construct value, update it in the optimizer
         let mut changed_hnsw_config = hnsw_config;
         changed_hnsw_config.m /= 2;
-        changed_hnsw_config.ef_construct /= 5;
+        changed_hnsw_config.ef_construct = Some(changed_hnsw_config.ef_construct() / 5);
 
         dense_overrides.insert(
             VectorNameBuf::from(DEFAULT_VECTOR_NAME),
@@ -286,17 +292,19 @@ mod tests {
         let hnsw_config_collection = HnswConfig {
             memory: None,
             m: 16,
-            ef_construct: 100,
+            ef_construct: Some(100),
             full_scan_threshold: 10,
             max_indexing_threads: 0,
             on_disk: None,
             payload_m: None,
             inline_storage: None,
+            indexing_algorithm: None,
+            indexing_effort: None,
         };
 
         let mut hnsw_config_vector1 = hnsw_config_collection;
         hnsw_config_vector1.m = 10;
-        hnsw_config_vector1.ef_construct = 40;
+        hnsw_config_vector1.ef_construct = Some(40);
         hnsw_config_vector1.on_disk = Some(true);
 
         let hnsw_config_vector2 = hnsw_config_collection;

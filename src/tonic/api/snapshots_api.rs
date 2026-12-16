@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use ::common::ambient::AmbientFutureExt;
+use ::common::reason::reason;
 use api::grpc::qdrant::shard_snapshots_server::ShardSnapshots;
 use api::grpc::qdrant::snapshots_server::Snapshots;
 use api::grpc::qdrant::{
@@ -10,8 +12,11 @@ use api::grpc::qdrant::{
     ListShardSnapshotsRequest, ListSnapshotsRequest, ListSnapshotsResponse,
     RecoverShardSnapshotRequest, RecoverSnapshotResponse,
 };
-use collection::operations::snapshot_ops::SnapshotDescription;
+use collection::operations::snapshot_ops::{
+    ShardSnapshotLocation, SnapshotDescription, SnapshotPriority,
+};
 use collection::operations::verification::new_unchecked_verification_pass;
+use storage::content_manager::errors::StorageError;
 use storage::content_manager::snapshots::{
     do_create_full_snapshot, do_delete_collection_snapshot, do_delete_full_snapshot,
     do_list_full_snapshots,
@@ -24,6 +29,7 @@ use super::{validate, validate_and_log};
 use crate::common;
 use crate::common::collections::{do_create_snapshot, do_list_snapshots};
 use crate::common::http_client::HttpClient;
+use crate::settings::ServiceConfig;
 use crate::tonic::auth::extract_auth;
 
 pub struct SnapshotsService {
@@ -44,22 +50,21 @@ impl Snapshots for SnapshotsService {
     ) -> Result<Response<CreateSnapshotResponse>, Status> {
         validate(request.get_ref())?;
         let auth = extract_auth(&mut request);
-        let collection_name = request.into_inner().collection_name;
+        let CreateSnapshotRequest {
+            collection_name,
+            wait,
+        } = request.into_inner();
         let timing = Instant::now();
-        let dispatcher = self.dispatcher.clone();
 
         // Nothing to verify here.
         let pass = new_unchecked_verification_pass();
 
-        let response = do_create_snapshot(
-            Arc::clone(dispatcher.toc(&auth, &pass)),
-            &auth,
-            &collection_name,
-        )
-        .await?;
+        let toc = Arc::clone(self.dispatcher.toc(&auth, &pass));
+        let future = async move { do_create_snapshot(toc, &auth, &collection_name).await };
+        let response = wait_or_accept(future, wait.unwrap_or(true)).await?;
 
         Ok(Response::new(CreateSnapshotResponse {
-            snapshot_description: Some(response.into()),
+            snapshot_description: response.map(SnapshotDescription::into),
             time: timing.elapsed().as_secs_f64(),
         }))
     }
@@ -100,11 +105,14 @@ impl Snapshots for SnapshotsService {
         let DeleteSnapshotRequest {
             collection_name,
             snapshot_name,
+            wait,
         } = request.into_inner();
 
-        let _response =
-            do_delete_collection_snapshot(&self.dispatcher, auth, &collection_name, &snapshot_name)
-                .await?;
+        let dispatcher = self.dispatcher.clone();
+        let future = async move {
+            do_delete_collection_snapshot(&dispatcher, auth, &collection_name, &snapshot_name).await
+        };
+        wait_or_accept(future, wait.unwrap_or(true)).await?;
 
         Ok(Response::new(DeleteSnapshotResponse {
             time: timing.elapsed().as_secs_f64(),
@@ -119,11 +127,14 @@ impl Snapshots for SnapshotsService {
 
         let timing = Instant::now();
         let auth = extract_auth(&mut request);
+        let CreateFullSnapshotRequest { wait } = request.into_inner();
 
-        let response = do_create_full_snapshot(&self.dispatcher, auth.clone()).await?;
+        let dispatcher = self.dispatcher.clone();
+        let future = async move { do_create_full_snapshot(&dispatcher, auth).await };
+        let response = wait_or_accept(future, wait.unwrap_or(true)).await?;
 
         Ok(Response::new(CreateSnapshotResponse {
-            snapshot_description: Some(response.into()),
+            snapshot_description: response.map(SnapshotDescription::into),
             time: timing.elapsed().as_secs_f64(),
         }))
     }
@@ -157,9 +168,15 @@ impl Snapshots for SnapshotsService {
 
         let timing = Instant::now();
         let auth = extract_auth(&mut request);
-        let snapshot_name = request.into_inner().snapshot_name;
+        let DeleteFullSnapshotRequest {
+            snapshot_name,
+            wait,
+        } = request.into_inner();
 
-        let _response = do_delete_full_snapshot(&self.dispatcher, auth, &snapshot_name).await?;
+        let dispatcher = self.dispatcher.clone();
+        let future =
+            async move { do_delete_full_snapshot(&dispatcher, auth, &snapshot_name).await };
+        wait_or_accept(future, wait.unwrap_or(true)).await?;
 
         Ok(Response::new(DeleteSnapshotResponse {
             time: timing.elapsed().as_secs_f64(),
@@ -167,14 +184,44 @@ impl Snapshots for SnapshotsService {
     }
 }
 
+/// Await `future` and return its result, or, if `wait` is false, run it in the background and
+/// return `None` right away. Same behavior as `wait` in the REST snapshot API.
+async fn wait_or_accept<T, Fut>(future: Fut, wait: bool) -> Result<Option<T>, StorageError>
+where
+    Fut: Future<Output = Result<T, StorageError>> + Send + 'static,
+    T: Send + 'static,
+{
+    if wait {
+        return future.await.map(Some);
+    }
+
+    let future = future.unmeasured(reason("Background snapshot operations aren't measured"));
+    tokio::spawn(async move {
+        if let Err(err @ StorageError::ServiceError { .. }) = future.await {
+            log::error!("Error processing request: {err}");
+        }
+    });
+
+    Ok(None)
+}
+
 pub struct ShardSnapshotsService {
     toc: Arc<TableOfContent>,
     http_client: HttpClient,
+    service_config: ServiceConfig,
 }
 
 impl ShardSnapshotsService {
-    pub fn new(toc: Arc<TableOfContent>, http_client: HttpClient) -> Self {
-        Self { toc, http_client }
+    pub fn new(
+        toc: Arc<TableOfContent>,
+        http_client: HttpClient,
+        service_config: ServiceConfig,
+    ) -> Self {
+        Self {
+            toc,
+            http_client,
+            service_config,
+        }
     }
 }
 
@@ -276,18 +323,42 @@ impl ShardSnapshots for ShardSnapshotsService {
 
         let timing = Instant::now();
 
+        let snapshot_location = ShardSnapshotLocation::try_from(snapshot_location)?;
+        let snapshot_priority = SnapshotPriority::try_from(snapshot_priority)?;
+
+        // In a snapshot shard transfer, the receiver downloads the snapshot from the REST API of
+        // the source peer. That is always allowed, other URLs only if the configuration allows it.
+        if let ShardSnapshotLocation::Url(url) = &snapshot_location {
+            let is_shard_transfer = match snapshot_priority {
+                SnapshotPriority::ShardTransfer => true,
+                SnapshotPriority::NoSync
+                | SnapshotPriority::Snapshot
+                | SnapshotPriority::Replica => false,
+            };
+
+            if !is_shard_transfer
+                || !self
+                    .toc
+                    .get_channel_service()
+                    .is_peer_host(url, from_peer_id)
+            {
+                self.service_config.check_snapshot_url_recovery(url)?;
+            }
+        }
+
         common::snapshots::recover_shard_snapshot(
             self.toc.clone(),
             &auth,
             collection_name,
             shard_id,
-            snapshot_location.try_into()?,
-            snapshot_priority.try_into()?,
+            snapshot_location,
+            snapshot_priority,
             checksum,
             self.http_client.clone(),
             api_key,
             from_peer_id,
         )
+        .unmeasured(reason("Snapshot recovery isn't measured"))
         .await?;
 
         Ok(Response::new(RecoverSnapshotResponse {

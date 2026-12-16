@@ -19,8 +19,11 @@ use crate::shards::replica_set::replica_set_state::ReplicaState;
 
 pub mod driver;
 pub mod helpers;
+mod orphan_check;
+mod overwrite_points;
 pub mod resharding_stream_records;
 pub mod snapshot;
+mod stream_batches;
 pub mod stream_records;
 pub mod transfer_tasks_pool;
 pub mod wal_delta;
@@ -43,6 +46,8 @@ pub enum TransferStage {
     Recovering,
     /// Transferring queued updates accumulated during transfer
     FlushingQueue,
+    /// Overwriting points changed by orphan operations on remote (WAL delta method only)
+    OverwritingPoints,
     /// Waiting for consensus state synchronization
     WaitingConsensus,
     /// Finalizing transfer (un-proxifying)
@@ -59,6 +64,7 @@ impl TransferStage {
             Self::Transferring => "transferring",
             Self::Recovering => "recovering",
             Self::FlushingQueue => "syncing queued updates",
+            Self::OverwritingPoints => "overwriting points",
             Self::WaitingConsensus => "waiting consensus",
             Self::Finalizing => "finalizing",
         }
