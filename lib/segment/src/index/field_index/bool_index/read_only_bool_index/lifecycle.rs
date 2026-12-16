@@ -40,9 +40,13 @@ impl<S: UniversalReadExt> ReadOnlyBoolIndex<S> {
     /// files. They are computed on first use — see [`Self::counts`].
     ///
     /// Returns [`Ok(None)`] only when both flag directories are absent. If
-    /// exactly one of `trues` / `falses` exists, the on-disk layout is
-    /// partial/corrupt: it surfaces as an error rather than a silently-missing
-    /// index that would drop the persisted postings of the present half.
+    /// exactly one of `trues` / `falses` exists, it fails with
+    /// [`OperationError::FileNotFound`] for the missing half, rather than
+    /// reporting a silently-missing index that would drop the persisted
+    /// postings of the present half. Not-found, not a hard error: a follower
+    /// reading a live leader sees this when the segment directory is removed
+    /// (renamed away) between the two opens, and must be able to classify it
+    /// as a vanished segment and retry against a fresh manifest.
     ///
     /// [1]: super::super::mutable_bool_index::MutableBoolIndex::open
     ///
@@ -74,13 +78,15 @@ impl<S: UniversalReadExt> ReadOnlyBoolIndex<S> {
                     counts: OnceLock::new(),
                 }))
             }
-            // Exactly one directory exists: partial/corrupt storage.
-            (trues, falses) => Err(OperationError::service_error(format!(
-                "inconsistent bool index at {path:?}: exactly one flag directory exists \
-                 ({TRUES_DIRNAME}: {}, {FALSES_DIRNAME}: {})",
-                trues.is_some(),
-                falses.is_some(),
-            ))),
+            // Exactly one directory exists: the segment is being removed (or
+            // built) under us, or the storage is partial. Report the missing
+            // half as not-found so callers can tell it from a hard failure.
+            (None, Some(_)) => Err(OperationError::FileNotFound {
+                path: path.join(TRUES_DIRNAME),
+            }),
+            (Some(_), None) => Err(OperationError::FileNotFound {
+                path: path.join(FALSES_DIRNAME),
+            }),
         }
     }
 }

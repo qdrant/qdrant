@@ -36,9 +36,13 @@ impl<S: UniversalRead> ReadOnlyNullIndex<S> {
     /// the index files alone.
     ///
     /// Returns [`Ok(None)`] only when both flag directories are absent. If
-    /// exactly one of `has_values` / `is_null` exists, the on-disk layout is
-    /// partial/corrupt: it surfaces as an error rather than a silently-missing
-    /// index that would drop the persisted postings of the present half.
+    /// exactly one of `has_values` / `is_null` exists, it fails with
+    /// [`OperationError::FileNotFound`] for the missing half, rather than
+    /// reporting a silently-missing index that would drop the persisted
+    /// postings of the present half. Not-found, not a hard error: a follower
+    /// reading a live leader sees this when the segment directory is removed
+    /// (renamed away) between the two opens, and must be able to classify it
+    /// as a vanished segment and retry against a fresh manifest.
     ///
     /// [1]: super::super::mutable_null_index::MutableNullIndex::open
     pub fn open(
@@ -62,13 +66,15 @@ impl<S: UniversalRead> ReadOnlyNullIndex<S> {
                 },
                 total_point_count,
             })),
-            // Exactly one directory exists: partial/corrupt storage.
-            (has_values, is_null) => Err(OperationError::service_error(format!(
-                "inconsistent null index at {path:?}: exactly one flag directory exists \
-                 ({HAS_VALUES_DIRNAME}: {}, {IS_NULL_DIRNAME}: {})",
-                has_values.is_some(),
-                is_null.is_some(),
-            ))),
+            // Exactly one directory exists: the segment is being removed (or
+            // built) under us, or the storage is partial. Report the missing
+            // half as not-found so callers can tell it from a hard failure.
+            (None, Some(_)) => Err(OperationError::FileNotFound {
+                path: path.join(HAS_VALUES_DIRNAME),
+            }),
+            (Some(_), None) => Err(OperationError::FileNotFound {
+                path: path.join(IS_NULL_DIRNAME),
+            }),
         }
     }
 }
