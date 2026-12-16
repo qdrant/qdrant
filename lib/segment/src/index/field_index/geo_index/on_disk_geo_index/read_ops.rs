@@ -56,13 +56,16 @@ impl<S: UniversalRead> GeoIndexRead for OnDiskGeoIndex<S> {
         OnDiskGeoIndex::for_each_matching_value(self, items, check_fn, on_match)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
         OnDiskGeoIndex::values_count(self, idx)
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
-        OnDiskGeoIndex::get_values(self, idx)
-            .map(|iter| Box::new(iter) as Box<dyn Iterator<Item = GeoPoint> + '_>)
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
+        Ok(OnDiskGeoIndex::get_values(self, idx)?
+            .map(|iter| Box::new(iter) as Box<dyn Iterator<Item = GeoPoint> + '_>))
     }
 
     fn iterator(

@@ -76,9 +76,12 @@ pub trait GeoIndexRead {
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()>;
 
-    fn values_count(&self, idx: PointOffsetType) -> usize;
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize>;
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>>;
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>>;
 
     /// Iterator over point IDs covered by any of the given top-level hash
     /// prefixes. Point IDs may repeat across prefixes; callers that need
@@ -113,8 +116,8 @@ pub trait GeoIndexRead {
     /// Per-variant telemetry tag (e.g. `"mutable_geo"`).
     fn telemetry_index_type(&self) -> &'static str;
 
-    fn values_is_empty(&self, idx: PointOffsetType) -> bool {
-        self.values_count(idx) == 0
+    fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.values_count(idx)? == 0)
     }
 
     /// Cardinality estimation for a set of geo-hash regions. Mirrors the

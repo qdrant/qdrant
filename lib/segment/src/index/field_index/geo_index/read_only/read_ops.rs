@@ -108,7 +108,7 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
         match self {
             ReadOnlyGeoIndex::Appendable(index) => GeoIndexRead::values_count(index, idx),
             ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::values_count(index, idx),
@@ -116,7 +116,10 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
         }
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
         match self {
             ReadOnlyGeoIndex::Appendable(index) => GeoIndexRead::get_values(index, idx),
             ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::get_values(index, idx),
