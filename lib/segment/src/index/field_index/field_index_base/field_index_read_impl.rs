@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use serde_json::Value;
 
@@ -238,7 +239,10 @@ impl FieldIndexRead for FieldIndex {
         })
     }
 
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q,
     {
@@ -250,13 +254,13 @@ impl FieldIndexRead for FieldIndex {
         Ok(match self {
             FieldIndex::IntIndex(index) => Some(index.value_retriever()),
             FieldIndex::DatetimeIndex(index) => Some(index.value_retriever()),
-            FieldIndex::IntMapIndex(index) => Some(index.value_retriever()),
-            FieldIndex::KeywordIndex(index) => Some(index.value_retriever()),
+            FieldIndex::IntMapIndex(index) => Some(index.value_retriever(points)?),
+            FieldIndex::KeywordIndex(index) => Some(index.value_retriever(points)?),
             FieldIndex::FloatIndex(index) => Some(index.value_retriever()),
             FieldIndex::GeoIndex(index) => Some(index.value_retriever()),
             FieldIndex::BoolIndex(index) => Some(index.value_retriever()?),
             FieldIndex::UuidIndex(index) => Some(index.value_retriever()),
-            FieldIndex::UuidMapIndex(index) => Some(index.value_retriever()),
+            FieldIndex::UuidMapIndex(index) => Some(index.value_retriever(points)?),
             // FullTextIndex: caller falls back to payload — text values
             // are easier to read directly than reconstruct from the
             // inverted index.
@@ -264,7 +268,7 @@ impl FieldIndexRead for FieldIndex {
             // NullIndex: no underlying values to return; another index
             // on the same field is expected to provide them.
             FieldIndex::NullIndex(_) => None,
-            FieldIndex::Nested(index) => index.value_retriever()?,
+            FieldIndex::Nested(index) => index.value_retriever(points)?,
         })
     }
 

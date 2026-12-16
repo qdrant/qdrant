@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
 
 use super::payload_field_index::PayloadFieldIndexRead;
@@ -67,7 +68,11 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     /// Used by rescore-formula value lookup; mirrors the shape of
     /// [`PayloadFieldIndexRead::condition_checker`] (build a closure
     /// once, invoke per point).
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    /// A cold index reads `points`, the points it will be asked for, up front.
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q;
 

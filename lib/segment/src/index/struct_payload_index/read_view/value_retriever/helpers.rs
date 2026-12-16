@@ -1,4 +1,4 @@
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use common::types::PointOffsetType;
 use serde_json::Value;
 
@@ -15,6 +15,7 @@ pub(super) fn variable_retriever<'a, 'q, P, F>(
     indices: &'a AHashMap<JsonPath, Vec<F>>,
     json_path: &JsonPath,
     payload_provider: PayloadProvider<P>,
+    points: &AHashSet<PointOffsetType>,
 ) -> OperationResult<VariableRetrieverFn<'q>>
 where
     P: PayloadStorageRead + 'q,
@@ -25,7 +26,7 @@ where
         Some(indices) => {
             let mut found = None;
             for index in indices {
-                if let Some(retriever) = index.value_retriever()? {
+                if let Some(retriever) = index.value_retriever(points)? {
                     found = Some(retriever);
                     break;
                 }
@@ -80,7 +81,7 @@ fn payload_variable_retriever<'a, P: PayloadStorageRead + 'a>(
 mod tests {
     use std::sync::Arc;
 
-    use ahash::AHashMap;
+    use ahash::{AHashMap, AHashSet};
     use atomic_refcell::AtomicRefCell;
     use common::ambient;
     use common::bitvec::BitVec;
@@ -160,6 +161,7 @@ mod tests {
             &no_indices,
             &"value".try_into().unwrap(),
             payload_provider.clone(),
+            &AHashSet::new(),
         )
         .unwrap();
         for id in 0..=3 {
@@ -178,6 +180,7 @@ mod tests {
             &no_indices,
             &"location".try_into().unwrap(),
             payload_provider.clone(),
+            &AHashSet::new(),
         )
         .unwrap();
         for id in 0..=3 {
@@ -250,6 +253,7 @@ mod tests {
             &indices,
             &"value".try_into().unwrap(),
             payload_provider.clone(),
+            &AHashSet::new(),
         )
         .unwrap();
         for id in 0..=2 {
@@ -267,6 +271,7 @@ mod tests {
             &indices,
             &"location".try_into().unwrap(),
             payload_provider.clone(),
+            &AHashSet::new(),
         )
         .unwrap();
         for id in 0..=2 {
@@ -284,6 +289,7 @@ mod tests {
             &indices,
             &"creation".try_into().unwrap(),
             payload_provider.clone(),
+            &AHashSet::new(),
         )
         .unwrap();
         for id in 0..=2 {

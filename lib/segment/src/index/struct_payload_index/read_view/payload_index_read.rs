@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
+use common::condition_checker::{ConditionChecker as _, Rest, Select};
 use common::either_variant::EitherVariant;
 use common::generic_consts::AccessPattern;
 use common::iterator_ext::IteratorExt;
@@ -25,7 +26,8 @@ use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
-use crate::index::{FilterCandidates, PayloadIndexRead};
+use crate::index::struct_payload_index::IdsConditionChecker;
+use crate::index::{ConditionCheckerEnum, FilterCandidates, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -163,6 +165,7 @@ where
         &'q self,
         parsed_formula: &'q ParsedFormula,
         prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
+        points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         let ParsedFormula {
             payload_vars,
@@ -171,7 +174,7 @@ where
             formula,
         } = parsed_formula;
 
-        let payload_retrievers = self.retrievers_map(payload_vars.clone())?;
+        let payload_retrievers = self.retrievers_map(payload_vars.clone(), points)?;
 
         let payload_provider = PayloadProvider::new(self.payload.clone());
         let total = self.available_point_count();
@@ -184,8 +187,17 @@ where
                 None,
             )?
             .into_iter()
-            .map(|(checker, _estimation)| checker)
-            .collect();
+            .map(|(checker, _estimation)| {
+                if !checker.reads_cold_index() {
+                    return Ok(checker);
+                }
+                let mut matches = points.iter().copied().collect::<Vec<_>>();
+                let count = checker.check_batched(&mut matches, Select::Matches, Rest::Discard)?;
+                matches.truncate(count);
+                let matches = IdsConditionChecker(matches.into_iter().collect());
+                Ok(ConditionCheckerEnum::Ids(matches))
+            })
+            .collect::<OperationResult<_>>()?;
 
         Ok(FormulaScorer::new(
             formula.clone(),

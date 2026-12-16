@@ -24,6 +24,7 @@ mod update_only;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::bitvec::BitVec;
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use common::types::{PointOffsetType, ScoredPointOffset};
@@ -581,11 +582,21 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         Ok(!self.has_values(elements)?)
     }
 
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q,
     {
-        let Some(inner) = self.inner.value_retriever()? else {
+        let elements = if self.inner.is_cold() {
+            (points.iter())
+                .flat_map(|&point| self.element_map.point_elements(point))
+                .collect()
+        } else {
+            AHashSet::new()
+        };
+        let Some(inner) = self.inner.value_retriever(&elements)? else {
             return Ok(None);
         };
         let map = &self.element_map;

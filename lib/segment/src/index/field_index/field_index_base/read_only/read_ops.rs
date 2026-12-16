@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use serde_json::Value;
 
@@ -288,7 +289,10 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         })
     }
 
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q,
     {
@@ -300,15 +304,15 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         Ok(match self {
             ReadOnlyFieldIndex::IntIndex(idx) => Some(idx.value_retriever()),
             ReadOnlyFieldIndex::DatetimeIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::IntMapIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::KeywordIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => Some(idx.value_retriever(points)?),
+            ReadOnlyFieldIndex::KeywordIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::FloatIndex(idx) => Some(idx.value_retriever()),
             ReadOnlyFieldIndex::BoolIndex(idx) => Some(idx.value_retriever()?),
             ReadOnlyFieldIndex::GeoIndex(idx) => Some(idx.value_retriever()),
             ReadOnlyFieldIndex::UuidIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::UuidMapIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::FullTextIndex(_) | ReadOnlyFieldIndex::NullIndex(_) => None,
-            ReadOnlyFieldIndex::Nested(idx) => idx.value_retriever()?,
+            ReadOnlyFieldIndex::Nested(idx) => idx.value_retriever(points)?,
         })
     }
 

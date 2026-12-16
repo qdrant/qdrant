@@ -2,6 +2,9 @@ mod helpers;
 
 use std::collections::{HashMap, HashSet};
 
+use ahash::AHashSet;
+use common::types::PointOffsetType;
+
 use self::helpers::variable_retriever;
 use super::StructPayloadIndexReadView;
 use crate::common::operation_error::OperationResult;
@@ -24,6 +27,7 @@ where
     pub(crate) fn retrievers_map<'b, 'q>(
         &'b self,
         variables: HashSet<JsonPath>,
+        points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<HashMap<JsonPath, VariableRetrieverFn<'q>>>
     where
         'b: 'q,
@@ -35,7 +39,8 @@ where
         for key in variables {
             let payload_provider = payload_provider.clone();
 
-            let retriever = variable_retriever(self.field_indexes, &key, payload_provider.clone())?;
+            let retriever =
+                variable_retriever(self.field_indexes, &key, payload_provider.clone(), points)?;
 
             var_retrievers.insert(key, retriever);
         }
