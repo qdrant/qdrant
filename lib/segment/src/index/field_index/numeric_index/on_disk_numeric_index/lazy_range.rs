@@ -209,10 +209,13 @@ impl<'a, E: Copy> Chunk<'a, E> {
 #[cfg(test)]
 mod tests {
     use std::ops::RangeBounds as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use common::generic_consts::Random;
     use common::types::PointOffsetType;
     use common::universal_io::ReadRange;
+    use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
     use rand::prelude::StdRng;
     use rand::{RngExt, SeedableRng};
 
@@ -222,7 +225,8 @@ mod tests {
         IndexType, deleted_with, open_index_from_disk, random_index,
     };
     use crate::index::field_index::numeric_index::{NumericIndex, NumericIndexInner};
-    use crate::types::FloatPayloadType;
+    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
+    use crate::types::{FloatPayloadType, Memory};
 
     type Index = NumericIndex<FloatPayloadType, FloatPayloadType>;
 
@@ -358,5 +362,38 @@ mod tests {
             range.next_back().unwrap().unwrap();
         }
         assert_eq!(range.unread, 3 * block..last_block_start - 2 * block);
+    }
+
+    /// A failed read is yielded once, then neither end yields anything.
+    #[test]
+    fn lazy_range_stops_after_a_failed_read() {
+        type FlakyIndex = OnDiskNumericIndex<FloatPayloadType, BlobFile<FlakyLocalSource>>;
+
+        let _scope = common::ambient::test_guard();
+        let (temp_dir, index) = random_index(3000, 2, IndexType::Mmap);
+        drop(index);
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let fs = BlobFs::new(
+            FlakyLocalSource::open(&fail_reads).unwrap(),
+            BridgeRuntime::global(),
+        );
+        let index = FlakyIndex::open(&fs, temp_dir.path(), Memory::Cold, &deleted_with(&[]))
+            .unwrap()
+            .unwrap();
+
+        let positions = index
+            .range_positions(&Bound::Unbounded, &Bound::Unbounded)
+            .unwrap();
+        let mut range = LazyRange::new(&index, Bound::Unbounded, Bound::Unbounded, positions);
+        range.next().unwrap().unwrap();
+
+        fail_reads.store(true, Ordering::Relaxed);
+        // The rest of the first chunk is already read
+        for _ in 1..FlakyIndex::pairs_per_block() {
+            range.next().unwrap().unwrap();
+        }
+        assert_injected(range.next().unwrap(), "second chunk");
+        assert!(range.next().is_none());
+        assert!(range.next_back().is_none());
     }
 }
