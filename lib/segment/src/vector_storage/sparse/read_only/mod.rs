@@ -22,7 +22,9 @@ mod tests {
     use common::generic_consts::Random;
     use common::sorted_slice::SortedSlice;
     use common::types::PointOffsetType;
-    use common::universal_io::{CachedFs, CachedReadFs, MmapFile, MmapFs, Populate};
+    use common::universal_io::{
+        CachedFs, CachedReadFs, IsNotFound as _, MmapFile, MmapFs, Populate,
+    };
     use sparse::common::sparse_vector::SparseVector;
     use tempfile::Builder;
 
@@ -35,6 +37,32 @@ mod tests {
         DELETED_DIRNAME, MmapSparseVectorStorage, STORAGE_DIRNAME,
     };
     use crate::vector_storage::{VectorStorage, VectorStorageRead};
+
+    /// A storage whose Blobstore directory vanished (e.g. the leader removed the
+    /// segment while a follower opens it) fails with a not-found error, not a
+    /// service error, so the follower can classify it and retry.
+    #[test]
+    fn read_only_sparse_open_vanished_storage_is_not_found() {
+        let dir = Builder::new().prefix("ro_sparse_gone").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        {
+            let mut storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+            let vector = SparseVector {
+                indices: vec![1],
+                values: vec![1.0],
+            };
+            storage.insert_vector(0, VectorRef::from(&vector)).unwrap();
+            storage.flusher()().unwrap();
+        }
+        fs_err::remove_dir_all(dir.path().join(STORAGE_DIRNAME)).unwrap();
+
+        let Err(err) =
+            ReadOnlySparseVectorStorage::<MmapFile>::open(&MmapFs, dir.path(), Populate::No)
+        else {
+            panic!("sparse storage without its Blobstore must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+    }
 
     /// Write sparse vectors (deleting some) through the writable mmap storage,
     /// then reopen the same directory read-only and assert it mirrors the state,
