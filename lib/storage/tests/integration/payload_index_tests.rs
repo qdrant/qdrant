@@ -299,7 +299,7 @@ fn missing_index_target(
             .await
             .unwrap();
     });
-    let channel_service = ChannelService::new(6333, false, None, None);
+    let channel_service = ChannelService::new(6333, false, Default::default());
     channel_service
         .id_to_address
         .write()
