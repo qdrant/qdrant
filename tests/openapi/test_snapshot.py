@@ -8,6 +8,7 @@ import requests
 from .helpers.collection_setup import basic_collection_setup, drop_collection
 from .helpers.helpers import qdrant_host_headers, request_with_validation
 from .helpers.settings import QDRANT_HOST
+from .helpers.snapshot import edit_snapshot_file
 
 
 @pytest.fixture(autouse=True)
@@ -584,3 +585,28 @@ def test_snapshot_upload_is_stored(collection_name):
     assert 'uploaded.snapshot' in snapshots
     uploaded = _download_snapshot(collection_name, 'uploaded.snapshot')
     assert uploaded == snapshot
+
+
+def test_upload_snapshot_with_invalid_config_is_bad_request(collection_name):
+    import json
+
+    def drop_hnsw_config(raw):
+        config = json.loads(raw)
+        del config['hnsw_config']
+        return json.dumps(config).encode()
+
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = edit_snapshot_file(snapshot, 'config.json', drop_hnsw_config)
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot collection config is invalid: missing field `hnsw_config`' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_with_invalid_payload_index_schema_is_bad_request(collection_name):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = edit_snapshot_file(snapshot, 'payload_index.json', lambda _: b'{"schema": 1}')
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot payload index schema is invalid' in response.text
+    assert 'recovery-' not in response.text

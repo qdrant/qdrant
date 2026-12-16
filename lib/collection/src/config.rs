@@ -447,6 +447,14 @@ impl CollectionConfigInternal {
         Ok(serde_json::from_reader(BufReader::new(file))?)
     }
 
+    /// Load the config of an uploaded snapshot: a malformed file is bad input.
+    pub fn load_from_snapshot(path: &Path) -> CollectionResult<Self> {
+        let file = File::open(path.join(COLLECTION_CONFIG_FILE))?;
+        serde_json::from_reader(BufReader::new(file)).map_err(|err| {
+            CollectionError::bad_input(format!("Snapshot collection config is invalid: {err}"))
+        })
+    }
+
     /// Check if collection config exists as a regular file
     pub fn check(path: &Path) -> bool {
         let config_path = path.join(COLLECTION_CONFIG_FILE);

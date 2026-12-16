@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::fs::safe_delete_with_suffix;
-use common::save_on_disk::SaveOnDisk;
+use common::save_on_disk::{self, SaveOnDisk};
 use common::tar_ext;
 use fs_err::tokio as tokio_fs;
 use segment::types::SnapshotFormat;
@@ -160,8 +160,18 @@ impl ShardReplicaSet {
         this_peer_id: PeerId,
         is_distributed: bool,
     ) -> CollectionResult<()> {
-        let replica_state: SaveOnDisk<ReplicaSetState> =
-            SaveOnDisk::load_or_init_default(snapshot_path.join(REPLICA_STATE_FILE))?;
+        // A snapshot is untrusted, a malformed replica state is bad input
+        let replica_state: SaveOnDisk<ReplicaSetState> = SaveOnDisk::load_or_init_default(
+            snapshot_path.join(REPLICA_STATE_FILE),
+        )
+        .map_err(|err| match err {
+            save_on_disk::Error::JsonError(err) => {
+                CollectionError::bad_input(format!("Snapshot replica state is invalid: {err}"))
+            }
+            save_on_disk::Error::AtomicWrite(_)
+            | save_on_disk::Error::IoError(_)
+            | save_on_disk::Error::FromClosure(_) => CollectionError::from(err),
+        })?;
 
         // If this shard have local data
         let is_snapshot_local = replica_state.read().is_local;
