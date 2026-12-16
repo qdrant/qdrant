@@ -208,9 +208,12 @@ where
                         self.condition_cardinality(condition, None, deferred_behavior)?;
                     if let Some(hint) = materialization
                         && let Condition::Field(field_condition) = condition
-                        && !hint.is_primary(condition)
-                        && let Some(posting) =
-                            self.read_posting(field_condition, &estimation, hint)?
+                        && let Some(posting) = self.read_posting(
+                            field_condition,
+                            hint.is_primary(condition),
+                            &estimation,
+                            hint,
+                        )?
                     {
                         return Ok((ConvertedCondition::Posting(posting), estimation));
                     }
@@ -369,6 +372,7 @@ where
     fn read_posting(
         &self,
         condition: &FieldCondition,
+        is_primary: bool,
         estimation: &CardinalityEstimation,
         hint: MaterializationHint<'_>,
     ) -> OperationResult<Option<PointSet>> {
@@ -380,6 +384,10 @@ where
             return Ok(None);
         };
         for index in indexes {
+            // In RAM, checking a primary's own candidates costs less than reading its posting again
+            if is_primary && !index.is_cold() {
+                continue;
+            }
             if !expected_checks.reads_posting(estimation.exp, index.is_cold()) {
                 continue;
             }
