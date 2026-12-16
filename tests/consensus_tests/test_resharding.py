@@ -49,6 +49,11 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
         abort_resharding,
     ])
 
+    # Activate the new shard's replica before finishing
+    info = get_collection_cluster_info(peer_uris[0], COLLECTION_NAME)
+    target_peer_id, _ = find_replica(3, info, peer_uris, peer_ids)
+    activate_replica(peer_uris[0], target_peer_id, 3)
+
     # Finish resharding
     resp = finish_resharding(peer_uris[0])
     assert_http_ok(resp)

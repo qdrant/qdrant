@@ -104,6 +104,31 @@ pub fn check_resharding_destination(
     }
 }
 
+/// Check that a resharding transfer targets the shard the resharding targets
+///
+/// Scale-up must transfer into the new shard resharding is creating.
+/// Scale-down must transfer out of the shard resharding is removing.
+pub fn check_resharding_transfer_target(
+    direction: ReshardingDirection,
+    resharding_shard_id: ShardId,
+    transfer: &ShardTransfer,
+    destination_shard_id: ShardId,
+) -> Result<(), String> {
+    match direction {
+        ReshardingDirection::Up if destination_shard_id != resharding_shard_id => Err(format!(
+            "Resharding shard transfer can't be started, \
+             because destination shard {destination_shard_id} is not the resharding shard \
+             {resharding_shard_id}",
+        )),
+        ReshardingDirection::Down if transfer.shard_id != resharding_shard_id => Err(format!(
+            "Resharding shard transfer can't be started, \
+             because source shard {} is not the resharding shard {resharding_shard_id}",
+            transfer.shard_id,
+        )),
+        ReshardingDirection::Up | ReshardingDirection::Down => Ok(()),
+    }
+}
+
 /// Confirms that the transfer makes sense with the current state cluster
 ///
 /// Checks:
@@ -403,6 +428,37 @@ mod tests {
         );
         assert!(check_resharding_destination(3, 0, None, Some(ReshardingDirection::Down)).is_err());
         assert!(check_resharding_destination(3, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn resharding_transfer_target_matches_resharding_shard() {
+        let up = transfer(
+            0,
+            Some(2),
+            1,
+            2,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+        assert!(
+            check_resharding_transfer_target(ReshardingDirection::Up, 2, &up, 2).is_ok(),
+        );
+        assert!(
+            check_resharding_transfer_target(ReshardingDirection::Up, 2, &up, 0).is_err(),
+        );
+
+        let down = transfer(
+            2,
+            Some(0),
+            1,
+            2,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+        assert!(
+            check_resharding_transfer_target(ReshardingDirection::Down, 2, &down, 0).is_ok(),
+        );
+        assert!(
+            check_resharding_transfer_target(ReshardingDirection::Down, 2, &up, 2).is_err(),
+        );
     }
 
     #[test]

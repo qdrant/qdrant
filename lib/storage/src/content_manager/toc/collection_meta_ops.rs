@@ -487,6 +487,31 @@ impl TableOfContent {
                     resharding.as_ref().map(|resharding| resharding.direction),
                 )?;
 
+                let is_resharding =
+                    transfer.method == Some(transfer::ShardTransferMethod::ReshardingStreamRecords);
+
+                if is_resharding {
+                    let Some(resharding) = resharding.as_ref() else {
+                        return Err(StorageError::bad_request(
+                            "Resharding shard transfer can't be started, because resharding is not in progress",
+                        ));
+                    };
+
+                    let Some(to_shard_id) = transfer.to_shard_id else {
+                        return Err(StorageError::bad_request(
+                            "Target shard is not set for resharding transfer",
+                        ));
+                    };
+
+                    transfer::helpers::check_resharding_transfer_target(
+                        resharding.direction,
+                        resharding.shard_id,
+                        &transfer,
+                        to_shard_id,
+                    )
+                    .map_err(StorageError::bad_request)?;
+                }
+
                 let on_finish = {
                     let collection_id = collection_id.clone();
                     let transfer = transfer.clone();
