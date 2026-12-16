@@ -25,7 +25,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 
-FROM chef AS builder
+FROM chef AS builder-glibc
 WORKDIR /qdrant
 
 COPY --from=xx / /
@@ -135,12 +135,195 @@ RUN mkdir /static && STATIC_DIR=/static ./tools/sync-web-ui.sh
 # Generate SBOM
 RUN cargo sbom > qdrant.spdx.json
 
+# Empty directories owned by `USER_ID` in the final image (the distroless image has no shell to create them)
+RUN mkdir -p /qdrant-dirs/storage /qdrant-dirs/snapshots
+
+
+# Statically linked musl build for the CPU image (`gcr.io/distroless/static-debian13`).
+#
+# The toolchain (rustc, cargo, clang, mold) is the glibc one from `chef`, cross-compiling to
+# `<arch>-unknown-linux-musl`. Alpine is only used as the sysroot: musl, libgcc, kernel headers
+# and the static libraries of C dependencies. Don't build with Alpine's own rustc: it runs on
+# musl's allocator, and its global lock makes parallel codegen ~6x slower than here.
+#
+# The binary has no runtime dependencies, so the runtime image needs neither a package manager
+# nor a shell. jemalloc stays the global allocator and also replaces musl's `malloc` for C/C++
+# dependencies (`unprefixed_malloc_on_supported_platforms`).
+# Pulled for the target platform (the default for `FROM`)
+FROM alpine:3.24 AS musl-sysroot
+# `libunwind-*` + `xz-*` are needed by the `stacktrace` feature (`rstack-self`)
+RUN apk add --no-cache musl-dev gcc g++ linux-headers \
+    libunwind-dev libunwind-static xz-dev xz-static zlib-dev zlib-static
+
+
+FROM chef AS builder-musl
+WORKDIR /qdrant
+
+# Same ordering considerations as in `builder-glibc` apply here.
+
+RUN apt-get update \
+    && apt-get install -y clang lld llvm cmake protobuf-compiler jq unzip pkg-config file \
+    && rustup component add rustfmt \
+    && cargo install cargo-sbom
+
+ARG BUILDPLATFORM
+ENV BUILDPLATFORM=${BUILDPLATFORM:-linux/amd64}
+
+ARG MOLD_VERSION=2.41.0
+
+RUN case "$BUILDPLATFORM" in \
+        */amd64 ) PLATFORM=x86_64 ;; \
+        */arm64 | */arm64/* ) PLATFORM=aarch64 ;; \
+        * ) echo "Unexpected BUILDPLATFORM '$BUILDPLATFORM'" >&2; exit 1 ;; \
+    esac; \
+    \
+    mkdir -p /opt/mold; \
+    cd /opt/mold; \
+    \
+    TARBALL="mold-$MOLD_VERSION-$PLATFORM-linux.tar.gz"; \
+    curl -sSLO "https://github.com/rui314/mold/releases/download/v$MOLD_VERSION/$TARBALL"; \
+    tar -xf "$TARBALL" --strip-components 1; \
+    rm "$TARBALL"
+
+ARG TARGETPLATFORM
+ENV TARGETPLATFORM=${TARGETPLATFORM:-linux/amd64}
+
+COPY --from=musl-sysroot / /musl-sysroot
+
+# Cross-compilation environment for the target architecture, sourced by the cargo steps below.
+#
+# - `musl-cc`/`musl-c++` wrap clang with the target, the Alpine sysroot and `lld`, so C/C++
+#   dependencies, their `configure` checks and the final link never use the host's `ld`.
+#   `--target` goes last: `cc-rs` passes `--target=<arch>-unknown-linux-musl`, with which clang
+#   doesn't find the Alpine GCC runtime in the sysroot on aarch64. `-fuse-ld=lld` goes first, so
+#   `LINKER=mold` still overrides it for the final link (the last `-fuse-ld` wins).
+# - The final link is done against the sysroot (`link-self-contained=no`), so musl, libgcc and
+#   static C libraries all come from Alpine.
+# - Static `libunwind` (`stacktrace` feature) depends on `liblzma`, which `unwind-sys` doesn't
+#   pass to the linker on its own.
+RUN case "$TARGETPLATFORM" in \
+        */amd64 ) ARCH=x86_64 ;; \
+        */arm64 | */arm64/* ) ARCH=aarch64 ;; \
+        * ) echo "Unexpected TARGETPLATFORM '$TARGETPLATFORM'" >&2; exit 1 ;; \
+    esac; \
+    \
+    rustup target add "$ARCH-unknown-linux-musl"; \
+    \
+    TARGET="$ARCH-unknown-linux-musl"; \
+    TARGET_ENV=$(echo "$TARGET" | tr - _); \
+    TARGET_ENV_UPPER=$(echo "$TARGET_ENV" | tr a-z A-Z); \
+    CLANG_TARGET="$ARCH-alpine-linux-musl"; \
+    \
+    printf '#!/bin/sh\nexec %s --sysroot=/musl-sysroot -fuse-ld=lld -Qunused-arguments "$@" --target=%s\n' \
+        clang "$CLANG_TARGET" > /usr/local/bin/musl-cc; \
+    printf '#!/bin/sh\nexec %s --sysroot=/musl-sysroot -fuse-ld=lld -Qunused-arguments "$@" --target=%s\n' \
+        clang++ "$CLANG_TARGET" > /usr/local/bin/musl-c++; \
+    chmod +x /usr/local/bin/musl-cc /usr/local/bin/musl-c++; \
+    \
+    printf '%s\n' \
+        'set(CMAKE_SYSTEM_NAME Linux)' \
+        "set(CMAKE_SYSTEM_PROCESSOR $ARCH)" \
+        'set(CMAKE_SYSROOT /musl-sysroot)' \
+        'set(CMAKE_C_COMPILER musl-cc)' \
+        'set(CMAKE_CXX_COMPILER musl-c++)' \
+        > /musl-toolchain.cmake; \
+    \
+    printf '%s\n' \
+        "export MUSL_TARGET=$TARGET" \
+        "export CC_$TARGET_ENV=musl-cc" \
+        "export CXX_$TARGET_ENV=musl-c++" \
+        "export AR_$TARGET_ENV=llvm-ar" \
+        "export CMAKE_TOOLCHAIN_FILE_$TARGET_ENV=/musl-toolchain.cmake" \
+        "export CARGO_TARGET_${TARGET_ENV_UPPER}_LINKER=musl-cc" \
+        "export PKG_CONFIG_ALLOW_CROSS=1" \
+        "export PKG_CONFIG_ALL_STATIC=1" \
+        "export PKG_CONFIG_SYSROOT_DIR=/musl-sysroot" \
+        "export PKG_CONFIG_LIBDIR=/musl-sysroot/usr/lib/pkgconfig:/musl-sysroot/usr/share/pkgconfig" \
+        "export MUSL_RUSTFLAGS='-C target-feature=+crt-static -C link-self-contained=no -C link-arg=-l:liblzma.a'" \
+        > /musl-env.sh
+
+# Select Cargo profile (e.g., `release`, `dev` or `ci`)
+ARG PROFILE=release
+
+# Enable crate features
+ARG FEATURES
+
+# Pass custom `RUSTFLAGS` (e.g., `--cfg tokio_unstable` to enable Tokio tracing/`tokio-console`)
+ARG RUSTFLAGS
+
+# Select linker (e.g., `mold`, `lld` or an empty string for the default linker)
+ARG LINKER=mold
+
+# Select target CPU; use `rustc --print target-cpus` to see available values
+ARG TARGET_CPU
+
+# Select jemalloc's allocator page size, see `builder-glibc`
+ARG JEMALLOC_SYS_WITH_LG_PAGE
+
+COPY --from=planner /qdrant/recipe.json recipe.json
+RUN . /musl-env.sh \
+    && PATH="$PATH:/opt/mold/bin" \
+    RUSTFLAGS="$MUSL_RUSTFLAGS ${LINKER:+-C link-arg=-fuse-ld=}$LINKER ${TARGET_CPU:+-C target-cpu=}$TARGET_CPU $RUSTFLAGS" \
+    ${JEMALLOC_SYS_WITH_LG_PAGE:+env JEMALLOC_SYS_WITH_LG_PAGE="${JEMALLOC_SYS_WITH_LG_PAGE}"} \
+    cargo chef cook --target "$MUSL_TARGET" --profile $PROFILE ${FEATURES:+--features} $FEATURES --features=stacktrace --recipe-path recipe.json
+
+COPY . .
+# Include git commit into Qdrant binary during build
+ARG GIT_COMMIT_ID
+RUN . /musl-env.sh \
+    && PATH="$PATH:/opt/mold/bin" \
+    RUSTFLAGS="$MUSL_RUSTFLAGS ${LINKER:+-C link-arg=-fuse-ld=}$LINKER ${TARGET_CPU:+-C target-cpu=}$TARGET_CPU $RUSTFLAGS" \
+    ${JEMALLOC_SYS_WITH_LG_PAGE:+env JEMALLOC_SYS_WITH_LG_PAGE="${JEMALLOC_SYS_WITH_LG_PAGE}"} \
+    cargo build --target "$MUSL_TARGET" --profile $PROFILE ${FEATURES:+--features} $FEATURES --features=stacktrace --bin qdrant \
+    && PROFILE_DIR=$(if [ "$PROFILE" = dev ]; then echo debug; else echo $PROFILE; fi) \
+    && mv "target/$MUSL_TARGET/$PROFILE_DIR/qdrant" /qdrant/qdrant \
+    && file /qdrant/qdrant | grep -qE 'static(ally|-pie) linked' \
+    || { file /qdrant/qdrant; echo 'qdrant binary is not statically linked' >&2; exit 1; }
+
+# Download and extract web UI
+RUN mkdir /static && STATIC_DIR=/static ./tools/sync-web-ui.sh
+
+# Generate SBOM
+RUN cargo sbom > qdrant.spdx.json
+
+# Empty directories owned by `USER_ID` in the final image (the distroless image has no shell to create them)
+RUN mkdir -p /qdrant-dirs/storage /qdrant-dirs/snapshots
+
+
+# The CPU image is built with musl, GPU images with glibc (the Vulkan loader is a shared library).
+FROM builder-musl AS builder-cpu
+FROM builder-glibc AS builder-gpu-nvidia
+FROM builder-glibc AS builder-gpu-amd
+FROM builder-${GPU:+gpu-}${GPU:-cpu} AS builder
+
 
 # Dockerfile does not support conditional `FROM` directly.
 # To workaround this limitation, we use a multi-stage build with a different base images which have equal name to ARG value.
 
-# Base image for Qdrant.
-FROM debian:13-slim AS qdrant-cpu
+# Base image for the GPU images: glibc, a package manager and a shell.
+FROM debian:13-slim AS qdrant-glibc
+
+# Install additional packages into the container.
+# E.g., the debugger of choice: gdb/gdbserver/lldb.
+ARG PACKAGES
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libunwind8 $PACKAGES \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/lib/dpkg/status-old
+
+ARG USER_ID=0
+
+RUN if [ "$USER_ID" != 0 ]; then \
+        groupadd --gid "$USER_ID" qdrant; \
+        useradd --uid "$USER_ID" --gid "$USER_ID" -m qdrant; \
+    fi
+
+
+# Base image for Qdrant: static musl binary on distroless.
+#
+# Contains only CA certificates, tzdata and `/etc/passwd`; no shell, no package manager.
+FROM gcr.io/distroless/static-debian13 AS qdrant-cpu
 
 
 # Base image for Qdrant with NVIDIA GPU support.
@@ -153,7 +336,7 @@ FROM debian:13-slim AS qdrant-cpu
 # `libGLX_nvidia.so.0` does, but doesn't need X11 or libglvnd's `libEGL.so.1` in the image.
 # The manifest has its own file name, so it stays visible when the toolkit's CDI mode mounts
 # the host's `nvidia_icd.json` into `/etc/vulkan/icd.d/`.
-FROM debian:13-slim AS qdrant-gpu-nvidia
+FROM qdrant-glibc AS qdrant-gpu-nvidia
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools \
     && apt-get clean \
@@ -169,7 +352,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 # GPU indexing uses Vulkan through the Mesa RADV driver. Only `/dev/dri` has to be passed into
 # the container; ROCm is not needed. `vulkan-tools` provides `vulkaninfo` to check which GPUs
 # the container sees.
-FROM debian:13-slim AS qdrant-gpu-amd
+FROM qdrant-glibc AS qdrant-gpu-amd
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-tools \
     && apt-get clean \
@@ -177,15 +360,6 @@ RUN apt-get update \
 
 
 FROM qdrant-${GPU:+gpu-}${GPU:-cpu} AS qdrant
-
-# Install additional packages into the container.
-# E.g., the debugger of choice: gdb/gdbserver/lldb.
-ARG PACKAGES
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata libunwind8 $PACKAGES \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/lib/dpkg/status-old
 
 # Copy Qdrant source files into the container. Useful for debugging.
 #
@@ -215,17 +389,10 @@ ARG APP=/qdrant
 
 ARG USER_ID=0
 
-RUN if [ "$USER_ID" != 0 ]; then \
-        groupadd --gid "$USER_ID" qdrant; \
-        useradd --uid "$USER_ID" --gid "$USER_ID" -m qdrant; \
-        mkdir -p "$APP"/storage "$APP"/snapshots; \
-        chown -R "$USER_ID:$USER_ID" "$APP"; \
-    fi
-
+COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant-dirs/ "$APP"/
 COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/qdrant "$APP"/qdrant
 COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/qdrant.spdx.json "$APP"/qdrant.spdx.json
 COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/config "$APP"/config
-COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/tools/entrypoint.sh "$APP"/entrypoint.sh
 COPY --from=builder --chown=$USER_ID:$USER_ID /static "$APP"/static
 
 WORKDIR "$APP"
@@ -245,4 +412,4 @@ LABEL org.opencontainers.image.documentation="https://qdrant.com/docs"
 LABEL org.opencontainers.image.source="https://github.com/qdrant/qdrant"
 LABEL org.opencontainers.image.vendor="Qdrant"
 
-CMD ["./entrypoint.sh"]
+CMD ["./qdrant"]
