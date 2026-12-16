@@ -1,0 +1,254 @@
+//! The rules of [`plan_segment_search`], case by case, as in the table of the module docs.
+
+use std::collections::HashMap;
+
+use segment::types::{
+    BinaryQuantization, BinaryQuantizationConfig, Distance, HnswConfig, Indexes,
+    PayloadStorageType, QuantizationConfig, QuantizationSearchParams, SearchParams, SegmentConfig,
+    VectorDataConfig, VectorStorageType,
+};
+use shard::search::{BatchSearchParams, SearchType};
+
+use super::*;
+
+const SEGMENT: usize = 62_500;
+const SHARD: usize = 16 * SEGMENT;
+const LIMIT: usize = 100;
+const HNSW_EF: usize = 128;
+
+#[derive(Clone, Copy)]
+enum Vectors {
+    InRam,
+    Cold,
+}
+
+#[derive(Clone, Copy)]
+enum Index {
+    Hnsw,
+    Plain,
+}
+
+fn segment_config(vectors: Vectors, index: Index) -> SegmentConfig {
+    #[expect(deprecated, reason = "the struct still has the deprecated field")]
+    let quantization = QuantizationConfig::Binary(BinaryQuantization {
+        binary: BinaryQuantizationConfig {
+            always_ram: None,
+            memory: None,
+            encoding: None,
+            query_encoding: None,
+        },
+    });
+    let storage_type = match vectors {
+        Vectors::InRam => VectorStorageType::InRamMmap,
+        Vectors::Cold => VectorStorageType::Mmap,
+    };
+    let index = match index {
+        Index::Hnsw => Indexes::Hnsw(HnswConfig {
+            ef_construct: Some(HNSW_EF),
+            ..HnswConfig::default()
+        }),
+        Index::Plain => Indexes::Plain {},
+    };
+    let vector = VectorDataConfig {
+        size: 4,
+        distance: Distance::Dot,
+        storage_type,
+        index,
+        quantization_config: Some(quantization),
+        multivector_config: None,
+        datatype: None,
+    };
+    SegmentConfig {
+        vector_data: HashMap::from([(String::new(), vector)]),
+        sparse_vector_data: HashMap::new(),
+        payload_storage_type: PayloadStorageType::Mmap,
+        id_tracker_memory: None,
+    }
+}
+
+fn params(rescore: Option<bool>) -> SearchParams {
+    SearchParams {
+        quantization: Some(QuantizationSearchParams {
+            ignore: false,
+            rescore,
+            oversampling: Some(2.0),
+        }),
+        ..SearchParams::default()
+    }
+}
+
+/// Plans a search of `LIMIT` with `oversampling` 2 that rescores by default (binary).
+fn plan(
+    strategy: RescoringStrategy,
+    sampling: Sampling,
+    config: &SegmentConfig,
+    params: &SearchParams,
+    segment_points: usize,
+) -> SegmentSearch {
+    let vector_name = String::new();
+    let request = BatchSearchParams {
+        search_type: SearchType::Nearest,
+        vector_name: vector_name.as_str(),
+        filter: None,
+        with_payload: false.into(),
+        with_vector: false.into(),
+        top: LIMIT,
+        params: Some(params),
+    };
+    plan_segment_search(&SegmentSearchInput {
+        strategy,
+        sampling,
+        request: &request,
+        segment_config: config,
+        segment_points,
+        total_points: SHARD,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Kind {
+    AsRequested,
+    RescoreShare,
+    Candidates,
+}
+
+fn kind(search: &SegmentSearch) -> Kind {
+    match search {
+        SegmentSearch::AsRequested { top: _ } => Kind::AsRequested,
+        SegmentSearch::RescoreShare { top: _, params: _ } => Kind::RescoreShare,
+        SegmentSearch::Candidates { top: _, params: _ } => Kind::Candidates,
+    }
+}
+
+/// Every row of the table in the module docs.
+#[test]
+fn every_rule_of_the_table() {
+    use RescoringStrategy::{Auto, BySegment, ByShard};
+    use Sampling::{Disabled, Enabled};
+
+    let rescoring = params(None);
+    let no_rescoring = params(Some(false));
+    let in_ram = segment_config(Vectors::InRam, Index::Hnsw);
+    let cold = segment_config(Vectors::Cold, Index::Hnsw);
+    let in_ram_plain = segment_config(Vectors::InRam, Index::Plain);
+
+    #[rustfmt::skip]
+    let cases = [
+        // the search does not rescore
+        (Auto, Enabled, &in_ram, &no_rescoring, SEGMENT, Kind::AsRequested),
+        (ByShard, Enabled, &cold, &no_rescoring, SEGMENT, Kind::AsRequested),
+        // the segment holds every point of the shard
+        (Auto, Disabled, &cold, &rescoring, SHARD, Kind::AsRequested),
+        (ByShard, Enabled, &in_ram, &rescoring, SHARD, Kind::AsRequested),
+        // in RAM, sampled, HNSW
+        (BySegment, Enabled, &in_ram, &rescoring, SEGMENT, Kind::AsRequested),
+        (ByShard, Enabled, &in_ram, &rescoring, SEGMENT, Kind::Candidates),
+        (Auto, Enabled, &in_ram, &rescoring, SEGMENT, Kind::RescoreShare),
+        // anything else
+        (BySegment, Enabled, &cold, &rescoring, SEGMENT, Kind::AsRequested),
+        (ByShard, Enabled, &cold, &rescoring, SEGMENT, Kind::Candidates),
+        (Auto, Enabled, &cold, &rescoring, SEGMENT, Kind::Candidates),
+        (Auto, Disabled, &in_ram, &rescoring, SEGMENT, Kind::Candidates),
+        (Auto, Enabled, &in_ram_plain, &rescoring, SEGMENT, Kind::Candidates),
+    ];
+    for (i, (strategy, sampling, config, params, points, expected)) in cases.into_iter().enumerate()
+    {
+        let search = plan(strategy, sampling, config, params, points);
+        assert_eq!(kind(&search), expected, "case {i}: {search:?}");
+    }
+}
+
+/// `RescoreShare` returns its share of the limit and rescores its share of
+/// `oversampling * limit`, within the beam it searches when it rescores by itself.
+#[test]
+fn rescore_share_takes_its_share_of_limit_and_candidates() {
+    let config = segment_config(Vectors::InRam, Index::Hnsw);
+    let search = plan(
+        RescoringStrategy::Auto,
+        Sampling::Enabled,
+        &config,
+        &params(None),
+        SEGMENT,
+    );
+    let SegmentSearch::RescoreShare { top, params } = search else {
+        panic!("{search:?}");
+    };
+    let share = sampling_limit(LIMIT, Some(0), SEGMENT, SHARD);
+    let candidates = sampling_limit(2 * LIMIT, Some(0), SEGMENT, SHARD);
+    assert_eq!(top, share);
+    assert!(share < LIMIT && candidates < 2 * LIMIT && candidates > share);
+    // The segment rescores floor(oversampling * top)
+    let oversampling = params.quantization.unwrap().oversampling.unwrap();
+    assert_eq!((oversampling * top as f64) as usize, candidates);
+    // Beam: oversampling * the sampled top, which hnsw_ef raises to the whole limit (128 > 100)
+    assert_eq!(params.hnsw_ef, Some(2 * LIMIT));
+}
+
+/// Candidates of a sampled search: the share of `oversampling * limit`, with rescoring off and
+/// the beam of a segment that rescores by itself.
+#[test]
+fn candidates_take_their_share_of_oversampling_times_limit() {
+    let config = segment_config(Vectors::Cold, Index::Hnsw);
+    let search = plan(
+        RescoringStrategy::ByShard,
+        Sampling::Enabled,
+        &config,
+        &params(None),
+        SEGMENT,
+    );
+    let SegmentSearch::Candidates {
+        top,
+        params: candidate_params,
+    } = search
+    else {
+        panic!("{search:?}");
+    };
+    assert_eq!(
+        top,
+        sampling_limit(2 * LIMIT, Some(HNSW_EF), SEGMENT, SHARD)
+    );
+    let quantization = candidate_params.quantization.unwrap();
+    assert_eq!(quantization.rescore, Some(false));
+    assert_eq!(quantization.oversampling, None);
+    assert_eq!(candidate_params.hnsw_ef, Some(2 * LIMIT));
+
+    let search = plan(
+        RescoringStrategy::ByShard,
+        Sampling::Disabled,
+        &config,
+        &params(None),
+        SEGMENT,
+    );
+    assert_eq!(search.top(), 2 * LIMIT);
+}
+
+#[test]
+fn empty_segment_returns_nothing() {
+    let config = segment_config(Vectors::InRam, Index::Hnsw);
+    for strategy in [
+        RescoringStrategy::Auto,
+        RescoringStrategy::ByShard,
+        RescoringStrategy::BySegment,
+    ] {
+        let search = plan(strategy, Sampling::Enabled, &config, &params(None), 0);
+        assert_eq!(search.top(), 0, "{search:?}");
+    }
+}
+
+#[test]
+fn candidate_limit_is_oversampled_top() {
+    assert_eq!(candidate_limit(100, None), 100);
+    assert_eq!(candidate_limit(100, Some(&params(None))), 200);
+    let oversampling = |x| SearchParams {
+        quantization: Some(QuantizationSearchParams {
+            ignore: false,
+            rescore: None,
+            oversampling: Some(x),
+        }),
+        ..SearchParams::default()
+    };
+    assert_eq!(candidate_limit(100, Some(&oversampling(1.0))), 100);
+    assert_eq!(candidate_limit(100, Some(&oversampling(0.5))), 100);
+    assert_eq!(candidate_limit(100, Some(&oversampling(2.4))), 240);
+    assert_eq!(candidate_limit(0, Some(&oversampling(2.4))), 0);
+}

@@ -14,12 +14,13 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
-use super::segment_search::{Sampling, SegmentResult, SegmentResultKind, search_in_segment};
-use super::shard_rescore::{RescoreJob, candidate_limit, rescore_in_segment};
+use super::search_plan::{Sampling, candidate_limit};
+use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment};
+use super::shard_rescore::{RescoreJob, rescore_in_segment};
 use super::{BatchOffset, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::EffectiveRescoringStrategy;
+use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
 
 /// Results of one segment for one request of the batch.
@@ -153,7 +154,7 @@ struct MergedResults {
     point_versions: PointVersions,
     /// Final results: the best `limit` of each request
     scored: ResultPool,
-    /// Rescoring candidates (`by_shard`, see `shard_rescore`): the best `oversampling * limit`
+    /// Rescoring candidates (see `search_plan` and `shard_rescore`): the best `oversampling * limit`
     /// of each request by quantized score. `None` if the search has none, and once they are
     /// taken for rescoring.
     candidates: Option<ResultPool>,
@@ -235,7 +236,7 @@ impl SearchContext<'_> {
         segment_id: SegmentOffset,
         searches: Arc<CoreSearchRequestBatch>,
         sampling: Sampling,
-        rescoring: EffectiveRescoringStrategy,
+        rescoring: RescoringStrategy,
     ) -> AbortOnDropHandle<SegmentSearchExecutedResult> {
         let segment = self.segments[segment_id].clone();
         let query_context = self.query_context.clone();
@@ -268,7 +269,7 @@ impl SearchContext<'_> {
     async fn rerun_without_sampling(
         &self,
         searches_to_rerun: AHashMap<SegmentOffset, Vec<BatchOffset>>,
-        rescoring: EffectiveRescoringStrategy,
+        rescoring: RescoringStrategy,
     ) -> CollectionResult<Vec<LocatedResult>> {
         // TODO notify telemetry of failing sampling
         // Ensure consistent order of segment ids
@@ -370,7 +371,7 @@ impl SegmentsSearcher {
         batch_request: Arc<CoreSearchRequestBatch>,
         runtime_handle: &AdaptiveSearchHandle,
         sampling_enabled: bool,
-        rescoring_strategy: EffectiveRescoringStrategy,
+        rescoring_strategy: RescoringStrategy,
         query_context: QueryContext,
         timeout: Duration,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
@@ -474,7 +475,7 @@ impl SegmentsSearcher {
         // cannot return candidates.
         let searches_to_rerun = merged.scored.take_searches_to_rerun();
         let reruns = context
-            .rerun_without_sampling(searches_to_rerun, EffectiveRescoringStrategy::BySegment)
+            .rerun_without_sampling(searches_to_rerun, RescoringStrategy::BySegment)
             .await?;
         merged.merge(reruns)?;
 

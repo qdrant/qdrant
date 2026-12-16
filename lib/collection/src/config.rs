@@ -30,7 +30,7 @@ use wal::WalOptions;
 /// Transitional per-collection choice of how rescoring is split across segments
 mod rescoring_strategy;
 
-pub use rescoring_strategy::{EffectiveRescoringStrategy, RescoringStrategy};
+pub use rescoring_strategy::RescoringStrategy;
 
 use crate::operations::config_diff::{DiffConfig, QuantizationConfigDiff};
 use crate::operations::types::{
