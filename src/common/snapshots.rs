@@ -14,7 +14,7 @@ use collection::shards::shard_holder::shard_not_found_error;
 use collection::shards::transfer::RecoveryStage;
 use shard::generations::SyncKind;
 use shard::snapshots::snapshot_data::SnapshotData;
-use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest, max_version};
+use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::StorageError;
 use storage::content_manager::snapshots;
 use storage::content_manager::snapshots::download_result::DownloadResult;
@@ -90,10 +90,9 @@ pub async fn stream_shard_snapshot(
         //
         // Equal versions only mean equal files as far as both shards share a history, so the
         // reader's manifest is compared as the snapshot will compare it.
-        let (sync_kind, old_manifest) = old_manifest.clone().for_partial_snapshot(
-            current_manifest.generations(),
-            max_version(current_manifest.segments()),
-        );
+        let (sync_kind, old_manifest) = old_manifest
+            .clone()
+            .for_partial_snapshot_from(&current_manifest);
 
         // A reader that shares no history must get a snapshot, even when both manifests come out
         // empty: recovering it drops the reader's segments

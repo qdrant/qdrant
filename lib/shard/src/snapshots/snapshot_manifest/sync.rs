@@ -9,6 +9,16 @@ use crate::generations::{ShardGenerations, SyncKind};
 mod tests;
 
 impl SnapshotManifest {
+    /// The reader's manifest, prepared against `source`, the source shard's own manifest.
+    ///
+    /// The one way a source prepares a reader's manifest: both the check for an empty partial
+    /// snapshot and the snapshot itself go through here, so they always agree. See
+    /// [`Self::for_partial_snapshot`].
+    #[must_use]
+    pub fn for_partial_snapshot_from(self, source: &Self) -> (Option<SyncKind>, Self) {
+        self.for_partial_snapshot(&source.generations, max_version(&source.segments))
+    }
+
     /// The reader's manifest, as the source compares it with its own files to build a partial
     /// snapshot.
     ///

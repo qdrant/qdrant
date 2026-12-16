@@ -13,7 +13,7 @@ use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
 use segment::types::{SegmentConfig, SeqNumberType, SnapshotFormat};
 use shard::files::{APPLIED_SEQ_FILE, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
-use shard::generations::SnapshotGenerations;
+use shard::generations::{ShardGenerations, SnapshotGenerations};
 use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
@@ -32,18 +32,30 @@ use crate::update_workers::applied_seq::AppliedSeqHandler;
 
 impl LocalShard {
     pub async fn snapshot_manifest(&self) -> CollectionResult<SnapshotManifest> {
+        let segments = self.segments.clone();
+        let generations = self.generations.clone();
         let task = {
             let _runtime = self.search_runtime.tokio_handle().enter();
 
-            let segments = self.segments.clone();
-            cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().segment_manifests())
+            cancel::blocking::spawn_cancel_on_drop(move |_| {
+                Self::build_snapshot_manifest(&segments.read(), &generations)
+            })
         };
 
-        let segments = task.await??;
-        // Judged against the manifest's own versions, so they describe exactly these files
-        let generations = self
-            .generations
-            .visible(snapshot_manifest::max_version(&segments));
+        Ok(task.await??)
+    }
+
+    /// Manifest of `segments`, with `generations` judged against the manifest's own versions, so
+    /// they describe exactly these files.
+    ///
+    /// A partial snapshot compares the reader's manifest against this manifest, see
+    /// [`SnapshotManifest::for_partial_snapshot_from`].
+    fn build_snapshot_manifest(
+        segments: &SegmentHolder,
+        generations: &ShardGenerations,
+    ) -> OperationResult<SnapshotManifest> {
+        let segments = segments.segment_manifests()?;
+        let generations = generations.visible(snapshot_manifest::max_version(&segments));
         Ok(SnapshotManifest::new(generations, segments))
     }
 
@@ -177,22 +189,25 @@ impl LocalShard {
                 }
 
                 // Compare the reader's manifest with this shard's files only as far as both share
-                // a history. The version is read before snapshotting: if updates arrive
+                // a history. The source manifest is taken before snapshotting: if updates arrive
                 // meanwhile, the fork point can only come out lower, and more files are sent.
-                let manifest = manifest.map(|manifest| {
-                    let source_version = segments.read().max_segment_version();
-                    let (sync_kind, manifest) =
-                        manifest.for_partial_snapshot(&generations, source_version);
-                    log::debug!(
-                        "Partial snapshot of shard at version {source_version}: {}",
-                        match sync_kind {
-                            Some(sync_kind) => format!("{sync_kind:?}"),
-                            None => "reader has no visible generations, its manifest is kept"
-                                .to_string(),
-                        },
-                    );
-                    manifest
-                });
+                let manifest = match manifest {
+                    Some(manifest) => {
+                        let source = Self::build_snapshot_manifest(&segments.read(), &generations)?;
+                        let (sync_kind, manifest) = manifest.for_partial_snapshot_from(&source);
+                        log::debug!(
+                            "Partial snapshot of shard at version {}: {}",
+                            snapshot_manifest::max_version(source.segments()),
+                            match sync_kind {
+                                Some(sync_kind) => format!("{sync_kind:?}"),
+                                None => "reader has no visible generations, its manifest is kept"
+                                    .to_string(),
+                            },
+                        );
+                        Some(manifest)
+                    }
+                    None => None,
+                };
 
                 let snapshot_version = snapshot_all_segments(
                     segments.clone(),
