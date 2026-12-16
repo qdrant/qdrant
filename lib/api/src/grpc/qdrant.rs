@@ -2113,7 +2113,7 @@ pub struct LocalShardInfo {
     /// History of the replica's data, as generations of updates. Replicas that share a generation
     /// have the same data up to where it ends on either of them.
     #[prost(message, optional, tag = "5")]
-    pub generations: ::core::option::Option<ShardHistory>,
+    pub history: ::core::option::Option<ShardHistory>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -16615,9 +16615,9 @@ pub struct LocalShardTelemetry {
         ::prost::alloc::string::String,
         u64,
     >,
-    /// Generations of the shard
+    /// History of the shard's data, as generations of updates
     #[prost(message, optional, tag = "13")]
-    pub generations: ::core::option::Option<ShardHistory>,
+    pub history: ::core::option::Option<ShardHistory>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]

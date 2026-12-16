@@ -455,7 +455,7 @@ async fn test_snapshot_recovery_adds_generation() {
 
     // Full snapshot of the source
     let (_snapshot_dir, snapshot_path) = take_snapshot(&source, None).await;
-    let snapshot_generations = read_snapshot_generations(&snapshot_path);
+    let snapshot_generations = read_snapshot_history(&snapshot_path);
     assert!(snapshot_generations.version > 0);
     assert_eq!(snapshot_generations.generations, source_generations);
 
@@ -486,15 +486,15 @@ async fn test_snapshot_recovery_adds_generation() {
         version: snapshot_generations.version,
         generations: source_generations.clone(),
     };
-    assert_eq!(reported_generations(&source).await, reported);
-    assert_eq!(reported_generations(&target).await, reported);
+    assert_eq!(reported_history(&source).await, reported);
+    assert_eq!(reported_history(&target).await, reported);
 
     // Partial snapshot of the source, after more updates, recovered by the target
     for id in 10..20 {
         upsert_point(&source, id).await;
     }
     let (_partial_dir, partial_path) = take_snapshot(&source, Some(target_manifest)).await;
-    let partial_generations = read_snapshot_generations(&partial_path);
+    let partial_generations = read_snapshot_history(&partial_path);
     assert!(partial_generations.version > snapshot_generations.version);
     assert_eq!(partial_generations.generations, source_generations);
 
@@ -510,7 +510,7 @@ async fn test_snapshot_recovery_adds_generation() {
     // A snapshot of the target, which has no updates of its own: its empty generation is left
     // out, so a shard recovered from it doesn't write under the target's id
     let (_chain_dir, chain_path) = take_snapshot(&target, None).await;
-    let chain_generations = read_snapshot_generations(&chain_path);
+    let chain_generations = read_snapshot_history(&chain_path);
     assert_eq!(chain_generations.generations, source_generations);
 
     let chain_dir = Builder::new()
@@ -561,7 +561,7 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
             RecoveryType::Partial => Some(local_manifest(&target).await),
         };
         let (_snapshot_dir, snapshot_path) = take_snapshot(&source, manifest).await;
-        let version = read_snapshot_generations(&snapshot_path).version;
+        let version = read_snapshot_history(&snapshot_path).version;
         fs_err::remove_file(snapshot_path.join(SNAPSHOT_GENERATIONS_FILE)).unwrap();
 
         recover(&target, &target_dir, &snapshot_path, recovery_type).await;
@@ -596,7 +596,7 @@ async fn test_partial_snapshot_from_diverged_source() {
 
     // W2 and the reader both start from a full snapshot of W1
     let (_fork_dir, fork_path) = take_snapshot(&w1, None).await;
-    let fork_point = read_snapshot_generations(&fork_path).version;
+    let fork_point = read_snapshot_history(&fork_path).version;
     let (_reader_fork_dir, reader_fork_path) = take_snapshot(&w1, None).await;
 
     let w2_dir = Builder::new().prefix("generations-w2").tempdir().unwrap();
@@ -721,7 +721,7 @@ async fn take_snapshot(
 }
 
 /// Reads the generations of an unpacked snapshot, before it's restored.
-fn read_snapshot_generations(snapshot_path: &Path) -> ShardHistory {
+fn read_snapshot_history(snapshot_path: &Path) -> ShardHistory {
     assert!(
         !generations_path(snapshot_path).exists(),
         "a snapshot carries no shard generations file",
@@ -775,7 +775,7 @@ async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
 }
 
 /// Generations of the local shard of `replica_set`, checking that cluster info and telemetry agree.
-async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardHistory {
+async fn reported_history(replica_set: &ShardReplicaSet) -> ShardHistory {
     let info = replica_set
         .local_history(Duration::from_secs(10))
         .await
@@ -788,7 +788,7 @@ async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardHistory {
         )
         .await
         .unwrap();
-    assert_eq!(telemetry.local.unwrap().generations, Some(info.clone()));
+    assert_eq!(telemetry.local.unwrap().history, Some(info.clone()));
 
     info
 }

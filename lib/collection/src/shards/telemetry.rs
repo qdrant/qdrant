@@ -81,7 +81,7 @@ pub struct LocalShardTelemetry {
     /// partial snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(false)]
-    pub generations: Option<ShardHistory>,
+    pub history: Option<ShardHistory>,
 }
 
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize, Default)]

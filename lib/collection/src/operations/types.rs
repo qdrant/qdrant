@@ -437,7 +437,7 @@ pub struct LocalShardInfo {
     /// generation have the same data up to where it ends on either of them, so they can be
     /// synced with partial snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub generations: Option<ShardHistory>,
+    pub history: Option<ShardHistory>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

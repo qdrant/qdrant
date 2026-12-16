@@ -93,7 +93,7 @@ impl LocalShard {
         } = size_stats;
         // Judged against the version read together with the size stats, so the segments are only
         // locked once
-        let generations = ShardHistory::new(version, &self.generations);
+        let history = ShardHistory::new(version, &self.generations);
 
         Ok(LocalShardTelemetry {
             variant_name: None,
@@ -119,7 +119,7 @@ impl LocalShard {
             indexed_only_excluded_vectors: (!index_only_excluded_vectors.is_empty())
                 .then_some(index_only_excluded_vectors),
             update_queue: Some(self.local_update_queue_info().await),
-            generations: Some(generations),
+            history: Some(history),
         })
     }
 

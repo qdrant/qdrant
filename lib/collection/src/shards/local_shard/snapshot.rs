@@ -221,9 +221,9 @@ impl LocalShard {
 
                 // The generations are judged against the snapshotted segments, so that the
                 // recovered shard's new generation starts where its data does
-                let snapshot_generations = ShardHistory::new(snapshot_version, &generations);
+                let snapshot_history = ShardHistory::new(snapshot_version, &generations);
                 let snapshot_generations_json =
-                    serde_json::to_vec(&snapshot_generations).map_err(|err| {
+                    serde_json::to_vec(&snapshot_history).map_err(|err| {
                         CollectionError::service_error(format!(
                             "failed to serialize shard generations into JSON: {err}"
                         ))
