@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use bitvec::vec::BitVec;
 use common::bitvec::BitSliceExt;
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
+use common::flags::feature_flags;
 use common::fs::{atomic_save, atomic_save_bin};
 use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::MmapFs;
@@ -23,7 +24,10 @@ use crate::index::hnsw_index::entry_points::EntryPoints;
 #[cfg(test)]
 use crate::index::hnsw_index::graph_layers::SearchAlgorithm;
 use crate::index::hnsw_index::graph_layers::{GraphLayers, GraphLayersBase};
-use crate::index::hnsw_index::graph_links::{GraphLinksResidency, serialize_graph_links};
+use crate::index::hnsw_index::graph_links::{
+    GraphLinksFormat, GraphLinksResidency, UpperReindexFile, save_upper_reindex,
+    serialize_graph_links,
+};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::visited_pool::{VisitedListHandle, VisitedPool};
 
@@ -234,6 +238,20 @@ impl GraphLayersBuilder {
         };
         let links =
             GraphLinks::load_universal(&MmapFs, &links_path, format_param.as_format(), residency)?;
+        // The batched reader (`GraphLinksFile`) of serverless deployments
+        // loads the reindex entries of levels > 0 from a compact sidecar.
+        // It only reads compressed formats.
+        let upper_reindex_file = if feature_flags().serverless_compatible() {
+            match format_param.as_format() {
+                GraphLinksFormat::Compressed | GraphLinksFormat::CompressedWithVectors => {
+                    save_upper_reindex(path, &links)?;
+                    UpperReindexFile::Present
+                }
+                GraphLinksFormat::Plain => UpperReindexFile::Absent,
+            }
+        } else {
+            UpperReindexFile::Absent
+        };
 
         let entry_points = self.entry_points.into_inner();
 
@@ -251,6 +269,7 @@ impl GraphLayersBuilder {
             entry_points,
             visited_pool: self.visited_pool,
             residency,
+            upper_reindex_file,
         })
     }
 
@@ -263,6 +282,7 @@ impl GraphLayersBuilder {
             entry_points: self.entry_points.into_inner(),
             visited_pool: self.visited_pool,
             residency: GraphLinksResidency::Pinned,
+            upper_reindex_file: UpperReindexFile::Absent,
         }
     }
 

@@ -150,6 +150,7 @@ fn test_search_on_level(#[case] format: GraphLinksFormat) {
         entry_points: EntryPoints::new(entry_points_num),
         visited_pool: VisitedPool::new(),
         residency: GraphLinksResidency::Pinned,
+        upper_reindex_file: UpperReindexFile::Absent,
     };
 
     let linking_idx: PointOffsetType = 7;
