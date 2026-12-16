@@ -4,9 +4,9 @@ import pytest
 import requests
 
 from .helpers.collection_setup import basic_collection_setup, drop_collection
-from .helpers.helpers import qdrant_host_headers, request_with_validation
+from .helpers.helpers import qdrant_host_headers, request_with_validation, skip_if_distributed_mode
 from .helpers.settings import QDRANT_HOST
-from .helpers.snapshot import edit_snapshot_file
+from .helpers.snapshot import edit_snapshot_file, rewrite_snapshot
 
 
 @pytest.fixture(autouse=True)
@@ -391,3 +391,73 @@ def test_recover_partial_snapshot_with_invalid_replica_state_is_bad_request(coll
         response.content,
         f"/collections/{collection_name}/shards/0/snapshot/partial/recover",
     )
+
+
+def _shard_snapshot(collection_name, kind):
+    # A full or partial snapshot of shard 0, and the endpoint to recover it with
+    if kind == 'shard':
+        response = requests.get(
+            f"{QDRANT_HOST}/collections/{collection_name}/shards/0/snapshot",
+            headers=qdrant_host_headers(),
+        )
+        endpoint = f"/collections/{collection_name}/shards/0/snapshots/upload"
+    else:
+        response = requests.post(
+            f"{QDRANT_HOST}/collections/{collection_name}/shards/0/snapshot/partial/create",
+            json={'segments': {}},
+            headers=qdrant_host_headers(),
+        )
+        endpoint = f"/collections/{collection_name}/shards/0/snapshot/partial/recover"
+    assert response.ok
+    return response.content, endpoint
+
+
+def _recover_shard_snapshot(snapshot, endpoint):
+    return requests.post(
+        f"{QDRANT_HOST}{endpoint}",
+        params={'wait': 'true'},
+        files={'snapshot': ('bad.snapshot', snapshot, 'application/octet-stream')},
+        headers=qdrant_host_headers(),
+    )
+
+
+@pytest.mark.parametrize('kind', ['shard', 'partial'])
+def test_recover_shard_snapshot_without_local_data_in_local_mode_is_bad_request(collection_name, kind):
+    import json
+
+    skip_if_distributed_mode()
+
+    def drop_local_data(raw):
+        state = json.loads(raw)
+        state['is_local'] = False
+        return json.dumps(state).encode()
+
+    snapshot, endpoint = _shard_snapshot(collection_name, kind)
+    snapshot = edit_snapshot_file(snapshot, 'replica_state.json', drop_local_data)
+    response = _recover_shard_snapshot(snapshot, endpoint)
+    assert response.status_code == 400
+    assert 'snapshot has a shard without local data' in response.text
+    assert '-shard-0' not in response.text
+
+
+@pytest.mark.parametrize('kind', ['shard', 'partial'])
+def test_recover_shard_snapshot_without_segments_is_bad_request(collection_name, kind):
+    snapshot, endpoint = _shard_snapshot(collection_name, kind)
+    snapshot = rewrite_snapshot(snapshot, drop=lambda name: name.startswith('segments'))
+    response = _recover_shard_snapshot(snapshot, endpoint)
+    assert response.status_code == 400
+    assert 'Snapshot shard has local data, but no segments' in response.text
+    assert '-shard-0' not in response.text
+
+
+@pytest.mark.parametrize('kind', ['shard', 'partial'])
+def test_recover_shard_snapshot_with_corrupt_segment_hides_path(collection_name, kind):
+    def corrupt_segments(name, data):
+        return b'corrupt' if name.startswith('segments/') else data
+
+    snapshot, endpoint = _shard_snapshot(collection_name, kind)
+    snapshot = rewrite_snapshot(snapshot, edit=corrupt_segments)
+    response = _recover_shard_snapshot(snapshot, endpoint)
+    assert response.status_code == 500
+    assert 'from snapshot, see server logs' in response.text
+    assert '-shard-0' not in response.text

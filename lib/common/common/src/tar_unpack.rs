@@ -42,7 +42,9 @@ pub fn tar_unpack_reader<R: io::Read>(reader: R, dst: &Path) -> Result<R, io::Er
             }
         }
 
-        entry.unpack_in(dst)?;
+        entry
+            .unpack_in(dst)
+            .map_err(|err| tar_error("unable to unpack entry", err))?;
         if let Some(path) = unpacked_path(dst, &entry.path()?) {
             normalize_permissions(&path)?;
         }

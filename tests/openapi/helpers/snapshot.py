@@ -23,3 +23,22 @@ def edit_snapshot_file(snapshot: bytes, file_name: str, edit) -> bytes:
         info.size = len(content)
         dst.addfile(info, io.BytesIO(content))
     return out.getvalue()
+
+
+def rewrite_snapshot(snapshot: bytes, drop=lambda name: False, edit=lambda name, data: data) -> bytes:
+    # The snapshot without the entries `drop` selects, and each file passed through `edit`
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(snapshot)) as src, tarfile.open(fileobj=out, mode='w') as dst:
+        for info in src.getmembers():
+            name = info.name.removeprefix('./')
+            if drop(name):
+                continue
+            if not info.isfile():
+                dst.addfile(info)
+                continue
+            data = edit(name, src.extractfile(info).read())
+            # Python can't write sparse entries back, store them as regular files
+            info.type = tarfile.REGTYPE
+            info.size = len(data)
+            dst.addfile(info, io.BytesIO(data))
+    return out.getvalue()
