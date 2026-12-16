@@ -82,7 +82,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             load_profile,
             pools,
             waterline,
-            local_mirror_dir,
+            mirrors,
         } = options;
         let is_stopped: &AtomicBool = scope.is_stopped();
         let _scope = scope.handoff().into_scope();
@@ -118,7 +118,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             load_profile,
             live_reload_lock: Default::default(),
             waterline: waterline.map(|highest| Mutex::new(Waterline { highest, gate: 0 })),
-            local_cleanup: local_mirror_dir.map(LocalCleanup::new),
+            local_cleanup: mirrors
+                .as_ref()
+                .map(|mirrors| mirrors.local_dir_for(path).map(LocalCleanup::new))
+                .transpose()?,
+            mirrors,
         };
         shard.live_reload_impl(is_stopped, waterline)?;
 

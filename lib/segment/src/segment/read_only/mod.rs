@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
-use common::universal_io::CachedFs;
+use common::universal_io::{CachedFs, DiskCacheConfig};
 use uuid::Uuid;
 
 use crate::id_tracker::mutable_id_tracker::read_only::LiveReloadResult;
@@ -105,6 +105,18 @@ pub type ReadOnlySegmentReadViewFor<'s, S> = SegmentReadView<
 >;
 
 impl<S: UniversalReadExt + 'static> ReadOnlySegment<S> {
+    /// Set the disk cache keeping mirrors of this segment's files across opens: each
+    /// [`live_reload`](Self::live_reload) then deletes the kept mirrors of the file versions it
+    /// saw replaced or removed, see [`CachedFs::retire`].
+    pub fn set_mirrors(&mut self, mirrors: Option<Arc<DiskCacheConfig>>) {
+        self.reload_fs.get_mut().set_mirrors(mirrors);
+    }
+
+    /// The disk cache set by [`Self::set_mirrors`].
+    pub fn mirrors(&mut self) -> Option<Arc<DiskCacheConfig>> {
+        self.reload_fs.get_mut().mirrors().cloned()
+    }
+
     pub fn with_view<T>(&self, f: impl FnOnce(ReadOnlySegmentReadViewFor<'_, S>) -> T) -> T {
         let id_tracker = self.id_tracker.borrow();
         let payload_index = self.payload_index.borrow();

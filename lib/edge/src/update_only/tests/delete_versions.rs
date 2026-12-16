@@ -109,7 +109,7 @@ fn open_gated_with(
             load_profile: None,
             pools: Default::default(),
             waterline: Some(waterline),
-            local_mirror_dir: None,
+            mirrors: None,
         },
         &EdgeScope::new(),
     )

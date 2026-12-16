@@ -337,7 +337,8 @@ where
     let uuid = segment.uuid;
     log::warn!("live_reload of segment {uuid} failed, reopening it: {reload_err}");
     match ReadOnlySegment::open_gated(fs, &segment.segment_path, uuid, None, load_profile, gating) {
-        Ok(reopened) => {
+        Ok(mut reopened) => {
+            reopened.set_mirrors(segment.mirrors());
             *segment = reopened;
             Ok(())
         }

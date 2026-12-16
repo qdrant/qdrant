@@ -442,7 +442,7 @@ mod store {
                 ),
                 pools: Default::default(),
                 waterline: None,
-                local_mirror_dir: None,
+                mirrors: None,
             },
             &EdgeScope::new(),
         )

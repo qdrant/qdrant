@@ -127,6 +127,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
 
         if pending.is_empty() {
             id_tracker.borrow_mut().publish_staged();
+            fs.retire();
             fs.rotate_cache_file_info();
             return Ok(());
         }
@@ -154,6 +155,8 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         // delta and rotate file info.
         id_tracker.borrow_mut().publish_staged();
         *pending = LiveReloadResult::default();
+        // The handles of replaced and removed files dropped in the reloads above.
+        fs.retire();
         fs.rotate_cache_file_info();
 
         Ok(())

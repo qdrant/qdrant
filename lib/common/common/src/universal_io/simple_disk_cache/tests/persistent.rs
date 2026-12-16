@@ -252,3 +252,48 @@ fn mirror_names_are_random_suffixes_of_the_base() {
     );
     assert_eq!(cache.local_path.parent(), base.parent());
 }
+
+#[test]
+fn retire_deletes_the_kept_mirror_of_the_retired_version() {
+    let _scope = ambient::test_guard();
+    let scn = Scenario::persistent(BLOCK_SIZE * 2);
+
+    let cache = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&cache, 0);
+    let path = cache.local_path.clone();
+    drop(cache);
+    assert!(path.exists());
+
+    scn.config.retire_mirror(&scn.remote_path, "v1");
+    assert!(!path.exists());
+    assert!(!scn.meta_path().exists());
+}
+
+#[test]
+fn retire_puts_back_the_meta_of_another_version() {
+    let _scope = ambient::test_guard();
+    let scn = Scenario::persistent(BLOCK_SIZE * 2);
+
+    let cache = scn.open_kept(Populate::No, "v2", OpenPath::Sync);
+    read_block(&cache, 0);
+    let path = cache.local_path.clone();
+    drop(cache);
+
+    scn.config.retire_mirror(&scn.remote_path, "v1");
+    assert!(path.exists());
+    assert!(scn.meta_path().exists());
+    let reopened = scn.open_kept(Populate::No, "v2", OpenPath::Sync);
+    assert_eq!(reopened.local_path, path);
+}
+
+#[test]
+fn retire_keeps_the_mirror_of_a_live_instance() {
+    let _scope = ambient::test_guard();
+    let scn = Scenario::persistent(BLOCK_SIZE * 2);
+
+    let cache = scn.open_kept(Populate::No, "v1", OpenPath::Sync);
+    read_block(&cache, 0);
+    scn.config.retire_mirror(&scn.remote_path, "v1");
+    assert!(cache.local_path.exists());
+    assert_eq!(read_block(&cache, 0), scn.data[..BLOCK_SIZE]);
+}

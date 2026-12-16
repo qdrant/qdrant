@@ -1,11 +1,12 @@
-//! [`ReadOnlyOpenOptions::local_mirror_dir`]: a follower removes from its local mirror the
+//! [`ReadOnlyOpenOptions::mirrors`]: a follower removes from its local mirror the
 //! directories of the segments and components it dropped, and of segments the manifest no
 //! longer lists.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use common::universal_io::{MmapFile, MmapFs};
+use common::universal_io::{DiskCacheConfig, MmapFile, MmapFs};
 use shard::files::SEGMENTS_PATH;
 use shard::operations::CollectionUpdateOperations::PointOperation;
 use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
@@ -20,7 +21,9 @@ const MIRRORED_FILE: &str = "mirrored.partial";
 
 fn open_mirrored_follower(path: &Path, local: &Path) -> ReadOnlyEdgeShard<MmapFile> {
     let options = ReadOnlyOpenOptions {
-        local_mirror_dir: Some(local.to_path_buf()),
+        mirrors: Some(Arc::new(
+            DiskCacheConfig::new(path.to_path_buf(), local.to_path_buf()).unwrap(),
+        )),
         ..ReadOnlyOpenOptions::default()
     };
     ReadOnlyEdgeShard::<MmapFile>::open_with_enumerator(

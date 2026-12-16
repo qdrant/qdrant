@@ -25,6 +25,7 @@ pub(crate) mod tests;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use common::universal_io::DiskCacheConfig;
 pub use live_reload::LiveReloadOutcome;
 use parking_lot::{Mutex, RwLock};
 use segment::data_types::load_profile::LoadProfile;
@@ -68,16 +69,19 @@ pub struct ReadOnlyOpenOptions {
     /// and listed in the manifest. Deletes up to it apply once every listed segment loads; newer
     /// ones are held. `None` applies every delete as soon as it is read.
     pub waterline: Option<SeqNumberType>,
-    /// Local directory mirroring the shard root file by file, e.g. the share of a disk cache's
-    /// local dir that keeps mirrors across opens (`MirrorMode::Persistent`) for this shard: the
-    /// shard file `<path>/<rel>` must be mirrored under `<local_mirror_dir>/<rel>`.
+    /// The disk cache the shard is read through, when it keeps mirrors across opens
+    /// (`MirrorMode::Persistent`); the shard path must be under its remote dir.
     ///
-    /// Each live_reload, the open one included, then removes from it the directories the follower
-    /// no longer uses: those of segments neither listed by the manifest nor held (once no reader
-    /// holds them anymore), and those of field indexes and vectors a config reload dropped.
-    /// Anything under it that is not a segment directory is left alone. The follower must be the
-    /// only user of the directory. `None` removes nothing.
-    pub local_mirror_dir: Option<PathBuf>,
+    /// Each live_reload, the open one included, then removes from its local dir what the follower
+    /// no longer uses:
+    /// - the directories of segments neither listed by the manifest nor held (once no reader holds
+    ///   them anymore), and those of field indexes and vectors a config reload dropped. Anything
+    ///   under it that is not a segment directory is left alone. The follower must be the only
+    ///   user of the shard's share of the local dir;
+    /// - the kept mirrors of the files a segment reload saw replaced or removed.
+    ///
+    /// `None` removes nothing.
+    pub mirrors: Option<Arc<DiskCacheConfig>>,
 }
 
 /// Read-only follower view over an edge shard's on-disk directory.
@@ -118,8 +122,10 @@ pub struct ReadOnlyEdgeShard<S: UniversalReadExt + 'static> {
     /// ([`open_with_waterline`](Self::open_with_waterline)). `None` applies every delete as soon
     /// as it is read.
     waterline: Option<Mutex<Waterline>>,
+    /// See [`ReadOnlyOpenOptions::mirrors`]; handed to every segment the follower loads.
+    mirrors: Option<Arc<DiskCacheConfig>>,
     /// Removes the local mirror directories the follower no longer uses, for a follower opened
-    /// with a [`local_mirror_dir`](ReadOnlyOpenOptions::local_mirror_dir).
+    /// with [`mirrors`](ReadOnlyOpenOptions::mirrors).
     local_cleanup: Option<LocalCleanup<S>>,
 }
 

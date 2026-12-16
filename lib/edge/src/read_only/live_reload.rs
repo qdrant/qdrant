@@ -157,7 +157,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     }
 
     /// Remove the local mirror directories the follower no longer uses, see
-    /// [`ReadOnlyOpenOptions::local_mirror_dir`](crate::ReadOnlyOpenOptions::local_mirror_dir).
+    /// [`ReadOnlyOpenOptions::mirrors`](crate::ReadOnlyOpenOptions::mirrors).
     /// Runs under the live_reload lock, so no load is creating the directory of a new segment.
     fn remove_unused_local_dirs(&self, listed: &HashMap<Uuid, ListedSegment>) {
         let Some(cleanup) = &self.local_cleanup else {
@@ -310,7 +310,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
                 .map(|(uuid, listing)| (*uuid, listing.path.clone()))
                 .collect()
         };
-        let loaded = load_segments_parallel::<S>(
+        let mut loaded = load_segments_parallel::<S>(
             &self.load_pool,
             &self.fs,
             new_segments,
@@ -318,6 +318,9 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             gating,
             is_stopped,
         )?;
+        for (_, segment) in &mut loaded {
+            segment.set_mirrors(self.mirrors.clone());
+        }
 
         // The swap below and the config re-derivation that follows it are one indivisible step:
         // a config lagging behind the segment set must never be observable.

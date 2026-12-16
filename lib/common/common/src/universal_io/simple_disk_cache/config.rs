@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use fs_err as fs;
 
+use super::meta;
 use crate::universal_io::{UioResult, UniversalIoError};
 
 /// Suffix appended to every local cache file so local mirrors can't be
@@ -71,6 +72,15 @@ impl DiskCacheConfig {
     /// which each open suffixes with a random name;
     /// `NotFound` if `remote_path` isn't under `remote_dir`.
     pub fn local_path_for(&self, remote_path: &Path) -> UioResult<PathBuf> {
+        let mut local = self.local_dir_for(remote_path)?;
+        local.as_mut_os_string().push(LOCAL_FILE_SUFFIX);
+        Ok(local)
+    }
+
+    /// Maps a remote directory to the local directory holding the mirrors of
+    /// the files under it (`<local_dir>/<rel>`); `NotFound` if `remote_path`
+    /// isn't under `remote_dir`.
+    pub fn local_dir_for(&self, remote_path: &Path) -> UioResult<PathBuf> {
         let resolved = canonicalize_remote(remote_path);
         let rel =
             resolved
@@ -78,10 +88,39 @@ impl DiskCacheConfig {
                 .map_err(|_| UniversalIoError::NotFound {
                     path: remote_path.to_path_buf(),
                 })?;
+        Ok(self.local_dir.join(rel))
+    }
 
-        let mut local = self.local_dir.join(rel);
-        local.as_mut_os_string().push(LOCAL_FILE_SUFFIX);
-        Ok(local)
+    /// Delete the kept mirror of `remote_path` if its meta names the version
+    /// `etag`, which the caller knows the remote no longer has: no open would
+    /// ever take it. A meta of any other version is put back. Best effort, and
+    /// a no-op for [`MirrorMode::PerOpen`], which keeps nothing.
+    ///
+    /// A handle of that version still alive keeps its mirror; if it drops
+    /// later, it leaves a meta this call cannot see.
+    pub fn retire_mirror(&self, remote_path: &Path, etag: &str) {
+        match self.mirror_mode {
+            MirrorMode::PerOpen => return,
+            MirrorMode::Persistent => {}
+        }
+        let Ok(base) = self.local_path_for(remote_path) else {
+            return;
+        };
+        let meta = match meta::take(&base) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return,
+            Err(err) => {
+                log::warn!("Cannot take the meta of {}: {err}", base.display());
+                return;
+            }
+        };
+        if meta.etag == etag {
+            let _ = fs::remove_file(&meta.mirror);
+        } else if let Err(err) = meta::store(&base, &meta) {
+            log::warn!("Cannot put back the meta of {}: {err}", base.display());
+            // Nothing names the mirror anymore.
+            let _ = fs::remove_file(&meta.mirror);
+        }
     }
 }
 

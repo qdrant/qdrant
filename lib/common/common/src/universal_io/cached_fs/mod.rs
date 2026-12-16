@@ -13,8 +13,8 @@ mod async_io;
 use crate::ambient::AmbientFutureExt as _;
 use crate::mmap::AdviceSetting;
 use crate::universal_io::{
-    CachedReadFs, ListedFile, OpenExtra, OpenOptions, Populate, UioResult, UniversalIoError,
-    UniversalReadFs, UniversalReadFsAsync, UniversalWriteFs,
+    CachedReadFs, DiskCacheConfig, ListedFile, OpenExtra, OpenOptions, Populate, UioResult,
+    UniversalIoError, UniversalReadFs, UniversalReadFsAsync, UniversalWriteFs,
 };
 
 #[derive(Clone, Debug)]
@@ -114,6 +114,9 @@ where
     /// Previous listing snapshot.
     previous_files_info: Option<HashMap<PathBuf, FileInfo>>,
     files_prefetched: Arc<Mutex<HashMap<PathBuf, ScheduledFile<Fs::File>>>>,
+    /// Disk cache keeping mirrors across opens under the files of this
+    /// listing, whose retired versions [`CachedFs::retire`] deletes.
+    mirrors: Option<Arc<DiskCacheConfig>>,
 }
 
 enum ScheduledFile<S: 'static> {
@@ -143,6 +146,7 @@ impl<Fs: UniversalReadFs> Clone for CachedFs<Fs> {
             files_info,
             previous_files_info,
             files_prefetched,
+            mirrors,
         } = self;
         Self {
             fs: fs.clone(),
@@ -150,6 +154,7 @@ impl<Fs: UniversalReadFs> Clone for CachedFs<Fs> {
             files_info: files_info.clone(),
             previous_files_info: previous_files_info.clone(),
             files_prefetched: files_prefetched.clone(),
+            mirrors: mirrors.clone(),
         }
     }
 }
@@ -162,7 +167,21 @@ impl<Fs: UniversalReadFs> CachedFs<Fs> {
             files_info: None,
             previous_files_info: None,
             files_prefetched: Arc::new(Mutex::new(HashMap::new())),
+            mirrors: None,
         })
+    }
+
+    /// Set the disk cache whose kept mirrors of the files of this listing
+    /// [`CachedFs::retire`] deletes once their versions are gone. The `fs`
+    /// does not need to be that disk cache: any backend reading through it
+    /// (or none, then nothing is ever kept) works.
+    pub fn set_mirrors(&mut self, mirrors: Option<Arc<DiskCacheConfig>>) {
+        self.mirrors = mirrors;
+    }
+
+    /// The disk cache set by [`CachedFs::set_mirrors`].
+    pub fn mirrors(&self) -> Option<&Arc<DiskCacheConfig>> {
+        self.mirrors.as_ref()
     }
 
     /// The wrapped inner filesystem.
@@ -282,6 +301,51 @@ impl<Fs: UniversalReadFs> CachedFs<Fs> {
             .collect();
 
         self.files_info = Some(files_info);
+    }
+
+    /// Delete the kept disk-cache mirror (see [`CachedFs::set_mirrors`]) of
+    /// every file version of the previous listing that the current one no
+    /// longer has: the path is gone, or lists another etag. Nothing opens such
+    /// a version again. A no-op without mirrors.
+    ///
+    /// Call it before [`CachedReadFs::rotate_cache_file_info`], after the
+    /// handles of the retired versions were dropped: a handle dropping later
+    /// leaves a meta this call cannot see.
+    pub fn retire(&self) {
+        let Some(mirrors) = &self.mirrors else {
+            return;
+        };
+        for (path, etag) in self.retired_versions() {
+            mirrors.retire_mirror(path, etag);
+        }
+    }
+
+    /// File versions, as path and etag, of the previous listing that the
+    /// current one no longer has.
+    ///
+    /// Only versions with an etag on both sides are compared; a path whose
+    /// current listing has no etag is kept. The current listing must cover
+    /// every path of the previous one (a full LIST, not a select), or the
+    /// paths it skips count as removed. Empty until the previous listing is
+    /// rotated in and a new one is taken.
+    fn retired_versions(&self) -> impl Iterator<Item = (&Path, &str)> {
+        let listings = self
+            .previous_files_info
+            .as_ref()
+            .zip(self.files_info.as_ref());
+        listings.into_iter().flat_map(|(previous, current)| {
+            previous.iter().filter_map(|(path, info)| {
+                let etag = info.etag.as_deref()?;
+                let retired = match current.get(path) {
+                    None => true,
+                    Some(current) => current
+                        .etag
+                        .as_deref()
+                        .is_some_and(|current| current != etag),
+                };
+                retired.then_some((path.as_path(), etag))
+            })
+        })
     }
 
     /// Set or remove file info in the snapshot depending on whether `file_info` is `Some`.
@@ -578,6 +642,7 @@ impl<Fs: UniversalReadFs> Debug for CachedFs<Fs> {
             files_info,
             previous_files_info,
             files_prefetched,
+            mirrors,
         } = self;
         f.debug_struct("CachedReadFs")
             .field("fs", fs)
@@ -585,6 +650,7 @@ impl<Fs: UniversalReadFs> Debug for CachedFs<Fs> {
             .field("files_info", files_info)
             .field("previous_files_info", previous_files_info)
             .field("files_prefetched", &*files_prefetched.lock())
+            .field("mirrors", mirrors)
             .finish()
     }
 }
@@ -627,5 +693,67 @@ where
         options: OpenOptions,
     ) -> UioResult<Self::AppendFile> {
         self.fs.open_append(path, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{CachedFs, FileInfo};
+    use crate::universal_io::{CachedReadFs as _, MmapFs};
+
+    fn info(etag: Option<&str>) -> FileInfo {
+        FileInfo {
+            size: 1,
+            last_modified: None,
+            etag: etag.map(str::to_string),
+        }
+    }
+
+    fn retired(fs: &CachedFs<MmapFs>) -> Vec<(PathBuf, String)> {
+        let mut retired: Vec<_> = fs
+            .retired_versions()
+            .map(|(path, etag)| (path.to_path_buf(), etag.to_string()))
+            .collect();
+        retired.sort();
+        retired
+    }
+
+    #[test]
+    fn retire_reports_removed_and_replaced_versions() {
+        let mut fs = CachedFs::new(MmapFs, Path::new("seg")).unwrap();
+        let path = |name: &str| Path::new("seg").join(name);
+        assert!(retired(&fs).is_empty());
+
+        for (name, etag) in [
+            ("same", Some("v1")),
+            ("replaced", Some("v1")),
+            ("removed", Some("v1")),
+            ("no_etag", None),
+            ("etag_lost", Some("v1")),
+        ] {
+            fs.set_file_info(path(name), Some(info(etag)));
+        }
+        assert!(retired(&fs).is_empty(), "no previous listing yet");
+
+        fs.rotate_cache_file_info();
+        assert!(retired(&fs).is_empty(), "no current listing yet");
+
+        for (name, etag) in [
+            ("same", Some("v1")),
+            ("replaced", Some("v2")),
+            ("etag_lost", None),
+            ("added", Some("v1")),
+        ] {
+            fs.set_file_info(path(name), Some(info(etag)));
+        }
+        assert_eq!(
+            retired(&fs),
+            vec![
+                (path("removed"), "v1".to_string()),
+                (path("replaced"), "v1".to_string()),
+            ],
+        );
     }
 }

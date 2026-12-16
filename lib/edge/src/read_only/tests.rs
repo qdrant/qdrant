@@ -212,7 +212,7 @@ fn follower_with_load_profile_serves_reads() {
             load_profile: Some(scroll_request.load_profile()),
             pools: Default::default(),
             waterline: None,
-            local_mirror_dir: None,
+            mirrors: None,
         },
         &EdgeScope::new(),
     )
@@ -406,7 +406,7 @@ fn provided_config_overrides_tunables_at_open() {
             load_profile: None,
             pools: Default::default(),
             waterline: None,
-            local_mirror_dir: None,
+            mirrors: None,
         },
         &EdgeScope::new(),
     )

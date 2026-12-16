@@ -170,7 +170,7 @@ where
         load_profile,
         pools: ReadOnlyEdgeShardPools::default(),
         waterline: None,
-        local_mirror_dir: None,
+        mirrors: None,
     };
 
     let before_open = phases.start();
