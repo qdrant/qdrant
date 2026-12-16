@@ -6,7 +6,8 @@ use itertools::Itertools;
 
 use super::StructPayloadIndexReadView;
 use super::materialization::{
-    ConvertedCondition, MaterializationHint, PostingMerge, merge_postings, reads_posting_list,
+    ConvertedCondition, MaterializationHint, PostingMerge, merge_postings, posting_read_cost,
+    reads_posting_list,
 };
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
@@ -380,7 +381,9 @@ where
             return Ok(None);
         };
         for index in indexes {
-            if !expected_checks.reads_posting(estimation.exp, index.is_cold()) {
+            let entries_per_check =
+                (index.posting_entries_per_check() / posting_read_cost(condition)).max(1);
+            if !expected_checks.reads_posting(estimation.exp, index.is_cold(), entries_per_check) {
                 continue;
             }
             let context = hint.point_set_context(self.id_tracker.total_point_count());

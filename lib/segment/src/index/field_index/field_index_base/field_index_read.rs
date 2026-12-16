@@ -51,6 +51,13 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     /// [`Memory::Cold`]: crate::types::Memory::Cold
     fn is_cold(&self) -> bool;
 
+    /// Posting-list entries worth reading up front to avoid one point check through this
+    /// index held in RAM, half the measured ratio of their costs: 2 for numeric and bool
+    /// indexes (a check is ~20-35 ns), 4 for value maps (keyword, integer lookup, uuid:
+    /// ~30-60 ns, more with several values per point), 8 for full-text (~85 ns: the check
+    /// walks the point's tokens). A posting entry costs ~4.5 ns to read into a set.
+    fn posting_entries_per_check(&self) -> usize;
+
     /// Number of values for `point_id`.
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;
 
