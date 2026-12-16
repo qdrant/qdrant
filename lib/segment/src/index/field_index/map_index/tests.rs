@@ -150,6 +150,7 @@ where
         let index_values: HashSet<<N as MapIndexKey>::Owned> = index
             .get_values(idx as PointOffsetType)
             .unwrap()
+            .unwrap()
             .map(|v| MapIndexKey::to_owned(v.as_ref()))
             .collect();
         let index_values: HashSet<&N> = index_values.iter().map(|v| v.borrow()).collect();
@@ -220,6 +221,7 @@ fn test_index_non_ascending_insertion(#[case] on_disk: bool) {
         let values = HashSet::from_iter(values);
         let res: HashSet<_> = index
             .get_values(idx as u32)
+            .unwrap()
             .unwrap()
             .map(|i| *i as i32)
             .collect();
@@ -323,7 +325,11 @@ fn test_mmap_get_values_hw_counter() {
     let index = load_map_index::<IntPayloadType>(&data, temp_dir.path(), IndexType::Mmap);
 
     for idx in 0..data.len() {
-        let _values: Vec<_> = index.get_values(idx as PointOffsetType).unwrap().collect();
+        let _values: Vec<_> = index
+            .get_values(idx as PointOffsetType)
+            .unwrap()
+            .unwrap()
+            .collect();
     }
 
     assert!(
@@ -337,7 +343,11 @@ fn test_mmap_get_values_hw_counter() {
 
     let _scope2 = ambient::test_guard();
     for idx in 0..data.len() {
-        let _values: Vec<_> = index2.get_values(idx as PointOffsetType).unwrap().collect();
+        let _values: Vec<_> = index2
+            .get_values(idx as PointOffsetType)
+            .unwrap()
+            .unwrap()
+            .collect();
     }
 
     assert_eq!(
@@ -403,14 +413,14 @@ fn test_map_index_reload(#[case] index_type: IndexType) {
     let _scope = ambient::test_guard();
     for id in [1u32, 2, 5] {
         assert_eq!(
-            new_index.values_count(id),
+            new_index.values_count(id).unwrap(),
             0,
             "deleted point {id} should have no values after reload",
         );
     }
     for id in [0u32, 3, 4] {
         assert!(
-            new_index.values_count(id) > 0,
+            new_index.values_count(id).unwrap() > 0,
             "live point {id} should have values after reload",
         );
     }
@@ -470,19 +480,26 @@ fn test_map_index_reload_short_deleted_bitslice(#[case] index_type: IndexType) {
 
     let _scope = ambient::test_guard();
 
-    assert!(new_index.values_count(0) > 0, "id 0 should be live");
-    assert_eq!(new_index.values_count(1), 0, "id 1 deleted via bitslice");
+    assert!(
+        new_index.values_count(0).unwrap() > 0,
+        "id 0 should be live"
+    );
     assert_eq!(
-        new_index.values_count(2),
+        new_index.values_count(1).unwrap(),
+        0,
+        "id 1 deleted via bitslice"
+    );
+    assert_eq!(
+        new_index.values_count(2).unwrap(),
         0,
         "id 2 deleted via build-time empty"
     );
     assert!(
-        new_index.values_count(3) > 0,
+        new_index.values_count(3).unwrap() > 0,
         "id 3 should be live (beyond bitslice)"
     );
     assert!(
-        new_index.values_count(4) > 0,
+        new_index.values_count(4).unwrap() > 0,
         "id 4 should be live (beyond bitslice)"
     );
 

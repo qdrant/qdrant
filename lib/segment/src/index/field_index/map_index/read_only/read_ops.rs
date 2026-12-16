@@ -52,16 +52,25 @@ where
         }
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
-        let boxed: Box<dyn Iterator<Item = Cow<'a, N>> + 'a> = match self {
-            ReadOnlyMapIndex::Appendable(index) => Box::new(index.get_values(idx)?),
-            ReadOnlyMapIndex::Immutable(index) => Box::new(index.get_values(idx)?),
-            ReadOnlyMapIndex::OnDisk(index) => Box::new(index.get_values(idx)?),
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
+        let values: Option<Box<dyn Iterator<Item = Cow<'a, N>> + 'a>> = match self {
+            ReadOnlyMapIndex::Appendable(index) => {
+                index.get_values(idx)?.map(|values| Box::new(values) as _)
+            }
+            ReadOnlyMapIndex::Immutable(index) => {
+                index.get_values(idx)?.map(|values| Box::new(values) as _)
+            }
+            ReadOnlyMapIndex::OnDisk(index) => {
+                index.get_values(idx)?.map(|values| Box::new(values) as _)
+            }
         };
-        Some(boxed)
+        Ok(values)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             ReadOnlyMapIndex::Appendable(index) => index.values_count(idx),
             ReadOnlyMapIndex::Immutable(index) => index.values_count(idx),

@@ -144,17 +144,16 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
-        Some(
-            self.point_to_values
-                .get(idx as usize)?
-                .iter()
-                .map(|v| Cow::Borrowed(v.borrow())),
-        )
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
+        let values = self.point_to_values.get(idx as usize);
+        Ok(values.map(|values| values.iter().map(|v| Cow::Borrowed(v.borrow()))))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        self.point_to_values.get(idx as usize).map(Vec::len)
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        Ok(self.point_to_values.get(idx as usize).map(Vec::len))
     }
 
     fn get_indexed_points(&self) -> usize {
