@@ -315,11 +315,12 @@ impl ShardCleanTask {
     /// A task that ended without reporting how counts as failed, so it is never joined again and a
     /// new clean replaces it. The task reports a panic itself, this is only a safety net.
     fn status(&self) -> ShardCleanStatus {
+        // Check before reading the status: a task that finished has sent its final status, a task
+        // that finishes after the read may have sent it just now
+        let finished = self.handle.is_finished();
         let status = self.status.borrow().clone();
         match status {
-            ShardCleanStatus::Started | ShardCleanStatus::Progress { .. }
-                if self.handle.is_finished() =>
-            {
+            ShardCleanStatus::Started | ShardCleanStatus::Progress { .. } if finished => {
                 ShardCleanStatus::Failed {
                     reason: "clean task ended unexpectedly".to_string(),
                 }
