@@ -74,6 +74,12 @@ impl<T: Ord> FixedLengthPriorityQueue<T> {
         Reverse::peel_vec(self.heap.into_sorted_vec())
     }
 
+    /// Consumes the [`FixedLengthPriorityQueue`] and returns a vector in arbitrary order,
+    /// without the cost of sorting it.
+    pub fn into_unsorted_vec(self) -> Vec<T> {
+        Reverse::peel_vec(self.heap.into_vec())
+    }
+
     /// Returns an iterator over the elements in the queue, in arbitrary order.
     pub fn iter_unsorted(&self) -> std::slice::Iter<'_, T> {
         Reverse::peel_slice(self.heap.as_slice()).iter()

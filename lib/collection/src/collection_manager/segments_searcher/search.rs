@@ -1,3 +1,4 @@
+use std::cmp::max;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,9 +7,9 @@ use common::types::ScoreType;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, TryStreamExt};
 use segment::data_types::query_context::QueryContext;
-use segment::types::{PointAtOffset, ScoredPoint};
+use segment::types::{PointAtOffset, PointIdType, ScoredPoint, SeqNumberType};
 use shard::search::CoreSearchRequestBatch;
-use shard::search_result_aggregator::BatchResultAggregator;
+use shard::search_result_aggregator::SearchResultAggregator;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
@@ -24,11 +25,15 @@ use crate::operations::types::{CollectionError, CollectionResult};
 /// Results of one segment for one request of the batch.
 type LocatedResult = (SegmentOffset, BatchOffset, SegmentResult);
 
+/// Newest version of each point in the results of the segments.
+type PointVersions = AHashMap<PointIdType, SeqNumberType>;
+
 /// Results of the segments for each request of a batch, merged as they arrive: the best
 /// `limits` of each request, without the outdated versions of a point.
-struct ResultPool {
+pub(crate) struct ResultPool {
     limits: Vec<usize>,
-    aggregator: BatchResultAggregator,
+    /// Best points of each request
+    aggregators: Vec<SearchResultAggregator>,
     /// Sampled results that did not fill their limit, with their lowest score: the segment
     /// may hold more points of the merged top
     sampled: Vec<(SegmentOffset, BatchOffset, ScoreType)>,
@@ -37,16 +42,19 @@ struct ResultPool {
 impl ResultPool {
     fn new(limits: Vec<usize>) -> Self {
         Self {
-            aggregator: BatchResultAggregator::new(limits.iter().copied()),
+            aggregators: limits
+                .iter()
+                .map(|&limit| SearchResultAggregator::new(limit))
+                .collect(),
             limits,
             sampled: Vec::new(),
         }
     }
 
-    /// Merges the results of a segment for a request. The aggregator must already know the
-    /// versions of the points.
+    /// Merges the results of a segment for a request, which may have been cut by sampling.
     fn merge(
         &mut self,
+        point_versions: &PointVersions,
         segment_id: SegmentOffset,
         batch_id: BatchOffset,
         points: Vec<ScoredPoint>,
@@ -56,7 +64,29 @@ impl ResultPool {
             let lowest_score = points.last().map_or(ScoreType::MIN, |point| point.score);
             self.sampled.push((segment_id, batch_id, lowest_score));
         }
-        self.aggregator.update_batch_results(batch_id, points);
+        self.add(point_versions, batch_id, points);
+    }
+
+    /// Adds points of a request, best first. A point is left out if it is seen before, or
+    /// older than its version in `point_versions`, which must already know every point.
+    fn add(
+        &mut self,
+        point_versions: &PointVersions,
+        batch_id: BatchOffset,
+        points: Vec<ScoredPoint>,
+    ) {
+        let aggregator = &mut self.aggregators[batch_id];
+        for point in points {
+            // The points are sorted: the aggregator keeps none of the following ones either
+            if aggregator.rejects(&point) {
+                break;
+            }
+            let newest_version = point_versions.get(&point.id);
+            debug_assert!(newest_version.is_some());
+            if newest_version.is_some_and(|&newest_version| point.version >= newest_version) {
+                aggregator.push(point);
+            }
+        }
     }
 
     /// Finds the segments whose sampled results may have missed points of the merged top,
@@ -78,9 +108,10 @@ impl ResultPool {
 
         for (segment_id, batch_id, segment_lowest_score) in self.sampled.drain(..) {
             // If there are no results, we do not need to re-run the search
-            let Some(lowest_batch_score) = self.aggregator.batch_lowest_scores(batch_id) else {
+            let Some(lowest) = self.aggregators[batch_id].lowest() else {
                 continue;
             };
+            let lowest_batch_score = lowest.score;
             if segment_lowest_score >= lowest_batch_score {
                 log::debug!(
                     "Search to re-run without sampling on segment_id: {segment_id} segment_lowest_score: {segment_lowest_score}, lowest_batch_score: {lowest_batch_score}",
@@ -97,10 +128,29 @@ impl ResultPool {
 
         searches_to_rerun
     }
+
+    /// The best points of each request, best first.
+    pub(crate) fn into_topk(self) -> Vec<Vec<ScoredPoint>> {
+        let aggregators = self.aggregators.into_iter();
+        aggregators
+            .map(|aggregator| aggregator.into_vec())
+            .collect()
+    }
+
+    /// The best points of each request, in no particular order: sorting them has a cost.
+    fn into_unsorted(self) -> Vec<Vec<ScoredPoint>> {
+        let aggregators = self.aggregators.into_iter();
+        aggregators
+            .map(|aggregator| aggregator.into_unsorted_vec())
+            .collect()
+    }
 }
 
 /// Results of all segments, merged for each request of the batch.
 struct MergedResults {
+    /// Newest version of every point merged, of either kind: both pools drop the points that
+    /// another segment holds in a newer version
+    point_versions: PointVersions,
     /// Final results: the best `limit` of each request
     scored: ResultPool,
     /// Rescoring candidates (`by_shard`, see `shard_rescore`): the best `oversampling * limit`
@@ -115,6 +165,7 @@ struct MergedResults {
 impl MergedResults {
     fn new(limits: Vec<usize>, candidate_limits: Option<Vec<usize>>) -> Self {
         Self {
+            point_versions: PointVersions::new(),
             scored: ResultPool::new(limits),
             candidates: candidate_limits.map(ResultPool::new),
             candidate_segments: AHashMap::new(),
@@ -123,12 +174,13 @@ impl MergedResults {
 
     /// Merges results of segments, each into the pool of its kind.
     fn merge(&mut self, results: Vec<LocatedResult>) -> CollectionResult<()> {
-        // Both pools drop the points that another segment holds in a newer version, whatever
-        // the kind of its results
         let points = || results.iter().flat_map(|(_, _, result)| &result.points);
-        self.scored.aggregator.update_point_versions(points());
-        if let Some(candidates) = &mut self.candidates {
-            candidates.aggregator.update_point_versions(points());
+        self.point_versions.reserve(points().count());
+        for point in points() {
+            self.point_versions
+                .entry(point.id)
+                .and_modify(|version| *version = max(*version, point.version))
+                .or_insert(point.version);
         }
 
         for (segment_id, batch_id, result) in results {
@@ -156,7 +208,7 @@ impl MergedResults {
                     })?
                 }
             };
-            pool.merge(segment_id, batch_id, points, further);
+            pool.merge(&self.point_versions, segment_id, batch_id, points, further);
         }
         Ok(())
     }
@@ -291,10 +343,7 @@ impl SegmentsSearcher {
         search_result: Vec<Vec<Vec<ScoredPoint>>>,
         limits: Vec<usize>,
         further_results: &[Vec<bool>],
-    ) -> (
-        BatchResultAggregator,
-        AHashMap<SegmentOffset, Vec<BatchOffset>>,
-    ) {
+    ) -> (ResultPool, AHashMap<SegmentOffset, Vec<BatchOffset>>) {
         let results = search_result
             .into_iter()
             .zip(further_results)
@@ -313,7 +362,7 @@ impl SegmentsSearcher {
         let mut merged = MergedResults::new(limits, None);
         merged.merge(located(results)).unwrap();
         let searches_to_rerun = merged.scored.take_searches_to_rerun();
-        (merged.scored.aggregator, searches_to_rerun)
+        (merged.scored, searches_to_rerun)
     }
 
     pub async fn search(
@@ -410,14 +459,11 @@ impl SegmentsSearcher {
         if let Some(candidates) = merged.candidates.take() {
             // The best candidates of the shard become final results, rescored in the segments
             // that found them
-            let selected = candidates.aggregator.into_topk();
+            let selected = candidates.into_unsorted();
             let rescored =
                 Self::rescore_candidates(&context, selected, &merged.candidate_segments).await?;
             for (batch_id, points) in rescored {
-                merged
-                    .scored
-                    .aggregator
-                    .update_batch_results(batch_id, points);
+                merged.scored.add(&merged.point_versions, batch_id, points);
             }
         }
 
@@ -432,12 +478,12 @@ impl SegmentsSearcher {
             .await?;
         merged.merge(reruns)?;
 
-        Ok(merged.scored.aggregator.into_topk())
+        Ok(merged.scored.into_topk())
     }
 
     /// Rescores the selected candidates of each request in the segments that found them.
     ///
-    /// Returns the rescored points of each request, in no particular order.
+    /// Returns the rescored points of each request and segment, best first.
     async fn rescore_candidates(
         context: &SearchContext<'_>,
         selected: Vec<Vec<ScoredPoint>>,
