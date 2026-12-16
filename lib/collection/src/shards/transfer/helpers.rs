@@ -170,7 +170,19 @@ pub fn validate_transfer(
     //
     // If destination replica *is* in `Partial` state, we should reject conflicting operation.
     // If destination replica is *not* in `Partial` state, we should re-apply existing operation.
-    if get_transfer(&transfer.key(), current_transfers).is_some() {
+    if let Some(existing) = get_transfer(&transfer.key(), current_transfers) {
+        let same_request = existing.key() == transfer.key()
+            && existing.sync == transfer.sync
+            && existing.filter == transfer.filter
+            && (existing.method == transfer.method || transfer.method.is_none());
+
+        if !same_request {
+            return Err(CollectionError::bad_request(format!(
+                "Shard {} is already involved in transfer {} -> {}",
+                transfer.shard_id, transfer.from, transfer.to,
+            )));
+        }
+
         // Resharding/filtered transfers have separate destination shard
         let destination_replicas = destination_replicas.unwrap_or(source_replicas);
 
