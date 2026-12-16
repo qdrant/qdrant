@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 ///   more original vectors than `oversampling * limit`. Collections created before this setting
 ///   existed use it.
 ///
-/// * `by_shard` - `oversampling` applies to the shard: each segment returns its probabilistic
-///   share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates.
-///   A segment whose share turns out too small is searched again without sampling.
+/// * `by_shard` - `oversampling` applies to the shard: segments return their best candidates by
+///   quantized score, the shard keeps the best `oversampling * limit` of them and rescores only
+///   those with the original vectors.
 #[derive(
     Debug, Deserialize, Serialize, JsonSchema, Anonymize, PartialEq, Eq, Hash, Clone, Copy,
 )]
@@ -35,9 +35,9 @@ pub enum RescoringStrategy {
     //
     // Collections created before this setting existed use it.
     BySegment,
-    // `oversampling` applies to the shard: each segment returns its probabilistic share of
-    // `limit` and rescores its probabilistic share of `oversampling * limit` candidates.
-    // A segment whose share turns out too small is searched again without sampling.
+    // `oversampling` applies to the shard: segments return their best candidates by quantized
+    // score, the shard keeps the best `oversampling * limit` of them and rescores only those
+    // with the original vectors.
     ByShard,
 }
 

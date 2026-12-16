@@ -5,26 +5,45 @@ use itertools::Itertools;
 use segment::data_types::query_context::SegmentQueryContext;
 use segment::data_types::vectors::QueryVector;
 use segment::entry::entry_point::ReadSegmentEntry;
-use segment::types::{Indexes, ScoredPoint, SegmentConfig, VectorName};
+use segment::types::{Indexes, ScoredPoint, SegmentConfig, VectorName, WithPayload, WithVector};
 use shard::search::{
     BatchSearchParams, CoreSearchRequestBatch, SearchBatchGroup, group_search_batches,
 };
 use shard::search_shared_filter::share_group_filters;
 
-use super::sampled_rescore::{SampledRescore, sampled_rescore};
 use super::sampling::sampling_limit;
+use super::shard_rescore::{CandidateSearch, candidate_search};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::config::EffectiveRescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
 
-/// Whether a segment search uses probabilistic sampling of the limit, and how.
+/// Whether a segment search uses probabilistic sampling of the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sampling {
     /// The segment returns up to the full limit
     Disabled,
-    /// The segment returns its probabilistic share of the limit; if the search rescores,
-    /// the strategy decides how many candidates it rescores
-    Enabled(EffectiveRescoringStrategy),
+    /// The segment returns its probabilistic share of the limit
+    Enabled,
+}
+
+/// What the results of a segment for one request are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SegmentResultKind {
+    /// Final results: scored with the original vectors, or with quantized vectors that the
+    /// request does not rescore. Payload and vectors are read as the request asks.
+    Scored,
+    /// Rescoring candidates, scored with quantized vectors only, without payload and vectors:
+    /// the shard picks the best of all segments and rescores them (`by_shard`).
+    Candidates,
+}
+
+/// Results of a batch search in one segment, one entry per request of the batch.
+#[derive(Debug, Default)]
+pub(super) struct SegmentBatchResult {
+    pub points: Vec<Vec<ScoredPoint>>,
+    /// Whether the segment may have more points than it returned
+    pub further: Vec<bool>,
+    pub kinds: Vec<SegmentResultKind>,
 }
 
 /// Process sequentially contiguous batches
@@ -33,21 +52,17 @@ pub(super) enum Sampling {
 ///
 /// * `segment` - Locked segment to search in
 /// * `request` - Batch of search requests
-/// * `sampling` - Whether to use probabilistic sampling, and how rescoring is sized with it
+/// * `sampling` - Whether to use probabilistic sampling
+/// * `rescoring` - With `by_shard`, a search that rescores returns candidates instead
 /// * `segment_query_context` - Additional context for the search
-///
-/// # Returns
-///
-/// Collection Result of:
-/// * Vector of ScoredPoints for each request in the batch
-/// * Vector of boolean indicating if the segment have further points to search
 pub(super) fn search_in_segment(
     segment: LockedSegment,
     request: Arc<CoreSearchRequestBatch>,
     sampling: Sampling,
+    rescoring: EffectiveRescoringStrategy,
     segment_query_context: &SegmentQueryContext,
     timeout: Duration,
-) -> CollectionResult<(Vec<Vec<ScoredPoint>>, Vec<bool>)> {
+) -> CollectionResult<SegmentBatchResult> {
     if segment_query_context.is_stopped() {
         return Err(CollectionError::cancelled(
             "Search in segment was cancelled",
@@ -56,8 +71,11 @@ pub(super) fn search_in_segment(
 
     let batch_size = request.searches.len();
 
-    let mut result: Vec<Vec<ScoredPoint>> = Vec::with_capacity(batch_size);
-    let mut further_results: Vec<bool> = Vec::with_capacity(batch_size); // if segment have more points to return
+    let mut result = SegmentBatchResult {
+        points: Vec::with_capacity(batch_size),
+        further: Vec::with_capacity(batch_size),
+        kinds: Vec::with_capacity(batch_size),
+    };
 
     let groups = group_search_batches(&request.searches);
 
@@ -78,18 +96,24 @@ pub(super) fn search_in_segment(
         // In this segment, a shared filter stands for the group's own
         params.filter = shared_filter.as_ref().or(params.filter);
 
-        let (mut res, mut further) = execute_batch_search(
+        let SegmentBatchResult {
+            mut points,
+            mut further,
+            mut kinds,
+        } = execute_batch_search(
             &*read_segment,
             &query_vectors,
             &params,
             sampling,
+            rescoring,
             segment_query_context,
         )?;
-        further_results.append(&mut further);
-        result.append(&mut res);
+        result.points.append(&mut points);
+        result.further.append(&mut further);
+        result.kinds.append(&mut kinds);
     }
 
-    Ok((result, further_results))
+    Ok(result)
 }
 
 fn execute_batch_search(
@@ -97,56 +121,89 @@ fn execute_batch_search(
     vectors_batch: &[QueryVector],
     search_params: &BatchSearchParams,
     sampling: Sampling,
+    rescoring: EffectiveRescoringStrategy,
     segment_query_context: &SegmentQueryContext,
-) -> CollectionResult<(Vec<Vec<ScoredPoint>>, Vec<bool>)> {
-    let segment_points = read_segment.available_point_count_without_deferred();
+) -> CollectionResult<SegmentBatchResult> {
     let segment_config = read_segment.config();
 
-    let hnsw_ef_construct = get_hnsw_ef_construct(segment_config, search_params.vector_name);
-    let total_points = segment_query_context.available_point_count();
-
-    let sampled_rescore = match sampling {
-        Sampling::Enabled(EffectiveRescoringStrategy::ByShard) => sampled_rescore(
-            search_params,
-            segment_config,
-            hnsw_ef_construct,
-            segment_points,
-            total_points,
-        ),
-        Sampling::Enabled(EffectiveRescoringStrategy::BySegment) | Sampling::Disabled => None,
+    let candidates = match rescoring {
+        EffectiveRescoringStrategy::ByShard => candidate_search(search_params, segment_config),
+        EffectiveRescoringStrategy::BySegment => None,
     };
 
-    let (top, params) = match (&sampled_rescore, sampling) {
-        (Some(SampledRescore { top, params }), _) => (*top, Some(params)),
-        (None, Sampling::Enabled(_)) => {
-            let ef_limit = search_params
-                .params
-                .and_then(|p| p.hnsw_ef)
-                .or(hnsw_ef_construct);
-            let top = sampling_limit(search_params.top, ef_limit, segment_points, total_points);
-            (top, search_params.params)
+    let segment_points = read_segment.available_point_count_without_deferred();
+    let total_points = segment_query_context.available_point_count();
+    let ef_limit = search_params
+        .params
+        .and_then(|p| p.hnsw_ef)
+        .or_else(|| get_hnsw_ef_construct(segment_config, search_params.vector_name));
+    let sampled = |top: usize| match sampling {
+        Sampling::Enabled => sampling_limit(top, ef_limit, segment_points, total_points),
+        Sampling::Disabled => top,
+    };
+
+    // Candidates are read back with payload and vectors once rescored
+    let no_payload = WithPayload {
+        enable: false,
+        payload_selector: None,
+    };
+    let no_vector = WithVector::Bool(false);
+    let candidate_params;
+    let (top, params, with_payload, with_vector, kind) = match candidates {
+        Some(CandidateSearch {
+            top,
+            oversampling,
+            mut params,
+        }) => {
+            // Same graph beam as when the segment rescores by itself, `max(hnsw_ef, oversampling
+            // * top)` with that segment's top: scoring the beam reads no original vector. Without
+            // sampling, the graph search widens the beam to the candidates itself.
+            if let (Sampling::Enabled, Some(ef)) = (sampling, ef_limit) {
+                let by_segment_top = sampled(search_params.top);
+                let beam = ef.max((oversampling * by_segment_top as f64) as usize);
+                params.hnsw_ef = Some(beam);
+            }
+            candidate_params = params;
+            (
+                sampled(top),
+                Some(&candidate_params),
+                &no_payload,
+                &no_vector,
+                SegmentResultKind::Candidates,
+            )
         }
-        (None, Sampling::Disabled) => (search_params.top, search_params.params),
+        None => (
+            sampled(search_params.top),
+            search_params.params,
+            &search_params.with_payload,
+            &search_params.with_vector,
+            SegmentResultKind::Scored,
+        ),
     };
 
     let vectors_batch = &vectors_batch.iter().collect_vec();
-    let res = read_segment.search_batch(
+    let points = read_segment.search_batch(
         search_params.vector_name,
         vectors_batch,
-        &search_params.with_payload,
-        &search_params.with_vector,
+        with_payload,
+        with_vector,
         search_params.filter,
         top,
         params,
         segment_query_context,
     )?;
 
-    let further_results = res
+    let further = points
         .iter()
         .map(|batch_result| batch_result.len() == top)
         .collect();
+    let kinds = vec![kind; points.len()];
 
-    Ok((res, further_results))
+    Ok(SegmentBatchResult {
+        points,
+        further,
+        kinds,
+    })
 }
 
 /// Find the HNSW ef_construct for a named vector
