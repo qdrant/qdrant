@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::ops::{Bound, Range};
+use std::sync::atomic::AtomicBool;
 
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::generic_consts::Random;
@@ -43,6 +44,7 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
+            &AtomicBool::new(false),
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
@@ -61,11 +63,13 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
     fn for_each_value<U: UserData + Copy>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         mut f: impl FnMut(U, T),
     ) -> OperationResult<()> {
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
+            is_stopped,
             |tag, values| values.for_each(|value| f(tag, *value)),
         )
     }

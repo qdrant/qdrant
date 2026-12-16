@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::max;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use common::ambient::hw::HwMetric;
 use common::bitvec::{BitVec, DeletedBitVec};
@@ -10,12 +11,12 @@ use common::generic_consts::Random;
 use common::mmap::{AdviceSetting, create_and_ensure_length, open_write_mmap};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UioResult, UniversalIoError,
+    self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UniversalIoError,
     UniversalRead, UniversalReadFs, UserData,
 };
 use zerocopy::IntoBytes;
 
-use crate::common::operation_error::{OperationError, OperationResult};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 
 const POINT_TO_VALUES_PATH: &str = "point_to_values.bin";
 const NOT_ENOUGH_BYTES_ERROR_MESSAGE: &str = "Not enough bytes to operate with slice in file `point_to_values.bin`. Is the storage corrupted?";
@@ -281,6 +282,7 @@ where
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
         deleted: &DeletedBitVec,
+        is_stopped: &AtomicBool,
         mut f: impl FnMut(U, ValuesIter<'_, T>),
     ) -> OperationResult<()> {
         let points_count = self.header.points_count as PointOffsetType;
@@ -306,17 +308,18 @@ where
         let range_reads = self.prefetch::<PointValuesRange, _>(range_reads);
         self.store
             .read_batch(range_reads, Random, |user_data, ranges| {
+                check_process_stopped(is_stopped)?;
                 let PointValuesRange { start, count } = ranges[0];
 
                 // Use next point's start as end offset for this one.
                 let end = ranges.get(1).map_or(file_len, |next| next.start);
                 // A corrupt file may have values that end before they start
                 let Some(length) = end.checked_sub(start) else {
-                    return Err(UniversalIoError::OutOfBounds {
+                    return Err(OperationError::from(UniversalIoError::OutOfBounds {
                         start,
                         end,
                         elements: file_len as usize,
-                    });
+                    }));
                 };
 
                 // Mirror `values_iter`: account the per-point access overhead
@@ -330,8 +333,9 @@ where
                 // usually marked in `deleted`.
                 value_reads.push((user_data, count as usize, ReadRange::new(start, length)));
 
-                UioResult::Ok(())
+                Ok(())
             })?;
+        check_process_stopped(is_stopped)?;
 
         // Batch 2: Read and pass the values to the callback as `ValuesIter`s.
         let value_reads = self.prefetch::<u8, _>(
@@ -341,8 +345,9 @@ where
         );
         self.store
             .read_batch(value_reads, Random, |(user_data, count), bytes| {
+                check_process_stopped(is_stopped)?;
                 f(user_data, ValuesIter::new(Cow::Borrowed(bytes), count));
-                UioResult::Ok(())
+                OperationResult::Ok(())
             })?;
 
         Ok(())
@@ -462,6 +467,7 @@ where
         self.values_iter_batch(
             (0..self.len() as PointOffsetType).map(|point_id| (point_id, point_id)),
             &blank_bitmask,
+            &AtomicBool::new(false),
             |point_id, values| {
                 if values.count > 0 {
                     f(point_id, values);
@@ -538,6 +544,7 @@ impl<'a, T: StoredValue + ?Sized + 'a> Iterator for ValuesIter<'a, T> {
 #[cfg(test)]
 mod tests {
     use std::borrow::Borrow;
+    use std::sync::atomic::Ordering;
 
     use common::ambient;
     #[cfg(target_os = "linux")]
@@ -634,6 +641,7 @@ mod tests {
                 ppv.values_iter_batch(
                     (0..values.len()).chain([large_id]).map(|id| (id, id as _)),
                     &deleted,
+                    &AtomicBool::new(false),
                     |id, vals| reported.push((id, vals.map(Cow::into_owned).collect_vec())),
                 )
             })
@@ -722,5 +730,29 @@ mod tests {
             .map(Cow::into_owned)
             .collect_vec();
         assert_eq!(values, [5, 6, 7]);
+    }
+
+    /// A stop raised during a batched read ends it at the next completed read.
+    #[test]
+    fn test_values_iter_batch_stops() {
+        let (dir, _path) = build_u32();
+        let ptv =
+            OnDiskPointToValues::<u32, MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+        let _scope = ambient::test_guard();
+        let deleted = DeletedBitVec::new(BitVec::repeat(false, POINTS));
+        let items = || (0..POINTS as PointOffsetType).map(|id| (id, id));
+
+        let is_stopped = AtomicBool::new(false);
+        let mut called = 0;
+        let result = ptv.values_iter_batch(items(), &deleted, &is_stopped, |_, _| {
+            called += 1;
+            is_stopped.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+        assert_eq!(called, 1);
+
+        let result = ptv.values_iter_batch(items(), &deleted, &is_stopped, |_, _| called += 1);
+        assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+        assert_eq!(called, 1);
     }
 }

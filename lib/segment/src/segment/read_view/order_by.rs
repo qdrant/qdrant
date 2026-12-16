@@ -66,7 +66,7 @@ where
             values_ids.truncate(limit.unwrap_or(usize::MAX));
         };
         let mut values_ids = Vec::new();
-        numeric_index.for_each_ordering_value(points.into_iter(), |external_id, value| {
+        let on_value = |external_id, value| {
             let starts_from = match order_by.direction() {
                 Direction::Asc => value >= start_from,
                 Direction::Desc => value <= start_from,
@@ -79,7 +79,8 @@ where
                     list_page(&mut values_ids);
                 }
             }
-        })?;
+        };
+        numeric_index.for_each_ordering_value(points.into_iter(), is_stopped, on_value)?;
         list_page(&mut values_ids);
         Ok(values_ids)
     }

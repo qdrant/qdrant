@@ -1,4 +1,5 @@
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
@@ -51,6 +52,7 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
     fn for_each_value<U: UserData + Copy>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(U, T),
     ) -> OperationResult<()>;
 

@@ -1,4 +1,5 @@
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -46,10 +47,10 @@ where
     fn for_each_value<U: UserData + Copy>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(U, T),
     ) -> OperationResult<()> {
-        self.in_memory_index.for_each_value(items, f);
-        Ok(())
+        self.in_memory_index.for_each_value(items, is_stopped, f)
     }
 
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use itertools::Either;
@@ -29,13 +31,14 @@ impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead
     fn for_each_ordering_value<U: UserData + Copy>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(U, OrderValue),
     ) -> OperationResult<()> {
         let elements = items.flat_map(|(tag, idx)| {
             let elements = self.element_map.point_elements(idx);
             elements.map(move |element| (tag, element))
         });
-        self.inner.for_each_ordering_value(elements, f)
+        self.inner.for_each_ordering_value(elements, is_stopped, f)
     }
 
     fn stream_range(
@@ -64,11 +67,12 @@ impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead for Nume
     fn for_each_ordering_value<U: UserData + Copy>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(U, OrderValue),
     ) -> OperationResult<()> {
         match self {
-            NumericView::Plain(index) => index.for_each_ordering_value(items, f),
-            NumericView::Nested(index) => index.for_each_ordering_value(items, f),
+            NumericView::Plain(index) => index.for_each_ordering_value(items, is_stopped, f),
+            NumericView::Nested(index) => index.for_each_ordering_value(items, is_stopped, f),
         }
     }
 

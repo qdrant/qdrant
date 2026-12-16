@@ -1,5 +1,6 @@
 use std::borrow::{Borrow, Cow};
 use std::iter;
+use std::sync::atomic::AtomicBool;
 
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::persisted_hashmap::{Key, READ_ENTRY_OVERHEAD};
@@ -44,6 +45,7 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
+            &AtomicBool::new(false),
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
@@ -264,6 +266,7 @@ impl<N: MapIndexKey + Key + ?Sized, S: UniversalRead> OnDiskMapIndex<N, S> {
         self.storage.point_to_values.values_iter_batch(
             points.map(|point_id| (point_id, point_id)),
             &self.storage.deleted,
+            &AtomicBool::new(false),
             f,
         )
     }
