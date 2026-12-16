@@ -14,7 +14,7 @@ use shard::search_shared_filter::share_group_filters;
 use super::sampled_rescore::{SampledRescore, sampled_rescore};
 use super::sampling::sampling_limit;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
-use crate::config::RescoringStrategy;
+use crate::config::EffectiveRescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
 
 /// Whether a segment search uses probabilistic sampling of the limit, and how.
@@ -24,7 +24,7 @@ pub(super) enum Sampling {
     Disabled,
     /// The segment returns its probabilistic share of the limit; if the search rescores,
     /// the strategy decides how many candidates it rescores
-    Enabled(RescoringStrategy),
+    Enabled(EffectiveRescoringStrategy),
 }
 
 /// Process sequentially contiguous batches
@@ -106,14 +106,14 @@ fn execute_batch_search(
     let total_points = segment_query_context.available_point_count();
 
     let sampled_rescore = match sampling {
-        Sampling::Enabled(RescoringStrategy::ByShard) => sampled_rescore(
+        Sampling::Enabled(EffectiveRescoringStrategy::ByShard) => sampled_rescore(
             search_params,
             segment_config,
             hnsw_ef_construct,
             segment_points,
             total_points,
         ),
-        Sampling::Enabled(RescoringStrategy::BySegment) | Sampling::Disabled => None,
+        Sampling::Enabled(EffectiveRescoringStrategy::BySegment) | Sampling::Disabled => None,
     };
 
     let (top, params) = match (&sampled_rescore, sampling) {

@@ -71,6 +71,7 @@ async fn custom_sharded_collection(path: &Path) -> Collection {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     // Creating a shard key validates that the placement peers are known

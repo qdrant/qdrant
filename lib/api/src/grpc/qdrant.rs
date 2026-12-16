@@ -1362,7 +1362,7 @@ pub struct CreateCollection {
     /// Configuration of the point id tracker
     #[prost(message, optional, tag = "20")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
-    /// How a search that rescores quantized results splits the rescoring across segments, default = ByShard
+    /// How a search that rescores quantized results splits the rescoring across segments, default = RescoringAuto
     #[prost(enumeration = "RescoringStrategy", optional, tag = "21")]
     pub rescoring_strategy: ::core::option::Option<i32>,
 }
@@ -1416,6 +1416,10 @@ pub struct UpdateCollection {
     /// already stored metadata
     #[prost(map = "string, message", tag = "10")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, Value>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// RescoringAuto returns to the strategy recommended by this version.
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "11")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -1487,9 +1491,6 @@ pub struct CollectionParams {
     /// Configuration of the point id tracker
     #[prost(message, optional, tag = "13")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
-    /// How a search that rescores quantized results splits the rescoring across segments
-    #[prost(enumeration = "RescoringStrategy", optional, tag = "14")]
-    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -1521,9 +1522,6 @@ pub struct CollectionParamsDiff {
     /// Update params of the point id tracker
     #[prost(message, optional, tag = "7")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
-    /// How a search that rescores quantized results splits the rescoring across segments
-    #[prost(enumeration = "RescoringStrategy", optional, tag = "8")]
-    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -1550,6 +1548,10 @@ pub struct CollectionConfig {
     /// Arbitrary JSON metadata for the collection
     #[prost(map = "string, message", tag = "7")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, Value>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Not set if RescoringAuto.
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "8")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -2971,12 +2973,15 @@ impl ShardingMethod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum RescoringStrategy {
+    /// Not chosen by the user: the strategy recommended by this Qdrant version, RescoringByShard.
+    /// Default for new collections; not reported in collection info.
+    RescoringAuto = 0,
     /// Each segment rescores `oversampling` times its own result count.
-    /// Default for collections created before this setting existed.
-    BySegment = 0,
+    /// Collections created before this setting existed use it.
+    RescoringBySegment = 1,
     /// `oversampling` applies to the shard: each segment rescores its share of
-    /// `oversampling * limit`. Default for new collections.
-    ByShard = 1,
+    /// `oversampling * limit`.
+    RescoringByShard = 2,
 }
 impl RescoringStrategy {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2985,15 +2990,17 @@ impl RescoringStrategy {
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            Self::BySegment => "BySegment",
-            Self::ByShard => "ByShard",
+            Self::RescoringAuto => "RescoringAuto",
+            Self::RescoringBySegment => "RescoringBySegment",
+            Self::RescoringByShard => "RescoringByShard",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
-            "BySegment" => Some(Self::BySegment),
-            "ByShard" => Some(Self::ByShard),
+            "RescoringAuto" => Some(Self::RescoringAuto),
+            "RescoringBySegment" => Some(Self::RescoringBySegment),
+            "RescoringByShard" => Some(Self::RescoringByShard),
             _ => None,
         }
     }

@@ -391,9 +391,6 @@ impl NodeContext {
                 .ok_or_else(|| StorageError::bad_input("`write_consistency_factor` cannot be 0"))?,
             read_fan_out_factor: None,
             read_fan_out_delay_ms: None,
-            // Operations proposed before this setting existed do not carry it
-            rescoring_strategy: rescoring_strategy
-                .unwrap_or(RescoringStrategy::existing_collection_default()),
         };
 
         let quantization_config = quantization_config
@@ -420,6 +417,9 @@ impl NodeContext {
             uuid,
             metadata,
             created_at,
+            // Operations proposed before this setting existed do not carry it
+            rescoring_strategy: rescoring_strategy
+                .unwrap_or(RescoringStrategy::existing_collection_default()),
         })
     }
 }

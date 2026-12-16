@@ -75,6 +75,7 @@ fn update_collection_reject_mid_operation() {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     };
 
     let error = handle
@@ -193,6 +194,7 @@ fn empty_update() -> UpdateCollection {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     }
 }
 

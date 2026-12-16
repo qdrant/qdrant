@@ -6828,6 +6828,17 @@
                 "nullable": true
               }
             ]
+          },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Not shown if `auto`, the strategy recommended by this version (`by_shard`).",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -6919,9 +6930,6 @@
               "$ref": "#/components/schemas/SparseVectorParams"
             },
             "nullable": true
-          },
-          "rescoring_strategy": {
-            "$ref": "#/components/schemas/RescoringStrategy"
           }
         }
       },
@@ -7528,25 +7536,6 @@
           "idf"
         ]
       },
-      "RescoringStrategy": {
-        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.",
-        "oneOf": [
-          {
-            "description": "Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`.\n\nDefault for collections created before this setting existed.",
-            "type": "string",
-            "enum": [
-              "by_segment"
-            ]
-          },
-          {
-            "description": "`oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.\n\nDefault for new collections.",
-            "type": "string",
-            "enum": [
-              "by_shard"
-            ]
-          }
-        ]
-      },
       "HnswConfig": {
         "description": "Config of HNSW index",
         "type": "object",
@@ -7937,6 +7926,32 @@
           "city": "London",
           "color": "green"
         }
+      },
+      "RescoringStrategy": {
+        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.",
+        "oneOf": [
+          {
+            "description": "Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`.\n\nDefault for new collections. Not shown in collection info.",
+            "type": "string",
+            "enum": [
+              "auto"
+            ]
+          },
+          {
+            "description": "Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`.\n\nCollections created before this setting existed use it.",
+            "type": "string",
+            "enum": [
+              "by_segment"
+            ]
+          },
+          {
+            "description": "`oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.",
+            "type": "string",
+            "enum": [
+              "by_shard"
+            ]
+          }
+        ]
       },
       "PayloadIndexInfo": {
         "description": "Display payload field type & index information",
@@ -10116,7 +10131,7 @@
             ]
           },
           "rescoring_strategy": {
-            "description": "How a search that rescores quantized results splits the rescoring across segments. Default: `by_shard`.",
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Default: `auto`, the strategy recommended by this version (`by_shard`).",
             "anyOf": [
               {
                 "$ref": "#/components/schemas/RescoringStrategy"
@@ -10605,6 +10620,17 @@
                 "nullable": true
               }
             ]
+          },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Takes effect on the next search; nothing is rebuilt. `auto` returns to the strategy recommended by this version. If none - it is left unchanged.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -10738,17 +10764,6 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/IdTrackerParams"
-              },
-              {
-                "nullable": true
-              }
-            ]
-          },
-          "rescoring_strategy": {
-            "description": "How a search that rescores quantized results splits the rescoring across segments. Takes effect on the next search; nothing is rebuilt. If none - it is left unchanged.",
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RescoringStrategy"
               },
               {
                 "nullable": true
@@ -12717,6 +12732,7 @@
           "hnsw_config",
           "optimizer_config",
           "params",
+          "rescoring_strategy",
           "wal_config"
         ],
         "properties": {
@@ -12769,6 +12785,9 @@
                 "nullable": true
               }
             ]
+          },
+          "rescoring_strategy": {
+            "$ref": "#/components/schemas/RescoringStrategy"
           }
         }
       },

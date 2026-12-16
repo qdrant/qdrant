@@ -62,6 +62,7 @@ async fn create_collection(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let collection_name = "test".to_string();
@@ -360,6 +361,7 @@ async fn test_partial_snapshot_recovery_on_peer_with_missing_shards() {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
     let distribution = CollectionShardDistribution {
         shards: AHashMap::from([(0, HashSet::from([0])), (1, HashSet::from([1]))]),

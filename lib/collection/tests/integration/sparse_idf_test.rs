@@ -85,6 +85,7 @@ async fn sparse_idf_collection_fixture(path: &std::path::Path) -> Collection {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let snapshot_path = path.join("snapshots");

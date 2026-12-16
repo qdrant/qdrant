@@ -216,6 +216,7 @@ impl TryFrom<grpc::UpdateCollection> for CollectionMetaOperations {
             sparse_vectors_config,
             strict_mode_config,
             metadata,
+            rescoring_strategy,
         } = value;
         Ok(Self::UpdateCollection(UpdateCollectionOperation::new(
             collection_name,
@@ -241,6 +242,9 @@ impl TryFrom<grpc::UpdateCollection> for CollectionMetaOperations {
                 } else {
                     Some(json::proto_to_payloads(metadata)?)
                 },
+                rescoring_strategy: rescoring_strategy
+                    .map(rescoring_strategy_from_proto)
+                    .transpose()?,
             },
         )?))
     }

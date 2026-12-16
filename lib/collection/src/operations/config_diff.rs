@@ -13,9 +13,7 @@ use segment::types::{
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationErrors};
 
-use crate::config::{
-    CollectionParams, IdTrackerParams, PayloadStorageParams, RescoringStrategy, WalConfig,
-};
+use crate::config::{CollectionParams, IdTrackerParams, PayloadStorageParams, WalConfig};
 use crate::optimizers_builder::OptimizersConfig;
 
 pub trait DiffConfig<Diff>: Clone {
@@ -135,10 +133,6 @@ pub struct CollectionParamsDiff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub id_tracker: Option<IdTrackerParams>,
-    /// How a search that rescores quantized results splits the rescoring across segments.
-    /// Takes effect on the next search; nothing is rebuilt. If none - it is left unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rescoring_strategy: Option<RescoringStrategy>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Validate, Clone, PartialEq)]
@@ -356,7 +350,6 @@ impl DiffConfig<CollectionParamsDiff> for CollectionParams {
             on_disk_payload,
             payload,
             id_tracker,
-            rescoring_strategy,
         } = diff;
 
         CollectionParams {
@@ -365,7 +358,6 @@ impl DiffConfig<CollectionParamsDiff> for CollectionParams {
                 .unwrap_or(self.write_consistency_factor),
             read_fan_out_factor: read_fan_out_factor.or(self.read_fan_out_factor),
             read_fan_out_delay_ms: read_fan_out_delay_ms.or(self.read_fan_out_delay_ms),
-            rescoring_strategy: rescoring_strategy.unwrap_or(self.rescoring_strategy),
             on_disk_payload: on_disk_payload.or(self.on_disk_payload),
             payload: match (self.payload.as_ref(), payload) {
                 (Some(base), Some(diff)) => Some(base.update(diff)),
@@ -504,7 +496,6 @@ impl From<CollectionParams> for CollectionParamsDiff {
             on_disk_payload,
             payload,
             id_tracker,
-            rescoring_strategy,
             shard_number: _,
             sharding_method: _,
             sparse_vectors: _,
@@ -519,7 +510,6 @@ impl From<CollectionParams> for CollectionParamsDiff {
             on_disk_payload,
             payload,
             id_tracker,
-            rescoring_strategy: Some(rescoring_strategy),
         }
     }
 }
@@ -614,7 +604,6 @@ mod tests {
             on_disk_payload: None,
             payload: None,
             id_tracker: None,
-            rescoring_strategy: None,
         };
 
         let new_params = params.update(&diff);
@@ -648,7 +637,6 @@ mod tests {
                 memory: Some(segment::types::Memory::Cached),
             }),
             id_tracker: None,
-            rescoring_strategy: None,
         };
 
         let new_params = params.update(&diff);

@@ -488,12 +488,15 @@ enum ShardingMethod {
 // How a search that rescores quantized results splits the rescoring across segments.
 // Transitional setting, expected to be deprecated in a future release.
 enum RescoringStrategy {
+  // Not chosen by the user: the strategy recommended by this Qdrant version, RescoringByShard.
+  // Default for new collections; not reported in collection info.
+  RescoringAuto = 0;
   // Each segment rescores `oversampling` times its own result count.
-  // Default for collections created before this setting existed.
-  BySegment = 0;
+  // Collections created before this setting existed use it.
+  RescoringBySegment = 1;
   // `oversampling` applies to the shard: each segment rescores its share of
-  // `oversampling * limit`. Default for new collections.
-  ByShard = 1;
+  // `oversampling * limit`.
+  RescoringByShard = 2;
 }
 
 message StrictModeConfig {
@@ -626,7 +629,7 @@ message CreateCollection {
   optional PayloadStorageParams payload = 19;
   // Configuration of the point id tracker
   optional IdTrackerParams id_tracker = 20;
-  // How a search that rescores quantized results splits the rescoring across segments, default = ByShard
+  // How a search that rescores quantized results splits the rescoring across segments, default = RescoringAuto
   optional RescoringStrategy rescoring_strategy = 21;
 }
 
@@ -655,6 +658,9 @@ message UpdateCollection {
   // Arbitrary JSON-like metadata for the collection, will be merged with
   // already stored metadata
   map<string, Value> metadata = 10;
+  // How a search that rescores quantized results splits the rescoring across segments.
+  // RescoringAuto returns to the strategy recommended by this version.
+  optional RescoringStrategy rescoring_strategy = 11;
 }
 
 message DeleteCollection {
@@ -700,8 +706,6 @@ message CollectionParams {
   optional PayloadStorageParams payload = 12;
   // Configuration of the point id tracker
   optional IdTrackerParams id_tracker = 13;
-  // How a search that rescores quantized results splits the rescoring across segments
-  optional RescoringStrategy rescoring_strategy = 14;
 }
 
 message CollectionParamsDiff {
@@ -720,8 +724,6 @@ message CollectionParamsDiff {
   optional PayloadStorageParams payload = 6;
   // Update params of the point id tracker
   optional IdTrackerParams id_tracker = 7;
-  // How a search that rescores quantized results splits the rescoring across segments
-  optional RescoringStrategy rescoring_strategy = 8;
 }
 
 message CollectionConfig {
@@ -739,6 +741,9 @@ message CollectionConfig {
   optional StrictModeConfig strict_mode_config = 6;
   // Arbitrary JSON metadata for the collection
   map<string, Value> metadata = 7;
+  // How a search that rescores quantized results splits the rescoring across segments.
+  // Not set if RescoringAuto.
+  optional RescoringStrategy rescoring_strategy = 8;
 }
 
 enum TokenizerType {

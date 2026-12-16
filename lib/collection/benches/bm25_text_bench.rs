@@ -193,6 +193,7 @@ fn shard_with(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     // The schema is what the optimizer builds the index from in the segments

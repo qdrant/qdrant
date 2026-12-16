@@ -75,6 +75,9 @@ impl TableOfContent {
                     CollectionConfigDiff::Metadata(metadata) => {
                         collection.update_metadata(metadata.clone()).await?;
                     }
+                    CollectionConfigDiff::RescoringStrategy(strategy) => {
+                        collection.update_rescoring_strategy(*strategy).await?;
+                    }
                 }
 
                 let config_after = collection.config().await;

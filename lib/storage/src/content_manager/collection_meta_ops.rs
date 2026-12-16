@@ -185,7 +185,7 @@ pub struct CreateCollection {
     #[validate(nested)]
     pub id_tracker: Option<IdTrackerParams>,
     /// How a search that rescores quantized results splits the rescoring across segments.
-    /// Default: `by_shard`.
+    /// Default: `auto`, the strategy recommended by this version (`by_shard`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescoring_strategy: Option<RescoringStrategy>,
     /// Custom params for HNSW index. If none - values from service configuration file are used.
@@ -409,6 +409,11 @@ pub struct UpdateCollection {
     /// Individual keys can be removed by setting their value to `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Payload>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Takes effect on the next search; nothing is rebuilt. `auto` returns to the strategy
+    /// recommended by this version. If none - it is left unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
 }
 
 /// Operation for updating parameters of the existing collection
@@ -433,6 +438,7 @@ impl UpdateCollectionOperation {
                 sparse_vectors: None,
                 strict_mode_config: None,
                 metadata: None,
+                rescoring_strategy: None,
             },
             shard_replica_changes: None,
         }
@@ -651,6 +657,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             uuid,
             metadata,
             created_at,
+            rescoring_strategy,
         } = value;
 
         let CollectionParams {
@@ -661,7 +668,6 @@ impl From<CollectionConfigInternal> for CreateCollection {
             write_consistency_factor,
             read_fan_out_factor: _,
             read_fan_out_delay_ms: _,
-            rescoring_strategy,
             on_disk_payload,
             payload,
             id_tracker,

@@ -65,6 +65,7 @@ async fn _test_snapshot_collection(node_type: NodeType) {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
 
     let snapshots_path = Builder::new().prefix("test_snapshots").tempdir().unwrap();
@@ -208,6 +209,7 @@ fn unpacked_snapshot_with_shard_zero(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
     config.save(dir.path()).unwrap();
 

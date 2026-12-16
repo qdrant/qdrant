@@ -13,7 +13,7 @@ use shard::operations::optimization::{OptimizationsRequestOptions, Optimizations
 
 use super::Collection;
 use super::shard_transfer::AbortShardTransferScope;
-use crate::config::CollectionParams;
+use crate::config::{CollectionParams, RescoringStrategy};
 use crate::operations::config_diff::*;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::*;
@@ -211,6 +211,25 @@ impl Collection {
             .merge(&metadata);
         drop(collection_config_guard);
         self.collection_config.read().await.save(&self.path)?;
+        Ok(())
+    }
+
+    /// Sets how searches split rescoring across segments, and saves it to disk.
+    ///
+    /// Read on every search: nothing has to be rebuilt or restarted.
+    pub async fn update_rescoring_strategy(
+        &self,
+        strategy: RescoringStrategy,
+    ) -> CollectionResult<()> {
+        let mut config = self.collection_config.write().await;
+        if config.rescoring_strategy == strategy {
+            return Ok(());
+        }
+        // Save before updating config in memory, so a failed save changes nothing
+        let mut new_config = config.clone();
+        new_config.rescoring_strategy = strategy;
+        new_config.save(&self.path)?;
+        *config = new_config;
         Ok(())
     }
 

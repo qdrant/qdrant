@@ -9,7 +9,7 @@ use segment::types::{
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{CollectionConfigInternal, CollectionParams, RescoringStrategy, WalConfig};
 use crate::operations::types::{OptimizersStatus, ReshardingInfo, ShardStatus, ShardTransferInfo};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
@@ -195,6 +195,9 @@ pub struct CollectionConfigTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[anonymize(value = None)]
     pub metadata: Option<Payload>,
+    /// Stored rescoring strategy, `auto` included
+    #[anonymize(false)]
+    pub rescoring_strategy: RescoringStrategy,
 }
 
 impl From<CollectionConfigInternal> for CollectionConfigTelemetry {
@@ -209,6 +212,7 @@ impl From<CollectionConfigInternal> for CollectionConfigTelemetry {
             uuid,
             metadata,
             created_at: _,
+            rescoring_strategy,
         } = config;
         CollectionConfigTelemetry {
             params,
@@ -219,6 +223,7 @@ impl From<CollectionConfigInternal> for CollectionConfigTelemetry {
             strict_mode_config: strict_mode_config.map(StrictModeConfigOutput::from),
             uuid,
             metadata,
+            rescoring_strategy,
         }
     }
 }

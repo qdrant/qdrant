@@ -155,9 +155,6 @@ impl TableOfContent {
             )?,
             read_fan_out_factor: None,
             read_fan_out_delay_ms: None,
-            // Operations proposed before this setting existed do not carry it
-            rescoring_strategy: rescoring_strategy
-                .unwrap_or(RescoringStrategy::existing_collection_default()),
         };
         let wal_config = self.storage_config.wal.update_opt(wal_config_diff.as_ref());
 
@@ -213,6 +210,9 @@ impl TableOfContent {
             uuid,
             metadata,
             created_at,
+            // Operations proposed before this setting existed do not carry it
+            rescoring_strategy: rescoring_strategy
+                .unwrap_or(RescoringStrategy::existing_collection_default()),
         };
 
         // No shard key mapping on creation, shard keys are set up after creating the collection

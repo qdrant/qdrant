@@ -130,6 +130,7 @@ impl UpdateCollection {
             sparse_vectors: _,
             strict_mode_config: _,
             metadata: _,
+            rescoring_strategy: _,
         } = self;
 
         let vectors = match vectors {

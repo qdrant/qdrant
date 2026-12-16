@@ -93,16 +93,21 @@ pub fn sharding_method_from_proto(sharding_method: i32) -> Result<ShardingMethod
 }
 
 pub fn rescoring_strategy_to_proto(rescoring_strategy: RescoringStrategy) -> i32 {
-    match rescoring_strategy {
-        RescoringStrategy::BySegment => api::grpc::qdrant::RescoringStrategy::BySegment as i32,
-        RescoringStrategy::ByShard => api::grpc::qdrant::RescoringStrategy::ByShard as i32,
-    }
+    use api::grpc::qdrant::RescoringStrategy as Proto;
+    let proto = match rescoring_strategy {
+        RescoringStrategy::Auto => Proto::RescoringAuto,
+        RescoringStrategy::BySegment => Proto::RescoringBySegment,
+        RescoringStrategy::ByShard => Proto::RescoringByShard,
+    };
+    proto as i32
 }
 
 pub fn rescoring_strategy_from_proto(rescoring_strategy: i32) -> Result<RescoringStrategy, Status> {
-    match api::grpc::qdrant::RescoringStrategy::try_from(rescoring_strategy) {
-        Ok(api::grpc::qdrant::RescoringStrategy::BySegment) => Ok(RescoringStrategy::BySegment),
-        Ok(api::grpc::qdrant::RescoringStrategy::ByShard) => Ok(RescoringStrategy::ByShard),
+    use api::grpc::qdrant::RescoringStrategy as Proto;
+    match Proto::try_from(rescoring_strategy) {
+        Ok(Proto::RescoringAuto) => Ok(RescoringStrategy::Auto),
+        Ok(Proto::RescoringBySegment) => Ok(RescoringStrategy::BySegment),
+        Ok(Proto::RescoringByShard) => Ok(RescoringStrategy::ByShard),
         Err(err) => Err(Status::invalid_argument(format!(
             "Cannot convert RescoringStrategy: {rescoring_strategy}, error: {err}"
         ))),
@@ -383,7 +388,6 @@ impl TryFrom<api::grpc::qdrant::CollectionParamsDiff> for CollectionParamsDiff {
             read_fan_out_delay_ms,
             payload,
             id_tracker,
-            rescoring_strategy,
         } = value;
         Ok(Self {
             replication_factor: replication_factor
@@ -404,9 +408,6 @@ impl TryFrom<api::grpc::qdrant::CollectionParamsDiff> for CollectionParamsDiff {
             on_disk_payload,
             payload: payload.map(PayloadStorageParams::try_from).transpose()?,
             id_tracker: id_tracker.map(IdTrackerParams::try_from).transpose()?,
-            rescoring_strategy: rescoring_strategy
-                .map(rescoring_strategy_from_proto)
-                .transpose()?,
         })
     }
 }
@@ -490,6 +491,7 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
             quantization_config,
             strict_mode_config,
             metadata,
+            rescoring_strategy,
         } = config;
 
         let OptimizersConfig {
@@ -528,7 +530,6 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
             id_tracker,
             write_consistency_factor,
             read_fan_out_factor,
-            rescoring_strategy,
             sharding_method,
             sparse_vectors,
         } = params;
@@ -598,7 +599,6 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
                     read_fan_out_delay_ms,
                     payload: payload.map(api::grpc::qdrant::PayloadStorageParams::from),
                     id_tracker: id_tracker.map(api::grpc::qdrant::IdTrackerParams::from),
-                    rescoring_strategy: Some(rescoring_strategy_to_proto(rescoring_strategy)),
                 }),
                 hnsw_config: Some(api::grpc::qdrant::HnswConfigDiff {
                     m: Some(m as u64),
@@ -643,6 +643,8 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
                 metadata: metadata
                     .map(api::conversions::json::payload_to_proto)
                     .unwrap_or_default(),
+                // Already left out if `auto`
+                rescoring_strategy: rescoring_strategy.map(rescoring_strategy_to_proto),
             }),
             payload_schema: payload_schema
                 .into_iter()
@@ -1997,6 +1999,7 @@ impl TryFrom<api::grpc::qdrant::CollectionConfig> for CollectionConfig {
             quantization_config,
             strict_mode_config,
             metadata,
+            rescoring_strategy,
         } = config;
         Ok(Self {
             params: match params {
@@ -2014,7 +2017,6 @@ impl TryFrom<api::grpc::qdrant::CollectionConfig> for CollectionConfig {
                         sharding_method,
                         sparse_vectors_config,
                         read_fan_out_delay_ms,
-                        rescoring_strategy,
                     } = params;
                     CollectionParams {
                         vectors: match vectors_config {
@@ -2072,11 +2074,6 @@ impl TryFrom<api::grpc::qdrant::CollectionConfig> for CollectionConfig {
                             .map(sharding_method_from_proto)
                             .transpose()?,
                         read_fan_out_delay_ms,
-                        // Configs from peers without this setting predate it
-                        rescoring_strategy: rescoring_strategy
-                            .map(rescoring_strategy_from_proto)
-                            .transpose()?
-                            .unwrap_or(RescoringStrategy::existing_collection_default()),
                         payload: payload.map(PayloadStorageParams::try_from).transpose()?,
                         id_tracker: id_tracker.map(IdTrackerParams::try_from).transpose()?,
                     }
@@ -2107,6 +2104,11 @@ impl TryFrom<api::grpc::qdrant::CollectionConfig> for CollectionConfig {
             } else {
                 Some(api::conversions::json::proto_to_payloads(metadata)?)
             },
+            // Not set if `auto`, or by a server that predates the setting
+            rescoring_strategy: rescoring_strategy
+                .map(rescoring_strategy_from_proto)
+                .transpose()?
+                .and_then(RescoringStrategy::shown_in_info),
         })
     }
 }

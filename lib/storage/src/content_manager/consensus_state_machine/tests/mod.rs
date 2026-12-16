@@ -113,6 +113,8 @@ fn collection_config(params: CollectionParams) -> CollectionConfigInternal {
         uuid: None,
         metadata: None,
         created_at: None,
+        // Test operations don't set it, as operations proposed before the setting existed
+        rescoring_strategy: collection::config::RescoringStrategy::existing_collection_default(),
     }
 }
 
@@ -146,6 +148,5 @@ fn collection_params(vectors: VectorsConfig) -> CollectionParams {
         on_disk_payload: Some(false),
         payload: None,
         id_tracker: None,
-        rescoring_strategy: collection::config::RescoringStrategy::existing_collection_default(),
     }
 }

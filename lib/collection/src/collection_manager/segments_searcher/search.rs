@@ -18,7 +18,7 @@ use super::{
     BatchOffset, BatchSearchResult, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher,
 };
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::RescoringStrategy;
+use crate::config::EffectiveRescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
 
 impl SegmentsSearcher {
@@ -144,7 +144,7 @@ impl SegmentsSearcher {
         batch_request: Arc<CoreSearchRequestBatch>,
         runtime_handle: &AdaptiveSearchHandle,
         sampling_enabled: bool,
-        rescoring_strategy: RescoringStrategy,
+        rescoring_strategy: EffectiveRescoringStrategy,
         query_context: QueryContext,
         timeout: Duration,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {

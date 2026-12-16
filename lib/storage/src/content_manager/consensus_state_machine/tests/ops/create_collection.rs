@@ -89,13 +89,13 @@ fn create_collection_rescoring_strategy() {
         .unwrap();
     let state = machine.state().collection(COLLECTION).expect("created");
     assert_eq!(
-        state.config.params.rescoring_strategy,
+        state.config.rescoring_strategy,
         RescoringStrategy::BySegment
     );
 
-    // New operations carry the strategy chosen by the proposer
+    // New operations carry the strategy chosen by the proposer: `auto` unless the request set one
     let mut create_collection = create_collection_request();
-    create_collection.rescoring_strategy = Some(RescoringStrategy::ByShard);
+    create_collection.rescoring_strategy = Some(RescoringStrategy::Auto);
     let mut machine = state_machine(ClusterState::default());
     machine
         .apply(&create_collection_op(
@@ -104,10 +104,7 @@ fn create_collection_rescoring_strategy() {
         ))
         .unwrap();
     let state = machine.state().collection(COLLECTION).expect("created");
-    assert_eq!(
-        state.config.params.rescoring_strategy,
-        RescoringStrategy::ByShard
-    );
+    assert_eq!(state.config.rescoring_strategy, RescoringStrategy::Auto);
 }
 
 #[test]

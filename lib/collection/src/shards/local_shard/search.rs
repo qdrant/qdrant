@@ -131,7 +131,7 @@ impl LocalShard {
             (
                 query_context,
                 distances,
-                collection_config.params.rescoring_strategy,
+                collection_config.rescoring_strategy.effective(),
             )
         };
 

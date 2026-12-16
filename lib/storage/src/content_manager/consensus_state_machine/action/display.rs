@@ -295,6 +295,7 @@ impl CollectionConfigDiff {
             CollectionConfigDiff::SparseVectors(_) => "SparseVectors",
             CollectionConfigDiff::StrictMode(_) => "StrictMode",
             CollectionConfigDiff::Metadata(_) => "Metadata",
+            CollectionConfigDiff::RescoringStrategy(_) => "RescoringStrategy",
         }
     }
 }

@@ -30,7 +30,7 @@ use wal::WalOptions;
 /// Transitional per-collection choice of how rescoring is split across segments
 mod rescoring_strategy;
 
-pub use rescoring_strategy::RescoringStrategy;
+pub use rescoring_strategy::{EffectiveRescoringStrategy, RescoringStrategy};
 
 use crate::operations::config_diff::{DiffConfig, QuantizationConfigDiff};
 use crate::operations::types::{
@@ -158,12 +158,6 @@ pub struct CollectionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub sparse_vectors: Option<BTreeMap<VectorNameBuf, SparseVectorParams>>,
-    /// How a search that rescores quantized results splits the rescoring across segments.
-    /// Collections created before this setting existed use `by_segment`, new ones `by_shard`.
-    /// Can be changed without rebuilding the collection.
-    #[serde(default = "RescoringStrategy::existing_collection_default")]
-    #[anonymize(false)]
-    pub rescoring_strategy: RescoringStrategy,
 }
 
 /// Params of the payload storage
@@ -300,7 +294,6 @@ impl CollectionParams {
             write_consistency_factor: _, // May be changed
             read_fan_out_factor: _, // May be changed
             read_fan_out_delay_ms: _, // May be changed,
-            rescoring_strategy: _, // May be changed
             on_disk_payload: _, // May be changed
             payload: _,      // May be changed
             id_tracker: _,   // May be changed
@@ -400,6 +393,13 @@ pub struct CollectionConfigInternal {
     /// Absent for collections created before this field was introduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<DateTime<Utc>>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    ///
+    /// Stored here, not in `params`, so that collection info can leave out `auto`: the
+    /// stored config always has the field, and a config without it predates the setting
+    /// (`by_segment`). Read on every search; changing it rebuilds nothing.
+    #[serde(default = "RescoringStrategy::existing_collection_default")]
+    pub rescoring_strategy: RescoringStrategy,
 }
 
 impl CollectionConfigInternal {
@@ -422,6 +422,8 @@ impl CollectionConfigInternal {
             uuid: _,
             metadata: _,
             created_at: _,
+            // Read on every search, optimizers don't use it
+            rescoring_strategy: _,
         } = self;
 
         params != &other.params
@@ -517,7 +519,6 @@ impl CollectionParams {
             write_consistency_factor: default_write_consistency_factor(),
             read_fan_out_factor: None,
             read_fan_out_delay_ms: None,
-            rescoring_strategy: RescoringStrategy::existing_collection_default(),
             payload: None,
             on_disk_payload: default_on_disk_payload_opt(),
             id_tracker: None,
@@ -859,6 +860,11 @@ mod tests {
         let metadata = serde_json::Map::from_iter([("owner".to_string(), "test".into())]);
         metadata_changed.metadata = Some(Payload::from(metadata));
         assert!(!config.is_core_config_updated(&metadata_changed));
+
+        // Nor from the rescoring strategy, read on every search
+        let mut strategy_changed = config.clone();
+        strategy_changed.rescoring_strategy = RescoringStrategy::BySegment;
+        assert!(!config.is_core_config_updated(&strategy_changed));
     }
 
     #[test]
