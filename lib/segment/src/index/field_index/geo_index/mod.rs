@@ -177,7 +177,7 @@ impl GeoIndexRead for GeoIndex {
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
         match self {
             GeoIndex::Mutable(index) => GeoIndexRead::values_count(index, idx),
             GeoIndex::Immutable(index) => GeoIndexRead::values_count(index, idx),
@@ -185,7 +185,10 @@ impl GeoIndexRead for GeoIndex {
         }
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
         match self {
             GeoIndex::Mutable(index) => GeoIndexRead::get_values(index, idx),
             GeoIndex::Immutable(index) => GeoIndexRead::get_values(index, idx),

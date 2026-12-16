@@ -294,25 +294,23 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         )
     }
 
-    pub fn get_values(&self, idx: u32) -> Option<impl Iterator<Item = GeoPoint> + '_> {
-        self.storage
-            .point_to_values
-            .values_iter(idx)
-            .ok()?
-            .map(|iter| iter.map(Cow::into_owned))
+    pub fn get_values(
+        &self,
+        idx: u32,
+    ) -> OperationResult<Option<impl Iterator<Item = GeoPoint> + '_>> {
+        let values = self.storage.point_to_values.values_iter(idx)?;
+        Ok(values.map(|iter| iter.map(Cow::into_owned)))
     }
 
-    pub fn values_count(&self, idx: PointOffsetType) -> usize {
-        if self.storage.deleted.is_active(idx) {
-            self.storage
-                .point_to_values
-                .get_values_count(idx)
-                .ok()
-                .flatten()
-                .unwrap_or(0)
-        } else {
-            0
+    pub fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        if !self.storage.deleted.is_active(idx) {
+            return Ok(0);
         }
+        Ok(self
+            .storage
+            .point_to_values
+            .get_values_count(idx)?
+            .unwrap_or(0))
     }
 
     pub(in super::super) fn points_per_hash(
