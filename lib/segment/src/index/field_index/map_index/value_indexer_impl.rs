@@ -154,38 +154,44 @@ where
 // implementation serves both `MapIndex<N>` and `ReadOnlyMapIndex<N, S>`.
 
 fn value_retriever_str<'a, T: MapIndexRead<'a, str> + 'a>(index: &'a T) -> VariableRetrieverFn<'a> {
-    Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-        index
-            .get_values(point_id)
-            .into_iter()
-            .flatten()
-            .filter_map(|v| serde_json::to_value(v).ok())
-            .collect()
-    })
+    Box::new(
+        move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+            Ok(index
+                .get_values(point_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| serde_json::to_value(v).ok())
+                .collect())
+        },
+    )
 }
 
 fn value_retriever_int<'a, T: MapIndexRead<'a, IntPayloadType> + 'a>(
     index: &'a T,
 ) -> VariableRetrieverFn<'a> {
-    Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-        index
-            .get_values(point_id)
-            .into_iter()
-            .flatten()
-            .map(|v| Value::Number(Number::from(*v)))
-            .collect()
-    })
+    Box::new(
+        move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+            Ok(index
+                .get_values(point_id)
+                .into_iter()
+                .flatten()
+                .map(|v| Value::Number(Number::from(*v)))
+                .collect())
+        },
+    )
 }
 
 fn value_retriever_uuid<'a, T: MapIndexRead<'a, UuidIntType> + 'a>(
     index: &'a T,
 ) -> VariableRetrieverFn<'a> {
-    Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-        index
-            .get_values(point_id)
-            .into_iter()
-            .flatten()
-            .map(|value| Value::String(UuidPayloadType::from_u128(*value).to_string()))
-            .collect()
-    })
+    Box::new(
+        move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+            Ok(index
+                .get_values(point_id)
+                .into_iter()
+                .flatten()
+                .map(|value| Value::String(UuidPayloadType::from_u128(*value).to_string()))
+                .collect())
+        },
+    )
 }
