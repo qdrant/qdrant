@@ -211,7 +211,7 @@ impl Collection {
             ));
         }
 
-        let config = CollectionConfigInternal::load(target_dir)?;
+        let config = CollectionConfigInternal::load_from_snapshot(target_dir)?;
         config.validate_and_warn();
         let configured_shards = config.params.shard_number.get();
 
