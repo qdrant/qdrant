@@ -1,4 +1,4 @@
-use common::universal_io::MmapFs;
+use common::universal_io::MmapFile;
 
 use super::LazyValuesCounts;
 use super::mutable_null_index::MutableNullIndex;
@@ -12,7 +12,7 @@ pub struct ImmutableNullIndex {
     /// The flags, shared with the mutable variant, which never writes here
     pub(super) inner: MutableNullIndex,
     /// Value counts per point, written when the index is built
-    pub(super) values_counts: LazyValuesCounts<MmapFs>,
+    pub(super) values_counts: LazyValuesCounts<MmapFile>,
 }
 
 #[cfg(test)]

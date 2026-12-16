@@ -28,7 +28,7 @@ impl ImmutableNullIndex {
     /// Wrap a mutable index, with no value counts.
     pub fn from_mutable(mutable_index: MutableNullIndex) -> OperationResult<Self> {
         mutable_index.flusher()()?;
-        Ok(Self::new(mutable_index))
+        Self::new(mutable_index)
     }
 
     pub fn open(
@@ -36,16 +36,19 @@ impl ImmutableNullIndex {
         total_point_count: usize,
         deleted: &BitSlice,
     ) -> OperationResult<Option<Self>> {
-        Ok(MutableNullIndex::open_immutable(path, total_point_count, deleted)?.map(Self::new))
+        MutableNullIndex::open_immutable(path, total_point_count, deleted)?
+            .map(Self::new)
+            .transpose()
     }
 
-    /// The value counts are read on first use, see [`LazyValuesCounts`].
-    fn new(inner: MutableNullIndex) -> Self {
-        let values_counts = LazyValuesCounts::new(MmapFs, &inner.base_dir);
-        Self {
+    /// The value counts file, if any, is opened cold and read on first use, see
+    /// [`LazyValuesCounts`].
+    fn new(inner: MutableNullIndex) -> OperationResult<Self> {
+        let values_counts = LazyValuesCounts::open(&MmapFs, &inner.base_dir)?;
+        Ok(Self {
             inner,
             values_counts,
-        }
+        })
     }
 
     #[inline]
@@ -61,9 +64,10 @@ impl PayloadFieldIndex for ImmutableNullIndex {
     fn wipe(self) -> OperationResult<()> {
         let Self {
             inner,
-            values_counts: _,
+            values_counts,
         } = self;
-        // Removes the directory, counts included
+        // Close the counts file before removing the directory, counts included
+        drop(values_counts);
         inner.wipe()
     }
 
@@ -131,6 +135,6 @@ impl FieldIndexBuilderTrait for ImmutableNullIndexBuilder {
         if let Some(values_counts) = values_counts {
             values_counts.save(&inner.base_dir)?;
         }
-        Ok(ImmutableNullIndex::new(inner))
+        ImmutableNullIndex::new(inner)
     }
 }

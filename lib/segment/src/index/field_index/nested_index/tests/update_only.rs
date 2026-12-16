@@ -137,7 +137,6 @@ fn update_only_nested_indexes_match_writable() {
             assert!(reference.is_nested());
             let index = ReadOnlyFieldIndex::open(
                 &MmapFs,
-                &MmapFs,
                 &index_path,
                 field,
                 &indexed.schema,

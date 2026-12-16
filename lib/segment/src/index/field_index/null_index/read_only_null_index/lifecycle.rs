@@ -23,6 +23,9 @@ impl<S: UniversalRead> ReadOnlyNullIndex<S> {
     ) -> OperationResult<bool> {
         let has_values = ReadOnlyFlags::<S>::preopen(fs, &path.join(HAS_VALUES_DIRNAME), populate)?;
         let is_null = ReadOnlyFlags::<S>::preopen(fs, &path.join(IS_NULL_DIRNAME), populate)?;
+        if has_values || is_null {
+            LazyValuesCounts::<S>::preopen(fs, path)?;
+        }
         Ok(has_values || is_null)
     }
 
@@ -45,13 +48,12 @@ impl<S: UniversalRead> ReadOnlyNullIndex<S> {
     /// (renamed away) between the two opens, and must be able to classify it
     /// as a vanished segment and retry against a fresh manifest.
     ///
-    /// `raw_fs` is the segment's raw backend, retained to read the value counts
-    /// on the first `values_count` condition: nothing of them is read here.
+    /// The value counts file, if any, is opened cold: it is read on the first
+    /// `values_count` condition, see [`LazyValuesCounts`].
     ///
     /// [1]: super::super::mutable_null_index::MutableNullIndex::open
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
-        raw_fs: &S::Fs,
         path: &Path,
         total_point_count: usize,
     ) -> OperationResult<Option<Self>> {
@@ -70,7 +72,7 @@ impl<S: UniversalRead> ReadOnlyNullIndex<S> {
                     is_null_flags,
                 },
                 total_point_count,
-                values_counts: LazyValuesCounts::new(raw_fs.clone(), path),
+                values_counts: LazyValuesCounts::open(fs, path)?,
             })),
             // Exactly one directory exists: the segment is being removed (or
             // built) under us, or the storage is partial. Report the missing

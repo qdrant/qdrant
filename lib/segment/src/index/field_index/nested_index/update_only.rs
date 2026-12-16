@@ -188,7 +188,6 @@ mod tests {
 
         let index = ReadOnlyFieldIndex::open(
             &MmapFs,
-            &MmapFs,
             dir.path(),
             &field,
             &schema,

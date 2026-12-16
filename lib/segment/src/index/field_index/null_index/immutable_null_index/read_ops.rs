@@ -35,9 +35,7 @@ impl NullIndexRead for ImmutableNullIndex {
     fn files(&self) -> Vec<std::path::PathBuf> {
         let mut files = self.has_values_flags().files();
         files.extend(self.is_null_flags().files());
-        // Checked on the local disk, without reading the counts
-        let values_counts = self.values_counts.path();
-        if values_counts.is_file() {
+        if let Some(values_counts) = self.values_counts.file_path() {
             files.push(values_counts.to_path_buf());
         }
         files

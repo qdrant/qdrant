@@ -21,8 +21,11 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 
+use common::mmap::{Advice, AdviceSetting};
 use common::types::PointOffsetType;
-use common::universal_io::{IsNotFound as _, UniversalReadFs, read_whole_via};
+use common::universal_io::{
+    CachedReadFs, OkNotFound as _, OpenOptions, Populate, UniversalRead, UniversalReadFs,
+};
 use once_cell::sync::OnceCell;
 use roaring::RoaringBitmap;
 use serde_json::Value;
@@ -223,45 +226,82 @@ impl ValuesCounts {
     }
 }
 
+/// Options to open the [`VALUES_COUNTS_FILE`] with: cold, it is read whole on
+/// the first `values_count` condition only.
+fn open_options() -> OpenOptions {
+    OpenOptions {
+        writeable: false,
+        need_sequential: false,
+        populate: Populate::No,
+        advice: AdviceSetting::Advice(Advice::Sequential),
+    }
+}
+
 /// The [`ValuesCounts`] of a null index, read on first use.
-pub struct LazyValuesCounts<Fs> {
-    /// Backend to read them through, retained for the first use.
-    fs: Fs,
+///
+/// The file is opened with the index, cold, and read whole on the first
+/// `values_count` condition, the way other cold index files are.
+pub struct LazyValuesCounts<S> {
+    /// Cold handle of the file, `None` if the index has no counts: built for an
+    /// appendable segment, or by a version before them.
+    file: Option<S>,
     path: PathBuf,
-    /// `None` inside if the index has no counts.
+    /// The counts decoded from `file`.
     ///
     /// A blocking [`OnceCell`] because the index is queried through `&self` from
     /// many threads: concurrent first users wait while one reads, and a failed
     /// read leaves the cell empty for the next one to retry.
-    counts: OnceCell<Option<ValuesCounts>>,
+    counts: OnceCell<ValuesCounts>,
 }
 
-impl<Fs: UniversalReadFs> LazyValuesCounts<Fs> {
-    /// The counts of the null index in `dir`. Reads nothing until [`Self::get`].
-    pub fn new(fs: Fs, dir: &Path) -> Self {
-        Self {
-            fs,
-            path: dir.join(VALUES_COUNTS_FILE),
-            counts: OnceCell::new(),
+impl<S: UniversalRead> LazyValuesCounts<S> {
+    /// Schedule the open of the counts file of the null index in `dir`, if it has
+    /// one, cold, so that [`Self::open`] takes it from the prefetch pool.
+    pub fn preopen(fs: &impl CachedReadFs<File = S>, dir: &Path) -> OperationResult<()> {
+        let path = dir.join(VALUES_COUNTS_FILE);
+        if fs.exists(&path)? {
+            fs.schedule_open(&path, Some(open_options()), None);
         }
+        Ok(())
     }
 
-    /// The counts, read on the first call. `None` if the index has none: built
-    /// for an appendable segment, or by a version before them.
+    /// Open the counts file of the null index in `dir`, cold: reads nothing until
+    /// [`Self::get`].
+    pub fn open(fs: &impl UniversalReadFs<File = S>, dir: &Path) -> OperationResult<Self> {
+        let path = dir.join(VALUES_COUNTS_FILE);
+        let file = fs
+            .open(&path, open_options(), Default::default())
+            .ok_not_found()?;
+        Ok(Self {
+            file,
+            path,
+            counts: OnceCell::new(),
+        })
+    }
+
+    /// The counts, read on the first call. `None` if the index has none.
     pub fn get(&self) -> OperationResult<Option<&ValuesCounts>> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
         let counts = self.counts.get_or_try_init(|| {
-            match read_whole_via(&self.fs, &self.path, |bytes| Ok(bytes.into_owned())) {
-                Ok(bytes) => ValuesCounts::from_bytes(&bytes).map(Some),
-                Err(err) if err.is_not_found() => Ok(None),
-                Err(err) => Err(OperationError::from(err)),
-            }
+            let counts = ValuesCounts::from_bytes(&file.read_whole::<u8>()?)?;
+            // Decoded in memory, the bytes aren't needed anymore
+            file.clear_ram_cache()?;
+            Ok::<_, OperationError>(counts)
         })?;
-        Ok(counts.as_ref())
+        Ok(Some(counts))
     }
 
-    /// The counts file, if this index has one, without reading it.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The counts file, if this index has one.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file.as_ref().map(|_| self.path.as_path())
+    }
+
+    /// Whether the counts were read already.
+    #[cfg(test)]
+    pub fn is_loaded(&self) -> bool {
+        self.counts.get().is_some()
     }
 }
 

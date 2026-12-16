@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
+use common::universal_io::UniversalReadFs;
 
 use super::{ReadOnlyIndexesMap, ReadOnlyStructPayloadIndex};
 use crate::common::operation_error::OperationResult;
@@ -52,7 +53,7 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
     /// entry on apply.
     pub fn config_reload_diff(
         &self,
-        fs: &S::Fs,
+        fs: &impl UniversalReadFs<File = S>,
         new_config: PayloadConfig,
         change: ProfileChange,
     ) -> OperationResult<PayloadIndexReloadDiff<S>> {
@@ -75,7 +76,6 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
                 let mut indexes = Vec::with_capacity(indexed.types.len());
                 for index_type in &indexed.types {
                     if let Some(index) = ReadOnlyFieldIndex::open(
-                        fs,
                         fs,
                         &self.path,
                         field,
