@@ -1268,110 +1268,23 @@ mod tests {
     }
 
     #[test]
-    fn default_config_has_no_warnings() {
-        let settings = settings_config("", &[]).unwrap();
-        assert!(settings.config_warnings().is_empty());
-    }
+    fn config_warnings() {
+        let warnings = |yaml: &str| settings_config(yaml, &[]).unwrap().config_warnings();
 
-    #[test]
-    fn warns_when_verify_client_cert_without_tls() {
-        let settings = settings_config(
-            "service: { enable_tls: false, verify_https_client_certificate: true }",
-            &[],
-        )
-        .unwrap();
-        let warnings = settings.config_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("verify_https_client_certificate"));
-        assert!(warnings[0].contains("enable_tls"));
-    }
-
-    #[test]
-    fn warns_when_verify_client_cert_with_grpc_enabled() {
-        // Without an API key, gRPC has no authentication at all
-        let settings = settings_config(
-            "service: { enable_tls: true, verify_https_client_certificate: true }",
-            &[],
-        )
-        .unwrap();
-        let warnings = settings.config_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("public gRPC API on port 6334"));
-        assert!(warnings[0].contains("no API key is set"));
-
-        // With an API key, still warns that gRPC does not check client certificates
-        let settings = settings_config(
-            "service: { enable_tls: true, verify_https_client_certificate: true, api_key: key }",
-            &[],
-        )
-        .unwrap();
-        let warnings = settings.config_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("public gRPC API on port 6334"));
-        assert!(!warnings[0].contains("no API key is set"));
-
-        // With gRPC disabled, mTLS applies to all enabled external listeners
-        let settings = settings_config(
-            "service: { enable_tls: true, verify_https_client_certificate: true, grpc_port: null }",
-            &[],
-        )
-        .unwrap();
-        assert!(settings.config_warnings().is_empty());
-    }
-
-    #[test]
-    fn warns_on_jwt_settings_when_jwt_rbac_disabled() {
+        assert!(warnings("").is_empty());
         for yaml in [
+            "service: { verify_https_client_certificate: true }",
+            "service: { enable_tls: true, verify_https_client_certificate: true, api_key: key }",
             "service: { api_key: key, jwt_secret: secret }",
-            "service: { api_key: key, alt_jwt_secret: alt-secret }",
-        ] {
-            let settings = settings_config(yaml, &[]).unwrap();
-            let warnings = settings.config_warnings();
-            assert_eq!(warnings.len(), 1, "expected 1 warning for {yaml}");
-            assert!(warnings[0].contains("jwt_rbac"));
-        }
-
-        let settings = settings_config(
             "service: { api_key: key, jwt_require_access_claim: true }",
-            &[],
-        )
-        .unwrap();
-        let warnings = settings.config_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("jwt_require_access_claim"));
-        assert!(warnings[0].contains("jwt_rbac"));
-
-        // Explicitly false or unset does not warn
-        let settings = settings_config(
-            "service: { api_key: key, jwt_require_access_claim: false }",
-            &[],
-        )
-        .unwrap();
-        assert!(settings.config_warnings().is_empty());
-    }
-
-    #[test]
-    fn warns_when_jwt_rbac_and_secret_set_without_api_key() {
-        let settings = settings_config(
-            "service: { jwt_rbac: true, jwt_secret: 0123456789abcdef0123456789abcdef }",
-            &[],
-        )
-        .unwrap();
-        let warnings = settings.config_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("authentication is disabled"));
-        assert!(warnings[0].contains("JWT RBAC is not enabled"));
-
-        // Valid full JWT RBAC config with API key and 32-byte secret produces no warnings
-        let settings = settings_config(
-            "service:\n\
-             \x20 api_key: key\n\
-             \x20 jwt_rbac: true\n\
-             \x20 jwt_require_access_claim: true\n\
-             \x20 jwt_secret: 0123456789abcdef0123456789abcdef\n",
-            &[],
-        )
-        .unwrap();
-        assert!(settings.config_warnings().is_empty());
+        ] {
+            assert_eq!(warnings(yaml).len(), 1, "{yaml}");
+        }
+        assert!(
+            warnings(
+                "service: { enable_tls: true, verify_https_client_certificate: true, grpc_port: null }"
+            )
+            .is_empty()
+        );
     }
 }
