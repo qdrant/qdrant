@@ -576,6 +576,12 @@ impl ClusterState {
         let mut shard_ids: Vec<_> = shard_ids.iter().copied().collect();
         shard_ids.sort_unstable();
 
+        let dropped_shards: BTreeSet<_> = shard_ids.iter().copied().collect();
+        let abort_transfers =
+            planned.plan_abort_transfers_naming_shards(context, &collection, &dropped_shards);
+        apply_actions(&mut planned, &abort_transfers);
+        actions.extend(abort_transfers);
+
         actions.extend([
             Action::InvalidateCleanLocalShards {
                 collection: collection.clone(),
@@ -620,7 +626,9 @@ impl ClusterState {
                 self.plan_commit_write_resharding(collection, key)
             }
 
-            ReshardingOperation::Finish(key) => self.plan_finish_resharding(collection, key),
+            ReshardingOperation::Finish(key) => {
+                self.plan_finish_resharding(context, collection, key)
+            }
 
             ReshardingOperation::Abort(key) => self.plan_abort_resharding(
                 context,
@@ -810,6 +818,7 @@ impl ClusterState {
 
     fn plan_finish_resharding(
         &self,
+        context: &NodeContext,
         collection: String,
         key: &ReshardKey,
     ) -> StorageResult<Actions> {
@@ -851,6 +860,11 @@ impl ClusterState {
                     });
                 }
             }
+
+            let dropped_shards = BTreeSet::from([key.shard_id]);
+            let abort_transfers =
+                self.plan_abort_transfers_naming_shards(context, &collection, &dropped_shards);
+            actions.extend(abort_transfers);
 
             if state.shards.contains_key(&key.shard_id) {
                 actions.push(Action::DropShard {
@@ -899,6 +913,10 @@ impl ClusterState {
             ReshardingDirection::Up => vec![key.shard_id],
             ReshardingDirection::Down => shard_ids_for_key(state, key.shard_key.as_ref()),
         };
+        let dropped_shards: BTreeSet<_> = match key.direction {
+            ReshardingDirection::Up => BTreeSet::from([key.shard_id]),
+            ReshardingDirection::Down => BTreeSet::new(),
+        };
 
         let mut actions = vec![Action::InvalidateCleanLocalShards {
             collection: collection.clone(),
@@ -927,33 +945,48 @@ impl ClusterState {
             .transfers
             .iter()
             .filter(|transfer| {
+                let transfer_key = transfer.key();
+                let should_skip = scope.skip_transfer == Some(transfer_key);
                 let is_related = transfer.is_related_to_resharding(key);
-                let should_skip = scope.skip_transfer == Some(transfer.key());
-                is_related && !should_skip
+                let names_dropped = transfer_names_any_shard(transfer, &dropped_shards);
+                !should_skip && (is_related || names_dropped)
             })
+            .map(ShardTransfer::key)
             .collect();
 
-        transfers.sort_by_key(|transfer| transfer_sort_key(transfer.key()));
+        transfers.sort_by_key(|&key| transfer_sort_key(key));
 
-        for transfer in transfers {
-            let transfer_key = transfer.key();
+        let mut planned = self.clone();
+        for transfer_key in transfers {
+            let Some(transfer) = transfer_by_key(
+                planned.collection(&collection).expect("collection exists"),
+                transfer_key,
+            )
+            .cloned() else {
+                continue;
+            };
 
-            actions.push(Action::StopTransferDriver {
+            let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+            let skip_replica = if dropped_shards.contains(&destination_shard) {
+                Some((destination_shard, transfer.to))
+            } else {
+                scope.skip_replica
+            };
+
+            let abort = planned.plan_abort_transfer_record(
+                context,
+                collection.clone(),
+                &transfer,
+                AbortTransferScope { skip_replica },
+            );
+            apply_actions(&mut planned, &abort);
+            actions.extend(abort);
+        }
+
+        if key.direction == ReshardingDirection::Up && state.shards.contains_key(&key.shard_id) {
+            actions.push(Action::DropShard {
                 collection: collection.clone(),
-                key: transfer_key,
-            });
-
-            if context.peer_id == transfer.from {
-                actions.push(Action::RevertProxyShard {
-                    collection: collection.clone(),
-                    shard_id: transfer.shard_id,
-                });
-            }
-
-            actions.push(Action::UnregisterTransfer {
-                collection: collection.clone(),
-                key: transfer_key,
-                outcome: TransferOutcome::Abort,
+                shard_id: key.shard_id,
             });
         }
 
@@ -1043,13 +1076,6 @@ impl ClusterState {
                 collection: collection.into(),
                 shard_id: key.shard_id,
                 shard_key: shard_key.clone(),
-            });
-        }
-
-        if state.shards.contains_key(&key.shard_id) {
-            actions.push(Action::DropShard {
-                collection: collection.into(),
-                shard_id: key.shard_id,
             });
         }
 
@@ -1383,22 +1409,24 @@ impl ClusterState {
         {
             let replica_state = if is_resharding {
                 match state.resharding.as_ref().map(|state| state.direction) {
-                    Some(ReshardingDirection::Up) => ReplicaState::Resharding,
-                    Some(ReshardingDirection::Down) => ReplicaState::ReshardingScaleDown,
-                    None => ReplicaState::Dead,
+                    Some(ReshardingDirection::Up) => Some(ReplicaState::Resharding),
+                    Some(ReshardingDirection::Down) => Some(ReplicaState::ReshardingScaleDown),
+                    None => None,
                 }
             } else {
-                ReplicaState::Active
+                Some(ReplicaState::Active)
             };
 
-            actions.push(Action::SetReplicaState {
-                collection: collection.clone(),
-                shard_id: destination_shard,
-                peer_id: transfer.to,
-                state: replica_state,
-            });
+            if let Some(replica_state) = replica_state {
+                actions.push(Action::SetReplicaState {
+                    collection: collection.clone(),
+                    shard_id: destination_shard,
+                    peer_id: transfer.to,
+                    state: replica_state,
+                });
 
-            is_destination_active = replica_state == ReplicaState::Active;
+                is_destination_active = replica_state == ReplicaState::Active;
+            }
         }
 
         let source_exists = state.shards.contains_key(&transfer.shard_id);
@@ -1610,6 +1638,50 @@ impl ClusterState {
             key,
             outcome: TransferOutcome::Abort,
         });
+
+        actions
+    }
+
+    fn plan_abort_transfers_naming_shards(
+        &self,
+        context: &NodeContext,
+        collection: &str,
+        dropped_shards: &BTreeSet<ShardId>,
+    ) -> Actions {
+        let state = self.collection(collection).expect("collection exists");
+        let mut transfers: Vec<_> = state
+            .transfers
+            .iter()
+            .filter(|transfer| transfer_names_any_shard(transfer, dropped_shards))
+            .map(ShardTransfer::key)
+            .collect();
+        transfers.sort_by_key(|&key| transfer_sort_key(key));
+
+        let mut planned = self.clone();
+        let mut actions = Actions::new();
+        for key in transfers {
+            let Some(transfer) = transfer_by_key(
+                planned.collection(collection).expect("collection exists"),
+                key,
+            )
+            .cloned() else {
+                continue;
+            };
+
+            let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+            let skip_replica = dropped_shards
+                .contains(&destination_shard)
+                .then_some((destination_shard, transfer.to));
+
+            let abort = planned.plan_abort_transfer_record(
+                context,
+                collection.into(),
+                &transfer,
+                AbortTransferScope { skip_replica },
+            );
+            apply_actions(&mut planned, &abort);
+            actions.extend(abort);
+        }
 
         actions
     }
@@ -2007,6 +2079,13 @@ fn transfer_by_key(
         .transfers
         .iter()
         .find(|transfer| transfer.key() == key)
+}
+
+fn transfer_names_any_shard(transfer: &ShardTransfer, shards: &BTreeSet<ShardId>) -> bool {
+    shards.contains(&transfer.shard_id)
+        || transfer
+            .to_shard_id
+            .is_some_and(|shard_id| shards.contains(&shard_id))
 }
 
 fn transfer_sort_key(key: ShardTransferKey) -> (ShardId, Option<ShardId>, PeerId, PeerId) {

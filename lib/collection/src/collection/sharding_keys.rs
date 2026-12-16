@@ -272,7 +272,7 @@ impl Collection {
                 .await?;
         }
 
-        // Invalidate local shard cleanup tasks
+        // Invalidate local shard cleanup tasks and abort transfers of the dropped shards
         let shard_ids = self
             .shards_holder
             .read()
@@ -280,7 +280,22 @@ impl Collection {
             .get_shard_ids_by_key(&shard_key);
 
         match shard_ids {
-            Ok(shard_ids) => self.invalidate_clean_local_shards(shard_ids).await,
+            Ok(shard_ids) => {
+                let shard_holder = self.shards_holder.read().await;
+                let transfers = shard_holder.get_transfers(|transfer| {
+                    shard_ids.contains(&transfer.shard_id)
+                        || transfer
+                            .to_shard_id
+                            .is_some_and(|shard_id| shard_ids.contains(&shard_id))
+                });
+
+                for transfer in transfers {
+                    self.abort_shard_transfer(transfer, &shard_holder).await?;
+                }
+                drop(shard_holder);
+
+                self.invalidate_clean_local_shards(shard_ids).await;
+            }
             Err(err) => {
                 log::warn!("Failed to invalidate local shard cleanup task, ignoring: {err}");
             }

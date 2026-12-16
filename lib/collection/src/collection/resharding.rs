@@ -247,6 +247,15 @@ impl Collection {
         }
 
         if resharding_key.direction == ReshardingDirection::Down {
+            // Abort transfers naming the shard we are about to drop
+            let transfers = shard_holder.get_transfers(|transfer| {
+                transfer.shard_id == resharding_key.shard_id
+                    || transfer.to_shard_id == Some(resharding_key.shard_id)
+            });
+            for transfer in transfers {
+                self.abort_shard_transfer(transfer, &shard_holder).await?;
+            }
+
             // Remove the shard we've now migrated all points out of
             if let Some(shard_key) = &resharding_key.shard_key {
                 shard_holder.remove_shard_from_key_mapping(resharding_key.shard_id, shard_key)?;
@@ -433,11 +442,22 @@ impl Collection {
 
         let shard_holder = RwLockWriteGuard::downgrade(shard_holder);
 
-        // 7. Abort all transfers related to this specific resharding operation.
+        // 7. Abort all transfers related to this specific resharding operation, and transfers
+        //    naming the shard a scale-up abort drops.
         //    Skip the transfer the caller aborts itself (see `AbortReshardingScope::skip_transfer`).
+        let dropped_shard = match resharding_key.direction {
+            ReshardingDirection::Up => Some(resharding_key.shard_id),
+            ReshardingDirection::Down => None,
+        };
         let resharding_transfers = shard_holder.get_transfers(|transfer| {
+            if scope.skip_transfer == Some(transfer.key()) {
+                return false;
+            }
+
             transfer.is_related_to_resharding(&resharding_key)
-                && scope.skip_transfer != Some(transfer.key())
+                || dropped_shard.is_some_and(|shard_id| {
+                    transfer.shard_id == shard_id || transfer.to_shard_id == Some(shard_id)
+                })
         });
 
         for transfer in resharding_transfers {

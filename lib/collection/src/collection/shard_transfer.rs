@@ -511,28 +511,30 @@ impl Collection {
                     self.resharding_state().await.map(|state| state.direction);
 
                 match resharding_direction {
-                    Some(ReshardingDirection::Up) => ReplicaState::Resharding,
-                    Some(ReshardingDirection::Down) => ReplicaState::ReshardingScaleDown,
+                    Some(ReshardingDirection::Up) => Some(ReplicaState::Resharding),
+                    Some(ReshardingDirection::Down) => Some(ReplicaState::ReshardingScaleDown),
                     None => {
-                        log::error!(
+                        log::warn!(
                             "Can't finish resharding shard transfer correctly, \
                                  because resharding is not in progress anymore!",
                         );
 
-                        ReplicaState::Dead
+                        None
                     }
                 }
             } else {
-                ReplicaState::Active
+                Some(ReplicaState::Active)
             };
 
-            if transfer.to == self.this_peer_id {
-                replica_set.set_replica_state(transfer.to, state).await?;
-            } else {
-                replica_set.add_remote(transfer.to, state).await?;
-            }
+            if let Some(state) = state {
+                if transfer.to == self.this_peer_id {
+                    replica_set.set_replica_state(transfer.to, state).await?;
+                } else {
+                    replica_set.add_remote(transfer.to, state).await?;
+                }
 
-            is_dest_replica_active = state == ReplicaState::Active;
+                is_dest_replica_active = state == ReplicaState::Active;
+            }
         }
 
         // Handle *source* replica
