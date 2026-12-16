@@ -31,11 +31,11 @@ impl FullTextIndexRead for MutableFullTextIndex {
         self.inner.document_count()
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         self.inner.values_count(point_id)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         self.inner.values_is_empty(point_id)
     }
 
