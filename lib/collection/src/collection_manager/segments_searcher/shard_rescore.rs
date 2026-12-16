@@ -1,114 +1,29 @@
-//! Rescoring of quantized search results once per shard, after merging the segments
-//! (`rescoring_strategy: by_shard`).
+//! Rescoring of quantized search results once per shard, after merging the segments: the
+//! shard side of [`SegmentSearch::Candidates`]. Which segments return candidates, and how
+//! many, is decided in `search_plan`.
 //!
-//! `oversampling` applies to the whole request: `limit` 100 with `oversampling` 2.4 rescores
-//! 240 vectors per shard, as documented on `QuantizationSearchParams::oversampling`, whatever
-//! the number of segments.
-//!
-//! 1. Each segment that would rescore its quantized results returns its best
-//!    `oversampling * limit` *candidates* instead, scored with quantized vectors only: no
-//!    original vector or payload is read. Its graph beam stays the one it searches when it
-//!    rescores by itself, `max(hnsw_ef, oversampling * its top)`. With sampling, it returns
-//!    its probabilistic share of the candidates. Other segments search as usual, and so does
-//!    a segment that holds every point of the shard: it rescores by itself what the shard
-//!    would, in one search.
-//! 2. The shard merges the candidates of all segments and keeps the best
-//!    `oversampling * limit` by quantized score.
-//! 3. Each kept candidate is rescored with its original vector, in the segment that found it
-//!    ([`ReadSegmentEntry::rescore_at`]), and merged with the results of the other segments.
+//! 1. The shard merges the candidates of all segments, dropping outdated versions, and keeps
+//!    the best `oversampling * limit` by quantized score. Quantized scores of different
+//!    segments are compared here: they all approximate the same original score, as within
+//!    one segment.
+//! 2. Each kept candidate is rescored with its original vector, in the segment that found it
+//!    ([`ReadSegmentEntry::rescore_at`]), one blocking task per segment for all requests.
 //!    A segment reads payload and vectors for its best `limit` rescored points only.
+//! 3. The rescored candidates are merged with the final results of the other segments.
 //!
-//! Quantized scores of different segments are compared in step 2: they all approximate the
-//! same original score, as within one segment.
-//!
+//! [`SegmentSearch::Candidates`]: super::search_plan::SegmentSearch::Candidates
 //! [`ReadSegmentEntry::rescore_at`]: segment::entry::entry_point::ReadSegmentEntry::rescore_at
 
 use std::time::Duration;
 
 use segment::data_types::query_context::SegmentQueryContext;
 use segment::data_types::vectors::QueryVector;
-use segment::types::{
-    PointAtOffset, QuantizationSearchParams, ScoredPoint, SearchParams, SegmentConfig,
-};
-use shard::search::{BatchSearchParams, CoreSearchRequestBatch, SearchType};
+use segment::types::{PointAtOffset, ScoredPoint};
+use shard::search::{BatchSearchParams, CoreSearchRequestBatch};
 
 use super::BatchOffset;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::operations::types::{CollectionError, CollectionResult};
-
-/// Parameters of the candidate search of this segment, if the segment would rescore the
-/// quantized results of this search; `None` searches it as usual.
-///
-/// They are the request's, with rescoring and oversampling turned off: asked for
-/// [`candidate_limit`] points, the segment returns its best by quantized score.
-pub(super) fn candidate_params(
-    search_params: &BatchSearchParams,
-    segment_config: &SegmentConfig,
-) -> Option<SearchParams> {
-    if !rescores_quantized(search_params, segment_config) {
-        return None;
-    }
-    let params = search_params.params.cloned().unwrap_or_default();
-    let QuantizationSearchParams {
-        ignore,
-        rescore: _,
-        oversampling: _,
-    } = params.quantization.unwrap_or_default();
-    Some(SearchParams {
-        quantization: Some(QuantizationSearchParams {
-            ignore,
-            rescore: Some(false),
-            // Already in the number of candidates
-            oversampling: None,
-        }),
-        ..params
-    })
-}
-
-/// Number of candidates the shard rescores for a request returning `top` points:
-/// `oversampling * top`, as a segment rescoring by itself computes it.
-pub(super) fn candidate_limit(top: usize, params: Option<&SearchParams>) -> usize {
-    let oversampling = params
-        .and_then(|p| p.quantization)
-        .and_then(|q| q.oversampling)
-        .unwrap_or(1.0);
-    ((oversampling * top as f64) as usize).max(top)
-}
-
-/// Whether a nearest-neighbour search over this segment rescores quantized results with the
-/// original vectors, explicitly or by the quantization's default, after its graph search.
-fn rescores_quantized(search_params: &BatchSearchParams, segment_config: &SegmentConfig) -> bool {
-    match search_params.search_type {
-        SearchType::Nearest => {}
-        SearchType::RecommendBestScore
-        | SearchType::RecommendSumScores
-        | SearchType::Discover
-        | SearchType::Context
-        | SearchType::FeedbackNaive => return false,
-    }
-    let params = search_params.params;
-    if params.is_some_and(|p| p.exact) {
-        return false;
-    }
-    let quantization = params.and_then(|p| p.quantization);
-    if quantization.is_some_and(|q| q.ignore) {
-        return false;
-    }
-    let Some(vector_config) = segment_config.vector_data.get(search_params.vector_name) else {
-        return false;
-    };
-    let Some(config) = vector_config.quantization_config.as_ref() else {
-        return false;
-    };
-    // A graph with inline storage scores its beam with the original vectors it stores: its
-    // results need no rescoring, and rescoring them again would only read more
-    if vector_config.check_inline_vectors() == Ok(true) {
-        return false;
-    }
-    quantization
-        .and_then(|q| q.rescore)
-        .unwrap_or_else(|| config.rescores_by_default())
-}
 
 /// Candidates of one request to rescore in one segment.
 pub(super) struct RescoreJob {
@@ -157,31 +72,4 @@ pub(super) fn rescore_in_segment(
             Ok((batch_id, rescored))
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use segment::types::QuantizationSearchParams;
-
-    use super::*;
-
-    fn params(oversampling: Option<f64>) -> SearchParams {
-        SearchParams {
-            quantization: Some(QuantizationSearchParams {
-                ignore: false,
-                rescore: Some(true),
-                oversampling,
-            }),
-            ..SearchParams::default()
-        }
-    }
-
-    #[test]
-    fn candidate_limit_is_oversampled_top() {
-        assert_eq!(candidate_limit(100, None), 100);
-        assert_eq!(candidate_limit(100, Some(&params(None))), 100);
-        assert_eq!(candidate_limit(100, Some(&params(Some(1.0)))), 100);
-        assert_eq!(candidate_limit(100, Some(&params(Some(2.4)))), 240);
-        assert_eq!(candidate_limit(0, Some(&params(Some(2.4)))), 0);
-    }
 }

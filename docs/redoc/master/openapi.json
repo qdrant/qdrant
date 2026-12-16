@@ -7931,7 +7931,7 @@
         "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.",
         "oneOf": [
           {
-            "description": "Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`.\n\nDefault for new collections. Not shown in collection info.",
+            "description": "Not chosen by the user: the strategy recommended by this Qdrant version.\n\n`by_shard`, except that a segment whose original vectors are kept in RAM (not `memory: cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the search is sampled over several segments.\n\nDefault for new collections. Not shown in collection info.",
             "type": "string",
             "enum": [
               "auto"

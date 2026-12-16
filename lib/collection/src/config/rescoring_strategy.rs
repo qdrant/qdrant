@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum RescoringStrategy {
-    /// Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`.
+    /// Not chosen by the user: the strategy recommended by this Qdrant version.
+    ///
+    /// `by_shard`, except that a segment whose original vectors are kept in RAM (not `memory:
+    /// cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the
+    /// search is sampled over several segments.
     ///
     /// Default for new collections. Not shown in collection info.
     Auto,
@@ -29,13 +33,6 @@ pub enum RescoringStrategy {
     ByShard,
 }
 
-/// The strategy a search actually runs with, once `auto` is resolved.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum EffectiveRescoringStrategy {
-    BySegment,
-    ByShard,
-}
-
 impl RescoringStrategy {
     /// Strategy of a collection whose stored config, or create operation, predates this setting.
     pub const fn existing_collection_default() -> Self {
@@ -45,14 +42,6 @@ impl RescoringStrategy {
     /// Strategy of a collection created without an explicit one.
     pub const fn new_collection_default() -> Self {
         Self::Auto
-    }
-
-    /// The strategy a search runs with.
-    pub const fn effective(self) -> EffectiveRescoringStrategy {
-        match self {
-            Self::Auto | Self::ByShard => EffectiveRescoringStrategy::ByShard,
-            Self::BySegment => EffectiveRescoringStrategy::BySegment,
-        }
     }
 
     /// The value collection info shows: `None` for `auto`, so collections that keep the
@@ -104,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_is_hidden_from_info_and_searches_by_shard() {
+    fn auto_is_hidden_from_info() {
         assert_eq!(RescoringStrategy::Auto.shown_in_info(), None);
         assert_eq!(
             RescoringStrategy::BySegment.shown_in_info(),
@@ -113,10 +102,6 @@ mod tests {
         assert_eq!(
             RescoringStrategy::ByShard.shown_in_info(),
             Some(RescoringStrategy::ByShard),
-        );
-        assert_eq!(
-            RescoringStrategy::Auto.effective(),
-            EffectiveRescoringStrategy::ByShard,
         );
     }
 }

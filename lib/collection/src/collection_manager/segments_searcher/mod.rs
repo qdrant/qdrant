@@ -12,9 +12,11 @@ mod retrieve;
 mod sampling;
 /// Batch search across segments and merging of their results: [`SegmentsSearcher::search`]
 mod search;
+/// How each segment is searched for a request: every execution strategy and its rules
+mod search_plan;
 /// Batch search within one segment
 mod segment_search;
-/// Rescoring of quantized results once per shard, after merging the segments (`by_shard`)
+/// Rescoring of the best candidates of the shard (`SegmentSearch::Candidates`)
 mod shard_rescore;
 #[cfg(test)]
 mod shard_rescore_tests;

@@ -30,11 +30,12 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use tempfile::Builder;
 
 use super::SegmentsSearcher;
-use super::segment_search::{Sampling, SegmentResultKind, search_in_segment};
+use super::search_plan::Sampling;
+use super::segment_search::{SegmentResultKind, search_in_segment};
 use crate::collection_manager::fixtures::TEST_TIMEOUT;
 use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::EffectiveRescoringStrategy;
+use crate::config::RescoringStrategy;
 use crate::operations::types::CoreSearchRequest;
 
 const DIM: usize = 32;
@@ -147,7 +148,7 @@ async fn search(
     holder: &LockedSegmentHolder,
     points: usize,
     searches: Vec<CoreSearchRequest>,
-    strategy: EffectiveRescoringStrategy,
+    strategy: RescoringStrategy,
 ) -> (Vec<Vec<ScoredPoint>>, AmbientContext) {
     let ctx = AmbientContext::new();
     let mut query_context = QueryContext::new(
@@ -186,13 +187,7 @@ async fn by_shard_with_all_candidates_finds_the_exact_top() {
             request(seed, limit, rescoring(Some(points as f64))),
             request(seed, limit, exact()),
         ];
-        let (result, _) = search(
-            &holder,
-            points,
-            searches,
-            EffectiveRescoringStrategy::ByShard,
-        )
-        .await;
+        let (result, _) = search(&holder, points, searches, RescoringStrategy::ByShard).await;
         let [by_shard, exact] = <[_; 2]>::try_from(result).unwrap();
 
         assert_eq!(by_shard.len(), limit);
@@ -222,13 +217,7 @@ async fn by_shard_returns_original_scores() {
                 request(seed, limit, rescoring(oversampling)),
                 request(seed, points, exact()),
             ];
-            let (result, _) = search(
-                &holder,
-                points,
-                searches,
-                EffectiveRescoringStrategy::ByShard,
-            )
-            .await;
+            let (result, _) = search(&holder, points, searches, RescoringStrategy::ByShard).await;
             let [by_shard, exact] = <[_; 2]>::try_from(result).unwrap();
             let exact_scores: AHashMap<_, _> =
                 exact.iter().map(|point| (point.id, point.score)).collect();
@@ -250,20 +239,8 @@ async fn by_shard_rescores_fewer_vectors() {
     let (holder, points) = holder(dir.path(), 8, 0);
 
     let searches = || vec![request(0, 50, rescoring(Some(2.0)))];
-    let (_, by_segment) = search(
-        &holder,
-        points,
-        searches(),
-        EffectiveRescoringStrategy::BySegment,
-    )
-    .await;
-    let (_, by_shard) = search(
-        &holder,
-        points,
-        searches(),
-        EffectiveRescoringStrategy::ByShard,
-    )
-    .await;
+    let (_, by_segment) = search(&holder, points, searches(), RescoringStrategy::BySegment).await;
+    let (_, by_shard) = search(&holder, points, searches(), RescoringStrategy::ByShard).await;
 
     // In-memory test storages count no IO: count the scoring work instead, which is the same
     // for the quantized scans
@@ -288,20 +265,9 @@ async fn by_shard_does_not_change_searches_without_rescoring() {
     };
     for params in [no_rescore, exact()] {
         let searches = || vec![request(1, 10, params.clone())];
-        let (by_segment, _) = search(
-            &holder,
-            points,
-            searches(),
-            EffectiveRescoringStrategy::BySegment,
-        )
-        .await;
-        let (by_shard, _) = search(
-            &holder,
-            points,
-            searches(),
-            EffectiveRescoringStrategy::ByShard,
-        )
-        .await;
+        let (by_segment, _) =
+            search(&holder, points, searches(), RescoringStrategy::BySegment).await;
+        let (by_shard, _) = search(&holder, points, searches(), RescoringStrategy::ByShard).await;
         assert_eq!(by_shard, by_segment);
     }
 }
@@ -333,14 +299,14 @@ fn by_shard_segment_holding_all_points_rescores_by_itself() {
         results.remove(0)
     };
 
-    let by_segment = search(SEGMENT_POINTS, EffectiveRescoringStrategy::BySegment);
-    let whole_shard = search(SEGMENT_POINTS, EffectiveRescoringStrategy::ByShard);
+    let by_segment = search(SEGMENT_POINTS, RescoringStrategy::BySegment);
+    let whole_shard = search(SEGMENT_POINTS, RescoringStrategy::ByShard);
     assert_eq!(whole_shard.kind, SegmentResultKind::Scored);
     assert_eq!(whole_shard.points.len(), limit);
     assert_eq!(whole_shard.points, by_segment.points);
     assert!(whole_shard.points.iter().all(|p| p.payload.is_some()));
 
-    let part_of_shard = search(2 * SEGMENT_POINTS, EffectiveRescoringStrategy::ByShard);
+    let part_of_shard = search(2 * SEGMENT_POINTS, RescoringStrategy::ByShard);
     assert_eq!(part_of_shard.kind, SegmentResultKind::Candidates);
     assert_eq!(part_of_shard.points.len(), 3 * limit);
     assert!(part_of_shard.points.iter().all(|p| p.payload.is_none()));
@@ -390,13 +356,7 @@ async fn by_shard_searches_again_a_segment_that_sampling_cut_short() {
             ..rescoring(Some(SEGMENT_POINTS as f64 / limit as f64))
         };
         let searches = vec![request(0, limit, sampled), request(0, limit, exact())];
-        let (result, _) = search(
-            &holder,
-            points,
-            searches,
-            EffectiveRescoringStrategy::ByShard,
-        )
-        .await;
+        let (result, _) = search(&holder, points, searches, RescoringStrategy::ByShard).await;
         let [by_shard, exact] = <[_; 2]>::try_from(result).unwrap();
 
         assert_eq!(by_shard.len(), limit);

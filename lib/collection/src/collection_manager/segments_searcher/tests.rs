@@ -118,7 +118,7 @@ async fn test_segments_search() {
         Arc::new(batch_request),
         &AdaptiveSearchHandle::current_for_tests(),
         true,
-        crate::config::RescoringStrategy::new_collection_default().effective(),
+        crate::config::RescoringStrategy::new_collection_default(),
         QueryContext::new(DEFAULT_INDEXING_THRESHOLD_KB, Handoff::Measured(ctx)),
         TEST_TIMEOUT,
     )
@@ -176,7 +176,7 @@ async fn test_segments_search_shared_filter() {
             Arc::new(CoreSearchRequestBatch { searches }),
             &handle,
             false,
-            crate::config::RescoringStrategy::new_collection_default().effective(),
+            crate::config::RescoringStrategy::new_collection_default(),
             QueryContext::new(
                 DEFAULT_INDEXING_THRESHOLD_KB,
                 Handoff::Measured(AmbientContext::new()),
@@ -249,7 +249,7 @@ async fn test_segments_search_sampling() {
             batch_request.clone(),
             &AdaptiveSearchHandle::current_for_tests(),
             false,
-            crate::config::RescoringStrategy::new_collection_default().effective(),
+            crate::config::RescoringStrategy::new_collection_default(),
             query_context,
             TEST_TIMEOUT,
         )
@@ -271,7 +271,7 @@ async fn test_segments_search_sampling() {
             batch_request,
             &AdaptiveSearchHandle::current_for_tests(),
             true,
-            crate::config::RescoringStrategy::new_collection_default().effective(),
+            crate::config::RescoringStrategy::new_collection_default(),
             query_context,
             TEST_TIMEOUT,
         )
