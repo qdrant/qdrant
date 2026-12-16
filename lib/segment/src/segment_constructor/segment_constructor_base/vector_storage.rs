@@ -14,6 +14,7 @@ use crate::vector_storage::graph_inline::open_graph_inline_vector_storage;
 use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::{
     open_appendable_memmap_multi_vector_storage, open_appendable_memmap_vector_storage,
 };
+use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use crate::vector_storage::turbo::{open_turbo_vector_storage, tq_bits};
 
@@ -150,7 +151,8 @@ pub(crate) fn create_sparse_vector_storage(
 ) -> OperationResult<VectorStorageEnum> {
     match storage_type {
         SparseVectorStorageType::Mmap => {
-            let mmap_storage = MmapSparseVectorStorage::open_or_create(path)?;
+            let mmap_storage =
+                MmapSparseVectorStorage::open_or_create(path, SparseStorageDatatype::Float32)?;
             Ok(VectorStorageEnum::SparseMmap(mmap_storage))
         }
     }

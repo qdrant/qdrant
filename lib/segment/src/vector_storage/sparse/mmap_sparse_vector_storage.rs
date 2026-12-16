@@ -24,7 +24,10 @@ use crate::common::operation_error::{OperationError, OperationResult, check_proc
 use crate::data_types::named_vectors::CowVector;
 use crate::data_types::vectors::VectorRef;
 use crate::types::VectorStorageDatatype;
+use crate::vector_storage::sparse::SparseStorageDatatype;
+use crate::vector_storage::sparse::sparse_blobs::{SparseBlobs, with_sparse_blobs};
 use crate::vector_storage::sparse::stored_sparse_vectors::StoredSparseVector;
+use crate::vector_storage::sparse::stored_sparse_vectors_f16::StoredSparseVectorF16;
 use crate::vector_storage::{
     SparseVectorStorage, SparseVectorStorageRead, VectorStorage, VectorStorageRead,
 };
@@ -32,10 +35,13 @@ use crate::vector_storage::{
 pub(crate) const DELETED_DIRNAME: &str = "deleted";
 pub(crate) const STORAGE_DIRNAME: &str = "store";
 
+type Storage = SparseBlobs<Blobstore<StoredSparseVector>, Blobstore<StoredSparseVectorF16>>;
+
 /// Memory-mapped mutable sparse vector storage.
 #[derive(Debug)]
 pub struct MmapSparseVectorStorage {
-    storage: Blobstore<StoredSparseVector>,
+    /// Stored vectors, in the format of the storage's datatype
+    storage: Storage,
     /// Flags marking deleted vectors
     ///
     /// Structure grows dynamically, but may be smaller than actual number of vectors. Must not
@@ -48,28 +54,40 @@ pub struct MmapSparseVectorStorage {
 }
 
 impl MmapSparseVectorStorage {
-    pub fn open_or_create(path: &Path) -> OperationResult<Self> {
+    /// Open the storage at `path`, or create it if it is not there yet.
+    ///
+    /// `datatype` must be the one the storage was created with: the stored
+    /// bytes carry no format tag, the segment config records it.
+    pub fn open_or_create(path: &Path, datatype: SparseStorageDatatype) -> OperationResult<Self> {
         let deleted_dir = path.join(DELETED_DIRNAME);
         if deleted_dir.is_dir() {
             // Storage already exists, open it
-            return Self::open(path);
+            return Self::open(path, datatype);
         }
 
-        Self::create(path)
+        Self::create(path, datatype)
     }
 
-    fn open(path: &Path) -> OperationResult<Self> {
+    fn open(path: &Path, datatype: SparseStorageDatatype) -> OperationResult<Self> {
         // Sparse vector storage does not need to be populated
         // as it is not required in the index search step
         let populate = Populate::No;
 
         // Storage
         let storage_dir = path.join(STORAGE_DIRNAME);
-        let storage = Blobstore::open(MmapFs, storage_dir, populate).map_err(|err| {
+        let map_err = |err| {
             OperationError::service_error(format!(
                 "Failed to open mmap sparse vector storage: {err}"
             ))
-        })?;
+        };
+        let storage = match datatype {
+            SparseStorageDatatype::Float32 => {
+                SparseBlobs::F32(Blobstore::open(MmapFs, storage_dir, populate).map_err(map_err)?)
+            }
+            SparseStorageDatatype::Float16 => {
+                SparseBlobs::F16(Blobstore::open(MmapFs, storage_dir, populate).map_err(map_err)?)
+            }
+        };
 
         // Deleted flags
         let deleted_path = path.join(DELETED_DIRNAME);
@@ -85,7 +103,9 @@ impl MmapSparseVectorStorage {
             .get_bitslice()
             .last_one()
             .map(|i| i + 1)
-            .max(Some(storage.max_point_offset() as usize))
+            .max(Some(
+                with_sparse_blobs!(&storage, s => s.max_point_offset()) as usize,
+            ))
             .unwrap_or_default();
 
         Ok(Self {
@@ -96,7 +116,7 @@ impl MmapSparseVectorStorage {
         })
     }
 
-    fn create(path: &Path) -> OperationResult<Self> {
+    fn create(path: &Path, datatype: SparseStorageDatatype) -> OperationResult<Self> {
         let path = path.to_path_buf();
 
         // Storage
@@ -109,11 +129,19 @@ impl MmapSparseVectorStorage {
             compression: Compression::None,
         });
 
-        let storage = Blobstore::new(MmapFs, storage_dir, storage_options).map_err(|err| {
+        let map_err = |err| {
             OperationError::service_error(format!(
                 "Failed to create storage for mmap sparse vectors: {err}"
             ))
-        })?;
+        };
+        let storage = match datatype {
+            SparseStorageDatatype::Float32 => SparseBlobs::F32(
+                Blobstore::new(MmapFs, storage_dir, storage_options).map_err(map_err)?,
+            ),
+            SparseStorageDatatype::Float16 => SparseBlobs::F16(
+                Blobstore::new(MmapFs, storage_dir, storage_options).map_err(map_err)?,
+            ),
+        };
 
         // Payload storage does not need to be populated
         // as it is not required in the index search step
@@ -138,7 +166,7 @@ impl MmapSparseVectorStorage {
 
     /// Don't journal value mappings on flush, see [`Blobstore::disable_journal`].
     pub fn disable_journal(&mut self) {
-        self.storage.disable_journal();
+        with_sparse_blobs!(&mut self.storage, s => s.disable_journal());
     }
 
     #[inline]
@@ -166,11 +194,9 @@ impl MmapSparseVectorStorage {
     ) -> OperationResult<()> {
         if let Some(vector) = vector {
             // upsert vector
-            self.storage.put_value(
-                key,
-                &StoredSparseVector::from(vector),
-                HwMetric::VectorIoWrite,
-            )?;
+            with_sparse_blobs!(&mut self.storage, s => {
+                s.put_value(key, &From::from(vector), HwMetric::VectorIoWrite)?
+            });
         } else if (key as usize) < self.next_point_offset {
             // Soft-delete is already recorded on the deleted bitflag by
             // `delete_vector`. Hard-delete reclaims Gridstore space; Logstore
@@ -178,9 +204,11 @@ impl MmapSparseVectorStorage {
             // correctness (same contract as dense appendable storages).
             // Skipping the call matters for clone-and-mutate: writing `None`
             // at a fresh offset inserts a placeholder then soft-deletes it.
-            if self.storage.supports_delete() {
-                self.storage.delete_value(key)?;
-            }
+            with_sparse_blobs!(&mut self.storage, s => {
+                if s.supports_delete() {
+                    s.delete_value(key)?;
+                }
+            });
         }
         // else: nothing was ever stored at this key, nothing to delete
 
@@ -193,7 +221,7 @@ impl MmapSparseVectorStorage {
     /// Block until all pages are populated.
     pub fn populate(&self) -> OperationResult<()> {
         // deleted bitvec is already in-memory
-        self.storage.populate()?;
+        with_sparse_blobs!(&self.storage, s => s.populate())?;
         Ok(())
     }
 
@@ -206,7 +234,7 @@ impl MmapSparseVectorStorage {
             next_point_offset: _,
         } = self;
         deleted.clear_cache()?;
-        storage.clear_cache()?;
+        with_sparse_blobs!(storage, s => s.clear_cache())?;
         Ok(())
     }
 }
@@ -221,10 +249,11 @@ impl SparseVectorStorageRead for MmapSparseVectorStorage {
         &self,
         key: PointOffsetType,
     ) -> OperationResult<Option<SparseVector>> {
-        self.storage
-            .get_value::<P>(key, HwMetric::VectorIoRead)?
-            .map(SparseVector::try_from)
-            .transpose()
+        with_sparse_blobs!(&self.storage, s => {
+            s.get_value::<P>(key, HwMetric::VectorIoRead)?
+                .map(SparseVector::try_from)
+                .transpose()
+        })
     }
 
     fn for_each_in_sparse_batch<F>(
@@ -237,16 +266,17 @@ impl SparseVectorStorageRead for MmapSparseVectorStorage {
     {
         let point_offsets = keys.iter().copied().enumerate();
 
-        let callback = |value_idx, _, sparse_vector| {
-            if let Some(sparse_vector) = sparse_vector {
-                callback(value_idx, SparseVector::try_from(sparse_vector)?);
-            }
+        with_sparse_blobs!(&self.storage, s => {
+            let callback = |value_idx, _, sparse_vector| {
+                if let Some(sparse_vector) = sparse_vector {
+                    callback(value_idx, SparseVector::try_from(sparse_vector)?);
+                }
 
-            Ok(())
-        };
+                Ok(())
+            };
 
-        self.storage
-            .read_values::<Random, _, _>(point_offsets, callback, None)
+            s.read_values::<Random, _, _>(point_offsets, callback, None)
+        })
     }
 }
 
@@ -285,7 +315,7 @@ impl VectorStorageRead for MmapSparseVectorStorage {
     }
 
     fn datatype(&self) -> crate::types::VectorStorageDatatype {
-        VectorStorageDatatype::Float32
+        VectorStorageDatatype::from(self.storage.datatype())
     }
 
     fn is_cold(&self) -> bool {
@@ -306,18 +336,19 @@ impl VectorStorageRead for MmapSparseVectorStorage {
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
     ) -> OperationResult<()> {
-        let callback = |user_data, point_offset, sparse_vector| -> OperationResult<()> {
-            let Some(sparse_vector) = sparse_vector else {
-                return Ok(());
+        with_sparse_blobs!(&self.storage, s => {
+            let callback = |user_data, point_offset, sparse_vector| -> OperationResult<()> {
+                let Some(sparse_vector) = sparse_vector else {
+                    return Ok(());
+                };
+
+                let sparse_vector = SparseVector::try_from(sparse_vector)?;
+                callback(user_data, point_offset, CowVector::from(sparse_vector));
+                Ok(())
             };
 
-            let sparse_vector = SparseVector::try_from(sparse_vector)?;
-            callback(user_data, point_offset, CowVector::from(sparse_vector));
-            Ok(())
-        };
-
-        self.storage
-            .read_values::<P, _, _>(keys.into_iter(), callback, None)
+            s.read_values::<P, _, _>(keys.into_iter(), callback, None)
+        })
     }
 
     /// Get vector by key, if it exists.
@@ -349,19 +380,21 @@ impl VectorStorageRead for MmapSparseVectorStorage {
     ) -> OperationResult<()> {
         // Same batched pass as `read_vectors`, re-serializing the stored form
         // instead of decoding it into a `SparseVector`.
-        self.storage.read_values::<P, _, _>(
-            keys.into_iter(),
-            move |user_data, point_offset, stored| {
-                let Some(stored) = stored else {
-                    return Ok(());
-                };
+        with_sparse_blobs!(&self.storage, s => {
+            s.read_values::<P, _, _>(
+                keys.into_iter(),
+                |user_data, point_offset, stored| {
+                    let Some(stored) = stored else {
+                        return Ok(());
+                    };
 
-                // TODO(uio): allow gridstore to return plain bytes.
-                callback(user_data, point_offset, Blob::to_bytes(&stored));
-                Ok(())
-            },
-            None,
-        )
+                    // TODO(uio): allow gridstore to return plain bytes.
+                    callback(user_data, point_offset, Blob::to_bytes(&stored));
+                    Ok(())
+                },
+                None,
+            )
+        })
     }
 }
 
@@ -375,7 +408,7 @@ impl VectorStorage for MmapSparseVectorStorage {
     }
 
     fn flusher(&self) -> crate::common::Flusher {
-        let storage_flusher = self.storage.flusher();
+        let storage_flusher = with_sparse_blobs!(&self.storage, s => s.flusher());
         let deleted_flags_flusher = self.deleted.flusher();
         Box::new(move || {
             deleted_flags_flusher()?;
@@ -389,14 +422,14 @@ impl VectorStorage for MmapSparseVectorStorage {
     }
 
     fn files(&self) -> Vec<PathBuf> {
-        let mut files = self.storage.files();
+        let mut files = with_sparse_blobs!(&self.storage, s => s.files());
         files.extend(self.deleted.files());
 
         files
     }
 
     fn immutable_files(&self) -> Vec<PathBuf> {
-        self.storage.immutable_files()
+        with_sparse_blobs!(&self.storage, s => s.immutable_files())
     }
 
     fn delete_vector(
@@ -439,10 +472,10 @@ mod test {
     use tempfile::Builder;
 
     use super::*;
-    use crate::vector_storage::VectorStorage;
     use crate::vector_storage::sparse::mmap_sparse_vector_storage::{
         MmapSparseVectorStorage, VectorRef,
     };
+    use crate::vector_storage::{VectorStorage, VectorStorageEnum};
 
     const RAND_SEED: u64 = 42;
 
@@ -467,7 +500,9 @@ mod test {
             .prefix("test_storage")
             .tempdir()
             .unwrap();
-        let storage = MmapSparseVectorStorage::open_or_create(tmp_dir.path()).unwrap();
+        let storage =
+            MmapSparseVectorStorage::open_or_create(tmp_dir.path(), SparseStorageDatatype::Float32)
+                .unwrap();
 
         let mut existing_files = HashSet::new();
         visit_files_recursively(tmp_dir.path(), &mut |path| {
@@ -496,7 +531,11 @@ mod test {
             values: vec![0.1, 0.2, 0.3],
         };
         {
-            let mut storage = MmapSparseVectorStorage::open_or_create(temp_dir.path()).unwrap();
+            let mut storage = MmapSparseVectorStorage::open_or_create(
+                temp_dir.path(),
+                SparseStorageDatatype::Float32,
+            )
+            .unwrap();
             let stopped = AtomicBool::new(false);
 
             let mut entries = vec![
@@ -509,7 +548,8 @@ mod test {
             storage.flusher()().unwrap();
         }
         // On reload it must still be 2 (it returned 1 before the fix)
-        let storage = MmapSparseVectorStorage::open(temp_dir.path()).unwrap();
+        let storage =
+            MmapSparseVectorStorage::open(temp_dir.path(), SparseStorageDatatype::Float32).unwrap();
         assert_eq!(
             storage.total_vector_count(),
             2,
@@ -532,7 +572,11 @@ mod test {
         let _scope = ambient::test_guard();
 
         {
-            let mut storage = MmapSparseVectorStorage::open_or_create(tmp_dir.path()).unwrap();
+            let mut storage = MmapSparseVectorStorage::open_or_create(
+                tmp_dir.path(),
+                SparseStorageDatatype::Float32,
+            )
+            .unwrap();
 
             storage.insert_vector(0, VectorRef::from(&vector)).unwrap();
             storage.insert_vector(2, VectorRef::from(&vector)).unwrap();
@@ -540,7 +584,8 @@ mod test {
             storage.flusher()().unwrap();
         }
 
-        let storage = MmapSparseVectorStorage::open(tmp_dir.path()).unwrap();
+        let storage =
+            MmapSparseVectorStorage::open(tmp_dir.path(), SparseStorageDatatype::Float32).unwrap();
         let result_vector = storage.get_vector::<Random>(0);
 
         match result_vector {
@@ -558,7 +603,9 @@ mod test {
         const DIM: usize = 1024;
 
         let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
-        let mut storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
+        let mut storage =
+            MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float32)
+                .unwrap();
 
         let mut rng = StdRng::seed_from_u64(RAND_SEED);
         let _scope = ambient::test_guard();
@@ -595,5 +642,120 @@ mod test {
             storage_files, found_files,
             "find_storage_files must find same files that storage reports",
         );
+    }
+
+    /// The vector as a float16 storage returns it: values rounded through f16.
+    fn rounded_through_f16(vector: &SparseVector) -> SparseVector {
+        SparseVector {
+            indices: vector.indices.clone(),
+            values: vector
+                .values
+                .iter()
+                .map(|&v| half::f16::from_f32(v).to_f32())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn test_float16_insert_update_delete_reopen() {
+        let dir = Builder::new().prefix("storage_f16").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        let first = sparse_vector::SparseVector {
+            indices: vec![1, 5, 9],
+            values: vec![0.1, 0.2, 0.3],
+        };
+        let second = sparse_vector::SparseVector {
+            indices: vec![2, 3],
+            values: vec![1.1, -7.7],
+        };
+
+        {
+            let mut storage =
+                MmapSparseVectorStorage::open_or_create(dir.path(), SparseStorageDatatype::Float16)
+                    .unwrap();
+            assert_eq!(storage.datatype(), VectorStorageDatatype::Float16);
+
+            for key in 0..3 {
+                storage.insert_vector(key, VectorRef::from(&first)).unwrap();
+            }
+            storage.insert_vector(1, VectorRef::from(&second)).unwrap();
+            storage.delete_vector(2).unwrap();
+            storage.flusher()().unwrap();
+        }
+
+        let storage =
+            MmapSparseVectorStorage::open(dir.path(), SparseStorageDatatype::Float16).unwrap();
+        assert_eq!(storage.datatype(), VectorStorageDatatype::Float16);
+        assert_eq!(storage.total_vector_count(), 3);
+        assert_eq!(
+            storage.get_sparse::<Random>(0).unwrap(),
+            rounded_through_f16(&first),
+        );
+        assert_eq!(
+            storage.get_sparse::<Random>(1).unwrap(),
+            rounded_through_f16(&second),
+        );
+        assert!(storage.is_deleted_vector(2));
+
+        let mut batch = Vec::new();
+        storage
+            .for_each_in_sparse_batch(&[0, 1], |idx, vector| batch.push((idx, vector)))
+            .unwrap();
+        assert_eq!(
+            batch,
+            vec![
+                (0, rounded_through_f16(&first)),
+                (1, rounded_through_f16(&second)),
+            ],
+        );
+    }
+
+    /// Raw bytes of a float16 storage are its own stored form: both readers
+    /// agree on them, another float16 storage accepts them, and a float32
+    /// storage refuses them.
+    #[test]
+    fn test_float16_raw_bytes_round_trip() {
+        let _scope = ambient::test_guard();
+        let vector = sparse_vector::SparseVector {
+            indices: vec![1, 5, 9],
+            values: vec![0.1, 0.2, 0.3],
+        };
+
+        let source_dir = Builder::new().prefix("source_f16").tempdir().unwrap();
+        let mut source = MmapSparseVectorStorage::open_or_create(
+            source_dir.path(),
+            SparseStorageDatatype::Float16,
+        )
+        .unwrap();
+        source.insert_vector(0, VectorRef::from(&vector)).unwrap();
+
+        let mut batch_bytes = Vec::new();
+        source
+            .read_vector_bytes::<Random, _>([((), 0)], |(), _, bytes| batch_bytes.push(bytes))
+            .unwrap();
+        let single_bytes = source.sparse_bytes_opt::<Random>(0).unwrap().unwrap();
+        assert_eq!(batch_bytes, vec![single_bytes.clone()]);
+
+        let target_dir = Builder::new().prefix("target_f16").tempdir().unwrap();
+        let mut target = VectorStorageEnum::SparseMmap(
+            MmapSparseVectorStorage::open_or_create(
+                target_dir.path(),
+                SparseStorageDatatype::Float16,
+            )
+            .unwrap(),
+        );
+        target.insert_vector_bytes(0, &single_bytes).unwrap();
+        match target.get_vector::<Random>(0) {
+            CowVector::Sparse(got) => assert_eq!(got.into_owned(), rounded_through_f16(&vector)),
+            other => panic!("Expected sparse vector, got {other:?}"),
+        }
+
+        let f32_dir = Builder::new().prefix("target_f32").tempdir().unwrap();
+        let mut f32_target = VectorStorageEnum::SparseMmap(
+            MmapSparseVectorStorage::open_or_create(f32_dir.path(), SparseStorageDatatype::Float32)
+                .unwrap(),
+        );
+        assert!(f32_target.insert_vector_bytes(0, &single_bytes).is_err());
     }
 }

@@ -21,6 +21,7 @@ use crate::index::sparse_index::sparse_vector_index::{
 };
 use crate::index::struct_payload_index::{IndexLoadMode, StorageType, StructPayloadIndex};
 use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
+use crate::vector_storage::sparse::SparseStorageDatatype;
 use crate::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use crate::vector_storage::{VectorStorage, VectorStorageEnum, VectorStorageRead};
 
@@ -53,7 +54,7 @@ pub fn fixture_sparse_index_from_iter<I: InvertedIndexReadWrite<MmapFile>>(
     let wrapped_payload_index = Arc::new(AtomicRefCell::new(payload_index));
 
     let vector_storage = Arc::new(AtomicRefCell::new(VectorStorageEnum::SparseMmap(
-        MmapSparseVectorStorage::open_or_create(storage_dir)?,
+        MmapSparseVectorStorage::open_or_create(storage_dir, SparseStorageDatatype::Float32)?,
     )));
     let mut borrowed_storage = vector_storage.borrow_mut();
 
