@@ -329,6 +329,9 @@ impl Collection {
             )
             .await?;
 
+        // The recovered shard may be marked, and is no dummy anymore
+        self.trigger_marker_cleanup();
+
         Ok(res)
     }
 
@@ -459,8 +462,12 @@ impl Collection {
         );
 
         // Flatten nested `Result<Result<()>>` into `Result<()>`
+        let marker_cleanup = self.marker_cleanup_trigger();
         let restore = async move {
-            restore.await.map_err(CollectionError::from)??;
+            let result = restore.await.map_err(CollectionError::from)?;
+            // The restored shard may be marked, and is no dummy anymore
+            marker_cleanup.trigger();
+            result?;
             Ok(())
         };
 

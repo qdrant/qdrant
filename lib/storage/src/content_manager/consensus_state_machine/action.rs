@@ -144,16 +144,10 @@ pub enum Action {
         method: ShardTransferMethod,
     },
 
-    /// Delete points copied from the scale-down target into the remaining shards
-    DeleteMigratedPoints {
+    /// Mark the remaining shards for cleanup of points copied from the scale-down target
+    MarkScaleDownReceivers {
         collection: CollectionId,
         key: ReshardKey,
-    },
-
-    /// Clean the transfer target again after an aborted scale-down, before promoting it
-    ScaleDownCleanupAfterTransfer {
-        collection: CollectionId,
-        transfer: ShardTransfer,
     },
 
     /// Restore the hash ring that preceded `key`
@@ -264,8 +258,7 @@ impl Action {
             | Action::InitLocalShard { collection, .. }
             | Action::RegisterTransfer { collection, .. }
             | Action::SetTransferMethod { collection, .. }
-            | Action::DeleteMigratedPoints { collection, .. }
-            | Action::ScaleDownCleanupAfterTransfer { collection, .. }
+            | Action::MarkScaleDownReceivers { collection, .. }
             | Action::RevertHashRing { collection, .. }
             | Action::SetReshardingState { collection, .. }
             | Action::SetReshardingStage { collection, .. }

@@ -16,17 +16,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use common::budget::ResourceBudget;
 use common::fs::sync_parent_dir_async;
 use common::save_on_disk::SaveOnDisk;
-use common::types::DeferredBehavior;
 use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
-use segment::types::{
-    CustomIdCheckerCondition as _, ExtendedPointId, SeqNumberType, ShardKey, StrictModeConfig,
-};
+use segment::types::{SeqNumberType, ShardKey, StrictModeConfig};
 use serde::{Deserialize, Serialize};
 use shard::generations::ShardGenerationsInfo;
 use shard::operations::optimization::{
@@ -40,7 +38,6 @@ use tokio_util::task::AbortOnDropHandle;
 use self::partial_snapshot_meta::PartialSnapshotMeta;
 use super::CollectionId;
 use super::local_shard::clock_map::RecoveryPoint;
-use super::local_shard::shard_ops::await_update_result;
 use super::local_shard::{LocalShard, LocalShardOptimizations};
 use super::remote_shard::{RemoteRecoveryPoint, RemoteShard};
 use super::transfer::ShardTransfer;
@@ -49,17 +46,16 @@ use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::collection_size_stats::CollectionSizeStats;
 use crate::common::snapshots_manager::SnapshotStorageManager;
 use crate::config::CollectionConfigInternal;
-use crate::hash_ring::HashRingFilter;
+use crate::operations::OperationWithClockTag;
 use crate::operations::shared_storage_config::SharedStorageConfig;
-use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
-use crate::operations::{CollectionUpdateOperations, OperationWithClockTag, point_ops};
+use crate::operations::types::{CollectionError, CollectionResult};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::dummy_shard::DummyShard;
 use crate::shards::replica_set::clock_set::ClockSet;
 use crate::shards::shard::{PeerId, Shard, ShardId};
 use crate::shards::shard_config::ShardConfig;
-use crate::shards::shard_trait::{ShardOperation as _, WaitUntil};
+use crate::shards::shard_trait::ShardOperation as _;
 use crate::shards::{remove_shard_initializing_flag, shard_initializing_flag_path};
 #[cfg(feature = "testing")]
 use crate::update_handler::Optimizer;
@@ -141,6 +137,8 @@ pub struct ShardReplicaSet {
     ///
     /// See [`ShardReplicaSet::take_snapshot_recovery_lock`].
     snapshot_recovery_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Counts cleanup markers written for this shard, so a snapshot notices a mark while it runs
+    pub(crate) cleanup_marks: Arc<AtomicU64>,
 }
 
 pub type AbortShardTransfer = Arc<dyn Fn(ShardTransfer, &str) + Send + Sync>;
@@ -241,6 +239,7 @@ impl ShardReplicaSet {
             clock_set: Default::default(),
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
+            cleanup_marks: Default::default(),
         })
     }
 
@@ -374,6 +373,7 @@ impl ShardReplicaSet {
             clock_set: Default::default(),
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
+            cleanup_marks: Default::default(),
         };
 
         // `active_remote_shards` includes `Active` and `ReshardingScaleDown` replicas!
@@ -504,6 +504,16 @@ impl ShardReplicaSet {
             Some(Shard::Local(_)) => false,
             Some(Shard::ForwardProxy(_)) => true,
             Some(Shard::QueueProxy(_)) => true,
+            Some(Shard::Dummy(_)) => false,
+        }
+    }
+
+    /// Whether this peer holds real points of the shard, also while proxied for a transfer
+    pub async fn holds_local_data(&self) -> bool {
+        let local_read = self.local.read().await;
+        match *local_read {
+            None => false,
+            Some(Shard::Local(_) | Shard::ForwardProxy(_) | Shard::QueueProxy(_)) => true,
             Some(Shard::Dummy(_)) => false,
         }
     }
@@ -1214,76 +1224,6 @@ impl ShardReplicaSet {
             .await
     }
 
-    /// Deletes points outside `ring` from the local or proxy-wrapped shard, never forwards to a remote.
-    pub async fn delete_local_points_outside_ring(
-        &self,
-        ring: &HashRingFilter,
-        deferred_behavior: DeferredBehavior,
-        wait: WaitUntil,
-    ) -> CollectionResult<UpdateResult> {
-        let local = self.local.read().await;
-
-        let Some(local_shard) = local.as_ref().and_then(Shard::local_shard) else {
-            return Ok(UpdateResult {
-                operation_id: None,
-                status: UpdateStatus::Completed,
-                clock_tag: None,
-            });
-        };
-
-        let mut next_offset = Some(ExtendedPointId::NumId(0));
-        let mut ids = Vec::new();
-
-        while let Some(current_offset) = next_offset {
-            const BATCH_SIZE: usize = 1000;
-
-            let mut points = local_shard
-                .local_scroll_by_id(
-                    Some(current_offset),
-                    BATCH_SIZE + 1,
-                    &false.into(),
-                    &false.into(),
-                    None,
-                    &self.search_runtime,
-                    None,
-                    deferred_behavior,
-                )
-                .await?;
-
-            if points.len() > BATCH_SIZE {
-                next_offset = points.pop().map(|points| points.id);
-            } else {
-                next_offset = None;
-            }
-
-            // Checking hash ring outside of scroll because it is expensive
-            ids.extend(
-                points
-                    .into_iter()
-                    .map(|point| point.id)
-                    .filter(|&id| !ring.check(id)),
-            );
-        }
-
-        if ids.is_empty() {
-            return Ok(UpdateResult {
-                operation_id: None,
-                status: UpdateStatus::Completed,
-                clock_tag: None,
-            });
-        }
-
-        let op =
-            CollectionUpdateOperations::PointOperation(point_ops::PointOperations::DeletePoints {
-                ids,
-            });
-
-        // TODO(resharding): Assign clock tag to the operation!? 🤔
-        let outcome = local_shard.submit_update(op.into(), wait).await?;
-        drop(local);
-        await_update_result(outcome, None).await
-    }
-
     fn init_remote_shards(
         shard_id: ShardId,
         collection_id: CollectionId,
@@ -1786,4 +1726,5 @@ common::impl_send_sync_checked!(ShardReplicaSet {
     clock_set,
     partial_snapshot_meta,
     snapshot_recovery_lock,
+    cleanup_marks,
 });

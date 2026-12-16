@@ -7,6 +7,7 @@ pub mod payload_index_schema;
 mod point_ops;
 pub mod query;
 mod resharding;
+mod scale_down_cleaner;
 mod search;
 mod shard_transfer;
 mod sharding_keys;
@@ -28,6 +29,7 @@ use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::storage_version::StorageVersion;
 use common::universal_io::MmapFs;
+use scale_down_cleaner::MarkerCleanupOwner;
 use segment::types::{SeqNumberType, ShardKey};
 use semver::Version;
 use shard::operations::optimization::{OptimizationsRequestOptions, OptimizationsResponse};
@@ -98,6 +100,8 @@ pub struct Collection {
     collection_stats_cache: CollectionSizeStatsCache,
     // Background tasks to clean shards
     shard_clean_tasks: ShardCleanTasks,
+    // Cleans shards marked by an aborted scale-down when triggered, see `scale_down_cleaner`
+    marker_cleanup: MarkerCleanupOwner,
     // Coordinates background optimizer recreation: at most one runs at a time, and requests that
     // arrive while one is running are coalesced into a single re-run.
     recreate_optimizers_state: Arc<RecreateOptimizersState>,
@@ -210,6 +214,7 @@ impl Collection {
             optimizer_resource_budget,
             collection_stats_cache,
             shard_clean_tasks: Default::default(),
+            marker_cleanup: Default::default(),
             recreate_optimizers_state: Default::default(),
         })
     }
@@ -330,11 +335,13 @@ impl Collection {
             optimizer_resource_budget,
             collection_stats_cache,
             shard_clean_tasks: Default::default(),
+            marker_cleanup: Default::default(),
             recreate_optimizers_state: Default::default(),
         }
     }
 
     pub async fn stop_gracefully(&self) {
+        self.marker_cleanup.stop();
         let mut owned_holder = self.shards_holder.write().await;
         owned_holder.stop_gracefully().await;
     }
@@ -1314,5 +1321,6 @@ common::impl_send_sync_checked!(Collection {
     optimizer_resource_budget,
     collection_stats_cache,
     shard_clean_tasks,
+    marker_cleanup,
     recreate_optimizers_state,
 });
