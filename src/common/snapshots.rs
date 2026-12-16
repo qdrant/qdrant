@@ -94,15 +94,17 @@ pub async fn stream_shard_snapshot(
             .clone()
             .for_partial_snapshot(&current_manifest.history());
 
-        // A reader that shares no history must get a snapshot, even when both manifests come out
-        // empty: recovering it drops the reader's segments
-        let is_full_sync = match sync_kind {
-            Some(SyncKind::Full) => true,
-            Some(SyncKind::Forward { fork_point: _ } | SyncKind::Rewind { fork_point: _ })
-            | None => false,
+        // Only a forward sync, or a reader with unknown history, can be up to date.
+        // On a rewind or a full sync, the reader has data this shard doesn't,
+        // either data above the fork point or the whole shard.
+        // The reader drops that data when it recovers a snapshot,
+        // so it needs one even if its filtered manifest matches this shard's.
+        let may_be_up_to_date = match sync_kind {
+            Some(SyncKind::Forward { fork_point: _ }) | None => true,
+            Some(SyncKind::Rewind { fork_point: _ } | SyncKind::Full) => false,
         };
 
-        if !is_full_sync && old_manifest.same_segments(&current_manifest) {
+        if may_be_up_to_date && old_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
     }
