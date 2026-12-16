@@ -121,11 +121,10 @@ impl ShardReplicaSet {
                 .await?;
         }
 
-        // For a plain `Shard::Local`, submit the operation while the read
-        // guard is held (brief), then drop the guard before awaiting
-        // completion. Holding the guard across a deferred-points wait would
-        // deadlock concurrent shard transfers that need `local.write()`.
-        // Proxy variants are transient and keep the inline-await path.
+        // For a plain `Shard::Local` or `Shard::QueueProxy`, submit the operation while the read
+        // guard is held (brief), then drop the guard before awaiting completion. Holding the guard
+        // across a deferred-points wait would deadlock concurrent shard transfers that need
+        // `local.write()`. Other proxy variants are transient and keep the inline-await path.
         let result = match shard {
             Shard::Local(local_shard) => {
                 let outcome = local_shard
@@ -135,7 +134,15 @@ impl ShardReplicaSet {
                 drop(local);
                 await_update_result(outcome, effective_timeout).await?
             }
-            Shard::ForwardProxy(_) | Shard::QueueProxy(_) | Shard::Dummy(_) => {
+            Shard::QueueProxy(queue_proxy) => {
+                let outcome = queue_proxy
+                    .submit_update(operation, effective_wait)
+                    .in_ambient(handoff)
+                    .await?;
+                drop(local);
+                await_update_result(outcome, effective_timeout).await?
+            }
+            Shard::ForwardProxy(_) | Shard::Dummy(_) => {
                 shard
                     .get()
                     .update(operation, effective_wait, effective_timeout)

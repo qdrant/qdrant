@@ -181,6 +181,37 @@ async fn test_queue_proxify_local_out_of_wal_bounds_keeps_local_shard() {
     replica_set.stop_gracefully().await;
 }
 
+/// Waiting for an update through the queue proxy must not block reverting the queue proxy
+#[tokio::test]
+async fn test_queue_proxy_waits_for_update_outside_locks() {
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let replica_set = Arc::new(new_shard_replica_set(&collection_dir).await);
+    let segments = match replica_set.local.read().await.deref() {
+        Some(Shard::Local(local)) => local.segments(),
+        _ => panic!("replica set must have a plain local shard"),
+    };
+    let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
+    replica_set
+        .queue_proxify_local(remote_shard(), None, progress)
+        .await
+        .unwrap();
+
+    // Block applying updates, so an update waits after it's written to the WAL
+    let _updates_guard = segments.acquire_updates_lock();
+    tokio::spawn({
+        let replica_set = Arc::clone(&replica_set);
+        async move { upsert_point(&replica_set, 1).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        replica_set.revert_queue_proxy_local(),
+    )
+    .await
+    .expect("reverting the queue proxy must not wait for an update to be applied");
+}
+
 async fn local_wal(replica_set: &ShardReplicaSet) -> LockedWal {
     match replica_set.local.read().await.deref() {
         Some(Shard::Local(local)) => Arc::clone(&local.wal.wal),
