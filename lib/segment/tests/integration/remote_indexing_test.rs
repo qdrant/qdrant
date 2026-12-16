@@ -36,11 +36,11 @@ use segment::segment::Segment;
 use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, CompressionRatio, Condition, Distance,
-    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, MultiVectorConfig,
-    PayloadSchemaType, ProductQuantization, ProductQuantizationConfig, QuantizationConfig, Range,
-    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig,
-    SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization,
-    VectorDataConfig, VectorStorageDatatype, VectorStorageType,
+    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, IndexingEffort,
+    MultiVectorConfig, PayloadSchemaType, ProductQuantization, ProductQuantizationConfig,
+    QuantizationConfig, Range, ScalarQuantization, ScalarQuantizationConfig, ScalarType,
+    SearchParams, SegmentConfig, SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig,
+    TurboQuantization, VectorDataConfig, VectorStorageDatatype, VectorStorageType,
 };
 use segment::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
@@ -156,10 +156,11 @@ fn build_m(
     m: usize,
     payload_m: Option<usize>,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
-    build_healing(segment, permit, stopped, rng, m, payload_m, &[])
+    build_healing(segment, permit, stopped, rng, m, payload_m, None, &[])
 }
 
-/// Like [`build_m`], with the graphs of `old_indices` to heal.
+/// Like [`build_m`], with an `indexing_effort`, and the graphs of `old_indices` to heal.
+#[allow(clippy::too_many_arguments)]
 fn build_healing(
     segment: &Segment,
     permit: &mut ResourcePermit,
@@ -167,6 +168,7 @@ fn build_healing(
     rng: &mut StdRng,
     m: usize,
     payload_m: Option<usize>,
+    indexing_effort: Option<IndexingEffort>,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
 ) -> OperationResult<(TempDir, HNSWIndex)> {
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
@@ -188,7 +190,7 @@ fn build_healing(
                 payload_m,
                 inline_storage: None,
                 indexing_algorithm: None,
-                indexing_effort: None,
+                indexing_effort,
             },
         },
         VectorIndexBuildArgs {
@@ -377,6 +379,9 @@ fn payload_blocks_only_graph_is_built_remotely() {
 /// `m = 0` with a field whose payload blocks hold more points than its budget: the build gets
 /// a main graph after all, and the task is submitted with it. The indexer builds what it is
 /// sent, so this is decided before the submission.
+///
+/// The budget is that of the effort of the build: with a high effort the same field is within
+/// it, and the task is submitted without a main graph.
 #[test]
 fn field_over_budget_is_submitted_with_a_main_graph() {
     const TAGS_KEY: &str = "tags";
@@ -384,7 +389,8 @@ fn field_over_budget_is_submitted_with_a_main_graph() {
     let mut rng = StdRng::seed_from_u64(11);
     let (_dir, mut segment) = segment(&mut rng);
     // 12 of 60 tags per point: about 270 points per tag, and 10.8 times the points of the
-    // segment in all the blocks of the field, above its budget of 8 times
+    // segment in all the blocks of the field, above its budget of 8 times, and within the 16
+    // times of a high effort
     for n in (0..NUM_VECTORS).filter(|n| n % 10 != 0) {
         let tags: Vec<String> = rand::seq::index::sample(&mut rng, 60, 12)
             .iter()
@@ -406,37 +412,48 @@ fn field_over_budget_is_submitted_with_a_main_graph() {
         .unwrap();
 
     let stopped = AtomicBool::new(false);
-    let indexer = Arc::new(LoopbackIndexer::new(
-        config(OnFailure::Local, Duration::from_secs(10)),
-        vec![LoopbackBehavior::Build],
-    ));
-    let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
-    let (_hnsw_dir, index) = with_thread_remote_indexer(dyn_indexer, || {
-        build_m(
-            &segment,
-            &mut ResourcePermit::dummy(2),
-            &stopped,
-            &mut rng,
-            0,
-            Some(16),
-        )
-    })
-    .unwrap();
-    assert_eq!(
-        indexer.wait_outcomes(1, Duration::from_secs(5)),
-        vec![RunOutcome::Uploaded]
-    );
-    let submitted = indexer.submitted_indexes.lock().clone();
-    let main_graphs: Vec<(usize, usize)> = submitted
-        .iter()
-        .map(|index| match index {
-            RemoteIndexParams::Hnsw(hnsw) => (hnsw.m, hnsw.m0),
+    for (effort, main_graph) in [(None, (16, 32)), (Some(IndexingEffort::High), (0, 0))] {
+        let indexer = Arc::new(LoopbackIndexer::new(
+            config(OnFailure::Local, Duration::from_secs(10)),
+            vec![LoopbackBehavior::Build],
+        ));
+        let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
+        let (_hnsw_dir, index) = with_thread_remote_indexer(dyn_indexer, || {
+            build_healing(
+                &segment,
+                &mut ResourcePermit::dummy(2),
+                &stopped,
+                &mut rng,
+                0,
+                Some(16),
+                effort,
+                &[],
+            )
         })
-        .collect();
-    assert_eq!(main_graphs, vec![(16, 32)]);
-    let (hits, filtered_hits) = accuracy(&segment, &index, &mut rng);
-    assert!(hits >= 450, "{hits}");
-    assert!(filtered_hits >= 450, "{filtered_hits}");
+        .unwrap();
+        assert_eq!(
+            indexer.wait_outcomes(1, Duration::from_secs(5)),
+            vec![RunOutcome::Uploaded],
+            "effort {effort:?}",
+        );
+        let submitted = indexer.submitted_indexes.lock().clone();
+        let main_graphs: Vec<(usize, usize)> = submitted
+            .iter()
+            .map(|index| match index {
+                RemoteIndexParams::Hnsw(hnsw) => (hnsw.m, hnsw.m0),
+            })
+            .collect();
+        assert_eq!(main_graphs, vec![main_graph], "effort {effort:?}");
+        let (hits, filtered_hits) = accuracy(&segment, &index, &mut rng);
+        // Only a main graph links the points in no block
+        if main_graph != (0, 0) {
+            assert!(hits >= 450, "{hits} with effort {effort:?}");
+        }
+        assert!(
+            filtered_hits >= 450,
+            "{filtered_hits} with effort {effort:?}"
+        );
+    }
 }
 
 /// The payload indexes whose blocks a graph links, as sent with the task: the indexed integer
@@ -508,6 +525,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
             &stopped,
             &mut StdRng::seed_from_u64(2),
             16,
+            None,
             None,
             &old_indices,
         )

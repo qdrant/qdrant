@@ -11,7 +11,7 @@ use atomic_refcell::AtomicRefCell;
 use common::progress_tracker::ProgressTracker;
 use log::debug;
 
-use super::block_budget::{block_budget, retain_within_budget};
+use super::block_budget::retain_within_budget;
 use super::block_filter::{BlockSkip, max_block_size};
 use super::graph_builder::GraphBuilder;
 use super::payload_blocks::{BlockLoader, PayloadBlock, field_payload_blocks};
@@ -143,7 +143,8 @@ pub(super) fn remote_builder<'a>(
 }
 
 /// Before `build_main`, for a remote builder: submit the task, so that the indexer builds the
-/// main graph while the payload blocks of `fields` are prepared here and streamed to it.
+/// main graph while the payload blocks of `fields` are prepared here and streamed to it, those
+/// within the `block_budget` of their field.
 /// Local builders read the blocks themselves after `build_main`.
 pub(super) fn start<'f>(
     builder: &mut GraphBuilder<'_>,
@@ -151,6 +152,7 @@ pub(super) fn start<'f>(
     payload_index: &StructPayloadIndex,
     vector_storage: &VectorStorageEnum,
     config: &HnswGraphConfig,
+    block_budget: usize,
     stopped: &AtomicBool,
 ) -> OperationResult<()> {
     let Some(remote) = builder.remote() else {
@@ -164,6 +166,7 @@ pub(super) fn start<'f>(
         vector_storage,
         config,
         has_main_graph,
+        block_budget,
         stopped,
         &stream,
     )?;
@@ -230,15 +233,17 @@ fn min_average_links(m0: usize, indexed: usize, total: usize) -> usize {
 /// this uses a bound that is not below it, see [`min_average_links`]. The indexer applies the
 /// exact limit, and the connectivity check (O1).
 ///
-/// Leaves out the blocks over the budget of their field too, like a local build. The indexer
-/// knows nothing of the budget: it links what it is sent. The looser size limit selects the
-/// same blocks as the exact one, see [`retain_within_budget`].
+/// Leaves out the blocks over the `budget` of their field too, like a local build. The indexer
+/// knows nothing of the budget, nor of the effort that sets it: it links what it is sent. The
+/// looser size limit selects the same blocks as the exact one, see [`retain_within_budget`].
+#[allow(clippy::too_many_arguments)]
 fn stream_payload_blocks<'f>(
     fields: impl IntoIterator<Item = (&'f PayloadKeyType, &'f PayloadFieldSchema)>,
     payload_index: &StructPayloadIndex,
     vector_storage: &VectorStorageEnum,
     config: &HnswGraphConfig,
     has_main_graph: bool,
+    budget: usize,
     stopped: &AtomicBool,
     stream: &BlockStream,
 ) -> OperationResult<()> {
@@ -253,8 +258,6 @@ fn stream_payload_blocks<'f>(
         ),
         has_main_graph,
     );
-
-    let budget = block_budget(total_vector_count, has_main_graph);
 
     let loader = BlockLoader {
         payload_index,
