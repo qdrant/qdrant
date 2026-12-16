@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use common::universal_io::{CachedReadFs, UniversalRead, UniversalReadFs};
 
 use super::super::mutable_geo_index::read_only::ReadOnlyAppendableGeoIndex;
 use super::super::on_disk_geo_index::OnDiskGeoIndex;
@@ -30,12 +30,7 @@ impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
         path: &Path,
         memory: Memory,
     ) -> OperationResult<bool> {
-        let populate = match memory.clamp_to_low_memory().populate_on_open() {
-            true => Populate::PreferBackground,
-            false => Populate::No,
-        };
-
-        OnDiskGeoIndex::preopen(fs, path, populate)
+        OnDiskGeoIndex::preopen(fs, path, memory.clamp_to_low_memory())
     }
 
     /// Read-only mirror of [`GeoIndex::new_mutable`][1]: open the
@@ -86,9 +81,7 @@ impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
         // Low-memory mode degrades the placement, as the writable open does.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
-
-        let Some(on_disk_index) = OnDiskGeoIndex::open(fs, path, populate, deleted_points)? else {
+        let Some(on_disk_index) = OnDiskGeoIndex::open(fs, path, memory, deleted_points)? else {
             return Ok(None);
         };
 

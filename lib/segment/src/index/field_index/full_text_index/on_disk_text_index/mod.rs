@@ -9,7 +9,7 @@ use super::tokenizers::Tokenizer;
 use crate::data_types::index::TextIndexParams;
 use crate::types::Memory;
 
-mod lifecycle;
+pub(super) mod lifecycle;
 mod live_reload;
 mod read_ops;
 

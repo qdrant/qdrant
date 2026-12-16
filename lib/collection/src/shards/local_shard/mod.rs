@@ -482,6 +482,7 @@ impl LocalShard {
         // Build desired vector names from collection config for segment reconciliation
         let desired_vector_names = desired_vector_names_from_config(&collection_config_read.params);
 
+        let segments_started = Instant::now();
         let handoff = ambient::current();
         let mut segment_stream = futures::stream::iter(segment_paths)
             .map(|segment_path| {
@@ -501,7 +502,9 @@ impl LocalShard {
                         false,
                     )?;
 
+                    let started = Instant::now();
                     segment.check_consistency_and_repair()?;
+                    log_load_timing(&segment_path, "check_consistency_and_repair", started);
 
                     // Replay pending changes persisted by proxy segment. Buffered proxy state
                     // that made it to disk doesn't hold back the WAL acknowledge, so it must be
@@ -562,8 +565,11 @@ impl LocalShard {
             }
         }
         drop(segment_stream); // release `payload_index_schema` from borrow checker
+        log_load_timing(shard_path, "segments", segments_started);
 
+        let started = Instant::now();
         let res = deduplicate_points_async(&segment_holder).await?;
+        log_load_timing(shard_path, "deduplicate_points", started);
         if res > 0 {
             log::debug!("Deduplicated {res} points for {collection_id}/{shard_id}");
         }
@@ -631,7 +637,9 @@ impl LocalShard {
         .await;
 
         // Apply outstanding operations from WAL
+        let started = Instant::now();
         local_shard.load_from_wal(collection_id).await?;
+        log_load_timing(shard_path, "wal_replay", started);
 
         log_load_timing(shard_path, "total", total_started);
 
