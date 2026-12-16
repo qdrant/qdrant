@@ -1,4 +1,5 @@
 pub mod app_telemetry;
+pub mod auth_telemetry;
 pub mod cluster_telemetry;
 pub mod collections_telemetry;
 mod conversions;
