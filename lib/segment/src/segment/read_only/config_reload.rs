@@ -1,16 +1,16 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
 use common::storage_version::{StorageVersion, VERSION_FILE};
 use common::universal_io::{UniversalReadFs, UniversalReadFsAsync, read_json_via};
 
-use super::{ReadOnlySegment, ReadOnlyVectorData};
+use super::{ReadOnlySegment, ReadOnlyVectorData, RetiredComponents};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::UniversalReadExt;
-use crate::index::field_index::ReadOnlyFieldIndex;
 use crate::index::payload_config::PayloadConfig;
-use crate::index::struct_payload_index::read_only::PayloadIndexReloadDiff;
+use crate::index::struct_payload_index::read_only::{PayloadIndexReloadDiff, RetiredFieldIndexes};
 use crate::segment::{SEGMENT_STATE_FILE, SegmentVersion};
 use crate::segment_constructor::{
     get_payload_index_path, get_vector_index_path, get_vector_storage_path,
@@ -248,17 +248,17 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     /// (present in both lists) ends up with its fresh component.
     ///
     /// Returns the vectors and field indexes it swapped out instead of dropping
-    /// them: freeing them can be slow (large in-RAM indexes, unmapping files,
-    /// removing disk-cache mirror files), so the caller should drop them after
-    /// releasing its exclusive lock.
+    /// them, with the directories only they used: freeing them can be slow (large
+    /// in-RAM indexes, unmapping files, removing disk-cache mirror files), so the
+    /// caller should drop them after releasing its exclusive lock.
     #[must_use = "drop the swapped-out components after releasing the exclusive lock"]
     pub fn apply_config_reload(
         &mut self,
         diff: SegmentConfigReloadDiff<S>,
-    ) -> (Vec<ReadOnlyVectorData<S>>, Vec<ReadOnlyFieldIndex<S>>) {
+    ) -> RetiredComponents<S> {
         let Self {
             uuid: _,
-            segment_path: _,
+            segment_path,
             id_tracker: _,
             vector_data,
             payload_index,
@@ -276,9 +276,24 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             payload,
         } = diff;
 
+        // A vector reloaded under the same name keeps its directories.
+        let mut unused_dirs: Vec<PathBuf> = removed_vectors
+            .iter()
+            .filter(|vector_name| !added_vectors.contains_key(*vector_name))
+            .flat_map(|vector_name| {
+                [
+                    get_vector_storage_path(segment_path, vector_name),
+                    get_vector_index_path(segment_path, vector_name),
+                ]
+            })
+            .collect();
+
         // Keep the payload index's `has_vector` map and field indexes in sync
         // under a single exclusive borrow.
-        let retired_field_indexes = {
+        let RetiredFieldIndexes {
+            indexes: field_indexes,
+            unused_dirs: unused_field_dirs,
+        } = {
             let mut payload_index = payload_index.borrow_mut();
             for vector_name in &removed_vectors {
                 payload_index.unregister_vector_storage(vector_name);
@@ -289,13 +304,14 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             }
             payload_index.apply_config_reload(payload)
         };
+        unused_dirs.extend(unused_field_dirs);
 
-        let mut retired_vectors = Vec::with_capacity(removed_vectors.len());
+        let mut vectors = Vec::with_capacity(removed_vectors.len());
         for vector_name in &removed_vectors {
-            retired_vectors.extend(vector_data.remove(vector_name));
+            vectors.extend(vector_data.remove(vector_name));
         }
         for (vector_name, data) in added_vectors {
-            retired_vectors.extend(vector_data.insert(vector_name, data));
+            vectors.extend(vector_data.insert(vector_name, data));
         }
 
         *segment_type = if new_config.is_any_vector_indexed() {
@@ -305,6 +321,10 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         };
         *segment_config = new_config;
 
-        (retired_vectors, retired_field_indexes)
+        RetiredComponents {
+            vectors,
+            field_indexes,
+            unused_dirs,
+        }
     }
 }

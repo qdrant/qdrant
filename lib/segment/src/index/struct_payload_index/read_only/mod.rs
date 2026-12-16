@@ -23,7 +23,7 @@ use crate::vector_storage::read_only::VectorStorageReadEnum;
 mod config_reload;
 mod lifecycle;
 
-pub use config_reload::PayloadIndexReloadDiff;
+pub use config_reload::{PayloadIndexReloadDiff, RetiredFieldIndexes};
 
 type ReadOnlyIndexesMap<S> = AHashMap<PayloadKeyType, Vec<ReadOnlyFieldIndex<S>>>;
 

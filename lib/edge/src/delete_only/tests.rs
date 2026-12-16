@@ -238,6 +238,7 @@ fn followers_drop_outdated_copies_once_the_waterline_covers_the_dedup() {
             load_profile: None,
             pools: Default::default(),
             waterline: Some(NEWER),
+            local_mirror_dir: None,
         },
         &EdgeScope::new(),
     )

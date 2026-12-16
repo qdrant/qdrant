@@ -719,10 +719,36 @@ fn read_only_segment_config_reload_payload_index() {
         .config_reload_diff(&MmapFs)
         .expect("config reload diff");
     assert!(!diff.is_empty());
-    let (retired_vectors, retired_field_indexes) = read_only.apply_config_reload(diff);
-    assert!(retired_vectors.is_empty());
-    assert!(!retired_field_indexes.is_empty());
-    drop(retired_field_indexes);
+    let retired = read_only.apply_config_reload(diff);
+    assert!(retired.vectors.is_empty());
+    assert!(!retired.field_indexes.is_empty());
+    // Only `num`'s index directory is left unused, and it exists on disk.
+    let unused_dirs = retired.release();
+    assert!(!unused_dirs.is_empty());
+    for dir in &unused_dirs {
+        assert!(dir.starts_with(&payload_index_path), "{dir:?}");
+    }
+    assert!(
+        unused_dirs.iter().any(|dir| dir.exists()),
+        "{unused_dirs:?}"
+    );
+    let kw_prefix = kw_field.filename();
+    let kw_dirs: Vec<_> = fs_err::read_dir(&payload_index_path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(&kw_prefix)
+        })
+        .collect();
+    assert!(!kw_dirs.is_empty());
+    for dir in &kw_dirs {
+        assert!(!unused_dirs.contains(dir), "{dir:?} still used by `kw`");
+    }
     {
         let payload_index = read_only.payload_index.borrow();
         assert!(payload_index.field_indexes.contains_key(&kw_field));

@@ -10,6 +10,7 @@ use segment::index::UniversalReadExt;
 use crate::read_only::Waterline;
 use crate::read_only::enumerate::{ManifestSegmentEnumerator, SegmentEnumerator};
 use crate::read_only::holder::ReadOnlySegmentHolder;
+use crate::read_only::local_cleanup::LocalCleanup;
 use crate::{EdgeConfig, EdgeScope, OperationResult, ReadOnlyEdgeShard, ReadOnlyOpenOptions};
 
 impl ReadOnlyEdgeShard<MmapFile> {
@@ -81,6 +82,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             load_profile,
             pools,
             waterline,
+            local_mirror_dir,
         } = options;
         let is_stopped: &AtomicBool = scope.is_stopped();
         let _scope = scope.handoff().into_scope();
@@ -116,6 +118,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             load_profile,
             live_reload_lock: Default::default(),
             waterline: waterline.map(|highest| Mutex::new(Waterline { highest, gate: 0 })),
+            local_cleanup: local_mirror_dir.map(LocalCleanup::new),
         };
         shard.live_reload_impl(is_stopped, waterline)?;
 

@@ -17,6 +17,7 @@ mod holder;
 mod lifecycle;
 mod live_reload;
 mod load;
+mod local_cleanup;
 mod shard_read;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -36,6 +37,7 @@ pub use crate::read_only::enumerate::{
     ListedSegment, LocalSegmentEnumerator, ManifestSegmentEnumerator, SegmentEnumerator,
 };
 use crate::read_only::holder::ReadOnlySegmentHolder;
+use crate::read_only::local_cleanup::LocalCleanup;
 
 /// Optional caller-owned pools for a read-only follower. Pools can be shared across shards;
 /// omitted pools are created at open using the provided [`EdgeConfig`].
@@ -66,6 +68,16 @@ pub struct ReadOnlyOpenOptions {
     /// and listed in the manifest. Deletes up to it apply once every listed segment loads; newer
     /// ones are held. `None` applies every delete as soon as it is read.
     pub waterline: Option<SeqNumberType>,
+    /// Local directory mirroring the shard root file by file, e.g. the share of a disk cache's
+    /// local dir that keeps mirrors across opens (`MirrorMode::Persistent`) for this shard: the
+    /// shard file `<path>/<rel>` must be mirrored under `<local_mirror_dir>/<rel>`.
+    ///
+    /// Each live_reload, the open one included, then removes from it the directories the follower
+    /// no longer uses: those of segments neither listed by the manifest nor held (once no reader
+    /// holds them anymore), and those of field indexes and vectors a config reload dropped.
+    /// Anything under it that is not a segment directory is left alone. The follower must be the
+    /// only user of the directory. `None` removes nothing.
+    pub local_mirror_dir: Option<PathBuf>,
 }
 
 /// Read-only follower view over an edge shard's on-disk directory.
@@ -106,6 +118,9 @@ pub struct ReadOnlyEdgeShard<S: UniversalReadExt + 'static> {
     /// ([`open_with_waterline`](Self::open_with_waterline)). `None` applies every delete as soon
     /// as it is read.
     waterline: Option<Mutex<Waterline>>,
+    /// Removes the local mirror directories the follower no longer uses, for a follower opened
+    /// with a [`local_mirror_dir`](ReadOnlyOpenOptions::local_mirror_dir).
+    local_cleanup: Option<LocalCleanup<S>>,
 }
 
 /// The waterline state of a follower that gates deletes, see

@@ -24,9 +24,11 @@ use crate::vector_storage::read_only::VectorStorageReadEnum;
 mod config_reload;
 mod lifecycle;
 mod live_reload;
+mod retired;
 
 pub use config_reload::SegmentConfigReloadDiff;
 pub use lifecycle::{StagedSegmentOpen, build_cached_fs_async};
+pub use retired::RetiredComponents;
 mod read_entry;
 #[cfg(test)]
 mod tests;

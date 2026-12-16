@@ -148,11 +148,31 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             }
         }
 
+        let listed = listed.expect("at least one attempt ran");
         if let Some(waterline) = waterline {
-            let listed = listed.expect("at least one attempt ran");
             self.finish_gated_reload(&outcome, &listed, waterline)?;
         }
+        self.remove_unused_local_dirs(&listed);
         Ok(outcome)
+    }
+
+    /// Remove the local mirror directories the follower no longer uses, see
+    /// [`ReadOnlyOpenOptions::local_mirror_dir`](crate::ReadOnlyOpenOptions::local_mirror_dir).
+    /// Runs under the live_reload lock, so no load is creating the directory of a new segment.
+    fn remove_unused_local_dirs(&self, listed: &HashMap<Uuid, ListedSegment>) {
+        let Some(cleanup) = &self.local_cleanup else {
+            return;
+        };
+        let held = self.segments.read().uuids();
+        cleanup.remove_unused(&self.path, listed, &held);
+    }
+
+    /// Hand segments the holder dropped to the local cleanup, which tracks them until no reader
+    /// holds them. Called once the holder lock is released, so the last handle never drops under it.
+    fn segments_released(&self, segments: Vec<(Uuid, Arc<RwLock<ReadOnlySegment<S>>>)>) {
+        if let Some(cleanup) = &self.local_cleanup {
+            cleanup.segments_released(segments);
+        }
     }
 
     /// The last steps of a reload of a follower that gates deletes. A complete reload, one that
@@ -201,15 +221,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         }
 
         if complete {
-            let dropped = {
-                let mut holder = self.segments.write();
-                let before = holder.len();
-                holder.remove_missing(listed);
-                holder.len() != before
-            };
-            if dropped {
+            let dropped = self.segments.write().remove_missing(listed);
+            if !dropped.is_empty() {
                 self.derive_config();
             }
+            self.segments_released(dropped);
         }
 
         match first_error {
@@ -307,7 +323,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         // a config lagging behind the segment set must never be observable.
         check_process_stopped(is_stopped)?;
 
-        let survivors: Vec<(Uuid, Arc<RwLock<ReadOnlySegment<S>>>)> = {
+        let (survivors, dropped) = {
             let mut holder = self.segments.write();
 
             // Segments present before this live_reload that still exist on disk, and the unlisted
@@ -325,21 +341,26 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
                 holder.insert(uuid, appendable, Arc::new(RwLock::new(segment)));
             }
 
-            if !keep_unlisted {
-                holder.remove_missing(&on_disk);
-            }
+            let dropped = if keep_unlisted {
+                Vec::new()
+            } else {
+                holder.remove_missing(&on_disk)
+            };
 
-            survivor_uuids
+            let survivors: Vec<(Uuid, Arc<RwLock<ReadOnlySegment<S>>>)> = survivor_uuids
                 .into_iter()
                 .filter_map(|uuid| Some((uuid, holder.segment_arc(&uuid)?)))
-                .collect()
+                .collect();
+            (survivors, dropped)
         };
+        self.segments_released(dropped);
 
         // 3. Re-derive the config from the current segments, see `derive_config`.
         self.derive_config();
         check_process_stopped(is_stopped)?;
 
         // 4. Live-reload survivors to assimilate new appends and deletes from data.
+        let mut unused_dirs = Vec::new();
         let results = reload_segments_parallel(
             &self.load_pool,
             &self.fs,
@@ -347,7 +368,12 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             self.load_profile.as_ref(),
             gating,
             is_stopped,
-        )?;
+            &mut unused_dirs,
+        );
+        if let Some(cleanup) = &self.local_cleanup {
+            cleanup.components_released(unused_dirs);
+        }
+        let results = results?;
 
         let mut not_found: Vec<(Uuid, OperationError)> = Vec::new();
         let mut first_hard_error: Option<OperationError> = None;
@@ -389,10 +415,13 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             // Drop the removed segments even when escalating below: they are confirmed gone, so
             // keeping them would only leave handles to vanished files.
             if !gone.is_empty() {
-                let mut holder = self.segments.write();
-                for uuid in &gone {
-                    holder.remove(uuid);
-                }
+                let dropped: Vec<_> = {
+                    let mut holder = self.segments.write();
+                    gone.iter()
+                        .filter_map(|uuid| Some((*uuid, holder.remove(uuid)?)))
+                        .collect()
+                };
+                self.segments_released(dropped);
             }
 
             if let Some(err) = still_listed_error {

@@ -648,6 +648,32 @@ pub(crate) fn wipe_field_dirs(dir: &Path, field: &JsonPath) -> std::io::Result<(
     Ok(())
 }
 
+/// The on-disk directories that indexes of `types` store `field`'s data in, under the payload
+/// index root `dir`: each index's [`storage_dir`](PayloadIndexType::storage_dir), and the element
+/// map a per-element index keeps next to it. Types sharing a directory list it once.
+pub(crate) fn field_index_dirs(
+    dir: &Path,
+    field: &JsonPath,
+    types: &[FullPayloadIndexType],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(types.len() * 2);
+    for index_type in types {
+        let FullPayloadIndexType {
+            index_type,
+            mutability: _,
+            storage_type: _,
+        } = index_type;
+        let index_dir = index_type.storage_dir(dir, field);
+        let element_map_dir = ElementMap::storage_dir(&index_dir);
+        for candidate in [index_dir, element_map_dir] {
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
 pub(crate) fn map_dir(dir: &Path, field: &JsonPath) -> PathBuf {
     dir.join(format!("{}-map", field.filename()))
 }

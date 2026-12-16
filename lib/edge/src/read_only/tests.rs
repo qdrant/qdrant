@@ -212,6 +212,7 @@ fn follower_with_load_profile_serves_reads() {
             load_profile: Some(scroll_request.load_profile()),
             pools: Default::default(),
             waterline: None,
+            local_mirror_dir: None,
         },
         &EdgeScope::new(),
     )
@@ -405,6 +406,7 @@ fn provided_config_overrides_tunables_at_open() {
             load_profile: None,
             pools: Default::default(),
             waterline: None,
+            local_mirror_dir: None,
         },
         &EdgeScope::new(),
     )
@@ -886,4 +888,5 @@ fn live_reload_follows_an_index_recreated_with_the_same_schema() {
 }
 
 mod fully_indexed;
+mod local_cleanup;
 mod optimize_payload_schema;

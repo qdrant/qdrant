@@ -67,15 +67,34 @@ impl<S: UniversalReadExt + 'static> ReadOnlySegmentHolder<S> {
 
     /// Drop every segment whose UUID is no longer present on disk (e.g. removed by the leader's
     /// optimization). This only releases the follower's handle/mmap — it never touches the leader's
-    /// files.
-    pub(crate) fn remove_missing(&mut self, on_disk: &HashMap<Uuid, ListedSegment>) {
-        self.by_uuid.retain(|uuid, _| on_disk.contains_key(uuid));
+    /// files. Returns the dropped segments, which readers may still hold.
+    #[must_use = "the dropped segments are handed back to track their release"]
+    pub(crate) fn remove_missing(
+        &mut self,
+        on_disk: &HashMap<Uuid, ListedSegment>,
+    ) -> Vec<(Uuid, Arc<RwLock<ReadOnlySegment<S>>>)> {
+        let missing: Vec<Uuid> = self
+            .by_uuid
+            .keys()
+            .filter(|uuid| !on_disk.contains_key(uuid))
+            .copied()
+            .collect();
+        missing
+            .into_iter()
+            .filter_map(|uuid| Some((uuid, self.remove(&uuid)?)))
+            .collect()
     }
 
     /// Drop a single segment (e.g. one whose files vanished mid-reload and whose removal was
     /// confirmed against the manifest). Same handle-only semantics as [`Self::remove_missing`].
-    pub(crate) fn remove(&mut self, uuid: &Uuid) {
-        self.by_uuid.remove(uuid);
+    #[must_use = "the dropped segment is handed back to track its release"]
+    pub(crate) fn remove(&mut self, uuid: &Uuid) -> Option<Arc<RwLock<ReadOnlySegment<S>>>> {
+        let Slot {
+            id: _,
+            appendable: _,
+            segment,
+        } = self.by_uuid.remove(uuid)?;
+        Some(segment)
     }
 
     pub(crate) fn segment_arc(&self, uuid: &Uuid) -> Option<Arc<RwLock<ReadOnlySegment<S>>>> {

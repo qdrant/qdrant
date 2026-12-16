@@ -154,6 +154,9 @@ where
 /// preload reopens the segment (see [`reopen_after_failed_reload`]). Returns
 /// each segment's reload result, in input order.
 ///
+/// The directories of the components a config reload dropped are added to
+/// `unused_dirs` once the components are freed, even if the call fails after.
+///
 /// Cooperative cancellation: `is_stopped` is checked between segments and
 /// between stages; a set flag yields [`OperationError::Cancelled`] as the
 /// outer error. A segment's reload is applied atomically under its write
@@ -170,6 +173,7 @@ pub(crate) fn reload_segments_parallel<S>(
     load_profile: Option<&LoadProfile>,
     gating: DeleteGating,
     is_stopped: &AtomicBool,
+    unused_dirs: &mut Vec<PathBuf>,
 ) -> OperationResult<Vec<(Uuid, OperationResult<()>)>>
 where
     S: UniversalReadExt + 'static,
@@ -221,7 +225,10 @@ where
             }
         }
     }
-    drop(retired);
+    // Freed here, then their directories are free to remove.
+    for retired in retired {
+        unused_dirs.extend(retired.release());
+    }
     check_process_stopped(is_stopped)?;
 
     // 3. Preload point-delta fetches concurrently on this thread.

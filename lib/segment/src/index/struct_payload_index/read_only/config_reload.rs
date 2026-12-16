@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
@@ -8,9 +10,19 @@ use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::UniversalReadExt;
 use crate::index::field_index::ReadOnlyFieldIndex;
+use crate::index::field_index::index_selector::field_index_dirs;
 use crate::index::payload_config::PayloadConfig;
 use crate::types::{PayloadKeyType, VectorName, VectorNameBuf};
 use crate::vector_storage::read_only::VectorStorageReadEnum;
+
+/// Field indexes a config reload swapped out, see
+/// [`ReadOnlyStructPayloadIndex::apply_config_reload`].
+#[must_use = "drop the retired field indexes after releasing the exclusive lock"]
+pub struct RetiredFieldIndexes<S: UniversalReadExt> {
+    pub indexes: Vec<ReadOnlyFieldIndex<S>>,
+    /// Field index directories no index uses once `indexes` are dropped.
+    pub unused_dirs: Vec<PathBuf>,
+}
 
 /// Difference between the in-memory payload field indexes and the on-disk
 /// payload config, with every new or changed field index already loaded.
@@ -113,36 +125,69 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
     /// Returns the field indexes that were swapped out instead of dropping them:
     /// freeing them can be slow (large in-RAM structures, unmapping, removing
     /// disk-cache files), so the caller should drop them after releasing any
-    /// exclusive lock it holds.
+    /// exclusive lock it holds. Along with them come the field index directories
+    /// the new config no longer uses.
     ///
     /// [`config_reload_diff`]: Self::config_reload_diff
     #[must_use = "drop the retired field indexes after releasing the exclusive lock"]
     pub fn apply_config_reload(
         &mut self,
         diff: PayloadIndexReloadDiff<S>,
-    ) -> Vec<ReadOnlyFieldIndex<S>> {
+    ) -> RetiredFieldIndexes<S> {
         let PayloadIndexReloadDiff {
             new_config,
             added,
             removed,
         } = diff;
 
-        let mut retired = Vec::new();
+        let unused_dirs = self.unused_field_dirs(&new_config, removed.iter().chain(added.keys()));
+
+        let mut indexes = Vec::new();
         for field in &removed {
-            retired.extend(self.field_indexes.remove(field).into_iter().flatten());
+            indexes.extend(self.field_indexes.remove(field).into_iter().flatten());
         }
-        for (field, indexes) in added {
+        for (field, field_indexes) in added {
             // An empty index set means the field dropped all its index types.
-            let replaced = if indexes.is_empty() {
+            let replaced = if field_indexes.is_empty() {
                 self.field_indexes.remove(&field)
             } else {
-                self.field_indexes.insert(field, indexes)
+                self.field_indexes.insert(field, field_indexes)
             };
-            retired.extend(replaced.into_iter().flatten());
+            indexes.extend(replaced.into_iter().flatten());
         }
 
         self.config = new_config;
-        retired
+        RetiredFieldIndexes {
+            indexes,
+            unused_dirs,
+        }
+    }
+
+    /// Directories the indexes of `changed` fields use under the current config, but no
+    /// field index uses under `new_config`. A directory an index of the new config reuses,
+    /// e.g. a field switching between two map-based index types, is not listed.
+    fn unused_field_dirs<'a>(
+        &self,
+        new_config: &PayloadConfig,
+        changed: impl Iterator<Item = &'a PayloadKeyType>,
+    ) -> Vec<PathBuf> {
+        let still_used: HashSet<PathBuf> = new_config
+            .indices
+            .iter()
+            .flat_map(|(field, indexed)| field_index_dirs(&self.path, field, &indexed.types))
+            .collect();
+        let mut unused = Vec::new();
+        for field in changed {
+            let Some(indexed) = self.config.indices.get(field) else {
+                continue;
+            };
+            for dir in field_index_dirs(&self.path, field, &indexed.types) {
+                if !still_used.contains(&dir) && !unused.contains(&dir) {
+                    unused.push(dir);
+                }
+            }
+        }
+        unused
     }
 
     /// Register a vector storage in the `has_vector` lookup map.
