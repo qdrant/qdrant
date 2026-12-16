@@ -615,6 +615,21 @@ impl Settings {
     }
 
     pub fn validate_and_warn(&self) {
+        for warning in self.config_warnings() {
+            log::warn!("{warning}");
+        }
+
+        // Print any load error messages we had
+        self.load_errors.iter().for_each(LogMsg::log);
+
+        if let Err(ref errs) = self.validate() {
+            validation::warn_validation_errors("Settings configuration file", errs);
+        }
+    }
+
+    fn config_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+
         //
         // API keys
         //
@@ -628,10 +643,10 @@ impl Settings {
             ("read_only_api_key", &self.service.read_only_api_key),
         ] {
             if key.as_deref().is_some_and(str::is_empty) {
-                log::warn!(
+                warnings.push(format!(
                     "Service {name} is set but empty, it is treated as unset and \
                      authentication may be disabled",
-                );
+                ));
             }
         }
 
@@ -659,7 +674,9 @@ impl Settings {
             ("alt_jwt_secret", &self.service.alt_jwt_secret),
         ] {
             if secret.as_deref().is_some_and(str::is_empty) {
-                log::warn!("Service {name} is set but empty, it is treated as unset");
+                warnings.push(format!(
+                    "Service {name} is set but empty, it is treated as unset",
+                ));
             }
         }
 
@@ -679,13 +696,64 @@ impl Settings {
 
         if self.service.jwt_rbac.unwrap_or_default() {
             // Log if JWT RBAC is enabled but no API key or JWT secret is set
-            if auth_is_disabled || no_jwt_secret {
-                log::warn!("JWT RBAC configured but no API key set, JWT RBAC is not enabled")
+            if auth_is_disabled && self.service.has_separate_jwt_secret() {
+                warnings.push(String::from(
+                    "JWT RBAC and a JWT secret are configured, but no API key is set; \
+                     authentication is disabled and JWT RBAC is not enabled",
+                ));
+            } else if auth_is_disabled || no_jwt_secret {
+                warnings.push(String::from(
+                    "JWT RBAC configured but no API key set, JWT RBAC is not enabled",
+                ));
             // Log if JWT RBAC is enabled, but a JWT secret is smaller than recommended
             } else if let Some((name, _)) = short_jwt_secret {
-                log::warn!(
+                warnings.push(format!(
                     "It is highly recommended to make `{name}` at least {JWT_RECOMMENDED_SECRET_LENGTH} bytes long when JWT RBAC is enabled",
-                )
+                ));
+            }
+        } else {
+            if self.service.has_separate_jwt_secret() {
+                warnings.push(String::from(
+                    "Service JWT secret is configured, but `service.jwt_rbac` is not enabled, \
+                     so it is ignored",
+                ));
+            }
+            if self.service.jwt_require_access_claim == Some(true) {
+                warnings.push(String::from(
+                    "`service.jwt_require_access_claim` is enabled, but `service.jwt_rbac` is not \
+                     enabled, so it has no effect",
+                ));
+            }
+        }
+
+        //
+        // TLS client certificate verification
+        //
+        // `verify_https_client_certificate` only configures the Actix (HTTPS REST/metrics)
+        // server, and only when `service.enable_tls` is enabled. Warn when TLS is off or
+        // when the public gRPC listener is enabled (which does not verify client certificates).
+        if self.service.verify_https_client_certificate {
+            if !self.service.enable_tls {
+                warnings.push(String::from(
+                    "`service.verify_https_client_certificate` is enabled, but `service.enable_tls` \
+                     is disabled; client certificate verification has no effect and the service \
+                     will listen without TLS",
+                ));
+            } else if let Some(grpc_port) = self.service.grpc_port {
+                if auth_is_disabled {
+                    warnings.push(format!(
+                        "`service.verify_https_client_certificate` is enabled, but it only applies \
+                         to HTTPS (REST/metrics); the public gRPC API on port {grpc_port} does not \
+                         verify client certificates and no API key is set. Configure an API key or \
+                         disable `service.grpc_port`.",
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "`service.verify_https_client_certificate` is enabled, but it only applies \
+                         to HTTPS (REST/metrics); the public gRPC API on port {grpc_port} does not \
+                         verify client certificates.",
+                    ));
+                }
             }
         }
 
@@ -705,28 +773,28 @@ impl Settings {
         let enforce_internal_auth = self.service.enforce_internal_auth();
         if self.cluster.enabled {
             if all_keys_are_empty && enforce_internal_auth && read_only_key_set {
-                log::warn!(
+                warnings.push(String::from(
                     "`service.enforce_internal_auth` is enabled with only \
                      `read_only_api_key` configured. The internal (p2p) gRPC API \
                      accepts `api_key` or `alt_api_key` only, so peers will not be \
                      able to reach each other. Configure `api_key`, or disable \
                      `enforce_internal_auth`.",
-                );
+                ));
             } else if all_keys_are_empty {
-                log::warn!(
+                warnings.push(String::from(
                     "Running in distributed mode without an API key. The internal \
                      (p2p) gRPC API is not authenticated, and \
                      `service.enforce_internal_auth` has no effect without \
                      `service.api_key`. Restrict the internal port to cluster \
                      nodes and configure an API key.",
-                );
+                ));
             } else if !enforce_internal_auth {
-                log::warn!(
+                warnings.push(String::from(
                     "Running in distributed mode with an API key configured, but \
                      `service.enforce_internal_auth` is disabled. The internal \
                      (p2p) gRPC API is not authenticated. Enable \
                      `enforce_internal_auth`.",
-                );
+                ));
             }
         }
 
@@ -755,19 +823,14 @@ impl Settings {
             ),
         ] {
             if present && selected != backend {
-                log::warn!(
+                warnings.push(format!(
                     "Snapshots {name} is set but snapshots_storage is {selected:?}, \
                      the block is ignored",
-                );
+                ));
             }
         }
 
-        // Print any load error messages we had
-        self.load_errors.iter().for_each(LogMsg::log);
-
-        if let Err(ref errs) = self.validate() {
-            validation::warn_validation_errors("Settings configuration file", errs);
-        }
+        warnings
     }
 }
 
@@ -900,12 +963,12 @@ mod tests {
 
     use super::*;
 
-    fn service_config(config: &str, env: &[(&str, &str)]) -> Result<ServiceConfig, ConfigError> {
+    fn settings_config(config: &str, env: &[(&str, &str)]) -> Result<Settings, ConfigError> {
         let env = env
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        let settings = Config::builder()
+        Config::builder()
             .add_source(File::from_str(DEFAULT_CONFIG, FileFormat::Yaml))
             .add_source(File::from_str(config, FileFormat::Yaml))
             .add_source(
@@ -914,8 +977,11 @@ mod tests {
                     .source(Some(env)),
             )
             .build()?
-            .try_deserialize::<Settings>()?;
-        Ok(settings.service)
+            .try_deserialize::<Settings>()
+    }
+
+    fn service_config(config: &str, env: &[(&str, &str)]) -> Result<ServiceConfig, ConfigError> {
+        Ok(settings_config(config, env)?.service)
     }
 
     #[test]
@@ -1199,5 +1265,113 @@ mod tests {
         let config =
             service_config("service: { api_key: key, hide_jwt_dashboard: false }", &[]).unwrap();
         assert_eq!(config.hide_jwt_dashboard(), Some(false));
+    }
+
+    #[test]
+    fn default_config_has_no_warnings() {
+        let settings = settings_config("", &[]).unwrap();
+        assert!(settings.config_warnings().is_empty());
+    }
+
+    #[test]
+    fn warns_when_verify_client_cert_without_tls() {
+        let settings = settings_config(
+            "service: { enable_tls: false, verify_https_client_certificate: true }",
+            &[],
+        )
+        .unwrap();
+        let warnings = settings.config_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("verify_https_client_certificate"));
+        assert!(warnings[0].contains("enable_tls"));
+    }
+
+    #[test]
+    fn warns_when_verify_client_cert_with_grpc_enabled() {
+        // Without an API key, gRPC has no authentication at all
+        let settings = settings_config(
+            "service: { enable_tls: true, verify_https_client_certificate: true }",
+            &[],
+        )
+        .unwrap();
+        let warnings = settings.config_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("public gRPC API on port 6334"));
+        assert!(warnings[0].contains("no API key is set"));
+
+        // With an API key, still warns that gRPC does not check client certificates
+        let settings = settings_config(
+            "service: { enable_tls: true, verify_https_client_certificate: true, api_key: key }",
+            &[],
+        )
+        .unwrap();
+        let warnings = settings.config_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("public gRPC API on port 6334"));
+        assert!(!warnings[0].contains("no API key is set"));
+
+        // With gRPC disabled, mTLS applies to all enabled external listeners
+        let settings = settings_config(
+            "service: { enable_tls: true, verify_https_client_certificate: true, grpc_port: null }",
+            &[],
+        )
+        .unwrap();
+        assert!(settings.config_warnings().is_empty());
+    }
+
+    #[test]
+    fn warns_on_jwt_settings_when_jwt_rbac_disabled() {
+        for yaml in [
+            "service: { api_key: key, jwt_secret: secret }",
+            "service: { api_key: key, alt_jwt_secret: alt-secret }",
+        ] {
+            let settings = settings_config(yaml, &[]).unwrap();
+            let warnings = settings.config_warnings();
+            assert_eq!(warnings.len(), 1, "expected 1 warning for {yaml}");
+            assert!(warnings[0].contains("jwt_rbac"));
+        }
+
+        let settings = settings_config(
+            "service: { api_key: key, jwt_require_access_claim: true }",
+            &[],
+        )
+        .unwrap();
+        let warnings = settings.config_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("jwt_require_access_claim"));
+        assert!(warnings[0].contains("jwt_rbac"));
+
+        // Explicitly false or unset does not warn
+        let settings = settings_config(
+            "service: { api_key: key, jwt_require_access_claim: false }",
+            &[],
+        )
+        .unwrap();
+        assert!(settings.config_warnings().is_empty());
+    }
+
+    #[test]
+    fn warns_when_jwt_rbac_and_secret_set_without_api_key() {
+        let settings = settings_config(
+            "service: { jwt_rbac: true, jwt_secret: 0123456789abcdef0123456789abcdef }",
+            &[],
+        )
+        .unwrap();
+        let warnings = settings.config_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("authentication is disabled"));
+        assert!(warnings[0].contains("JWT RBAC is not enabled"));
+
+        // Valid full JWT RBAC config with API key and 32-byte secret produces no warnings
+        let settings = settings_config(
+            "service:\n\
+             \x20 api_key: key\n\
+             \x20 jwt_rbac: true\n\
+             \x20 jwt_require_access_claim: true\n\
+             \x20 jwt_secret: 0123456789abcdef0123456789abcdef\n",
+            &[],
+        )
+        .unwrap();
+        assert!(settings.config_warnings().is_empty());
     }
 }
