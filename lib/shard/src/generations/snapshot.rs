@@ -52,7 +52,7 @@ impl SnapshotGenerations {
         // Never take a shard generations file from the snapshot as is:
         // it would make the recovered shard write under the source's ID
         if shard_generations_path.exists() {
-            fs_err::remove_file(&shard_generations_path)?;
+            remove_from_snapshot(&shard_generations_path)?;
         }
 
         let path = snapshot_generations_path(snapshot_path);
@@ -75,7 +75,7 @@ impl SnapshotGenerations {
             }
         }
 
-        fs_err::remove_file(&path)?;
+        remove_from_snapshot(&path)?;
 
         Ok(())
     }
@@ -88,5 +88,15 @@ impl SnapshotGenerations {
     /// Path of the file in the snapshot
     pub fn file_name() -> &'static Path {
         Path::new(SNAPSHOT_GENERATIONS_FILE)
+    }
+}
+
+/// Remove a file of an unpacked snapshot. The snapshot is untrusted: it can have a directory in
+/// its place, and failing on it would put the server-side path into the API response.
+fn remove_from_snapshot(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        fs_err::remove_dir_all(path)
+    } else {
+        fs_err::remove_file(path)
     }
 }

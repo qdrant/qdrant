@@ -237,6 +237,19 @@ mod snapshot {
         assert!(!snapshot_generations_path(dir.path()).exists());
     }
 
+    /// A snapshot can have directories in place of the generations files, they're removed too
+    #[test]
+    fn test_restore_removes_directories_in_place_of_files() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        fs::create_dir_all(generations_path(dir.path()).join("nested")).unwrap();
+        fs::create_dir_all(snapshot_generations_path(dir.path()).join("nested")).unwrap();
+
+        SnapshotGenerations::restore(dir.path()).unwrap();
+
+        assert!(!generations_path(dir.path()).exists());
+        assert!(!snapshot_generations_path(dir.path()).exists());
+    }
+
     /// Snapshot generations that start after the snapshot's version are dropped, the rest of
     /// the list is kept
     #[test]

@@ -122,19 +122,32 @@ impl SnapshotManifest {
                 }
             }
 
+            // Errors don't include the path: it's a server-side temporary directory, and they end
+            // up in the API response
+            if !manifest_path.is_file() {
+                return Err(OperationError::validation_error(format!(
+                    "invalid partial snapshot: segment {segment_id} manifest is not a file",
+                )));
+            }
+
             let manifest = File::open(&manifest_path).map_err(|err| {
                 OperationError::service_error(format!(
-                    "failed to open segment {segment_id} manifest: {err}",
+                    "failed to open segment {segment_id} manifest: {}",
+                    err.kind(),
                 ))
             })?;
 
             let manifest = std::io::BufReader::new(manifest);
 
-            let manifest: SegmentManifest = serde_json::from_reader(manifest).map_err(|err| {
-                OperationError::validation_error(format!(
-                    "failed to deserialize segment {segment_id} manifest: {err}",
-                ))
-            })?;
+            let manifest: SegmentManifest =
+                serde_json::from_reader(manifest).map_err(|err| match err.io_error_kind() {
+                    Some(kind) => OperationError::service_error(format!(
+                        "failed to read segment {segment_id} manifest: {kind}",
+                    )),
+                    None => OperationError::validation_error(format!(
+                        "failed to deserialize segment {segment_id} manifest: {err}",
+                    )),
+                })?;
 
             if segment_id != manifest.segment_id {
                 return Err(OperationError::validation_error(format!(

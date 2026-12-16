@@ -1,5 +1,7 @@
 from time import sleep
 import hashlib
+import io
+import tarfile
 import pytest
 import requests
 
@@ -460,4 +462,28 @@ def test_recover_shard_snapshot_with_corrupt_segment_hides_path(collection_name,
     response = _recover_shard_snapshot(snapshot, endpoint)
     assert response.status_code == 500
     assert 'from snapshot, see server logs' in response.text
+    assert '-shard-0' not in response.text
+
+
+@pytest.mark.parametrize('kind', ['shard', 'partial'])
+def test_recover_shard_snapshot_with_directories_as_generations_files(collection_name, kind):
+    files = ['generations.json', 'snapshot_generations.json']
+    snapshot, endpoint = _shard_snapshot(collection_name, kind)
+    snapshot = rewrite_snapshot(snapshot, drop=lambda name: name in files, add_dirs=files)
+    response = _recover_shard_snapshot(snapshot, endpoint)
+    assert response.ok, response.text
+
+
+def test_recover_partial_snapshot_with_directory_as_segment_manifest_is_bad_request(collection_name):
+    snapshot, endpoint = _shard_snapshot(collection_name, 'partial')
+    with tarfile.open(fileobj=io.BytesIO(snapshot)) as tar:
+        manifests = [
+            name for name in (info.name.removeprefix('./') for info in tar.getmembers())
+            if name.endswith('/segment_manifest.json')
+        ]
+    assert manifests
+    snapshot = rewrite_snapshot(snapshot, drop=lambda name: name in manifests, add_dirs=manifests)
+    response = _recover_shard_snapshot(snapshot, endpoint)
+    assert response.status_code == 400
+    assert 'manifest is not a file' in response.text
     assert '-shard-0' not in response.text

@@ -658,3 +658,20 @@ def test_upload_snapshot_with_corrupt_segment_hides_path(collection_name):
     assert response.status_code == 500
     assert 'from snapshot, see server logs' in response.text
     assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_with_directory_as_shard_flag_is_bad_request(collection_name):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = rewrite_snapshot(snapshot, add_dirs=['shard_0.initializing'])
+    response = _upload_snapshot(collection_name, snapshot, 'bad.snapshot')
+    assert response.status_code == 400
+    assert 'directory in place of a shard initializing flag' in response.text
+    assert 'recovery-' not in response.text
+
+
+def test_upload_snapshot_with_directories_as_generations_files(collection_name):
+    files = ['0/generations.json', '0/snapshot_generations.json']
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+    snapshot = rewrite_snapshot(snapshot, drop=lambda name: name in files, add_dirs=files)
+    response = _upload_snapshot(collection_name, snapshot, 'odd.snapshot')
+    assert response.ok, response.text

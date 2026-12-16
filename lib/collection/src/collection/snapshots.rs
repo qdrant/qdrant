@@ -269,6 +269,13 @@ impl Collection {
             .map(|&shard_id| shard_initializing_flag_path(target_dir, shard_id))
             .collect::<Vec<_>>();
         for shard_flag in &shard_flags {
+            // The archive can have a directory in its place. Creating the flag would fail with the
+            // server-side temporary path in the error, which ends up in the API response.
+            if shard_flag.is_dir() {
+                return Err(CollectionError::bad_input(
+                    "Snapshot archive contains a directory in place of a shard initializing flag",
+                ));
+            }
             File::create(shard_flag)?.sync_all()?;
             sync_parent_dir(shard_flag)?;
         }

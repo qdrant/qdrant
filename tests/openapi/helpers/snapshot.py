@@ -25,8 +25,9 @@ def edit_snapshot_file(snapshot: bytes, file_name: str, edit) -> bytes:
     return out.getvalue()
 
 
-def rewrite_snapshot(snapshot: bytes, drop=lambda name: False, edit=lambda name, data: data) -> bytes:
-    # The snapshot without the entries `drop` selects, and each file passed through `edit`
+def rewrite_snapshot(snapshot: bytes, drop=lambda name: False, edit=lambda name, data: data, add_dirs=()) -> bytes:
+    # The snapshot without the entries `drop` selects, each file passed through `edit`, and with
+    # an extra empty directory at each of `add_dirs`
     out = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(snapshot)) as src, tarfile.open(fileobj=out, mode='w') as dst:
         for info in src.getmembers():
@@ -41,4 +42,9 @@ def rewrite_snapshot(snapshot: bytes, drop=lambda name: False, edit=lambda name,
             info.type = tarfile.REGTYPE
             info.size = len(data)
             dst.addfile(info, io.BytesIO(data))
+        for name in add_dirs:
+            info = tarfile.TarInfo(name=name)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            dst.addfile(info)
     return out.getvalue()
