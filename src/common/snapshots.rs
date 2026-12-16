@@ -92,7 +92,7 @@ pub async fn stream_shard_snapshot(
         // reader's manifest is compared as the snapshot will compare it.
         let (sync_kind, old_manifest) = old_manifest
             .clone()
-            .for_partial_snapshot_from(&current_manifest);
+            .for_partial_snapshot(&current_manifest.history());
 
         // A reader that shares no history must get a snapshot, even when both manifests come out
         // empty: recovering it drops the reader's segments

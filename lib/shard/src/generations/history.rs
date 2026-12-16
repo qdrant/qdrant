@@ -1,5 +1,5 @@
 //! Generations of a shard together with its version, as the shard reports them in cluster info
-//! and telemetry, and stores them in its snapshots.
+//! and telemetry, compares them for partial snapshots, and stores them in its snapshots.
 //!
 //! A shard snapshot stores its history in a file of its own, [`SNAPSHOT_GENERATIONS_FILE`],
 //! not in the shard's [`GENERATIONS_FILE`](crate::files::GENERATIONS_FILE). There, the version
@@ -8,8 +8,8 @@
 //! them. Recovering the snapshot turns this history into the recovered shard's generations,
 //! see [`ShardHistory::restore`].
 
-use std::io;
 use std::path::Path;
+use std::{cmp, io};
 
 use schemars::JsonSchema;
 use segment::types::SeqNumberType;
@@ -30,6 +30,20 @@ pub struct ShardHistory {
     pub generations: ShardGenerations,
 }
 
+/// How a reader syncs from a source with a partial snapshot, see
+/// [`ShardHistory::sync_kind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncKind {
+    /// The reader is at the fork point: send the files that changed after the reader's versions.
+    /// `fork_point` is always the reader's version.
+    Forward { fork_point: SeqNumberType },
+    /// The reader is past the fork point: its files with versions above the fork point must be
+    /// sent again.
+    Rewind { fork_point: SeqNumberType },
+    /// The reader and the source share no history: send everything.
+    Full,
+}
+
 impl ShardHistory {
     /// History of a shard at `version` with `generations`, without the generations that start at
     /// or after `version`, see [`ShardGenerations::visible`].
@@ -37,6 +51,63 @@ impl ShardHistory {
         Self {
             version,
             generations: generations.visible(version),
+        }
+    }
+
+    /// How a `reader` syncs from a `source`.
+    #[must_use]
+    pub fn sync_kind(reader: &Self, source: &Self) -> SyncKind {
+        match Self::fork_point(reader, source) {
+            Some(fork_point) => {
+                if reader.version <= fork_point {
+                    SyncKind::Forward { fork_point }
+                } else {
+                    SyncKind::Rewind { fork_point }
+                }
+            }
+
+            None => SyncKind::Full,
+        }
+    }
+
+    /// The highest version up to which `reader` and `source` have the same files, or `None` if
+    /// their lists share no generation.
+    ///
+    /// That's where the latest generation they share ends: the earlier of its end on the reader
+    /// and its end on the source. A generation ends where the next one starts, or at the
+    /// replica's version for the last one.
+    ///
+    /// Matching one generation is enough: an id is created at one recovery, and the list before
+    /// it is copied together with it. So it also works when old generations were dropped from one
+    /// of the lists.
+    #[must_use]
+    pub fn fork_point(reader: &Self, source: &Self) -> Option<SeqNumberType> {
+        let (reader_index, source_index) = reader.generations.0.iter().enumerate().rev().find_map(
+            |(reader_index, generation)| {
+                let source_index = source
+                    .generations
+                    .0
+                    .iter()
+                    .position(|other| other == generation)?;
+
+                Some((reader_index, source_index))
+            },
+        )?;
+
+        let reader_end = reader.end_of(reader_index);
+        let source_end = source.end_of(source_index);
+
+        Some(cmp::min(reader_end, source_end))
+    }
+
+    /// Where the generation at `index` ends.
+    ///
+    /// Never past `version`. [`Self::new`] already drops the generations that start at or after
+    /// `version`, so the cap only matters for a history built from its public fields.
+    fn end_of(&self, index: usize) -> SeqNumberType {
+        match self.generations.0.get(index + 1) {
+            Some(next) => cmp::min(self.version, next.start),
+            None => self.version,
         }
     }
 

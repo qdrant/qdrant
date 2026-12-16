@@ -5,7 +5,7 @@ use segment::data_types::manifest::{FileVersion, SegmentManifest};
 use uuid::Uuid;
 
 use super::*;
-use crate::generations::Generation;
+use crate::generations::{Generation, ShardGenerations};
 
 const A: u128 = 0xa;
 const B: u128 = 0xb;
@@ -24,8 +24,8 @@ fn list(generations: &[(u128, SeqNumberType)]) -> ShardGenerations {
 }
 
 /// A source W2, created from a snapshot of another writer W1 at version 100, now at version 110
-fn source() -> (ShardGenerations, SeqNumberType) {
-    (list(&[(A, 0), (B, 100)]), 110)
+fn source() -> ShardHistory {
+    ShardHistory::new(110, &list(&[(A, 0), (B, 100)]))
 }
 
 fn segment(
@@ -94,7 +94,7 @@ fn file_names(manifest: &SnapshotManifest, segment_id: &str) -> Vec<String> {
 
 #[test]
 fn test_forward_keeps_manifest() {
-    let (source, source_version) = source();
+    let source = source();
 
     // The reader followed W1 only up to 90, before the fork
     let reader = manifest(
@@ -102,7 +102,7 @@ fn test_forward_keeps_manifest() {
         [segment("old", 90, &[("a.dat", FileVersion::Version(90))])],
     );
 
-    let (sync_kind, filtered) = reader.clone().for_partial_snapshot(&source, source_version);
+    let (sync_kind, filtered) = reader.clone().for_partial_snapshot(&source);
 
     assert_eq!(sync_kind, Some(SyncKind::Forward { fork_point: 90 }));
     assert_eq!(filtered, reader);
@@ -110,12 +110,12 @@ fn test_forward_keeps_manifest() {
 
 #[test]
 fn test_rewind_drops_files_above_fork_point() {
-    let (source, source_version) = source();
+    let source = source();
 
     // The reader followed W1 up to 120, past W2's fork at 100
     let reader = manifest(list(&[(A, 0)]), reader_segments());
 
-    let (sync_kind, filtered) = reader.for_partial_snapshot(&source, source_version);
+    let (sync_kind, filtered) = reader.for_partial_snapshot(&source);
 
     assert_eq!(sync_kind, Some(SyncKind::Rewind { fork_point: 100 }));
     assert_eq!(filtered.generations(), &list(&[(A, 0)]));
@@ -134,11 +134,11 @@ fn test_rewind_drops_files_above_fork_point() {
 
 #[test]
 fn test_rewind_is_idempotent() {
-    let (source, source_version) = source();
+    let source = source();
     let reader = manifest(list(&[(A, 0)]), reader_segments());
 
-    let (_, once) = reader.for_partial_snapshot(&source, source_version);
-    let (sync_kind, twice) = once.clone().for_partial_snapshot(&source, source_version);
+    let (_, once) = reader.for_partial_snapshot(&source);
+    let (sync_kind, twice) = once.clone().for_partial_snapshot(&source);
 
     assert_eq!(sync_kind, Some(SyncKind::Rewind { fork_point: 100 }));
     assert_eq!(twice, once);
@@ -146,27 +146,25 @@ fn test_rewind_is_idempotent() {
 
 #[test]
 fn test_full_empties_manifest() {
-    let (source, source_version) = source();
+    let source = source();
 
     // The reader's history is unrelated to the source's
     let reader = manifest(list(&[(C, 0)]), reader_segments());
 
-    let (sync_kind, filtered) = reader.for_partial_snapshot(&source, source_version);
+    let (sync_kind, filtered) = reader.for_partial_snapshot(&source);
 
     assert_eq!(sync_kind, Some(SyncKind::Full));
     assert!(filtered.is_empty());
     assert_eq!(filtered.generations(), &list(&[(C, 0)]));
 
-    let (sync_kind, twice) = filtered
-        .clone()
-        .for_partial_snapshot(&source, source_version);
+    let (sync_kind, twice) = filtered.clone().for_partial_snapshot(&source);
     assert_eq!(sync_kind, None);
     assert_eq!(twice, filtered);
 }
 
 #[test]
 fn test_unknown_history_keeps_manifest() {
-    let (source, source_version) = source();
+    let source = source();
 
     for generations in [
         // A reader without generations, such as an Edge shard
@@ -176,7 +174,7 @@ fn test_unknown_history_keeps_manifest() {
     ] {
         let reader = manifest(generations.clone(), reader_segments());
 
-        let (sync_kind, filtered) = reader.clone().for_partial_snapshot(&source, source_version);
+        let (sync_kind, filtered) = reader.clone().for_partial_snapshot(&source);
 
         assert_eq!(sync_kind, None, "{generations:?}");
         assert_eq!(filtered, reader, "{generations:?}");
@@ -185,12 +183,12 @@ fn test_unknown_history_keeps_manifest() {
 
 #[test]
 fn test_empty_reader() {
-    let (source, source_version) = source();
+    let source = source();
 
     // A new reader shard with no segments yet
     let reader = manifest(list(&[(R, 0)]), []);
 
-    let (sync_kind, filtered) = reader.clone().for_partial_snapshot(&source, source_version);
+    let (sync_kind, filtered) = reader.clone().for_partial_snapshot(&source);
 
     assert_eq!(sync_kind, None);
     assert_eq!(filtered, reader);

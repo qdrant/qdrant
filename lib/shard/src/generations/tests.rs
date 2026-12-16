@@ -19,6 +19,11 @@ fn list(generations: &[(u128, SeqNumberType)]) -> ShardGenerations {
     )
 }
 
+/// The generations of a shard at `version`
+fn at(generations: &ShardGenerations, version: SeqNumberType) -> ShardHistory {
+    ShardHistory::new(version, generations)
+}
+
 const A: u128 = 0xa;
 const B: u128 = 0xb;
 const C: u128 = 0xc;
@@ -132,18 +137,18 @@ fn test_sync_kind_example() {
     let reader = list(&[(A, 0), (R, 120)]);
 
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 120, &w1, 130),
+        ShardHistory::sync_kind(&at(&reader, 120), &at(&w1, 130)),
         SyncKind::Forward { fork_point: 120 },
     );
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 120, &w2, 130),
+        ShardHistory::sync_kind(&at(&reader, 120), &at(&w2, 130)),
         SyncKind::Rewind { fork_point: 100 },
     );
 
     // A reader that synced from W1 only up to 90 is still before the fork
     let reader = list(&[(A, 0), (R, 90)]);
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 90, &w2, 130),
+        ShardHistory::sync_kind(&at(&reader, 90), &at(&w2, 130)),
         SyncKind::Forward { fork_point: 90 },
     );
 }
@@ -155,14 +160,14 @@ fn test_sync_kind_follows_the_same_writer() {
     // A reader that synced from W2 up to 120
     let reader = list(&[(A, 0), (W, 100), (R, 120)]);
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 120, &w2, 130),
+        ShardHistory::sync_kind(&at(&reader, 120), &at(&w2, 130)),
         SyncKind::Forward { fork_point: 120 },
     );
 
     // and switches back to W1
     let w1 = list(&[(A, 0)]);
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 120, &w1, 130),
+        ShardHistory::sync_kind(&at(&reader, 120), &at(&w1, 130)),
         SyncKind::Rewind { fork_point: 100 },
     );
 }
@@ -174,7 +179,7 @@ fn test_sync_kind_reader_with_own_updates() {
     let w1 = list(&[(A, 0)]);
 
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 125, &w1, 130),
+        ShardHistory::sync_kind(&at(&reader, 125), &at(&w1, 130)),
         SyncKind::Rewind { fork_point: 120 },
     );
 }
@@ -186,7 +191,7 @@ fn test_sync_kind_reader_ahead_of_source() {
     let source = list(&[(A, 0)]);
 
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 120, &source, 110),
+        ShardHistory::sync_kind(&at(&reader, 120), &at(&source, 110)),
         SyncKind::Rewind { fork_point: 110 },
     );
 }
@@ -196,13 +201,13 @@ fn test_sync_kind_full() {
     let reader = list(&[(A, 0), (R, 120)]);
     let source = list(&[(B, 0)]);
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 120, &source, 130),
+        ShardHistory::sync_kind(&at(&reader, 120), &at(&source, 130)),
         SyncKind::Full,
     );
 
     // A new reader shares nothing
     assert_eq!(
-        ShardGenerations::sync_kind(&list(&[(R, 0)]), 0, &source, 130),
+        ShardHistory::sync_kind(&at(&list(&[(R, 0)]), 0), &at(&source, 130)),
         SyncKind::Full,
     );
 
@@ -210,7 +215,7 @@ fn test_sync_kind_full() {
     let source = list(&[(B, 0), (C, 130)]);
     let reader = list(&[(C, 130), (R, 130)]);
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 135, &source, 130),
+        ShardHistory::sync_kind(&at(&reader, 135), &at(&source, 130)),
         SyncKind::Full,
     );
 }
@@ -222,11 +227,11 @@ fn test_fork_point_with_dropped_generations() {
     let reader = list(&[(B, 10), (C, 20), (R, 50)]);
 
     assert_eq!(
-        ShardGenerations::fork_point(&reader, 50, &source, 60),
+        ShardHistory::fork_point(&at(&reader, 50), &at(&source, 60)),
         Some(50)
     );
     assert_eq!(
-        ShardGenerations::sync_kind(&reader, 50, &source, 60),
+        ShardHistory::sync_kind(&at(&reader, 50), &at(&source, 60)),
         SyncKind::Forward { fork_point: 50 },
     );
 }
@@ -238,26 +243,36 @@ fn test_fork_point_uses_latest_shared_generation() {
 
     // B is the latest shared generation. It ends at 30 on the reader and at 40 on the source.
     assert_eq!(
-        ShardGenerations::fork_point(&reader, 35, &source, 50),
+        ShardHistory::fork_point(&at(&reader, 35), &at(&source, 50)),
         Some(30)
     );
 }
 
 #[test]
 fn test_fork_point_capped_at_reader_version() {
-    // The reader's list has generations that start above its version. `visible` drops them, so
-    // the shared generation A ends at the reader's version, not at B's start
-    let reader = list(&[(A, 0), (B, 10), (C, 20)]);
-    let source = list(&[(A, 0)]);
+    // The reader's list has generations that start above its version, so the shared generation A
+    // ends at the reader's version, not at B's start. `ShardHistory::new` drops those generations,
+    // and a history built from its fields keeps them, so `end_of` caps A's end itself.
+    let generations = list(&[(A, 0), (B, 10), (C, 20)]);
+    let source = at(&list(&[(A, 0)]), 30);
 
-    assert_eq!(
-        ShardGenerations::fork_point(&reader, 5, &source, 30),
-        Some(5)
-    );
-    assert_eq!(
-        ShardGenerations::sync_kind(&reader, 5, &source, 30),
-        SyncKind::Forward { fork_point: 5 },
-    );
+    let built = ShardHistory {
+        version: 5,
+        generations: generations.clone(),
+    };
+
+    for reader in [at(&generations, 5), built] {
+        assert_eq!(
+            ShardHistory::fork_point(&reader, &source),
+            Some(5),
+            "{reader:?}",
+        );
+        assert_eq!(
+            ShardHistory::sync_kind(&reader, &source),
+            SyncKind::Forward { fork_point: 5 },
+            "{reader:?}",
+        );
+    }
 }
 
 #[test]
@@ -327,7 +342,7 @@ fn test_load_or_create_at_sync_kind() {
     fs::write(generations_path(dir.path()), "not json").unwrap();
     let lost = ShardGenerations::load_or_create_at(dir.path(), 120);
     assert_eq!(
-        ShardGenerations::sync_kind(&lost.visible(120), 120, &source, 130),
+        ShardHistory::sync_kind(&at(&lost, 120), &at(&source, 130)),
         SyncKind::Full,
     );
 

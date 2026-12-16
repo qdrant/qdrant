@@ -628,13 +628,9 @@ async fn test_partial_snapshot_from_diverged_source() {
 
     // The reader follows W1 past the fork: forward
     let manifest = local_manifest(&reader).await;
-    let w1_version = max_version(local_manifest(&w1).await.segments());
-    let w1_generations = local_generations(&w1).await;
+    let w1_source = local_manifest(&w1).await.history();
     assert!(matches!(
-        manifest
-            .clone()
-            .for_partial_snapshot(&w1_generations, w1_version)
-            .0,
+        manifest.clone().for_partial_snapshot(&w1_source).0,
         Some(SyncKind::Forward { .. }),
     ));
     let (_w1_partial_dir, w1_partial_path) = take_snapshot(&w1, Some(manifest)).await;
@@ -651,10 +647,9 @@ async fn test_partial_snapshot_from_diverged_source() {
     let manifest = local_manifest(&reader).await;
     let w2_manifest = local_manifest(&w2).await;
     assert!(max_version(manifest.segments()) > max_version(w2_manifest.segments()));
-    let w2_generations = local_generations(&w2).await;
     let (sync_kind, _) = manifest
         .clone()
-        .for_partial_snapshot(&w2_generations, max_version(w2_manifest.segments()));
+        .for_partial_snapshot(&w2_manifest.history());
     assert_eq!(sync_kind, Some(SyncKind::Rewind { fork_point }));
 
     let (_w2_partial_dir, w2_partial_path) = take_snapshot(&w2, Some(manifest)).await;
@@ -673,12 +668,9 @@ async fn test_partial_snapshot_from_diverged_source() {
     }
     let manifest = local_manifest(&reader).await;
     assert_eq!(manifest.generations(), w2_manifest.generations());
-    let w2_version = max_version(local_manifest(&w2).await.segments());
+    let w2_source = local_manifest(&w2).await.history();
     assert!(matches!(
-        manifest
-            .clone()
-            .for_partial_snapshot(&w2_generations, w2_version)
-            .0,
+        manifest.clone().for_partial_snapshot(&w2_source).0,
         Some(SyncKind::Forward { .. }),
     ));
     let (_next_dir, next_path) = take_snapshot(&w2, Some(manifest)).await;

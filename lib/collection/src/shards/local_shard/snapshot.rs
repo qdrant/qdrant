@@ -48,8 +48,8 @@ impl LocalShard {
     /// Manifest of `segments`, with `generations` judged against the manifest's own versions, so
     /// they describe exactly these files.
     ///
-    /// A partial snapshot compares the reader's manifest against this manifest, see
-    /// [`SnapshotManifest::for_partial_snapshot_from`].
+    /// A partial snapshot compares the reader's manifest against the generations of this
+    /// manifest, see [`SnapshotManifest::for_partial_snapshot`].
     fn build_snapshot_manifest(
         segments: &SegmentHolder,
         generations: &ShardGenerations,
@@ -193,16 +193,12 @@ impl LocalShard {
                 // meanwhile, the fork point can only come out lower, and more files are sent.
                 let manifest = match manifest {
                     Some(manifest) => {
-                        let source = Self::build_snapshot_manifest(&segments.read(), &generations)?;
-                        let (sync_kind, manifest) = manifest.for_partial_snapshot_from(&source);
+                        let source = Self::build_snapshot_manifest(&segments.read(), &generations)?
+                            .history();
+                        let (sync_kind, manifest) = manifest.for_partial_snapshot(&source);
                         log::debug!(
-                            "Partial snapshot of shard at version {}: {}",
-                            snapshot_manifest::max_version(source.segments()),
-                            match sync_kind {
-                                Some(sync_kind) => format!("{sync_kind:?}"),
-                                None => "reader has no visible generations, its manifest is kept"
-                                    .to_string(),
-                            },
+                            "Partial snapshot of shard at version {}: {sync_kind:?}",
+                            source.version,
                         );
                         Some(manifest)
                     }

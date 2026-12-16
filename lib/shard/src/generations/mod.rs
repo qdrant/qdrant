@@ -33,12 +33,12 @@ mod history;
 #[cfg(test)]
 mod tests;
 
-pub use self::history::ShardHistory;
+pub use self::history::{ShardHistory, SyncKind};
 
 /// The most generations a shard keeps. Older ones are dropped.
 ///
 /// Dropping old generations is always safe: two lists that no longer share any id only lead to a
-/// full copy, see [`ShardGenerations::sync_kind`].
+/// full copy, see [`ShardHistory::sync_kind`].
 const MAX_GENERATIONS: usize = 16;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -70,19 +70,6 @@ impl Generation {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ShardGenerations(Vec<Generation>);
-
-/// How a reader syncs from a source with a partial snapshot, see [`ShardGenerations::sync_kind`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SyncKind {
-    /// The reader is at the fork point: send the files that changed after the reader's versions.
-    /// `fork_point` is always the reader's version.
-    Forward { fork_point: SeqNumberType },
-    /// The reader is past the fork point: its files with versions above the fork point must be
-    /// sent again.
-    Rewind { fork_point: SeqNumberType },
-    /// The reader and the source share no history: send everything.
-    Full,
-}
 
 impl ShardGenerations {
     /// A single new generation, starting at `version`.
@@ -200,73 +187,6 @@ impl ShardGenerations {
             .collect();
 
         Self(visible)
-    }
-
-    /// The fork point of a reader at `reader_version` and a source at `source_version`.
-    ///
-    /// Up to the fork point, both replicas have the same files. It's where the latest generation
-    /// they share ends: the earlier of its end on the reader and its end on the source. A
-    /// generation ends where the next one starts, or at the replica's version for the last one.
-    ///
-    /// `None` if the lists share no generation.
-    ///
-    /// Matching one generation is enough: an id is created at one recovery, and the list before
-    /// it is copied together with it. So it also works when old generations were dropped from one
-    /// of the lists.
-    #[must_use]
-    pub fn fork_point(
-        reader: &Self,
-        reader_version: SeqNumberType,
-        source: &Self,
-        source_version: SeqNumberType,
-    ) -> Option<SeqNumberType> {
-        let reader = reader.visible(reader_version);
-        let source = source.visible(source_version);
-
-        // The product of the list lengths. The source's own list is capped by `MAX_GENERATIONS`
-        // (16), so it's linear in the reader's list, which comes from a request and isn't capped.
-        // If the source's cap is raised or dropped, look up its ids in a map instead.
-        let (reader_index, source_index) =
-            reader
-                .0
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(reader_index, generation)| {
-                    let source_index = source.0.iter().position(|other| other == generation)?;
-                    Some((reader_index, source_index))
-                })?;
-
-        let reader_end = reader.end_of(reader_index, reader_version);
-        let source_end = source.end_of(source_index, source_version);
-
-        Some(reader_end.min(source_end))
-    }
-
-    /// How a reader at `reader_version` syncs from a source at `source_version`.
-    #[must_use]
-    pub fn sync_kind(
-        reader: &Self,
-        reader_version: SeqNumberType,
-        source: &Self,
-        source_version: SeqNumberType,
-    ) -> SyncKind {
-        match Self::fork_point(reader, reader_version, source, source_version) {
-            Some(fork_point) if reader_version <= fork_point => SyncKind::Forward { fork_point },
-            Some(fork_point) => SyncKind::Rewind { fork_point },
-            None => SyncKind::Full,
-        }
-    }
-
-    /// Where the generation at `index` ends, on a shard at `version`.
-    ///
-    /// Never past `version`. A [visible](Self::visible) list has no generation that starts at or
-    /// after it, so this only guards against a caller that skips `visible`.
-    fn end_of(&self, index: usize, version: SeqNumberType) -> SeqNumberType {
-        match self.0.get(index + 1) {
-            Some(next) => next.start.min(version),
-            None => version,
-        }
     }
 
     pub fn is_empty(&self) -> bool {
