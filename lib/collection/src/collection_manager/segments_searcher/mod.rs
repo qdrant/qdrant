@@ -23,20 +23,13 @@ mod shared_filter_tests;
 #[cfg(test)]
 mod tests;
 
-use segment::types::ScoredPoint;
-
 use crate::operations::types::CollectionResult;
 
 type BatchOffset = usize;
 type SegmentOffset = usize;
 
-// batch -> point for one segment
-type SegmentBatchSearchResult = Vec<Vec<ScoredPoint>>;
-// Segment -> batch -> point
-type BatchSearchResult = Vec<SegmentBatchSearchResult>;
-
-// Result of batch search in one segment
-type SegmentSearchExecutedResult = CollectionResult<segment_search::SegmentBatchResult>;
+// Results of a batch search in one segment, one entry per request
+type SegmentSearchExecutedResult = CollectionResult<Vec<segment_search::SegmentResult>>;
 
 /// Simple implementation of segment manager
 ///  - rebuild segment for memory optimization purposes

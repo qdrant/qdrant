@@ -30,8 +30,9 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use tempfile::Builder;
 
 use super::SegmentsSearcher;
+use super::segment_search::{Sampling, SegmentResultKind, search_in_segment};
 use crate::collection_manager::fixtures::TEST_TIMEOUT;
-use crate::collection_manager::holders::segment_holder::SegmentHolder;
+use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::config::EffectiveRescoringStrategy;
 use crate::operations::types::CoreSearchRequest;
@@ -42,9 +43,20 @@ const SEGMENT_POINTS: u64 = 200;
 /// Segment with points `first_id..first_id + SEGMENT_POINTS`, binary quantized if
 /// `quantized`. Binary quantization rescores by default.
 fn segment(path: &Path, rng: &mut StdRng, first_id: u64, quantized: bool) -> Segment {
+    let random = || (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+    segment_of(path, first_id, quantized, random)
+}
+
+/// Same, with the vectors that `vector` returns.
+fn segment_of(
+    path: &Path,
+    first_id: u64,
+    quantized: bool,
+    mut vector: impl FnMut() -> Vec<f32>,
+) -> Segment {
     let mut segment = build_simple_segment(path, DIM, Distance::Dot).unwrap();
     for id in first_id..first_id + SEGMENT_POINTS {
-        let vector: Vec<f32> = (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let vector = vector();
         segment
             .upsert_point(id, id.into(), only_default_vector(&vector))
             .unwrap();
@@ -93,11 +105,14 @@ fn holder(path: &Path, quantized: u64, plain: u64) -> (LockedSegmentHolder, usiz
     (LockedSegmentHolder::new(holder), points)
 }
 
-fn request(seed: u64, limit: usize, params: SearchParams) -> CoreSearchRequest {
+fn query(seed: u64) -> Vec<f32> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let query: Vec<f32> = (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+    (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect()
+}
+
+fn request(seed: u64, limit: usize, params: SearchParams) -> CoreSearchRequest {
     CoreSearchRequest {
-        query: query.into(),
+        query: query(seed).into(),
         filter: None,
         params: Some(params),
         limit,
@@ -288,5 +303,107 @@ async fn by_shard_does_not_change_searches_without_rescoring() {
         )
         .await;
         assert_eq!(by_shard, by_segment);
+    }
+}
+
+/// A segment that holds every point of the shard rescores by itself, in its search: it returns
+/// final results. With points elsewhere in the shard, it returns candidates.
+#[test]
+fn by_shard_segment_holding_all_points_rescores_by_itself() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let segment = LockedSegment::new(segment(dir.path(), &mut rng, 0, true));
+    let limit = 10;
+    let searches = vec![request(0, limit, rescoring(Some(3.0)))];
+    let batch = Arc::new(CoreSearchRequestBatch { searches });
+
+    let search = |shard_points: u64, strategy| {
+        let mut query_context = QueryContext::default();
+        query_context.add_available_point_count(shard_points as usize);
+        let mut results = search_in_segment(
+            segment.clone(),
+            batch.clone(),
+            Sampling::Disabled,
+            strategy,
+            &query_context.get_segment_query_context(),
+            TEST_TIMEOUT,
+        )
+        .unwrap();
+        results.remove(0)
+    };
+
+    let by_segment = search(SEGMENT_POINTS, EffectiveRescoringStrategy::BySegment);
+    let whole_shard = search(SEGMENT_POINTS, EffectiveRescoringStrategy::ByShard);
+    assert_eq!(whole_shard.kind, SegmentResultKind::Scored);
+    assert_eq!(whole_shard.points.len(), limit);
+    assert_eq!(whole_shard.points, by_segment.points);
+    assert!(whole_shard.points.iter().all(|p| p.payload.is_some()));
+
+    let part_of_shard = search(2 * SEGMENT_POINTS, EffectiveRescoringStrategy::ByShard);
+    assert_eq!(part_of_shard.kind, SegmentResultKind::Candidates);
+    assert_eq!(part_of_shard.points.len(), 3 * limit);
+    assert!(part_of_shard.points.iter().all(|p| p.payload.is_none()));
+}
+
+/// 4 binary-quantized segments, then a plain one. The points of one segment, the first one or
+/// the plain one, are near `query`, and the others opposite to it: that segment holds the top,
+/// by quantized score too.
+fn holder_with_top_in_one_segment(
+    path: &Path,
+    query: &[f32],
+    top_is_quantized: bool,
+) -> LockedSegmentHolder {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut holder = SegmentHolder::default();
+    for i in 0..5 {
+        let quantized = i < 4;
+        let holds_top = if top_is_quantized { i == 0 } else { !quantized };
+        let sign = if holds_top { 1.0 } else { -1.0 };
+        let vector = || {
+            let coordinates = query.iter();
+            coordinates
+                .map(|x| sign * x + rng.random_range(-0.5..0.5))
+                .collect()
+        };
+        holder.add_new(segment_of(path, i * SEGMENT_POINTS, quantized, vector));
+    }
+    LockedSegmentHolder::new(holder)
+}
+
+/// One segment holds every point of the top, so its sampled share misses most of them: it is
+/// searched again without sampling, for candidates if it is quantized, and for final results
+/// if it is not. Then the shard returns the exact top.
+#[tokio::test]
+async fn by_shard_searches_again_a_segment_that_sampling_cut_short() {
+    for top_is_quantized in [true, false] {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let holder = holder_with_top_in_one_segment(dir.path(), &query(0), top_is_quantized);
+        let points = 5 * SEGMENT_POINTS as usize;
+
+        // `hnsw_ef` makes a search of these segments, which have no graph, sampled.
+        // Every point of the top segment is a candidate, once it is searched without sampling.
+        let limit = 20;
+        let sampled = SearchParams {
+            hnsw_ef: Some(1),
+            ..rescoring(Some(SEGMENT_POINTS as f64 / limit as f64))
+        };
+        let searches = vec![request(0, limit, sampled), request(0, limit, exact())];
+        let (result, _) = search(
+            &holder,
+            points,
+            searches,
+            EffectiveRescoringStrategy::ByShard,
+        )
+        .await;
+        let [by_shard, exact] = <[_; 2]>::try_from(result).unwrap();
+
+        assert_eq!(by_shard.len(), limit);
+        assert_eq!(ids(&by_shard), ids(&exact), "{top_is_quantized}");
+        for (rescored, exact) in by_shard.iter().zip(&exact) {
+            assert_eq!(rescored.score, exact.score);
+            assert_eq!(rescored.payload, exact.payload);
+        }
     }
 }

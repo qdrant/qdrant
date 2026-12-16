@@ -94,8 +94,8 @@ fn id_scores(points: &[ScoredPoint]) -> Vec<(PointIdType, f32)> {
     points.iter().map(|point| (point.id, point.score)).collect()
 }
 
-/// `rescore_at` scores quantized search results with the original vectors, best first, and
-/// reads their payload. A point deleted or rewritten since the search is left out.
+/// `rescore_at` scores quantized search results with the original vectors, returns the best
+/// `top`, best first, and reads their payload. A point deleted or rewritten since the search is left out.
 #[test]
 fn test_rescore_at_scores_located_points_with_original_vectors() {
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
@@ -129,6 +129,7 @@ fn test_rescore_at_scores_located_points_with_original_vectors() {
             DEFAULT_VECTOR_NAME,
             &query,
             &located(&candidates),
+            POINTS as usize,
             &WithPayload::from(true),
             &WithVector::Bool(false),
             &query_context.get_segment_query_context(),
@@ -137,6 +138,21 @@ fn test_rescore_at_scores_located_points_with_original_vectors() {
     assert_eq!(id_scores(&rescored), id_scores(&original));
     assert!(rescored.iter().all(|point| point.payload.is_some()));
     assert!(rescored.iter().all(|point| point.location.is_some()));
+
+    // Only the best `top` are returned
+    let top = 5;
+    let rescored = segment
+        .rescore_at(
+            DEFAULT_VECTOR_NAME,
+            &query,
+            &located(&candidates),
+            top,
+            &WithPayload::from(true),
+            &WithVector::Bool(false),
+            &query_context.get_segment_query_context(),
+        )
+        .unwrap();
+    assert_eq!(id_scores(&rescored), id_scores(&original[..top]));
 
     let deleted = original[0].id;
     let rewritten = original[1].id;
@@ -149,6 +165,7 @@ fn test_rescore_at_scores_located_points_with_original_vectors() {
             DEFAULT_VECTOR_NAME,
             &query,
             &located(&candidates),
+            POINTS as usize,
             &WithPayload::from(false),
             &WithVector::Bool(false),
             &query_context.get_segment_query_context(),

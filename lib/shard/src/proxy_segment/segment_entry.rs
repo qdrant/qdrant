@@ -129,6 +129,16 @@ impl ProxySegment {
             deferred_internal_id: wrapped_info.deferred_internal_id,
         }
     }
+
+    /// The `points` not marked for deletion in this proxy.
+    fn without_deleted_here(&self, points: &[PointAtOffset]) -> Vec<PointAtOffset> {
+        let deleted_points = self.pending_changes.deleted_points();
+        points
+            .iter()
+            .filter(|point| !deleted_points.contains_key(&point.id))
+            .copied()
+            .collect()
+    }
 }
 
 impl ReadSegmentEntry for ProxySegment {
@@ -500,16 +510,7 @@ impl ReadSegmentEntry for ProxySegment {
             .pending_changes
             .vector_name_changes()
             .redact_with_vector(with_vector, &self.wrapped_config);
-        let points: Vec<_> = points
-            .iter()
-            .filter(|point| {
-                !self
-                    .pending_changes
-                    .deleted_points()
-                    .contains_key(&point.id)
-            })
-            .copied()
-            .collect();
+        let points = self.without_deleted_here(points);
         self.wrapped_segment.get().read().retrieve_at(
             &points,
             with_payload,
@@ -525,6 +526,7 @@ impl ReadSegmentEntry for ProxySegment {
         vector_name: &VectorName,
         query_vector: &QueryVector,
         points: &[PointAtOffset],
+        top: usize,
         with_payload: &WithPayload,
         with_vector: &WithVector,
         query_context: &SegmentQueryContext,
@@ -542,20 +544,12 @@ impl ReadSegmentEntry for ProxySegment {
             .pending_changes
             .vector_name_changes()
             .redact_with_vector(with_vector, &self.wrapped_config);
-        let points: Vec<_> = points
-            .iter()
-            .filter(|point| {
-                !self
-                    .pending_changes
-                    .deleted_points()
-                    .contains_key(&point.id)
-            })
-            .copied()
-            .collect();
+        let points = self.without_deleted_here(points);
         self.wrapped_segment.get().read().rescore_at(
             vector_name,
             query_vector,
             &points,
+            top,
             with_payload,
             with_vector.as_ref(),
             query_context,
