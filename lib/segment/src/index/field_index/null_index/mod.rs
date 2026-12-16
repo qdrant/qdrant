@@ -11,7 +11,9 @@ pub use mutable_null_index::MutableNullIndex;
 pub use read_only_null_index::ReadOnlyNullIndex;
 pub use read_ops::{NullConditionChecker, NullIndexRead};
 use serde_json::Value;
-pub use values_counts::{LazyValuesCounts, ValuesCounts};
+pub use values_counts::{
+    LazyValuesCounts, ValuesCountMatcher, ValuesCounts, ValuesCountsBuilder, payload_count,
+};
 
 use super::{PayloadFieldIndex, PayloadFieldIndexRead};
 use crate::common::flags::roaring_flags::RoaringFlags;

@@ -6,7 +6,7 @@ use common::universal_io::MmapFs;
 
 use super::super::mutable_null_index::MutableNullIndex;
 use super::super::read_ops::NullIndexRead;
-use super::super::{LazyValuesCounts, ValuesCounts};
+use super::super::{LazyValuesCounts, ValuesCountsBuilder, payload_count};
 use super::ImmutableNullIndex;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::{FieldIndexBuilderTrait, PayloadFieldIndex};
@@ -21,7 +21,7 @@ impl ImmutableNullIndex {
         })?;
         Ok(ImmutableNullIndexBuilder {
             inner,
-            values_counts: Some(ValuesCounts::default()),
+            values_counts: Some(ValuesCountsBuilder::new(total_point_count)),
         })
     }
 
@@ -90,7 +90,7 @@ impl PayloadFieldIndex for ImmutableNullIndex {
 pub struct ImmutableNullIndexBuilder {
     inner: MutableNullIndex,
     /// Counts of the points added so far, `None` if the index won't have them.
-    values_counts: Option<ValuesCounts>,
+    values_counts: Option<ValuesCountsBuilder>,
 }
 
 impl ImmutableNullIndexBuilder {
@@ -116,7 +116,7 @@ impl FieldIndexBuilderTrait for ImmutableNullIndexBuilder {
         payload: &[&serde_json::Value],
     ) -> OperationResult<bool> {
         if let Some(values_counts) = &mut self.values_counts {
-            match ValuesCounts::payload_count(payload) {
+            match payload_count(payload) {
                 Some(count) => values_counts.insert(id, count),
                 // Several values, from a key with `[]`, which a single count can't
                 // serve

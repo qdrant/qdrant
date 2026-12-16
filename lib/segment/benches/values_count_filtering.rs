@@ -150,6 +150,23 @@ fn filters() -> Vec<(&'static str, Filter)> {
                 must_not: None,
             },
         ),
+        // Most points have at most 5 tags: `t1` is the primary clause, and the
+        // count is checked per point
+        (
+            "match-and-lte-5",
+            Filter {
+                should: None,
+                min_should: None,
+                must: Some(vec![
+                    Condition::Field(FieldCondition::new_match(
+                        JsonPath::new(TAGS_KEY),
+                        Match::new_value(ValueVariants::String("t1".to_string())),
+                    )),
+                    values_count(None, None, None, Some(5)),
+                ]),
+                must_not: None,
+            },
+        ),
         (
             "empty",
             Filter::new_must(values_count(None, None, None, Some(0))),

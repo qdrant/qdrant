@@ -371,7 +371,7 @@ mod tests {
             gte: Some(2),
             lte: Some(2),
         };
-        assert_eq!(counts.matching_non_zero(&two).iter().collect_vec(), [0]);
+        assert_eq!(counts.matching_points(&two).collect_vec(), [0]);
 
         // No counts file: the index opens, and has no counts
         drop(index);
