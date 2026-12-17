@@ -96,11 +96,8 @@ impl Scoped<'_, EdgeShard> {
     ) -> OperationResult<bool> {
         let shard = self.shard;
         let existing: HashSet<SegmentId> = shard.segments.read().iter().map(|(id, _)| id).collect();
-        let optimized_any = shard.optimize_with(
-            budget,
-            Some(payload_schema.clone()),
-            self.scope.is_stopped(),
-        )?;
+        let optimized_any =
+            shard.optimize_with(budget, Some(payload_schema.clone()), self.scope)?;
 
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         shard.conform_segments(

@@ -119,7 +119,7 @@ impl CachedSlice {
 
         let num_blocks = self.len_bytes.div_ceil(BLOCK_SIZE);
         for block_idx in 0..num_blocks {
-            if crate::populate_stop::is_stopped() {
+            if crate::ambient::is_stopped() {
                 break;
             }
             let req = BlockRequest {

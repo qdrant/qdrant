@@ -118,9 +118,9 @@ pub trait Madviseable {
 
     /// Read the whole mapping into the page cache.
     ///
-    /// Works in steps of [`populate_stop::POPULATE_CHUNK_BYTES`] and returns early once the populate stop flag of
-    /// this thread is set, see [`populate_stop`]: a single populate of a mapping larger than the
-    /// memory can otherwise take minutes, and nothing could cancel it.
+    /// Works in steps of [`populate_stop::POPULATE_CHUNK_BYTES`] and returns early once the
+    /// operation running it is stopped, see [`populate_stop`]: a single populate of a mapping
+    /// larger than the memory can otherwise take minutes, and nothing could cancel it.
     fn populate(&self) {
         // Low-memory mode `no_populate` suppresses mmap prefault globally.
         // Pages will be faulted in on demand when queries touch them.

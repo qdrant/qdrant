@@ -862,22 +862,18 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
     };
 
     // SLOW PART: create single optimized segment and propagate all new changes to it
-    // Populating storages to warm the page cache is called deep inside the build, without a stop
-    // flag, and can take minutes on storages larger than the memory: make it stop with ours.
-    let build_result = common::populate_stop::with_stop_flag(stopped, || {
-        optimize_segment_propagate_changes(
-            factory,
-            input_segments,
-            output_segment_uuid,
-            deferred_internal_id,
-            &locked_proxies,
-            permit,
-            resource_budget,
-            stopped,
-            progress,
-            &paths.segments_path,
-        )
-    });
+    let build_result = optimize_segment_propagate_changes(
+        factory,
+        input_segments,
+        output_segment_uuid,
+        deferred_internal_id,
+        &locked_proxies,
+        permit,
+        resource_budget,
+        stopped,
+        progress,
+        &paths.segments_path,
+    );
 
     let (optimized_segment, applied_changes) = match build_result {
         Ok(result) => result,

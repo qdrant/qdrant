@@ -320,7 +320,7 @@ impl UniversalRead for MmapFile {
         if !self.on_ram_fs {
             self.mmap.lock().populate();
             // A populate cut short by its stop flag left the file partly cold
-            if crate::populate_stop::is_stopped() {
+            if crate::ambient::is_stopped() {
                 return Ok(());
             }
         }
@@ -834,6 +834,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn populate_after_open_is_tracked() {
+        let _scope = crate::ambient::test_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("populated.dat");
         fs_err::write(&path, vec![1u8; 64 * 1024]).unwrap();
