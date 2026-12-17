@@ -705,7 +705,7 @@ pub async fn run(
 
     let mut applied = 0usize;
     let mut i = 0usize;
-    // `total_optimized_points` lives on the local shard and resets to 0 on every
+    // The optimizer telemetry lives on the local shard and resets to 0 on every
     // close+reopen. Track whether we ever saw optimization during this run so a
     // restart on the last iteration doesn't send us back to `wait_for_optimizer`
     // with a zero counter even though the optimizer already ran earlier.
@@ -769,10 +769,8 @@ pub async fn run(
             // dumps captured stdout on failure/timeout — these breadcrumbs are how a hung restart
             // tells us which stage it never left.
             stage_breadcrumb(&bar, &format!("op:{i} Restart"));
-            let (pre_segments, pre_optimized) = verify::run_summary(&collection).await;
-            if pre_optimized > 0 {
-                optimizer_ran_during_run = true;
-            }
+            let (pre_segments, _) = verify::run_summary(&collection).await;
+            optimizer_ran_during_run |= verify::optimizer_ran(&collection).await;
             trace.restart(i, model.len(), pre_segments);
             // Verify the LIVE collection against the model *before* closing. This splits a
             // restart failure into its two possible causes: if this assert fires, the engine
@@ -943,9 +941,7 @@ pub async fn run(
     let live = verify::collect_model_from_collection(&collection).await;
     let (live_extra, live_missing) = verify::id_diff(&live, &model);
     let (mut segments, mut optimized) = verify::run_summary(&collection).await;
-    if optimized > 0 {
-        optimizer_ran_during_run = true;
-    }
+    optimizer_ran_during_run |= verify::optimizer_ran(&collection).await;
     trace.live_verify(
         applied,
         model.len(),
