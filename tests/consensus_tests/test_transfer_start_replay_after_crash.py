@@ -65,6 +65,8 @@ def test_transfer_start_into_manual_recovery_replays_after_crash(
         collection_name=COLLECTION, peer_api_uris=peer_uris
     )
     upsert_random_points(peer_uris[0], N_POINTS)
+    # Recovery picks ManualRecovery only once it knows every peer's version, else Partial
+    wait_for_all_peers_versions(peer_uris)
 
     # Kill the receiver during a snapshot recovery to leave its replica in ManualRecovery
     receiver_idx = 2
@@ -136,10 +138,12 @@ def test_transfer_start_into_manual_recovery_replays_after_crash(
     wait_for(lambda: crash_peer_transfers() == [(peer_ids[sender_idx], receiver_id)])
     assert _replica_state(crash_uri, receiver_id) == "Recovery"
 
+    # The paused sender shows no transfer until it registers it, so wait on the crash peer
+    wait_for_collection_shard_transfers_count(
+        crash_uri, COLLECTION, 0, wait_for_timeout=60
+    )
     for uri in peer_uris:
-        wait_for_collection_shard_transfers_count(
-            uri, COLLECTION, 0, wait_for_timeout=60
-        )
+        wait_for_collection_shard_transfers_count(uri, COLLECTION, 0)
         wait_for_all_replicas_active(uri, COLLECTION)
 
     local_shards = get_collection_cluster_info(receiver_uri, COLLECTION)["local_shards"]
