@@ -734,6 +734,7 @@ fn arb_update_collection(
                 sparse_vectors,
                 strict_mode_config,
                 metadata,
+                rescoring_strategy: None,
             };
             let operation = UpdateCollectionOperation::new(collection_name, update_collection)
                 .expect("valid operation");

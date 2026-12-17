@@ -1271,6 +1271,24 @@ pub enum QuantizationConfig {
 }
 
 impl QuantizationConfig {
+    /// Whether searches over these quantized vectors rescore with the original vectors when the
+    /// request does not say (`quantization.rescore` unset). Mirrors
+    /// `QuantizedVectors::default_rescoring` for the built storage.
+    pub fn rescores_by_default(&self) -> bool {
+        match self {
+            QuantizationConfig::Scalar(_) | QuantizationConfig::Product(_) => false,
+            QuantizationConfig::Binary(_) => true,
+            QuantizationConfig::Turbo(TurboQuantization { turbo }) => {
+                match turbo.bits.unwrap_or_default() {
+                    TurboQuantBitSize::Bits1
+                    | TurboQuantBitSize::Bits1_5
+                    | TurboQuantBitSize::Bits2 => true,
+                    TurboQuantBitSize::Bits4 | TurboQuantBitSize::Bits8 => false,
+                }
+            }
+        }
+    }
+
     /// If appendable_quantization feature is enabled and config supports appendable segments,
     /// returns the config for use in appendable segment; otherwise `None`.
     pub fn for_appendable_segment(opt: Option<&Self>) -> Option<Self> {

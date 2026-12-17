@@ -926,6 +926,7 @@ mod test {
             uuid: None,
             metadata: None,
             created_at: None,
+            rescoring_strategy: crate::config::RescoringStrategy::Auto,
         };
 
         let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
