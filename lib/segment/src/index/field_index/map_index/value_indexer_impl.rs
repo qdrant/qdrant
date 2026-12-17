@@ -157,7 +157,7 @@ fn value_retriever_str<'a, T: MapIndexRead<'a, str> + 'a>(index: &'a T) -> Varia
     Box::new(
         move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
             Ok(index
-                .get_values(point_id)
+                .get_values(point_id)?
                 .into_iter()
                 .flatten()
                 .filter_map(|v| serde_json::to_value(v).ok())
@@ -172,7 +172,7 @@ fn value_retriever_int<'a, T: MapIndexRead<'a, IntPayloadType> + 'a>(
     Box::new(
         move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
             Ok(index
-                .get_values(point_id)
+                .get_values(point_id)?
                 .into_iter()
                 .flatten()
                 .map(|v| Value::Number(Number::from(*v)))
@@ -187,7 +187,7 @@ fn value_retriever_uuid<'a, T: MapIndexRead<'a, UuidIntType> + 'a>(
     Box::new(
         move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
             Ok(index
-                .get_values(point_id)
+                .get_values(point_id)?
                 .into_iter()
                 .flatten()
                 .map(|value| Value::String(UuidPayloadType::from_u128(*value).to_string()))

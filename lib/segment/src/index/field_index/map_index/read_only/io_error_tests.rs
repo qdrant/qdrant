@@ -92,6 +92,7 @@ fn test_on_disk_map_index_propagates_read_errors() {
         key.clone(),
         Match::new_except(AnyVariants::Integers(IndexSet::from_iter([1]))),
     );
+    let retriever = index.value_retriever();
 
     let check_healthy = || {
         assert_eq!(filter_ids(&index, &match_value), vec![0, 3]);
@@ -105,6 +106,11 @@ fn test_on_disk_map_index_propagates_read_errors() {
         assert!(index.estimate_cardinality(&match_except).unwrap().is_some());
 
         assert_eq!(payload_block_count(&index, &key).unwrap(), 3);
+
+        assert_eq!(
+            retriever(0).unwrap(),
+            [Value::from(1), Value::from(2)].into()
+        );
     };
 
     check_healthy();
@@ -129,6 +135,8 @@ fn test_on_disk_map_index_propagates_read_errors() {
         "estimate MatchExcept",
     );
     assert_injected(payload_block_count(&index, &key), "payload blocks");
+    // `get_values`
+    assert_injected(retriever(0), "formula variable");
 
     // The failure was transient: nothing was cached as "absent".
     fail_reads.store(false, Ordering::Relaxed);

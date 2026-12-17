@@ -61,9 +61,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()>;
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a>;
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>>;
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize>;
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>>;
 
     fn get_indexed_points(&self) -> usize;
 
@@ -128,8 +131,8 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         }
     }
 
-    fn values_is_empty(&self, idx: PointOffsetType) -> bool {
-        self.values_count(idx).unwrap_or(0) == 0
+    fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.values_count(idx)?.unwrap_or(0) == 0)
     }
 
     /// Use each value's posting of point ids, invoking `f` once per value.
@@ -372,16 +375,21 @@ where
         }
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
-        let boxed: Box<dyn Iterator<Item = Cow<'a, N>> + 'a> = match self {
-            MapIndex::Mutable(index) => Box::new(index.get_values(idx)?),
-            MapIndex::Immutable(index) => Box::new(index.get_values(idx)?),
-            MapIndex::OnDisk(index) => Box::new(index.get_values(idx)?),
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
+        let values: Option<Box<dyn Iterator<Item = Cow<'a, N>> + 'a>> = match self {
+            MapIndex::Mutable(index) => index.get_values(idx)?.map(|values| Box::new(values) as _),
+            MapIndex::Immutable(index) => {
+                index.get_values(idx)?.map(|values| Box::new(values) as _)
+            }
+            MapIndex::OnDisk(index) => index.get_values(idx)?.map(|values| Box::new(values) as _),
         };
-        Some(boxed)
+        Ok(values)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             MapIndex::Mutable(index) => index.values_count(idx),
             MapIndex::Immutable(index) => index.values_count(idx),
@@ -545,28 +553,26 @@ where
         }
     }
 
-    /// `usize`-returning convenience wrapper around
-    /// [`MapIndexRead::values_count`] for callers outside this module who
-    /// don't have the (`pub(super)`) trait in scope.
-    pub fn values_count(&self, idx: PointOffsetType) -> usize {
-        <Self as MapIndexRead<'_, N>>::values_count(self, idx).unwrap_or(0)
+    /// Convenience wrapper around [`MapIndexRead::values_count`] for callers
+    /// outside this module who don't have the (`pub(super)`) trait in scope.
+    pub fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        Ok(<Self as MapIndexRead<'_, N>>::values_count(self, idx)?.unwrap_or(0))
     }
 
-    /// `bool`-returning convenience wrapper around
-    /// [`MapIndexRead::values_is_empty`]; see [`Self::values_count`] for why.
-    pub fn values_is_empty(&self, idx: PointOffsetType) -> bool {
+    /// Convenience wrapper around [`MapIndexRead::values_is_empty`]; see
+    /// [`Self::values_count`] for why.
+    pub fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
         <Self as MapIndexRead<'_, N>>::values_is_empty(self, idx)
     }
 
-    /// Convenience wrapper around [`MapIndexRead::get_values`] that boxes the
-    /// returned iterator into `dyn Iterator`. See [`Self::values_count`] for
-    /// why the wrapper exists.
+    /// Convenience wrapper around [`MapIndexRead::get_values`]; see
+    /// [`Self::values_count`] for why.
     pub fn get_values(
         &self,
         idx: PointOffsetType,
-    ) -> Option<Box<dyn Iterator<Item = Cow<'_, N>> + '_>> {
-        let iter = <Self as MapIndexRead<'_, N>>::get_values(self, idx)?;
-        Some(Box::new(iter))
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = Cow<'_, N>> + '_>>> {
+        let values = <Self as MapIndexRead<'_, N>>::get_values(self, idx)?;
+        Ok(values.map(|values| Box::new(values) as _))
     }
 
     /// Convenience wrapper around [`MapIndexRead::ram_usage_bytes`]; see
