@@ -147,11 +147,6 @@ impl<T: PrimitiveVectorElement> AppendableMmapMultiDenseVectorStorage<T> {
         let previous = self.offsets.get::<Random>(key as VectorOffsetType);
         let was_empty = previous.is_some_and(|offset| offset.count == 0);
         let is_empty = multi_vector.vectors_count() == 0;
-        match (was_empty, is_empty) {
-            (true, false) => self.empty_count -= 1,
-            (false, true) => self.empty_count += 1,
-            _ => {}
-        }
 
         let mut offset = previous.unwrap_or_default();
 
@@ -174,6 +169,15 @@ impl<T: PrimitiveVectorElement> AppendableMmapMultiDenseVectorStorage<T> {
             multi_vector.flattened_vectors,
             multi_vector.vectors_count(),
         )?;
+        // Counted only once the rows are written: a failed write leaves the
+        // offset as it was, and a retry must see the counter as it was too.
+        match (was_empty, is_empty) {
+            // Saturating: an empty slot whose deleted flag was lost in a crash
+            // (offsets are flushed first) is not counted at open
+            (true, false) => self.empty_count = self.empty_count.saturating_sub(1),
+            (false, true) => self.empty_count += 1,
+            (true, true) | (false, false) => {}
+        }
         self.offsets.set(key as VectorOffsetType, offset);
         self.set_deleted(key, false);
 
@@ -346,7 +350,7 @@ impl<T: PrimitiveVectorElement> MultiVectorStorage<T> for AppendableMmapMultiDen
 impl<T: PrimitiveVectorElement> VectorStorageRead for AppendableMmapMultiDenseVectorStorage<T> {
     fn size_of_available_vectors_in_bytes(&self) -> usize {
         // Rows are shared out among the points that own any: empty slots own none.
-        let points_with_rows = self.total_vector_count() - self.empty_count;
+        let points_with_rows = self.total_vector_count().saturating_sub(self.empty_count);
         if points_with_rows > 0 {
             let total_size = self.vectors.len() * self.vector_dim() * std::mem::size_of::<T>();
             (total_size as u128 * self.available_vector_count() as u128 / points_with_rows as u128)
@@ -1027,6 +1031,34 @@ mod tests {
                 .flattened_vectors,
             vector.flattened_vectors,
         );
+        assert_eq!(
+            storage.size_of_available_vectors_in_bytes(),
+            2 * row_bytes(DIM)
+        );
+    }
+
+    /// An empty slot whose deleted flag was lost (offsets are flushed before
+    /// the flags) is not counted at open. Giving it a vector must not take the
+    /// empty-slot counter below zero.
+    #[test]
+    fn uncounted_empty_slot_gets_a_vector() {
+        const DIM: usize = 4;
+        let dir = Builder::new().prefix("empty_slots").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        {
+            let mut storage = open_f32(dir.path(), DIM);
+            storage.insert_empty(0).unwrap();
+            // As if the crash came between flushing offsets and deleted flags
+            storage.set_deleted(0, false);
+            storage.flusher()().unwrap();
+        }
+
+        let mut storage = open_f32(dir.path(), DIM);
+        assert_eq!(storage.empty_count, 0);
+        let vector = multivec(2, 3.0, DIM);
+        storage.insert_vector(0, VectorRef::from(&vector)).unwrap();
+        assert_eq!(storage.empty_count, 0);
         assert_eq!(
             storage.size_of_available_vectors_in_bytes(),
             2 * row_bytes(DIM)

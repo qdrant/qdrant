@@ -202,12 +202,17 @@ impl AppendableMmapMultiTurboVectorStorage {
         let was_empty = self
             .get_offset::<Random>(key)
             .is_some_and(|previous| previous.count == 0);
-        match (was_empty, offset.count == 0) {
-            (true, false) => self.empty_count -= 1,
-            (false, true) => self.empty_count += 1,
-            _ => {}
-        }
+        let is_empty = offset.count == 0;
         self.offsets.insert(key as VectorOffsetType, &[offset])?;
+        // Counted only once the offset is written: a failed write leaves the
+        // offset as it was, and a retry must see the counter as it was too.
+        match (was_empty, is_empty) {
+            // Saturating: an empty slot whose deleted flag was lost in a crash
+            // (offsets are flushed first) is not counted at open
+            (true, false) => self.empty_count = self.empty_count.saturating_sub(1),
+            (false, true) => self.empty_count += 1,
+            (true, true) | (false, false) => {}
+        }
         Ok(())
     }
 
@@ -557,7 +562,7 @@ impl VectorStorageRead for AppendableMmapMultiTurboVectorStorage {
 
     fn size_of_available_vectors_in_bytes(&self) -> usize {
         // Records are shared out among the points that own any: empty slots own none.
-        let points_with_records = self.total_vector_count() - self.empty_count;
+        let points_with_records = self.total_vector_count().saturating_sub(self.empty_count);
         if points_with_records > 0 {
             let total_size = self.storage.vectors_count() * self.quantizer.quantized_size();
             (total_size as u128 * self.available_vector_count() as u128
@@ -2110,6 +2115,40 @@ mod tests {
         assert!(!storage.is_deleted_vector(1));
         assert_eq!(storage.get_multi_tq::<Random>(1).len(), 2 * record_size);
         assert_eq!(storage.empty_count, 1);
+        assert_eq!(
+            storage.size_of_available_vectors_in_bytes(),
+            2 * record_size
+        );
+    }
+
+    /// An empty slot whose deleted flag was lost (offsets are flushed before
+    /// the flags) is not counted at open. Giving it a vector must not take the
+    /// empty-slot counter below zero.
+    #[test]
+    fn uncounted_empty_slot_gets_a_vector() {
+        const DIM: usize = 64;
+        let dir = Builder::new()
+            .prefix("turbo_multi_empty_slots")
+            .tempdir()
+            .unwrap();
+        let _scope = ambient::test_guard();
+
+        {
+            let mut storage = open_dot(dir.path(), DIM);
+            storage.insert_empty(0).unwrap();
+            // As if the crash came between flushing offsets and deleted flags
+            storage.set_deleted(0, false);
+            storage.flusher()().unwrap();
+        }
+
+        let mut storage = open_dot(dir.path(), DIM);
+        let record_size = storage.quantized_vector_size();
+        assert_eq!(storage.empty_count, 0);
+        let multi = multi_of(DIM, 2, 7);
+        storage
+            .insert_vector(0, TypedMultiDenseVectorRef::from(&multi).into())
+            .unwrap();
+        assert_eq!(storage.empty_count, 0);
         assert_eq!(
             storage.size_of_available_vectors_in_bytes(),
             2 * record_size
