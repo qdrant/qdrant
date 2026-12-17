@@ -833,6 +833,24 @@ impl ClusterState {
 
         check_resharding_state(resharding, key, ReshardingStage::WriteHashRingCommitted)?;
 
+        // The new shard can't be activated anymore once resharding is finished
+        if key.direction == ReshardingDirection::Up {
+            let has_active_replica = state.shards.get(&key.shard_id).is_some_and(|shard| {
+                shard
+                    .replicas
+                    .values()
+                    .any(|replica_state| replica_state.is_active())
+            });
+
+            if !has_active_replica {
+                return Err(StorageError::bad_request(format!(
+                    "Can't finish resharding, because new shard {} has no active replica, \
+                     finish migrating points first",
+                    key.shard_id,
+                )));
+            }
+        }
+
         let mut actions = Actions::new();
 
         if key.direction == ReshardingDirection::Down {
@@ -1152,6 +1170,23 @@ impl ClusterState {
             return Err(StorageError::bad_request(format!(
                 "Shard {} is already involved in transfer {} -> {}",
                 transfer.shard_id, transfer.from, transfer.to,
+            )));
+        }
+
+        // Aborting resharding only aborts its related transfers, reject unrelated ones
+        if let Some(resharding) = &state.resharding
+            && transfer.method == Some(ShardTransferMethod::ReshardingStreamRecords)
+            && !transfer.is_related_to_resharding(&resharding.key())
+        {
+            let direction = match resharding.direction {
+                ReshardingDirection::Up => "into",
+                ReshardingDirection::Down => "out of",
+            };
+
+            return Err(StorageError::bad_request(format!(
+                "Resharding shard transfer can't be started, because it doesn't move points \
+                 {direction} resharding shard {}",
+                resharding.shard_id,
             )));
         }
 

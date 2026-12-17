@@ -16,7 +16,7 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
     """
 
     # Bootstrap resharding cluster
-    peer_uris, _ = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
+    peer_uris, peer_ids = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
 
     # Check that we can't (re)apply unexpected resharding state transitions
     try_requests(peer_uris[0], 400, [
@@ -48,6 +48,11 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
         lambda peer_uri: start_resharding(peer_uri, direction="down"),
         abort_resharding,
     ])
+
+    # Activate the new shard's replica before finishing
+    info = get_collection_cluster_info(peer_uris[0], COLLECTION_NAME)
+    target_peer_id, _ = find_replica(3, info, peer_uris, peer_ids)
+    activate_replica(peer_uris[0], target_peer_id, 3)
 
     # Finish resharding
     resp = finish_resharding(peer_uris[0])

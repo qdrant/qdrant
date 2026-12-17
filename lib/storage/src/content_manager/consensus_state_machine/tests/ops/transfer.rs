@@ -757,6 +757,63 @@ fn transfer_start_accepts_resharding_up_into_missing_replica() {
     );
 }
 
+/// Resharding of shard 2 in the given direction
+fn resharding_shard_two(direction: ReshardingDirection) -> ConsensusStateMachine {
+    let shard_count = match direction {
+        ReshardingDirection::Up => 2,
+        ReshardingDirection::Down => 3,
+    };
+    let mut state = auto_resharding_state(shard_count);
+    add_peer(&mut state, PEER_ID, None);
+
+    let mut machine = state_machine(state);
+    let start = ReshardingOperation::Start(resharding_key(direction, 2));
+    machine
+        .apply(&collection_meta_op(CollectionMetaOperations::Resharding(
+            COLLECTION.into(),
+            start,
+        )))
+        .expect("start resharding");
+    machine
+}
+
+fn resharding_transfer(shard_id: ShardId, to_shard_id: ShardId) -> ShardTransfer {
+    ShardTransfer {
+        shard_id,
+        to_shard_id: Some(to_shard_id),
+        from: PEER_ID,
+        to: PEER_ID,
+        sync: true,
+        method: Some(ShardTransferMethod::ReshardingStreamRecords),
+        filter: None,
+    }
+}
+
+#[test]
+fn transfer_start_rejects_resharding_of_other_shard() {
+    // Scaling up moves points into shard 2, scaling down moves them out of shard 2
+    for (direction, related) in [
+        (ReshardingDirection::Up, resharding_transfer(0, 2)),
+        (ReshardingDirection::Down, resharding_transfer(2, 1)),
+    ] {
+        let mut machine = resharding_shard_two(direction);
+        let state = machine.state().clone();
+
+        let outcome = machine.apply(&transfer_op(ShardTransferOperations::Start(
+            resharding_transfer(0, 1),
+        )));
+
+        assert!(
+            matches!(outcome, Err(StorageError::BadRequest { .. })),
+            "{direction:?}: got {outcome:?}",
+        );
+        assert_eq!(machine.state(), &state);
+
+        let outcome = machine.apply(&transfer_op(ShardTransferOperations::Start(related)));
+        assert!(outcome.is_ok(), "{direction:?}: got {outcome:?}");
+    }
+}
+
 #[test]
 fn transfer_recovery_to_partial() {
     let mut state = transfer_state();
