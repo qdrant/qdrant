@@ -55,7 +55,7 @@ fn check_reads<S: TurboMultiScoring>(storage: &S) {
 
 /// No point has the vector, so no records and no chunk were written. The
 /// storage must still read, and copy with `update_from` as the optimizer does:
-/// a missing vector gets one zero record and stays deleted.
+/// a missing vector stays an empty slot, deleted and without records.
 #[test]
 fn storage_without_vectors_reads_and_copies() {
     let _scope = ambient::test_guard();
@@ -91,7 +91,6 @@ fn storage_without_vectors_reads_and_copies() {
 
     let copy_dir = TempDir::with_prefix("multi_turbo_copy").unwrap();
     let mut copy = read_back(copy_dir.path());
-    let zero_record = vec![0; copy.quantized_vector_size()];
     let mut records = (0..COUNT).map(|key| {
         (
             storage.get_multi_tq::<Random>(key),
@@ -100,12 +99,6 @@ fn storage_without_vectors_reads_and_copies() {
     });
     let stopped = AtomicBool::new(false);
     assert_eq!(copy.update_from(&mut records, &stopped).unwrap(), 0..COUNT);
-    for key in 0..COUNT {
-        assert!(copy.is_deleted_vector(key), "slot {key}");
-        assert_eq!(
-            copy.get_multi_tq::<Random>(key).as_ref(),
-            zero_record,
-            "slot {key}"
-        );
-    }
+    check_reads(&copy);
+    assert_eq!(copy.size_of_available_vectors_in_bytes(), 0);
 }
