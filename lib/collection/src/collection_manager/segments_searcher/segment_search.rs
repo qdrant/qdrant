@@ -12,6 +12,7 @@ use shard::search::{
 use shard::search_shared_filter::share_group_filters;
 
 use super::search_plan::{Sampling, SegmentSearch, SegmentSearchInput, plan_segment_search};
+use super::shard_quantization::ShardQuantization;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -44,6 +45,7 @@ pub(super) struct SegmentResult {
 /// * `request` - Batch of search requests
 /// * `sampling` - Whether to use probabilistic sampling
 /// * `rescoring` - How a search that rescores is executed, see `search_plan`
+/// * `shard_quantization` - Quantization configs of all segments of the shard
 /// * `segment_query_context` - Additional context for the search
 ///
 /// Returns the results of each request of the batch.
@@ -52,6 +54,7 @@ pub(super) fn search_in_segment(
     request: Arc<CoreSearchRequestBatch>,
     sampling: Sampling,
     rescoring: RescoringStrategy,
+    shard_quantization: &ShardQuantization,
     segment_query_context: &SegmentQueryContext,
     timeout: Duration,
 ) -> CollectionResult<Vec<SegmentResult>> {
@@ -88,6 +91,7 @@ pub(super) fn search_in_segment(
             &params,
             sampling,
             rescoring,
+            shard_quantization,
             segment_query_context,
         )?);
     }
@@ -101,6 +105,7 @@ fn execute_batch_search(
     search_params: &BatchSearchParams,
     sampling: Sampling,
     rescoring: RescoringStrategy,
+    shard_quantization: &ShardQuantization,
     segment_query_context: &SegmentQueryContext,
 ) -> CollectionResult<Vec<SegmentResult>> {
     let search = plan_segment_search(&SegmentSearchInput {
@@ -108,6 +113,7 @@ fn execute_batch_search(
         sampling,
         request: search_params,
         segment_config: read_segment.config(),
+        shard_quantization,
         segment_points: read_segment.available_point_count_without_deferred(),
         total_points: segment_query_context.available_point_count(),
     });

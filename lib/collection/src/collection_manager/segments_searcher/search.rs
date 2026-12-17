@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::search_plan::{Sampling, candidate_limit};
 use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment};
+use super::shard_quantization::ShardQuantization;
 use super::shard_rescore::{RescoreJob, rescore_in_segment};
 use super::{BatchOffset, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
@@ -221,6 +222,8 @@ struct SearchContext<'a> {
     batch_request: &'a Arc<CoreSearchRequestBatch>,
     runtime_handle: &'a AdaptiveSearchHandle,
     query_context: &'a Arc<QueryContext>,
+    /// Quantization configs of the segments, see `shard_quantization`
+    shard_quantization: &'a Arc<ShardQuantization>,
     start: Instant,
     timeout: Duration,
 }
@@ -240,6 +243,7 @@ impl SearchContext<'_> {
     ) -> AbortOnDropHandle<SegmentSearchExecutedResult> {
         let segment = self.segments[segment_id].clone();
         let query_context = self.query_context.clone();
+        let shard_quantization = self.shard_quantization.clone();
         let timeout = self.remaining_timeout();
         let cpu_utilization = self.query_context.handoff().cpu_utilization();
         let handle = self.runtime_handle.spawn_blocking(move || {
@@ -250,6 +254,7 @@ impl SearchContext<'_> {
                     searches,
                     sampling,
                     rescoring,
+                    &shard_quantization,
                     &segment_query_context,
                     timeout,
                 )
@@ -391,11 +396,21 @@ impl SegmentsSearcher {
                 .collect()
         };
 
+        // Only searches that may return candidates compare quantized scores across segments
+        let shard_quantization = match rescoring_strategy {
+            RescoringStrategy::BySegment => ShardQuantization::default(),
+            RescoringStrategy::Auto | RescoringStrategy::ByShard => {
+                ShardQuantization::of_segments(&locked_segments, timeout)?
+            }
+        };
+        let shard_quantization = Arc::new(shard_quantization);
+
         let context = SearchContext {
             segments: &locked_segments,
             batch_request: &batch_request,
             runtime_handle,
             query_context: &query_context_arc,
+            shard_quantization: &shard_quantization,
             start,
             timeout,
         };
