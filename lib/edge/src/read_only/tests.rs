@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::ambient;
 use common::flags::{FeatureFlags, init_feature_flags};
 use common::universal_io::{MmapFile, MmapFs};
-use segment::types::ExtendedPointId;
+use segment::types::{ExtendedPointId, SeqNumberType};
 use shard::files::{SEGMENTS_PATH, segment_manifest_path};
 use shard::operations::CollectionUpdateOperations::PointOperation;
 use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
@@ -22,7 +22,7 @@ use crate::PointOperations::{DeletePoints, UpsertPoints};
 use crate::edge_shard::scan_segment_dirs;
 use crate::{
     CountRequest, Distance, EdgeConfig, EdgeScope, EdgeShard, EdgeShardRead, EdgeVectorParams,
-    ListedSegment, LiveReloadOutcome, LoadProfile, LocalSegmentEnumerator,
+    ListedSegment, LiveReloadOptions, LiveReloadOutcome, LoadProfile, LocalSegmentEnumerator,
     ManifestSegmentEnumerator, OperationResult, PointStructPersisted, ReadOnlyEdgeShard,
     ReadOnlyOpenOptions, RetrieveRequestBuilder, ScrollRequestBuilder, SegmentEnumerator,
     VectorInternal, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
@@ -112,6 +112,16 @@ pub(crate) fn exact_count(follower: &ReadOnlyEdgeShard<MmapFile>) -> usize {
     follower.count(CountRequest::new()).unwrap()
 }
 
+/// Live-reload `follower`, raising its delete-gating waterline to `waterline`.
+pub(crate) fn live_reload_up_to(follower: &ReadOnlyEdgeShard<MmapFile>, waterline: SeqNumberType) {
+    follower
+        .live_reload(LiveReloadOptions {
+            waterline: Some(waterline),
+            upgrade_load_profile: None,
+        })
+        .unwrap();
+}
+
 fn leader_exact_count(leader: &EdgeShard) -> usize {
     leader.count(CountRequest::new()).unwrap()
 }
@@ -176,7 +186,7 @@ fn follower_sees_flushed_data() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
 
     assert_eq!(exact_count(&follower), 100);
     assert_eq!(exact_count(&follower), leader_exact_count(&leader));
@@ -226,7 +236,7 @@ fn follower_with_load_profile_serves_reads() {
     // Segments discovered by a live_reload load under the same profile.
     upsert(&leader, 101..=150);
     leader.flush().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 150);
 }
 
@@ -263,7 +273,12 @@ fn follower_upgrades_its_load_profile() {
     upgraded.merge(search.clone());
 
     assert_eq!(
-        follower.upgrade_load_profile(search.clone()).unwrap(),
+        follower
+            .live_reload(LiveReloadOptions {
+                waterline: None,
+                upgrade_load_profile: Some(search.clone()),
+            })
+            .unwrap(),
         LiveReloadOutcome::Complete,
     );
     assert_eq!(follower.load_profile.lock().as_ref(), Some(&upgraded));
@@ -272,7 +287,12 @@ fn follower_upgrades_its_load_profile() {
 
     upsert(&leader, 101..=150);
     leader.flush().unwrap();
-    follower.upgrade_load_profile(search).unwrap();
+    follower
+        .live_reload(LiveReloadOptions {
+            waterline: None,
+            upgrade_load_profile: Some(search),
+        })
+        .unwrap();
     assert_eq!(follower.load_profile.lock().as_ref(), Some(&upgraded));
     assert_eq!(exact_count(&follower), 150);
     assert_follower_vectors(&follower, &[1, 125, 150]);
@@ -290,13 +310,13 @@ fn live_reload_picks_up_incremental_writes() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 50);
 
     // Second batch: appended in place to the same (appendable) segment.
     upsert(&leader, 51..=100);
     leader.flush().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
 
     assert_eq!(exact_count(&follower), 100);
     assert_eq!(exact_count(&follower), leader_exact_count(&leader));
@@ -315,12 +335,12 @@ fn follower_reflects_deletes() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 100);
 
     delete(&leader, 1..=40);
     leader.flush().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
 
     assert_eq!(exact_count(&follower), 60);
     assert_eq!(exact_count(&follower), leader_exact_count(&leader));
@@ -352,14 +372,14 @@ fn follower_tracks_optimization_swap() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 700);
 
     // Vacuum rebuilds the segment under a new UUID and removes the old one.
     let optimized = leader.optimize().unwrap();
     assert!(optimized, "expected a vacuum optimization to run");
     leader.flush().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
 
     // Follower drops the old UUID, opens the new one, and serves the same data.
     assert_eq!(exact_count(&follower), 700);
@@ -379,12 +399,12 @@ fn live_reload_on_unchanged_dir_is_noop() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     let before = exact_count(&follower);
 
     // Repeated live_reloads without leader changes must be stable.
-    follower.live_reload().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), before);
     assert_eq!(before, 10);
 }
@@ -470,7 +490,7 @@ fn provided_config_overrides_tunables_at_open() {
     // (segments never carry `max_search_threads`), the segment-derived values remain.
     upsert(&leader, 11..=15);
     leader.flush().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
 
     let config = follower.config_snapshot();
     assert!(config.vectors.contains_key(VECTOR_NAME));
@@ -542,7 +562,7 @@ fn follower_uses_injected_enumerator() {
     assert_eq!(follower.segments_count(), all_segments.len() - 1);
 
     // A live_reload still goes through the same enumerator, so the hidden segment stays hidden.
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(follower.segments_count(), all_segments.len() - 1);
 }
 
@@ -617,7 +637,7 @@ fn leader_writes_manifest_and_follower_loads_it() {
 
     // The follower discovers and serves the data through the manifest.
     let follower = ReadOnlyEdgeShard::<MmapFile>::open_mmap(dir.path(), &EdgeScope::new()).unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 100);
 }
 
@@ -704,7 +724,11 @@ fn live_reload_rejects_a_cancelled_flag_and_keeps_serving() {
 
     let stopped = Arc::new(AtomicBool::new(true));
     let scope = EdgeScope::new().with_cancellation(stopped.clone());
-    assert_cancelled(follower.with(&scope).live_reload());
+    assert_cancelled(
+        follower
+            .with(&scope)
+            .live_reload(LiveReloadOptions::default()),
+    );
     assert!(stopped.load(Ordering::Relaxed));
     // Nothing was picked up, and the previous state is still served.
     assert_eq!(exact_count(&follower), 10);
@@ -712,7 +736,10 @@ fn live_reload_rejects_a_cancelled_flag_and_keeps_serving() {
     // A cancellation is scoped to its flag, not stored on the shard.
     let stopped = Arc::new(AtomicBool::new(false));
     let scope = EdgeScope::new().with_cancellation(stopped.clone());
-    follower.with(&scope).live_reload().unwrap();
+    follower
+        .with(&scope)
+        .live_reload(LiveReloadOptions::default())
+        .unwrap();
     assert!(!stopped.load(Ordering::Relaxed));
     assert_eq!(exact_count(&follower), 20);
     assert_eq!(scrolled_ids(&follower).len(), 20);
@@ -747,7 +774,11 @@ fn cancellation_after_discovery_leaves_the_shard_untouched() {
     upsert(&leader, 11..=30);
     leader.flush().unwrap();
     armed.store(true, Ordering::Relaxed);
-    assert_cancelled(follower.with(&scope).live_reload());
+    assert_cancelled(
+        follower
+            .with(&scope)
+            .live_reload(LiveReloadOptions::default()),
+    );
     assert!(stopped.load(Ordering::Relaxed));
 
     // The discovered segments were neither loaded nor swapped in.
@@ -756,7 +787,7 @@ fn cancellation_after_discovery_leaves_the_shard_untouched() {
 
     // The plain live_reload is unaffected by the earlier cancellation.
     armed.store(false, Ordering::Relaxed);
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 30);
 }
 
@@ -802,7 +833,7 @@ fn failed_reload_reopens_segment() {
 
     upsert(&leader, 21..=30);
     leader.flush().unwrap();
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 30);
     assert_follower_vectors(&follower, &[30]);
 }
@@ -867,12 +898,12 @@ fn live_reload_follows_create_and_drop_of_a_loaded_index() {
             .update(PointOperation(UpsertPoints(PointsList(tagged_points(ids)))))
             .unwrap();
         leader.flush().unwrap();
-        follower.live_reload().unwrap();
+        follower.live_reload(LiveReloadOptions::default()).unwrap();
         assert_eq!(exact_count(&follower), 30 + round as usize * 10);
 
         leader.update(tag_index_operation(true)).unwrap();
         leader.flush().unwrap();
-        follower.live_reload().unwrap();
+        follower.live_reload(LiveReloadOptions::default()).unwrap();
     }
     assert_follower_vectors(&follower, &[1, 25, 50]);
 }
@@ -928,7 +959,7 @@ fn live_reload_follows_an_index_recreated_with_the_same_schema() {
     leader.update(tag_index_operation(true)).unwrap();
     leader.flush().unwrap();
 
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), 40);
     assert_eq!(tag_facet_total(&follower), 30);
 }
