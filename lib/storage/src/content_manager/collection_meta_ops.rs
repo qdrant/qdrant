@@ -63,6 +63,13 @@ pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Versio
 pub(crate) static REGISTER_TRANSFER_LAST_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
 
+/// First version that resumes a replica removal whose shard was dropped by the scale-up abort it
+/// triggered, instead of rejecting the missing shard.
+///
+/// Older peers reject it, so consensus may only resume it once every peer runs this version.
+pub(crate) static RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
+
 // *Operation wrapper structure is only required for better OpenAPI generation
 
 /// Create alternative name for a collection.
