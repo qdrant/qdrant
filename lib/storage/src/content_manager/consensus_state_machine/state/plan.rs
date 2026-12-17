@@ -11,7 +11,7 @@ use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::resharding::{ReshardKey, ReshardState, ReshardingStage};
 use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::transfer::helpers::{
-    check_resharding_destination, check_resharding_transfer_target, check_transfer_conflicts,
+    check_resharding_destination, check_transfer_conflicts,
 };
 use collection::shards::transfer::{
     ShardTransfer, ShardTransferKey, ShardTransferMethod, ShardTransferRestart,
@@ -821,8 +821,24 @@ impl ClusterState {
 
         check_resharding_state(resharding, key, ReshardingStage::WriteHashRingCommitted)?;
 
-        if key.direction == ReshardingDirection::Up {
-            validate_finish_resharding_up(state, key.shard_id)?;
+        // The new shard can't be activated anymore once resharding is finished
+        if key.direction == ReshardingDirection::Up
+            && self.all_peers_at_version(&VALIDATE_RESHARDING_SHARD_FROM_VERSION)
+        {
+            let has_active_replica = state.shards.get(&key.shard_id).is_some_and(|shard| {
+                shard
+                    .replicas
+                    .values()
+                    .any(|replica_state| replica_state.is_active())
+            });
+
+            if !has_active_replica {
+                return Err(StorageError::bad_request(format!(
+                    "Can't finish resharding, because new shard {} has no active replica, \
+                     finish migrating points first",
+                    key.shard_id,
+                )));
+            }
         }
 
         let mut actions = Actions::new();
@@ -1124,6 +1140,24 @@ impl ClusterState {
             return Err(StorageError::bad_request(format!(
                 "Shard {} is already involved in transfer {} -> {}",
                 transfer.shard_id, transfer.from, transfer.to,
+            )));
+        }
+
+        // Aborting resharding only aborts its related transfers, reject unrelated ones
+        if let Some(resharding) = &state.resharding
+            && transfer.method == Some(ShardTransferMethod::ReshardingStreamRecords)
+            && !transfer.is_related_to_resharding(&resharding.key())
+            && self.all_peers_at_version(&VALIDATE_RESHARDING_SHARD_FROM_VERSION)
+        {
+            let direction = match resharding.direction {
+                ReshardingDirection::Up => "into",
+                ReshardingDirection::Down => "out of",
+            };
+
+            return Err(StorageError::bad_request(format!(
+                "Resharding shard transfer can't be started, because it doesn't move points \
+                 {direction} resharding shard {}",
+                resharding.shard_id,
             )));
         }
 
@@ -2075,43 +2109,6 @@ fn initial_replica_state_for_transfer(
     }
 }
 
-/// Check that scale-up does not finish while its new shard is not active yet
-fn validate_finish_resharding_up(
-    state: &collection::collection_state::State,
-    shard_id: ShardId,
-) -> StorageResult<()> {
-    let Some(shard) = state.shards.get(&shard_id) else {
-        return Err(StorageError::bad_request(format!(
-            "Cannot finish resharding up, because new shard {shard_id} does not exist",
-        )));
-    };
-
-    let has_active_replica = shard
-        .replicas
-        .values()
-        .any(|&state| state == ReplicaState::Active);
-
-    if !has_active_replica {
-        return Err(StorageError::bad_request(format!(
-            "Cannot finish resharding up, because new shard {shard_id} has no Active replica",
-        )));
-    }
-
-    let resharding_peer = shard
-        .replicas
-        .iter()
-        .find_map(|(&peer_id, state)| state.is_resharding().then_some(peer_id));
-
-    if let Some(peer_id) = resharding_peer {
-        return Err(StorageError::bad_request(format!(
-            "Cannot finish resharding up, because replica {peer_id} of new shard {shard_id} is \
-             still resharding",
-        )));
-    }
-
-    Ok(())
-}
-
 /// Check that resharding targets the shard the API selects.
 ///
 /// Scaling up targets the shard after the last one, across all shard keys.
@@ -2298,25 +2295,14 @@ fn validate_transfer(
         return Ok(());
     }
 
-    let resharding = state.resharding.as_ref().ok_or_else(|| {
-        StorageError::bad_request(
-            "Resharding shard transfer can't be started, because resharding is not in progress",
-        )
-    })?;
-
     check_resharding_destination(
         transfer.to,
         to_shard_id,
         destination_replicas.get(&transfer.to).copied(),
-        Some(resharding.direction),
-    )
-    .map_err(StorageError::bad_request)?;
-
-    check_resharding_transfer_target(
-        resharding.direction,
-        resharding.shard_id,
-        transfer,
-        to_shard_id,
+        state
+            .resharding
+            .as_ref()
+            .map(|resharding| resharding.direction),
     )
     .map_err(StorageError::bad_request)?;
 
