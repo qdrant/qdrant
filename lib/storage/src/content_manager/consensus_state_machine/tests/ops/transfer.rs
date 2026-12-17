@@ -44,11 +44,11 @@ fn transfer_start() {
     assert!(matches!(
         actions,
         [
-            Action::RegisterTransfer { .. },
             Action::SetReplicaState {
                 state: ReplicaState::Partial,
                 ..
             },
+            Action::RegisterTransfer { .. },
             Action::SpawnTransferDriver { .. },
         ]
     ));
@@ -108,7 +108,6 @@ fn transfer_start_receiver_initializes_local_shard() {
     assert!(matches!(
         actions.as_slice(),
         [
-            Action::RegisterTransfer { .. },
             Action::InitLocalShard {
                 mode: LocalShardInitMode::EnsureExists,
                 ..
@@ -117,6 +116,7 @@ fn transfer_start_receiver_initializes_local_shard() {
                 state: ReplicaState::Recovery,
                 ..
             },
+            Action::RegisterTransfer { .. },
         ]
     ));
 }
@@ -143,14 +143,15 @@ fn transfer_start_replay_rejects_completed() {
     assert_eq!(machine.state(), &state);
 }
 
-// Replay safety of a transfer start whose destination already is in a transfer state: 43 set ManualRecovery (as a
-// collection snapshot recovery does on its peer), then a stream-records start from 42 to 43; and 43 set Partial,
-// then a snapshot start. After a crash past `RegisterTransfer`, the replay finds the name registered and the
-// destination in a transfer state. It must not be rejected before the destination reaches the transfer's state.
+/// Replay of a start into a destination already in a transfer state, such as `ManualRecovery`
+/// after a failed collection snapshot recovery, must complete the start
 #[test]
 fn start_to_destination_in_transfer_state_is_replay_safe() {
     for (before, method) in [
-        (ReplicaState::ManualRecovery, ShardTransferMethod::StreamRecords),
+        (
+            ReplicaState::ManualRecovery,
+            ShardTransferMethod::StreamRecords,
+        ),
         (ReplicaState::Partial, ShardTransferMethod::Snapshot),
     ] {
         let mut setup = state_machine(transfer_state());
@@ -158,28 +159,28 @@ fn start_to_destination_in_transfer_state_is_replay_safe() {
             .apply(&set_replica_state_op(0, OTHER_PEER_ID, before, None))
             .expect("destination state");
         let state = setup.state().clone();
-        let operation = collection_meta_op(CollectionMetaOperations::TransferShard(
-            COLLECTION.into(),
-            ShardTransferOperations::Start(shard_transfer(PEER_ID, OTHER_PEER_ID, true, method)),
-        ));
+
+        let transfer = shard_transfer(PEER_ID, OTHER_PEER_ID, true, method);
+        let operation = transfer_op(ShardTransferOperations::Start(transfer));
+
         let mut uncrashed = state_machine(state.clone());
-        let Ok(Plan { actions, .. }) = uncrashed.apply(&operation) else {
-            continue;
-        };
-        let goal = uncrashed.state().clone();
+        let Plan { actions, .. } = uncrashed.apply(&operation).expect("start");
+        let goal = uncrashed.state();
+
         for crash_after in 0..=actions.len() {
             let mut crashed = state.clone();
             for action in &actions[..crash_after] {
                 crashed.apply_action(action);
             }
-            let reached_goal = crashed == goal;
-            let replay = state_machine(crashed).apply(&operation);
+
+            let reached_goal = &crashed == goal;
+            let mut replay = state_machine(crashed);
+            let outcome = replay.apply(&operation);
+
             assert!(
-                replay.is_ok() || reached_goal,
-                "{before:?}/{method:?}: replay after {crash_after} of {} actions rejected before \
-                 reaching the goal: {:?}",
+                (outcome.is_ok() && replay.state() == goal) || (outcome.is_err() && reached_goal),
+                "{before:?}/{method:?}: replay after {crash_after} of {} actions: {outcome:?}",
                 actions.len(),
-                replay.err(),
             );
         }
     }
@@ -219,15 +220,15 @@ fn transfer_start_applies_optimizer_override_to_default_method() {
     assert!(matches!(
         actions,
         [
+            Action::SetReplicaState {
+                state: ReplicaState::Recovery,
+                ..
+            },
             Action::RegisterTransfer {
                 transfer: ShardTransfer {
                     method: Some(ShardTransferMethod::Snapshot),
                     ..
                 },
-                ..
-            },
-            Action::SetReplicaState {
-                state: ReplicaState::Recovery,
                 ..
             },
             Action::SpawnTransferDriver { .. },
