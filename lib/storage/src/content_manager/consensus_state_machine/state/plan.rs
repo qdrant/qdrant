@@ -908,7 +908,7 @@ impl ClusterState {
         if key.direction == ReshardingDirection::Down {
             actions.extend(self.plan_restore_resharding_replicas(&collection, key, scope));
 
-            actions.push(Action::DeleteMigratedPoints {
+            actions.push(Action::MarkScaleDownReceivers {
                 collection: collection.clone(),
                 key: key.clone(),
             });
@@ -1116,6 +1116,13 @@ impl ClusterState {
         let state = self.collection(&collection).expect("collection exists");
         validate_transfer(transfer, &self.peer_address_by_id, state)?;
 
+        if self.is_transfer_start_applied(state, transfer) {
+            return Err(StorageError::bad_request(format!(
+                "Shard {} is already involved in transfer {} -> {}",
+                transfer.shard_id, transfer.from, transfer.to,
+            )));
+        }
+
         let method = self.resolve_transfer_method(context, state, transfer)?;
 
         let mut transfer = transfer.clone();
@@ -1127,11 +1134,6 @@ impl ClusterState {
         if context.peer_id == transfer.from {
             actions.push(Action::TestPauseShardTransferStart);
         }
-
-        actions.push(Action::RegisterTransfer {
-            collection: collection.clone(),
-            transfer: transfer.clone(),
-        });
 
         let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
 
@@ -1152,6 +1154,12 @@ impl ClusterState {
             state: initial_state,
         });
 
+        // Register last: replay treats a registered transfer as a completed start
+        actions.push(Action::RegisterTransfer {
+            collection: collection.clone(),
+            transfer: transfer.clone(),
+        });
+
         if context.peer_id == transfer.from {
             actions.push(Action::SpawnTransferDriver {
                 collection,
@@ -1160,6 +1168,44 @@ impl ClusterState {
         }
 
         Ok(actions)
+    }
+
+    /// Check if a transfer start operation is already applied in full
+    fn is_transfer_start_applied(
+        &self,
+        state: &collection::collection_state::State,
+        transfer: &ShardTransfer,
+    ) -> bool {
+        if transfer_by_key(state, transfer.key()).is_none() {
+            return false;
+        }
+
+        // When transfer start operation is applied it does two actions (that matter for this check):
+        // set destination replica state (e.g., to `Partial`) and register shard transfer.
+        //
+        // Since `REGISTER_TRANSFER_LAST_FROM_VERSION` it sets replica state first
+        // and registers transfer last.
+        //
+        // So if transfer is registered, operation is already applied completely.
+        if self.all_peers_at_version(&REGISTER_TRANSFER_LAST_FROM_VERSION) {
+            return true;
+        }
+
+        // Before `REGISTER_TRANSFER_LAST_FROM_VERSION` it registered transfer first
+        // and set replica state last.
+        //
+        // So if an older peer crashed in between these two steps, the transfer is registered,
+        // but replica state might not be set yet.
+        //
+        // We need to check if replica is in transfer-related state,
+        // and re-apply the operation if it's not.
+        let destination_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+
+        state
+            .shards
+            .get(&destination_shard_id)
+            .and_then(|shard| shard.replicas.get(&transfer.to))
+            .is_some_and(|&replica_state| replica_state.is_partial_or_recovery())
     }
 
     fn resolve_transfer_method(
@@ -1326,13 +1372,6 @@ impl ClusterState {
             collection: collection.clone(),
             key,
         }];
-
-        if context.peer_id == transfer.to && !transfer.is_resharding() {
-            actions.push(Action::ScaleDownCleanupAfterTransfer {
-                collection: collection.clone(),
-                transfer: transfer.clone(),
-            });
-        }
 
         let is_resharding = transfer.is_resharding();
         let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
@@ -1524,13 +1563,6 @@ impl ClusterState {
             collection: collection.clone(),
             key,
         }];
-
-        if context.peer_id == transfer.to && !transfer.is_resharding() {
-            actions.push(Action::ScaleDownCleanupAfterTransfer {
-                collection: collection.clone(),
-                transfer: transfer.clone(),
-            });
-        }
 
         let destination_shard = key.to_shard_id.unwrap_or(key.shard_id);
 
@@ -2161,19 +2193,6 @@ fn validate_transfer(
         .to_shard_id
         .and_then(|shard_id| state.shards.get(&shard_id))
         .map(|shard| &shard.replicas);
-
-    if transfer_by_key(state, transfer.key()).is_some() {
-        let destination_replicas = destination_replicas.unwrap_or(source_replicas);
-
-        if let Some(replica_state) = destination_replicas.get(&transfer.to)
-            && replica_state.is_partial_or_recovery()
-        {
-            return Err(StorageError::bad_request(format!(
-                "Shard {} is already involved in transfer {} -> {}",
-                transfer.shard_id, transfer.from, transfer.to,
-            )));
-        }
-    }
 
     let conflicting_transfer = check_transfer_conflicts(
         transfer,

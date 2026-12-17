@@ -13,6 +13,7 @@ use crate::common::telemetry_ops::requests_telemetry::{
 ///
 /// This array *must* be sorted.
 const REST_ENDPOINT_WHITELIST: &[&str] = &[
+    "/collections/{collection_name}/facet",
     "/collections/{collection_name}/index",
     "/collections/{collection_name}/index/{field_name}",
     "/collections/{collection_name}/points",
@@ -21,7 +22,6 @@ const REST_ENDPOINT_WHITELIST: &[&str] = &[
     "/collections/{collection_name}/points/delete",
     "/collections/{collection_name}/points/discover",
     "/collections/{collection_name}/points/discover/batch",
-    "/collections/{collection_name}/points/facet",
     "/collections/{collection_name}/points/payload",
     "/collections/{collection_name}/points/payload/clear",
     "/collections/{collection_name}/points/payload/delete",

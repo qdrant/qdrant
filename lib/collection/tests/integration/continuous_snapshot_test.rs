@@ -55,6 +55,7 @@ async fn test_continuous_snapshot() {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let snapshots_path = Builder::new().prefix("test_snapshots").tempdir().unwrap();

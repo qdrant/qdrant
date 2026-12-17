@@ -13,7 +13,7 @@ use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
 use segment::types::{SegmentConfig, SeqNumberType, SnapshotFormat};
 use shard::files::{APPLIED_SEQ_FILE, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
-use shard::generations::SnapshotGenerations;
+use shard::generations::{ShardGenerations, ShardHistory};
 use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
@@ -32,25 +32,37 @@ use crate::update_workers::applied_seq::AppliedSeqHandler;
 
 impl LocalShard {
     pub async fn snapshot_manifest(&self) -> CollectionResult<SnapshotManifest> {
+        let segments = self.segments.clone();
+        let generations = self.generations.clone();
         let task = {
             let _runtime = self.search_runtime.tokio_handle().enter();
 
-            let segments = self.segments.clone();
-            cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().segment_manifests())
+            cancel::blocking::spawn_cancel_on_drop(move |_| {
+                Self::build_snapshot_manifest(&segments.read(), &generations)
+            })
         };
 
-        let segments = task.await??;
-        // Judged against the manifest's own versions, so they describe exactly these files
-        let generations = self
-            .generations
-            .visible(snapshot_manifest::max_version(&segments));
+        Ok(task.await??)
+    }
+
+    /// Manifest of `segments`, with `generations` judged against the manifest's own versions, so
+    /// they describe exactly these files.
+    ///
+    /// A partial snapshot compares the reader's manifest against the generations of this
+    /// manifest, see [`SnapshotManifest::for_partial_snapshot`].
+    fn build_snapshot_manifest(
+        segments: &SegmentHolder,
+        generations: &ShardGenerations,
+    ) -> OperationResult<SnapshotManifest> {
+        let segments = segments.segment_manifests()?;
+        let generations = generations.visible(snapshot_manifest::max_version(&segments));
         Ok(SnapshotManifest::new(generations, segments))
     }
 
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {
         log::info!("Restoring shard snapshot {}", snapshot_path.display());
         SnapshotUtils::restore_unpacked_snapshot(snapshot_path)?;
-        SnapshotGenerations::restore(snapshot_path)?;
+        ShardHistory::restore(snapshot_path)?;
         Ok(())
     }
 
@@ -176,6 +188,24 @@ impl LocalShard {
                     })?;
                 }
 
+                // Compare the reader's manifest with this shard's files only as far as both share
+                // a history. This shard's history is read before its segments are snapshotted.
+                // Updates in between only raise its version, so the fork point here is never above
+                // the fork point of the snapshotted data: at worst, more files are sent.
+                let manifest = match manifest {
+                    Some(manifest) => {
+                        let source =
+                            ShardHistory::new(segments.read().max_segment_version(), &generations);
+                        let (sync_kind, manifest) = manifest.for_partial_snapshot(&source);
+                        log::debug!(
+                            "Partial snapshot of shard at version {}: {sync_kind:?}",
+                            source.version,
+                        );
+                        Some(manifest)
+                    }
+                    None => None,
+                };
+
                 let snapshot_version = snapshot_all_segments(
                     segments.clone(),
                     &segments_path,
@@ -192,22 +222,19 @@ impl LocalShard {
 
                 // The generations are judged against the snapshotted segments, so that the
                 // recovered shard's new generation starts where its data does
-                let snapshot_generations = SnapshotGenerations::new(snapshot_version, &generations);
+                let snapshot_history = ShardHistory::new(snapshot_version, &generations);
                 let snapshot_generations_json =
-                    serde_json::to_vec(&snapshot_generations).map_err(|err| {
+                    serde_json::to_vec(&snapshot_history).map_err(|err| {
                         CollectionError::service_error(format!(
                             "failed to serialize shard generations into JSON: {err}"
                         ))
                     })?;
-                tar.blocking_append_data(
-                    &snapshot_generations_json,
-                    SnapshotGenerations::file_name(),
-                )
-                .map_err(|err| {
-                    CollectionError::service_error(format!(
-                        "failed to archive shard generations: {err}"
-                    ))
-                })?;
+                tar.blocking_append_data(&snapshot_generations_json, ShardHistory::file_name())
+                    .map_err(|err| {
+                        CollectionError::service_error(format!(
+                            "failed to archive shard generations: {err}"
+                        ))
+                    })?;
 
                 // Staging delay: widen the window between snapshotting the segments and archiving
                 // the clocks for WAL-less snapshots. The WAL lock is not held yet, so concurrent

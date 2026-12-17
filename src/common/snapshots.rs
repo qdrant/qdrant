@@ -12,6 +12,7 @@ use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
 use collection::shards::shard_holder::shard_not_found_error;
 use collection::shards::transfer::RecoveryStage;
+use shard::generations::SyncKind;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::StorageError;
@@ -79,14 +80,29 @@ pub async fn stream_shard_snapshot(
     if let Some(old_manifest) = &manifest {
         let current_manifest = collection.get_partial_snapshot_manifest(shard_id).await?;
 
-        // If `old_manifest` is *exactly* the same, as `current_manifest`, return specialized error
-        // instead of creating partial snapshot.
+        // If the reader's manifest, prepared the same way as for the snapshot below, is *exactly*
+        // the same as `current_manifest`, return specialized error instead of creating partial
+        // snapshot.
         //
         // Snapshot manifest format is flexible, so it *might* be possible that manifests are *not*
         // exactly the same, but resulting partial snapshot will still be "empty", but:
         // - it should *not* happen in practice currently
         // - we intentionally use exact equality as the most "conservative" comparison, just in case
-        if old_manifest.same_segments(&current_manifest) {
+        let (sync_kind, filtered_manifest) = old_manifest
+            .clone()
+            .for_partial_snapshot(&current_manifest.history());
+
+        // Only a forward sync, or a reader with unknown history, can be up to date.
+        // On a rewind or a full sync, the reader has data this shard doesn't,
+        // either data above the fork point or the whole shard.
+        // The reader drops that data when it recovers a snapshot,
+        // so it needs one even if its filtered manifest matches this shard's.
+        let may_be_up_to_date = match sync_kind {
+            Some(SyncKind::Forward { fork_point: _ }) | None => true,
+            Some(SyncKind::Rewind { fork_point: _ } | SyncKind::Full) => false,
+        };
+
+        if may_be_up_to_date && filtered_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
     }

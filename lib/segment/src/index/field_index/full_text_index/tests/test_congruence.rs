@@ -131,7 +131,7 @@ fn reopen_index(
     // are responsible for the cumulative deletion mask.
     let mut deleted = BitVec::repeat(false, num_points);
     for point_id in 0..num_points as PointOffsetType {
-        if index.values_is_empty(point_id) {
+        if index.values_is_empty(point_id).unwrap() {
             deleted.set(point_id as usize, true);
         }
     }
@@ -311,12 +311,12 @@ fn test_congruence(
         assert_eq!(index_a.points_count(), index_b.points_count());
         for point_id in 0..POINT_COUNT as PointOffsetType {
             assert_eq!(
-                index_a.values_count(point_id),
-                index_b.values_count(point_id),
+                index_a.values_count(point_id).unwrap(),
+                index_b.values_count(point_id).unwrap(),
             );
             assert_eq!(
-                index_a.values_is_empty(point_id),
-                index_b.values_is_empty(point_id),
+                index_a.values_is_empty(point_id).unwrap(),
+                index_b.values_is_empty(point_id).unwrap(),
             );
         }
 
@@ -664,7 +664,7 @@ fn a_value_without_tokens_is_not_a_document(#[values(false, true)] phrase_matchi
 
     for (index, _temp_dir, index_type) in &built {
         assert!(
-            index.values_is_empty(1),
+            index.values_is_empty(1).unwrap(),
             "{index_type:?} indexed a token for a punctuation-only value",
         );
         assert_eq!(

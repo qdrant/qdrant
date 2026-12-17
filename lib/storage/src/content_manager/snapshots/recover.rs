@@ -12,7 +12,7 @@ use collection::shards::replica_set::replica_set_state::{
 };
 use collection::shards::shard::{PeerId, ShardId};
 use common::ambient::AmbientFutureExt;
-use common::save_on_disk::SaveOnDisk;
+use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
@@ -211,11 +211,17 @@ pub(super) async fn recover_from_snapshot_data(
 
     let payload_index_file = tmp_collection_dir.path().join(PAYLOAD_INDEX_CONFIG_FILE);
 
+    // Don't put the server-side temporary path into the API response
     let payload_schema: SaveOnDisk<PayloadIndexSchema> =
-        SaveOnDisk::load_or_init_default(&payload_index_file).map_err(|err| {
-            StorageError::service_error(format!(
-                "Failed to load payload index schema from {payload_index_file:?}: {err}"
-            ))
+        SaveOnDisk::load_or_init_default(&payload_index_file).map_err(|err| match err {
+            save_on_disk::Error::JsonError(err) => {
+                StorageError::bad_input(format!("Snapshot payload index schema is invalid: {err}"))
+            }
+            save_on_disk::Error::AtomicWrite(_)
+            | save_on_disk::Error::IoError(_)
+            | save_on_disk::Error::FromClosure(_) => {
+                StorageError::service_error("Failed to load snapshot payload index schema")
+            }
         })?;
 
     let schema = payload_schema.read().schema.clone();

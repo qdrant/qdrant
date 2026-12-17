@@ -402,9 +402,9 @@ impl SegmentHolder {
         // Remove existing segment, check precondition
         let mut removed = self.remove(&[segment_id]);
         if removed.is_empty() {
-            return Err(OperationError::service_error(
-                "cannot replace segment with ID {segment_id}, it does not exists",
-            ));
+            return Err(OperationError::service_error(format!(
+                "cannot replace segment with ID {segment_id}, it does not exist",
+            )));
         }
         debug_assert_eq!(removed.len(), 1);
 
@@ -1479,13 +1479,16 @@ impl SegmentHolder {
     /// - The segment is empty.
     /// - We are not removing the last appendable segment.
     ///
+    /// A removed segment leaves the segment manifest now, and its files are deleted after the next
+    /// flush, see [`Self::register_segment_drop`].
+    ///
     /// Returns `true` if the segment was removed, `false` otherwise.
-    pub fn remove_segment_if_not_needed(&mut self, segment_id: SegmentId) -> OperationResult<bool> {
+    pub fn remove_segment_if_not_needed(&mut self, segment_id: SegmentId) -> bool {
         let tmp_segment = {
             let mut segments = self.remove(&[segment_id]);
             if segments.is_empty() {
                 // Seems like segment is already removed, ignore
-                return Ok(false);
+                return false;
             }
             assert_eq!(segments.len(), 1, "expected exactly one segment");
             segments.pop().unwrap()
@@ -1501,11 +1504,25 @@ impl SegmentHolder {
                 tmp_segment.get().read().available_point_count(),
             );
             self.add_existing_locked(segment_id, tmp_segment);
-            Ok(false)
+            false
         } else {
             log::trace!("Dropping temporary segment with no changes");
-            tmp_segment.drop_data()?;
-            Ok(true)
+
+            // This runs while updates are blocked. Deleting the files waits for readers that
+            // still use the segment, so do it after the next flush, outside the holder lock.
+            let ack_pin = tmp_segment.get().read().persistent_version();
+            self.register_segment_drop(0, ack_pin, tmp_segment);
+
+            // A temp segment is listed in the segment manifest. Remove it there before its files
+            // are deleted, so a reader that reloads never finds a listed segment without files.
+            if let Err(err) = self.sync_segment_manifest(None) {
+                log::warn!(
+                    "Failed to update segment manifest after removing temporary segment \
+                     {segment_id}: {err}",
+                );
+            }
+
+            true
         }
     }
 

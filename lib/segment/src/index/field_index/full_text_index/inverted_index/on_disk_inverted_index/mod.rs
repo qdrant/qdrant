@@ -19,7 +19,7 @@ use posting_list::{CHUNK_LEN, PostingListView, PostingValue};
 use types::ZerocopyPostingValue;
 
 use self::create_postings::create_postings_file;
-use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, ON_DISK_BLOCK, score_top_k};
+use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, ON_DISK_BLOCK, score};
 use super::doc_len::decode_doc_len;
 use super::immutable_inverted_index::ImmutableInvertedIndex;
 use super::immutable_postings_enum::ImmutablePostings;
@@ -524,7 +524,7 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.values_is_empty(point_id)? {
             return Ok(false);
         }
 
@@ -559,7 +559,7 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.values_is_empty(point_id)? {
             return Ok(false);
         }
 
@@ -1221,7 +1221,7 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
         frequencies.with_terms(&token_ids, |frequencies| match &self.storage.postings {
             OnDiskPostingsEnum::Ids(postings) => {
                 postings.with_existing_postings(&token_ids, |views| {
-                    score_top_k::<_, ON_DISK_BLOCK>(
+                    score::<_, ON_DISK_BLOCK>(
                         query,
                         &mut cursors(&token_ids, views, frequencies),
                         doc_count,
@@ -1234,7 +1234,7 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
             }
             OnDiskPostingsEnum::WithPositions(postings) => {
                 postings.with_existing_postings(&token_ids, |views| {
-                    score_top_k::<_, ON_DISK_BLOCK>(
+                    score::<_, ON_DISK_BLOCK>(
                         query,
                         &mut cursors(&token_ids, views, frequencies),
                         doc_count,
@@ -1280,23 +1280,20 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
         }
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         if !self.storage.deleted_points.is_active(point_id) {
-            return true;
+            return Ok(true);
         }
-        // If the read fails or the point does not exist, treat as empty.
-        read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id)
-            .map(|count| count == 0)
-            .unwrap_or(true)
+        let count = read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id)?;
+        Ok(count.is_none_or(|count| count == 0))
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         if !self.storage.deleted_points.is_active(point_id) {
-            return 0;
+            return Ok(0);
         }
-
-        // If the read fails or the point does not exist, treat as 0.
-        read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id).unwrap_or(0)
+        let count = read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id)?;
+        Ok(count.unwrap_or(0))
     }
 
     fn points_count(&self) -> usize {
@@ -1374,13 +1371,15 @@ fn unwrap_token(token_ids: &[TokenId]) -> TokenId {
 }
 
 /// Read a single `usize` count for `point_id` from the storage-backed
-/// `point_to_tokens_count`. Returns `None` if the read fails or the offset is
-/// out of range — callers treat that as "point has no values".
+/// `point_to_tokens_count`. Returns `None` if the offset overflows; callers
+/// treat that as "point has no values". A failed read is an error.
 fn read_point_to_tokens_count<S: UniversalRead>(
     storage: &TypedStorage<S, usize>,
     point_id: PointOffsetType,
-) -> Option<usize> {
-    let byte_offset = u64::from(point_id).checked_mul(size_of::<usize>() as u64)?;
-    let cow = storage.read(ReadRange::one(byte_offset), Random).ok()?;
-    cow.first().copied()
+) -> OperationResult<Option<usize>> {
+    let Some(byte_offset) = u64::from(point_id).checked_mul(size_of::<usize>() as u64) else {
+        return Ok(None);
+    };
+    let cow = storage.read(ReadRange::one(byte_offset), Random)?;
+    Ok(cow.first().copied())
 }

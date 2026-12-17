@@ -8,6 +8,8 @@ mod query_context;
 mod rescore;
 /// Point reads: [`SegmentsSearcher::retrieve`], [`SegmentsSearcher::read_filtered`]
 mod retrieve;
+/// Per-segment share of the limit and of the rescoring candidates, when a sampled search rescores
+mod sampled_rescore;
 /// Probabilistic per-segment limit
 mod sampling;
 /// Batch search across segments and merging of their results: [`SegmentsSearcher::search`]

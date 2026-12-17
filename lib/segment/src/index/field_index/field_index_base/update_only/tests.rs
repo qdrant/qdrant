@@ -152,6 +152,7 @@ fn keyword_index_round_trip() {
     let values = |slot| {
         index
             .get_values(slot)
+            .unwrap()
             .map(|values| values.map(String::from).collect::<Vec<_>>())
     };
     assert_eq!(values(0), Some(vec!["alpha".to_string()]));
@@ -179,6 +180,7 @@ fn uuid_map_index_round_trip() {
     assert_eq!(
         index
             .get_values(0)
+            .unwrap()
             .map(|values| values.map(|value| *value).collect::<Vec<_>>()),
         Some(vec![uuid.as_u128()]),
     );
@@ -196,7 +198,7 @@ fn geo_index_round_trip() {
 
     let index = MutableGeoIndex::open(storage, false).unwrap().unwrap();
 
-    let stored = index.get_values(0).unwrap().collect::<Vec<_>>();
+    let stored = index.get_values(0).unwrap().unwrap().collect::<Vec<_>>();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].lon, 13.4);
     assert_eq!(stored[0].lat, 52.5);

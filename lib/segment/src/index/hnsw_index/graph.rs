@@ -9,7 +9,7 @@ use common::flags::feature_flags;
 use common::types::{PointOffsetType, ScoredPointOffset};
 #[cfg(not(target_os = "linux"))]
 use common::universal_io::MmapFile;
-use common::universal_io::{CachedReadFs, UniversalKind, UniversalRead, UniversalReadFs};
+use common::universal_io::{CachedReadFs, Populate, UniversalKind, UniversalRead, UniversalReadFs};
 #[cfg(target_os = "linux")]
 use common::universal_io::{IoUringFile, IoUringFs};
 use itertools::Itertools as _;
@@ -17,7 +17,10 @@ use itertools::Itertools as _;
 use super::entry_points::{EntryPoint, EntryPoints};
 use super::graph_layers::{GraphLayers, GraphSearchError, SearchAlgorithm, SearchEntry};
 use super::graph_layers_batched::GraphLayersBatched;
-use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksFormat, GraphLinksResidency};
+use super::graph_links::{
+    GraphLinks, GraphLinksFile, GraphLinksFormat, GraphLinksResidency, UpperReindexSource,
+    upper_reindex_path,
+};
 use super::hnsw::{LINK_COMPRESSION_CONVERT_EXISTING, graph_residency};
 use super::point_scorer::FilteredScorer;
 use super::{GraphWithVectorsScorers, streaming};
@@ -155,9 +158,18 @@ impl<S: UniversalRead> HnswGraph<S> {
             fs.schedule_open(&path, Some(GraphLinks::preopen_options(residency)), None);
             return Ok(());
         }
+        let upper_reindex_path = upper_reindex_path(dir);
+        let upper_reindex_source = if fs.exists(&upper_reindex_path)? {
+            let options =
+                GraphLinksFile::<S>::upper_reindex_open_options(Populate::PreferBackground);
+            fs.schedule_open(&upper_reindex_path, Some(options), None);
+            UpperReindexSource::Sidecar
+        } else {
+            UpperReindexSource::LinksFile
+        };
         let options = GraphLinksFile::<S>::preopen_options(residency);
         fs.schedule_open_with(&path, Some(options), None, move |file| {
-            GraphLinksFile::preload_offsets(file, format)
+            GraphLinksFile::preload_offsets(file, format, upper_reindex_source)
         });
         Ok(())
     }
@@ -420,10 +432,17 @@ impl<S: UniversalRead> HnswGraph<S> {
     pub fn files(&self, path: &Path) -> Vec<PathBuf> {
         match self {
             HnswGraph::Direct(graph) => graph.files(path),
-            HnswGraph::Batched(graph) => vec![
-                GraphLayers::get_path(path),
-                GraphLayers::get_links_path(path, graph.links.format()),
-            ],
+            HnswGraph::Batched(graph) => {
+                let mut files = vec![
+                    GraphLayers::get_path(path),
+                    GraphLayers::get_links_path(path, graph.links.format()),
+                ];
+                match graph.links.upper_reindex_source() {
+                    UpperReindexSource::Sidecar => files.push(upper_reindex_path(path)),
+                    UpperReindexSource::LinksFile => {}
+                }
+                files
+            }
         }
     }
 

@@ -227,6 +227,7 @@ pub(super) async fn fixture(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::new_collection_default(),
     };
 
     let shards: AHashMap<ShardId, HashSet<PeerId>> = (0..shard_count)

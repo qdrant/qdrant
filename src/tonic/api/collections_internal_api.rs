@@ -9,6 +9,7 @@ use api::grpc::qdrant::{
     GetShardRecoveryPointRequest, GetShardRecoveryPointResponse, InitiateShardTransferRequest,
     UpdateShardCutoffPointRequest, WaitForShardStateRequest,
 };
+use collection::shards::shard_holder::cleanup_marker::TransferCleanup;
 use shard::operations::optimization::OptimizationsRequestOptions;
 use storage::content_manager::toc::TableOfContent;
 use storage::rbac::{AccessRequirements, Auth, CollectionPass};
@@ -74,11 +75,17 @@ impl CollectionsInternal for CollectionsInternalService {
             collection_name,
             shard_id,
             from_peer_id,
+            cleanup_required,
         } = request.into_inner();
 
         // TODO: Ensure cancel safety!
         self.toc
-            .initiate_receiving_shard(collection_name, shard_id, from_peer_id)
+            .initiate_receiving_shard(
+                collection_name,
+                shard_id,
+                from_peer_id,
+                TransferCleanup::from_flag(cleanup_required),
+            )
             .await?;
 
         let response = CollectionOperationResponse {

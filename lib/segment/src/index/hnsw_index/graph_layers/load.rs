@@ -10,7 +10,8 @@ use super::{GraphLayerData, GraphLayers};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::hnsw_index::HnswM;
 use crate::index::hnsw_index::graph_links::{
-    GraphLinks, GraphLinksFormat, GraphLinksFormatParam, GraphLinksResidency, serialize_graph_links,
+    GraphLinks, GraphLinksFormat, GraphLinksFormatParam, GraphLinksResidency, UpperReindexFile,
+    serialize_graph_links, upper_reindex_path,
 };
 use crate::index::visited_pool::VisitedPool;
 
@@ -69,6 +70,11 @@ impl GraphLayers {
         Fs::File: 'static,
     {
         let graph_data: GraphLayerData = read_bin_via(fs, GraphLayers::get_path(dir))?;
+        let upper_reindex_file = if fs.exists(&upper_reindex_path(dir))? {
+            UpperReindexFile::Present
+        } else {
+            UpperReindexFile::Absent
+        };
 
         Ok(Self {
             hnsw_m: HnswM::new(graph_data.m, graph_data.m0),
@@ -76,6 +82,7 @@ impl GraphLayers {
             entry_points: graph_data.entry_points.into_owned(),
             visited_pool: VisitedPool::new(),
             residency,
+            upper_reindex_file,
         })
     }
 

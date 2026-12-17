@@ -373,9 +373,10 @@ impl Hash for DocumentOptions {
     }
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Text document to be embedded into a vector by the specified model.
 ///
-/// Text document for embedding. Requires inference infrastructure, unimplemented.
+/// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
+/// Other models require Qdrant Cloud Inference.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, Hash, Validate)]
 pub struct Document {
     /// Text of the document.
@@ -387,15 +388,16 @@ pub struct Document {
     #[validate(length(min = 1))]
     #[schemars(length(min = 1), example = "model_example")]
     pub model: String,
-    /// Additional options for the model, will be passed to the inference service as-is.
-    /// See model cards for available options.
+    /// Additional options for the model.
+    /// For the `qdrant/bm25` model, these are the BM25 parameters.
+    /// For other models, they are passed to the inference service as-is; see model cards for available options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<DocumentOptions>,
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Image to be embedded into a vector by the specified model.
 ///
-/// Image object for embedding. Requires inference infrastructure, unimplemented.
+/// Requires Qdrant Cloud Inference.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Validate, Hash)]
 pub struct Image {
     /// Image data: base64 encoded image or an URL
@@ -412,9 +414,9 @@ pub struct Image {
     pub options: Options,
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Custom object to be embedded into a vector by the specified model.
 ///
-/// Custom object for embedding. Requires inference infrastructure, unimplemented.
+/// Requires Qdrant Cloud Inference.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Hash, Validate)]
 pub struct InferenceObject {
     /// Arbitrary data, used as input for the embedding model.

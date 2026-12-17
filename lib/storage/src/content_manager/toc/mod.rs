@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use api::rest::models::HardwareUsage;
@@ -29,6 +30,7 @@ use collection::shards::channel_service::ChannelService;
 use collection::shards::replica_set::AbortShardTransfer;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId};
+use collection::shards::shard_holder::cleanup_marker::TransferCleanup;
 use collection::shards::{CollectionId, replica_set};
 use common::ambient::hw::{HwMetric, HwSharedDrain};
 use common::budget::ResourceBudget;
@@ -118,9 +120,34 @@ pub struct TableOfContent {
     shared_indexing: SharedIndexingSwitch,
     /// Collections changed outside consensus since the last state machine resync
     dirty_collections: parking_lot::Mutex<BTreeSet<CollectionId>>,
+    /// Set once this peer caught up with consensus, then every collection cleans shards marked by
+    /// an aborted scale-down when triggered
+    marker_cleanup_enabled: AtomicBool,
 }
 
 impl TableOfContent {
+    /// Allow cleaning shards marked by an aborted scale-down, in every collection now and added
+    /// later, and clean the ones marked now
+    ///
+    /// Call once this peer caught up with consensus, or at once in single node mode.
+    pub async fn enable_marker_cleanup(&self) {
+        self.marker_cleanup_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+        for collection in self.collections.read().await.values() {
+            collection.enable_marker_cleanup();
+        }
+    }
+
+    /// Enable marker cleanup of a newly added collection, if it is enabled already
+    pub(crate) fn enable_marker_cleanup_if_enabled(&self, collection: &Collection) {
+        if self
+            .marker_cleanup_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            collection.enable_marker_cleanup();
+        }
+    }
+
     /// PeerId does not change during execution so it is ok to copy it here.
     pub fn new(
         storage_config: &StorageConfig,
@@ -312,6 +339,7 @@ impl TableOfContent {
             quota_manager,
             shared_indexing,
             dirty_collections: Default::default(),
+            marker_cleanup_enabled: AtomicBool::new(false),
         })
     }
 
@@ -685,12 +713,13 @@ impl TableOfContent {
         collection_name: String,
         shard_id: ShardId,
         from_peer_id: Option<PeerId>,
+        cleanup: TransferCleanup,
     ) -> Result<(), StorageError> {
         log::info!("Initiating receiving shard {collection_name}:{shard_id}");
 
         self.get_collection_unchecked(&collection_name)
             .await?
-            .initiate_shard_transfer(shard_id, from_peer_id)
+            .initiate_shard_transfer(shard_id, from_peer_id, cleanup)
             .await?;
 
         Ok(())
@@ -1030,4 +1059,5 @@ common::impl_send_sync_checked!(TableOfContent {
     quota_manager,
     shared_indexing,
     dirty_collections,
+    marker_cleanup_enabled,
 });

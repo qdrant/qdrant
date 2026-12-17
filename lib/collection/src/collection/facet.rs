@@ -13,7 +13,7 @@ use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::CollectionResult;
 
 /// Multiplier applied to the user-facing `limit` to derive the per-shard
-/// over-fetch cap when running approximate facet queries. With unique-per-point
+/// over-fetch cap when running facet queries. With unique-per-point
 /// values (e.g. UUIDs), every distinct value has count = 1, so the practical
 /// accuracy of approximate top-k is bounded by what each shard returns; the
 /// factor is a trade-off between per-shard payload/work and result accuracy.
@@ -24,8 +24,8 @@ const FACET_OVERSAMPLE_FACTOR: usize = 4;
 const FACET_MIN_OVERSAMPLE: usize = 128;
 
 impl Collection {
-    /// Entry point for a facet request. Applies oversampling (for approximate
-    /// queries) before fanning out to shards. This runs *once*, on the node
+    /// Entry point for a facet request. Applies oversampling before fanning
+    /// out to shards. This runs *once*, on the node
     /// that received the client request; peer nodes enter through
     /// [`Collection::facet_internal`] instead and never re-oversample.
     ///
@@ -79,6 +79,11 @@ impl Collection {
     ///   multiplied a second time.
     /// - Only the final aggregation on the entry node truncates back to the
     ///   user-facing `response_limit = L`.
+    ///
+    /// Exact queries start from the same oversampled `N`, but a shard that
+    /// returned `N` values may have dropped values outside its own top `N`
+    /// (remote peers truncate their exact counts before replying). See
+    /// [`Collection::exact_facet`] for how the result is made exact.
     pub async fn facet(
         &self,
         mut request: FacetParams,
@@ -91,15 +96,27 @@ impl Collection {
         if response_limit == 0 {
             return Ok(FacetResponse::default());
         }
-        if !request.exact {
-            // Approximate facet sends only the established limit between shards.
-            //
-            // Oversample to preserve accuracy.
-            request.limit = request
-                .limit
-                .saturating_mul(FACET_OVERSAMPLE_FACTOR)
-                .max(FACET_MIN_OVERSAMPLE);
-        };
+
+        // Only the established limit is sent between shards.
+        //
+        // Oversample to preserve accuracy.
+        request.limit = request
+            .limit
+            .saturating_mul(FACET_OVERSAMPLE_FACTOR)
+            .max(FACET_MIN_OVERSAMPLE);
+
+        if request.exact {
+            return self
+                .exact_facet(
+                    request,
+                    response_limit,
+                    shard_selection,
+                    read_consistency,
+                    routing_token,
+                    timeout,
+                )
+                .await;
+        }
 
         self.facet_internal(
             request,

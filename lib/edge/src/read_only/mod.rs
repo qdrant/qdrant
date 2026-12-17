@@ -24,7 +24,7 @@ pub(crate) mod tests;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use live_reload::LiveReloadOutcome;
+pub use live_reload::{LiveReloadOptions, LiveReloadOutcome};
 use parking_lot::{Mutex, RwLock};
 use segment::data_types::load_profile::LoadProfile;
 use segment::index::UniversalReadExt;
@@ -94,17 +94,18 @@ pub struct ReadOnlyEdgeShard<S: UniversalReadExt + 'static> {
     /// Pool for segment staging, assembly, and live-reload apply. Separate from the search pool
     /// by default, so blocking config reads do not occupy search workers.
     load_pool: Arc<rayon::ThreadPool>,
-    /// Request-specific load profile this shard was opened with, if any: components the request
-    /// won't touch are parked cold instead of warmed per the segment configs. Kept so segments a
-    /// later [`live_reload`](Self::live_reload) discovers load with the same placement.
-    load_profile: Option<LoadProfile>,
-    /// Serializes [`live_reload`](Self::live_reload)s: concurrent live_reloads would
+    /// Request-specific load profile of the shard, if any: components the requests won't touch
+    /// are parked cold instead of warmed per the segment configs. Opened with, raised by
+    /// [`LiveReloadOptions::upgrade_load_profile`], and applied by every
+    /// [`live_reload`](Self::live_reload) to the segments it finds or reloads.
+    ///
+    /// Locked for a whole live_reload, which serializes them: concurrent live_reloads would
     /// duplicate the listing and load work, and could clear each other's staged
     /// prefetches between a segment's preload and apply.
-    live_reload_lock: Mutex<()>,
-    /// How far the follower may apply versioned deletes, for a follower opened with a waterline
-    /// ([`open_with_waterline`](Self::open_with_waterline)). `None` applies every delete as soon
-    /// as it is read.
+    load_profile: Mutex<Option<LoadProfile>>,
+    /// How far the follower may apply versioned deletes, for a follower opened with a
+    /// [`waterline`](ReadOnlyOpenOptions::waterline). `None` applies every delete as soon as it
+    /// is read.
     waterline: Option<Mutex<Waterline>>,
 }
 

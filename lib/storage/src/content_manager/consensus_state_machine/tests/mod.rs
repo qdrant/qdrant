@@ -68,6 +68,7 @@ fn create_collection_request() -> CreateCollection {
         on_disk_payload: None,
         payload: None,
         id_tracker: None,
+        rescoring_strategy: None,
         hnsw_config: None,
         wal_config: None,
         optimizers_config: None,
@@ -112,6 +113,8 @@ fn collection_config(params: CollectionParams) -> CollectionConfigInternal {
         uuid: None,
         metadata: None,
         created_at: None,
+        // Test operations don't set it, as operations proposed before the setting existed
+        rescoring_strategy: collection::config::RescoringStrategy::existing_collection_default(),
     }
 }
 

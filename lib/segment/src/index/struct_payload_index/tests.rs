@@ -1016,3 +1016,83 @@ fn must_not_checks_most_probable_condition_first() {
         assert!(filter.must_not()[0].check(10).unwrap());
     });
 }
+
+/// Conditions that fall back to the payload check a batch with one pipelined read.
+/// The batched check must agree with checking each point on its own, for a single
+/// field (`match`, `is_empty`, `values_count`), the whole payload (`nested`), and
+/// points the storage doesn't have.
+#[test]
+fn payload_checks_batched_agree_with_single() {
+    use common::condition_checker::assert_congruence;
+    use common::types::DeferredBehavior;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use serde_json::json;
+
+    use crate::payload_storage::PayloadStorageRead as _;
+    use crate::segment_constructor::simple_segment_constructor::build_simple_segment_with_payload_storage;
+    use crate::types::PayloadStorageType;
+
+    let _scope = ambient::test_guard();
+    let num_points = 3000;
+
+    for storage_type in [PayloadStorageType::Mmap, PayloadStorageType::InRamMmap] {
+        let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
+        let mut segment =
+            build_simple_segment_with_payload_storage(dir.path(), 2, Distance::Dot, storage_type)
+                .unwrap();
+        for i in 0..num_points as u64 {
+            segment
+                .upsert_point(0, i.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            // Every 7th point has no payload at all
+            if i % 7 == 0 {
+                continue;
+            }
+            let color = ["red", "green", "blue"][i as usize % 3];
+            let tags: Vec<_> = (0..i % 4).map(|t| format!("t{t}")).collect();
+            let payload: Payload = serde_json::from_value(json!({
+                "color": color,
+                "tags": tags,
+                "items": [{"n": i % 5}, {"n": i % 11}],
+                "filler": "x".repeat(i as usize % 200),
+            }))
+            .unwrap();
+            segment.set_full_payload(0, i.into(), &payload).unwrap();
+        }
+
+        let filters = [
+            json!({"must": [{"key": "color", "match": {"value": "red"}}]}),
+            json!({"must_not": [{"key": "color", "match": {"value": "red"}}]}),
+            json!({"must": [{"is_empty": {"key": "tags"}}]}),
+            json!({"must": [{"key": "tags", "values_count": {"gte": 2}}]}),
+            json!({"should": [
+                {"key": "color", "match": {"value": "green"}},
+                {"key": "tags", "values_count": {"lt": 1}}
+            ]}),
+            json!({"must": [{"nested": {"key": "items", "filter": {
+                "must": [{"key": "n", "match": {"value": 3}}]
+            }}}]}),
+        ];
+
+        // Only a cold payload takes the batched path
+        let is_cold = segment.payload_storage.borrow().is_cold();
+        assert_eq!(is_cold, storage_type == PayloadStorageType::Mmap);
+
+        let mut rng = StdRng::seed_from_u64(42);
+        segment.payload_index.borrow().with_view(|view| {
+            for filter in &filters {
+                let filter: Filter = serde_json::from_value(filter.clone()).unwrap();
+                let checker = view
+                    .optimized_filter(&filter, DeferredBehavior::VisibleOnly, None)
+                    .unwrap();
+                assert_congruence(&checker, num_points, &mut rng);
+
+                let matched = (0..num_points as u32)
+                    .filter(|&point| checker.check(point).unwrap())
+                    .count();
+                assert!(0 < matched && matched < num_points, "{filter:?}");
+            }
+        });
+    }
+}

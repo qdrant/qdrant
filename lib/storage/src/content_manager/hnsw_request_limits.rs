@@ -82,6 +82,7 @@ impl CreateCollection {
             on_disk_payload: _,
             payload: _,
             id_tracker: _,
+            rescoring_strategy: _,
             hnsw_config,
             wal_config: _,
             optimizers_config: _,
@@ -129,6 +130,7 @@ impl UpdateCollection {
             sparse_vectors: _,
             strict_mode_config: _,
             metadata: _,
+            rescoring_strategy: _,
         } = self;
 
         let vectors = match vectors {

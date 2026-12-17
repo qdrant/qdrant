@@ -40,7 +40,7 @@ use semver::Version;
 use serde::{self, Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value};
 pub use shard::count::CountRequestInternal;
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::ShardHistory;
 use shard::payload_index_schema::PayloadIndexSchema;
 pub use shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 pub use shard::scroll::ScrollRequestInternal;
@@ -55,7 +55,7 @@ use uuid::Uuid;
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use super::ClockTag;
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{CollectionConfigInternal, CollectionParams, RescoringStrategy, WalConfig};
 use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::config_diff::{HnswConfigDiff, QuantizationConfigDiff};
 use crate::optimizers_builder::OptimizersConfig;
@@ -184,6 +184,10 @@ pub struct CollectionConfig {
     /// such as creation time, migration data, inference model info, etc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Payload>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Not shown if `auto`, the strategy recommended by this version (`by_shard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
 }
 
 impl From<CollectionConfigInternal> for CollectionConfig {
@@ -200,6 +204,7 @@ impl From<CollectionConfigInternal> for CollectionConfig {
             // Reported on `CollectionInfo`
             created_at: _,
             metadata,
+            rescoring_strategy,
         } = config;
 
         CollectionConfig {
@@ -211,6 +216,7 @@ impl From<CollectionConfigInternal> for CollectionConfig {
             quantization_config,
             strict_mode_config: strict_mode_config.map(StrictModeConfigOutput::from),
             metadata,
+            rescoring_strategy: rescoring_strategy.shown_in_info(),
         }
     }
 }
@@ -437,7 +443,7 @@ pub struct LocalShardInfo {
     /// generation have the same data up to where it ends on either of them, so they can be
     /// synced with partial snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub generations: Option<ShardGenerationsInfo>,
+    pub history: Option<ShardHistory>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

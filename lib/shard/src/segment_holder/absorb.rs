@@ -9,6 +9,7 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::entry::{ReadSegmentEntry as _, SegmentEntry as _, StorageSegmentEntry as _};
 use segment::id_tracker::IdTrackerRead as _;
+use segment::pending_changes::try_list_pending_changes_log_files;
 use segment::segment::Segment;
 use segment::types::{RawPayload, WithVector};
 
@@ -48,7 +49,7 @@ impl SegmentHolder {
         &mut self,
         tmp_segment_id: SegmentId,
         absorb_limits: TmpSegmentAbsorbLimits,
-    ) -> OperationResult<()> {
+    ) {
         let absorbed = self
             .absorb_tmp_segment(tmp_segment_id, absorb_limits)
             .unwrap_or_else(|err| {
@@ -57,10 +58,8 @@ impl SegmentHolder {
             });
 
         if !absorbed {
-            self.remove_segment_if_not_needed(tmp_segment_id)?;
+            self.remove_segment_if_not_needed(tmp_segment_id);
         }
-
-        Ok(())
     }
 
     /// Move the points of a temp segment into another appendable segment, and remove the temp
@@ -88,10 +87,11 @@ impl SegmentHolder {
     /// `limits.max_points` points or deferred points, if it is proxied itself, if points moved
     /// out of it are not flushed yet, or if there is no target.
     ///
-    /// Must be called while updates are blocked. The target is flushed before the temp segment is
-    /// removed, and the temp segment's files are deleted after a later flush, see
-    /// [`Self::register_segment_drop`]. So the moved points are persisted in one of them at all
-    /// times.
+    /// Must be called while updates are blocked. The temp segment is flushed before any point is
+    /// written to the target, the target is flushed before the temp segment is removed, and the
+    /// temp segment's files are deleted after a later flush, see [`Self::register_segment_drop`].
+    /// So the moved points are persisted in one of them at all times, also if the target's flush
+    /// is cut short between its ID tracker mappings and its point versions.
     fn absorb_tmp_segment(
         &mut self,
         tmp_segment_id: SegmentId,
@@ -161,6 +161,16 @@ impl SegmentHolder {
             ));
         }
 
+        // Persist the temp segment completely, point versions included, before touching the
+        // target. The old copies of points moved into it are already deleted in their source
+        // segments, which may be the target itself. The target's flush below writes its ID
+        // tracker mappings before the point versions, and load drops a mapping without a
+        // version. A crash in between would lose the points from both segments, and WAL replay
+        // can't bring them back if their only later operations are partial updates. With the
+        // temp segment flushed, its files still hold the points until they are deleted, which is
+        // only after the target is flushed.
+        self.with_flush_serialized(|| tmp_read.flush(true))?;
+
         let mut target_write = target_segment.write();
         for (point_id, version, raw_vectors, payload) in &points {
             target_write.upsert_moved_point(
@@ -176,6 +186,19 @@ impl SegmentHolder {
         // A background flush may have captured the target's flushers and not run them yet.
         // Flushing in between would corrupt the target's storage, see `with_flush_serialized`.
         self.with_flush_serialized(|| target_segment.read().flush(true))?;
+
+        // The target may have been proxied until just now, by the snapshot or the failed
+        // optimization that created the temp segment. Its pending changes log then still holds
+        // the deletes of the points moved copy-on-write into the temp segment, and a restart
+        // replays the log into the target. The points are back in the target at the same versions,
+        // so the replay would delete them again, and once the temp segment is gone, they would be
+        // lost. The flush above made every change in the log durable in the target, so remove the
+        // log now. Its removal scheduled after the next flush then finds nothing to do. If the
+        // logs can't be listed, fail, which keeps the temp segment.
+        let target_path = target_segment.read().segment_path.clone();
+        for log_path in try_list_pending_changes_log_files(&target_path)? {
+            fs_err::remove_file(&log_path)?;
+        }
 
         // Copy-on-write moves into the temp segment made their source segments depend on it.
         // Its points are durable in the target now, so those dependencies are satisfied. Left in

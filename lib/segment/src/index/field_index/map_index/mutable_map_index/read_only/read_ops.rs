@@ -33,11 +33,14 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
         self.in_memory_index.get_values(idx)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         self.in_memory_index.values_count(idx)
     }
 

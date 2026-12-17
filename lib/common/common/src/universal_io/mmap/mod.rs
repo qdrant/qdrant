@@ -372,7 +372,7 @@ impl UniversalRead for MmapFile {
 
 impl UniversalWrite for MmapFile {
     fn write<T: bytemuck::Pod>(&mut self, byte_offset: ByteOffset, items: &[T]) -> UioResult<()> {
-        let mmap = self.as_bytes_mut();
+        let mmap = self.as_bytes_mut()?;
         write(mmap, byte_offset, items)?;
         Ok(())
     }
@@ -381,7 +381,7 @@ impl UniversalWrite for MmapFile {
         &mut self,
         offset_data: impl IntoIterator<Item = (ByteOffset, &'a [T])>,
     ) -> UioResult<()> {
-        let mmap = self.as_bytes_mut();
+        let mmap = self.as_bytes_mut()?;
 
         for (byte_offset, items) in offset_data {
             write(mmap, byte_offset, items)?;
@@ -580,12 +580,7 @@ impl MmapFile {
     /// grow+write at the file's current end, so growth cannot leave a
     /// zero-filled window behind.
     fn append_fd(&self) -> UioResult<&fs_err::File> {
-        if !self.writeable {
-            return Err(UniversalIoError::Io(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "append requires a handle opened with writeable=true",
-            )));
-        }
+        self.require_writeable("append")?;
 
         if let Some(file) = self.append_file.get() {
             return Ok(file);
@@ -749,9 +744,22 @@ impl MmapFile {
         unsafe { slice::from_raw_parts(ptr.0, self.len) }
     }
 
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
+    fn as_bytes_mut(&mut self) -> UioResult<&mut [u8]> {
+        self.require_writeable("as_bytes_mut")?;
+
         // SAFETY: see `as_bytes`.
-        unsafe { slice::from_raw_parts_mut(self.ptr.0, self.len) }
+        unsafe { Ok(slice::from_raw_parts_mut(self.ptr.0, self.len)) }
+    }
+
+    fn require_writeable(&self, operation: &str) -> UioResult<()> {
+        if !self.writeable {
+            return Err(UniversalIoError::Io(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{operation} requires a handle opened with writeable=true"),
+            )));
+        }
+
+        Ok(())
     }
 }
 

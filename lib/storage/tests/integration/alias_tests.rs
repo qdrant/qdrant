@@ -308,6 +308,7 @@ fn create_collection_with_sharding(
                             on_disk_payload: None,
                             payload: None,
                             id_tracker: None,
+                            rescoring_strategy: None,
                             replication_factor: None,
                             write_consistency_factor: None,
                             quantization_config: None,

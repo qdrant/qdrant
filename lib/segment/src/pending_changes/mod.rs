@@ -43,6 +43,7 @@ pub use self::change::{DeletedPoints, PendingChange, ProxyDeletedPoint, ProxyInd
 pub use self::index_changes::ProxyIndexChanges;
 pub use self::log_file::{
     LOG_FILE_PREFIX, list_pending_changes_log_files, pending_changes_log_path,
+    try_list_pending_changes_log_files,
 };
 pub use self::proxy_changes::ProxyChanges;
 pub use self::vector_name_changes::{IntendedVector, ProxyVectorNameChanges};

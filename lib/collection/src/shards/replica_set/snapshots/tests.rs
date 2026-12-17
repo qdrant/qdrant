@@ -8,9 +8,10 @@ use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use rstest::rstest;
-use segment::types::Distance;
+use segment::types::{Distance, WithPayloadInterface, WithVector};
 use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
-use shard::generations::{Generation, ShardGenerations, ShardGenerationsInfo, SnapshotGenerations};
+use shard::generations::{Generation, ShardGenerations, ShardHistory, SyncKind};
+use shard::snapshots::snapshot_manifest::max_version;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -454,7 +455,7 @@ async fn test_snapshot_recovery_adds_generation() {
 
     // Full snapshot of the source
     let (_snapshot_dir, snapshot_path) = take_snapshot(&source, None).await;
-    let snapshot_generations = read_snapshot_generations(&snapshot_path);
+    let snapshot_generations = read_snapshot_history(&snapshot_path);
     assert!(snapshot_generations.version > 0);
     assert_eq!(snapshot_generations.generations, source_generations);
 
@@ -481,19 +482,19 @@ async fn test_snapshot_recovery_adds_generation() {
     assert_eq!(target_manifest.generations(), &source_generations);
 
     // So do cluster info and telemetry, with the version they are judged against
-    let reported = ShardGenerationsInfo {
+    let reported = ShardHistory {
         version: snapshot_generations.version,
         generations: source_generations.clone(),
     };
-    assert_eq!(reported_generations(&source).await, reported);
-    assert_eq!(reported_generations(&target).await, reported);
+    assert_eq!(reported_history(&source).await, reported);
+    assert_eq!(reported_history(&target).await, reported);
 
     // Partial snapshot of the source, after more updates, recovered by the target
     for id in 10..20 {
         upsert_point(&source, id).await;
     }
     let (_partial_dir, partial_path) = take_snapshot(&source, Some(target_manifest)).await;
-    let partial_generations = read_snapshot_generations(&partial_path);
+    let partial_generations = read_snapshot_history(&partial_path);
     assert!(partial_generations.version > snapshot_generations.version);
     assert_eq!(partial_generations.generations, source_generations);
 
@@ -509,7 +510,7 @@ async fn test_snapshot_recovery_adds_generation() {
     // A snapshot of the target, which has no updates of its own: its empty generation is left
     // out, so a shard recovered from it doesn't write under the target's id
     let (_chain_dir, chain_path) = take_snapshot(&target, None).await;
-    let chain_generations = read_snapshot_generations(&chain_path);
+    let chain_generations = read_snapshot_history(&chain_path);
     assert_eq!(chain_generations.generations, source_generations);
 
     let chain_dir = Builder::new()
@@ -560,7 +561,7 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
             RecoveryType::Partial => Some(local_manifest(&target).await),
         };
         let (_snapshot_dir, snapshot_path) = take_snapshot(&source, manifest).await;
-        let version = read_snapshot_generations(&snapshot_path).version;
+        let version = read_snapshot_history(&snapshot_path).version;
         fs_err::remove_file(snapshot_path.join(SNAPSHOT_GENERATIONS_FILE)).unwrap();
 
         recover(&target, &target_dir, &snapshot_path, recovery_type).await;
@@ -578,6 +579,107 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
 
     source.stop_gracefully().await;
     target.stop_gracefully().await;
+}
+
+/// Two writers diverge: W2 is created from a snapshot of W1, and both apply different updates.
+/// A reader that followed W1 past the fork then syncs from W2 with a partial snapshot, and must
+/// end up with W2's data, not a mix of both.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_snapshot_from_diverged_source() {
+    let _scope = ambient::async_test_guard();
+
+    let w1_dir = Builder::new().prefix("generations-w1").tempdir().unwrap();
+    let w1 = new_shard_replica_set(&w1_dir, TEST_SOURCE_SHARD_ID).await;
+    for id in 0..10 {
+        upsert_vector(&w1, id, 1.0).await;
+    }
+
+    // W2 and the reader both start from a full snapshot of W1
+    let (_fork_dir, fork_path) = take_snapshot(&w1, None).await;
+    let fork_point = read_snapshot_history(&fork_path).version;
+    let (_reader_fork_dir, reader_fork_path) = take_snapshot(&w1, None).await;
+
+    let w2_dir = Builder::new().prefix("generations-w2").tempdir().unwrap();
+    let w2 = new_shard_replica_set(&w2_dir, TEST_SOURCE_SHARD_ID).await;
+    recover(&w2, &w2_dir, &fork_path, RecoveryType::Full).await;
+
+    let reader_dir = Builder::new()
+        .prefix("generations-reader")
+        .tempdir()
+        .unwrap();
+    let reader = new_shard_replica_set(&reader_dir, TEST_TARGET_SHARD_ID).await;
+    recover(&reader, &reader_dir, &reader_fork_path, RecoveryType::Full).await;
+
+    // The writers diverge. W1 applies more updates, so its versions are higher than W2's: a
+    // plain version comparison would take the reader's files from W1 as newer than W2's.
+    for id in 0..3 {
+        upsert_vector(&w2, id, 2.0).await;
+    }
+    for id in 200..203 {
+        upsert_vector(&w2, id, 2.0).await;
+    }
+    for id in 0..5 {
+        upsert_vector(&w1, id, 3.0).await;
+    }
+    for id in 100..110 {
+        upsert_vector(&w1, id, 3.0).await;
+    }
+    assert_ne!(points(&w1).await, points(&w2).await);
+
+    // The reader follows W1 past the fork: forward
+    let manifest = local_manifest(&reader).await;
+    let w1_source = local_manifest(&w1).await.history();
+    assert!(matches!(
+        manifest.clone().for_partial_snapshot(&w1_source).0,
+        Some(SyncKind::Forward { .. }),
+    ));
+    let (_w1_partial_dir, w1_partial_path) = take_snapshot(&w1, Some(manifest)).await;
+    recover(
+        &reader,
+        &reader_dir,
+        &w1_partial_path,
+        RecoveryType::Partial,
+    )
+    .await;
+    assert_eq!(points(&reader).await, points(&w1).await);
+
+    // Then it switches to W2: the reader is past W2's fork point, so it rewinds to it
+    let manifest = local_manifest(&reader).await;
+    let w2_manifest = local_manifest(&w2).await;
+    assert!(max_version(manifest.segments()) > max_version(w2_manifest.segments()));
+    let (sync_kind, _) = manifest
+        .clone()
+        .for_partial_snapshot(&w2_manifest.history());
+    assert_eq!(sync_kind, Some(SyncKind::Rewind { fork_point }));
+
+    let (_w2_partial_dir, w2_partial_path) = take_snapshot(&w2, Some(manifest)).await;
+    recover(
+        &reader,
+        &reader_dir,
+        &w2_partial_path,
+        RecoveryType::Partial,
+    )
+    .await;
+    assert_eq!(points(&reader).await, points(&w2).await);
+
+    // The reader now shares W2's history, so its next sync from W2 is forward again
+    for id in 300..303 {
+        upsert_vector(&w2, id, 4.0).await;
+    }
+    let manifest = local_manifest(&reader).await;
+    assert_eq!(manifest.generations(), w2_manifest.generations());
+    let w2_source = local_manifest(&w2).await.history();
+    assert!(matches!(
+        manifest.clone().for_partial_snapshot(&w2_source).0,
+        Some(SyncKind::Forward { .. }),
+    ));
+    let (_next_dir, next_path) = take_snapshot(&w2, Some(manifest)).await;
+    recover(&reader, &reader_dir, &next_path, RecoveryType::Partial).await;
+    assert_eq!(points(&reader).await, points(&w2).await);
+
+    w1.stop_gracefully().await;
+    w2.stop_gracefully().await;
+    reader.stop_gracefully().await;
 }
 
 /// Takes a snapshot of the local shard of `replica_set`, partial if `manifest` is given, and
@@ -619,7 +721,7 @@ async fn take_snapshot(
 }
 
 /// Reads the generations of an unpacked snapshot, before it's restored.
-fn read_snapshot_generations(snapshot_path: &Path) -> SnapshotGenerations {
+fn read_snapshot_history(snapshot_path: &Path) -> ShardHistory {
     assert!(
         !generations_path(snapshot_path).exists(),
         "a snapshot carries no shard generations file",
@@ -650,7 +752,7 @@ async fn recover(
 }
 
 /// `recovered` is the list of a shard recovered from a snapshot with `snapshot` generations.
-fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &SnapshotGenerations) {
+fn assert_recovered_from(recovered: &ShardGenerations, snapshot: &ShardHistory) {
     let (last, previous) = recovered.as_slice().split_last().unwrap();
     assert_eq!(previous, snapshot.generations.as_slice());
     assert_eq!(last.start, snapshot.version);
@@ -673,9 +775,9 @@ async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
 }
 
 /// Generations of the local shard of `replica_set`, checking that cluster info and telemetry agree.
-async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardGenerationsInfo {
+async fn reported_history(replica_set: &ShardReplicaSet) -> ShardHistory {
     let info = replica_set
-        .local_generations_info(Duration::from_secs(10))
+        .local_history(Duration::from_secs(10))
         .await
         .unwrap();
 
@@ -686,7 +788,7 @@ async fn reported_generations(replica_set: &ShardReplicaSet) -> ShardGenerations
         )
         .await
         .unwrap();
-    assert_eq!(telemetry.local.unwrap().generations, Some(info.clone()));
+    assert_eq!(telemetry.local.unwrap().history, Some(info.clone()));
 
     info
 }
@@ -730,6 +832,11 @@ async fn upsert_point_until(replica_set: &ShardReplicaSet, id: u64, wait: WaitUn
     upsert(replica_set, id, 0.1, wait).await;
 }
 
+/// Upserts a point whose vector starts with `value`, so that its data tells replicas apart.
+async fn upsert_vector(replica_set: &ShardReplicaSet, id: u64, value: f32) {
+    upsert(replica_set, id, value, WaitUntil::Visible).await;
+}
+
 async fn upsert(replica_set: &ShardReplicaSet, id: u64, value: f32, wait: WaitUntil) {
     let operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::UpsertPoints(PointInsertOperationsInternal::PointsList(vec![
@@ -747,6 +854,29 @@ async fn upsert(replica_set: &ShardReplicaSet, id: u64, value: f32, wait: WaitUn
         .await
         .expect("failed to upsert point")
         .expect("local shard must be present");
+}
+
+/// Ids and vectors of all points of the local shard, ordered by id.
+async fn points(replica_set: &ShardReplicaSet) -> Vec<(String, String)> {
+    let mut points: Vec<_> = replica_set
+        .local_scroll_by_id(
+            None,
+            usize::MAX,
+            &WithPayloadInterface::Bool(false),
+            &WithVector::Bool(true),
+            None,
+            None,
+            None,
+            DeferredBehavior::VisibleOnly,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .expect("failed to scroll points")
+        .into_iter()
+        .map(|record| (record.id.to_string(), format!("{:?}", record.vector)))
+        .collect();
+    points.sort();
+    points
 }
 
 async fn count_points(replica_set: &ShardReplicaSet) -> usize {
@@ -816,6 +946,7 @@ async fn new_shard_replica_set_with_optimizers(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
 
     let payload_index_schema_file = collection_dir.path().join("payload-schema.json");

@@ -1,7 +1,7 @@
 use common::ambient;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
-use common::universal_io::{MmapFile, MmapFs, Populate};
+use common::universal_io::{MmapFile, MmapFs};
 use criterion::{Criterion, criterion_group, criterion_main};
 use rand::prelude::SmallRng;
 use rand::{RngExt, SeedableRng};
@@ -9,6 +9,7 @@ use segment::common::operation_error::OperationResult;
 use segment::index::field_index::numeric_index::NumericIndexRead;
 use segment::index::field_index::numeric_index::mutable_numeric_index::InMemoryNumericIndex;
 use segment::index::field_index::numeric_index::on_disk_numeric_index::OnDiskNumericIndex;
+use segment::types::Memory;
 use tempfile::Builder;
 
 mod prof;
@@ -60,7 +61,7 @@ pub fn struct_numeric_check_values(c: &mut Criterion) {
         &MmapFs,
         mutable_index,
         dir.path(),
-        Populate::Blocking,
+        Memory::Cached,
         &deleted_points,
     )
     .unwrap();

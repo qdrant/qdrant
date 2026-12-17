@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use shard::generations::{ShardGenerations, ShardGenerationsInfo};
+use shard::generations::{ShardGenerations, ShardHistory};
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -8,36 +8,33 @@ use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::LocalShard;
 
 impl LocalShard {
-    /// Visible generations of this shard, judged against its current highest segment version.
+    /// History of this shard: its visible generations and its current highest segment version.
     ///
     /// Fails if the segment holder or any segment can't be read-locked within `timeout`.
-    pub async fn generations_info(
-        &self,
-        timeout: Duration,
-    ) -> CollectionResult<ShardGenerationsInfo> {
-        self.generations_info_reader().read(timeout).await
+    pub async fn history(&self, timeout: Duration) -> CollectionResult<ShardHistory> {
+        self.history_reader().read(timeout).await
     }
 
-    /// What reading [`Self::generations_info`] needs, without borrowing the shard.
+    /// What reading [`Self::history`] needs, without borrowing the shard.
     ///
     /// Lets a caller release the lock it holds the shard with before waiting on segment locks.
-    pub fn generations_info_reader(&self) -> GenerationsInfoReader {
-        GenerationsInfoReader {
+    pub fn history_reader(&self) -> HistoryReader {
+        HistoryReader {
             segments: self.segments.clone(),
             generations: self.generations.clone(),
         }
     }
 }
 
-/// Reads the generations info of a local shard, see [`LocalShard::generations_info_reader`].
-pub struct GenerationsInfoReader {
+/// Reads the history of a local shard, see [`LocalShard::history_reader`].
+pub struct HistoryReader {
     segments: LockedSegmentHolder,
     generations: ShardGenerations,
 }
 
-impl GenerationsInfoReader {
-    /// See [`LocalShard::generations_info`].
-    pub async fn read(self, timeout: Duration) -> CollectionResult<ShardGenerationsInfo> {
+impl HistoryReader {
+    /// See [`LocalShard::history`].
+    pub async fn read(self, timeout: Duration) -> CollectionResult<ShardHistory> {
         let Self {
             segments,
             generations,
@@ -65,6 +62,6 @@ impl GenerationsInfoReader {
         });
         let version = AbortOnDropHandle::new(version).await??;
 
-        Ok(ShardGenerationsInfo::new(version, &generations))
+        Ok(ShardHistory::new(version, &generations))
     }
 }

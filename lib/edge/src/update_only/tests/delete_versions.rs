@@ -21,12 +21,12 @@ use uuid::Uuid;
 use super::store::{recreate_payload_storages_append_only, store_batch};
 use super::vacuumed_leader;
 use crate::PointOperations::DeletePoints;
-use crate::read_only::tests::{exact_count, open_follower, point};
+use crate::read_only::tests::{exact_count, live_reload_up_to, open_follower, point};
 use crate::{
-    CountRequest, EdgeScope, EdgeShardRead as _, ListedSegment, LocalSegmentEnumerator,
-    OperationResult, PointApplyKind, PointStructPersisted, ReadOnlyEdgeShard, ReadOnlyOpenOptions,
-    RetrieveRequestBuilder, SegmentEnumerator, UpdateOnlyEdgeShard, WithPayloadInterface,
-    WithVector,
+    CountRequest, EdgeScope, EdgeShardRead as _, ListedSegment, LiveReloadOptions,
+    LocalSegmentEnumerator, OperationResult, PointApplyKind, PointStructPersisted,
+    ReadOnlyEdgeShard, ReadOnlyOpenOptions, RetrieveRequestBuilder, SegmentEnumerator,
+    UpdateOnlyEdgeShard, WithPayloadInterface, WithVector,
 };
 
 /// The point the fixture moves; it lives in an immutable segment after the vacuum.
@@ -213,30 +213,30 @@ fn deletes_wait_for_the_waterline() {
     let follower = open_gated(leader.path(), BEFORE);
 
     apply_move(leader.path());
-    follower.live_reload_up_to(BEFORE).unwrap();
+    live_reload_up_to(&follower, BEFORE);
     assert_eq!(served_vector(&follower, MOVED), Some(NEW_VECTOR));
     assert_eq!(exact_count(&follower), POINTS);
     assert_eq!(approximate_count(&follower), POINTS + 1, "both copies");
 
-    follower.live_reload_up_to(MOVE).unwrap();
+    live_reload_up_to(&follower, MOVE);
     assert_eq!(approximate_count(&follower), POINTS);
 
     let (_writer, outcome) = writer(leader.path())
         .apply_batch(delete_batch(DELETE, [MOVED, DELETED]))
         .unwrap();
     assert_eq!(outcome.deleted, 2);
-    follower.live_reload_up_to(DELETE - 1).unwrap();
+    live_reload_up_to(&follower, DELETE - 1);
     assert_eq!(served_vector(&follower, MOVED), Some(NEW_VECTOR));
     assert!(served_vector(&follower, DELETED).is_some());
 
-    follower.live_reload_up_to(DELETE).unwrap();
+    live_reload_up_to(&follower, DELETE);
     assert_eq!(served_vector(&follower, MOVED), None);
     assert_eq!(served_vector(&follower, DELETED), None);
     assert_eq!(exact_count(&follower), POINTS - 2);
 
     // A late waterline, and a reload without one, keep what was applied
-    follower.live_reload_up_to(BEFORE).unwrap();
-    follower.live_reload().unwrap();
+    live_reload_up_to(&follower, BEFORE);
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     assert_eq!(exact_count(&follower), POINTS - 2);
     assert_eq!(approximate_count(&follower), POINTS - 2);
 }
@@ -301,11 +301,11 @@ fn incomplete_reloads_hold_newer_deletes() {
     assert_eq!(outcome.deleted, 1);
 
     listing.missing.lock().push(Uuid::new_v4());
-    follower.live_reload_up_to(DELETE).unwrap();
+    live_reload_up_to(&follower, DELETE);
     assert!(served_vector(&follower, DELETED).is_some(), "incomplete");
 
     listing.missing.lock().clear();
-    follower.live_reload_up_to(DELETE).unwrap();
+    live_reload_up_to(&follower, DELETE);
     assert_eq!(served_vector(&follower, DELETED), None);
 }
 
@@ -325,21 +325,21 @@ fn unlisted_segments_stay_until_a_complete_reload() {
     let segments = follower.segments_count();
 
     // A complete reload raises the gate past the coming delete
-    follower.live_reload_up_to(DELETE + 100).unwrap();
+    live_reload_up_to(&follower, DELETE + 100);
 
     // Unlisted while a listed segment fails to load: kept, reloaded, its delete applied
     listing.hidden.lock().push(immutable);
     listing.missing.lock().push(Uuid::new_v4());
     let (_writer, outcome) = writer.apply_batch(delete_batch(DELETE, [DELETED])).unwrap();
     assert_eq!(outcome.deleted, 1);
-    follower.live_reload_up_to(DELETE + 100).unwrap();
+    live_reload_up_to(&follower, DELETE + 100);
     assert_eq!(follower.segments_count(), segments, "kept");
     assert_eq!(served_vector(&follower, DELETED), None);
     assert_eq!(exact_count(&follower), POINTS - 1);
 
     // A complete reload drops it
     listing.missing.lock().clear();
-    follower.live_reload_up_to(DELETE + 100).unwrap();
+    live_reload_up_to(&follower, DELETE + 100);
     assert_eq!(follower.segments_count(), segments - 1);
     assert!(exact_count(&follower) < POINTS - 1);
 }

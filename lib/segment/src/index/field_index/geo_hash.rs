@@ -360,9 +360,14 @@ impl TryFrom<GeoBoundingBox> for GeohashBoundingBox {
             lon: OrderedFloat(max_lon),
         } = bounding_box.bottom_right;
 
+        // The encoder wraps longitude 180 into the cells at -180 and latitude 90 into the cells
+        // at -90, which cuts the cover short. Points on these edges don't match anyway.
+        let inside = |value: f64, end: f64| if value == end { end - COORD_EPS } else { value };
+
         // Coordinates are user input (query filters), so don't include them in the error:
         // the error is returned to the client and may end up in logs.
         let encode = |lon, lat| {
+            let (lon, lat) = (inside(lon, LON_RANGE.end), inside(lat, LAT_RANGE.end));
             encode_max_precision(lon, lat).map_err(|_| {
                 OperationError::validation_error(
                     "Geo coordinates of the condition are out of range",
@@ -974,6 +979,26 @@ mod tests {
         // | z b c f |
         // | x 8 9 d |
         // - - - - - -
+    }
+
+    /// Regression test for <https://github.com/qdrant/qdrant/issues/12195>.
+    #[test]
+    fn rectangle_hashes_at_lon_180_and_lat_90() {
+        for (west, north, east, south) in [
+            (-180.0, 60.0, 180.0, 30.0),
+            (-180.0, 90.0, 180.0, -90.0),
+            (-100.0, 90.0, 30.0, -60.0),
+        ] {
+            let rectangle = GeoBoundingBox {
+                top_left: GeoPoint::new_unchecked(west, north),
+                bottom_right: GeoPoint::new_unchecked(east, south),
+            };
+            let hashes = rectangle_hashes(&rectangle, 100).unwrap();
+            for city in [BERLIN, NYC] {
+                let city_hash = encode_max_precision(city.lon.0, city.lat.0).unwrap();
+                assert!(hashes.iter().any(|&hash| city_hash.starts_with(hash)));
+            }
+        }
     }
 
     #[test]

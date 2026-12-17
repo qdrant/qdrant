@@ -11,6 +11,7 @@ use crate::collection::Collection;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::collection_state::{ShardInfo, State};
 use crate::config::{CollectionConfigInternal, CollectionParams};
+use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::resharding::ReshardState;
@@ -60,6 +61,8 @@ impl Collection {
         self.apply_config(config).await?;
         self.apply_shard_transfers(transfers, this_peer_id, abort_transfer)
             .await?;
+        self.mark_receivers_of_missed_abort(resharding.as_ref(), &shards)
+            .await?;
         self.apply_reshard_state(resharding).await?;
         self.apply_shard_info(shards, shards_key_mapping, target_shard_number)
             .await?;
@@ -69,7 +72,43 @@ impl Collection {
         // This ensures segments have the correct vector storages after a Raft snapshot.
         self.apply_vector_name_schema(old_collection_config, &new_config)
             .await?;
+        // The snapshot may have ended transfers or a resharding that blocked a marked shard
+        self.trigger_marker_cleanup();
         Ok(())
+    }
+
+    /// Mark receivers of a scale-down that consensus aborted while this peer was behind
+    ///
+    /// The regular abort marks them, but a Raft snapshot skips it.
+    async fn mark_receivers_of_missed_abort(
+        &self,
+        new_resharding: Option<&ReshardState>,
+        new_shards: &AHashMap<ShardId, ShardInfo>,
+    ) -> CollectionResult<()> {
+        let shard_holder = self.shards_holder.read().await;
+        let Some(old) = shard_holder.resharding_state() else {
+            return Ok(());
+        };
+        // A scale-down restarted with the same uuid restarts at an earlier stage or with another
+        // key, its abort still left copies
+        if old.direction != ReshardingDirection::Down
+            || new_resharding.is_some_and(|new| new.continues(&old))
+        {
+            return Ok(());
+        }
+        // The leaving shard is gone if the scale-down finished
+        if !new_shards.contains_key(&old.shard_id) {
+            return Ok(());
+        }
+
+        log::info!(
+            "Marking shards of collection {} for cleanup, consensus aborted resharding {} while this peer was behind",
+            self.id,
+            old.uuid,
+        );
+        shard_holder
+            .mark_receivers(old.shard_key.as_ref(), old.shard_id)
+            .await
     }
 
     async fn apply_shard_transfers(
@@ -205,6 +244,7 @@ impl Collection {
                 uuid: _,
                 metadata,
                 created_at: _,
+                rescoring_strategy,
             } = &new_config;
 
             let is_core_config_updated = params != &config.params
@@ -214,6 +254,9 @@ impl Collection {
 
             let is_metadata_updated = metadata != &config.metadata;
 
+            // Read on every search, not part of the core config: no optimizer recreation
+            let is_rescoring_strategy_updated = rescoring_strategy != &config.rescoring_strategy;
+
             let is_wal_config_updated = wal_config != &config.wal_config;
             let is_strict_mode_config_updated = strict_mode_config != &config.strict_mode_config;
 
@@ -221,7 +264,8 @@ impl Collection {
                 || is_core_config_updated
                 || is_wal_config_updated
                 || is_strict_mode_config_updated
-                || is_metadata_updated;
+                || is_metadata_updated
+                || is_rescoring_strategy_updated;
 
             if !is_config_updated {
                 return Ok(());

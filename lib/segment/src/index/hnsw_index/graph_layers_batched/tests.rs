@@ -11,7 +11,9 @@ use super::*;
 use crate::data_types::vectors::VectorElementType;
 use crate::fixtures::index_fixtures::{TestRawScorerProducer, random_vector};
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
-use crate::index::hnsw_index::graph_links::{GraphLinksFormat, GraphLinksFormatParam};
+use crate::index::hnsw_index::graph_links::{
+    GraphLinksFormat, GraphLinksFormatParam, UpperReindexSource,
+};
 use crate::index::hnsw_index::tests::create_graph_layer_builder_fixture;
 use crate::types::Distance;
 use crate::vector_storage::{DEFAULT_STOPPED, RawScorerBuilder};
@@ -51,6 +53,46 @@ fn test_batched_search_matches_in_ram() {
         &vector_holder,
         &mut rng,
     );
+}
+
+/// In serverless-compatible deployments the build writes the upper
+/// reindex sidecar, and the batched reader loads it instead of the full
+/// reindex table.
+#[test]
+fn test_batched_search_with_upper_reindex_sidecar() {
+    if !common::testing::is_process_isolated() {
+        return; // Feature flags are process-global
+    }
+    // The field is private, set through the same route a config file takes.
+    let flags: common::flags::FeatureFlags =
+        serde_json::from_str(r#"{ "serverless_compatible": true }"#).unwrap();
+    common::flags::init_feature_flags(flags);
+
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let (vector_holder, graph_layers_builder) =
+        create_graph_layer_builder_fixture(1000, 8, DIM, false, false, DISTANCE, &mut rng);
+    let graph = graph_layers_builder
+        .into_graph_layers(dir.path(), GraphLinksFormatParam::Compressed, true)
+        .unwrap();
+    let sidecar = upper_reindex_path(dir.path());
+    assert!(sidecar.exists());
+    assert!(graph.files(dir.path()).contains(&sidecar));
+
+    let batched = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+    assert_eq!(
+        batched.links.upper_reindex_source(),
+        UpperReindexSource::Sidecar,
+    );
+    for point_id in 0..1000 {
+        assert_eq!(
+            batched.links.point_level(point_id).unwrap(),
+            graph.links.point_level(point_id),
+        );
+    }
+    check_matches(&graph, batched, &vector_holder, &mut rng);
 }
 
 #[test]

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collection::collection_state;
-use collection::config::CollectionConfigInternal;
+use collection::config::{CollectionConfigInternal, RescoringStrategy};
 use collection::operations::config_diff::{
     CollectionParamsDiff, DiffConfig as _, HnswConfigDiff, OptimizersConfigDiff,
     QuantizationConfigDiff,
@@ -144,16 +144,10 @@ pub enum Action {
         method: ShardTransferMethod,
     },
 
-    /// Delete points copied from the scale-down target into the remaining shards
-    DeleteMigratedPoints {
+    /// Mark the remaining shards for cleanup of points copied from the scale-down target
+    MarkScaleDownReceivers {
         collection: CollectionId,
         key: ReshardKey,
-    },
-
-    /// Clean the transfer target again after an aborted scale-down, before promoting it
-    ScaleDownCleanupAfterTransfer {
-        collection: CollectionId,
-        transfer: ShardTransfer,
     },
 
     /// Restore the hash ring that preceded `key`
@@ -264,8 +258,7 @@ impl Action {
             | Action::InitLocalShard { collection, .. }
             | Action::RegisterTransfer { collection, .. }
             | Action::SetTransferMethod { collection, .. }
-            | Action::DeleteMigratedPoints { collection, .. }
-            | Action::ScaleDownCleanupAfterTransfer { collection, .. }
+            | Action::MarkScaleDownReceivers { collection, .. }
             | Action::RevertHashRing { collection, .. }
             | Action::SetReshardingState { collection, .. }
             | Action::SetReshardingStage { collection, .. }
@@ -321,6 +314,7 @@ pub enum CollectionConfigDiff {
     SparseVectors(SparseVectorsConfig),
     StrictMode(StrictModeConfig),
     Metadata(Payload),
+    RescoringStrategy(RescoringStrategy),
 }
 
 impl CollectionConfigDiff {
@@ -383,6 +377,10 @@ impl CollectionConfigDiff {
             CollectionConfigDiff::Metadata(metadata) => {
                 config.metadata.get_or_insert_default().merge(metadata);
             }
+
+            CollectionConfigDiff::RescoringStrategy(strategy) => {
+                config.rescoring_strategy = *strategy;
+            }
         }
 
         Ok(())
@@ -408,6 +406,7 @@ pub fn apply_collection_config_diffs(
         sparse_vectors,
         strict_mode_config,
         metadata,
+        rescoring_strategy,
     } = update;
 
     let diffs = [
@@ -427,6 +426,7 @@ pub fn apply_collection_config_diffs(
             .clone()
             .map(CollectionConfigDiff::StrictMode),
         metadata.clone().map(CollectionConfigDiff::Metadata),
+        rescoring_strategy.map(CollectionConfigDiff::RescoringStrategy),
     ];
 
     let mut applied = Vec::new();

@@ -27,7 +27,7 @@ const MAX_MULTIPART_PARTS: u64 = 10_000;
 /// Parts of one file in flight at once. `WriteMultipart::write` starts an
 /// upload the moment a chunk fills, however many are already running, so
 /// without this a whole file is resident as spawned parts.
-const MAX_PARTS_IN_FLIGHT: usize = 4;
+const MAX_PARTS_IN_FLIGHT: usize = 32;
 
 pub fn run(args: UploadArgs) -> Result<()> {
     if !args.source.is_dir() {

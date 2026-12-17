@@ -1271,6 +1271,24 @@ pub enum QuantizationConfig {
 }
 
 impl QuantizationConfig {
+    /// Whether searches over these quantized vectors rescore with the original vectors when the
+    /// request does not say (`quantization.rescore` unset). Mirrors
+    /// `QuantizedVectors::default_rescoring` for the built storage.
+    pub fn rescores_by_default(&self) -> bool {
+        match self {
+            QuantizationConfig::Scalar(_) | QuantizationConfig::Product(_) => false,
+            QuantizationConfig::Binary(_) => true,
+            QuantizationConfig::Turbo(TurboQuantization { turbo }) => {
+                match turbo.bits.unwrap_or_default() {
+                    TurboQuantBitSize::Bits1
+                    | TurboQuantBitSize::Bits1_5
+                    | TurboQuantBitSize::Bits2 => true,
+                    TurboQuantBitSize::Bits4 | TurboQuantBitSize::Bits8 => false,
+                }
+            }
+        }
+    }
+
     /// If appendable_quantization feature is enabled and config supports appendable segments,
     /// returns the config for use in appendable segment; otherwise `None`.
     pub fn for_appendable_segment(opt: Option<&Self>) -> Option<Self> {
@@ -2113,6 +2131,9 @@ impl Memory {
 
     /// Whether the backing mmap should be populated on open: the cached placement primes the
     /// page cache, and the pinned placement reads the whole file into heap right after anyway.
+    ///
+    /// Components with several files decide per file instead: payload field indexes take the
+    /// placement itself and skip the files their in-RAM load doesn't read.
     pub fn populate_on_open(self) -> bool {
         match self {
             Self::Cold => false,

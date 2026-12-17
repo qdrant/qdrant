@@ -6,6 +6,7 @@ import requests
 from .helpers.collection_setup import basic_collection_setup, drop_collection
 from .helpers.helpers import qdrant_host_headers, request_with_validation
 from .helpers.settings import QDRANT_HOST
+from .helpers.snapshot import edit_snapshot_file
 
 
 @pytest.fixture(autouse=True)
@@ -91,8 +92,8 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
     assert max(vector_file_versions) >= delete_op
 
 
-def get_generations(collection_name, shard_id=0):
-    """Generations of a local shard, checking that cluster info, telemetry and the snapshot manifest agree"""
+def get_history(collection_name, shard_id=0):
+    """History of a local shard, checking that cluster info, telemetry and the snapshot manifest agree"""
     response = request_with_validation(
         api='/collections/{collection_name}/cluster',
         method="GET",
@@ -100,9 +101,9 @@ def get_generations(collection_name, shard_id=0):
     )
     assert response.ok
     local_shard = next(s for s in response.json()['result']['local_shards'] if s['shard_id'] == shard_id)
-    info = local_shard['generations']
-    assert isinstance(info['version'], int)
-    assert len(info['generations']) >= 1
+    history = local_shard['history']
+    assert isinstance(history['version'], int)
+    assert len(history['generations']) >= 1
 
     response = request_with_validation(
         api='/telemetry',
@@ -113,22 +114,22 @@ def get_generations(collection_name, shard_id=0):
     collections = response.json()['result']['collections']['collections']
     collection = next(c for c in collections if c['id'] == collection_name)
     replica_set = next(s for s in collection['shards'] if s['id'] == shard_id)
-    assert replica_set['local']['generations'] == info
+    assert replica_set['local']['history'] == history
 
     response = requests.get(
         f"{QDRANT_HOST}/collections/{collection_name}/shards/{shard_id}/snapshot/partial/manifest",
         headers=qdrant_host_headers(),
     )
     assert response.ok
-    assert response.json()['result'].get('generations', []) == info['generations']
+    assert response.json()['result'].get('generations', []) == history['generations']
 
-    return info
+    return history
 
 
 def test_shard_snapshot_operations(http_server, collection_name):
     (srv_dir, srv_url) = http_server
 
-    generations = get_generations(collection_name)
+    history = get_history(collection_name)
 
     # no snapshot on collection
     response = request_with_validation(
@@ -220,7 +221,7 @@ def test_shard_snapshot_operations(http_server, collection_name):
 
     # The recovered shard adds a generation of its own, but it stays empty until the shard
     # applies an update, so the reported history is the same
-    assert get_generations(collection_name) == generations
+    assert get_history(collection_name) == history
 
 
 @pytest.mark.timeout(20)
@@ -353,3 +354,40 @@ def test_shard_snapshot_security(collection_name):
     )
     assert not response.ok
     assert response.status_code == 404
+
+
+def _upload_with_invalid_replica_state(snapshot, endpoint):
+    snapshot = edit_snapshot_file(snapshot, 'replica_state.json', lambda _: b'{"is_local": 1}')
+    response = requests.post(
+        f"{QDRANT_HOST}{endpoint}",
+        params={'wait': 'true'},
+        files={'snapshot': ('bad.snapshot', snapshot, 'application/octet-stream')},
+        headers=qdrant_host_headers(),
+    )
+    assert response.status_code == 400
+    assert 'Snapshot replica state is invalid' in response.text
+
+
+def test_upload_shard_snapshot_with_invalid_replica_state_is_bad_request(collection_name):
+    response = requests.get(
+        f"{QDRANT_HOST}/collections/{collection_name}/shards/0/snapshot",
+        headers=qdrant_host_headers(),
+    )
+    assert response.ok
+    _upload_with_invalid_replica_state(
+        response.content,
+        f"/collections/{collection_name}/shards/0/snapshots/upload",
+    )
+
+
+def test_recover_partial_snapshot_with_invalid_replica_state_is_bad_request(collection_name):
+    response = requests.post(
+        f"{QDRANT_HOST}/collections/{collection_name}/shards/0/snapshot/partial/create",
+        json={'segments': {}},
+        headers=qdrant_host_headers(),
+    )
+    assert response.ok
+    _upload_with_invalid_replica_state(
+        response.content,
+        f"/collections/{collection_name}/shards/0/snapshot/partial/recover",
+    )

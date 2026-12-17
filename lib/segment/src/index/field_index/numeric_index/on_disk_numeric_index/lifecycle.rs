@@ -22,9 +22,19 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
+use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::Numericable;
 use crate::index::field_index::on_disk_point_to_values::{OnDiskPointToValues, StoredValue};
+use crate::types::Memory;
+
+/// Files of an [`OnDiskNumericIndex`] whose populate depends on the memory placement.
+#[derive(Debug, Clone, Copy)]
+enum NumericIndexFile {
+    /// Sorted (value, point) pairs.
+    Pairs,
+    PointToValues,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UniversalNumericIndexConfig {
@@ -41,7 +51,7 @@ where
         fs: &S::Fs,
         in_memory_index: InMemoryNumericIndex<T>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
     ) -> OperationResult<Self> {
         fs::create_dir_all(path)?;
@@ -84,9 +94,27 @@ where
                 .map(|(idx, _)| idx as PointOffsetType),
         )?;
 
-        Self::open(fs, path, populate, deleted_points)?.ok_or_else(|| {
+        Self::open(fs, path, memory, deleted_points)?.ok_or_else(|| {
             OperationError::service_error("Failed to open UniversalNumericIndex after building it")
         })
+    }
+
+    /// What `memory` means for each file of this index.
+    fn file_load(file: NumericIndexFile, memory: Memory) -> FileLoad {
+        match memory {
+            Memory::Cold => FileLoad::Lazy,
+            Memory::Cached => FileLoad::Populate,
+            // `ImmutableNumericIndex::load_from_on_disk` only walks point-to-values. Populating
+            // the sorted pairs would read them only to evict them right after.
+            Memory::Pinned => match file {
+                NumericIndexFile::PointToValues => FileLoad::Populate,
+                NumericIndexFile::Pairs => FileLoad::Lazy,
+            },
+        }
+    }
+
+    fn file_populate(file: NumericIndexFile, memory: Memory, stage: OpenStage) -> Populate {
+        Self::file_load(file, memory).populate(stage)
     }
 
     fn open_options(populate: Populate) -> OpenOptions {
@@ -105,8 +133,9 @@ where
     pub fn preopen(
         fs: &impl CachedReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
     ) -> OperationResult<bool> {
+        let stage = OpenStage::Preopen;
         // Config
         let config_path = path.join(CONFIG_PATH);
         if !fs.exists(&config_path)? {
@@ -119,13 +148,25 @@ where
 
         // Value pairs
         let pairs_path = path.join(PAIRS_PATH);
-        fs.schedule_open(&pairs_path, Some(Self::open_options(populate)), None);
+        fs.schedule_open(
+            &pairs_path,
+            Some(Self::open_options(Self::file_populate(
+                NumericIndexFile::Pairs,
+                memory,
+                stage,
+            ))),
+            None,
+        );
 
         // Block index over the value pairs; optional, absent on old segments
         fs.schedule_open(&path.join(PAIRS_BLOCK_INDEX_PATH), None, None);
 
         // Point to values
-        OnDiskPointToValues::<T, S>::preopen(fs, path, populate);
+        OnDiskPointToValues::<T, S>::preopen(
+            fs,
+            path,
+            Self::file_populate(NumericIndexFile::PointToValues, memory, stage),
+        );
 
         // "No values" mask
         preopen_deleted_mask(
@@ -138,13 +179,17 @@ where
         Ok(true)
     }
 
-    /// Open and load mmap numeric index from the given path
+    /// Open and load mmap numeric index from the given path.
+    ///
+    /// `memory` is the placement the index is opened for; it decides which files are read
+    /// up front, see `file_load`.
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        let stage = OpenStage::Open;
         let pairs_path = path.join(PAIRS_PATH);
         let config_path = path.join(CONFIG_PATH);
 
@@ -159,7 +204,7 @@ where
 
         let pairs = TypedStorage::new(fs.open(
             &pairs_path,
-            Self::open_options(populate),
+            Self::open_options(Self::file_populate(NumericIndexFile::Pairs, memory, stage)),
             Default::default(),
         )?);
 
@@ -169,7 +214,11 @@ where
             pairs.len()? as usize,
         )?;
 
-        let point_to_values = OnDiskPointToValues::open(fs, path, populate)?;
+        let point_to_values = OnDiskPointToValues::open(
+            fs,
+            path,
+            Self::file_populate(NumericIndexFile::PointToValues, memory, stage),
+        )?;
         let mut deleted = deleted_points.to_owned();
 
         // `deleted` length must match `point_to_values.len()` because it only
@@ -197,7 +246,7 @@ where
             histogram,
             max_values_per_point: config.max_values_per_point,
             compact_deleted_mask,
-            cold: !populate.to_bool::<S>(),
+            cold: memory.is_cold(),
         }))
     }
 }

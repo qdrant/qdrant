@@ -5,6 +5,7 @@ use serde_json::Value;
 use super::mutable_geo_index::read_only::ReadOnlyAppendableGeoIndex;
 use super::on_disk_geo_index::OnDiskGeoIndex;
 use super::read_ops::GeoIndexRead;
+use crate::common::operation_error::OperationResult;
 use crate::common::utils::MultiValue;
 use crate::index::field_index::geo_index::immutable_geo_index::ImmutableGeoIndex;
 use crate::index::payload_config::IndexMutability;
@@ -47,13 +48,15 @@ impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
     /// Produce a closure that maps a point id to its indexed geo values as
     /// JSON `Value`s. Mirrors `GeoIndex::value_retriever`.
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            GeoIndexRead::get_values(self, point_id)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| serde_json::to_value(v).ok())
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(GeoIndexRead::get_values(self, point_id)?
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| serde_json::to_value(v).ok())
+                    .collect())
+            },
+        )
     }
 
     /// Reports the on-disk format's mutability, mirroring
@@ -142,7 +145,7 @@ mod tests {
         assert_eq!(GeoIndexRead::points_count(&index), 3);
         assert_eq!(GeoIndexRead::points_values_count(&index), 4);
         assert_eq!(GeoIndexRead::max_values_per_point(&index), 2);
-        assert_eq!(GeoIndexRead::values_count(&index, 0), 1);
-        assert_eq!(GeoIndexRead::values_count(&index, 2), 2);
+        assert_eq!(GeoIndexRead::values_count(&index, 0).unwrap(), 1);
+        assert_eq!(GeoIndexRead::values_count(&index, 2).unwrap(), 2);
     }
 }

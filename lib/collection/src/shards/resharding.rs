@@ -52,6 +52,14 @@ impl ReshardState {
             && self.shard_key == *shard_key
     }
 
+    /// Whether this state is a later view of the resharding `old`
+    ///
+    /// A resharding restarted with the same uuid has another key, or starts over at an earlier
+    /// stage.
+    pub fn continues(&self, old: &ReshardState) -> bool {
+        self.matches(&old.key()) && self.stage >= old.stage
+    }
+
     pub fn key(&self) -> ReshardKey {
         let ReshardState {
             uuid,
@@ -119,5 +127,41 @@ impl ReshardKey {
 impl fmt::Display for ReshardKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}/{:?}", self.peer_id, self.shard_id, self.shard_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_continues() {
+        let old = ReshardState {
+            stage: ReshardingStage::ReadHashRingCommitted,
+            ..ReshardState::new(Uuid::new_v4(), ReshardingDirection::Down, 1, 2, None)
+        };
+
+        let later = ReshardState {
+            stage: ReshardingStage::WriteHashRingCommitted,
+            ..old.clone()
+        };
+        assert!(old.continues(&old));
+        assert!(later.continues(&old));
+
+        // Restarted with the same uuid
+        let restarted = ReshardState::new(old.uuid, old.direction, old.peer_id, old.shard_id, None);
+        assert!(!restarted.continues(&old));
+        let other_peer = ReshardState {
+            peer_id: 3,
+            ..old.clone()
+        };
+        assert!(!other_peer.continues(&old));
+
+        // Another resharding
+        let other = ReshardState {
+            uuid: Uuid::new_v4(),
+            ..old.clone()
+        };
+        assert!(!other.continues(&old));
     }
 }

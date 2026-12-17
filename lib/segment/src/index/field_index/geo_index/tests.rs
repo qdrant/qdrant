@@ -966,9 +966,11 @@ fn test_congruence(#[case] types: &[IndexType], #[case] deleted: bool) {
                     indices[0]
                         .get_values(point_id as PointOffsetType)
                         .unwrap()
+                        .unwrap()
                         .collect::<BTreeSet<_>>(),
                     index
                         .get_values(point_id as PointOffsetType)
+                        .unwrap()
                         .unwrap()
                         .collect::<BTreeSet<_>>(),
                 );
@@ -1304,7 +1306,7 @@ fn test_block_index_fallback_equivalence() {
 fn test_block_index_preopen() {
     let _scope = ambient::test_guard();
     use common::universal_io::{
-        CachedFs, CachedReadFs as _, Populate, ReadOnly, UniversalRead, UniversalReadFs as _,
+        CachedFs, CachedReadFs as _, ReadOnly, UniversalRead, UniversalReadFs as _,
     };
 
     type Storage = ReadOnly<MmapFile>;
@@ -1325,8 +1327,7 @@ fn test_block_index_preopen() {
     let mut cached_fs = CachedFs::new(fs.clone(), temp_dir.path()).unwrap();
     cached_fs.cache_file_info().unwrap();
     assert!(
-        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Populate::PreferBackground)
-            .unwrap()
+        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Memory::Cached).unwrap()
     );
     futures::executor::block_on(cached_fs.wait_all());
 
@@ -1334,14 +1335,10 @@ fn test_block_index_preopen() {
     fs_err::remove_file(&counts_sidecar).unwrap();
     fs_err::remove_file(&points_map_sidecar).unwrap();
 
-    let index = OnDiskGeoIndex::<Storage>::open(
-        &cached_fs,
-        temp_dir.path(),
-        Populate::PreferBackground,
-        &deleted,
-    )
-    .unwrap()
-    .unwrap();
+    let index =
+        OnDiskGeoIndex::<Storage>::open(&cached_fs, temp_dir.path(), Memory::Cached, &deleted)
+            .unwrap()
+            .unwrap();
     assert!(index.storage.counts_per_hash_block_index.is_some());
     assert!(index.storage.points_map_block_index.is_some());
     drop(index);
@@ -1351,17 +1348,12 @@ fn test_block_index_preopen() {
     let mut cached_fs = CachedFs::new(fs, temp_dir.path()).unwrap();
     cached_fs.cache_file_info().unwrap();
     assert!(
-        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Populate::PreferBackground)
-            .unwrap()
+        OnDiskGeoIndex::<Storage>::preopen(&cached_fs, temp_dir.path(), Memory::Cached).unwrap()
     );
-    let index = OnDiskGeoIndex::<Storage>::open(
-        &cached_fs,
-        temp_dir.path(),
-        Populate::PreferBackground,
-        &deleted,
-    )
-    .unwrap()
-    .unwrap();
+    let index =
+        OnDiskGeoIndex::<Storage>::open(&cached_fs, temp_dir.path(), Memory::Cached, &deleted)
+            .unwrap()
+            .unwrap();
     assert!(index.storage.counts_per_hash_block_index.is_none());
     assert!(index.storage.points_map_block_index.is_none());
 }
@@ -1398,4 +1390,52 @@ fn test_on_disk_filter_reports_unreadable_values() {
 
     let _scope = ambient::test_guard();
     assert!(index.filter(&condition).is_err());
+}
+
+/// A value read that fails under the on-disk index must surface as an error,
+/// not as a point without values.
+#[test]
+fn test_on_disk_index_reports_unreadable_values() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
+
+    use super::read_only::ReadOnlyGeoIndex;
+    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
+
+    let (mut builder, temp_dir, _db) = create_builder(IndexType::OnDisk);
+    let payload = json!({ "lon": BERLIN.lon, "lat": BERLIN.lat });
+    ambient::test(|| builder.add_point(0, &[&payload])).unwrap();
+    drop(builder.finalize().unwrap());
+
+    let _scope = ambient::test_guard();
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let index = ReadOnlyGeoIndex::<BlobFile<FlakyLocalSource>>::open_immutable(
+        &fs,
+        temp_dir.path(),
+        Memory::Cold,
+        &BitVec::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let ReadOnlyGeoIndex::OnDisk(_) = &index else {
+        panic!("a cold immutable geo index must be served from storage");
+    };
+
+    assert_eq!(index.values_count(0).unwrap(), 1);
+    assert!(!index.values_is_empty(0).unwrap());
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(index.get_values(0).map(|_| ()), "get_values");
+    assert_injected(index.values_count(0), "values_count");
+    assert_injected(index.values_is_empty(0), "values_is_empty");
+
+    // The failure was transient.
+    fail_reads.store(false, Ordering::Relaxed);
+    assert_eq!(index.values_count(0).unwrap(), 1);
 }

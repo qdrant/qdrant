@@ -6828,6 +6828,17 @@
                 "nullable": true
               }
             ]
+          },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Not shown if `auto`, the strategy recommended by this version (`by_shard`).",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -7915,6 +7926,32 @@
           "city": "London",
           "color": "green"
         }
+      },
+      "RescoringStrategy": {
+        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.",
+        "oneOf": [
+          {
+            "description": "Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`.\n\nDefault for new collections. Not shown in collection info.",
+            "type": "string",
+            "enum": [
+              "auto"
+            ]
+          },
+          {
+            "description": "Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`.\n\nCollections created before this setting existed use it.",
+            "type": "string",
+            "enum": [
+              "by_segment"
+            ]
+          },
+          {
+            "description": "`oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.",
+            "type": "string",
+            "enum": [
+              "by_shard"
+            ]
+          }
+        ]
       },
       "PayloadIndexInfo": {
         "description": "Display payload field type & index information",
@@ -10093,6 +10130,17 @@
               }
             ]
           },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Default: `auto`, the strategy recommended by this version (`by_shard`).",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
           "hnsw_config": {
             "description": "Custom params for HNSW index. If none - values from service configuration file are used.",
             "anyOf": [
@@ -10567,6 +10615,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/Payload"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "rescoring_strategy": {
+            "description": "How a search that rescores quantized results splits the rescoring across segments. Takes effect on the next search; nothing is rebuilt. `auto` returns to the strategy recommended by this version. If none - it is left unchanged.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RescoringStrategy"
               },
               {
                 "nullable": true
@@ -11087,7 +11146,7 @@
         ]
       },
       "Document": {
-        "description": "WARN: Work-in-progress, unimplemented\n\nText document for embedding. Requires inference infrastructure, unimplemented.",
+        "description": "Text document to be embedded into a vector by the specified model.\n\nThe `qdrant/bm25` model is computed by Qdrant itself and works everywhere. Other models require Qdrant Cloud Inference.",
         "type": "object",
         "required": [
           "model",
@@ -11106,7 +11165,7 @@
             "example": "jinaai/jina-embeddings-v2-base-en"
           },
           "options": {
-            "description": "Additional options for the model, will be passed to the inference service as-is. See model cards for available options.",
+            "description": "Additional options for the model. For the `qdrant/bm25` model, these are the BM25 parameters. For other models, they are passed to the inference service as-is; see model cards for available options.",
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DocumentOptions"
@@ -11209,7 +11268,7 @@
         }
       },
       "Image": {
-        "description": "WARN: Work-in-progress, unimplemented\n\nImage object for embedding. Requires inference infrastructure, unimplemented.",
+        "description": "Image to be embedded into a vector by the specified model.\n\nRequires Qdrant Cloud Inference.",
         "type": "object",
         "required": [
           "image",
@@ -11235,7 +11294,7 @@
         }
       },
       "InferenceObject": {
-        "description": "WARN: Work-in-progress, unimplemented\n\nCustom object for embedding. Requires inference infrastructure, unimplemented.",
+        "description": "Custom object to be embedded into a vector by the specified model.\n\nRequires Qdrant Cloud Inference.",
         "type": "object",
         "required": [
           "model",
@@ -11883,11 +11942,11 @@
           "state": {
             "$ref": "#/components/schemas/ReplicaState"
           },
-          "generations": {
+          "history": {
             "description": "History of the replica's data, as generations of updates. Replicas that share a generation have the same data up to where it ends on either of them, so they can be synced with partial snapshots.",
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ShardGenerationsInfo"
+                "$ref": "#/components/schemas/ShardHistory"
               },
               {
                 "nullable": true
@@ -11913,7 +11972,7 @@
           "ManualRecovery"
         ]
       },
-      "ShardGenerationsInfo": {
+      "ShardHistory": {
         "description": "Generations of a shard, with the version they were judged against. Both are needed to tell how much history two replicas share.",
         "type": "object",
         "required": [
@@ -12381,8 +12440,8 @@
             "type": "boolean"
           },
           "pipnn_graph_building": {
-            "description": "Build the main HNSW graph of large segments with PiPNN instead of inserting point by point. When disabled, PiPNN is *never* used and graphs are built with HNSW, whatever the `indexing_algorithm` of the HNSW config. When enabled, the `auto` algorithm uses PiPNN where it applies: segments that are large enough, have no older graph to build from, and whose vectors support it. Only changes how graphs are built: the resulting graph has the same format either way.\n\nDisabled by default.",
-            "default": false,
+            "description": "Build the main HNSW graph of large segments with PiPNN instead of inserting point by point. When disabled, PiPNN is *never* used and graphs are built with HNSW, whatever the `indexing_algorithm` of the HNSW config. When enabled, the `auto` algorithm uses PiPNN where it applies: segments that are large enough, have no older graph to build from, and whose vectors support it. Only changes how graphs are built: the resulting graph has the same format either way.\n\nEnabled by default.",
+            "default": true,
             "type": "boolean"
           },
           "serverless_compatible": {
@@ -12673,6 +12732,7 @@
           "hnsw_config",
           "optimizer_config",
           "params",
+          "rescoring_strategy",
           "wal_config"
         ],
         "properties": {
@@ -12725,6 +12785,9 @@
                 "nullable": true
               }
             ]
+          },
+          "rescoring_strategy": {
+            "$ref": "#/components/schemas/RescoringStrategy"
           }
         }
       },
@@ -12890,11 +12953,11 @@
               }
             ]
           },
-          "generations": {
+          "history": {
             "description": "History of the shard's data, as generations of updates. Replicas that share a generation have the same data up to where it ends on either of them, so they can be synced with partial snapshots.",
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ShardGenerationsInfo"
+                "$ref": "#/components/schemas/ShardHistory"
               },
               {
                 "nullable": true
@@ -17599,11 +17662,11 @@
               }
             ]
           },
-          "generations": {
+          "history": {
             "description": "History of the replica's data, as generations of updates. Replicas that share a generation have the same data up to where it ends on either of them, so they can be synced with partial snapshots.",
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ShardGenerationsInfo"
+                "$ref": "#/components/schemas/ShardHistory"
               },
               {
                 "nullable": true

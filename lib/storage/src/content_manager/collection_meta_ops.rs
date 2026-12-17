@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Utc};
 use collection::config::{
     CollectionConfigInternal, CollectionParams, IdTrackerParams, PayloadStorageParams,
-    ShardingMethod,
+    RescoringStrategy, ShardingMethod,
 };
 use collection::operations::config_diff::{
     CollectionParamsDiff, HnswConfigDiff, OptimizersConfigDiff, QuantizationConfigDiff,
@@ -52,6 +52,16 @@ pub static NESTED_PAYLOAD_INDEX_FROM_VERSION: LazyLock<semver::Version> =
 /// version. Otherwise upgraded and old peers would apply the same entry differently.
 pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.20.3-dev").unwrap());
+
+/// First version that applies a transfer start operation in this order:
+/// set the destination replica state first and register the transfer last.
+///
+/// Once every peer runs this version, a registered transfer means the start was applied completely.
+///
+/// Older peers register the transfer first. If such a peer crashed in between the two steps,
+/// the transfer is registered, but the replica state might not be set yet.
+pub(crate) static REGISTER_TRANSFER_LAST_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
 
 // *Operation wrapper structure is only required for better OpenAPI generation
 
@@ -184,6 +194,10 @@ pub struct CreateCollection {
     #[serde(default)]
     #[validate(nested)]
     pub id_tracker: Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Default: `auto`, the strategy recommended by this version (`by_shard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
     /// Custom params for HNSW index. If none - values from service configuration file are used.
     #[validate(nested)]
     pub hnsw_config: Option<HnswConfigDiff>,
@@ -405,6 +419,11 @@ pub struct UpdateCollection {
     /// Individual keys can be removed by setting their value to `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Payload>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Takes effect on the next search; nothing is rebuilt. `auto` returns to the strategy
+    /// recommended by this version. If none - it is left unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
 }
 
 /// Operation for updating parameters of the existing collection
@@ -429,6 +448,7 @@ impl UpdateCollectionOperation {
                 sparse_vectors: None,
                 strict_mode_config: None,
                 metadata: None,
+                rescoring_strategy: None,
             },
             shard_replica_changes: None,
         }
@@ -647,6 +667,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             uuid,
             metadata,
             created_at,
+            rescoring_strategy,
         } = value;
 
         let CollectionParams {
@@ -672,6 +693,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             on_disk_payload,
             payload,
             id_tracker,
+            rescoring_strategy: Some(rescoring_strategy),
             hnsw_config: Some(hnsw_config.into()),
             wal_config: Some(wal_config.into()),
             optimizers_config: Some(optimizer_config.into()),
