@@ -8042,6 +8042,7 @@ pub struct DeletePointVectors {
     pub points_selector: ::core::option::Option<PointsSelector>,
     /// List of vector names to delete
     #[prost(message, optional, tag = "4")]
+    #[validate(custom(function = "crate::grpc::validate::validate_vectors_to_delete"))]
     pub vectors: ::core::option::Option<VectorsSelector>,
     /// Write ordering guarantees
     #[prost(message, optional, tag = "5")]
