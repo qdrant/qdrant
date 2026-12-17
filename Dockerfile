@@ -183,6 +183,7 @@ FROM qdrant-${GPU:+gpu-}${GPU:-cpu} AS qdrant
 ARG PACKAGES
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates tzdata libunwind8 $PACKAGES \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/lib/dpkg/status-old
