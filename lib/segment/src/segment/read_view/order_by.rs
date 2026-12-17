@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::sync::atomic::AtomicBool;
 
 use common::condition_checker::ConditionChecker;
-use common::iterator_ext::IteratorExt;
+use common::iterator_ext::{FallibleIteratorExt, IteratorExt};
 use common::types::{DeferredBehavior, PointOffsetType};
 use itertools::{Either, Itertools};
 
@@ -114,7 +114,7 @@ where
             .stream_range(&order_by.as_range())?
             // We can't early-stop the iterator for deferred points because the items are sorted
             // lexicographically by type `(T, internalID)`.
-            .filter(|&(_, internal_id)| {
+            .filter_ok(|&(_, internal_id)| {
                 deferred_behavior.with_deferred_points()
                     || internal_id < self.deferred_internal_id().unwrap_or(PointOffsetType::MAX)
             });
@@ -125,13 +125,13 @@ where
         };
 
         let filtered_iter = match filter {
-            None => Either::Left(directed_range_iter.map(Ok)),
+            None => Either::Left(directed_range_iter),
             Some(filter) => {
                 let filter_context = self.payload_index.filter_context(filter)?;
 
                 Either::Right(
                     directed_range_iter
-                        .try_filter(move |(_, internal_id)| filter_context.check(*internal_id)),
+                        .try_filter_ok(move |(_, internal_id)| filter_context.check(*internal_id)),
                 )
             }
         };

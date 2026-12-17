@@ -106,18 +106,20 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
-        let boxed: Box<dyn DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> = match self {
-            NumericIndexInner::Mutable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            NumericIndexInner::Immutable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            NumericIndexInner::OnDisk(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-        };
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
+        let boxed: Box<dyn DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_> =
+            match self {
+                NumericIndexInner::Mutable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                NumericIndexInner::Immutable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                NumericIndexInner::OnDisk(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+            };
         Ok(boxed)
     }
 
