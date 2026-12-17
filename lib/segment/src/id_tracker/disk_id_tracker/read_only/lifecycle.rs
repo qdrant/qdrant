@@ -143,6 +143,7 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
             path: segment_path.to_path_buf(),
             reader,
             versions,
+            deleted_count: deleted.count_ones(),
             deleted,
             delete_log,
         };

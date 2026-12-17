@@ -366,6 +366,12 @@ fn deletion_and_live_reload() {
         assert_eq!(read_only.external_id(*offset), None);
     }
 
+    // The reader keeps its deleted count in step with the deleted set, and a reload with
+    // nothing new leaves it alone.
+    assert_eq!(read_only.deleted_point_count(), disk.deleted_point_count());
+    assert!(read_only.live_reload(&MmapFs).unwrap().deleted.is_empty());
+    assert_eq!(read_only.deleted_point_count(), disk.deleted_point_count());
+
     // Batch lookups agree with the single-point paths after the deletions too.
     assert_batch_parity(&disk);
     assert_batch_parity(&read_only);

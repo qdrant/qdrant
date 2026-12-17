@@ -110,7 +110,7 @@ impl<S: UniversalRead> IdTrackerRead for ReadOnlyDiskIdTracker<S> {
     }
 
     fn deleted_point_count(&self) -> usize {
-        self.mappings_ref_lossy().deleted().count_ones()
+        self.deleted_count
     }
 
     fn deleted_point_bitslice(&self) -> &BitSlice {
