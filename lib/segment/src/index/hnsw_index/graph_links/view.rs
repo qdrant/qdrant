@@ -250,6 +250,15 @@ impl GraphLinksView<'_> {
         }
     }
 
+    /// The links a compressed format sorts: the first `m` of the level. A graph with payload
+    /// blocks fills them with main graph links before it adds the links of the blocks. Only the
+    /// compressed format keeps that padding: the plain format gives all of its links, and the
+    /// format with vectors can give links of blocks among its first `m`.
+    pub(super) fn main_links(&self, point_id: PointOffsetType, level: usize) -> LinksIterator<'_> {
+        self.links(point_id, level)
+            .map_right(PackedLinksIterator::sorted_only)
+    }
+
     /// Returns a tuple of three elements:
     /// - Base vector (only on level 0, empty slice on higher levels).
     /// - Links iterator.

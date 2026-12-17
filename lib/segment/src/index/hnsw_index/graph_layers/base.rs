@@ -31,6 +31,32 @@ pub trait GraphLayersBase {
     /// Get M based on current level
     fn get_m(&self, level: usize) -> usize;
 
+    /// Like [`Self::for_each_link`], without the links of payload blocks: those only help
+    /// searches with filters.
+    fn for_each_main_link<F>(&self, point_id: PointOffsetType, level: usize, f: F)
+    where
+        F: FnMut(PointOffsetType),
+    {
+        self.for_each_link(point_id, level, f);
+    }
+
+    /// The links a search through `points_scorer` follows.
+    fn for_each_search_link<F>(
+        &self,
+        point_id: PointOffsetType,
+        level: usize,
+        points_scorer: &FilteredScorer,
+        f: F,
+    ) where
+        F: FnMut(PointOffsetType),
+    {
+        if points_scorer.filters().is_unfiltered() {
+            self.for_each_main_link(point_id, level, f);
+        } else {
+            self.for_each_link(point_id, level, f);
+        }
+    }
+
     /// Beam search for closest points within a single graph layer.
     ///
     /// See [module docs](super) for comparison with other search functions.
@@ -56,7 +82,7 @@ pub trait GraphLayersBase {
             }
 
             points_ids.clear();
-            self.for_each_link(candidate.idx, level, |link| {
+            self.for_each_search_link(candidate.idx, level, points_scorer, |link| {
                 if !visited_list.check(link) {
                     points_ids.push(link);
                 }
@@ -240,7 +266,7 @@ pub trait GraphLayersBase {
             changed = false;
 
             links.clear();
-            self.for_each_link(current_point.idx, level, |link| {
+            self.for_each_search_link(current_point.idx, level, points_scorer, |link| {
                 links.push(link);
             });
 

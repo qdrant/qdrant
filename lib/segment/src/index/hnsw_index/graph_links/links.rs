@@ -188,6 +188,11 @@ impl GraphLinks {
     }
 
     #[inline]
+    pub fn main_links(&self, point_id: PointOffsetType, level: usize) -> LinksIterator<'_> {
+        self.view().main_links(point_id, level)
+    }
+
+    #[inline]
     pub fn links_empty(&self, point_id: PointOffsetType, level: usize) -> bool {
         self.view().links_empty(point_id, level)
     }

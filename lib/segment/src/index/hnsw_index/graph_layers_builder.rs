@@ -379,6 +379,7 @@ impl GraphLayersBuilder {
             Self::merge_point_links(
                 &mut self.links_layers[point_id],
                 layers.into_iter().map(RwLock::into_inner),
+                self.hnsw_m,
                 &mut visited_list,
             );
         }
@@ -391,6 +392,7 @@ impl GraphLayersBuilder {
     fn merge_point_links(
         current_layers: &mut LockedLayersContainer,
         other_layers: impl IntoIterator<Item = LinksContainer>,
+        hnsw_m: HnswM,
         visited_list: &mut VisitedListHandle,
     ) {
         for (level, other_links) in other_layers.into_iter().enumerate() {
@@ -403,11 +405,12 @@ impl GraphLayersBuilder {
             current_links.iter().for_each(|x| {
                 visited_list.check_and_update_visited(x);
             });
-            for other_link in other_links.into_vec() {
-                if !visited_list.check_and_update_visited(other_link) {
-                    current_links.push(other_link);
-                }
-            }
+            let new_links = other_links
+                .into_vec()
+                .into_iter()
+                .filter(|&link| !visited_list.check_and_update_visited(link))
+                .collect();
+            append_merged_links(current_links, new_links, hnsw_m.level_m(level));
         }
     }
 
@@ -421,14 +424,17 @@ impl GraphLayersBuilder {
         for (local_id, layers) in block.links_layers.into_iter().enumerate() {
             let current_layers = &mut self.links_layers[to_global[local_id] as usize];
             for (level, block_links) in layers.into_iter().enumerate() {
+                let level_m = self.hnsw_m.level_m(level);
                 let current_links = current_layers[level].get_mut();
+                // A point holds a few dozen links at most, so a scan is cheap.
+                let mut new_links: Vec<PointOffsetType> = Vec::new();
                 for local_link in block_links.into_inner().into_vec() {
                     let link = to_global[local_link as usize];
-                    // A point holds a few dozen links at most, so a scan is cheap.
-                    if !current_links.links().contains(&link) {
-                        current_links.push(link);
+                    if !current_links.links().contains(&link) && !new_links.contains(&link) {
+                        new_links.push(link);
                     }
                 }
+                append_merged_links(current_links, new_links, level_m);
             }
         }
         self.entry_points
@@ -699,6 +705,26 @@ impl GraphLayersBuilder {
         } else {
             sum as f32 / count as f32
         }
+    }
+}
+
+/// Append links merged from another graph after repeats of the last own link that fill the
+/// first `level_m` places. Packed links skip the repeats, and unfiltered searches follow only
+/// the first `level_m` links, so they keep to the graph's own links.
+fn append_merged_links(
+    links: &mut LinksContainer,
+    new_links: Vec<PointOffsetType>,
+    level_m: usize,
+) {
+    if !new_links.is_empty()
+        && let Some(&last) = links.links().last()
+    {
+        while links.links().len() < level_m {
+            links.push(last);
+        }
+    }
+    for link in new_links {
+        links.push(link);
     }
 }
 
@@ -1115,7 +1141,7 @@ mod tests {
         eprintln!("graph_layers.links_layers[910] = {links910:#?}",);
 
         let total_edges: usize = (0..NUM_VECTORS)
-            .map(|i| graph_layers.links.links(i as PointOffsetType, 0).len())
+            .map(|i| graph_layers.links.links(i as PointOffsetType, 0).count())
             .sum();
         let avg_connectivity = total_edges as f64 / NUM_VECTORS as f64;
         eprintln!("avg_connectivity = {avg_connectivity:#?}");

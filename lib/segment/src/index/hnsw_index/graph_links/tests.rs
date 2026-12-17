@@ -95,9 +95,15 @@ fn random_links(
                     let mut max_links_count = hnsw_m.level_m(level);
                     max_links_count *= 2; // Simulate additional payload links.
                     let links_count = rng.random_range(0..max_links_count);
-                    (0..links_count)
-                        .map(|_| rng.random_range(0..points_count) as PointOffsetType)
-                        .collect()
+                    // Distinct, as in a graph: packed links read a repeat as padding.
+                    let mut links = Vec::with_capacity(links_count);
+                    while links.len() < links_count {
+                        let link = rng.random_range(0..points_count) as PointOffsetType;
+                        if !links.contains(&link) {
+                            links.push(link);
+                        }
+                    }
+                    links
                 })
                 .collect()
         })
@@ -357,7 +363,7 @@ fn test_graph_links_construction(#[case] format: GraphLinksFormat) {
     check(vec![
         vec![vec![1, 2, 5, 6]],
         vec![vec![0, 2, 7, 8], vec![], vec![34, 45, 10]],
-        vec![vec![0, 1, 1, 2], vec![3, 5, 9], vec![9, 8], vec![9], vec![]],
+        vec![vec![0, 1, 2], vec![3, 5, 9], vec![9, 8], vec![9], vec![]],
         vec![vec![0, 1, 5, 6], vec![1, 5, 0]],
         vec![vec![0, 1, 9, 18], vec![1, 5, 6], vec![5], vec![9]],
     ]);

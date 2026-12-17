@@ -37,6 +37,8 @@ pub struct ReadOnlyDiskIdTracker<S: UniversalRead> {
     /// [`live_reload`](Self::live_reload). Searches need it whole, and at 1 bit
     /// per point it is cheap to hold.
     deleted: BitVec,
+    /// Set bits in `deleted`: searches ask for it, and counting them reads the whole set.
+    deleted_count: usize,
 
     /// The delete log and the deletes held from it.
     delete_log: GatedDeleteLog<S>,
@@ -61,6 +63,7 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
                 && !*bit
             {
                 *bit = true;
+                self.deleted_count += 1;
                 newly.push(slot);
             }
         }

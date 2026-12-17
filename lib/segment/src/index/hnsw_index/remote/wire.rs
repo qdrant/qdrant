@@ -286,6 +286,30 @@ pub fn max_upper_levels(point_count: usize) -> usize {
     2 * point_count + MAX_LEVEL
 }
 
+/// `links` without the repeats of the last main link that pad the main links to `main_links`
+/// places before merged block links (see `append_merged_links`). Other repeats are kept, so
+/// validation still rejects them.
+fn without_padding(
+    links: &[PointOffsetType],
+    main_links: usize,
+) -> impl Iterator<Item = PointOffsetType> + '_ {
+    let padding = match links.get(..main_links) {
+        Some(main @ [.., last]) if links.len() > main_links => {
+            let first = main
+                .iter()
+                .rposition(|link| link != last)
+                .map_or(0, |i| i + 1);
+            first + 1..main_links
+        }
+        Some(_) | None => 0..0,
+    };
+    links
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| !padding.contains(i))
+        .map(|(_, &link)| link)
+}
+
 impl WireGraph {
     /// Check the shape of the graph (§4.7). The graph replaces a locally built one, so it must
     /// keep the invariants the local build keeps.
@@ -355,7 +379,7 @@ impl WireGraph {
                 }
                 // The degree is checked, so the list is short
                 sorted_links.clear();
-                sorted_links.extend_from_slice(links);
+                sorted_links.extend(without_padding(links, limits.main_m.level_m(l)));
                 sorted_links.sort_unstable();
                 if let Some(pair) = sorted_links.windows(2).find(|pair| pair[0] == pair[1]) {
                     return err(format!(
@@ -566,6 +590,47 @@ mod tests {
         let builder = g.clone().into_graph_layers_builder(HnswM::new(2, 4), 10, 1);
         let back = WireGraph::from_graph_layers_builder(&builder);
         assert_eq!(back, g);
+    }
+
+    /// Checks a graph where point 2 has `links` on level 0 and is in a block with point 3.
+    fn check_block_links(links: &[PointOffsetType]) -> OperationResult<()> {
+        let mut all_links = vec![2];
+        all_links.extend_from_slice(links);
+        let g = WireGraph {
+            format_version: GRAPH_FORMAT_VERSION_V1,
+            levels: vec![0, 0, 1, 0],
+            link_counts: vec![1, 0, u32::try_from(links.len()).unwrap(), 0, 0],
+            links: all_links,
+            entry_points: vec![EntryPoint {
+                point_id: 2,
+                level: 1,
+            }],
+            extra_entry_points: vec![],
+        };
+        let deleted: BitVec = [false; 4].into_iter().collect();
+        let params = params(4);
+        let mut plan = BlockPlan::default();
+        plan.push(
+            "f",
+            false,
+            PlannedBlock {
+                cardinality: 2,
+                points: vec![2, 3],
+            },
+        );
+        g.validate(&GraphLimits::new(&params, &plan, &deleted))
+    }
+
+    #[test]
+    fn accepts_padded_main_links_only() {
+        // Main links 0 and 1, padded to the 4 main places, then block link 3
+        check_block_links(&[0, 1, 1, 1, 3]).unwrap();
+        // A repeat that is not padding
+        assert!(check_block_links(&[0, 1, 0, 1, 3]).is_err());
+        assert!(check_block_links(&[0, 0, 0, 0, 0]).is_err());
+        assert!(check_block_links(&[0, 1, 1, 1, 1]).is_err());
+        // Padding without block links after it
+        assert!(check_block_links(&[0, 1, 1, 1]).is_err());
     }
 
     #[test]

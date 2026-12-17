@@ -98,6 +98,7 @@ pub fn iterate_packed_links(
         remaining_bits,
         remaining_bits_target,
         current_delta: 0,
+        first: true,
     }
 }
 
@@ -140,14 +141,34 @@ pub struct PackedLinksIterator<'a> {
     remaining_bits: usize,
     remaining_bits_target: usize,
     current_delta: u32,
+    first: bool,
 }
 
 impl PackedLinksIterator<'_> {
+    /// Stops after the first `sorted_count` links, the ones [`pack_links`] sorts.
+    pub fn sorted_only(mut self) -> Self {
+        // With sorted values, `remaining_bits` starts past the header and the target includes it.
+        let unsorted = if self.remaining_bits > self.remaining_bits_target {
+            self.remaining_bits_target - HEADER_BITS as usize
+        } else {
+            self.remaining_bits
+        };
+        self.remaining_bits -= unsorted;
+        self.remaining_bits_target -= unsorted;
+        self
+    }
+
+    /// `None` for a repeat of the previous link.
     #[inline]
-    fn next_sorted(&mut self) -> u32 {
-        self.current_delta = self.current_delta.wrapping_add(self.reader.read::<u32>());
+    fn next_sorted(&mut self) -> Option<u32> {
+        let delta = self.reader.read::<u32>();
         self.remaining_bits -= self.reader.bits() as usize;
-        self.current_delta
+        if delta == 0 && !self.first {
+            return None;
+        }
+        self.first = false;
+        self.current_delta = self.current_delta.wrapping_add(delta);
+        Some(self.current_delta)
     }
 
     #[inline]
@@ -166,13 +187,15 @@ impl Iterator for PackedLinksIterator<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<u32> {
-        if self.remaining_bits > self.remaining_bits_target {
+        while self.remaining_bits > self.remaining_bits_target {
             let value = self.next_sorted();
             if self.remaining_bits <= self.remaining_bits_target {
                 // It was the last sorted value.
                 self.reader.set_bits(self.bits_per_unsorted);
             }
-            return Some(value);
+            if value.is_some() {
+                return value;
+            }
         }
 
         self.next_unsorted()
@@ -185,7 +208,9 @@ impl Iterator for PackedLinksIterator<'_> {
     #[inline]
     fn fold<Acc, F: FnMut(Acc, u32) -> Acc>(mut self, mut acc: Acc, mut f: F) -> Acc {
         while self.remaining_bits > self.remaining_bits_target {
-            acc = f(acc, self.next_sorted());
+            if let Some(value) = self.next_sorted() {
+                acc = f(acc, value);
+            }
         }
 
         self.reader.set_bits(self.bits_per_unsorted);
@@ -206,11 +231,10 @@ impl Iterator for PackedLinksIterator<'_> {
             sorted = 0;
             unsorted = self.remaining_bits / self.reader.bits() as usize;
         }
-        (sorted + unsorted, Some(sorted + unsorted))
+        // Repeats of a sorted value are skipped, so only the unsorted ones are certain.
+        (unsorted, Some(sorted + unsorted))
     }
 }
-
-impl ExactSizeIterator for PackedLinksIterator<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -220,7 +244,44 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::iterator_ext::{check_exact_size_iterator_len, check_iterator_fold};
+    use crate::iterator_ext::check_iterator_fold;
+
+    #[test]
+    fn test_sorted_only_and_repeats() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..1000 {
+            let sorted_count = rng.random_range(1..40);
+            let bits = rng.random_range(MIN_BITS_PER_VALUE..=32);
+            let (total, main_count) = (rng.random_range(0..80), rng.random_range(0..=sorted_count));
+            let max = u32::MAX >> (32 - bits);
+            let mut ids = (0..total).map(|_| rng.random_range(0..=max)).unique();
+            let mut raw = ids.by_ref().take(main_count).collect_vec();
+            let tail = ids.collect_vec();
+            // Pad the main links as `append_merged_links` does.
+            if !tail.is_empty()
+                && let Some(&last) = raw.last()
+            {
+                raw.resize(sorted_count, last);
+            }
+            raw.extend(tail);
+            let head = raw
+                .iter()
+                .take(sorted_count)
+                .sorted()
+                .dedup()
+                .copied()
+                .collect_vec();
+            let all = raw.iter().sorted().dedup().copied().collect_vec();
+
+            let mut packed = Vec::new();
+            pack_links(&mut packed, &mut raw, bits, sorted_count);
+            let links = || iterate_packed_links(&packed, bits, sorted_count);
+            assert_eq!(links().sorted().collect_vec(), all);
+            assert_eq!(links().sorted_only().sorted().collect_vec(), head);
+            check_iterator_fold(links);
+            check_iterator_fold(|| links().sorted_only());
+        }
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Cases {
@@ -287,11 +348,6 @@ mod tests {
             assert_eq!(raw_links_updated, unpacked);
 
             check_iterator_fold(|| iterate_packed_links(&links, bits_per_unsorted, sorted_count));
-            check_exact_size_iterator_len(iterate_packed_links(
-                &links,
-                bits_per_unsorted,
-                sorted_count,
-            ));
 
             for _ in 0..10 {
                 let len = packed_links_size(&links, bits_per_unsorted, sorted_count, total_count);
