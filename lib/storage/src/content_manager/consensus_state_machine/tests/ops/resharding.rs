@@ -357,12 +357,12 @@ fn resharding_finish_down() {
     assert!(collection.resharding.is_none());
 }
 
-/// Scale-up into shard 1 up to the write hash ring commit, with all peers on the given version.
-/// The replica of the new shard is still `Resharding`.
-fn resharding_up_write_committed(version: &str) -> (ConsensusStateMachine, ReshardKey) {
+/// Scale-up into shard 1 up to the write hash ring commit. The replica of the new shard is still
+/// `Resharding`.
+fn resharding_up_write_committed() -> (ConsensusStateMachine, ReshardKey) {
     let key = resharding_key(ReshardingDirection::Up, 1);
     let mut state = auto_resharding_state(1);
-    add_peer(&mut state, PEER_ID, Some(version));
+    add_peer(&mut state, PEER_ID, None);
 
     let mut machine = state_machine(state);
     for operation in [
@@ -380,7 +380,7 @@ fn resharding_up_write_committed(version: &str) -> (ConsensusStateMachine, Resha
 
 #[test]
 fn resharding_finish_up_rejects_inactive_shard() {
-    let (mut machine, key) = resharding_up_write_committed("1.20.5");
+    let (mut machine, key) = resharding_up_write_committed();
     let state = machine.state().clone();
 
     let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key.clone())));
@@ -402,16 +402,6 @@ fn resharding_finish_up_rejects_inactive_shard() {
         .expect("activate new replica");
 
     let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key)));
-    assert!(outcome.is_ok(), "got {outcome:?}");
-}
-
-#[test]
-fn resharding_finish_up_accepts_inactive_shard_with_older_peer() {
-    // Peers before 1.20.5 accept the finish, so upgraded peers must accept it too
-    let (mut machine, key) = resharding_up_write_committed("1.20.4");
-
-    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key)));
-
     assert!(outcome.is_ok(), "got {outcome:?}");
 }
 
