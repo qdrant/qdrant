@@ -8,15 +8,25 @@
 //! A shard that can't be cleaned yet keeps its marker until the next event, and is reported as not
 //! clean. Nothing retries on a timer: a cleanup request through the API (cluster manager, before
 //! it starts a resharding) cleans a marked shard too.
+//!
+//! A write routed with the hash ring of the aborted scale-down can still reach a receiver after
+//! its cleanup: from a peer that applies the abort later, or from a request in flight. A local
+//! write that inserts points outside the shard's hash ring marks the shard again, see
+//! [`StrayPointCheck`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cancel::CancellationToken;
+use segment::types::PointIdType;
 use tokio::runtime::Handle;
 
 use super::Collection;
 use super::clean::ShardCleanTasks;
+use crate::hash_ring::HashRingRouter;
+use crate::operations::CollectionUpdateOperations;
+use crate::operations::point_ops::PointOperations;
+use crate::shards::shard::ShardId;
 use crate::shards::shard_holder::WeakShardHolder;
 
 /// Runs marker cleanup passes, at most one at a time per collection
@@ -182,6 +192,102 @@ impl Collection {
             cleanup: self.marker_cleanup.0.clone(),
             runtime: self.update_runtime.clone(),
         }
+    }
+
+    /// Check to run once `operation` was applied to shard `shard_id`, `None` if it inserts no
+    /// points
+    pub(super) fn stray_point_check(
+        &self,
+        shard_id: ShardId,
+        operation: &CollectionUpdateOperations,
+    ) -> Option<StrayPointCheck> {
+        Some(StrayPointCheck {
+            trigger: self.marker_cleanup_trigger(),
+            shard_id,
+            point_ids: inserted_point_ids(operation)?,
+        })
+    }
+}
+
+/// Marks a local shard for cleanup if a write inserted points that its hash ring routes elsewhere
+///
+/// Run it after the write was applied: the cleanup it triggers drains the update queue first, so
+/// it sees these points.
+pub(super) struct StrayPointCheck {
+    trigger: MarkerCleanupTrigger,
+    shard_id: ShardId,
+    point_ids: Vec<PointIdType>,
+}
+
+impl StrayPointCheck {
+    pub(super) async fn run(self) {
+        let Self {
+            trigger,
+            shard_id,
+            point_ids,
+        } = self;
+
+        let Some(shard_holder) = trigger.weak_shard_holder.upgrade() else {
+            return;
+        };
+
+        {
+            let shard_holder = shard_holder.read().await;
+
+            // During a resharding points are in both rings, its end cleans the shards
+            let ring = match shard_holder.hash_ring_router(shard_id) {
+                Some(ring @ HashRingRouter::Single(_)) => ring,
+                Some(HashRingRouter::Resharding { .. }) | None => return,
+            };
+            let Some(stray) = point_ids
+                .iter()
+                .find(|&&point_id| !ring.is_in_shard(&point_id, shard_id))
+            else {
+                return;
+            };
+
+            let Some(replica_set) = shard_holder.get_shard(shard_id) else {
+                return;
+            };
+            if !replica_set.holds_local_data().await {
+                return;
+            }
+
+            log::warn!(
+                "Point {stray} was written to shard {shard_id} of collection {}, outside its hash \
+                 ring, marking the shard for cleanup",
+                trigger.collection_id,
+            );
+            if let Err(err) = shard_holder.cleanup_markers.mark(replica_set) {
+                log::warn!("Failed to mark shard {shard_id} for cleanup: {err}");
+                return;
+            }
+        }
+
+        trigger.trigger();
+    }
+}
+
+/// Points an operation may insert, `None` if it inserts none
+///
+/// A transfer target holding a source's stray points is marked by the transfer itself.
+fn inserted_point_ids(operation: &CollectionUpdateOperations) -> Option<Vec<PointIdType>> {
+    match operation {
+        CollectionUpdateOperations::PointOperation(op) => match op {
+            PointOperations::UpsertPoints(_)
+            | PointOperations::UpsertPointsConditional(_)
+            | PointOperations::UpsertPointsRaw(_) => op.point_ids(),
+            PointOperations::DeletePoints { .. }
+            | PointOperations::DeletePointsByFilter(_)
+            | PointOperations::SyncPoints(_)
+            | PointOperations::SyncPointsRaw(_) => None,
+        },
+        CollectionUpdateOperations::VectorOperation(_)
+        | CollectionUpdateOperations::PayloadOperation(_)
+        | CollectionUpdateOperations::FieldIndexOperation(_)
+        | CollectionUpdateOperations::VectorNameOperation(_) => None,
+        #[cfg(feature = "staging")]
+        CollectionUpdateOperations::StagingOperation(_) => None,
     }
 }
 
