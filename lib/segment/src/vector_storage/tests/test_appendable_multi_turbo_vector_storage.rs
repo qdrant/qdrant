@@ -113,10 +113,21 @@ fn delete_both(
     );
 }
 
+/// What the multi storage holds for a deleted point.
+#[derive(Clone, Copy)]
+enum DeletedSlots {
+    /// The records it had, as the dense storage does.
+    Kept,
+    /// An empty slot without records: `update_from` drops the records of
+    /// deleted vectors, where the dense storage copies them.
+    Empty,
+}
+
 /// Full observable-state comparison of the two storages.
 fn assert_congruent(
     dense: &AppendableMmapTurboVectorStorage,
     multi: &AppendableMmapMultiTurboVectorStorage,
+    deleted_slots: DeletedSlots,
     ctx: &str,
 ) {
     assert_eq!(dense.distance(), multi.distance(), "{ctx}: distance");
@@ -167,6 +178,24 @@ fn assert_congruent(
                 .unwrap_or(false),
             "{ctx}: deleted bit at {key}",
         );
+
+        match deleted_slots {
+            DeletedSlots::Kept => {}
+            DeletedSlots::Empty if dense.is_deleted_vector(key) => {
+                assert!(
+                    multi.get_multi_tq::<Random>(key).is_empty(),
+                    "{ctx}: records of deleted vector at {key}",
+                );
+                let multi_vec = to_multi(multi.get_vector::<Random>(key));
+                assert_eq!(multi_vec.dim, dense.vector_dim(), "{ctx}: dim at {key}");
+                assert!(
+                    multi_vec.flattened_vectors.is_empty(),
+                    "{ctx}: decoded deleted vector at {key}",
+                );
+                continue;
+            }
+            DeletedSlots::Empty => {}
+        }
 
         // A count=1 blob is exactly one encoded record.
         assert_eq!(
@@ -247,7 +276,7 @@ fn congruent_upsert_read_all_distances() {
                     insert_both(&mut dense, &mut multi, key, &v);
                 }
                 let ctx = format!("live (dim {dim}, {distance:?}, seed {seed:#x})");
-                assert_congruent(&dense, &multi, &ctx);
+                assert_congruent(&dense, &multi, DeletedSlots::Kept, &ctx);
 
                 dense.flusher()().unwrap();
                 multi.flusher()().unwrap();
@@ -256,7 +285,7 @@ fn congruent_upsert_read_all_distances() {
                 let (dense, multi) =
                     open_both_appendable(dense_dir.path(), multi_dir.path(), dim, distance, false);
                 let ctx = format!("reloaded (dim {dim}, {distance:?}, seed {seed:#x})");
-                assert_congruent(&dense, &multi, &ctx);
+                assert_congruent(&dense, &multi, DeletedSlots::Kept, &ctx);
             }
         }
     }
@@ -285,7 +314,7 @@ fn run_congruence_scenario(dim: usize, distance: Distance, seed: u64, ops: usize
     let mut in_ram = rng.random_range(0..2) == 0;
     let (mut dense, mut multi) =
         open_both_appendable(dense_dir.path(), multi_dir.path(), dim, distance, in_ram);
-    assert_congruent(&dense, &multi, "empty");
+    assert_congruent(&dense, &multi, DeletedSlots::Kept, "empty");
 
     for op_idx in 0..ops {
         // Force growth while empty; otherwise pick a weighted op.
@@ -323,7 +352,7 @@ fn run_congruence_scenario(dim: usize, distance: Distance, seed: u64, ops: usize
                     open_both_appendable(dense_dir.path(), multi_dir.path(), dim, distance, in_ram);
             }
         }
-        assert_congruent(&dense, &multi, &format!("op {op_idx}"));
+        assert_congruent(&dense, &multi, DeletedSlots::Kept, &format!("op {op_idx}"));
     }
 
     // Final flush/drop/reload of the sources.
@@ -333,9 +362,10 @@ fn run_congruence_scenario(dim: usize, distance: Distance, seed: u64, ops: usize
     drop(multi);
     let (dense, multi) =
         open_both_appendable(dense_dir.path(), multi_dir.path(), dim, distance, in_ram);
-    assert_congruent(&dense, &multi, "source final");
+    assert_congruent(&dense, &multi, DeletedSlots::Kept, "source final");
 
-    // Optimizer-style copy: byte-identical encoded streams plus deleted flags.
+    // Optimizer-style copy: byte-identical encoded streams of live vectors plus
+    // deleted flags; the multi storage drops the records of deleted vectors.
     let total = dense.total_vector_count() as PointOffsetType;
     let mut dense_dst = open_appendable_turbo_vector_storage(
         dense_dst_dir.path(),
@@ -372,7 +402,12 @@ fn run_congruence_scenario(dim: usize, distance: Distance, seed: u64, ops: usize
         assert_eq!(dense_range, multi_range, "update_from range");
         assert_eq!(dense_range, 0..total, "update_from range bounds");
     }
-    assert_congruent(&dense_dst, &multi_dst, "dst after copy");
+    assert_congruent(
+        &dense_dst,
+        &multi_dst,
+        DeletedSlots::Empty,
+        "dst after copy",
+    );
 
     dense_dst.flusher()().unwrap();
     multi_dst.flusher()().unwrap();
@@ -395,7 +430,12 @@ fn run_congruence_scenario(dim: usize, distance: Distance, seed: u64, ops: usize
         true,
     )
     .unwrap();
-    assert_congruent(&dense_dst, &multi_dst, "dst after reload");
+    assert_congruent(
+        &dense_dst,
+        &multi_dst,
+        DeletedSlots::Empty,
+        "dst after reload",
+    );
 }
 
 // These congruence model tests are significantly slower on Windows CI runners
