@@ -20,6 +20,20 @@ impl CheckItem for Link {
     }
 }
 
+/// A link of the node at `batch[source]`, at `rank` in its links.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BatchLink {
+    pub(super) id: PointOffsetType,
+    pub(super) source: u32,
+    pub(super) rank: u32,
+}
+
+impl CheckItem for BatchLink {
+    fn point_id(self) -> PointOffsetType {
+        self.id
+    }
+}
+
 /// Pop up to `batch_size` candidates to process in this round.
 /// Returns `true` if there is at least one candidate to process.
 pub(super) fn pop_batch(

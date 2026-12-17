@@ -8,6 +8,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use super::{GraphLayersBase, evenly_spaced};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::common::utils::rev_range;
+use crate::index::hnsw_index::link_budget::LinkBudget;
 use crate::index::hnsw_index::point_scorer::FilteredBytesScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
 use crate::vector_storage::RawScorer;
@@ -45,7 +46,8 @@ pub trait GraphLayersWithVectors: GraphLayersBase {
         let mut base_search_context = SearchContext::new(ef);
 
         let limit = self.get_m(level);
-        let mut points: Vec<(PointOffsetType, &[u8])> = Vec::with_capacity(2 * limit);
+        let link_budget = self.link_budget();
+        let mut points: Vec<(PointOffsetType, &[u8])> = Vec::with_capacity(limit);
 
         while let Some(candidate) = links_search_context.candidates.pop() {
             check_process_stopped(is_stopped)?;
@@ -61,22 +63,35 @@ pub trait GraphLayersWithVectors: GraphLayersBase {
 
             points.clear();
             let (base_vector, links_iter) = self.links_with_vectors(candidate.idx, level);
-            links_iter.for_each(|(link, link_vector)| {
-                if !visited_list.check(link) {
+            // See `link_budget`: visited links and links that pass the filter use the budget.
+            let mut spent = 0;
+            for (link, link_vector) in links_iter {
+                if limit != 0 && spent >= limit {
+                    break;
+                }
+                if visited_list.check(link) {
+                    // Only scored points are marked visited here, so they passed the filter.
+                    match link_budget {
+                        LinkBudget::FirstLinks => spent += 1,
+                        LinkBudget::UnvisitedLinks => {}
+                    }
+                } else if links_scorer.filters.check_vector(link) {
+                    spent += 1;
                     points.push((link, link_vector));
                 }
-            });
+            }
             base_search_context.process_candidate(ScoredPointOffset {
                 idx: candidate.idx,
                 score: base_scorer.score_bytes(base_vector),
             });
 
-            links_scorer
-                .score_points(&mut points, limit)
-                .for_each(|score_point| {
-                    links_search_context.process_candidate(score_point);
-                    visited_list.check_and_update_visited(score_point.idx);
+            for &(link, link_vector) in &points {
+                links_search_context.process_candidate(ScoredPointOffset {
+                    idx: link,
+                    score: links_scorer.scorer_bytes.score_bytes(link_vector),
                 });
+                visited_list.check_and_update_visited(link);
+            }
         }
 
         Ok(base_search_context.nearest)

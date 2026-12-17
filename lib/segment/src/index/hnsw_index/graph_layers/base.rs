@@ -3,11 +3,13 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
 
+use common::condition_checker::{ConditionChecker, Rest, Select};
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 use common::types::{PointOffsetType, ScoredPointOffset};
 
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::common::utils::rev_range;
+use crate::index::hnsw_index::link_budget::{LinkBudget, RankedLink, budget_end};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
 use crate::index::visited_pool::VisitedListHandle;
@@ -31,6 +33,9 @@ pub trait GraphLayersBase {
     /// Get M based on current level
     fn get_m(&self, level: usize) -> usize;
 
+    /// How [`Self::search_on_level`] spends the link budget of a node.
+    fn link_budget(&self) -> LinkBudget;
+
     /// Beam search for closest points within a single graph layer.
     ///
     /// See [module docs](super) for comparison with other search functions.
@@ -46,7 +51,10 @@ pub trait GraphLayersBase {
         let mut search_context = SearchContext::with_entries(ef, level_entries, &mut visited_list);
 
         let limit = self.get_m(level);
-        let mut points_ids: Vec<PointOffsetType> = Vec::with_capacity(2 * limit);
+        let link_budget = self.link_budget();
+        let mut links: Vec<RankedLink> = Vec::with_capacity(2 * limit);
+        let mut spent: Vec<u32> = Vec::with_capacity(2 * limit);
+        let mut points_ids: Vec<PointOffsetType> = Vec::with_capacity(limit);
 
         while let Some(candidate) = search_context.candidates.pop() {
             check_process_stopped(is_stopped)?;
@@ -55,15 +63,41 @@ pub trait GraphLayersBase {
                 break;
             }
 
-            points_ids.clear();
-            self.for_each_link(candidate.idx, level, |link| {
-                if !visited_list.check(link) {
-                    points_ids.push(link);
+            links.clear();
+            spent.clear();
+            let mut rank = 0;
+            self.for_each_link(candidate.idx, level, |id| {
+                if !visited_list.check(id) {
+                    links.push(RankedLink { id, rank });
+                } else {
+                    // Only scored points are marked visited here, so they passed the filter.
+                    match link_budget {
+                        LinkBudget::FirstLinks => spent.push(rank),
+                        LinkBudget::UnvisitedLinks => {}
+                    }
                 }
+                rank += 1;
             });
 
+            let matches = points_scorer.filters().check_batched(
+                &mut links,
+                Select::Matches,
+                Rest::Discard,
+            )?;
+            let matches = &links[..matches];
+            spent.extend(matches.iter().map(|link| link.rank));
+            let end = budget_end(&mut spent, limit);
+
+            points_ids.clear();
+            points_ids.extend(
+                matches
+                    .iter()
+                    .filter(|link| link.rank < end)
+                    .map(|link| link.id),
+            );
+
             points_scorer
-                .score_points(&mut points_ids, limit)?
+                .score_points_unfiltered(&points_ids)?
                 .for_each(|score_point| {
                     search_context.process_candidate(score_point);
                     visited_list.check_and_update_visited(score_point.idx);
