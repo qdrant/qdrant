@@ -357,6 +357,54 @@ fn resharding_finish_down() {
     assert!(collection.resharding.is_none());
 }
 
+/// Scale-up into shard 1 up to the write hash ring commit. The replica of the new shard is still
+/// `Resharding`.
+fn resharding_up_write_committed() -> (ConsensusStateMachine, ReshardKey) {
+    let key = resharding_key(ReshardingDirection::Up, 1);
+    let mut state = auto_resharding_state(1);
+    add_peer(&mut state, PEER_ID, None);
+
+    let mut machine = state_machine(state);
+    for operation in [
+        ReshardingOperation::Start(key.clone()),
+        ReshardingOperation::CommitRead(key.clone()),
+        ReshardingOperation::CommitWrite(key.clone()),
+    ] {
+        machine
+            .apply(&resharding_op(operation))
+            .expect("resharding step");
+    }
+
+    (machine, key)
+}
+
+#[test]
+fn resharding_finish_up_rejects_inactive_shard() {
+    let (mut machine, key) = resharding_up_write_committed();
+    let state = machine.state().clone();
+
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key.clone())));
+
+    assert!(
+        matches!(outcome, Err(StorageError::BadRequest { .. })),
+        "got {outcome:?}",
+    );
+    assert_eq!(machine.state(), &state);
+
+    // Finish migrating points, which activates the new replica
+    machine
+        .apply(&set_replica_state_op(
+            1,
+            PEER_ID,
+            ReplicaState::Active,
+            Some(ReplicaState::Resharding),
+        ))
+        .expect("activate new replica");
+
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key)));
+    assert!(outcome.is_ok(), "got {outcome:?}");
+}
+
 #[test]
 fn resharding_finish_down_aborts_transfers() {
     let key = resharding_key(ReshardingDirection::Down, 1);
