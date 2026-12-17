@@ -1128,11 +1128,6 @@ impl ClusterState {
             actions.push(Action::TestPauseShardTransferStart);
         }
 
-        actions.push(Action::RegisterTransfer {
-            collection: collection.clone(),
-            transfer: transfer.clone(),
-        });
-
         let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
 
         if context.peer_id == transfer.to {
@@ -1150,6 +1145,12 @@ impl ClusterState {
             shard_id: destination_shard,
             peer_id: transfer.to,
             state: initial_state,
+        });
+
+        // Register last: replay treats a registered transfer as a completed start
+        actions.push(Action::RegisterTransfer {
+            collection: collection.clone(),
+            transfer: transfer.clone(),
         });
 
         if context.peer_id == transfer.from {
@@ -2148,27 +2149,12 @@ fn validate_transfer(
         .and_then(|shard_id| state.shards.get(&shard_id))
         .map(|shard| &shard.replicas);
 
-    if let Some(registered) = transfer_by_key(state, transfer.key()) {
+    if transfer_by_key(state, transfer.key()).is_some() {
         let destination_replicas = destination_replicas.unwrap_or(source_replicas);
 
-        let same_record = registered.sync == transfer.sync
-            && registered.filter == transfer.filter
-            && (registered.method.is_none()
-                || transfer.method.is_none()
-                || registered.method == transfer.method);
-
-        let destination_is_in_transfer_state = same_record
-            && match transfer.method.or(registered.method) {
-                Some(method) => {
-                    let initial_state = initial_replica_state_for_transfer(state, method)?;
-                    destination_replicas.get(&transfer.to) == Some(&initial_state)
-                }
-                None => destination_replicas
-                    .get(&transfer.to)
-                    .is_some_and(|replica_state| replica_state.is_partial_or_recovery()),
-            };
-
-        if !same_record || destination_is_in_transfer_state {
+        if let Some(replica_state) = destination_replicas.get(&transfer.to)
+            && replica_state.is_partial_or_recovery()
+        {
             return Err(StorageError::bad_request(format!(
                 "Shard {} is already involved in transfer {} -> {}",
                 transfer.shard_id, transfer.from, transfer.to,
