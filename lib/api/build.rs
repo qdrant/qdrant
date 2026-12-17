@@ -237,7 +237,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("UpdatePointVectors.points", ""),
             ("UpdatePointVectors.update_filter", ""),
             ("DeletePointVectors.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
-            ("DeletePointVectors.vector_names", "length(min = 1, message = \"must specify vector names to delete\")"),
+            ("DeletePointVectors.vectors", "custom(function = \"crate::grpc::validate::validate_vectors_to_delete\")"),
             ("DeletePointVectors.points_selector", ""),
             ("PointVectors.vectors", ""),
             ("GetPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
