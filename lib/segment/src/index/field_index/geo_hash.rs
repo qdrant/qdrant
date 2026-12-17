@@ -981,6 +981,26 @@ mod tests {
         // - - - - - -
     }
 
+    /// Regression test for <https://github.com/qdrant/qdrant/issues/12195>.
+    #[test]
+    fn rectangle_hashes_at_lon_180_and_lat_90() {
+        for (west, north, east, south) in [
+            (-180.0, 60.0, 180.0, 30.0),
+            (-180.0, 90.0, 180.0, -90.0),
+            (-100.0, 90.0, 30.0, -60.0),
+        ] {
+            let rectangle = GeoBoundingBox {
+                top_left: GeoPoint::new_unchecked(west, north),
+                bottom_right: GeoPoint::new_unchecked(east, south),
+            };
+            let hashes = rectangle_hashes(&rectangle, 100).unwrap();
+            for city in [BERLIN, NYC] {
+                let city_hash = encode_max_precision(city.lon.0, city.lat.0).unwrap();
+                assert!(hashes.iter().any(|&hash| city_hash.starts_with(hash)));
+            }
+        }
+    }
+
     #[test]
     fn polygon_hashes_nyc() {
         // conversion to lon/lat http://geohash.co/
