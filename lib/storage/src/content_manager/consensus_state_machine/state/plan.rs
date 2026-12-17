@@ -692,6 +692,7 @@ impl ClusterState {
 
         let mut actions = Actions::new();
 
+        // A replayed Start may find the target shard created already
         if key.direction == ReshardingDirection::Up && !state.shards.contains_key(&key.shard_id) {
             actions.push(Action::CreateAndRegisterShards {
                 collection: collection.clone(),
@@ -2222,23 +2223,28 @@ fn validate_scale_up_target(
     state: &collection::collection_state::State,
     key: &ReshardKey,
 ) -> StorageResult<()> {
-    // Start creates the target shard before saving the resharding state.
-    // If Start is replayed in between (after a crash or a failed write),
-    // the target shard already exists, and must not count as the last shard.
-    //
-    // Start creates the target shard with exactly one replica,
-    // in `Resharding` state on the target peer, so we check for that.
-    let target_shard_is_already_created = state.shards.get(&key.shard_id).is_some_and(|shard| {
-        shard.replicas.get(&key.peer_id) == Some(&ReplicaState::Resharding)
-            && shard.replicas.len() == 1
-    });
+    // Start creates the target shard before saving the resharding state, so a Start replayed
+    // in between (after a crash or a failed write) finds the target shard already created.
+    // Start creates it with exactly one replica, in `Resharding` state on the target peer.
+    // Any other existing shard can't be the target.
+    if let Some(shard) = state.shards.get(&key.shard_id) {
+        let created_by_start = shard.replicas.len() == 1
+            && shard.replicas.get(&key.peer_id) == Some(&ReplicaState::Resharding);
 
-    // Skip the target shard when calculating the last shard ID, if it's already created
+        if !created_by_start {
+            return Err(StorageError::bad_request(format!(
+                "resharding up must target a new shard, but shard {} already exists",
+                key.shard_id,
+            )));
+        }
+    }
+
+    // A target shard created by a replayed Start is not the last shard
     let last_shard_id = state
         .shards
         .keys()
         .copied()
-        .filter(|&shard_id| !(shard_id == key.shard_id && target_shard_is_already_created))
+        .filter(|&shard_id| shard_id != key.shard_id)
         .max();
 
     let Some(last_shard_id) = last_shard_id else {
