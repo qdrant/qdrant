@@ -380,8 +380,8 @@ fn drop_shard_key_aborts_transfers() {
     assert_eq!(
         actions,
         [
+            abort_dropped_transfer_actions(&transfer),
             drop_north_actions(),
-            abort_dropped_transfer_actions(&transfer)
         ]
         .concat(),
     );
@@ -419,6 +419,38 @@ fn drop_shard_key_aborts_transfers() {
         collection.shards[&1].replicas,
         HashMap::from([(OTHER_PEER_ID, ReplicaState::Active)]),
     );
+}
+
+/// Replay after a crash at any point of the drop must abort the transfer. Replay after
+/// `RemoveShardKey` finds the key gone and plans nothing, so the aborts must come before it.
+#[test]
+fn drop_shard_key_replay_aborts_transfers() {
+    let mut state = custom_sharding_state();
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+    add_shard_key(&mut state, "north".into(), &[1]);
+    add_replication(&mut state, 1);
+    let operation = drop_shard_key_op("north".into());
+
+    let mut uncrashed = state_machine(state.clone());
+    let Plan { actions, .. } = uncrashed.apply(&operation).expect("drop shard key");
+
+    for crash_after in 0..=actions.len() {
+        let mut crashed = state.clone();
+        for action in &actions[..crash_after] {
+            crashed.apply_action(action);
+        }
+
+        let mut replay = state_machine(crashed);
+        replay.apply(&operation).expect("replay drop shard key");
+
+        let collection = replay.state().collection(COLLECTION).expect("collection");
+        assert!(
+            collection.transfers.is_empty(),
+            "replay after {crash_after} of {} actions left the transfer registered",
+            actions.len(),
+        );
+    }
 }
 
 #[test]
