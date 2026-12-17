@@ -304,9 +304,17 @@ impl UpdateHandler {
     }
 
     /// Gracefully wait before all optimizations stop
-    /// If some optimization is in progress - it will be finished before shutdown.
+    /// Optimizations in progress are asked to stop, and awaited until they do.
     /// Returns the receiver with any pending update operations. None if there were no update worker.
     pub async fn wait_workers_stops(&mut self) -> CollectionResult<Option<Receiver<UpdateSignal>>> {
+        // Ask running optimizations to stop before waiting on the workers, so they stop while the
+        // workers wind down. Callers such as an optimizer config update keep the update worker
+        // stopped, and so all writes to the shard blocked, until this returns. Optimizations the
+        // optimizer worker still starts meanwhile are asked again below.
+        for handle in self.optimization_handles.lock().await.iter() {
+            handle.ask_to_stop();
+        }
+
         let maybe_handle = self.update_worker.take();
         let pending_receiver = if let Some(handle) = maybe_handle {
             Some(handle.await?)
