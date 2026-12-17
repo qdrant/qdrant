@@ -2165,7 +2165,7 @@ class ScrollRequest:
 
         Args:
             offset: Starting point ID.
-            limit: Maximum number of results.
+            limit: Maximum points per page. Must be at least 1. Defaults to 10.
             filter: Filter conditions.
             with_payload: Whether to include payload.
             with_vector: Whether to include vectors.
