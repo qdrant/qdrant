@@ -1790,87 +1790,22 @@ impl ClusterState {
             )));
         }
 
-        let mut planned = self.clone();
         let mut actions = Actions::new();
 
-        if new_state == ReplicaState::Dead
-            && let Some(current_state) = current_state
-            && current_state.is_resharding()
-            && let Some(resharding) = &state.resharding
-        {
-            let abort = self.plan_abort_resharding(
-                context,
-                collection.clone(),
-                &resharding.key(),
-                false,
-                AbortReshardingScope {
-                    skip_replica: Some((shard_id, peer_id)),
-                    ..Default::default()
-                },
-            )?;
-
-            apply_actions(&mut planned, &abort);
-            actions.extend(abort);
-
-            let shard_exists = planned
-                .collection(&collection)
-                .expect("collection exists")
-                .shards
-                .contains_key(&shard_id);
-
-            if !shard_exists {
-                return Ok(actions);
-            }
-        }
-
         if new_state == ReplicaState::Dead {
-            let fixed_cancellation =
-                planned.all_peers_at_version(&ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION);
+            let mut planned = self.clone();
+            let aborts = planned.plan_dead_replica_aborts(
+                context,
+                &collection,
+                shard_id,
+                peer_id,
+                current_state,
+            )?;
+            actions.extend(aborts);
 
-            // The first transfer of this replica left to abort, in a deterministic order
-            let next_transfer = |planned: &ClusterState| {
-                planned
-                    .collection(&collection)
-                    .expect("collection exists")
-                    .transfers
-                    .iter()
-                    .filter(|transfer| {
-                        if fixed_cancellation {
-                            transfer.is_source_or_target(peer_id, shard_id)
-                        } else {
-                            transfer.shard_id == shard_id
-                                && (transfer.from == peer_id || transfer.to == peer_id)
-                        }
-                    })
-                    .map(ShardTransfer::key)
-                    .min_by_key(|&key| transfer_sort_key(key))
-            };
-
-            // Aborting a resharding transfer aborts resharding, which unregisters
-            // other related transfers and, when resharding up, drops the new shard.
-            // So look for the next transfer in the state the previous aborts left.
-            while let Some(key) = next_transfer(&planned) {
-                // The transfer abort must leave this replica untouched, because the final
-                // `SetReplicaState` below writes `Dead` anyway. Otherwise a non-sync transfer
-                // abort removes the replica, and a replay after a crash right after the removal
-                // is rejected if the peer has left the cluster, because the replica is missing.
-                let abort = planned.plan_abort_transfer_scoped(
-                    context,
-                    collection.clone(),
-                    key,
-                    AbortTransferScope {
-                        skip_replica: Some((shard_id, peer_id)),
-                    },
-                )?;
-                apply_actions(&mut planned, &abort);
-                actions.extend(abort);
-            }
-
-            // Keep aborting after a resharding abort drops the shard: an ordinary transfer of
-            // the dropped shard is not related to resharding, so the resharding abort leaves it
-            // registered until all peers run `ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION`.
-            // The retained handler aborts it too, then fails its final write to the
-            // dropped shard. Skip that write instead, as the resharding branch above does.
+            // Aborting resharding up drops the new shard together with this replica.
+            // The retained handler then fails its final write to the dropped shard.
+            // Skip that write instead.
             let shard_exists = planned
                 .collection(&collection)
                 .expect("collection exists")
@@ -1888,6 +1823,111 @@ impl ClusterState {
             peer_id,
             state: new_state,
         });
+
+        Ok(actions)
+    }
+
+    /// Abort the resharding and transfers that a replica takes part in, before it is set `Dead`.
+    ///
+    /// Applies the aborts to this state, so the caller can check whether they dropped the shard.
+    ///
+    /// The aborts leave the replica itself untouched, because the caller writes `Dead` last.
+    /// Otherwise a non-sync transfer abort removes the replica, and a replay after a crash
+    /// right after the removal is rejected if the peer has left the cluster,
+    /// because the replica is missing.
+    fn plan_dead_replica_aborts(
+        &mut self,
+        context: &NodeContext,
+        collection: &str,
+        shard_id: ShardId,
+        peer_id: PeerId,
+        current_state: Option<ReplicaState>,
+    ) -> StorageResult<Actions> {
+        let mut actions = Actions::new();
+
+        let resharding = self
+            .collection(collection)
+            .expect("collection exists")
+            .resharding
+            .as_ref()
+            .map(ReshardState::key);
+
+        if let Some(current_state) = current_state
+            && current_state.is_resharding()
+            && let Some(resharding) = resharding
+        {
+            let abort = self.plan_abort_resharding(
+                context,
+                collection.to_string(),
+                &resharding,
+                false,
+                AbortReshardingScope {
+                    skip_replica: Some((shard_id, peer_id)),
+                    ..Default::default()
+                },
+            )?;
+
+            apply_actions(self, &abort);
+            actions.extend(abort);
+
+            // Aborting resharding up drops the new shard together with this replica.
+            // It also aborts ordinary transfers of the dropped shard once all peers run
+            // `ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION`. Before that, they stay registered,
+            // as the retained handler leaves them.
+            let shard_exists = self
+                .collection(collection)
+                .expect("collection exists")
+                .shards
+                .contains_key(&shard_id);
+
+            if !shard_exists {
+                return Ok(actions);
+            }
+        }
+
+        let fixed_cancellation =
+            self.all_peers_at_version(&ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION);
+
+        // The first transfer of this replica left to abort, in a deterministic order
+        let next_transfer = |state: &ClusterState| {
+            state
+                .collection(collection)
+                .expect("collection exists")
+                .transfers
+                .iter()
+                .filter(|transfer| {
+                    if fixed_cancellation {
+                        transfer.is_source_or_target(peer_id, shard_id)
+                    } else {
+                        transfer.shard_id == shard_id
+                            && (transfer.from == peer_id || transfer.to == peer_id)
+                    }
+                })
+                .map(ShardTransfer::key)
+                .min_by_key(|&key| transfer_sort_key(key))
+        };
+
+        // Aborting a resharding transfer aborts resharding, which unregisters
+        // other related transfers and, when resharding up, drops the new shard.
+        // So look for the next transfer in the state the previous aborts left.
+        //
+        // Keep aborting after a resharding abort drops the shard: an ordinary transfer of
+        // the dropped shard is not related to resharding, so the resharding abort leaves it
+        // registered until all peers run `ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION`.
+        // The retained handler aborts it too.
+        while let Some(key) = next_transfer(self) {
+            let abort = self.plan_abort_transfer_scoped(
+                context,
+                collection.to_string(),
+                key,
+                AbortTransferScope {
+                    skip_replica: Some((shard_id, peer_id)),
+                },
+            )?;
+
+            apply_actions(self, &abort);
+            actions.extend(abort);
+        }
 
         Ok(actions)
     }
