@@ -6,13 +6,8 @@ use crate::content_manager::errors::{StorageError, StorageResult};
 impl<C: CollectionContainer> ConsensusManager<C> {
     /// Apply one planned action, returning runtime failures as service errors for replay
     pub fn apply_action(&self, action: Action) -> StorageResult<()> {
-        self.apply_action_impl(action).map_err(|error| {
-            if let StorageError::ServiceError { .. } = error {
-                error
-            } else {
-                StorageError::service_error(error.to_string())
-            }
-        })
+        self.apply_action_impl(action)
+            .map_err(StorageError::into_service_error)
     }
 
     fn apply_action_impl(&self, action: Action) -> StorageResult<()> {
