@@ -10,6 +10,7 @@ use common::stored_bitslice::StoredBitSlice;
 use common::universal_io::{OpenOptions, Populate, UniversalWrite};
 use fs_err::File;
 
+use super::deleted_set::DeletedSet;
 use super::on_disk_format::{e2i_path, i2e_path, store_e2i, store_i2e, store_is_uuid};
 use super::reader::DiskMappingReader;
 use super::versions_file::VersionsFile;
@@ -82,7 +83,7 @@ where
         Ok(Self {
             path: segment_path.to_path_buf(),
             reader,
-            deleted,
+            deleted: DeletedSet::new(deleted),
             deleted_wrapper,
             internal_to_version,
             versions_file,
@@ -171,7 +172,7 @@ where
         Ok(Self {
             path: path.to_path_buf(),
             reader,
-            deleted,
+            deleted: DeletedSet::new(deleted),
             deleted_wrapper,
             internal_to_version,
             versions_file,

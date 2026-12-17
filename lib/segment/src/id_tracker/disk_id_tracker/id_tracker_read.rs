@@ -1,6 +1,6 @@
 //! The read surface: [`DiskMappingsSource`] and [`IdTrackerRead`] impls.
 
-use common::bitvec::{BitSlice, BitSliceExt as _};
+use common::bitvec::BitSlice;
 use common::types::{DeferredBehavior, PointOffsetType};
 use common::universal_io::UniversalWrite;
 
@@ -16,7 +16,7 @@ impl<S: UniversalWrite> DiskIdTracker<S> {
     /// deleted bitvec is resident. Out-of-range offsets are treated as deleted
     /// (mirrors the in-RAM tracker).
     fn point_deleted(&self, offset: PointOffsetType) -> bool {
-        self.deleted.get_bit(offset as usize).unwrap_or(true)
+        self.deleted.get(offset).unwrap_or(true)
     }
 }
 
@@ -33,7 +33,7 @@ impl<S: UniversalWrite + Send + Sync + 'static> DiskMappingsSource for DiskIdTra
 
     fn deleted_bitslice(&self) -> OperationResult<&BitSlice> {
         // Resident bitvec, so this never fails.
-        Ok(&self.deleted)
+        Ok(self.deleted.as_bitslice())
     }
 
     fn resolve_internal_batch(
@@ -118,11 +118,11 @@ impl<S: UniversalWrite + Send + Sync + 'static> IdTrackerRead for DiskIdTracker<
     }
 
     fn deleted_point_count(&self) -> usize {
-        self.deleted.count_ones()
+        self.deleted.count()
     }
 
     fn deleted_point_bitslice(&self) -> &BitSlice {
-        &self.deleted
+        self.deleted.as_bitslice()
     }
 
     fn is_deleted_point(&self, key: PointOffsetType) -> bool {
