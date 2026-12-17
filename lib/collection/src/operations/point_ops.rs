@@ -346,7 +346,7 @@ mod tests {
     use std::str::FromStr;
 
     use api::rest::{Batch, BatchVectorStruct, PointInsertOperations, PointsBatch};
-    use segment::types::{ExtendedPointId, PointIdType};
+    use segment::types::{ExtendedPointId, MinShould, PointIdType};
 
     use super::*;
 
@@ -456,5 +456,21 @@ mod tests {
             update_mode: None,
         });
         assert!(batch.validate().is_err());
+    }
+
+    #[test]
+    fn validate_filter_selector_nested() {
+        // An empty `min_should` with `min_count: 0` matches every point, see #11860
+        let selector = |min_count| {
+            PointsSelector::FilterSelector(FilterSelector {
+                filter: Filter::new_min_should(MinShould {
+                    conditions: vec![],
+                    min_count,
+                }),
+                shard_key: None,
+            })
+        };
+        assert!(selector(0).validate().is_err());
+        assert!(selector(1).validate().is_ok());
     }
 }
