@@ -50,7 +50,8 @@ impl<S: UniversalWrite + Debug + Send + Sync + 'static> IdTracker for DiskIdTrac
         if let Some(internal_id) = self.reader.lookup(external_id)?
             && !self.point_deleted(internal_id)?
         {
-            self.deleted.set(internal_id as usize, true);
+            let newly = self.deleted.mark(internal_id);
+            debug_assert!(newly, "checked live above");
             self.deleted_wrapper.delete(internal_id, version);
             self.set_internal_version(internal_id, DELETED_POINT_VERSION)?;
         }
@@ -62,7 +63,8 @@ impl<S: UniversalWrite + Debug + Send + Sync + 'static> IdTracker for DiskIdTrac
         internal_id: PointOffsetType,
         version: Option<SeqNumberType>,
     ) -> OperationResult<()> {
-        self.deleted.set(internal_id as usize, true);
+        // Already deleted or out of range: nothing to count, the delete is still recorded.
+        let _ = self.deleted.mark(internal_id);
         self.deleted_wrapper.delete(internal_id, version);
         self.set_internal_version(internal_id, DELETED_POINT_VERSION)?;
         Ok(())

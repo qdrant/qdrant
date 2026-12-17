@@ -366,9 +366,60 @@ fn deletion_and_live_reload() {
         assert_eq!(read_only.external_id(*offset), None);
     }
 
+    // The reader keeps its deleted count in step with the deleted set, and a reload with
+    // nothing new leaves it alone.
+    assert_eq!(read_only.deleted_point_count(), disk.deleted_point_count());
+    assert!(read_only.live_reload(&MmapFs).unwrap().deleted.is_empty());
+    assert_eq!(read_only.deleted_point_count(), disk.deleted_point_count());
+
     // Batch lookups agree with the single-point paths after the deletions too.
     assert_batch_parity(&disk);
     assert_batch_parity(&read_only);
+}
+
+/// The writable tracker's cached deleted count follows every delete path, counts a point once,
+/// and matches a fresh count after reopening.
+#[test]
+fn deleted_count_follows_drops() {
+    let (versions, mappings) = make_data(6);
+    let dir = Builder::new().prefix("disk").tempdir().unwrap();
+    let mut disk =
+        DiskIdTracker::<MmapFile>::new(&MmapFs, dir.path(), &versions, mappings).unwrap();
+
+    let bitslice_count =
+        |disk: &DiskIdTracker<MmapFile>| disk.deleted_point_bitslice().count_ones();
+    let initial = disk.deleted_point_count();
+    assert_eq!(initial, bitslice_count(&disk));
+
+    let live: Vec<(PointIdType, u32)> = disk.point_mappings().iter_from(None).take(20).collect();
+    let (by_external, by_internal) = live.split_at(10);
+
+    for (external_id, _) in by_external {
+        disk.drop(*external_id, None).unwrap();
+    }
+    // Dropping again by external id finds nothing live.
+    disk.drop(by_external[0].0, None).unwrap();
+    assert_eq!(disk.deleted_point_count(), initial + 10);
+
+    for (_, offset) in by_internal {
+        disk.drop_internal(*offset, None).unwrap();
+    }
+    // An already deleted slot, by either path, is not counted twice.
+    disk.drop_internal(by_internal[0].1, None).unwrap();
+    disk.drop_internal(by_external[0].1, None).unwrap();
+    assert_eq!(disk.deleted_point_count(), initial + 20);
+    assert_eq!(disk.deleted_point_count(), bitslice_count(&disk));
+
+    disk.mapping_flusher()().unwrap();
+    disk.versions_flusher()().unwrap();
+    let expected = disk.deleted_point_count();
+    drop(disk);
+
+    let reopened = DiskIdTracker::<MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+    assert_eq!(reopened.deleted_point_count(), expected);
+    let read_only =
+        ReadOnlyDiskIdTracker::<MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+    assert_eq!(read_only.deleted_point_count(), expected);
 }
 
 /// Live-reload staleness regression (audit cases 1+2): the `deleted` file is

@@ -12,11 +12,11 @@ mod versions;
 
 use std::path::PathBuf;
 
-use common::bitvec::BitVec;
 use common::types::PointOffsetType;
 use common::universal_io::UniversalRead;
 
 use self::versions::ReadOnlyVersions;
+use super::deleted_set::DeletedSet;
 use super::on_disk_format::{e2i_path, i2e_path, is_uuid_path};
 use super::reader::DiskMappingReader;
 use crate::id_tracker::delete_versions::GatedDeleteLog;
@@ -36,7 +36,7 @@ pub struct ReadOnlyDiskIdTracker<S: UniversalRead> {
     /// delete log, read whole at open and refreshed by every
     /// [`live_reload`](Self::live_reload). Searches need it whole, and at 1 bit
     /// per point it is cheap to hold.
-    deleted: BitVec,
+    deleted: DeletedSet,
 
     /// The delete log and the deletes held from it.
     delete_log: GatedDeleteLog<S>,
@@ -57,10 +57,7 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
     fn delete_slots(&mut self, slots: Vec<PointOffsetType>) -> Vec<PointOffsetType> {
         let mut newly = Vec::with_capacity(slots.len());
         for slot in slots {
-            if let Some(mut bit) = self.deleted.get_mut(slot as usize)
-                && !*bit
-            {
-                *bit = true;
+            if self.deleted.mark(slot) {
                 newly.push(slot);
             }
         }
