@@ -1027,6 +1027,83 @@ mod tests {
     }
 
     #[test]
+    fn test_update_batch_validates_filters() {
+        use crate::grpc::qdrant::points_update_operation::*;
+        use crate::grpc::qdrant::{
+            Filter, MinShould, PointsSelector, PointsUpdateOperation, UpdateBatchPoints,
+            points_selector,
+        };
+
+        // An empty `min_should` with `min_count: 0` matches every point, see #11860
+        let filter = |min_count| Filter {
+            min_should: Some(MinShould {
+                conditions: vec![],
+                min_count,
+            }),
+            ..Default::default()
+        };
+        let selector = |min_count| PointsSelector {
+            points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(filter(
+                min_count,
+            ))),
+        };
+
+        let operations = |min_count| {
+            vec![
+                Operation::Upsert(PointStructList {
+                    update_filter: Some(filter(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeleteDeprecated(selector(min_count)),
+                Operation::SetPayload(SetPayload {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::OverwritePayload(OverwritePayload {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeletePayload(DeletePayload {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::ClearPayloadDeprecated(selector(min_count)),
+                Operation::UpdateVectors(UpdateVectors {
+                    update_filter: Some(filter(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeleteVectors(DeleteVectors {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeletePoints(DeletePoints {
+                    points: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::ClearPayload(ClearPayload {
+                    points: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+            ]
+        };
+
+        let batch = |operation| UpdateBatchPoints {
+            collection_name: "test".into(),
+            operations: vec![PointsUpdateOperation {
+                operation: Some(operation),
+            }],
+            ..Default::default()
+        };
+
+        for operation in operations(0) {
+            assert!(batch(operation).validate().is_err());
+        }
+        for operation in operations(1) {
+            assert!(batch(operation).validate().is_ok());
+        }
+    }
+
+    #[test]
     fn test_geo_polygon() {
         let bad_polygon = GeoPolygon {
             exterior: Some(GeoLineString { points: vec![] }),
