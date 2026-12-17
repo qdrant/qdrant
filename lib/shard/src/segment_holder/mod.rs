@@ -402,9 +402,9 @@ impl SegmentHolder {
         // Remove existing segment, check precondition
         let mut removed = self.remove(&[segment_id]);
         if removed.is_empty() {
-            return Err(OperationError::service_error(
-                "cannot replace segment with ID {segment_id}, it does not exists",
-            ));
+            return Err(OperationError::service_error(format!(
+                "cannot replace segment with ID {segment_id}, it does not exist",
+            )));
         }
         debug_assert_eq!(removed.len(), 1);
 
