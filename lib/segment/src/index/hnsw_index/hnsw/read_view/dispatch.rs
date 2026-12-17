@@ -337,6 +337,7 @@ mod tests {
     use crate::index::hnsw_index::graph_layers_batched::GraphLayersBatched;
     use crate::index::hnsw_index::graph_links::{
         GraphLinks, GraphLinksFormatParam, GraphLinksResidency, StorageGraphLinksVectors,
+        UpperReindexFile,
     };
     use crate::index::hnsw_index::hnsw::telemetry::HNSWSearchesTelemetry;
     use crate::index::hnsw_index::point_scorer::FilteredScorer;
@@ -438,6 +439,7 @@ mod tests {
             entry_points,
             visited_pool: VisitedPool::new(),
             residency: GraphLinksResidency::Pinned,
+            upper_reindex_file: UpperReindexFile::Absent,
         };
         let graph = if batched {
             atomic_save_bin(
@@ -753,6 +755,7 @@ mod tests {
             entry_points,
             visited_pool: VisitedPool::new(),
             residency: GraphLinksResidency::Pinned,
+            upper_reindex_file: UpperReindexFile::Absent,
         }));
         segment.delete_point(10, 0.into()).unwrap();
         let config = HnswGraphConfig::new(0, 8, 0, 1, Some(2), 4);

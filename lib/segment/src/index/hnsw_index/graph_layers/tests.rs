@@ -205,6 +205,7 @@ fn unfiltered_acorn_bounds_graph_reads_through_deleted_region(
         entry_points: EntryPoints::new(1),
         visited_pool: VisitedPool::new(),
         residency: GraphLinksResidency::Pinned,
+        upper_reindex_file: UpperReindexFile::Absent,
     };
     let counted = CountingGraph {
         graph: &graph,
