@@ -12,7 +12,8 @@ use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::payload_storage::PayloadStorageRead;
-use crate::segment::read_view::SegmentReadView;
+use crate::segment::read_view::stream_matches::{StreamLimit, StreamMatches};
+use crate::segment::read_view::{FilteredReadPlan, SegmentReadView};
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{Filter, PointIdType};
 
@@ -89,7 +90,8 @@ where
         &self,
         order_by: &OrderBy,
         limit: Option<usize>,
-        filter: Option<&Filter>,
+        // With the checks the planner expects the stream to make
+        filter: Option<(&Filter, usize)>,
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Vec<(OrderValue, PointIdType)>> {
@@ -114,19 +116,37 @@ where
             Direction::Desc => Either::Right(range_iter.rev()),
         };
 
-        let filtered_iter = match filter {
-            None => Either::Left(directed_range_iter),
-            Some(filter) => {
-                let filter_context = self.payload_index.filter_context(filter)?;
-
-                Either::Right(
-                    directed_range_iter
-                        .try_filter_ok(move |(_, internal_id)| filter_context.check(*internal_id)),
-                )
-            }
+        let Some((filter, expected_checks)) = filter else {
+            return self.collect_page(directed_range_iter, limit, is_stopped);
         };
+        let filter_context = self.payload_index.filter_context(filter)?;
+        if filter_context.reads_cold_index() {
+            let stream_limit = limit.map(|limit| StreamLimit {
+                limit,
+                expected_checks,
+            });
+            return directed_range_iter.process_results(|values| {
+                let matches = StreamMatches::new(
+                    &filter_context,
+                    values.stop_if(is_stopped),
+                    stream_limit,
+                    None,
+                );
+                self.collect_page(matches, limit, is_stopped)
+            })?;
+        }
+        let matches = directed_range_iter
+            .try_filter_ok(|(_, internal_id)| filter_context.check(*internal_id));
+        self.collect_page(matches, limit, is_stopped)
+    }
 
-        filtered_iter.stop_if(is_stopped).process_results(|it| {
+    fn collect_page(
+        &self,
+        values: impl Iterator<Item = OperationResult<(OrderValue, PointOffsetType)>>,
+        limit: Option<usize>,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<Vec<(OrderValue, PointIdType)>> {
+        values.stop_if(is_stopped).process_results(|it| {
             it.filter_map(|(value, internal_id)| {
                 self.id_tracker
                     .external_id(internal_id)
@@ -155,23 +175,25 @@ where
             ),
             Some(filter) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(filter)?;
-                if self.should_pre_filter(filter, &cardinality_estimation, limit) {
-                    self.filtered_read_by_index_ordered(
+                match self.plan_filtered_read(filter, &cardinality_estimation, limit) {
+                    FilteredReadPlan::Index => self.filtered_read_by_index_ordered(
                         order_by,
                         limit,
                         filter,
                         &cardinality_estimation,
                         is_stopped,
                         deferred_behavior,
-                    )
-                } else {
-                    self.filtered_read_by_value_stream(
+                    ),
+                    FilteredReadPlan::Stream {
+                        expected_checks,
+                        fallback: _,
+                    } => self.filtered_read_by_value_stream(
                         order_by,
                         limit,
-                        Some(filter),
+                        Some((filter, expected_checks)),
                         is_stopped,
                         deferred_behavior,
-                    )
+                    ),
                 }
             }
         }
