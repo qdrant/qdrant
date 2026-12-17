@@ -16,7 +16,7 @@ impl SnapshotUtils {
     /// Unpacks and restores a shard snapshot from the given archive into the target path.
     ///
     /// Used by Edge shards, which don't keep generations: the snapshot's generations file is
-    /// removed, see [`SnapshotGenerations`](crate::generations::SnapshotGenerations).
+    /// removed, see [`ShardHistory::restore`](crate::generations::ShardHistory::restore).
     ///
     /// `snapshot_path` - path to the snapshot archive.
     /// `target_path` - path to the directory where the snapshot should be unpacked.
@@ -151,7 +151,7 @@ impl SnapshotUtils {
         }
 
         // The recovered shard's generations, written when the snapshot was restored, see
-        // `SnapshotGenerations::restore`. Without them, from an older version, the shard must not
+        // `ShardHistory::restore`. Without them, from an older version, the shard must not
         // keep its own: it starts a new generation when it's loaded.
         if from_generations_path.exists() {
             move_files.push((from_generations_path, to_generations_path));

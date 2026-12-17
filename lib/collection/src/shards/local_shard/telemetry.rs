@@ -7,7 +7,7 @@ use segment::common::operation_time_statistics::OperationDurationStatistics;
 use segment::types::{SeqNumberType, SizeStats};
 use segment::vector_storage::common::get_async_scorer;
 use shard::common::stopping_guard::StoppingGuard;
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::ShardHistory;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::operations::types::{CollectionError, CollectionResult, OptimizersStatus};
@@ -93,7 +93,7 @@ impl LocalShard {
         } = size_stats;
         // Judged against the version read together with the size stats, so the segments are only
         // locked once
-        let generations = ShardGenerationsInfo::new(version, &self.generations);
+        let history = ShardHistory::new(version, &self.generations);
 
         Ok(LocalShardTelemetry {
             variant_name: None,
@@ -119,7 +119,7 @@ impl LocalShard {
             indexed_only_excluded_vectors: (!index_only_excluded_vectors.is_empty())
                 .then_some(index_only_excluded_vectors),
             update_queue: Some(self.local_update_queue_info().await),
-            generations: Some(generations),
+            history: Some(history),
         })
     }
 

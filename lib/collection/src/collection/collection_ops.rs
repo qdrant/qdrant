@@ -598,15 +598,15 @@ impl Collection {
                     .unwrap_or_default();
 
                 let points_count = count_result.map(|x| x.count).unwrap_or(0);
-                let generations = replica_set
-                    .local_generations_info(self.shared_storage_config.search_timeout)
+                let history = replica_set
+                    .local_history(self.shared_storage_config.search_timeout)
                     .await;
                 local_shards.push(LocalShardInfo {
                     shard_id,
                     points_count,
                     state,
                     shard_key: shard_to_key.get(&shard_id).cloned(),
-                    generations,
+                    history,
                 })
             }
             for (peer_id, state) in replica_set.peers() {

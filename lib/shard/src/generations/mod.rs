@@ -11,7 +11,7 @@
 //!
 //! - A new, empty shard starts with one generation at version 0.
 //! - Any snapshot recovery copies the source's list and adds a new generation, starting at the
-//!   recovered version, see [`ShardGenerations::recovered`] and [`SnapshotGenerations`].
+//!   recovered version, see [`ShardGenerations::recovered`] and [`ShardHistory::restore`].
 //! - Restarts and transfers that apply updates through the shard's own WAL don't change the list.
 //!
 //! So the updates of each generation happen on one replica only.
@@ -28,20 +28,17 @@ use crate::files::generations_path;
 
 #[cfg(feature = "api")]
 mod grpc;
-
-mod info;
-mod snapshot;
+mod history;
 
 #[cfg(test)]
 mod tests;
 
-pub use self::info::ShardGenerationsInfo;
-pub use self::snapshot::SnapshotGenerations;
+pub use self::history::{ShardHistory, SyncKind};
 
 /// The most generations a shard keeps. Older ones are dropped.
 ///
 /// Dropping old generations is always safe: two lists that no longer share any id only lead to a
-/// full copy.
+/// full copy, see [`ShardHistory::sync_kind`].
 const MAX_GENERATIONS: usize = 16;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -82,29 +79,47 @@ impl ShardGenerations {
         Self(vec![Generation::new(version)])
     }
 
-    /// Loads the generations of the shard at `shard_path`, or starts a new list.
+    /// Loads the generations of the shard at `shard_path`, or starts a new list, which is saved.
     ///
-    /// A shard without the file, with a file that can't be loaded, or with an empty list gets a
-    /// fresh generation starting at its current `version`, which is saved. A fresh generation is
-    /// always safe: at worst, the next partial snapshot sync copies the whole shard.
+    /// Where the new list starts depends on why there is no list:
+    ///
+    /// - No file, or an empty list: the shard was created before generations existed. Its
+    ///   generation starts at its current `version`, so it's empty and its history stays unknown:
+    ///   a partial snapshot keeps the reader's manifest as is, see
+    ///   `SnapshotManifest::for_partial_snapshot`. A deleted file can't be told apart from this.
+    /// - A file that can't be loaded: the shard's history is lost. Its generation starts at 0,
+    ///   so it claims all of the shard's data under an id no other shard has, and the next
+    ///   partial snapshot sync, from or to this shard, copies the whole shard.
     ///
     /// Never fails: if the list can't be saved, the shard still loads with it, and the next load
     /// starts another one.
     pub fn load_or_create_at(shard_path: &Path, version: SeqNumberType) -> Self {
         let path = generations_path(shard_path);
 
-        match Self::load(shard_path) {
+        let start = match Self::load(shard_path) {
             Ok(Some(generations)) => return generations,
 
-            Ok(None) => log::warn!(
-                "Starting a new shard generation: {} does not exist or has no generations",
-                path.display(),
-            ),
+            Ok(None) => {
+                log::warn!(
+                    "Starting a new shard generation at version {version}, history unknown: \
+                    {} does not exist or has no generations",
+                    path.display(),
+                );
 
-            Err(err) => log::warn!("Starting a new shard generation: {err}"),
-        }
+                version
+            }
 
-        let generations = Self::new_at(version);
+            Err(err) => {
+                log::warn!(
+                    "Starting a new shard generation at version 0, \
+                     the next partial snapshot sync copies the whole shard: {err}",
+                );
+
+                0
+            }
+        };
+
+        let generations = Self::new_at(start);
 
         if let Err(err) = generations.save(shard_path) {
             log::warn!(
