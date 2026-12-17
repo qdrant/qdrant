@@ -420,6 +420,48 @@ async fn test_abort_resharding_down_shard_snapshot_marks_restored_shard() {
     assert!(!unpacked.path().join("cleanup_marker.json").exists());
 }
 
+/// A write routed with the resharding ring can reach the receiver after the abort's cleanup, from a
+/// peer that applied the abort later or a request in flight
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleans_late_write() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+
+    // A write routed with the current ring marks nothing
+    collection
+        .update_from_client(
+            upsert_all(),
+            WaitUntil::Segment,
+            None,
+            WriteOrdering::default(),
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    assert!(!is_marked(&collection, RECEIVER).await);
+    assert!(!is_marked(&collection, REMOVED).await);
+
+    // A late write from a peer still on the resharding ring copies every point into the receiver
+    collection
+        .update_from_peer(
+            OperationWithClockTag::from(upsert_all()),
+            RECEIVER,
+            WaitUntil::Segment,
+            None,
+            WriteOrdering::Weak,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    wait_for_total(&collection, POINTS, QUICK).await;
+}
+
 async fn resharding_down_with_copies() -> (TempDir, Collection, ReshardKey) {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = simple_collection_fixture(dir.path(), 2).await;
