@@ -127,11 +127,14 @@ def test_transfer_start_into_manual_recovery_replays_after_crash(
     # Replay completes the start while the sender still holds the transfer
     _restart(peer_uris, peer_dirs, peer_procs, crash_idx, receiver_uri)
     crash_uri = peer_uris[crash_idx]
+
+    def crash_peer_transfers():
+        info = get_collection_cluster_info(crash_uri, COLLECTION)
+        return [(t["from"], t["to"]) for t in info["shard_transfers"]]
+
+    # `/healthz` may answer before the peer replays the entry
+    wait_for(lambda: crash_peer_transfers() == [(peer_ids[sender_idx], receiver_id)])
     assert _replica_state(crash_uri, receiver_id) == "Recovery"
-    transfers = get_collection_cluster_info(crash_uri, COLLECTION)["shard_transfers"]
-    assert [(t["from"], t["to"]) for t in transfers] == [
-        (peer_ids[sender_idx], receiver_id)
-    ]
 
     for uri in peer_uris:
         wait_for_collection_shard_transfers_count(
