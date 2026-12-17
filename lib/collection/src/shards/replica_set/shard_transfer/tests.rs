@@ -381,8 +381,8 @@ impl PointsInternal for RecordingRemote {
     }
 }
 
-/// The batch goes WAL-only, then its last operation is sent once more and waited for. A decline
-/// of that re-send counts as applied and does not trigger the one-by-one fallback.
+/// The batch goes WAL-only without its last operation, which is then sent separately and waited
+/// for. A decline of that operation does not trigger the one-by-one fallback.
 #[tokio::test]
 async fn test_queue_proxy_waits_on_last_operation_only() {
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
@@ -426,10 +426,7 @@ async fn test_queue_proxy_waits_on_last_operation_only() {
 
     let wal = Some(grpc::WaitUntil::Wal as i32);
     let segment = Some(grpc::WaitUntil::Segment as i32);
-    assert_eq!(
-        *remote.batches.lock(),
-        vec![vec![wal, wal, wal], vec![segment]],
-    );
+    assert_eq!(*remote.batches.lock(), vec![vec![wal, wal], vec![segment]]);
 
     replica_set.revert_queue_proxy_local().await;
     replica_set.stop_gracefully().await;

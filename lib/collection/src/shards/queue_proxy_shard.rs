@@ -745,7 +745,7 @@ impl Inner {
         wait_for_segment: bool,
     ) -> CollectionResult<()> {
         let WalBatch {
-            operations,
+            mut operations,
             last_idx,
             reached_end: _,
             total,
@@ -767,15 +767,14 @@ impl Inner {
         //  - Why Segment and not Visible? We only need the data to be written, not necessarily
         //    visible through deferred indexing. Waiting for full visibility would be unnecessarily slow.
         //
-        // The batch itself only waits for the WAL, so an operation declined when applied (as it
-        // was on this node) does not fail it. The remote applies operations in order, so waiting
-        // for its last operation, sent once more, waits for the whole batch.
+        // To wait only once, send the batch without its last operation and without waiting, then
+        // send the last operation separately and wait for it. The remote applies operations in
+        // order, so this waits for the whole batch.
         let wait_operation = if wait_for_segment {
             operations
                 .iter()
-                .rev()
-                .find(|operation| is_forwarded(&operation.operation))
-                .cloned()
+                .rposition(|operation| is_forwarded(&operation.operation))
+                .map(|index| operations.remove(index))
         } else {
             None
         };
@@ -809,16 +808,23 @@ impl Inner {
 
         // Transfer batch with retries and store last transferred ID
         for remaining_attempts in (0..BATCH_RETRIES).rev() {
-            match transfer_batch(&request, &self.remote_shard)
-                .unmeasured(reason("Internal operation"))
-                .await
-            {
-                Ok(()) => {
-                    // Only move on once the wait succeeded, so a retried transfer waits again
-                    if let Some(wait_request) = &wait_request {
-                        self.wait_until_applied(wait_request).await?;
-                    }
+            let result = async {
+                transfer_batch(&request, &self.remote_shard).await?;
 
+                // Like in `transfer_batch`, skip the last operation if the remote rejects it
+                if let Some(wait_request) = &wait_request {
+                    let result = self
+                        .remote_shard
+                        .forward_update_batch(Arc::clone(wait_request))
+                        .await;
+                    skip_if_rejected(result, &self.remote_shard)?;
+                }
+
+                CollectionResult::Ok(())
+            };
+
+            match result.unmeasured(reason("Internal operation")).await {
+                Ok(()) => {
                     if let Some(idx) = last_idx {
                         self.transfer_from.store(idx + 1, Ordering::Relaxed);
 
@@ -830,45 +836,6 @@ impl Inner {
                 Err(err) if remaining_attempts > 0 => {
                     log::error!(
                         "Failed to transfer batch of updates to peer {}, retrying: {err}",
-                        self.remote_shard.peer_id,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Send the last operation of a transferred batch once more and wait until the remote has
-    /// written it to segment, with retries.
-    ///
-    /// Re-applying it is safe: transferred operations carry a forced clock tag and are
-    /// idempotent.
-    ///
-    /// # Cancel safety
-    ///
-    /// This method is cancel safe.
-    async fn wait_until_applied(&self, request: &Arc<UpdateBatchInternal>) -> CollectionResult<()> {
-        for remaining_attempts in (0..BATCH_RETRIES).rev() {
-            match self
-                .remote_shard
-                .forward_update_batch(Arc::clone(request))
-                .unmeasured(reason("Internal operation"))
-                .await
-            {
-                Ok(_) => return Ok(()),
-                // Declined when applied, as on this node: the remote still got this far
-                Err(err) if !err.is_transient() => {
-                    log::debug!(
-                        "Operation declined by peer {} while waiting for transferred updates: {err}",
-                        self.remote_shard.peer_id,
-                    );
-                    return Ok(());
-                }
-                Err(err) if remaining_attempts > 0 => {
-                    log::error!(
-                        "Failed to wait for transferred updates on peer {}, retrying: {err}",
                         self.remote_shard.peer_id,
                     );
                 }
