@@ -576,6 +576,15 @@ impl ClusterState {
         let mut shard_ids: Vec<_> = shard_ids.iter().copied().collect();
         shard_ids.sort_unstable();
 
+        // Abort before `RemoveShardKey`: replay after a crash past it finds the key gone and plans
+        // nothing
+        actions.extend(planned.plan_abort_transfers_of_dropped_shards(
+            context,
+            &collection,
+            &shard_ids,
+            None,
+        ));
+
         actions.extend([
             Action::InvalidateCleanLocalShards {
                 collection: collection.clone(),
@@ -620,7 +629,9 @@ impl ClusterState {
                 self.plan_commit_write_resharding(collection, key)
             }
 
-            ReshardingOperation::Finish(key) => self.plan_finish_resharding(collection, key),
+            ReshardingOperation::Finish(key) => {
+                self.plan_finish_resharding(context, collection, key)
+            }
 
             ReshardingOperation::Abort(key) => self.plan_abort_resharding(
                 context,
@@ -810,6 +821,7 @@ impl ClusterState {
 
     fn plan_finish_resharding(
         &self,
+        context: &NodeContext,
         collection: String,
         key: &ReshardKey,
     ) -> StorageResult<Actions> {
@@ -858,6 +870,13 @@ impl ClusterState {
                     shard_id: key.shard_id,
                 });
             }
+
+            actions.extend(self.plan_abort_transfers_of_dropped_shards(
+                context,
+                &collection,
+                &[key.shard_id],
+                None,
+            ));
         }
 
         actions.push(Action::SetReshardingState {
@@ -955,6 +974,19 @@ impl ClusterState {
                 key: transfer_key,
                 outcome: TransferOutcome::Abort,
             });
+        }
+
+        // Abort the remaining transfers of the dropped shard, which are not related to resharding
+        if key.direction == ReshardingDirection::Up {
+            let mut planned = self.clone();
+            apply_actions(&mut planned, &actions);
+
+            actions.extend(planned.plan_abort_transfers_of_dropped_shards(
+                context,
+                &collection,
+                &[key.shard_id],
+                scope.skip_transfer,
+            ));
         }
 
         actions.push(Action::SetReshardingState {
@@ -1614,6 +1646,59 @@ impl ClusterState {
         actions
     }
 
+    /// Abort the transfers from or to dropped shards, leaving the replicas of these shards alone
+    ///
+    /// Otherwise the transfers stay registered, and their abort or finish would later change a
+    /// new shard that reuses the ID.
+    fn plan_abort_transfers_of_dropped_shards(
+        &self,
+        context: &NodeContext,
+        collection: &str,
+        shard_ids: &[ShardId],
+        skip_transfer: Option<ShardTransferKey>,
+    ) -> Actions {
+        if !self.all_peers_at_version(&ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION) {
+            return Actions::new();
+        }
+
+        let state = self.collection(collection).expect("collection exists");
+
+        let mut transfers: Vec<_> = state
+            .transfers
+            .iter()
+            .filter(|transfer| {
+                let to_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+                let is_dropped =
+                    shard_ids.contains(&transfer.shard_id) || shard_ids.contains(&to_shard_id);
+                is_dropped && skip_transfer != Some(transfer.key())
+            })
+            .cloned()
+            .collect();
+
+        transfers.sort_by_key(|transfer| transfer_sort_key(transfer.key()));
+
+        let mut planned = self.clone();
+        let mut actions = Actions::new();
+
+        for transfer in transfers {
+            let to_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+            let skip_replica = shard_ids
+                .contains(&to_shard_id)
+                .then_some((to_shard_id, transfer.to));
+
+            let abort = planned.plan_abort_transfer_record(
+                context,
+                collection.into(),
+                &transfer,
+                AbortTransferScope { skip_replica },
+            );
+            apply_actions(&mut planned, &abort);
+            actions.extend(abort);
+        }
+
+        actions
+    }
+
     pub fn plan_set_shard_replica_state(
         &self,
         context: &NodeContext,
@@ -1756,7 +1841,8 @@ impl ClusterState {
 
             // Keep aborting after a resharding abort drops the shard: an ordinary transfer of
             // the dropped shard is not related to resharding, so the resharding abort leaves it
-            // registered. The retained handler aborts it too, then fails its final write to the
+            // registered until all peers run `ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION`.
+            // The retained handler aborts it too, then fails its final write to the
             // dropped shard. Skip that write instead, as the resharding branch above does.
             let shard_exists = planned
                 .collection(&collection)
