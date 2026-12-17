@@ -660,6 +660,63 @@ impl Validate for super::qdrant::points_selector::PointsSelectorOneOf {
     }
 }
 
+/// Validate point selectors and filters in a batch operation, like the single operation
+/// endpoints do. Points and vectors are not validated here, which would be expensive.
+impl Validate for grpc::points_update_operation::Operation {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        use grpc::points_update_operation::{
+            ClearPayload, DeletePayload, DeletePoints, DeleteVectors, Operation, OverwritePayload,
+            PointStructList, SetPayload, UpdateVectors,
+        };
+
+        match self {
+            Operation::Upsert(PointStructList {
+                points: _,
+                shard_key_selector: _,
+                update_filter,
+                update_mode: _,
+            }) => update_filter.validate(),
+            Operation::DeleteDeprecated(points_selector) => points_selector.validate(),
+            Operation::SetPayload(SetPayload {
+                payload: _,
+                points_selector,
+                shard_key_selector: _,
+                key: _,
+            }) => points_selector.validate(),
+            Operation::OverwritePayload(OverwritePayload {
+                payload: _,
+                points_selector,
+                shard_key_selector: _,
+                key: _,
+            }) => points_selector.validate(),
+            Operation::DeletePayload(DeletePayload {
+                keys: _,
+                points_selector,
+                shard_key_selector: _,
+            }) => points_selector.validate(),
+            Operation::ClearPayloadDeprecated(points_selector) => points_selector.validate(),
+            Operation::UpdateVectors(UpdateVectors {
+                points: _,
+                shard_key_selector: _,
+                update_filter,
+            }) => update_filter.validate(),
+            Operation::DeleteVectors(DeleteVectors {
+                points_selector,
+                vectors: _,
+                shard_key_selector: _,
+            }) => points_selector.validate(),
+            Operation::DeletePoints(DeletePoints {
+                points,
+                shard_key_selector: _,
+            }) => points.validate(),
+            Operation::ClearPayload(ClearPayload {
+                points,
+                shard_key_selector: _,
+            }) => points.validate(),
+        }
+    }
+}
+
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
