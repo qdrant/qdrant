@@ -19,7 +19,8 @@ use segment::segment::Segment;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, Distance, PointIdType, QuantizationConfig,
-    QuantizationSearchParams, ScoredPoint, SearchParams, WithPayloadInterface, WithVector,
+    QuantizationSearchParams, ScalarQuantization, ScalarQuantizationConfig, ScalarType,
+    ScoredPoint, SearchParams, WithPayloadInterface, WithVector,
 };
 use segment::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
@@ -32,6 +33,7 @@ use tempfile::Builder;
 use super::SegmentsSearcher;
 use super::search_plan::Sampling;
 use super::segment_search::{SegmentResultKind, search_in_segment};
+use super::shard_quantization::ShardQuantization;
 use crate::collection_manager::fixtures::TEST_TIMEOUT;
 use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -48,11 +50,48 @@ fn segment(path: &Path, rng: &mut StdRng, first_id: u64, quantized: bool) -> Seg
     segment_of(path, first_id, quantized, random)
 }
 
+/// Binary quantization, which rescores by default.
+fn binary() -> QuantizationConfig {
+    #[expect(deprecated, reason = "the struct still has the deprecated field")]
+    QuantizationConfig::Binary(BinaryQuantization {
+        binary: BinaryQuantizationConfig {
+            always_ram: None,
+            memory: None,
+            encoding: None,
+            query_encoding: None,
+        },
+    })
+}
+
+/// Scalar quantization, which approximates the original score and does not rescore by default.
+fn scalar() -> QuantizationConfig {
+    #[expect(deprecated, reason = "the struct still has the deprecated field")]
+    QuantizationConfig::Scalar(ScalarQuantization {
+        scalar: ScalarQuantizationConfig {
+            r#type: ScalarType::Int8,
+            quantile: None,
+            always_ram: None,
+            memory: None,
+        },
+    })
+}
+
 /// Same, with the vectors that `vector` returns.
 fn segment_of(
     path: &Path,
     first_id: u64,
     quantized: bool,
+    vector: impl FnMut() -> Vec<f32>,
+) -> Segment {
+    let config = quantized.then(binary);
+    segment_with(path, first_id, config.as_ref(), vector)
+}
+
+/// Same, quantized with `config` if any.
+fn segment_with(
+    path: &Path,
+    first_id: u64,
+    config: Option<&QuantizationConfig>,
     mut vector: impl FnMut() -> Vec<f32>,
 ) -> Segment {
     let mut segment = build_simple_segment(path, DIM, Distance::Dot).unwrap();
@@ -65,20 +104,11 @@ fn segment_of(
             .set_full_payload(id, id.into(), &payload_json! {"n": id})
             .unwrap();
     }
-    if quantized {
-        #[expect(deprecated, reason = "the struct still has the deprecated field")]
-        let config = QuantizationConfig::Binary(BinaryQuantization {
-            binary: BinaryQuantizationConfig {
-                always_ram: None,
-                memory: None,
-                encoding: None,
-                query_encoding: None,
-            },
-        });
+    if let Some(config) = config {
         for vector_data in segment.vector_data.values() {
             let quantized = QuantizedVectors::create(
                 &vector_data.vector_storage.borrow(),
-                &config,
+                config,
                 QuantizedVectorsStorageType::Immutable,
                 &path.join(format!("quantized-{first_id}")),
                 1,
@@ -292,6 +322,7 @@ fn by_shard_segment_holding_all_points_rescores_by_itself() {
             batch.clone(),
             Sampling::Disabled,
             strategy,
+            &ShardQuantization::default(),
             &query_context.get_segment_query_context(),
             TEST_TIMEOUT,
         )
@@ -365,5 +396,72 @@ async fn by_shard_searches_again_a_segment_that_sampling_cut_short() {
             assert_eq!(rescored.score, exact.score);
             assert_eq!(rescored.payload, exact.payload);
         }
+    }
+}
+
+/// While a quantization config change is applied, segments of both configs coexist. Here 4
+/// binary-quantized segments hold tiny random vectors, and a scalar-quantized one holds every
+/// point of the top. Binary scores count agreeing signs, on the scale of the dimension, and
+/// outrank the scalar ones, which approximate the original score: cut together, the binary
+/// candidates would push out the whole top. Each segment rescores by itself instead: these
+/// segments have no HNSW index, so there is no share to rescore, and they search as
+/// `by_segment` does.
+#[tokio::test]
+async fn by_shard_with_mixed_quantization_rescores_by_segment() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let query = query(0);
+    let holder = {
+        let _scope = ambient::test_guard();
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut holder = SegmentHolder::default();
+        // Binary quantization keeps only the signs: tiny vectors score as high as any
+        for i in 0..4 {
+            let random = || (0..DIM).map(|_| rng.random_range(-0.01..0.01)).collect();
+            holder.add_new(segment_with(
+                dir.path(),
+                i * SEGMENT_POINTS,
+                Some(&binary()),
+                random,
+            ));
+        }
+        let near = || {
+            query
+                .iter()
+                .map(|x| 0.1 * (x + rng.random_range(-0.5..0.5)))
+                .collect()
+        };
+        holder.add_new(segment_with(
+            dir.path(),
+            4 * SEGMENT_POINTS,
+            Some(&scalar()),
+            near,
+        ));
+        LockedSegmentHolder::new(holder)
+    };
+    let points = 5 * SEGMENT_POINTS as usize;
+
+    let limit = 10;
+    // Scalar quantization rescores only if asked to
+    let rescore = SearchParams {
+        quantization: Some(QuantizationSearchParams {
+            ignore: false,
+            rescore: Some(true),
+            oversampling: Some(2.0),
+        }),
+        ..SearchParams::default()
+    };
+    let searches = || vec![request(0, limit, rescore.clone())];
+    let (by_segment, _) = search(&holder, points, searches(), RescoringStrategy::BySegment).await;
+    for strategy in [RescoringStrategy::ByShard, RescoringStrategy::Auto] {
+        let (result, _) = search(&holder, points, searches(), strategy).await;
+        assert_eq!(result, by_segment, "{strategy:?}");
+        // Every point found is one of the top segment, not a binary candidate
+        let first_of_top = PointIdType::NumId(4 * SEGMENT_POINTS);
+        assert_eq!(result[0].len(), limit);
+        assert!(
+            result[0].iter().all(|point| point.id >= first_of_top),
+            "{strategy:?}: {:?}",
+            ids(&result[0]),
+        );
     }
 }

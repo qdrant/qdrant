@@ -16,6 +16,8 @@ mod search;
 mod search_plan;
 /// Batch search within one segment
 mod segment_search;
+/// Quantization configs of the segments, for candidates to be compared
+mod shard_quantization;
 /// Rescoring of the best candidates of the shard (`SegmentSearch::Candidates`)
 mod shard_rescore;
 #[cfg(test)]

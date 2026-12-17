@@ -24,11 +24,19 @@
 //! |---------------------------------------------------|---------------|--------------|----------------|
 //! | the search does not rescore                       | AsRequested   | AsRequested  | AsRequested    |
 //! | the segment holds every point of the shard        | AsRequested   | AsRequested  | AsRequested    |
+//! | different quantization configs, sampled, HNSW     | AsRequested   | RescoreShare | RescoreShare   |
+//! | different quantization configs, otherwise         | AsRequested   | AsRequested  | AsRequested    |
 //! | original vectors in RAM, sampled, HNSW index      | AsRequested   | Candidates   | RescoreShare   |
 //! | anything else                                     | AsRequested   | Candidates   | Candidates     |
 //!
 //! - A segment that holds every point of the shard is the only one with candidates: the shard
 //!   would rescore exactly what the segment rescores by itself, so it does, in one search.
+//! - Candidates of different quantization configs cannot be cut together: their quantized
+//!   scores are on different scales (see `shard_quantization`). While a quantization config
+//!   change is being applied, each segment rescores its share by itself instead, as `auto`
+//!   does in RAM: the rescoring stays close to the shard's `oversampling * limit`, as with
+//!   candidates. Without sampling or an HNSW index there is no share: the segment searches as
+//!   `by_segment` does.
 //! - `auto` lets a segment whose original vectors are in RAM (not `memory: cold`) rescore its
 //!   share by itself: reading those vectors is cheap, a second round of tasks for the shard
 //!   cut is not. Only with sampling, so that the segment rescores a share of the shard's
@@ -44,6 +52,7 @@ use segment::types::{Indexes, QuantizationSearchParams, SearchParams, SegmentCon
 use shard::search::{BatchSearchParams, SearchType};
 
 use super::sampling::sampling_limit;
+use super::shard_quantization::ShardQuantization;
 use crate::config::RescoringStrategy;
 
 /// Whether a segment search uses probabilistic sampling of the limit.
@@ -85,6 +94,8 @@ pub(super) struct SegmentSearchInput<'a> {
     pub sampling: Sampling,
     pub request: &'a BatchSearchParams<'a>,
     pub segment_config: &'a SegmentConfig,
+    /// Quantization configs of all segments of the shard
+    pub shard_quantization: &'a ShardQuantization,
     /// Points of the segment
     pub segment_points: usize,
     /// Points of the shard
@@ -98,6 +109,7 @@ pub(super) fn plan_segment_search(input: &SegmentSearchInput) -> SegmentSearch {
         sampling,
         request,
         segment_config,
+        shard_quantization,
         segment_points,
         total_points,
     } = *input;
@@ -125,15 +137,24 @@ pub(super) fn plan_segment_search(input: &SegmentSearchInput) -> SegmentSearch {
         .get(request.vector_name)
         .is_some_and(|config| !config.is_cold());
 
-    match strategy {
-        RescoringStrategy::BySegment => as_requested,
-        RescoringStrategy::Auto => match (is_in_ram, sampling, ef_construct) {
+    let one_scale = shard_quantization.rescores_on_one_scale(request);
+
+    match (strategy, one_scale) {
+        (RescoringStrategy::BySegment, _) => as_requested,
+        // Candidates of the segments could not be compared
+        (RescoringStrategy::Auto | RescoringStrategy::ByShard, false) => {
+            match (sampling, ef_construct) {
+                (Sampling::Enabled, Some(_)) => rescore_share(input, hnsw_ef),
+                (Sampling::Disabled, _) | (Sampling::Enabled, None) => as_requested,
+            }
+        }
+        (RescoringStrategy::Auto, true) => match (is_in_ram, sampling, ef_construct) {
             (true, Sampling::Enabled, Some(_)) => rescore_share(input, hnsw_ef),
             (true, Sampling::Disabled, _) | (true, Sampling::Enabled, None) | (false, _, _) => {
                 candidates(input, hnsw_ef)
             }
         },
-        RescoringStrategy::ByShard => candidates(input, hnsw_ef),
+        (RescoringStrategy::ByShard, true) => candidates(input, hnsw_ef),
     }
 }
 
@@ -177,6 +198,7 @@ fn rescore_share(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentS
         sampling: _,
         request,
         segment_config: _,
+        shard_quantization: _,
         segment_points,
         total_points,
     } = *input;

@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 
 use segment::types::{
-    BinaryQuantization, BinaryQuantizationConfig, Distance, HnswConfig, Indexes,
-    PayloadStorageType, QuantizationConfig, QuantizationSearchParams, SearchParams, SegmentConfig,
-    VectorDataConfig, VectorStorageType,
+    BinaryQuantization, BinaryQuantizationConfig, Distance, HnswConfig, Indexes, Memory,
+    PayloadStorageType, QuantizationConfig, QuantizationSearchParams, ScalarQuantization,
+    ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig, VectorDataConfig,
+    VectorStorageType,
 };
 use shard::search::{BatchSearchParams, SearchType};
 
 use super::*;
+use crate::collection_manager::segments_searcher::shard_quantization::ShardQuantization;
 
 const SEGMENT: usize = 62_500;
 const SHARD: usize = 16 * SEGMENT;
@@ -77,13 +79,35 @@ fn params(rescore: Option<bool>) -> SearchParams {
     }
 }
 
-/// Plans a search of `LIMIT` with `oversampling` 2 that rescores by default (binary).
+/// Plans a search of `LIMIT` with `oversampling` 2 that rescores by default (binary), in a
+/// shard whose segments all have `config`.
 fn plan(
     strategy: RescoringStrategy,
     sampling: Sampling,
     config: &SegmentConfig,
     params: &SearchParams,
     segment_points: usize,
+) -> SegmentSearch {
+    let mut shard_quantization = ShardQuantization::default();
+    shard_quantization.add(config);
+    plan_in(
+        strategy,
+        sampling,
+        config,
+        params,
+        segment_points,
+        &shard_quantization,
+    )
+}
+
+/// Same, in a shard with `shard_quantization`.
+fn plan_in(
+    strategy: RescoringStrategy,
+    sampling: Sampling,
+    config: &SegmentConfig,
+    params: &SearchParams,
+    segment_points: usize,
+    shard_quantization: &ShardQuantization,
 ) -> SegmentSearch {
     let vector_name = String::new();
     let request = BatchSearchParams {
@@ -100,6 +124,7 @@ fn plan(
         sampling,
         request: &request,
         segment_config: config,
+        shard_quantization,
         segment_points,
         total_points: SHARD,
     })
@@ -251,4 +276,69 @@ fn candidate_limit_is_oversampled_top() {
     assert_eq!(candidate_limit(100, Some(&oversampling(0.5))), 100);
     assert_eq!(candidate_limit(100, Some(&oversampling(2.4))), 240);
     assert_eq!(candidate_limit(0, Some(&oversampling(2.4))), 0);
+}
+
+/// Segments with different quantization configs rescore their share by themselves, when the
+/// search rescores in more than one of them: their quantized scores are on different scales.
+#[test]
+fn mixed_quantization_rescores_shares_in_segments() {
+    use RescoringStrategy::{Auto, BySegment, ByShard};
+    use Sampling::{Disabled, Enabled};
+
+    let binary = segment_config(Vectors::Cold, Index::Hnsw);
+    let in_ram = segment_config(Vectors::InRam, Index::Hnsw);
+    let plain = segment_config(Vectors::Cold, Index::Plain);
+    #[expect(deprecated, reason = "the struct still has the deprecated field")]
+    let scalar_quantization = QuantizationConfig::Scalar(ScalarQuantization {
+        scalar: ScalarQuantizationConfig {
+            r#type: ScalarType::Int8,
+            quantile: None,
+            always_ram: None,
+            memory: None,
+        },
+    });
+    let mut scalar = binary.clone();
+    for vector in scalar.vector_data.values_mut() {
+        vector.quantization_config = Some(scalar_quantization.clone());
+    }
+
+    let mut mixed = ShardQuantization::default();
+    mixed.add(&binary);
+    mixed.add(&scalar);
+    // Placement of the original or quantized vectors does not change the scores
+    let mut pinned = in_ram.clone();
+    for vector in pinned.vector_data.values_mut() {
+        if let Some(QuantizationConfig::Binary(binary)) = &mut vector.quantization_config {
+            binary.binary.memory = Some(Memory::Pinned);
+        }
+    }
+    let mut same = ShardQuantization::default();
+    same.add(&binary);
+    same.add(&pinned);
+
+    let rescore_all = params(Some(true));
+    let rescore_default = params(None);
+    #[rustfmt::skip]
+    let cases = [
+        // both configs rescore: no candidates, each segment rescores its share
+        (ByShard, Enabled, &binary, &rescore_all, &mixed, Kind::RescoreShare),
+        (Auto, Enabled, &binary, &rescore_all, &mixed, Kind::RescoreShare),
+        (Auto, Enabled, &in_ram, &rescore_all, &mixed, Kind::RescoreShare),
+        // no share without sampling or an HNSW index
+        (ByShard, Disabled, &binary, &rescore_all, &mixed, Kind::AsRequested),
+        (Auto, Disabled, &in_ram, &rescore_all, &mixed, Kind::AsRequested),
+        (ByShard, Enabled, &plain, &rescore_all, &mixed, Kind::AsRequested),
+        (BySegment, Enabled, &binary, &rescore_all, &mixed, Kind::AsRequested),
+        // only binary rescores by default: its candidates are on one scale
+        (ByShard, Enabled, &binary, &rescore_default, &mixed, Kind::Candidates),
+        (Auto, Enabled, &binary, &rescore_default, &mixed, Kind::Candidates),
+        // same config, kept elsewhere
+        (ByShard, Enabled, &binary, &rescore_all, &same, Kind::Candidates),
+        (Auto, Enabled, &in_ram, &rescore_all, &same, Kind::RescoreShare),
+    ];
+    for (i, (strategy, sampling, config, params, shard, expected)) in cases.into_iter().enumerate()
+    {
+        let search = plan_in(strategy, sampling, config, params, SEGMENT, shard);
+        assert_eq!(kind(&search), expected, "case {i}: {search:?}");
+    }
 }
