@@ -50,9 +50,9 @@
 
 use segment::types::{Indexes, QuantizationSearchParams, SearchParams, SegmentConfig};
 use shard::search::{BatchSearchParams, SearchType};
+use shard::segment_holder::quantization::ShardQuantization;
 
 use super::sampling::sampling_limit;
-use super::shard_quantization::ShardQuantization;
 use crate::config::RescoringStrategy;
 
 /// Whether a segment search uses probabilistic sampling of the limit.

@@ -9,9 +9,9 @@ use segment::types::{
     VectorStorageType,
 };
 use shard::search::{BatchSearchParams, SearchType};
+use shard::segment_holder::quantization::ShardQuantization;
 
 use super::*;
-use crate::collection_manager::segments_searcher::shard_quantization::ShardQuantization;
 
 const SEGMENT: usize = 62_500;
 const SHARD: usize = 16 * SEGMENT;

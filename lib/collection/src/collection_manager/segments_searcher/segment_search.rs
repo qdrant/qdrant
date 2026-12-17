@@ -10,9 +10,9 @@ use shard::search::{
     BatchSearchParams, CoreSearchRequestBatch, SearchBatchGroup, group_search_batches,
 };
 use shard::search_shared_filter::share_group_filters;
+use shard::segment_holder::quantization::ShardQuantization;
 
 use super::search_plan::{Sampling, SegmentSearch, SegmentSearchInput, plan_segment_search};
-use super::shard_quantization::ShardQuantization;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
