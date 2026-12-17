@@ -6354,9 +6354,9 @@ dependencies = [
 
 [[package]]
 name = "qdrant-rust-stemmers"
-version = "1.2.3"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "432819d101bcbf3372bf8bf49d6966d4c8000411902c7ed0ee38ff66e7050724"
+checksum = "69360f6ae1f89d8ec3df92a04b223b5cbfd6308bfc8f28317c8c4ac6d15658a1"
 dependencies = [
  "serde",
  "serde_derive",
