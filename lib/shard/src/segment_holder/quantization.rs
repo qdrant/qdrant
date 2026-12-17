@@ -26,7 +26,7 @@ use super::SegmentId;
 use crate::search::BatchSearchParams;
 
 /// Quantization configs that the segments of a shard search each vector with.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ShardQuantization {
     /// Distinct configs of each vector, as far as they decide the quantized scores, over the
     /// segments that may rescore a search of the vector
@@ -190,6 +190,18 @@ impl QuantizationCache {
     /// Configs of all segments.
     pub fn get(&self) -> Arc<ShardQuantization> {
         self.inner.lock().shard.clone()
+    }
+
+    /// Segments the cache holds configs of.
+    #[cfg(debug_assertions)]
+    pub fn segment_ids(&self) -> Vec<SegmentId> {
+        self.inner.lock().segments.keys().copied().collect()
+    }
+
+    /// Cached configs of a segment.
+    #[cfg(debug_assertions)]
+    pub fn segment(&self, segment_id: SegmentId) -> Option<ShardQuantization> {
+        self.inner.lock().segments.get(&segment_id).cloned()
     }
 }
 

@@ -117,3 +117,20 @@ fn holder_follows_deleted_vectors() {
     process_vector_name_operation(&holder, 1, &delete).unwrap();
     assert!(on_one_scale(&holder));
 }
+
+/// Debug builds check the cache when it is read: a config changed in place without
+/// `refresh_quantization` is caught.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "is stale")]
+fn debug_check_catches_a_config_changed_without_refresh() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut holder = SegmentHolder::default();
+    holder.add_new(segment(dir.path(), Some(binary(None))));
+    holder
+        .apply_segments(|write_segment| {
+            write_segment.with_upgraded(|segment| segment.delete_vector_name(1, ""))
+        })
+        .unwrap();
+    holder.quantization();
+}

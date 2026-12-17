@@ -429,7 +429,44 @@ impl SegmentHolder {
 
     /// Quantization configs of the segments.
     pub fn quantization(&self) -> Arc<ShardQuantization> {
+        #[cfg(debug_assertions)]
+        self.check_quantization_cache();
         self.quantization.get()
+    }
+
+    /// Debug builds: checks that the quantization cache matches the segments and their configs.
+    /// Fails if some code changed a segment config in place without
+    /// [`refresh_quantization`](Self::refresh_quantization).
+    ///
+    /// A segment that is locked for writing is skipped. For the others, the config and its cache
+    /// entry are compared under the segment's read lock: the cache of a segment changes under
+    /// its write lock, or under the holder's write lock, which the caller excludes by holding
+    /// the holder.
+    #[cfg(debug_assertions)]
+    fn check_quantization_cache(&self) {
+        let mut cached_ids = self.quantization.segment_ids();
+        cached_ids.sort_unstable();
+        let mut segment_ids: Vec<_> = self.iter().map(|(segment_id, _)| segment_id).collect();
+        segment_ids.sort_unstable();
+        assert_eq!(
+            cached_ids, segment_ids,
+            "the quantization cache is not of the segments of the holder",
+        );
+
+        for (segment_id, segment) in self.iter() {
+            let Some(read_segment) = segment.get().try_read() else {
+                continue;
+            };
+            let mut actual = ShardQuantization::default();
+            actual.add(read_segment.config());
+            let cached = self.quantization.segment(segment_id);
+            assert_eq!(
+                cached.as_ref(),
+                Some(&actual),
+                "quantization cache of segment {segment_id} is stale: a segment config changed in \
+                 place needs `SegmentHolder::refresh_quantization`",
+            );
+        }
     }
 
     /// Updates the quantization configs of a segment after its config changed in place, as
