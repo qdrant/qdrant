@@ -48,26 +48,25 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         )
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
         // We can account cost of reading `bool`, but it will likely be more expensive, than
         // actually reading bool itself.
 
         if self.storage.deleted.is_active(idx) {
-            self.storage
-                .point_to_values
-                .values_iter(idx)
-                .ok()?
-                .map(|iter| Box::new(iter) as Box<dyn Iterator<Item = Cow<'_, N>>>)
+            self.storage.point_to_values.values_iter(idx)
         } else {
-            None
+            Ok(None)
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         if self.storage.deleted.is_active(idx) {
-            self.storage.point_to_values.get_values_count(idx).ok()?
+            self.storage.point_to_values.get_values_count(idx)
         } else {
-            None
+            Ok(None)
         }
     }
 

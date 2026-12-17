@@ -234,7 +234,7 @@ impl SegmentBuilder {
         for payload_index in indices {
             match payload_index {
                 FieldIndex::IntMapIndex(index) => {
-                    if let Some(numbers) = index.get_values(internal_id) {
+                    if let Some(numbers) = index.get_values(internal_id)? {
                         for number in numbers {
                             ordering = ordering.wrapping_add(*number as u64);
                         }
@@ -242,7 +242,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::KeywordIndex(index) => {
-                    if let Some(keywords) = index.get_values(internal_id) {
+                    if let Some(keywords) = index.get_values(internal_id)? {
                         for keyword in keywords {
                             let mut hasher = AHasher::default();
                             keyword.hash(&mut hasher);
@@ -286,7 +286,7 @@ impl SegmentBuilder {
                     break;
                 }
                 FieldIndex::UuidMapIndex(index) => {
-                    if let Some(ids) = index.get_values(internal_id) {
+                    if let Some(ids) = index.get_values(internal_id)? {
                         uuid_hash(&mut ordering, ids.map(Cow::into_owned));
                     }
                     break;
