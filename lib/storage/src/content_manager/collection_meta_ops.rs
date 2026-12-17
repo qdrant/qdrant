@@ -63,6 +63,12 @@ pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Versio
 pub(crate) static REGISTER_TRANSFER_LAST_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
 
+/// First version that aborts the transfers of a shard when consensus drops the shard. Older peers
+/// keep these transfers registered, so consensus may only abort them once every peer runs this
+/// version. Otherwise upgraded and old peers would apply the same entry differently.
+pub(crate) static ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
+
 // *Operation wrapper structure is only required for better OpenAPI generation
 
 /// Create alternative name for a collection.
