@@ -1114,6 +1114,7 @@ impl ClusterState {
         transfer: &ShardTransfer,
     ) -> StorageResult<Actions> {
         let state = self.collection(&collection).expect("collection exists");
+        validate_transfer(transfer, &self.peer_address_by_id, state)?;
 
         if self.is_transfer_start_applied(state, transfer) {
             return Err(StorageError::bad_request(format!(
@@ -1126,8 +1127,6 @@ impl ClusterState {
 
         let mut transfer = transfer.clone();
         transfer.method = Some(method);
-
-        validate_transfer(&transfer, &self.peer_address_by_id, state)?;
 
         let mut actions = Actions::new();
 
@@ -1632,56 +1631,19 @@ impl ClusterState {
         let state = self.collection(&collection).expect("collection exists");
 
         let Some(shard) = state.shards.get(&shard_id) else {
-            if !new_state.is_partial_or_recovery() {
-                if let Some(resharding) = &state.resharding
-                    && resharding.shard_id == shard_id
-                {
-                    let abort = self.plan_abort_resharding(
-                        context,
-                        collection,
-                        &resharding.key(),
-                        false,
-                        AbortReshardingScope::default(),
-                    )?;
+            if new_state == ReplicaState::Dead
+                && let Some(resharding) = &state.resharding
+                && resharding.shard_id == shard_id
+            {
+                let abort = self.plan_abort_resharding(
+                    context,
+                    collection,
+                    &resharding.key(),
+                    false,
+                    AbortReshardingScope::default(),
+                )?;
 
-                    return Ok(abort);
-                }
-
-                // A crash after resharding abort drops the shard but before the transfer
-                // targeting it is unregistered: finish unregistering those transfers.
-                let mut planned = self.clone();
-                let mut actions = Actions::new();
-                let mut transfers: Vec<_> = state
-                    .transfers
-                    .iter()
-                    .filter(|transfer| transfer.is_target(peer_id, shard_id))
-                    .map(ShardTransfer::key)
-                    .collect();
-                transfers.sort_by_key(|&key| transfer_sort_key(key));
-
-                for key in transfers {
-                    let planned_collection =
-                        planned.collection(&collection).expect("collection exists");
-
-                    if transfer_by_key(planned_collection, key).is_none() {
-                        continue;
-                    }
-
-                    let abort = planned.plan_abort_transfer_scoped(
-                        context,
-                        collection.clone(),
-                        key,
-                        AbortTransferScope {
-                            skip_replica: Some((shard_id, peer_id)),
-                        },
-                    )?;
-                    apply_actions(&mut planned, &abort);
-                    actions.extend(abort);
-                }
-
-                if !actions.is_empty() {
-                    return Ok(actions);
-                }
+                return Ok(abort);
             }
 
             return Err(StorageError::not_found(format!("shard {shard_id}")));
@@ -1807,15 +1769,21 @@ impl ClusterState {
             }
         }
 
-        if new_state != ReplicaState::Dead && !new_state.is_partial_or_recovery() {
+        // A transfer's destination must stay in a transfer state while the transfer is registered.
+        // If it is set to another state (`Dead` aborts above), abort the transfer, leaving the
+        // replica to the write below. Skip resharding transfers: their abort aborts resharding.
+        if new_state != ReplicaState::Dead
+            && !new_state.is_partial_or_recovery()
+            && planned.all_peers_at_version(&ABORT_TRANSFER_ON_DESTINATION_CHANGE_FROM_VERSION)
+        {
             let planned_collection = planned.collection(&collection).expect("collection exists");
 
-            // A transfer's destination must not leave its transfer state while the transfer
-            // remains registered. Abort such transfers, leaving the replica to this operation.
             let mut transfers: Vec<_> = planned_collection
                 .transfers
                 .iter()
-                .filter(|transfer| transfer.is_target(peer_id, shard_id))
+                .filter(|transfer| {
+                    !transfer.is_resharding() && transfer.is_target(peer_id, shard_id)
+                })
                 .map(ShardTransfer::key)
                 .collect();
 
@@ -1839,16 +1807,6 @@ impl ClusterState {
                 )?;
                 apply_actions(&mut planned, &abort);
                 actions.extend(abort);
-            }
-
-            let shard_exists = planned
-                .collection(&collection)
-                .expect("collection exists")
-                .shards
-                .contains_key(&shard_id);
-
-            if !shard_exists {
-                return Ok(actions);
             }
         }
 

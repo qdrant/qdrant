@@ -577,40 +577,6 @@ impl Collection {
             }
         }
 
-        if new_state != ReplicaState::Dead && !new_state.is_partial_or_recovery() {
-            let mut related_transfers: Vec<_> = self
-                .shards_holder
-                .read()
-                .await
-                .get_transfers(|transfer| transfer.is_target(peer_id, shard_id));
-            related_transfers.sort_by_key(|transfer| {
-                let key = transfer.key();
-                (key.shard_id, key.to_shard_id, key.from, key.to)
-            });
-
-            if !related_transfers.is_empty() {
-                // A transfer abort may drop the shard when aborting resharding, so let go of
-                // the replica set before aborting and look it up again afterwards.
-                drop(replica_set);
-
-                for transfer in related_transfers {
-                    self.abort_shard_transfer_and_resharding_scoped(
-                        transfer.key(),
-                        shard_transfer::AbortShardTransferScope {
-                            skip_replica: Some((shard_id, peer_id)),
-                        },
-                    )
-                    .await?;
-                }
-
-                let Some(rs) = self.shards_holder.read().await.get_shard(shard_id).cloned() else {
-                    return Ok(());
-                };
-
-                replica_set = rs;
-            }
-        }
-
         // Update replica status
         replica_set
             .ensure_replica_with_state(peer_id, new_state)
