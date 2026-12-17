@@ -11,6 +11,7 @@ use super::ReadOnlyDiskIdTracker;
 use super::versions::ReadOnlyVersions;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::id_tracker::delete_versions::{DeleteGating, GatedDeleteLog, delete_log_path};
+use crate::id_tracker::disk_id_tracker::deleted_set::DeletedSet;
 use crate::id_tracker::disk_id_tracker::reader::DiskMappingReader;
 use crate::id_tracker::immutable_id_tracker::deleted_path;
 
@@ -137,13 +138,12 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
 
         let mut delete_log = GatedDeleteLog::new(segment_path, gating);
         let logged = delete_log.read_new(fs)?;
-        let deleted = deleted_file.read_all()?.into_owned();
+        let deleted = DeletedSet::new(deleted_file.read_all()?.into_owned());
 
         let mut tracker = Self {
             path: segment_path.to_path_buf(),
             reader,
             versions,
-            deleted_count: deleted.count_ones(),
             deleted,
             delete_log,
         };

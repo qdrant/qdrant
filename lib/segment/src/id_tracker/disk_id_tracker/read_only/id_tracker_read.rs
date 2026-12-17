@@ -22,12 +22,7 @@ impl<S: UniversalRead> DiskMappingsSource for ReadOnlyDiskIdTracker<S> {
 
     /// Out-of-range offsets count as deleted.
     fn point_deleted(&self, offset: PointOffsetType) -> OperationResult<bool> {
-        Ok(self
-            .deleted
-            .get(offset as usize)
-            .as_deref()
-            .copied()
-            .unwrap_or(true))
+        Ok(self.deleted.get(offset).unwrap_or(true))
     }
 
     fn deleted_bitslice(&self) -> OperationResult<&BitSlice> {
@@ -110,7 +105,7 @@ impl<S: UniversalRead> IdTrackerRead for ReadOnlyDiskIdTracker<S> {
     }
 
     fn deleted_point_count(&self) -> usize {
-        self.deleted_count
+        self.deleted.count()
     }
 
     fn deleted_point_bitslice(&self) -> &BitSlice {
