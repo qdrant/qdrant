@@ -18,6 +18,10 @@ use crate::types::SeqNumberType;
 /// ago could still change that way, so it is not remembered.
 const RACY_WINDOW: Duration = Duration::from_secs(1);
 
+/// How far the wall clock may fall behind the monotonic clock between two calls without counting
+/// as a step back, see `Observations::forget_if_clock_stepped_back`.
+const CLOCK_STEP_TOLERANCE: Duration = Duration::from_millis(10);
+
 /// Whether file observations are used at all.
 ///
 /// Storages write through mmap, and a file's modification time must change on such writes for
@@ -146,7 +150,7 @@ impl FileObservations {
         observations.forget_if_clock_stepped_back(now, now_monotonic);
 
         // A recently modified file is never taken as unchanged, even if it matches what was
-        // recorded: after the clock stepped back by less than the racy window, which isn't
+        // recorded: after the clock stepped back by less than `CLOCK_STEP_TOLERANCE`, which isn't
         // noticed, a write could have kept both
         if !is_racy
             && let Some(observation) = observations.files.get(key)
@@ -184,19 +188,24 @@ impl FileObservations {
 }
 
 impl Observations {
-    /// Forget every file if the wall clock fell behind the monotonic clock by more than the racy
-    /// window since the last call, i.e. stepped back.
+    /// Forget every file if the wall clock fell behind the monotonic clock by more than
+    /// [`CLOCK_STEP_TOLERANCE`] since the last call, i.e. stepped back.
     ///
-    /// A write can only get a recorded modification time again if the clock steps back by more
-    /// than the racy window: a recorded modification time was at least that old. The monotonic
-    /// clock doesn't count suspended time, so a suspend only moves the wall clock forward and
-    /// doesn't count. A slowly adjusted clock can fall behind too, if calls are far apart: then
-    /// files are only seen changing once more.
+    /// Some file systems keep modification times in whole seconds, so a write in the same second
+    /// as a recorded modification time gets exactly that time. After the clock steps back by any
+    /// amount, a write can land in that second again, so any step back counts.
     ///
-    /// Each call reads both clocks one right after the other, so they disagree by far less than
-    /// the racy window. Concurrent calls read their clocks before taking the lock, so a call can
-    /// come with clocks older than the ones of the last call. It's then skipped: compared with
-    /// newer clocks, its wall clock would look behind.
+    /// On Linux, NTP adjusts the rate of the wall clock and of the monotonic clock alike, so the
+    /// two only drift apart when the wall clock steps. The monotonic clock doesn't count
+    /// suspended time, so a suspend only moves the wall clock forward and doesn't count. The
+    /// tolerance covers the time between reading the two clocks, which a call does one right
+    /// after the other. On macOS, the monotonic clock isn't adjusted, so a slowly adjusted wall
+    /// clock can fall behind it if calls are far apart: then files are only seen changing once
+    /// more.
+    ///
+    /// Concurrent calls read their clocks before taking the lock, so a call can come with clocks
+    /// older than the ones of the last call. It's then skipped: compared with newer clocks, its
+    /// wall clock would look behind.
     fn forget_if_clock_stepped_back(&mut self, now: SystemTime, now_monotonic: Instant) {
         if let Some((then, then_monotonic)) = self.clocks {
             if now_monotonic < then_monotonic {
@@ -206,7 +215,7 @@ impl Observations {
             let expected = then.checked_add(now_monotonic - then_monotonic);
             let stepped_back = expected
                 .and_then(|expected| expected.duration_since(now).ok())
-                .is_some_and(|behind| behind > RACY_WINDOW);
+                .is_some_and(|behind| behind > CLOCK_STEP_TOLERANCE);
 
             if stepped_back {
                 self.files.clear();
@@ -495,6 +504,73 @@ mod tests {
         );
         assert_eq!(
             observations.version_at(key, &path, 30, Observe::Lookup, recorded_at, start),
+            Some(10)
+        );
+    }
+
+    /// A recorded file is forgotten when the wall clock steps back by less than the racy window
+    /// too: on a file system that keeps whole seconds, a write after the step can land in the
+    /// second of the recorded modification time
+    #[test]
+    fn test_small_clock_step_back_forgets_files() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        let start = Instant::now();
+
+        // Recorded 1.1 seconds after the file's modification time
+        let recorded_at = modified + Duration::from_millis(1100);
+        assert_eq!(
+            observations.version_at(key, &path, 10, Observe::Record, recorded_at, start),
+            Some(10)
+        );
+
+        // 0.1 seconds later the wall clock steps back by 0.5 seconds, and a write keeps the
+        // file's size and modification time. The next call comes at 2 seconds after the file's
+        // modification time, when the file is no longer recent.
+        write_file(&path, b"xyz", modified);
+        let now = modified + Duration::from_secs(2);
+        let now_monotonic = start + Duration::from_millis(1400);
+
+        assert_eq!(
+            observations.version_at(key, &path, 20, Observe::Lookup, now, now_monotonic),
+            None
+        );
+    }
+
+    /// A wall clock a few milliseconds behind the monotonic one, as from reading the two clocks
+    /// one after the other, isn't a step back
+    #[test]
+    fn test_clock_difference_within_tolerance_is_not_a_step_back() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        let start = Instant::now();
+        let recorded_at = modified + Duration::from_secs(30);
+
+        assert_eq!(
+            observations.version_at(key, &path, 10, Observe::Record, recorded_at, start),
+            Some(10)
+        );
+
+        let now = recorded_at + Duration::from_secs(5) - CLOCK_STEP_TOLERANCE / 2;
+        let now_monotonic = start + Duration::from_secs(5);
+        assert_eq!(
+            observations.version_at(key, &path, 20, Observe::Lookup, now, now_monotonic),
             Some(10)
         );
     }
