@@ -387,13 +387,31 @@ fn check_circle_intersection(geohash: &str, circle: &GeoRadius) -> bool {
         return true;
     }
     let rect = decode_bbox(geohash).unwrap();
-    let c0 = rect.min();
-    let c1 = rect.max();
+    let Coord {
+        x: min_lon,
+        y: min_lat,
+    } = rect.min();
+    let Coord {
+        x: max_lon,
+        y: max_lat,
+    } = rect.max();
 
-    let bbox_center = Point::new((c0.x + c1.x) / 2f64, (c0.y + c1.y) / 2f64);
-    let half_diagonal = Haversine.distance(bbox_center, Point(c0));
+    let bbox_center = Point::new((min_lon + max_lon) / 2f64, (min_lat + max_lat) / 2f64);
+    // On a sphere the corners of a cell are not equally far from its center: the ones closer to
+    // the equator are farther. Take the farthest one, so that every point of the cell is within
+    // this distance of the center. Cells are at most 45 degrees wide, so no point inside a cell
+    // is farther from the center than its farthest corner.
+    let cell_radius = [
+        (min_lon, min_lat),
+        (min_lon, max_lat),
+        (max_lon, min_lat),
+        (max_lon, max_lat),
+    ]
+    .into_iter()
+    .map(|(lon, lat)| Haversine.distance(bbox_center, Point::new(lon, lat)))
+    .fold(0.0, f64::max);
 
-    half_diagonal + circle.radius.0
+    cell_radius + circle.radius.0
         > Haversine.distance(
             bbox_center,
             Point::new(circle.center.lon.0, circle.center.lat.0),
@@ -1032,6 +1050,60 @@ mod tests {
             let max_hashes = rnd.random_range(1..32);
             let hashes = circle_hashes(&query, max_hashes);
             assert!(hashes.unwrap().len() <= max_hashes);
+        }
+    }
+
+    /// The circle reaches cell `p` only near its corner closest to the equator, which is farther
+    /// from the cell center than the corner at the pole.
+    #[test]
+    fn circle_hashes_reach_far_corner_of_cell() {
+        let circle = GeoRadius {
+            center: GeoPoint::new_unchecked(-179.40514536957892, -21.031078274496252),
+            radius: OrderedFloat(2_681_248.691_403_336_4),
+        };
+        let point = GeoPoint::new_unchecked(179.11954102160513, -45.01909400830443);
+        assert!(circle.check_point(&point));
+
+        let point_hash = encode_max_precision(point.lon.0, point.lat.0).unwrap();
+        for max_regions in [10, 21, 50] {
+            let hashes = circle_hashes(&circle, max_regions).unwrap();
+            assert!(hashes.iter().any(|&hash| point_hash.starts_with(hash)));
+        }
+    }
+
+    /// Every point inside a circle must fall into one of the circle's hashes.
+    #[test]
+    fn random_circles_cover_their_points() {
+        let mut rnd = StdRng::seed_from_u64(42);
+        for _ in 0..2000 {
+            let circle = GeoRadius {
+                center: GeoPoint::new_unchecked(
+                    rnd.random_range(LON_RANGE),
+                    rnd.random_range(LAT_RANGE),
+                ),
+                radius: OrderedFloat(rnd.random_range(1_000.0..3_000_000.0)),
+            };
+            let max_regions = rnd.random_range(1..64);
+            let hashes = circle_hashes(&circle, max_regions).unwrap();
+
+            // Sample around the circle, so that most points land near its edge
+            let spread = (circle.radius.0 / EARTH_RADIUS_METERS).to_degrees() * 1.2;
+            for _ in 0..200 {
+                let lat = circle.center.lat.0 + rnd.random_range(-spread..spread);
+                let lon = circle.center.lon.0 + rnd.random_range(-3.0 * spread..3.0 * spread);
+                if !LAT_RANGE.contains(&lat) {
+                    continue;
+                }
+                let point = GeoPoint::new_unchecked(sphere_lon(lon), lat);
+                if !circle.check_point(&point) {
+                    continue;
+                }
+                let point_hash = encode_max_precision(point.lon.0, point.lat.0).unwrap();
+                assert!(
+                    hashes.iter().any(|&hash| point_hash.starts_with(hash)),
+                    "{circle:?} with {max_regions} regions misses {point:?}",
+                );
+            }
         }
     }
 
