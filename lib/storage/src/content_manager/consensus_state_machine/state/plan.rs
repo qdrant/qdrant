@@ -2394,12 +2394,10 @@ fn validate_transfer(
     }
 
     let is_resharding = transfer.method == Some(ShardTransferMethod::ReshardingStreamRecords);
+    let is_filtered = transfer.filter.is_some();
 
-    let (transfer_kind, transfer_name) = if is_resharding {
-        ("resharding", "Resharding")
-    } else if transfer.filter.is_some() {
-        ("filtered points", "Filtered")
-    } else {
+    // Other transfers copy the whole shard into the same shard on another peer
+    if !is_resharding && !is_filtered {
         if let Some(to_shard_id) = transfer.to_shard_id {
             return Err(StorageError::bad_request(format!(
                 "Target shard {to_shard_id} can only be set for {:?} \
@@ -2409,6 +2407,13 @@ fn validate_transfer(
         }
 
         return Ok(());
+    }
+
+    // Resharding and filtered transfers copy points into another shard
+    let (transfer_kind, transfer_name) = if is_resharding {
+        ("resharding", "Resharding")
+    } else {
+        ("filtered points", "Filtered")
     };
 
     let Some(to_shard_id) = transfer.to_shard_id else {
