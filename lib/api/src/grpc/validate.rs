@@ -532,6 +532,16 @@ pub fn validate_search_params(params: &grpc::SearchParams) -> Result<(), Validat
     Ok(())
 }
 
+/// Require at least one vector name to delete, as the REST API does.
+pub fn validate_vectors_to_delete(vectors: &grpc::VectorsSelector) -> Result<(), ValidationError> {
+    let grpc::VectorsSelector { names } = vectors;
+    if names.is_empty() {
+        return Err(ValidationError::new("length")
+            .with_message(Cow::Borrowed("must specify vector names to delete")));
+    }
+    Ok(())
+}
+
 /// Validate that GeoLineString has at least 4 points and is closed.
 pub fn validate_geo_polygon_line_helper(line: &grpc::GeoLineString) -> Result<(), ValidationError> {
     let points = &line.points;
@@ -677,13 +687,14 @@ mod tests {
     use validator::Validate;
 
     use crate::grpc::qdrant::{
-        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, Expression, FeedbackItem, FeedbackStrategy, FieldCondition,
-        Formula, GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius,
-        MultiDenseVector, NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints,
+        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DeletePointVectors,
+        DenseVector, DenseVectorCreationConfig, Expression, FeedbackItem, FeedbackStrategy,
+        FieldCondition, Formula, GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon,
+        GeoRadius, MultiDenseVector, NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints,
         RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector, SumExpression,
-        TextIndexParams, UpdateCollection, Vector, VectorInput, create_vector_name_request,
-        expression, feedback_strategy, payload_index_params, query, vector, vector_input,
+        TextIndexParams, UpdateCollection, Vector, VectorInput, VectorsSelector,
+        create_vector_name_request, expression, feedback_strategy, payload_index_params, query,
+        vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -935,6 +946,17 @@ mod tests {
             bad_request.validate().is_err(),
             "bad index request should error on validation"
         );
+    }
+
+    #[test]
+    fn test_delete_vectors_requires_vector_names() {
+        let request = |names: Vec<String>| DeletePointVectors {
+            collection_name: "test".into(),
+            vectors: Some(VectorsSelector { names }),
+            ..Default::default()
+        };
+        assert!(request(vec![]).validate().is_err());
+        assert!(request(vec!["image".into()]).validate().is_ok());
     }
 
     #[test]
