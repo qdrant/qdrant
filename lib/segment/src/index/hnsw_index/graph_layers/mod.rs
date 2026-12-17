@@ -47,7 +47,6 @@ use super::graph_links::{
 };
 use super::{GraphWithVectorsScorers, HnswM};
 use crate::common::operation_error::OperationResult;
-use crate::index::hnsw_index::link_budget::LinkBudget;
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::visited_pool::{VisitedListHandle, VisitedPool};
 
@@ -123,10 +122,6 @@ impl GraphLayersBase for GraphLayers {
 
     fn get_m(&self, level: usize) -> usize {
         self.hnsw_m.level_m(level)
-    }
-
-    fn link_budget(&self) -> LinkBudget {
-        LinkBudget::FirstLinks
     }
 }
 

@@ -28,7 +28,6 @@ use crate::index::hnsw_index::graph_links::{
     GraphLinksFormat, GraphLinksResidency, UpperReindexFile, save_upper_reindex,
     serialize_graph_links,
 };
-use crate::index::hnsw_index::link_budget::LinkBudget;
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::visited_pool::{VisitedListHandle, VisitedPool};
 
@@ -92,11 +91,6 @@ impl GraphLayersBase for GraphLayersBuilder {
 
     fn get_m(&self, level: usize) -> usize {
         self.hnsw_m.level_m(level)
-    }
-
-    fn link_budget(&self) -> LinkBudget {
-        // Building keeps the budget it was tuned with.
-        LinkBudget::UnvisitedLinks
     }
 }
 

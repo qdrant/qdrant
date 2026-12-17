@@ -9,7 +9,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::common::utils::rev_range;
-use crate::index::hnsw_index::link_budget::{LinkBudget, RankedLink, budget_end};
+use crate::index::hnsw_index::link_budget::{RankedLink, budget_end, link_budget};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
 use crate::index::visited_pool::VisitedListHandle;
@@ -33,9 +33,6 @@ pub trait GraphLayersBase {
     /// Get M based on current level
     fn get_m(&self, level: usize) -> usize;
 
-    /// How [`Self::search_on_level`] spends the link budget of a node.
-    fn link_budget(&self) -> LinkBudget;
-
     /// Beam search for closest points within a single graph layer.
     ///
     /// See [module docs](super) for comparison with other search functions.
@@ -50,8 +47,9 @@ pub trait GraphLayersBase {
         let mut visited_list = self.get_visited_list_from_pool();
         let mut search_context = SearchContext::with_entries(ef, level_entries, &mut visited_list);
 
+        // See `link_budget` for how a node spends it.
         let limit = self.get_m(level);
-        let link_budget = self.link_budget();
+        let budget = link_budget(limit);
         let mut links: Vec<RankedLink> = Vec::with_capacity(2 * limit);
         let mut spent: Vec<u32> = Vec::with_capacity(2 * limit);
         let mut points_ids: Vec<PointOffsetType> = Vec::with_capacity(limit);
@@ -67,26 +65,24 @@ pub trait GraphLayersBase {
             spent.clear();
             let mut rank = 0;
             self.for_each_link(candidate.idx, level, |id| {
-                if !visited_list.check(id) {
-                    links.push(RankedLink { id, rank });
+                if visited_list.check(id) {
+                    // Only scored points are visited here, so this link passed the filter.
+                    spent.push(rank);
                 } else {
-                    // Only scored points are marked visited here, so they passed the filter.
-                    match link_budget {
-                        LinkBudget::FirstLinks => spent.push(rank),
-                        LinkBudget::UnvisitedLinks => {}
-                    }
+                    links.push(RankedLink { id, rank });
                 }
                 rank += 1;
             });
 
-            let matches = points_scorer.filters().check_batched(
+            // The filter reorders the links, so the budget is resolved by rank.
+            let n = points_scorer.filters().check_batched(
                 &mut links,
                 Select::Matches,
                 Rest::Discard,
             )?;
-            let matches = &links[..matches];
+            let matches = &links[..n];
             spent.extend(matches.iter().map(|link| link.rank));
-            let end = budget_end(&mut spent, limit);
+            let end = budget_end(&mut spent, budget);
 
             points_ids.clear();
             points_ids.extend(

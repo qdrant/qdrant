@@ -8,7 +8,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use super::{GraphLayersBase, evenly_spaced};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::common::utils::rev_range;
-use crate::index::hnsw_index::link_budget::LinkBudget;
+use crate::index::hnsw_index::link_budget::link_budget;
 use crate::index::hnsw_index::point_scorer::FilteredBytesScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
 use crate::vector_storage::RawScorer;
@@ -46,7 +46,6 @@ pub trait GraphLayersWithVectors: GraphLayersBase {
         let mut base_search_context = SearchContext::new(ef);
 
         let limit = self.get_m(level);
-        let link_budget = self.link_budget();
         let mut points: Vec<(PointOffsetType, &[u8])> = Vec::with_capacity(limit);
 
         while let Some(candidate) = links_search_context.candidates.pop() {
@@ -63,20 +62,17 @@ pub trait GraphLayersWithVectors: GraphLayersBase {
 
             points.clear();
             let (base_vector, links_iter) = self.links_with_vectors(candidate.idx, level);
-            // See `link_budget`: visited links and links that pass the filter use the budget.
-            let mut spent = 0;
+            // See `link_budget` for how a node spends it.
+            let mut budget = link_budget(limit);
             for (link, link_vector) in links_iter {
-                if limit != 0 && spent >= limit {
+                if budget == 0 {
                     break;
                 }
                 if visited_list.check(link) {
-                    // Only scored points are marked visited here, so they passed the filter.
-                    match link_budget {
-                        LinkBudget::FirstLinks => spent += 1,
-                        LinkBudget::UnvisitedLinks => {}
-                    }
+                    // Only scored points are visited here, so this link passed the filter.
+                    budget -= 1;
                 } else if links_scorer.filters.check_vector(link) {
-                    spent += 1;
+                    budget -= 1;
                     points.push((link, link_vector));
                 }
             }
