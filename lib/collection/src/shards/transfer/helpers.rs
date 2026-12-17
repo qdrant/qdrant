@@ -70,6 +70,9 @@ where
 /// shard. A missing replica is created empty, which is only fine when scaling up, because
 /// `Resharding` replicas are not active.
 ///
+/// `direction` is the direction of the resharding in progress, `None` if there is none.
+/// Without a resharding in progress, a missing replica is rejected.
+///
 /// Returns the reason the transfer must be rejected.
 pub fn check_resharding_destination(
     peer_id: PeerId,

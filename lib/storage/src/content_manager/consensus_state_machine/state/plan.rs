@@ -2410,10 +2410,10 @@ fn validate_transfer(
     }
 
     // Resharding and filtered transfers copy points into another shard
-    let (transfer_kind, transfer_name) = if is_resharding {
-        ("resharding", "Resharding")
+    let transfer_kind = if is_resharding {
+        "resharding"
     } else {
-        ("filtered points", "Filtered")
+        "filtered points"
     };
 
     let Some(to_shard_id) = transfer.to_shard_id else {
@@ -2435,17 +2435,19 @@ fn validate_transfer(
         )));
     }
 
-    if destination_replicas.get(&transfer.to) == Some(&ReplicaState::Dead) {
-        return Err(StorageError::bad_request(format!(
-            "{transfer_name} shard transfer can't be started, because destination shard {}/{to_shard_id} is dead",
-            transfer.to,
-        )));
-    }
-
     if !is_resharding {
+        if destination_replicas.get(&transfer.to) == Some(&ReplicaState::Dead) {
+            return Err(StorageError::bad_request(format!(
+                "Filtered shard transfer can't be started, \
+                 because destination shard {}/{to_shard_id} is dead",
+                transfer.to,
+            )));
+        }
+
         return Ok(());
     }
 
+    // Also rejects a `Dead` destination replica
     check_resharding_destination(
         transfer.to,
         to_shard_id,
