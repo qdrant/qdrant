@@ -1031,6 +1031,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_only_existing_conversion_is_idempotent() {
+        // A leader re-splits forwarded parts, so converting twice must equal converting once
+        use segment::data_types::vectors::VectorStructInternal;
+        use shard::operations::point_ops::{PointInsertOperationsInternal, PointStructPersisted};
+
+        let point = PointStructPersisted {
+            id: 1.into(),
+            vector: VectorStructInternal::from(vec![1.0]).into(),
+            payload: None,
+        };
+        let upsert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(vec![point]),
+        ));
+
+        let once = OperationsByMode::default()
+            .with_update_only_existing(upsert)
+            .update_only_existing;
+        let twice = OperationsByMode::default()
+            .with_update_only_existing(once[0].clone())
+            .update_only_existing;
+        assert_eq!(once, twice);
+    }
+
     fn make_holder() -> (tempfile::TempDir, ShardHolder) {
         let dir = tempfile::tempdir().unwrap();
         let holder = ShardHolder::new(dir.path(), ShardingMethod::Auto).unwrap();
