@@ -1769,6 +1769,47 @@ impl ClusterState {
             }
         }
 
+        // A transfer's destination must stay in a transfer state while the transfer is registered.
+        // If it is set to another state (`Dead` aborts above), abort the transfer, leaving the
+        // replica to the write below. Skip resharding transfers: their abort aborts resharding.
+        if new_state != ReplicaState::Dead
+            && !new_state.is_partial_or_recovery()
+            && planned.all_peers_at_version(&ABORT_TRANSFER_ON_DESTINATION_CHANGE_FROM_VERSION)
+        {
+            let planned_collection = planned.collection(&collection).expect("collection exists");
+
+            let mut transfers: Vec<_> = planned_collection
+                .transfers
+                .iter()
+                .filter(|transfer| {
+                    !transfer.is_resharding() && transfer.is_target(peer_id, shard_id)
+                })
+                .map(ShardTransfer::key)
+                .collect();
+
+            transfers.sort_by_key(|&key| transfer_sort_key(key));
+
+            for key in transfers {
+                let planned_collection =
+                    planned.collection(&collection).expect("collection exists");
+
+                if transfer_by_key(planned_collection, key).is_none() {
+                    continue;
+                }
+
+                let abort = planned.plan_abort_transfer_scoped(
+                    context,
+                    collection.clone(),
+                    key,
+                    AbortTransferScope {
+                        skip_replica: Some((shard_id, peer_id)),
+                    },
+                )?;
+                apply_actions(&mut planned, &abort);
+                actions.extend(abort);
+            }
+        }
+
         actions.push(Action::SetReplicaState {
             collection,
             shard_id,

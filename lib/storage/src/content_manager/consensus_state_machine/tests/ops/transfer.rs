@@ -248,9 +248,10 @@ fn transfer_start_rejects_registered_transfer_once_peers_register_last() {
         );
         let operation = transfer_op(ShardTransferOperations::Start(transfer));
 
-        let mut setup = state_machine(transfer_state_at(version));
+        // On peers before 1.20.5, a shard snapshot recovery activates the destination, and the
+        // transfer stays registered. Since 1.20.5 it aborts the transfer instead.
+        let mut setup = state_machine(transfer_state_at("1.20.4"));
         setup.apply(&operation).expect("start");
-        // A shard snapshot recovery activates the destination, the transfer stays registered
         setup
             .apply(&set_replica_state_op(
                 0,
@@ -259,7 +260,10 @@ fn transfer_start_rejects_registered_transfer_once_peers_register_last() {
                 None,
             ))
             .expect("activate destination");
-        let state = setup.state().clone();
+        let mut state = setup.state().clone();
+        // Then the peers upgrade
+        add_peer(&mut state, PEER_ID, Some(version));
+        add_peer(&mut state, OTHER_PEER_ID, Some(version));
 
         let mut machine = state_machine(state.clone());
         let outcome = machine.apply(&operation);
@@ -799,4 +803,155 @@ fn prevent_unoptimized_diff() -> OptimizersConfigDiff {
         prevent_unoptimized: Some(true),
         ..optimizers_diff()
     }
+}
+
+/// A transfer from 42 to 43 is registered with 43 `Partial`, with both peers at the given version
+fn registered_transfer_state(version: &str, sync: bool) -> ClusterState {
+    let mut state = transfer_state();
+    add_peer(&mut state, PEER_ID, Some(version));
+    add_peer(&mut state, OTHER_PEER_ID, Some(version));
+
+    let mut machine = state_machine(state);
+    machine
+        .apply(&transfer_op(ShardTransferOperations::Start(
+            shard_transfer(
+                PEER_ID,
+                OTHER_PEER_ID,
+                sync,
+                ShardTransferMethod::StreamRecords,
+            ),
+        )))
+        .expect("start");
+
+    machine.state().clone()
+}
+
+/// Setting a transfer's destination `Active`, as shard snapshot recovery does, aborts the
+/// transfer but keeps the replica, so the shard keeps a source of truth if the source goes away.
+#[test]
+fn set_replica_state_active_aborts_transfer_into_replica() {
+    for sync in [true, false] {
+        let mut machine = state_machine(registered_transfer_state("1.20.5", sync));
+        let outcome = machine.apply(&set_replica_state_op(
+            0,
+            OTHER_PEER_ID,
+            ReplicaState::Active,
+            None,
+        ));
+
+        let Ok(Plan { actions, .. }) = outcome else {
+            panic!("activating the destination should be accepted, got {outcome:?}");
+        };
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    Action::StopTransferDriver { .. },
+                    Action::RevertProxyShard { shard_id: 0, .. },
+                    Action::UnregisterTransfer { .. },
+                    Action::SetReplicaState {
+                        peer_id: OTHER_PEER_ID,
+                        state: ReplicaState::Active,
+                        ..
+                    },
+                ]
+            ),
+            "sync={sync}, got {actions:?}",
+        );
+
+        let collection = machine.state().collection(COLLECTION).expect("collection");
+        assert!(collection.transfers.is_empty());
+        assert_eq!(
+            collection.shards[&0].replicas,
+            HashMap::from([
+                (PEER_ID, ReplicaState::Active),
+                (OTHER_PEER_ID, ReplicaState::Active),
+            ]),
+        );
+    }
+}
+
+/// While a peer runs an older version, the transfer stays registered, as older peers keep it
+#[test]
+fn set_replica_state_active_keeps_transfer_on_older_peers() {
+    let mut machine = state_machine(registered_transfer_state("1.20.4", true));
+    let outcome = machine.apply(&set_replica_state_op(
+        0,
+        OTHER_PEER_ID,
+        ReplicaState::Active,
+        None,
+    ));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("activating the destination should be accepted, got {outcome:?}");
+    };
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SetReplicaState {
+            state: ReplicaState::Active,
+            ..
+        }]
+    ));
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert_eq!(collection.transfers.len(), 1);
+}
+
+/// Finishing the migration of points into a replica leaves a resharding transfer into it
+/// registered: aborting it would abort the resharding and drop the new shard
+#[test]
+fn set_replica_state_active_keeps_resharding_transfer_into_replica() {
+    let key = resharding_key(ReshardingDirection::Up, 1);
+    let mut state = transfer_state();
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+    let collection = state.collections.get_mut(COLLECTION).expect("collection");
+    collection.shards.insert(
+        1,
+        ShardInfo {
+            replicas: HashMap::from([(OTHER_PEER_ID, ReplicaState::Resharding)]),
+        },
+    );
+    collection.config.params.shard_number = NonZeroU32::new(2).unwrap();
+    collection.resharding = Some(ReshardState::new(
+        key.uuid,
+        key.direction,
+        key.peer_id,
+        key.shard_id,
+        key.shard_key.clone(),
+    ));
+    collection.transfers.insert(ShardTransfer {
+        shard_id: 0,
+        to_shard_id: Some(1),
+        from: PEER_ID,
+        to: OTHER_PEER_ID,
+        sync: true,
+        method: Some(ShardTransferMethod::ReshardingStreamRecords),
+        filter: None,
+    });
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&set_replica_state_op(
+        1,
+        OTHER_PEER_ID,
+        ReplicaState::Active,
+        Some(ReplicaState::Resharding),
+    ));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("finishing the migration should be accepted, got {outcome:?}");
+    };
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::SetReplicaState {
+            state: ReplicaState::Active,
+            ..
+        }]
+    ));
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.resharding.is_some());
+    assert_eq!(collection.transfers.len(), 1);
+    assert_eq!(
+        collection.shards[&1].replicas.get(&OTHER_PEER_ID),
+        Some(&ReplicaState::Active),
+    );
 }
