@@ -198,6 +198,54 @@ fn add_peer(state: &mut ClusterState, peer_id: PeerId, version: Option<&str>) {
     }
 }
 
+/// Register a replication of `shard_id` from `PEER_ID` to `OTHER_PEER_ID`
+fn add_replication(state: &mut ClusterState, shard_id: ShardId) -> ShardTransfer {
+    let transfer = ShardTransfer {
+        shard_id,
+        to_shard_id: None,
+        from: PEER_ID,
+        to: OTHER_PEER_ID,
+        sync: true,
+        method: Some(ShardTransferMethod::StreamRecords),
+        filter: None,
+    };
+
+    let collection = state
+        .collections
+        .get_mut(COLLECTION)
+        .expect("collection exists");
+
+    collection
+        .shards
+        .get_mut(&shard_id)
+        .expect("shard exists")
+        .replicas
+        .insert(OTHER_PEER_ID, ReplicaState::Partial);
+
+    collection.transfers.insert(transfer.clone());
+
+    transfer
+}
+
+/// Actions aborting a transfer from `PEER_ID` whose shard is dropped
+fn abort_dropped_transfer_actions(transfer: &ShardTransfer) -> Vec<Action> {
+    vec![
+        Action::StopTransferDriver {
+            collection: COLLECTION.into(),
+            key: transfer.key(),
+        },
+        Action::RevertProxyShard {
+            collection: COLLECTION.into(),
+            shard_id: transfer.shard_id,
+        },
+        Action::UnregisterTransfer {
+            collection: COLLECTION.into(),
+            key: transfer.key(),
+            outcome: TransferOutcome::Abort,
+        },
+    ]
+}
+
 /// Shards a collection is created with, one replica per peer of each placement entry
 fn shards(placement: Vec<Vec<PeerId>>) -> AHashMap<ShardId, ShardInfo> {
     placement

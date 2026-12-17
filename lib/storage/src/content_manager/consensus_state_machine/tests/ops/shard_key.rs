@@ -336,6 +336,102 @@ fn drop_shard_key_replay_after_mapping_removal() {
     assert_eq!(replay.state(), &goal);
 }
 
+/// Drop shard key `north` while its shard 1 is replicated, with peers at the given versions
+fn drop_shard_key_with_transfer(
+    other_peer_version: &str,
+) -> (ConsensusStateMachine, ShardTransfer, Vec<Action>) {
+    let mut state = custom_sharding_state();
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some(other_peer_version));
+    add_shard_key(&mut state, "north".into(), &[1]);
+    let transfer = add_replication(&mut state, 1);
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&drop_shard_key_op("north".into()));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("dropping a shard key should be accepted, got {outcome:?}");
+    };
+
+    (machine, transfer, actions)
+}
+
+fn drop_north_actions() -> Vec<Action> {
+    vec![
+        Action::InvalidateCleanLocalShards {
+            collection: COLLECTION.into(),
+            shard_ids: vec![1],
+        },
+        Action::RemoveShardKey {
+            collection: COLLECTION.into(),
+            shard_key: "north".into(),
+        },
+        Action::DropShard {
+            collection: COLLECTION.into(),
+            shard_id: 1,
+        },
+    ]
+}
+
+#[test]
+fn drop_shard_key_aborts_transfers() {
+    let (mut machine, transfer, actions) = drop_shard_key_with_transfer("1.20.5");
+
+    assert_eq!(
+        actions,
+        [
+            drop_north_actions(),
+            abort_dropped_transfer_actions(&transfer)
+        ]
+        .concat(),
+    );
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.transfers.is_empty());
+
+    // A new shard key reuses shard ID 1. The abort that the driver of the old transfer proposes
+    // once it fails must not mark the replica of the new shard `Dead`.
+    machine
+        .apply(&create_shard_key_op(
+            "south".into(),
+            vec![vec![OTHER_PEER_ID]],
+            Some(ReplicaState::Active),
+        ))
+        .expect("creating a shard key should be accepted");
+
+    let abort = machine.apply(&collection_meta_op(
+        CollectionMetaOperations::TransferShard(
+            COLLECTION.into(),
+            ShardTransferOperations::Abort {
+                transfer: transfer.key(),
+                reason: "shard 1 not found".into(),
+            },
+        ),
+    ));
+    assert!(matches!(abort, Err(StorageError::BadRequest { .. })));
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert_eq!(
+        collection.shards_key_mapping[&ShardKey::from("south")],
+        HashSet::from([1]),
+    );
+    assert_eq!(
+        collection.shards[&1].replicas,
+        HashMap::from([(OTHER_PEER_ID, ReplicaState::Active)]),
+    );
+}
+
+#[test]
+fn drop_shard_key_keeps_transfers_with_older_peer() {
+    // Peers before 1.20.5 keep the transfer registered, so upgraded peers must keep it too
+    let (machine, transfer, actions) = drop_shard_key_with_transfer("1.20.4");
+
+    assert_eq!(actions, drop_north_actions());
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert_eq!(collection.transfers, HashSet::from([transfer]));
+}
+
 #[test]
 fn drop_shard_key_reject_auto_sharding() {
     let state = cluster_state(Vec::new());

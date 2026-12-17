@@ -358,6 +358,58 @@ fn resharding_finish_down() {
 }
 
 #[test]
+fn resharding_finish_down_aborts_transfers() {
+    let key = resharding_key(ReshardingDirection::Down, 1);
+    let mut state = auto_resharding_state(2);
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+    let transfer = add_replication(&mut state, 1);
+
+    let mut resharding = ReshardState::new(
+        key.uuid,
+        key.direction,
+        key.peer_id,
+        key.shard_id,
+        key.shard_key.clone(),
+    );
+    resharding.stage = ReshardingStage::WriteHashRingCommitted;
+    state
+        .collections
+        .get_mut(COLLECTION)
+        .expect("collection")
+        .resharding = Some(resharding);
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key)));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("finishing scale-down resharding should be accepted, got {outcome:?}");
+    };
+
+    let drop = vec![
+        Action::SetShardNumber {
+            collection: COLLECTION.into(),
+            shard_number: NonZeroU32::new(1).unwrap(),
+        },
+        Action::DropShard {
+            collection: COLLECTION.into(),
+            shard_id: 1,
+        },
+    ];
+    let clear = vec![Action::SetReshardingState {
+        collection: COLLECTION.into(),
+        state: None,
+    }];
+    assert_eq!(
+        actions,
+        [drop, abort_dropped_transfer_actions(&transfer), clear].concat(),
+    );
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.transfers.is_empty());
+}
+
+#[test]
 fn resharding_abort_up() {
     let key = resharding_key(ReshardingDirection::Up, 1);
     let mut machine = state_machine(auto_resharding_state(1));
@@ -393,6 +445,67 @@ fn resharding_abort_up() {
     assert_eq!(collection.config.params.shard_number.get(), 1);
     assert!(!collection.shards.contains_key(&1));
     assert!(collection.resharding.is_none());
+}
+
+#[test]
+fn resharding_abort_up_aborts_transfers() {
+    let key = resharding_key(ReshardingDirection::Up, 1);
+    let mut state = auto_resharding_state(1);
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+
+    let mut machine = state_machine(state);
+    machine
+        .apply(&resharding_op(ReshardingOperation::Start(key.clone())))
+        .unwrap();
+
+    // The new shard is replicated when the scale-up is aborted
+    let mut state = machine.state().clone();
+    let transfer = add_replication(&mut state, 1);
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Abort(key.clone())));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("aborting scale-up resharding should be accepted, got {outcome:?}");
+    };
+
+    let actions = actions.as_slice();
+
+    #[cfg(feature = "staging")]
+    let [actions @ .., Action::TestPauseReshardingAbort] = actions else {
+        panic!("abort hooks must follow the state clear, got {actions:?}");
+    };
+
+    let drop = vec![
+        Action::InvalidateCleanLocalShards {
+            collection: COLLECTION.into(),
+            shard_ids: vec![1],
+        },
+        Action::RevertHashRing {
+            collection: COLLECTION.into(),
+            key,
+        },
+        Action::SetShardNumber {
+            collection: COLLECTION.into(),
+            shard_number: NonZeroU32::new(1).unwrap(),
+        },
+        Action::DropShard {
+            collection: COLLECTION.into(),
+            shard_id: 1,
+        },
+    ];
+    let clear = vec![Action::SetReshardingState {
+        collection: COLLECTION.into(),
+        state: None,
+    }];
+    assert_eq!(
+        actions,
+        [drop, abort_dropped_transfer_actions(&transfer), clear].concat(),
+    );
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.transfers.is_empty());
 }
 
 #[test]
