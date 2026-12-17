@@ -24,6 +24,7 @@ use crate::shards::local_shard::shard_ops::await_update_result;
 use crate::shards::replica_set::clock_set::ClockGuard;
 use crate::shards::replica_set::replica_set_state::{ReplicaSetState, ReplicaState};
 use crate::shards::shard::{PeerId, Shard};
+use crate::shards::shard_holder::OperationsByMode;
 use crate::shards::shard_trait::{ShardOperation as _, WaitUntil};
 
 /// Maximum number of attempts for applying an update with a new clock.
@@ -154,17 +155,26 @@ impl ShardReplicaSet {
         Ok(Some(result))
     }
 
+    /// Update the shard through the leader for `ordering`.
+    ///
+    /// Only the leader splits the operation by resharding mode, with `split_by_mode`. Any other
+    /// peer forwards the operation unsplit, so the leader's resharding state decides the split.
+    ///
     /// # Cancel safety
     ///
     /// This method is *not* cancel safe.
-    pub async fn update_with_consistency(
+    pub async fn update_with_consistency<Split, SplitFut>(
         &self,
         operation: CollectionUpdateOperations,
         wait: WaitUntil,
         timeout: Option<Duration>,
         ordering: WriteOrdering,
-        update_only_existing: bool,
-    ) -> CollectionResult<UpdateResult> {
+        split_by_mode: Split,
+    ) -> CollectionResult<UpdateResult>
+    where
+        Split: FnOnce(CollectionUpdateOperations) -> SplitFut,
+        SplitFut: Future<Output = OperationsByMode>,
+    {
         // `ShardReplicaSet::update` is not cancel safe, so this method is not cancel safe.
 
         let Some(leader_peer) = self.leader_peer_for_update(ordering) else {
@@ -183,6 +193,9 @@ impl ShardReplicaSet {
 
         // If we are the leader, run the update from this replica set
         if leader_peer == self.this_peer_id() {
+            // Split before taking the ordering lock, to not wait for the shard holder under it
+            let operations = split_by_mode(operation).await;
+
             // Lock updates if ordering is strong or medium
             let _write_ordering_lock = match ordering {
                 WriteOrdering::Strong | WriteOrdering::Medium => {
@@ -191,7 +204,7 @@ impl ShardReplicaSet {
                 WriteOrdering::Weak => None,
             };
 
-            self.update(operation, wait, timeout, update_only_existing)
+            self.update_by_mode(operations, wait, timeout)
                 .in_ambient(handoff)
                 .await
         } else {
@@ -222,6 +235,47 @@ impl ShardReplicaSet {
                     }
                 })
         }
+    }
+
+    /// Apply an update split by resharding mode; missing points are fine in the update-only-existing part.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is *not* cancel safe.
+    async fn update_by_mode(
+        &self,
+        operations: OperationsByMode,
+        wait: WaitUntil,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<UpdateResult> {
+        let OperationsByMode {
+            update_all,
+            update_only_existing,
+        } = operations;
+
+        let mut result = UpdateResult {
+            operation_id: None,
+            status: UpdateStatus::Acknowledged,
+            clock_tag: None,
+        };
+
+        for operation in update_all {
+            result = self.update(operation, wait, timeout, false).await?;
+        }
+
+        for operation in update_only_existing {
+            let res = self.update(operation, wait, timeout, true).await;
+
+            if let Err(err) = &res
+                && err.is_missing_point()
+            {
+                continue;
+            }
+
+            result = res?;
+        }
+
+        Ok(result)
     }
 
     /// Designated a leader replica for the update based on the WriteOrdering
