@@ -576,6 +576,15 @@ impl ClusterState {
         let mut shard_ids: Vec<_> = shard_ids.iter().copied().collect();
         shard_ids.sort_unstable();
 
+        // Abort before `RemoveShardKey`: replay after a crash past it finds the key gone and plans
+        // nothing
+        actions.extend(planned.plan_abort_transfers_of_dropped_shards(
+            context,
+            &collection,
+            &shard_ids,
+            None,
+        ));
+
         actions.extend([
             Action::InvalidateCleanLocalShards {
                 collection: collection.clone(),
@@ -587,17 +596,10 @@ impl ClusterState {
             },
         ]);
 
-        actions.extend(shard_ids.iter().map(|&shard_id| Action::DropShard {
+        actions.extend(shard_ids.into_iter().map(|shard_id| Action::DropShard {
             collection: collection.clone(),
             shard_id,
         }));
-
-        actions.extend(planned.plan_abort_transfers_of_dropped_shards(
-            context,
-            &collection,
-            &shard_ids,
-            None,
-        ));
 
         Ok(actions)
     }
