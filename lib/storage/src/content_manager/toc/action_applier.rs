@@ -458,6 +458,9 @@ impl TableOfContent {
                 collection,
                 transfer,
             } => {
+                #[cfg(feature = "staging")]
+                crate::content_manager::staging::crash_before_transfer_register();
+
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder
