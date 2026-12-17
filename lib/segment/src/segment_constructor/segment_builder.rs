@@ -985,6 +985,12 @@ impl SegmentBuilder {
     /// Populate cache of all vector storages, so it will be faster to build index
     pub fn populate_vector_storages(&self) -> OperationResult<()> {
         for (vector_name, vector_data) in &self.vector_data {
+            if !self.build_reads_original_vectors(vector_name) {
+                log::debug!(
+                    "Not populating vector storage {vector_name}: no HNSW graph or quantization is built from it",
+                );
+                continue;
+            }
             if self.index_build_reads_only_quantized(vector_name) {
                 log::debug!(
                     "Not populating cold vector storage {vector_name}: the index is built from its quantized vectors",
@@ -997,6 +1003,41 @@ impl SegmentBuilder {
             }
         }
         Ok(())
+    }
+
+    /// Whether building the index or the quantization of `vector_name` reads its original vectors
+    /// at all.
+    ///
+    /// They are not read when nothing is built from them: a plain index, or an HNSW index with
+    /// neither a main graph (`m = 0`) nor payload block graphs (an effective `payload_m` of 0, or
+    /// no indexed payload field with `enable_hnsw`). Quantization encodes the originals, so a
+    /// quantized vector always reads them. Sparse vectors are not checked.
+    fn build_reads_original_vectors(&self, vector_name: &VectorNameBuf) -> bool {
+        let Some(config) = self.segment_config.vector_data.get(vector_name) else {
+            return true;
+        };
+        if config.quantization_config.is_some() {
+            return true;
+        }
+        let hnsw_config = match &config.index {
+            Indexes::Hnsw(hnsw_config) => hnsw_config,
+            Indexes::Plain {} => return false,
+        };
+        if hnsw_config.inline_storage.unwrap_or(false) {
+            return true;
+        }
+        if hnsw_config.m > 0 {
+            return true;
+        }
+        // Without a main graph, `build` still links payload blocks of the indexed fields with
+        // `enable_hnsw`, and may even build a main graph when they are too many, see
+        // `payload_block_fields` and `field_over_budget_without_main_graph`.
+        let payload_m = hnsw_config.payload_m.unwrap_or(hnsw_config.m);
+        payload_m > 0
+            && self
+                .indexed_fields
+                .values()
+                .any(PayloadFieldSchema::enable_hnsw)
     }
 
     /// Whether the HNSW build of `vector_name` never reads its original vectors.
@@ -1083,4 +1124,126 @@ fn create_temp_dir(parent_path: &Path) -> Result<TempDir, OperationError> {
                 err
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tempfile::Builder;
+
+    use super::*;
+    use crate::types::{Distance, HnswConfig, PayloadSchemaType, VectorDataConfig};
+
+    const VECTOR: &str = "dense";
+
+    fn builder(
+        index: Indexes,
+        quantization: Option<QuantizationConfig>,
+        indexed_fields: &[(&str, PayloadFieldSchema)],
+    ) -> (tempfile::TempDir, SegmentBuilder) {
+        let temp_dir = Builder::new().prefix("populate_check").tempdir().unwrap();
+        let config = SegmentConfig {
+            vector_data: HashMap::from([(
+                VECTOR.to_owned(),
+                VectorDataConfig {
+                    size: 4,
+                    distance: Distance::Dot,
+                    storage_type: VectorStorageType::Mmap,
+                    index,
+                    quantization_config: quantization,
+                    multivector_config: None,
+                    datatype: None,
+                },
+            )]),
+            sparse_vector_data: HashMap::new(),
+            payload_storage_type: Default::default(),
+            id_tracker_memory: None,
+        };
+        let mut builder = SegmentBuilder::new(
+            temp_dir.path(),
+            &config,
+            &HnswGlobalConfig::default(),
+            FeatureFlags::default(),
+        )
+        .unwrap();
+        builder.set_indexed_fields(
+            indexed_fields
+                .iter()
+                .map(|(field, schema)| (field.parse().unwrap(), schema.clone()))
+                .collect(),
+        );
+        (temp_dir, builder)
+    }
+
+    fn hnsw(m: usize, payload_m: Option<usize>) -> Indexes {
+        Indexes::Hnsw(HnswConfig {
+            m,
+            payload_m,
+            ..HnswConfig::default()
+        })
+    }
+
+    fn keyword() -> PayloadFieldSchema {
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)
+    }
+
+    fn keyword_without_hnsw() -> PayloadFieldSchema {
+        serde_json::from_value(json!({"type": "keyword", "enable_hnsw": false})).unwrap()
+    }
+
+    fn scalar() -> QuantizationConfig {
+        serde_json::from_value(json!({"scalar": {"type": "int8"}})).unwrap()
+    }
+
+    fn reads(
+        index: Indexes,
+        quantization: Option<QuantizationConfig>,
+        fields: &[(&str, PayloadFieldSchema)],
+    ) -> bool {
+        let (_dir, builder) = builder(index, quantization, fields);
+        builder.build_reads_original_vectors(&VECTOR.to_owned())
+    }
+
+    #[test]
+    fn main_graph_reads_vectors() {
+        assert!(reads(hnsw(16, None), None, &[]));
+        assert!(reads(hnsw(16, Some(0)), None, &[]));
+    }
+
+    #[test]
+    fn no_graph_and_no_blocks_reads_nothing() {
+        assert!(!reads(Indexes::Plain {}, None, &[("city", keyword())]));
+        // `payload_m` falls back to `m`, which is 0
+        assert!(!reads(hnsw(0, None), None, &[("city", keyword())]));
+        assert!(!reads(hnsw(0, Some(0)), None, &[("city", keyword())]));
+        // Payload blocks are asked for, but no indexed field gets them
+        assert!(!reads(hnsw(0, Some(16)), None, &[]));
+        assert!(!reads(
+            hnsw(0, Some(16)),
+            None,
+            &[("city", keyword_without_hnsw())]
+        ));
+    }
+
+    #[test]
+    fn payload_blocks_read_vectors() {
+        assert!(reads(hnsw(0, Some(16)), None, &[("city", keyword())]));
+        assert!(reads(
+            hnsw(0, Some(16)),
+            None,
+            &[("city", keyword_without_hnsw()), ("tenant", keyword())],
+        ));
+    }
+
+    #[test]
+    fn quantization_reads_vectors() {
+        assert!(reads(Indexes::Plain {}, Some(scalar()), &[]));
+        assert!(reads(hnsw(0, None), Some(scalar()), &[]));
+    }
+
+    #[test]
+    fn unknown_vector_is_populated() {
+        let (_dir, builder) = builder(hnsw(0, None), None, &[]);
+        assert!(builder.build_reads_original_vectors(&"sparse".to_owned()));
+    }
 }

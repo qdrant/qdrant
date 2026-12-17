@@ -319,6 +319,10 @@ impl UniversalRead for MmapFile {
     fn populate(&self) -> UioResult<()> {
         if !self.on_ram_fs {
             self.mmap.lock().populate();
+            // A populate cut short by its stop flag left the file partly cold
+            if crate::populate_stop::is_stopped() {
+                return Ok(());
+            }
         }
         self.resident.store(true, Ordering::Relaxed);
         Ok(())
