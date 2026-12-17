@@ -248,9 +248,10 @@ fn transfer_start_rejects_registered_transfer_once_peers_register_last() {
         );
         let operation = transfer_op(ShardTransferOperations::Start(transfer));
 
-        let mut setup = state_machine(transfer_state_at(version));
+        // On peers before 1.20.5, a shard snapshot recovery activates the destination, and the
+        // transfer stays registered. Since 1.20.5 it aborts the transfer instead.
+        let mut setup = state_machine(transfer_state_at("1.20.4"));
         setup.apply(&operation).expect("start");
-        // A shard snapshot recovery activates the destination, the transfer stays registered
         setup
             .apply(&set_replica_state_op(
                 0,
@@ -259,7 +260,10 @@ fn transfer_start_rejects_registered_transfer_once_peers_register_last() {
                 None,
             ))
             .expect("activate destination");
-        let state = setup.state().clone();
+        let mut state = setup.state().clone();
+        // Then the peers upgrade
+        add_peer(&mut state, PEER_ID, Some(version));
+        add_peer(&mut state, OTHER_PEER_ID, Some(version));
 
         let mut machine = state_machine(state.clone());
         let outcome = machine.apply(&operation);
