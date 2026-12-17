@@ -21,6 +21,8 @@ use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_optimization::except_plan::ExceptSizes;
+use crate::index::query_optimization::point_set::PointSetContext;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -145,6 +147,27 @@ impl PayloadFieldIndexRead for FieldIndex {
             FieldIndex::UuidMapIndex(idx) => idx.condition_checker(condition),
             FieldIndex::NullIndex(idx) => idx.condition_checker(condition),
             FieldIndex::Nested(idx) => idx.condition_checker(condition),
+        }
+    }
+
+    fn except_checker<'a>(
+        &'a self,
+        condition: &FieldCondition,
+        plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
+    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
+        match self {
+            FieldIndex::IntIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::DatetimeIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::IntMapIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::KeywordIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::FloatIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::GeoIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::BoolIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::FullTextIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::UuidIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::UuidMapIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::NullIndex(idx) => idx.except_checker(condition, plan),
+            FieldIndex::Nested(idx) => idx.except_checker(condition, plan),
         }
     }
 

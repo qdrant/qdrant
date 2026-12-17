@@ -7,6 +7,8 @@ use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_optimization::except_plan::ExceptSizes;
+use crate::index::query_optimization::point_set::PointSetContext;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, PayloadKeyType};
 
@@ -74,6 +76,21 @@ pub trait PayloadFieldIndexRead {
         &'a self,
         _condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>>;
+
+    /// For a `match: except` condition: a checker that reads the points of the excluded
+    /// values up front, so a point outside them is checked from memory, if `plan`
+    /// accepts the sizes (see [`ExceptSizes`]). `plan` returns how the set is used,
+    /// which picks its representation.
+    ///
+    /// Returns `Ok(None)` when the index can't serve the condition this way, or `plan`
+    /// declines: the condition is then handled as any other.
+    fn except_checker<'a>(
+        &'a self,
+        _condition: &FieldCondition,
+        _plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
+    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
+        Ok(None)
+    }
 
     /// Index-aware check for conditions that need parameters held by
     /// the index (today: full-text tokenizers).

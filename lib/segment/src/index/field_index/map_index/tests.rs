@@ -1235,3 +1235,126 @@ fn test_mutable_values_count_ignores_duplicate_values() {
     index.remove_point(0);
     assert_eq!(index.get_values_count(), 0);
 }
+
+/// `except` checked against its excluded points read up front agrees with the plain
+/// per-point checker, in every variant, for single- and multi-valued fields, with points
+/// without values and a deleted point, and for both set representations.
+#[rstest]
+#[case(IndexType::MutableGridstore, false)]
+#[case(IndexType::MutableGridstore, true)]
+#[case(IndexType::Mmap, false)]
+#[case(IndexType::Mmap, true)]
+#[case(IndexType::RamMmap, false)]
+#[case(IndexType::RamMmap, true)]
+fn test_except_checker_reads_excluded(#[case] index_type: IndexType, #[case] multi_valued: bool) {
+    use common::condition_checker::{ConditionChecker, assert_congruence};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    use crate::index::query_optimization::point_set::PointSetContext;
+    use crate::types::{AnyVariants, Match};
+
+    let _scope = ambient::test_guard();
+    let keys = ["a", "b", "c", "d", "e"];
+    let data: Vec<Vec<EcoString>> = (0..1000usize)
+        .map(|point| {
+            if point % 7 == 0 {
+                return vec![];
+            }
+            let first = keys[point % keys.len()];
+            if multi_valued && point % 3 == 0 {
+                // Any other key than the first.
+                let second = keys[(point + 1 + (point / 3) % (keys.len() - 1)) % keys.len()];
+                vec![first.into(), second.into()]
+            } else {
+                vec![first.into()]
+            }
+        })
+        .collect();
+    let temp_dir = Builder::new().prefix("except_excluded").tempdir().unwrap();
+    save_map_index::<str>(&data, temp_dir.path(), index_type, |v| {
+        Value::String(v.to_string())
+    });
+    // Not `load_map_index`: its sanity check expects values for every point.
+    let mut index = match index_type {
+        IndexType::MutableGridstore => {
+            MapIndex::<str>::new_mutable(temp_dir.path().to_path_buf(), true, false)
+        }
+        IndexType::Mmap => {
+            MapIndex::<str>::new_immutable(temp_dir.path(), Memory::Cold, &empty_deleted())
+        }
+        IndexType::RamMmap => {
+            MapIndex::<str>::new_immutable(temp_dir.path(), Memory::Pinned, &empty_deleted())
+        }
+    }
+    .unwrap()
+    .unwrap();
+    // Point 1 holds "b" and matches every exclusion below that keeps "b".
+    index.remove_point(1).unwrap();
+
+    // Only the on-disk variant knows; the others answer from memory anyway.
+    if index_type == IndexType::Mmap {
+        assert_eq!(MapIndexRead::is_single_valued(&index), !multi_valued);
+    }
+
+    let total_points = data.len() + 10;
+    let exclusions: [&[&str]; 5] = [&["a"], &["a", "b"], &["a", "b", "c", "d"], &[], &["zzz"]];
+    for excluded in exclusions {
+        let condition = FieldCondition::new_match(
+            PayloadKeyType::new("test"),
+            Match::new_except(AnyVariants::Strings(
+                excluded.iter().map(|key| key.to_string()).collect(),
+            )),
+        );
+        let plain = index.condition_checker(&condition).unwrap().unwrap();
+        // Few checks: a sorted list; many: a bitset.
+        for expected_checks in [0, 1_000_000] {
+            let mut sizes = None;
+            let mut plan = |found| {
+                sizes = Some(found);
+                Some(PointSetContext {
+                    total_points,
+                    expected_checks,
+                })
+            };
+            let checker = index
+                .except_checker(&condition, &mut plan)
+                .unwrap()
+                .expect("an except condition is served");
+            let sizes = sizes.expect("plan consulted");
+            let excluded_postings: usize = data
+                .iter()
+                .flatten()
+                .filter(|value| excluded.contains(&value.as_str()))
+                .count();
+            // On-disk counts are from build time and still include the deleted point.
+            let deleted_postings = usize::from(excluded.contains(&"b"));
+            assert!(
+                (excluded_postings - deleted_postings..=excluded_postings)
+                    .contains(&sizes.excluded_postings),
+                "{excluded:?}: {sizes:?}",
+            );
+
+            for point in 0..total_points as PointOffsetType {
+                assert_eq!(
+                    checker.check(point).unwrap(),
+                    plain.check(point).unwrap(),
+                    "point {point}, except {excluded:?}",
+                );
+            }
+            assert!(!checker.check(1).unwrap(), "a deleted point never matches");
+            let mut rng = StdRng::seed_from_u64(42);
+            assert_congruence(&checker, total_points, &mut rng);
+        }
+    }
+
+    // Any other condition is left to the other paths.
+    let condition = FieldCondition::new_match(PayloadKeyType::new("test"), "a".to_string().into());
+    let mut plan = |_| -> Option<PointSetContext> { panic!("not an except condition") };
+    assert!(
+        index
+            .except_checker(&condition, &mut plan)
+            .unwrap()
+            .is_none()
+    );
+}

@@ -9,6 +9,7 @@ use self::on_disk_map_index::OnDiskMapIndex;
 pub use self::read_ops::MapConditionChecker;
 
 mod builders;
+mod except_checker;
 mod facet_index_impl;
 pub mod immutable_map_index;
 pub mod key;

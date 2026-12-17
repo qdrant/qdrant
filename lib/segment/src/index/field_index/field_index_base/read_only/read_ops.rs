@@ -25,6 +25,8 @@ use crate::index::field_index::numeric_index::{
 use crate::index::field_index::{
     CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition, PayloadFieldIndexRead,
 };
+use crate::index::query_optimization::except_plan::ExceptSizes;
+use crate::index::query_optimization::point_set::PointSetContext;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -149,6 +151,27 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidMapIndex(idx) => idx.condition_checker(condition),
             ReadOnlyFieldIndex::NullIndex(idx) => idx.condition_checker(condition),
             ReadOnlyFieldIndex::Nested(idx) => idx.condition_checker(condition),
+        }
+    }
+
+    fn except_checker<'a>(
+        &'a self,
+        condition: &FieldCondition,
+        plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
+    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::DatetimeIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::KeywordIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::FloatIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::BoolIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::GeoIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::UuidIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::FullTextIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::NullIndex(idx) => idx.except_checker(condition, plan),
+            ReadOnlyFieldIndex::Nested(idx) => idx.except_checker(condition, plan),
         }
     }
 

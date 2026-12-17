@@ -52,6 +52,22 @@ where
         }
     }
 
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            ReadOnlyMapIndex::Appendable(index) => index.has_values(idx),
+            ReadOnlyMapIndex::Immutable(index) => index.has_values(idx),
+            ReadOnlyMapIndex::OnDisk(index) => index.has_values(idx),
+        }
+    }
+
+    fn is_single_valued(&self) -> bool {
+        match self {
+            ReadOnlyMapIndex::Appendable(index) => index.is_single_valued(),
+            ReadOnlyMapIndex::Immutable(index) => index.is_single_valued(),
+            ReadOnlyMapIndex::OnDisk(index) => index.is_single_valued(),
+        }
+    }
+
     fn get_values(
         &'a self,
         idx: PointOffsetType,

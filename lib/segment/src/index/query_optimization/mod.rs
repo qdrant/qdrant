@@ -1,4 +1,5 @@
 pub mod clause_order;
+pub mod except_plan;
 pub mod expected_checks;
 pub mod filter_checks;
 pub mod filter_io;

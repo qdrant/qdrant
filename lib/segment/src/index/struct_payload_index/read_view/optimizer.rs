@@ -16,6 +16,7 @@ use crate::index::query_estimator::{
     combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
     invert_estimation,
 };
+use crate::index::query_optimization::except_plan::ExceptSizes;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::query_optimization::point_set::{PointSet, PointSetBuilder, PointSetContext};
@@ -208,14 +209,20 @@ where
                         self.condition_cardinality(condition, None, deferred_behavior)?;
                     if let Some(hint) = materialization
                         && let Condition::Field(field_condition) = condition
-                        && let Some(posting) = self.read_posting(
+                    {
+                        if !hint.is_primary(condition)
+                            && let Some(checker) = self.read_excluded(field_condition, hint)?
+                        {
+                            return Ok((ConvertedCondition::Checker(checker), estimation));
+                        }
+                        if let Some(posting) = self.read_posting(
                             field_condition,
                             hint.is_primary(condition),
                             &estimation,
                             hint,
-                        )?
-                    {
-                        return Ok((ConvertedCondition::Posting(posting), estimation));
+                        )? {
+                            return Ok((ConvertedCondition::Posting(posting), estimation));
+                        }
                     }
                     let condition_checker = self.condition_converter(
                         condition,
@@ -362,6 +369,37 @@ where
         materialization: Option<MaterializationHint<'_>>,
     ) -> Option<PointSetContext> {
         materialization.map(|hint| hint.point_set_context(self.id_tracker.total_point_count()))
+    }
+
+    /// For a `match: except` condition, read the points of its excluded values up front,
+    /// if they are fewer than the matching points and that is cheaper than checking the
+    /// expected points through the index one by one (see [`ExceptSizes::worth_reading`]).
+    /// The checker then decides most points from memory.
+    fn read_excluded<'b>(
+        &'b self,
+        condition: &FieldCondition,
+        hint: MaterializationHint<'_>,
+    ) -> OperationResult<Option<ConditionCheckerEnum<'b>>> {
+        let Some(indexes) = self.field_indexes.get(&condition.key) else {
+            return Ok(None);
+        };
+        let context = hint.point_set_context(self.id_tracker.total_point_count());
+        for index in indexes {
+            let cold_index = index.is_cold();
+            if !hint.expected_checks.reads_posting(0, cold_index) {
+                // Nothing is read up front for these checks, not even an empty set.
+                continue;
+            }
+            let mut plan = |sizes: ExceptSizes| {
+                sizes
+                    .worth_reading(hint.expected_checks, cold_index)
+                    .then_some(context)
+            };
+            if let Some(checker) = index.except_checker(condition, &mut plan)? {
+                return Ok(Some(checker));
+            }
+        }
+        Ok(None)
     }
 
     /// Read the posting list of `condition`, if that is cheaper than checking the
