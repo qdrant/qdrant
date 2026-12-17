@@ -1824,37 +1824,32 @@ impl ClusterState {
         }
 
         if new_state == ReplicaState::Dead {
-            let planned_collection = planned.collection(&collection).expect("collection exists");
-
             let fixed_cancellation =
                 planned.all_peers_at_version(&ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION);
 
-            let mut transfers: Vec<_> = planned_collection
-                .transfers
-                .iter()
-                .filter(|transfer| {
-                    if fixed_cancellation {
-                        transfer.is_source_or_target(peer_id, shard_id)
-                    } else {
-                        transfer.shard_id == shard_id
-                            && (transfer.from == peer_id || transfer.to == peer_id)
-                    }
-                })
-                .map(ShardTransfer::key)
-                .collect();
+            // The first transfer of this replica left to abort, in a deterministic order
+            let next_transfer = |planned: &ClusterState| {
+                planned
+                    .collection(&collection)
+                    .expect("collection exists")
+                    .transfers
+                    .iter()
+                    .filter(|transfer| {
+                        if fixed_cancellation {
+                            transfer.is_source_or_target(peer_id, shard_id)
+                        } else {
+                            transfer.shard_id == shard_id
+                                && (transfer.from == peer_id || transfer.to == peer_id)
+                        }
+                    })
+                    .map(ShardTransfer::key)
+                    .min_by_key(|&key| transfer_sort_key(key))
+            };
 
-            transfers.sort_by_key(|&key| transfer_sort_key(key));
-
-            for key in transfers {
-                // Aborting a resharding transfer aborts resharding, which unregisters
-                // other related transfers and, when resharding up, drops the new shard
-                let planned_collection =
-                    planned.collection(&collection).expect("collection exists");
-
-                if transfer_by_key(planned_collection, key).is_none() {
-                    continue;
-                }
-
+            // Aborting a resharding transfer aborts resharding, which unregisters
+            // other related transfers and, when resharding up, drops the new shard.
+            // So look for the next transfer in the state the previous aborts left.
+            while let Some(key) = next_transfer(&planned) {
                 // The transfer abort must leave this replica untouched, because the final
                 // `SetReplicaState` below writes `Dead` anyway. Otherwise a non-sync transfer
                 // abort removes the replica, and a replay after a crash right after the removal
