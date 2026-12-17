@@ -178,6 +178,11 @@ def test_shard_snapshot_transfer_cancel_during_updates(tmp_path: pathlib.Path):
         })
     assert_http_ok(r)
 
+    # The abort request returns once peer 0 applied it, the receiver can lag behind. It may
+    # still be applying the transfer start, which registers the transfer only after creating
+    # the local shard. Wait until all peers applied the abort.
+    wait_for_same_applied_commit(peer_api_uris)
+
     # Wait for end of shard transfer
     wait_for_collection_shard_transfers_count(peer_api_uris[2], COLLECTION_NAME, 0)
 
