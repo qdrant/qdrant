@@ -421,8 +421,6 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     }
 
     fn apply_entries_impl<T: Storage>(&self, raw_node: &mut RawNode<T>) -> anyhow::Result<bool> {
-        use raft::eraftpb::EntryType;
-
         self.persistent
             .write()
             .save_if_dirty()
@@ -443,41 +441,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
 
             let apply_started = Instant::now();
 
-            let stop_consensus = match entry.get_entry_type() {
-                // When the peer becomes leader it will send an empty entry.
-                _ if entry.data.is_empty() => false,
-
-                EntryType::EntryNormal => {
-                    let operation_result = self.apply_normal_entry(&entry);
-
-                    match operation_result {
-                        Ok(_) => false,
-
-                        Err(err @ StorageError::ServiceError { .. }) => {
-                            // This is a service error - stop consensus. Peer can be restarted when the problem is fixed.
-                            return Err(err).with_context(|| {
-                                format!("Failed to apply consensus entry index={entry_index}")
-                            });
-                        }
-
-                        // This is a user error so we can safely consider it applied but with error as it was incorrect.
-                        // The state machine has already logged the rejection.
-                        Err(_) => false,
-                    }
-                }
-
-                EntryType::EntryConfChangeV2 => self
-                    .apply_conf_change_entry(&entry, raw_node)
-                    .with_context(|| {
-                        format!("Failed to apply consensus configuration entry index={entry_index}")
-                    })?,
-
-                ty @ EntryType::EntryConfChange => {
-                    return Err(anyhow!(
-                        "Unexpected consensus entry type {ty:?} index={entry_index}"
-                    ));
-                }
-            };
+            let stop_consensus = self.apply_entry(&entry, raw_node)?;
 
             if stop_consensus {
                 return Ok(stop_consensus);
@@ -500,6 +464,57 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         }
 
         Ok(false) // do not stop consensus
+    }
+
+    /// Apply one committed entry, and return `true` if consensus should be stopped (peer removed)
+    fn apply_entry<T: Storage>(
+        &self,
+        entry: &RaftEntry,
+        raw_node: &mut RawNode<T>,
+    ) -> anyhow::Result<bool> {
+        use raft::eraftpb::EntryType;
+
+        // When the peer becomes leader it will send an empty entry.
+        if entry.data.is_empty() {
+            return Ok(false);
+        }
+
+        let entry_index = entry.index;
+
+        let stop_consensus = match entry.get_entry_type() {
+            EntryType::EntryNormal => {
+                let operation_result = self.apply_normal_entry(entry);
+
+                match operation_result {
+                    Ok(_) => false,
+
+                    Err(err @ StorageError::ServiceError { .. }) => {
+                        // This is a service error - stop consensus. Peer can be restarted when the problem is fixed.
+                        return Err(err).with_context(|| {
+                            format!("Failed to apply consensus entry index={entry_index}")
+                        });
+                    }
+
+                    // This is a user error so we can safely consider it applied but with error as it was incorrect.
+                    // The state machine has already logged the rejection.
+                    Err(_) => false,
+                }
+            }
+
+            EntryType::EntryConfChangeV2 => self
+                .apply_conf_change_entry(entry, raw_node)
+                .with_context(|| {
+                    format!("Failed to apply consensus configuration entry index={entry_index}")
+                })?,
+
+            ty @ EntryType::EntryConfChange => {
+                return Err(anyhow!(
+                    "Unexpected consensus entry type {ty:?} index={entry_index}"
+                ));
+            }
+        };
+
+        Ok(stop_consensus)
     }
 
     /// Process the consensus operation, which are already committed.
