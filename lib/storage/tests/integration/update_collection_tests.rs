@@ -75,6 +75,7 @@ fn update_collection_reject_mid_operation() {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     };
 
     let error = handle
@@ -193,6 +194,7 @@ fn empty_update() -> UpdateCollection {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     }
 }
 
@@ -312,6 +314,7 @@ fn create_collection(
                             on_disk_payload: None,
                             payload: None,
                             id_tracker: None,
+                            rescoring_strategy: None,
                             replication_factor: None,
                             write_consistency_factor: None,
                             quantization_config: None,

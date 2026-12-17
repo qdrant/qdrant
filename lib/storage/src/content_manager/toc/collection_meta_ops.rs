@@ -186,6 +186,7 @@ impl TableOfContent {
             sparse_vectors,
             strict_mode_config: strict_mode,
             metadata,
+            rescoring_strategy,
         } = operation.update_collection;
         if let Some(diff) = optimizers_config {
             collection.update_optimizer_params_from_diff(diff).await?;
@@ -216,6 +217,10 @@ impl TableOfContent {
 
         if let Some(metadata) = metadata {
             collection.update_metadata(metadata).await?;
+        }
+
+        if let Some(strategy) = rescoring_strategy {
+            collection.update_rescoring_strategy(strategy).await?;
         }
 
         collection.print_warnings().await;

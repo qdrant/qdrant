@@ -100,7 +100,7 @@ impl LocalShard {
         is_stopped_guard: &StoppingGuard,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let start = std::time::Instant::now();
-        let (query_context, distances) = {
+        let (query_context, distances, rescoring_strategy) = {
             let collection_config = self.collection_config.read().await;
             let query_context_opt = SegmentsSearcher::prepare_query_context(
                 self.segments.clone(),
@@ -128,7 +128,11 @@ impl LocalShard {
                 })
                 .collect::<Vec<_>>();
 
-            (query_context, distances)
+            (
+                query_context,
+                distances,
+                collection_config.rescoring_strategy.effective(),
+            )
         };
 
         // update timeout
@@ -139,6 +143,7 @@ impl LocalShard {
             core_request.clone(),
             search_runtime_handle,
             true,
+            rescoring_strategy,
             query_context,
             timeout,
         );

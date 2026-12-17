@@ -87,6 +87,7 @@ fn batch_search_bench(c: &mut Criterion) {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let optimizers_config = collection_config.optimizer_config.clone();

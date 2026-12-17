@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 
+use collection::config::RescoringStrategy;
 use collection::operations::config_diff::{
     CollectionParamsDiff, HnswConfigDiff, QuantizationConfigDiff,
 };
@@ -53,6 +54,7 @@ fn update_collection_diff_order() {
         sparse_vectors: Some(sparse_vectors_diff("sparse")),
         strict_mode_config: Some(strict_mode_diff(true)),
         metadata: Some(metadata(json!({ "region": "eu" }))),
+        rescoring_strategy: Some(RescoringStrategy::BySegment),
     };
 
     let mut machine = state_machine(cluster_state(vec![
@@ -80,6 +82,7 @@ fn update_collection_diff_order() {
             "sparse vectors",
             "strict mode",
             "metadata",
+            "rescoring strategy",
         ],
     );
 }
@@ -480,6 +483,7 @@ fn config_diff_kind(action: &Action) -> &'static str {
         CollectionConfigDiff::SparseVectors(_) => "sparse vectors",
         CollectionConfigDiff::StrictMode(_) => "strict mode",
         CollectionConfigDiff::Metadata(_) => "metadata",
+        CollectionConfigDiff::RescoringStrategy(_) => "rescoring strategy",
     }
 }
 
