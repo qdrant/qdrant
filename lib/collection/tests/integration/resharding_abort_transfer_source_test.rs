@@ -459,6 +459,8 @@ async fn test_abort_resharding_down_cleans_late_write() {
         .measured(AmbientContext::new())
         .await
         .unwrap();
+    // Deleted right away, without marking the shard and scanning it again
+    assert!(!is_marked(&collection, RECEIVER).await);
     wait_for_total(&collection, POINTS, QUICK).await;
 }
 
