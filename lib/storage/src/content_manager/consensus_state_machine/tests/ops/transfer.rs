@@ -145,45 +145,147 @@ fn transfer_start_replay_rejects_completed() {
 
 /// Replay of a start into a destination already in a transfer state, such as `ManualRecovery`
 /// after a failed collection snapshot recovery, must complete the start
+///
+/// Holds both before and after every peer reaches `REGISTER_TRANSFER_LAST_FROM_VERSION`.
 #[test]
 fn start_to_destination_in_transfer_state_is_replay_safe() {
-    for (before, method) in [
+    let cases = [
         (
             ReplicaState::ManualRecovery,
             ShardTransferMethod::StreamRecords,
         ),
         (ReplicaState::Partial, ShardTransferMethod::Snapshot),
-    ] {
-        let mut setup = state_machine(transfer_state());
-        setup
-            .apply(&set_replica_state_op(0, OTHER_PEER_ID, before, None))
-            .expect("destination state");
-        let state = setup.state().clone();
+    ];
 
-        let transfer = shard_transfer(PEER_ID, OTHER_PEER_ID, true, method);
+    for version in ["1.20.4", "1.20.5"] {
+        for (before, method) in cases {
+            start_to_destination_in_transfer_state_is_replay_safe_impl(version, before, method);
+        }
+    }
+}
+
+fn start_to_destination_in_transfer_state_is_replay_safe_impl(
+    version: &str,
+    before: ReplicaState,
+    method: ShardTransferMethod,
+) {
+    let mut setup = state_machine(transfer_state_at(version));
+    setup
+        .apply(&set_replica_state_op(0, OTHER_PEER_ID, before, None))
+        .expect("destination state");
+    let state = setup.state().clone();
+
+    let transfer = shard_transfer(PEER_ID, OTHER_PEER_ID, true, method);
+    let operation = transfer_op(ShardTransferOperations::Start(transfer));
+
+    let mut uncrashed = state_machine(state.clone());
+    let Plan { actions, .. } = uncrashed.apply(&operation).expect("start");
+    let goal = uncrashed.state();
+
+    for crash_after in 0..=actions.len() {
+        let mut crashed = state.clone();
+        for action in &actions[..crash_after] {
+            crashed.apply_action(action);
+        }
+
+        let reached_goal = &crashed == goal;
+        let mut replay = state_machine(crashed);
+        let outcome = replay.apply(&operation);
+
+        assert!(
+            (outcome.is_ok() && replay.state() == goal) || (outcome.is_err() && reached_goal),
+            "{version}/{before:?}/{method:?}: replay after {crash_after} of {} actions: \
+             {outcome:?}",
+            actions.len(),
+        );
+    }
+}
+
+/// A peer before `REGISTER_TRANSFER_LAST_FROM_VERSION` registers the transfer first. Replay
+/// after it crashed before setting the destination state must complete the start.
+#[test]
+fn transfer_start_replay_completes_registration_before_destination_state() {
+    let state = transfer_state_at("1.20.4");
+    let transfer = shard_transfer(
+        PEER_ID,
+        OTHER_PEER_ID,
+        true,
+        ShardTransferMethod::StreamRecords,
+    );
+    let operation = transfer_op(ShardTransferOperations::Start(transfer.clone()));
+
+    let mut uncrashed = state_machine(state.clone());
+    uncrashed.apply(&operation).expect("start");
+    let goal = uncrashed.state();
+
+    let mut crashed = state;
+    crashed.apply_action(&Action::RegisterTransfer {
+        collection: COLLECTION.into(),
+        transfer,
+    });
+
+    let mut replay = state_machine(crashed);
+    let outcome = replay.apply(&operation);
+
+    assert!(
+        outcome.is_ok(),
+        "replay of a start registered before the destination state should be accepted, got \
+         {outcome:?}",
+    );
+    assert_eq!(replay.state(), goal);
+}
+
+/// Once every peer reaches `REGISTER_TRANSFER_LAST_FROM_VERSION`, a start under a registered
+/// transfer is rejected, even if the destination left its transfer state
+#[test]
+fn transfer_start_rejects_registered_transfer_once_peers_register_last() {
+    for (version, rejected) in [("1.20.4", false), ("1.20.5", true)] {
+        let transfer = shard_transfer(
+            PEER_ID,
+            OTHER_PEER_ID,
+            true,
+            ShardTransferMethod::StreamRecords,
+        );
         let operation = transfer_op(ShardTransferOperations::Start(transfer));
 
-        let mut uncrashed = state_machine(state.clone());
-        let Plan { actions, .. } = uncrashed.apply(&operation).expect("start");
-        let goal = uncrashed.state();
+        let mut setup = state_machine(transfer_state_at(version));
+        setup.apply(&operation).expect("start");
+        // A shard snapshot recovery activates the destination, the transfer stays registered
+        setup
+            .apply(&set_replica_state_op(
+                0,
+                OTHER_PEER_ID,
+                ReplicaState::Active,
+                None,
+            ))
+            .expect("activate destination");
+        let state = setup.state().clone();
 
-        for crash_after in 0..=actions.len() {
-            let mut crashed = state.clone();
-            for action in &actions[..crash_after] {
-                crashed.apply_action(action);
-            }
+        let mut machine = state_machine(state.clone());
+        let outcome = machine.apply(&operation);
 
-            let reached_goal = &crashed == goal;
-            let mut replay = state_machine(crashed);
-            let outcome = replay.apply(&operation);
-
+        if rejected {
             assert!(
-                (outcome.is_ok() && replay.state() == goal) || (outcome.is_err() && reached_goal),
-                "{before:?}/{method:?}: replay after {crash_after} of {} actions: {outcome:?}",
-                actions.len(),
+                matches!(outcome, Err(StorageError::BadRequest { .. })),
+                "{version}: start under a registered transfer should be rejected, got \
+                 {outcome:?}",
+            );
+            assert_eq!(machine.state(), &state);
+        } else {
+            assert!(
+                outcome.is_ok(),
+                "{version}: start under a registered transfer into an active destination should \
+                 be accepted, got {outcome:?}",
             );
         }
     }
+}
+
+fn transfer_state_at(version: &str) -> ClusterState {
+    let mut state = auto_resharding_state(1);
+    add_peer(&mut state, PEER_ID, Some(version));
+    add_peer(&mut state, OTHER_PEER_ID, Some(version));
+    state
 }
 
 #[test]

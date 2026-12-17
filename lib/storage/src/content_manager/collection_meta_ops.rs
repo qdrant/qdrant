@@ -53,6 +53,16 @@ pub static NESTED_PAYLOAD_INDEX_FROM_VERSION: LazyLock<semver::Version> =
 pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.20.3-dev").unwrap());
 
+/// First version that applies a transfer start operation in this order:
+/// set the destination replica state first and register the transfer last.
+///
+/// Once every peer runs this version, a registered transfer means the start was applied completely.
+///
+/// Older peers register the transfer first. If such a peer crashed in between the two steps,
+/// the transfer is registered, but the replica state might not be set yet.
+pub(crate) static REGISTER_TRANSFER_LAST_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
+
 // *Operation wrapper structure is only required for better OpenAPI generation
 
 /// Create alternative name for a collection.
