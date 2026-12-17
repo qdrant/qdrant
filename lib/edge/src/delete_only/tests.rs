@@ -13,7 +13,9 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::PointOperations::{DeletePoints, UpsertPoints};
-use crate::read_only::tests::{exact_count, open_follower, point, test_config, upsert};
+use crate::read_only::tests::{
+    exact_count, live_reload_up_to, open_follower, point, test_config, upsert,
+};
 use crate::{
     DeleteOnlyEdgeShard, EdgeConfig, EdgeOptimizersConfig, EdgeShard, ListedSegment,
     LocalSegmentEnumerator, OperationResult, SegmentEnumerator, UpdateOnlyEdgeShard,
@@ -250,11 +252,11 @@ fn followers_drop_outdated_copies_once_the_waterline_covers_the_dedup() {
     let stale = outdated(&shard, NEWER);
     assert_eq!(shard.delete_points(&stale, NEWER + 1).unwrap(), 3);
 
-    follower.live_reload_up_to(NEWER).unwrap();
+    live_reload_up_to(&follower, NEWER);
     assert_eq!(exact_count(&follower), 300);
     assert_eq!(approximate_count(&follower), 303, "held");
 
-    follower.live_reload_up_to(NEWER + 1).unwrap();
+    live_reload_up_to(&follower, NEWER + 1);
     assert_eq!(exact_count(&follower), 300);
     assert_eq!(approximate_count(&follower), 300);
 }

@@ -34,8 +34,9 @@ pub use delete_only::DeleteOnlyEdgeShard;
 pub use edge_shard::EdgeShard;
 #[cfg(feature = "serverless")]
 pub use read_only::{
-    ListedSegment, LiveReloadOutcome, LocalSegmentEnumerator, ManifestSegmentEnumerator,
-    ReadOnlyEdgeShard, ReadOnlyEdgeShardPools, ReadOnlyOpenOptions, SegmentEnumerator,
+    ListedSegment, LiveReloadOptions, LiveReloadOutcome, LocalSegmentEnumerator,
+    ManifestSegmentEnumerator, ReadOnlyEdgeShard, ReadOnlyEdgeShardPools, ReadOnlyOpenOptions,
+    SegmentEnumerator,
 };
 pub use read_view::{EdgeShardRead, Group, ReadSegmentHandle, SearchMatrixResponse, ShardInfo};
 pub use reexports::*;

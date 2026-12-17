@@ -19,8 +19,8 @@ use crate::read_only::tests::{
     test_config,
 };
 use crate::{
-    EdgeConfig, EdgeOptimizersConfig, EdgeShard, PayloadIndexOutcome, UnlistedFiles, UnpublishFor,
-    UnpublishOutcome, UpdateOnlyEdgeShard,
+    EdgeConfig, EdgeOptimizersConfig, EdgeShard, LiveReloadOptions, PayloadIndexOutcome,
+    UnlistedFiles, UnpublishFor, UnpublishOutcome, UpdateOnlyEdgeShard,
 };
 
 /// 301 to 1000 in the immutable segment, 1001 to 1010 but 1005 in the appendable one.
@@ -252,7 +252,7 @@ fn another_schema_replaces_the_index_after_unpublish() {
         "the loaded index lost its files"
     );
 
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     let (_writer, outcome) = create(writer, dir.path(), PayloadSchemaType::Text);
     assert_eq!(outcome.changed, segments);
     assert!(
@@ -291,7 +291,7 @@ fn delete_removes_the_index_and_writes_do_not_bring_it_back() {
         .unwrap();
     assert_eq!(unpublished.changed, segments);
     assert!(recorded(dir.path()).iter().all(Option::is_none));
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     let (writer, outcome) = writer.delete_payload_index(&tag(), || false).unwrap();
     assert_eq!(outcome.changed, segments);
     assert_eq!(tag_files(dir.path(), ""), 0);
@@ -340,7 +340,7 @@ fn unpublish_keeps_the_files_a_loaded_follower_reads() {
         },
     );
 
-    follower.live_reload().unwrap();
+    follower.live_reload(LiveReloadOptions::default()).unwrap();
     let (writer, _) = writer.delete_payload_index(&tag(), || false).unwrap();
     let (_writer, after) = writer
         .unpublish_payload_index(&tag(), UnpublishFor::Delete)
