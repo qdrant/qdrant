@@ -9981,6 +9981,7 @@ pub struct SearchMatrixOffsets {
     pub ids: ::prost::alloc::vec::Vec<PointId>,
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PointsUpdateOperation {
@@ -9988,6 +9989,7 @@ pub struct PointsUpdateOperation {
         oneof = "points_update_operation::Operation",
         tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
     )]
+    #[validate(nested)]
     pub operation: ::core::option::Option<points_update_operation::Operation>,
 }
 /// Nested message and enum types in `PointsUpdateOperation`.
@@ -10155,7 +10157,7 @@ pub struct UpdateBatchPoints {
     #[prost(bool, optional, tag = "2")]
     pub wait: ::core::option::Option<bool>,
     #[prost(message, repeated, tag = "3")]
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1), nested)]
     pub operations: ::prost::alloc::vec::Vec<PointsUpdateOperation>,
     /// Write ordering guarantees
     #[prost(message, optional, tag = "4")]
