@@ -17,9 +17,7 @@ use crate::index::hnsw_index::HnswM;
 use crate::index::hnsw_index::graph_links::header::{
     HEADER_MAX_SIZE, Header, HeaderCompressed, HeaderCompressedWithVectors,
 };
-use crate::index::hnsw_index::graph_links::upper_reindex::{
-    UpperReindex, UpperReindexSource, upper_count,
-};
+use crate::index::hnsw_index::graph_links::upper_reindex::{UpperReindex, UpperReindexSource};
 use crate::index::hnsw_index::graph_links::view_utils::{
     bits_per_unsorted, find_level, last_offset_idx, link_vector_size, parse_links_with_vectors,
 };
@@ -193,11 +191,10 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         let reindex = match upper_reindex_file {
             Some(upper_reindex_file) => {
                 let bytes = upper_reindex_file.read_whole::<u8>()?;
-                let upper_count = upper_count(&level_offsets, point_count)?;
                 ReindexLookup::Sidecar(UpperReindex::from_sidecar(
                     &bytes,
                     point_count,
-                    upper_count,
+                    &level_offsets,
                 )?)
             }
             None => ReindexLookup::LinksFile,
