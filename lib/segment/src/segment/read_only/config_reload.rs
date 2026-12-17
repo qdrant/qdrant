@@ -5,12 +5,15 @@ use atomic_refcell::AtomicRefCell;
 use common::storage_version::{StorageVersion, VERSION_FILE};
 use common::universal_io::{UniversalReadFs, UniversalReadFsAsync, read_json_via};
 
+use super::lifecycle::payload_populate;
 use super::{ReadOnlySegment, ReadOnlyVectorData};
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::data_types::load_profile::{LoadProfile, ProfileChange};
 use crate::index::UniversalReadExt;
 use crate::index::field_index::ReadOnlyFieldIndex;
 use crate::index::payload_config::PayloadConfig;
 use crate::index::struct_payload_index::read_only::PayloadIndexReloadDiff;
+use crate::payload_storage::read_only::ReadOnlyPayloadStorage;
 use crate::segment::{SEGMENT_STATE_FILE, SegmentVersion};
 use crate::segment_constructor::{
     get_payload_index_path, get_vector_index_path, get_vector_storage_path,
@@ -47,6 +50,19 @@ fn diff_config_map<C: PartialEq>(
     (to_load, to_remove)
 }
 
+/// Names whose config is unchanged but whose components `change` places differently.
+fn replaced_names<'a, C: PartialEq>(
+    old: &'a HashMap<VectorNameBuf, C>,
+    new: &'a HashMap<VectorNameBuf, C>,
+    change: ProfileChange<'a>,
+) -> impl Iterator<Item = VectorNameBuf> + 'a {
+    new.iter()
+        .filter(move |(name, config)| {
+            old.get(*name) == Some(config) && change.places_vector_differently(name)
+        })
+        .map(|(name, _)| name.clone())
+}
+
 /// Difference between a read-only segment's in-memory config and the current
 /// on-disk config, with every newly added (or reloaded) vector already loaded.
 ///
@@ -67,6 +83,20 @@ pub struct SegmentConfigReloadDiff<S: UniversalReadExt + 'static> {
     removed_vectors: Vec<VectorNameBuf>,
     /// Payload field-index changes, with new indexes already loaded.
     payload: PayloadIndexReloadDiff<S>,
+    /// Payload storage the new profile places differently, loaded, ready to install.
+    payload_storage: Option<ReadOnlyPayloadStorage<S>>,
+    /// Profile the loaded components are placed by, to install on apply.
+    load_profile: Option<LoadProfile>,
+}
+
+/// Components a config reload swapped out. Freeing them can be slow (large in-RAM indexes,
+/// unmapping files, removing disk-cache mirror files): drop them after releasing the exclusive
+/// lock the apply ran under.
+#[must_use = "drop the swapped-out components after releasing the exclusive lock"]
+pub struct RetiredComponents<S: UniversalReadExt + 'static> {
+    pub vectors: Vec<ReadOnlyVectorData<S>>,
+    pub field_indexes: Vec<ReadOnlyFieldIndex<S>>,
+    pub payload_storage: Option<ReadOnlyPayloadStorage<S>>,
 }
 
 impl<S: UniversalReadExt + 'static> SegmentConfigReloadDiff<S> {
@@ -77,8 +107,13 @@ impl<S: UniversalReadExt + 'static> SegmentConfigReloadDiff<S> {
             added_vectors,
             removed_vectors,
             payload,
+            payload_storage,
+            load_profile: _,
         } = self;
-        added_vectors.is_empty() && removed_vectors.is_empty() && payload.is_empty()
+        added_vectors.is_empty()
+            && removed_vectors.is_empty()
+            && payload.is_empty()
+            && payload_storage.is_none()
     }
 }
 
@@ -93,18 +128,44 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     ///
     /// Covers added/removed dense vectors, sparse vectors and payload field
     /// indexes. Vectors whose config changed are reloaded (drop + load).
-    pub fn config_reload_diff(&self, fs: &S::Fs) -> OperationResult<SegmentConfigReloadDiff<S>> {
+    ///
+    /// Every loaded component is placed by `load_profile`, and the components it places
+    /// differently from the profile the segment holds are reloaded too: that is how a shard
+    /// upgrades the profile of an open segment.
+    pub fn config_reload_diff(
+        &self,
+        fs: &S::Fs,
+        load_profile: Option<&LoadProfile>,
+    ) -> OperationResult<SegmentConfigReloadDiff<S>> {
         // Component opens go straight to the raw backend — per-reload
         // caching/prefetch is a later iteration.
         let new_config = self.read_new_config(fs)?;
-        let (added_vectors, removed_vectors) = self.diff_vectors(fs, &new_config)?;
-        let payload = self.diff_payload(fs)?;
+        let change = ProfileChange {
+            held: self.load_profile.as_ref(),
+            target: load_profile,
+        };
+        let (added_vectors, removed_vectors) = self.diff_vectors(fs, &new_config, change)?;
+        let payload = self.diff_payload(fs, change)?;
+        let payload_storage = if change.places_payload_storage_differently() {
+            let populate = load_profile
+                .and_then(|profile| profile.payload_storage_placement())
+                .unwrap_or_else(|| payload_populate(&new_config));
+            Some(ReadOnlyPayloadStorage::open(
+                fs,
+                self.segment_path.clone(),
+                populate,
+            )?)
+        } else {
+            None
+        };
 
         Ok(SegmentConfigReloadDiff {
             new_config,
             added_vectors,
             removed_vectors,
             payload,
+            payload_storage,
+            load_profile: load_profile.cloned(),
         })
     }
 
@@ -129,20 +190,26 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     }
 
     /// Compute the dense + sparse vector diff against `new_config`, eagerly
-    /// loading every new or changed vector. Returns `(added, removed)`.
+    /// loading every new, changed or differently placed vector. Returns `(added, removed)`.
     fn diff_vectors(
         &self,
         fs: &S::Fs,
         new_config: &SegmentConfig,
+        change: ProfileChange,
     ) -> OperationResult<(AddedVectors<S>, Vec<VectorNameBuf>)> {
         let mut added = HashMap::new();
         let mut removed = Vec::new();
 
         let (load, drop) =
             diff_config_map(&self.segment_config.vector_data, &new_config.vector_data);
-        for name in load {
+        let replaced = replaced_names(
+            &self.segment_config.vector_data,
+            &new_config.vector_data,
+            change,
+        );
+        for name in load.into_iter().chain(replaced) {
             let config = &new_config.vector_data[&name];
-            let data = self.load_dense_vector(fs, &name, config, new_config)?;
+            let data = self.load_dense_vector(fs, &name, config, new_config, change.target)?;
             added.insert(name, data);
         }
         removed.extend(drop);
@@ -151,9 +218,14 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             &self.segment_config.sparse_vector_data,
             &new_config.sparse_vector_data,
         );
-        for name in load {
+        let replaced = replaced_names(
+            &self.segment_config.sparse_vector_data,
+            &new_config.sparse_vector_data,
+            change,
+        );
+        for name in load.into_iter().chain(replaced) {
             let config = &new_config.sparse_vector_data[&name];
-            let data = self.load_sparse_vector(fs, &name, config)?;
+            let data = self.load_sparse_vector(fs, &name, config, change.target)?;
             added.insert(name, data);
         }
         removed.extend(drop);
@@ -168,17 +240,19 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         name: &VectorName,
         config: &VectorDataConfig,
         new_config: &SegmentConfig,
+        load_profile: Option<&LoadProfile>,
     ) -> OperationResult<ReadOnlyVectorData<S>> {
         let path = get_vector_storage_path(&self.segment_path, name);
         let index_path = get_vector_index_path(&self.segment_path, name);
-        // A config reload follows the new config alone: the request-specific
-        // load profile of the original open (if any) does not outlive it.
-        let storage = VectorStorageReadEnum::open(fs, config, &path, &index_path, None)?
-            .ok_or_else(|| {
-                OperationError::service_error(format!(
-                    "Read-only dense vector storage '{name}' was not found, or is corrupted.",
-                ))
-            })?;
+        let storage_populate =
+            load_profile.and_then(|profile| profile.vector_storage_placement(name));
+        let storage =
+            VectorStorageReadEnum::open(fs, config, &path, &index_path, storage_populate)?
+                .ok_or_else(|| {
+                    OperationError::service_error(format!(
+                        "Read-only dense vector storage '{name}' was not found, or is corrupted.",
+                    ))
+                })?;
         let storage = Arc::new(AtomicRefCell::new(storage));
         ReadOnlyVectorData::open_dense(
             fs,
@@ -190,7 +264,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             self.id_tracker.clone(),
             self.payload_index.clone(),
             storage,
-            None,
+            load_profile,
         )
     }
 
@@ -200,6 +274,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
         fs: &S::Fs,
         name: &VectorName,
         config: &SparseVectorDataConfig,
+        load_profile: Option<&LoadProfile>,
     ) -> OperationResult<ReadOnlyVectorData<S>> {
         let path = get_vector_storage_path(&self.segment_path, name);
         let storage = VectorStorageReadEnum::Sparse(Box::new(ReadOnlySparseVectorStorage::open(
@@ -216,7 +291,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             self.id_tracker.clone(),
             self.payload_index.clone(),
             storage,
-            None,
+            load_profile,
         )
     }
 
@@ -225,6 +300,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     fn diff_payload(
         &self,
         fs: &impl UniversalReadFs<File = S>,
+        change: ProfileChange,
     ) -> OperationResult<PayloadIndexReloadDiff<S>> {
         let payload_index_path = get_payload_index_path(&self.segment_path);
         let payload_config_path = PayloadConfig::get_config_path(&payload_index_path);
@@ -237,7 +313,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             })?;
         self.payload_index
             .borrow()
-            .config_reload_diff(fs, new_payload_config)
+            .config_reload_diff(fs, new_payload_config, change)
     }
 
     /// Install a [`SegmentConfigReloadDiff`] produced by
@@ -247,24 +323,21 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
     /// computing the diff. Removals run before insertions so a reloaded vector
     /// (present in both lists) ends up with its fresh component.
     ///
-    /// Returns the vectors and field indexes it swapped out instead of dropping
-    /// them: freeing them can be slow (large in-RAM indexes, unmapping files,
-    /// removing disk-cache mirror files), so the caller should drop them after
-    /// releasing its exclusive lock.
-    #[must_use = "drop the swapped-out components after releasing the exclusive lock"]
+    /// Returns the components it swapped out instead of dropping them.
     pub fn apply_config_reload(
         &mut self,
         diff: SegmentConfigReloadDiff<S>,
-    ) -> (Vec<ReadOnlyVectorData<S>>, Vec<ReadOnlyFieldIndex<S>>) {
+    ) -> RetiredComponents<S> {
         let Self {
             uuid: _,
             segment_path: _,
             id_tracker: _,
             vector_data,
             payload_index,
-            payload_storage: _,
+            payload_storage,
             pending_reload: _,
             reload_fs: _,
+            load_profile,
             segment_type,
             segment_config,
         } = self;
@@ -274,6 +347,8 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             added_vectors,
             removed_vectors,
             payload,
+            payload_storage: new_payload_storage,
+            load_profile: new_load_profile,
         } = diff;
 
         // Keep the payload index's `has_vector` map and field indexes in sync
@@ -304,7 +379,16 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             SegmentType::Plain
         };
         *segment_config = new_config;
+        *load_profile = new_load_profile;
 
-        (retired_vectors, retired_field_indexes)
+        // The payload index reads the storage through the same cell, so it is replaced in place.
+        let retired_payload_storage = new_payload_storage
+            .map(|new| std::mem::replace(&mut *payload_storage.borrow_mut(), new));
+
+        RetiredComponents {
+            vectors: retired_vectors,
+            field_indexes: retired_field_indexes,
+            payload_storage: retired_payload_storage,
+        }
     }
 }

@@ -233,6 +233,38 @@ impl LoadProfile {
     }
 }
 
+/// The move of a read-only segment from the profile its components are placed by (`held`) to
+/// another one (`target`), as a config reload applies it. `None` places every component as the
+/// persisted config says. A component whose placement differs is reloaded under `target`.
+#[derive(Debug, Clone, Copy)]
+pub struct ProfileChange<'a> {
+    pub held: Option<&'a LoadProfile>,
+    pub target: Option<&'a LoadProfile>,
+}
+
+impl ProfileChange<'_> {
+    pub fn places_payload_storage_differently(&self) -> bool {
+        self.differs(LoadProfile::payload_storage_placement)
+    }
+
+    /// Whether any of the storage, index and quantized vectors of `vector_name` is placed
+    /// differently: they are reloaded together.
+    pub fn places_vector_differently(&self, vector_name: &VectorName) -> bool {
+        self.differs(|profile| profile.vector_storage_placement(vector_name))
+            || self.differs(|profile| profile.quantized_vectors_placement(vector_name))
+            || self.differs(|profile| profile.vector_index_placement(vector_name))
+    }
+
+    pub fn places_payload_index_differently(&self, field: &JsonPath) -> bool {
+        self.differs(|profile| profile.payload_index_placement(field))
+    }
+
+    fn differs(&self, placement: impl Fn(&LoadProfile) -> Option<Populate>) -> bool {
+        let Self { held, target } = *self;
+        held.and_then(&placement) != target.and_then(&placement)
+    }
+}
+
 /// Collect the full payload keys of every field the filter's conditions read, recursing
 /// into boolean sub-filters and nested-object conditions (whose inner keys resolve against
 /// the nested array prefix, mirroring how the payload index is selected at query time).

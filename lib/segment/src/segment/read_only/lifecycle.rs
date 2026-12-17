@@ -90,7 +90,7 @@ pub async fn build_cached_fs_async<Fs: UniversalReadFsAsync>(
 }
 
 /// How the payload storage of a segment with `config` is brought into memory.
-fn payload_populate(config: &SegmentConfig) -> Populate {
+pub(super) fn payload_populate(config: &SegmentConfig) -> Populate {
     match config.payload_storage_type {
         PayloadStorageType::InRamMmap => Populate::PreferBackground,
         PayloadStorageType::Mmap => Populate::No,
@@ -516,6 +516,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             payload_storage,
             pending_reload: AtomicRefCell::new(Default::default()),
             reload_fs: AtomicRefCell::new(fs),
+            load_profile: load_profile.cloned(),
             segment_type,
             segment_config: config,
         })
