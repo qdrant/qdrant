@@ -141,7 +141,9 @@ where
 /// point-delta `live_preload` / `live_reload`. DropIndex wipes field-index
 /// files while the segment stays listed; without dropping those indexes from
 /// memory first, point-delta reload keeps looking for the wiped files and
-/// fails with a permanent [`OperationError::FileNotFound`].
+/// fails with a permanent [`OperationError::FileNotFound`]. It also reloads the
+/// components `load_profile` places differently than the segment holds them,
+/// so a raised profile reaches open segments.
 ///
 /// Point-delta reload is then two phases — stage every fetch under shared
 /// access (`live_preload`), then apply under exclusive access (`live_reload`)
@@ -161,7 +163,7 @@ where
 /// consistent, and the rest replay their delta on the next reload.
 //
 // Preloads hold segment read locks across IO; the only writer is the apply below, serialized by
-// the shard's `live_reload_lock`, so no writer queues behind them to stall reads.
+// the shard's `load_profile` lock, so no writer queues behind them to stall reads.
 #[expect(clippy::await_holding_lock)]
 pub(crate) fn reload_segments_parallel<S>(
     pool: &ThreadPool,
@@ -185,7 +187,7 @@ where
             .map(|(uuid, segment)| {
                 check_process_stopped(is_stopped)?;
                 let _scope = handoff.enter_guard();
-                Ok((*uuid, segment.read().config_reload_diff(fs)))
+                Ok((*uuid, segment.read().config_reload_diff(fs, load_profile)))
             })
             .collect::<OperationResult<Vec<_>>>()
     })?;

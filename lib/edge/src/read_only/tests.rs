@@ -22,10 +22,10 @@ use crate::PointOperations::{DeletePoints, UpsertPoints};
 use crate::edge_shard::scan_segment_dirs;
 use crate::{
     CountRequest, Distance, EdgeConfig, EdgeScope, EdgeShard, EdgeShardRead, EdgeVectorParams,
-    ListedSegment, LocalSegmentEnumerator, ManifestSegmentEnumerator, OperationResult,
-    PointStructPersisted, ReadOnlyEdgeShard, ReadOnlyOpenOptions, RetrieveRequestBuilder,
-    ScrollRequestBuilder, SegmentEnumerator, VectorInternal, VectorStructInternal,
-    VectorStructPersisted, WithPayloadInterface, WithVector,
+    ListedSegment, LiveReloadOutcome, LoadProfile, LocalSegmentEnumerator,
+    ManifestSegmentEnumerator, OperationResult, PointStructPersisted, ReadOnlyEdgeShard,
+    ReadOnlyOpenOptions, RetrieveRequestBuilder, ScrollRequestBuilder, SegmentEnumerator,
+    VectorInternal, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
 };
 
 pub(crate) const VECTOR_NAME: &str = "edge-ro-test-vector";
@@ -228,6 +228,54 @@ fn follower_with_load_profile_serves_reads() {
     leader.flush().unwrap();
     follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), 150);
+}
+
+/// Upgrading the profile of a follower raises the profile its live_reloads apply, keeps serving
+/// every read, and leaves later upgrades it already covers a plain live_reload.
+#[test]
+fn follower_upgrades_its_load_profile() {
+    let dir = tempfile::Builder::new()
+        .prefix("edge-ro-upgrade-profile")
+        .tempdir()
+        .unwrap();
+
+    let leader = EdgeShard::new(dir.path(), test_config()).unwrap();
+    upsert(&leader, 1..=100);
+    leader.flush().unwrap();
+
+    let scroll = LoadProfile::for_scroll(None, None);
+    let follower = ReadOnlyEdgeShard::<MmapFile>::open_with_enumerator(
+        MmapFs,
+        dir.path(),
+        LocalSegmentEnumerator::new(dir.path()),
+        ReadOnlyOpenOptions {
+            config: None,
+            load_profile: Some(scroll.clone()),
+            pools: Default::default(),
+            waterline: None,
+        },
+        &EdgeScope::new(),
+    )
+    .unwrap();
+
+    let search = LoadProfile::for_search(VECTOR_NAME, None);
+    let mut upgraded = scroll;
+    upgraded.merge(search.clone());
+
+    assert_eq!(
+        follower.upgrade_load_profile(search.clone()).unwrap(),
+        LiveReloadOutcome::Complete,
+    );
+    assert_eq!(follower.load_profile.lock().as_ref(), Some(&upgraded));
+    assert_eq!(exact_count(&follower), 100);
+    assert_follower_vectors(&follower, &[1, 50, 100]);
+
+    upsert(&leader, 101..=150);
+    leader.flush().unwrap();
+    follower.upgrade_load_profile(search).unwrap();
+    assert_eq!(follower.load_profile.lock().as_ref(), Some(&upgraded));
+    assert_eq!(exact_count(&follower), 150);
+    assert_follower_vectors(&follower, &[1, 125, 150]);
 }
 
 #[test]
