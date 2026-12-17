@@ -718,7 +718,7 @@ impl ShardReplicaSet {
                     .await
                 {
                     Ok(est) => ratelimiter_cost = 1.max(est.exp),
-                    Err(err) => log::error!("Estimating cardinality: {err:?}"),
+                    Err(err) => log::error!("Estimating cardinality: {err}"),
                 }
 
                 ratelimiter_cost

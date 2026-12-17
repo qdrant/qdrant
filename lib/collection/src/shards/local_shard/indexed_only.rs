@@ -50,7 +50,7 @@ pub fn get_index_only_excluded_vectors(
                         segment_guard.available_vectors_size_in_bytes(&vector_name);
 
                     if let Err(err) = vector_storage_size {
-                        log::error!("Failed to get vector size from segment: {err:?}");
+                        log::error!("Failed to get vector size from segment: {err}");
                         return Some((vector_name, None, points));
                     }
 

@@ -273,7 +273,7 @@ async fn get_cluster_telemetry(
                     telemetries.push(telemetry);
                 }
                 Err((peer_id, err)) => {
-                    log::error!("Internal telemetry service failed for peer {peer_id}: {err:#?}");
+                    log::error!("Internal telemetry service failed for peer {peer_id}: {err}");
                     missing_peers.push(peer_id);
                 }
             };
