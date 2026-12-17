@@ -10,9 +10,9 @@
 //! it starts a resharding) cleans a marked shard too.
 //!
 //! A write routed with the hash ring of the aborted scale-down can still reach a receiver after
-//! its cleanup: from a peer that applies the abort later, or from a request in flight. A local
-//! write that inserts points outside the shard's hash ring marks the shard again, see
-//! [`StrayPointCheck`].
+//! its cleanup: from a peer that applies the abort later, or from a request in flight. Points that
+//! a local write inserts outside the shard's hash ring are deleted right after it, or the shard is
+//! marked again if it can't be cleaned now, see [`StrayPointCheck`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,12 +22,12 @@ use segment::types::PointIdType;
 use tokio::runtime::Handle;
 
 use super::Collection;
-use super::clean::ShardCleanTasks;
+use super::clean::{ShardCleanTasks, delete_local_points};
 use crate::hash_ring::HashRingRouter;
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::point_ops::PointOperations;
 use crate::shards::shard::ShardId;
-use crate::shards::shard_holder::WeakShardHolder;
+use crate::shards::shard_holder::{ShardHolder, WeakShardHolder};
 
 /// Runs marker cleanup passes, at most one at a time per collection
 #[derive(Default)]
@@ -194,25 +194,61 @@ impl Collection {
         }
     }
 
-    /// Check to run once `operation` was applied to shard `shard_id`, `None` if it inserts no
-    /// points
+    /// Check to run once `operation` was applied to shard `shard_id`, `None` if none is needed
+    ///
+    /// Call it under the shard holder lock taken for the write, so a write that leaves no point
+    /// outside the hash ring doesn't take the lock again.
     pub(super) fn stray_point_check(
         &self,
+        shard_holder: &ShardHolder,
         shard_id: ShardId,
         operation: &CollectionUpdateOperations,
+        routed_by: RoutedBy,
     ) -> Option<StrayPointCheck> {
+        let point_ids = inserted_point_ids(operation)?;
+        let point_ids = match (shard_holder.hash_ring_router(shard_id)?, routed_by) {
+            // A resharding that ends before the write is applied can leave points outside the ring
+            (HashRingRouter::Resharding { .. }, RoutedBy::ThisPeer | RoutedBy::OtherPeer) => {
+                point_ids
+            }
+            // Routed with this ring, every point is in the shard
+            (HashRingRouter::Single(_), RoutedBy::ThisPeer) => return None,
+            // The ring only leaves single mode for a resharding, which routes every point of the
+            // shard to it still
+            (ring @ HashRingRouter::Single(_), RoutedBy::OtherPeer) => {
+                let stray = point_ids
+                    .into_iter()
+                    .filter(|point_id| !ring.is_in_shard(point_id, shard_id))
+                    .collect::<Vec<_>>();
+                if stray.is_empty() {
+                    return None;
+                }
+                stray
+            }
+        };
+
         Some(StrayPointCheck {
             trigger: self.marker_cleanup_trigger(),
             shard_id,
-            point_ids: inserted_point_ids(operation)?,
+            point_ids,
         })
     }
 }
 
-/// Marks a local shard for cleanup if a write inserted points that its hash ring routes elsewhere
+/// Who routed a write to a shard
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RoutedBy {
+    /// This peer, with the hash ring of its shard holder
+    ThisPeer,
+    /// Another peer, which may still use an older hash ring
+    OtherPeer,
+}
+
+/// Deletes points that a write inserted outside the hash ring of a local shard
 ///
-/// Run it after the write was applied: the cleanup it triggers drains the update queue first, so
-/// it sees these points.
+/// Run it after the write was queued, so the delete is applied after it. If the shard can't be
+/// cleaned now, it marks the shard instead: the cleanup it triggers drains the update queue first,
+/// so it sees these points.
 pub(super) struct StrayPointCheck {
     trigger: MarkerCleanupTrigger,
     shard_id: ShardId,
@@ -232,6 +268,7 @@ impl StrayPointCheck {
         };
 
         {
+            // Held until the delete is in the WAL, so the ring can't change in between
             let shard_holder = shard_holder.read().await;
 
             // During a resharding points are in both rings, its end cleans the shards
@@ -239,10 +276,11 @@ impl StrayPointCheck {
                 Some(ring @ HashRingRouter::Single(_)) => ring,
                 Some(HashRingRouter::Resharding { .. }) | None => return,
             };
-            let Some(stray) = point_ids
-                .iter()
-                .find(|&&point_id| !ring.is_in_shard(&point_id, shard_id))
-            else {
+            let stray = point_ids
+                .into_iter()
+                .filter(|point_id| !ring.is_in_shard(point_id, shard_id))
+                .collect::<Vec<_>>();
+            let Some(&first_stray) = stray.first() else {
                 return;
             };
 
@@ -253,9 +291,29 @@ impl StrayPointCheck {
                 return;
             }
 
+            // Delete them now if a cleanup could, instead of marking and scanning the whole shard
+            if trigger.cleanup.is_enabled() && !shard_holder.marker_clean_blocked(shard_id).await {
+                match delete_local_points(replica_set, stray).await {
+                    Ok(true) => {
+                        log::debug!(
+                            "Deleted points written to shard {shard_id} of collection {} outside \
+                             its hash ring",
+                            trigger.collection_id,
+                        );
+                        return;
+                    }
+                    // The replica rejects updates, mark it instead
+                    Ok(false) => {}
+                    Err(err) => log::warn!(
+                        "Failed to delete points written to shard {shard_id} outside its hash \
+                         ring, marking it for cleanup: {err}",
+                    ),
+                }
+            }
+
             log::warn!(
-                "Point {stray} was written to shard {shard_id} of collection {}, outside its hash \
-                 ring, marking the shard for cleanup",
+                "Point {first_stray} was written to shard {shard_id} of collection {}, outside its \
+                 hash ring, marking the shard for cleanup",
                 trigger.collection_id,
             );
             if let Err(err) = shard_holder.cleanup_markers.mark(replica_set) {

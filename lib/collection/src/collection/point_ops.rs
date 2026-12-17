@@ -14,6 +14,7 @@ use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
 
 use super::Collection;
+use super::scale_down_cleaner::RoutedBy;
 use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::routing::RoutingToken;
@@ -132,15 +133,17 @@ impl Collection {
         check_quota(&operation.operation)?;
 
         let shards_holder = self.shards_holder.clone();
-        let shard = self
-            .shards_holder
-            .clone()
-            .read_owned()
-            .await
-            .get_shard(shard_selection)
-            .cloned();
-
-        let stray_point_check = self.stray_point_check(shard_selection, &operation.operation);
+        let (shard, stray_point_check) = {
+            let shard_holder = self.shards_holder.read().await;
+            let shard = shard_holder.get_shard(shard_selection).cloned();
+            let stray_point_check = self.stray_point_check(
+                &shard_holder,
+                shard_selection,
+                &operation.operation,
+                RoutedBy::OtherPeer,
+            );
+            (shard, stray_point_check)
+        };
 
         let result = self.update_runtime.spawn(async move {
             let Some(shard) = shard else {
@@ -212,7 +215,12 @@ impl Collection {
             let operations = shard_holder.split_by_shard(operation, &shard_keys_selection)?;
 
             for (shard, operation) in operations {
-                let stray_point_check = self.stray_point_check(shard.shard_id, &operation);
+                let stray_point_check = self.stray_point_check(
+                    &shard_holder,
+                    shard.shard_id,
+                    &operation,
+                    RoutedBy::ThisPeer,
+                );
                 let operation = shard_holder.split_by_mode(shard.shard_id, operation);
 
                 let shard = shard.clone();

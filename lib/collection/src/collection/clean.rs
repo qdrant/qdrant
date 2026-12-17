@@ -579,21 +579,7 @@ async fn clean_task(
             .collect();
 
         // Delete points from local shard, only wait for the WAL while holding the lock
-        let delete_operation = OperationWithClockTag::from(
-            CollectionUpdateOperations::PointOperation(PointOperations::DeletePoints { ids }),
-        );
-        let applied = match shard
-            .update_local(delete_operation, WaitUntil::Wal, None, false)
-            .unmeasured(reason("Internal operation"))
-            .await
-        {
-            Ok(result) => result.is_some(),
-            Err(err) => {
-                return Err(CollectionError::service_error(format!(
-                    "Failed to delete points from shard: {err}",
-                )));
-            }
-        };
+        let applied = delete_local_points(shard, ids).await?;
         // A replica in a state that rejects updates skips the delete, keep the marker
         if mode.is_marker() && !applied {
             return Ok(CleanEnd::Stopped);
@@ -629,6 +615,29 @@ async fn clean_task(
     }
 
     Ok(CleanEnd::Done)
+}
+
+/// Delete points from the local replica of `shard`, only wait for the WAL
+///
+/// Returns `false` if the replica is in a state that rejects updates and skipped the delete.
+pub(super) async fn delete_local_points(
+    shard: &ShardReplicaSet,
+    ids: Vec<ExtendedPointId>,
+) -> CollectionResult<bool> {
+    let delete_operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
+        PointOperations::DeletePoints { ids },
+    ));
+    // Internal operation, users are not billed for it
+    match shard
+        .update_local(delete_operation, WaitUntil::Wal, None, false)
+        .unmeasured(reason("Internal operation"))
+        .await
+    {
+        Ok(result) => Ok(result.is_some()),
+        Err(err) => Err(CollectionError::service_error(format!(
+            "Failed to delete points from shard: {err}",
+        ))),
+    }
 }
 
 impl Collection {
