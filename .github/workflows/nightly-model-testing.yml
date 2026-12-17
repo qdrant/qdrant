@@ -104,6 +104,8 @@ jobs:
           name: model_testing
           path: target/perf/model_testing
           if-no-files-found: error
+          # "Re-run all jobs" re-uploads under the same name in the same run.
+          overwrite: true
           retention-days: 1
 
   # Same seed and op budget, so non-edge vs edge isolates follower/append-only divergences.
