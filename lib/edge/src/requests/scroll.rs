@@ -8,7 +8,7 @@ use shard::scroll::ScrollRequestInternal;
 pub struct ScrollRequest {
     /// Start ID to read points from.
     pub offset: Option<PointIdType>,
-    /// Page size. Default: 10.
+    /// Page size must be at least 1. Defaults to 10.
     pub limit: Option<usize>,
     /// Look only for points which satisfy these conditions. If not provided — all points.
     pub filter: Option<Filter>,
