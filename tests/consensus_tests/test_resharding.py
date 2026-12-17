@@ -16,7 +16,7 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
     """
 
     # Bootstrap resharding cluster
-    peer_uris, _ = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
+    peer_uris, peer_ids = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
 
     # Check that we can't (re)apply unexpected resharding state transitions
     try_requests(peer_uris[0], 400, [
