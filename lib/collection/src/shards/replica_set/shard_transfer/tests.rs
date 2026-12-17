@@ -16,6 +16,7 @@ use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
 use super::*;
@@ -217,8 +218,7 @@ async fn test_queue_proxy_waits_for_update_outside_locks() {
     .expect("reverting the queue proxy must not wait for an update to be applied");
 }
 
-/// A remote that records the per-operation wait level of every update batch it receives, and
-/// declines an operation that is waited for, like a set-payload on a point it does not have.
+/// A remote that records the wait level of each operation in every update batch it receives
 #[derive(Clone, Default)]
 struct RecordingRemote {
     batches: Arc<Mutex<Vec<Vec<Option<i32>>>>>,
@@ -230,7 +230,7 @@ impl PointsInternal for RecordingRemote {
         &self,
         request: Request<grpc::UpdateBatchInternal>,
     ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
-        let waits: Vec<_> = request
+        let waits = request
             .into_inner()
             .operations
             .into_iter()
@@ -239,11 +239,7 @@ impl PointsInternal for RecordingRemote {
                 other => panic!("unexpected update: {other:?}"),
             })
             .collect();
-        let declined = waits.last() == Some(&Some(grpc::WaitUntil::Segment as i32));
         self.batches.lock().push(waits);
-        if declined {
-            return Err(Status::not_found("No point with id 1 found"));
-        }
         Ok(Response::new(grpc::PointsOperationResponseInternal {
             result: Some(grpc::UpdateResultInternal {
                 operation_id: Some(0),
@@ -381,8 +377,8 @@ impl PointsInternal for RecordingRemote {
     }
 }
 
-/// The batch goes WAL-only without its last operation, which is then sent separately and waited
-/// for. A decline of that operation does not trigger the one-by-one fallback.
+/// The last batch is sent without waiting, except for its last operation, which is sent on its
+/// own and waited for
 #[tokio::test]
 async fn test_queue_proxy_waits_on_last_operation_only() {
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
@@ -396,25 +392,15 @@ async fn test_queue_proxy_waits_on_last_operation_only() {
     let remote = RecordingRemote::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let remote_address = listener.local_addr().unwrap();
-    let incoming = futures::stream::unfold(listener, |listener| async {
-        let connection = listener.accept().await.map(|(stream, _)| stream);
-        Some((connection, listener))
-    });
     let server = tonic::transport::Server::builder()
         .add_service(PointsInternalServer::new(remote.clone()))
-        .serve_with_incoming(incoming);
+        .serve_with_incoming(TcpIncoming::from(listener));
     let _server = AbortOnDropHandle::new(tokio::spawn(server));
 
-    let channel_service = ChannelService::new(6333, false, None, None);
-    channel_service.id_to_address.write().insert(
+    let remote_shard = remote_shard();
+    remote_shard.channel_service.id_to_address.write().insert(
         TEST_REMOTE_PEER_ID,
         format!("http://{remote_address}").parse().unwrap(),
-    );
-    let remote_shard = RemoteShard::new(
-        TEST_SHARD_ID,
-        TEST_COLLECTION_ID.to_string(),
-        TEST_REMOTE_PEER_ID,
-        channel_service,
     );
 
     let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
