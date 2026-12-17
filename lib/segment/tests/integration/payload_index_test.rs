@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use atomic_refcell::AtomicRefCell;
 use common::ambient;
 use common::condition_checker::ConditionChecker;
@@ -45,7 +45,7 @@ use segment::json_path::JsonPath;
 use segment::payload_json;
 use segment::payload_storage::PayloadStorage;
 use segment::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
-use segment::segment::Segment;
+use segment::segment::{Segment, StreamRead};
 use segment::segment_constructor::build_segment;
 use segment::segment_constructor::segment_builder::SegmentBuilder;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
@@ -606,6 +606,19 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
         ids
     };
     ensure!(matched_ids(&test_segments.mmap_segment) == matched_ids(&test_segments.plain_segment));
+
+    // A random sample checks the cold geo index in batches
+    let matched = matched_ids(&test_segments.plain_segment);
+    let read = test_segments.mmap_segment.with_view(|view| {
+        view.filtered_read_by_random_stream_with_fallback(10, &query_filter, 10, None, &is_stopped)
+    })?;
+    let StreamRead::Complete(mut sample) = read else {
+        bail!("abandoned without a fallback");
+    };
+    sample.sort_unstable();
+    ensure!(sample.len() == matched.len().min(10));
+    ensure!(sample.iter().all(|id| matched.binary_search(id).is_ok()));
+    ensure!(sample.iter().tuple_windows().all(|(a, b)| a != b));
 
     Ok(())
 }

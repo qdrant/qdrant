@@ -12,6 +12,7 @@ use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::stream_fallback::collect_filtered_stream;
+use crate::segment::read_view::stream_matches::{StreamLimit, StreamMatches};
 use crate::segment::read_view::{FilteredReadPlan, SegmentReadView, StreamFallback, StreamRead};
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{Filter, PointIdType};
@@ -78,6 +79,7 @@ where
         &self,
         limit: usize,
         condition: &Filter,
+        expected_checks: usize,
         fallback: Option<&StreamFallback>,
         is_stopped: &AtomicBool,
     ) -> OperationResult<StreamRead> {
@@ -87,12 +89,32 @@ where
             .point_mappings()
             .iter_random_visible()
             .stop_if(is_stopped);
-        collect_filtered_stream(
+        if !filter_context.reads_cold_index() {
+            return collect_filtered_stream(
+                points,
+                Some(limit),
+                |internal_id| filter_context.check(internal_id),
+                fallback,
+            );
+        }
+        let mut matches = StreamMatches::new(
+            &filter_context,
             points,
-            Some(limit),
-            |internal_id| filter_context.check(internal_id),
-            fallback,
-        )
+            Some(StreamLimit {
+                limit,
+                expected_checks,
+            }),
+            fallback.copied(),
+        );
+        let found = matches
+            .by_ref()
+            .map_ok(|(external_id, _)| external_id)
+            .take(limit)
+            .collect::<OperationResult<_>>()?;
+        Ok(match matches.abandoned() {
+            Some(checks) => StreamRead::Abandoned { checks },
+            None => StreamRead::Complete(found),
+        })
     }
 
     pub fn read_random_filtered(
@@ -107,10 +129,14 @@ where
         let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
         match self.plan_filtered_read(condition, &cardinality_estimation, Some(limit)) {
             FilteredReadPlan::Index => {}
-            FilteredReadPlan::Stream { fallback } => {
+            FilteredReadPlan::Stream {
+                expected_checks,
+                fallback,
+            } => {
                 match self.filtered_read_by_random_stream_with_fallback(
                     limit,
                     condition,
+                    expected_checks,
                     fallback.as_ref(),
                     is_stopped,
                 )? {

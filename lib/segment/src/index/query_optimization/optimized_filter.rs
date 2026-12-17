@@ -11,7 +11,7 @@ use crate::index::field_index::CardinalityEstimation;
 
 /// Ids checked per [`ConditionChecker::check_batched`] call when collecting matches.
 /// Large enough for on-disk indexes to overlap the reads of one batch.
-const CHECK_BATCH_SIZE: usize = 1024;
+pub(crate) const CHECK_BATCH_SIZE: usize = 1024;
 
 pub struct OptimizedFilter<'a> {
     /// At least one of those conditions should match, if not empty.

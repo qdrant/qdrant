@@ -297,6 +297,7 @@ fn overestimated_stream_falls_back_to_index() {
             let estimation = view.payload_index.estimate_cardinality(&filter).unwrap();
             let FilteredReadPlan::Stream {
                 fallback: Some(fallback),
+                ..
             } = view.plan_filtered_read(&filter, &estimation, Some(limit))
             else {
                 panic!("{shop}: the planner streams: {estimation:?}");
