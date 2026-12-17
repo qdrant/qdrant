@@ -10,7 +10,9 @@ use segment::segment::snapshot::SEGMENT_MANIFEST_FILE_NAME;
 use segment::types::SeqNumberType;
 
 use crate::files::segments_path;
-use crate::generations::ShardGenerations;
+use crate::generations::{ShardGenerations, ShardHistory};
+
+mod sync;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +44,11 @@ impl SnapshotManifest {
 
     pub fn generations(&self) -> &ShardGenerations {
         &self.generations
+    }
+
+    /// Generations of the manifest, judged against [`max_version`] of its segments.
+    pub fn history(&self) -> ShardHistory {
+        ShardHistory::new(max_version(&self.segments), &self.generations)
     }
 
     /// Segments of the manifest, without generations.

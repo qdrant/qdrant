@@ -6,7 +6,7 @@ use segment::common::operation_time_statistics::OperationDurationStatistics;
 use segment::telemetry::SegmentTelemetry;
 use segment::types::ShardKey;
 use serde::Serialize;
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::ShardHistory;
 
 use crate::collection_manager::optimizers::TrackerTelemetry;
 use crate::operations::types::{OptimizersStatus, ShardStatus, ShardUpdateQueueInfo};
@@ -81,7 +81,7 @@ pub struct LocalShardTelemetry {
     /// partial snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(false)]
-    pub generations: Option<ShardGenerationsInfo>,
+    pub history: Option<ShardHistory>,
 }
 
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize, Default)]

@@ -40,7 +40,7 @@ use semver::Version;
 use serde::{self, Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value};
 pub use shard::count::CountRequestInternal;
-use shard::generations::ShardGenerationsInfo;
+use shard::generations::ShardHistory;
 use shard::payload_index_schema::PayloadIndexSchema;
 pub use shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 pub use shard::scroll::ScrollRequestInternal;
@@ -437,7 +437,7 @@ pub struct LocalShardInfo {
     /// generation have the same data up to where it ends on either of them, so they can be
     /// synced with partial snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub generations: Option<ShardGenerationsInfo>,
+    pub history: Option<ShardHistory>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

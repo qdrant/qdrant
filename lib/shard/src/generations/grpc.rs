@@ -1,18 +1,18 @@
-//! gRPC conversions of [`ShardGenerationsInfo`].
+//! gRPC conversions of [`ShardHistory`].
 
 use std::str::FromStr as _;
 
 use api::grpc::qdrant as grpc;
 use uuid::Uuid;
 
-use super::{Generation, ShardGenerations, ShardGenerationsInfo};
+use super::{Generation, ShardGenerations, ShardHistory};
 
-impl From<ShardGenerationsInfo> for grpc::ShardGenerationsInfo {
-    fn from(info: ShardGenerationsInfo) -> Self {
-        let ShardGenerationsInfo {
+impl From<ShardHistory> for grpc::ShardHistory {
+    fn from(history: ShardHistory) -> Self {
+        let ShardHistory {
             version,
             generations,
-        } = info;
+        } = history;
 
         Self {
             version,
@@ -29,14 +29,14 @@ impl From<ShardGenerationsInfo> for grpc::ShardGenerationsInfo {
 }
 
 /// Checks that the generations, from a peer, are ones a shard could have.
-impl TryFrom<grpc::ShardGenerationsInfo> for ShardGenerationsInfo {
+impl TryFrom<grpc::ShardHistory> for ShardHistory {
     type Error = tonic::Status;
 
-    fn try_from(info: grpc::ShardGenerationsInfo) -> Result<Self, Self::Error> {
-        let grpc::ShardGenerationsInfo {
+    fn try_from(history: grpc::ShardHistory) -> Result<Self, Self::Error> {
+        let grpc::ShardHistory {
             version,
             generations,
-        } = info;
+        } = history;
 
         let generations = generations
             .into_iter()
