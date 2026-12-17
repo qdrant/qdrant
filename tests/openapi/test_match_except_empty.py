@@ -154,6 +154,23 @@ def test_match_except_uuids_no_index():
 
 
 # ---------------------------------------------------------------------------
+# 2b. Cross-type except list — no index (baseline for section 6).
+#     `except` only matches values of the list's type, so no point matches.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("key, except_values", [
+    ("n", ["foo", "bar"]),
+    ("tag", [999, 888]),
+    ("uid", [999, 888]),
+])
+def test_match_except_cross_type_no_index(key, except_values):
+    ids = _scroll_ids(COLLECTION_NAME, {
+        "must": [{"key": key, "match": {"except": except_values}}]
+    })
+    assert ids == []
+
+
+# ---------------------------------------------------------------------------
 # 3. Create indexes for all three field types.
 #    Tests below run after index creation and verify indexed path matches
 #    the non-indexed semantics.
@@ -237,38 +254,39 @@ def test_match_except_uuids_with_index():
 
 # ---------------------------------------------------------------------------
 # 6. Cross-type except: string values on integer index, integer values on
-#    keyword/UUID index. These are type mismatches, so no value in the index
-#    actually matches the exclusion list — meaning nothing is excluded and
-#    all points should be returned (same as except: []).
+#    keyword/UUID index. `except` only matches values of the list's type
+#    (an integer index holds no strings, a keyword index no integers), so
+#    no point matches. Same answer as without an index, see section 2b and
+#    https://github.com/qdrant/qdrant/issues/11750.
 # ---------------------------------------------------------------------------
 
 def test_match_except_strings_on_integer_index():
-    """String except values on an integer-indexed field: type mismatch → match all."""
+    """String except values on an integer-indexed field: type mismatch → match nothing."""
     ids = _scroll_ids(COLLECTION_NAME, {
         "must": [{"key": "n", "match": {"except": ["foo", "bar"]}}]
     })
-    assert ids == [1, 2, 3], (
-        f"cross-type string except on integer index should return all points, got {ids}"
+    assert ids == [], (
+        f"cross-type string except on integer index should return no points, got {ids}"
     )
 
 
 def test_match_except_integers_on_keyword_index():
-    """Integer except values on a keyword-indexed field: type mismatch → match all."""
+    """Integer except values on a keyword-indexed field: type mismatch → match nothing."""
     ids = _scroll_ids(COLLECTION_NAME, {
         "must": [{"key": "tag", "match": {"except": [999, 888]}}]
     })
-    assert ids == [1, 2, 3], (
-        f"cross-type integer except on keyword index should return all points, got {ids}"
+    assert ids == [], (
+        f"cross-type integer except on keyword index should return no points, got {ids}"
     )
 
 
 def test_match_except_integers_on_uuid_index():
-    """Integer except values on a UUID-indexed field: type mismatch → match all."""
+    """Integer except values on a UUID-indexed field: type mismatch → match nothing."""
     ids = _scroll_ids(COLLECTION_NAME, {
         "must": [{"key": "uid", "match": {"except": [999, 888]}}]
     })
-    assert ids == [1, 2, 3], (
-        f"cross-type integer except on UUID index should return all points, got {ids}"
+    assert ids == [], (
+        f"cross-type integer except on UUID index should return no points, got {ids}"
     )
 
 
