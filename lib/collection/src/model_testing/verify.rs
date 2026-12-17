@@ -203,35 +203,6 @@ pub(super) async fn run_summary(collection: &Collection) -> (usize, usize) {
     (segments, optimized)
 }
 
-/// Number of successfully completed optimization runs, summed across every local shard.
-///
-/// This is distinct from [`run_summary`]'s optimized-point count: an optimization may
-/// legitimately complete without producing any points (for example, rebuilding an empty
-/// segment whose storage placement changed), and that still proves the optimizer ran.
-pub(super) async fn completed_optimizations(collection: &Collection) -> usize {
-    let detail = TelemetryDetail {
-        level: DetailsLevel::Level3,
-        histograms: false,
-        per_collection: false,
-    };
-    let telemetry = collection
-        .get_telemetry_data(detail, Duration::from_secs(5))
-        .await
-        .expect("telemetry failed");
-    telemetry
-        .shards
-        .iter()
-        .flatten()
-        .filter_map(|rs| rs.local.as_ref())
-        .map(|local| {
-            local
-                .optimizations
-                .as_ref()
-                .map_or(0, |optimizations| optimizations.optimizations.count)
-        })
-        .sum()
-}
-
 /// Drain every local shard's update worker queue.
 ///
 /// After `Collection::load`, `load_from_wal` queues WAL entries past
@@ -269,40 +240,37 @@ pub(super) async fn wait_for_pending_updates(collection: &Collection) {
     }
 }
 
-pub(super) async fn wait_for_optimizer(collection: &Collection) {
+/// Whether any local shard completed an optimization since it was opened. Counts runs, not just
+/// optimized points: rebuilding a segment that holds only deleted points optimizes zero points.
+pub(super) async fn optimizer_ran(collection: &Collection) -> bool {
     let detail = TelemetryDetail {
         level: DetailsLevel::Level3,
         histograms: false,
         per_collection: false,
     };
+    let telemetry = collection
+        .get_telemetry_data(detail, Duration::from_secs(5))
+        .await
+        .expect("telemetry failed");
+    telemetry
+        .shards
+        .iter()
+        .flatten()
+        .filter_map(|rs| rs.local.as_ref())
+        .any(|local| {
+            local.total_optimized_points > 0
+                || local
+                    .optimizations
+                    .as_ref()
+                    .is_some_and(|o| o.optimizations.count > 0)
+        })
+}
+
+pub(super) async fn wait_for_optimizer(collection: &Collection) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         collection.trigger_optimizers().await;
-        let telemetry = collection
-            .get_telemetry_data(detail, Duration::from_secs(5))
-            .await
-            .expect("telemetry failed");
-        let (optimized, completed_optimizations): (usize, usize) = telemetry
-            .shards
-            .iter()
-            .flatten()
-            .filter_map(|rs| rs.local.as_ref())
-            .fold((0, 0), |(points, runs), local| {
-                let local_runs = local
-                    .optimizations
-                    .as_ref()
-                    .map_or(0, |optimizations| optimizations.optimizations.count);
-                (points + local.total_optimized_points, runs + local_runs)
-            });
-        // An optimization can complete successfully without producing any points: for example,
-        // indexing an empty segment whose storage placement changed. The old check required
-        // `optimized > 0`, so such a run was invisible and the harness timed out even though the
-        // optimizer had done its job. Accept a completed run as proof that the optimizer ran.
-        if optimized > 0 || completed_optimizations > 0 {
-            log::debug!(
-                "optimizer ran: {optimized} points optimized across \
-                 {completed_optimizations} completed optimizations"
-            );
+        if optimizer_ran(collection).await {
             return;
         }
         assert!(
