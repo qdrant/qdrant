@@ -685,29 +685,7 @@ impl ClusterState {
 
         let is_new_resharding = state.resharding.is_none();
 
-        if is_new_resharding && key.direction == ReshardingDirection::Down {
-            let shard_ids = shard_ids_for_key(state, key.shard_key.as_ref());
-
-            if shard_ids.len() <= 1 {
-                return Err(StorageError::bad_request(format!(
-                    "cannot remove shard {} by resharding down, it is the last shard",
-                    key.shard_id,
-                )));
-            }
-
-            if !state.shards.contains_key(&key.shard_id) {
-                return Err(StorageError::bad_request(format!(
-                    "shard holder does not contain shard {} replica set",
-                    key.shard_id,
-                )));
-            }
-        }
-
-        // With auto sharding, finish and abort derive the shard count from the target shard ID,
-        // so it must be the last shard (for scale-down) or the one after it (for scale-up).
-        //
-        // Finishing scale-down drops the target shard,
-        // so with custom sharding it must belong to the given shard key.
+        // A replayed Start was validated when it was first applied
         if is_new_resharding {
             validate_resharding_target(state, sharding_method, key)?;
         }
@@ -2224,40 +2202,36 @@ fn initial_replica_state_for_transfer(
     }
 }
 
-/// Check that resharding targets the shard the API selects.
-///
-/// Scaling up targets the shard after the last one, across all shard keys.
-/// Scaling down targets the last shard with auto sharding,
-/// and a shard of the given shard key with custom sharding.
+/// Check that resharding targets the shard the API selects
 fn validate_resharding_target(
     state: &collection::collection_state::State,
     sharding_method: ShardingMethod,
     key: &ReshardKey,
 ) -> StorageResult<()> {
-    if key.direction == ReshardingDirection::Down && sharding_method == ShardingMethod::Custom {
-        let key_shard_ids = shard_ids_for_key(state, key.shard_key.as_ref());
-
-        if !key_shard_ids.contains(&key.shard_id) {
-            return Err(StorageError::bad_request(format!(
-                "resharding down must target a shard of shard key {:?}, but targets shard {}",
-                key.shard_key, key.shard_id,
-            )));
-        }
-
-        return Ok(());
+    match key.direction {
+        ReshardingDirection::Up => validate_scale_up_target(state, key),
+        ReshardingDirection::Down => validate_scale_down_target(state, sharding_method, key),
     }
+}
 
-    // When scaling up, Start creates the target shard before saving the resharding state.
+/// Check that scale-up targets the shard after the last one, across all shard keys.
+///
+/// With auto sharding, finish and abort derive the shard count from the target shard ID,
+/// so it must be the one after the last shard.
+fn validate_scale_up_target(
+    state: &collection::collection_state::State,
+    key: &ReshardKey,
+) -> StorageResult<()> {
+    // Start creates the target shard before saving the resharding state.
     // If Start is replayed in between (after a crash or a failed write),
     // the target shard already exists, and must not count as the last shard.
     //
     // Start creates the target shard with exactly one replica,
     // in `Resharding` state on the target peer, so we check for that.
-    let target_shard_is_already_created = key.direction == ReshardingDirection::Up
-        && state.shards.get(&key.shard_id).is_some_and(|shard| {
-            shard.replicas.get(&key.peer_id) == Some(&ReplicaState::Resharding)
-                && shard.replicas.len() == 1
-        });
+    let target_shard_is_already_created = state.shards.get(&key.shard_id).is_some_and(|shard| {
+        shard.replicas.get(&key.peer_id) == Some(&ReplicaState::Resharding)
+            && shard.replicas.len() == 1
+    });
 
     // Skip the target shard when calculating the last shard ID, if it's already created
     let last_shard_id = state
@@ -2273,28 +2247,79 @@ fn validate_resharding_target(
         ));
     };
 
-    let expected_shard_id = match key.direction {
-        ReshardingDirection::Up => {
-            // Scale-up must target `last_shard + 1`, and with auto sharding,
-            // Start sets the shard count to `target_shard + 1`,
-            // so `last_shard + 2` must fit into `u32`
-            if last_shard_id > u32::MAX - 2 {
-                return Err(StorageError::bad_request(format!(
-                    "cannot add shard after shard {last_shard_id} by resharding up",
-                )));
-            }
+    // Scale-up must target `last_shard + 1`, and with auto sharding,
+    // Start sets the shard count to `target_shard + 1`,
+    // so `last_shard + 2` must fit into `u32`
+    if last_shard_id > u32::MAX - 2 {
+        return Err(StorageError::bad_request(format!(
+            "cannot add shard after shard {last_shard_id} by resharding up",
+        )));
+    }
 
-            last_shard_id + 1
-        }
-
-        ReshardingDirection::Down => last_shard_id,
-    };
+    let expected_shard_id = last_shard_id + 1;
 
     if key.shard_id != expected_shard_id {
         return Err(StorageError::bad_request(format!(
             "resharding {:?} must target shard {expected_shard_id}, but targets shard {}",
             key.direction, key.shard_id,
         )));
+    }
+
+    Ok(())
+}
+
+/// Check that scale-down targets an existing shard of the given shard key,
+/// and that the key keeps at least one other shard.
+///
+/// With auto sharding, finish and abort derive the shard count from the target shard ID,
+/// so it must be the last shard. Finishing drops the target shard,
+/// so with custom sharding it must belong to the given shard key.
+fn validate_scale_down_target(
+    state: &collection::collection_state::State,
+    sharding_method: ShardingMethod,
+    key: &ReshardKey,
+) -> StorageResult<()> {
+    let key_shard_ids = shard_ids_for_key(state, key.shard_key.as_ref());
+
+    if key_shard_ids.len() <= 1 {
+        return Err(StorageError::bad_request(format!(
+            "cannot remove shard {} by resharding down, it is the last shard",
+            key.shard_id,
+        )));
+    }
+
+    if !state.shards.contains_key(&key.shard_id) {
+        return Err(StorageError::bad_request(format!(
+            "shard holder does not contain shard {} replica set",
+            key.shard_id,
+        )));
+    }
+
+    match sharding_method {
+        ShardingMethod::Auto => {
+            let last_shard_id = state
+                .shards
+                .keys()
+                .copied()
+                .max()
+                .expect("collection has the target shard");
+
+            if key.shard_id != last_shard_id {
+                return Err(StorageError::bad_request(format!(
+                    "resharding {:?} must target shard {last_shard_id}, but targets shard {}",
+                    key.direction, key.shard_id,
+                )));
+            }
+        }
+
+        ShardingMethod::Custom => {
+            if !key_shard_ids.contains(&key.shard_id) {
+                return Err(StorageError::bad_request(format!(
+                    "resharding down must target a shard of shard key {:?}, but targets shard {}",
+                    key.shard_key, key.shard_id,
+                )));
+            }
+        }
     }
 
     Ok(())
