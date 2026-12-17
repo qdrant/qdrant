@@ -688,13 +688,14 @@ mod tests {
 
     use crate::grpc::qdrant::{
         CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DeletePointVectors,
-        DenseVector, DenseVectorCreationConfig, Expression, FeedbackItem, FeedbackStrategy,
-        FieldCondition, Formula, GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon,
-        GeoRadius, MultiDenseVector, NaiveFeedbackStrategy, PayloadIndexParams, Query, QueryPoints,
+        DeletePoints, DenseVector, DenseVectorCreationConfig, Expression, FeedbackItem,
+        FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox, GeoDistance,
+        GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
+        NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, Query, QueryPoints,
         RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector, SumExpression,
         TextIndexParams, UpdateCollection, Vector, VectorInput, VectorsSelector,
-        create_vector_name_request, expression, feedback_strategy, payload_index_params, query,
-        vector, vector_input,
+        create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        points_selector, query, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -1293,5 +1294,27 @@ mod tests {
         };
 
         assert!(feedback_query(vec![invalid]).validate().is_err());
+    }
+
+    #[test]
+    fn test_delete_points_validates_filter() {
+        // An empty `min_should` with `min_count: 0` matches every point, see #11860
+        let delete = |min_count| DeletePoints {
+            collection_name: "test".into(),
+            points: Some(PointsSelector {
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(
+                    Filter {
+                        min_should: Some(MinShould {
+                            conditions: vec![],
+                            min_count,
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+        assert!(delete(0).validate().is_err());
+        assert!(delete(1).validate().is_ok());
     }
 }
