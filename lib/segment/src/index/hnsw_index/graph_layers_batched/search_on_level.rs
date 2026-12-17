@@ -136,7 +136,8 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         let mut links = Vec::with_capacity(2 * limit * links_batch_size);
         let mut points_ids = Vec::with_capacity(limit * links_batch_size);
 
-        let main_only = points_scorer.filters().is_unfiltered();
+        // Without main links (`m` = 0), a graph has only payload links.
+        let main_only = points_scorer.filters().is_unfiltered() && limit != 0;
         let mut round = 0;
         while pop_batch(&mut search_context, &mut batch, links_batch_size) {
             check_process_stopped(is_stopped)?;

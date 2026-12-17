@@ -50,7 +50,8 @@ pub trait GraphLayersBase {
     ) where
         F: FnMut(PointOffsetType),
     {
-        if points_scorer.filters().is_unfiltered() {
+        // Without main links (`m` = 0), a graph has only payload links, so searches follow them.
+        if points_scorer.filters().is_unfiltered() && self.get_m(level) != 0 {
             self.for_each_main_link(point_id, level, f);
         } else {
             self.for_each_link(point_id, level, f);

@@ -11,6 +11,7 @@ use common::flags::feature_flags;
 use common::fs::{atomic_save, atomic_save_bin};
 use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::MmapFs;
+use itertools::Itertools as _;
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rand::distr::Uniform;
 use rand::{Rng, RngExt};
@@ -175,7 +176,9 @@ impl GraphLayersBuilder {
                 while let Some(current_point) = queue.pop() {
                     let links = self.links_layers[current_point as usize][current_layer].read();
 
-                    for link in links.iter() {
+                    // Repeats of the link before pad the main links (see `append_merged_links`):
+                    // they are the same edge, so they get no coin flip of their own.
+                    for link in links.iter().dedup() {
                         spent_budget += 1;
 
                         // Flip a coin to decide if the edge is removed or not
