@@ -259,8 +259,7 @@ where
                     EitherVariant::B(iter.take(first_n))
                 } else {
                     // Some conditions are primary clauses, some are not
-                    // Every candidate of the primary clauses is checked once. The primary
-                    // conditions themselves are not read up front again.
+                    // Every candidate of the primary clauses is checked once.
                     let materialization = MaterializationHint {
                         expected_checks: ExpectedChecks::Batched {
                             count: self.count_primary_candidates(query_cardinality),
