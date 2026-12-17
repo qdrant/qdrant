@@ -63,13 +63,6 @@ pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Versio
 pub(crate) static REGISTER_TRANSFER_LAST_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
 
-/// First version that rejects a resharding transfer of another shard than the resharding one,
-/// and a scale-up finish while the new shard has no active replica. Older peers accept and apply
-/// both, so consensus may only reject them once every peer runs this version. Otherwise upgraded
-/// and old peers would apply the same entry differently.
-pub(crate) static VALIDATE_RESHARDING_SHARD_FROM_VERSION: LazyLock<semver::Version> =
-    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
-
 // *Operation wrapper structure is only required for better OpenAPI generation
 
 /// Create alternative name for a collection.

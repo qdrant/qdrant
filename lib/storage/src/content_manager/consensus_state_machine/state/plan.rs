@@ -822,9 +822,7 @@ impl ClusterState {
         check_resharding_state(resharding, key, ReshardingStage::WriteHashRingCommitted)?;
 
         // The new shard can't be activated anymore once resharding is finished
-        if key.direction == ReshardingDirection::Up
-            && self.all_peers_at_version(&VALIDATE_RESHARDING_SHARD_FROM_VERSION)
-        {
+        if key.direction == ReshardingDirection::Up {
             let has_active_replica = state.shards.get(&key.shard_id).is_some_and(|shard| {
                 shard
                     .replicas
@@ -1147,7 +1145,6 @@ impl ClusterState {
         if let Some(resharding) = &state.resharding
             && transfer.method == Some(ShardTransferMethod::ReshardingStreamRecords)
             && !transfer.is_related_to_resharding(&resharding.key())
-            && self.all_peers_at_version(&VALIDATE_RESHARDING_SHARD_FROM_VERSION)
         {
             let direction = match resharding.direction {
                 ReshardingDirection::Up => "into",
