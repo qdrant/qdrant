@@ -23,7 +23,9 @@
 //! The point ids are listed in the order of their reindexed position, i.e.
 //! the `i`-th id is the point with reindex entry `i`. The serializer orders
 //! points by level (descending), then by id, so within a level the ids grow,
-//! and their deltas are small.
+//! and their deltas are small. The reader requires this order: it keeps only
+//! the sets of points on each level in RAM and derives the reindexed
+//! positions from them (see [`UpperReindex`]).
 //!
 //! Byte-shuffling: the first bytes of all values, then all second bytes, and
 //! so on, so the mostly-zero high bytes compress to almost nothing.
@@ -36,8 +38,13 @@ use common::types::PointOffsetType;
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+pub(super) use self::lookup::UpperReindex;
+use self::lookup::upper_level_lens;
 use super::GraphLinks;
 use crate::common::operation_error::{OperationError, OperationResult};
+
+mod id_set;
+mod lookup;
 
 pub const UPPER_REINDEX_FILE: &str = "links_upper_reindex.bin";
 
@@ -70,77 +77,6 @@ pub enum UpperReindexSource {
 pub enum UpperReindexFile {
     Present,
     Absent,
-}
-
-/// Reindex entries of the points on levels > 0, held in RAM.
-#[derive(Debug)]
-pub(super) struct UpperReindex {
-    /// `(point_id, reindexed)`, sorted by `point_id`.
-    entries: Vec<(PointOffsetType, PointOffsetType)>,
-}
-
-impl UpperReindex {
-    /// Build from the ids of the points on levels > 0, ordered by their
-    /// reindexed position.
-    fn from_back_index(back_index: &[PointOffsetType], point_count: u64) -> Result<Self, String> {
-        let mut entries: Vec<_> = (0..)
-            .zip(back_index)
-            .map(|(reindexed, &point_id)| (point_id, reindexed))
-            .collect();
-        entries.sort_unstable_by_key(|&(point_id, _)| point_id);
-        if let Some(&(point_id, _)) = entries.last()
-            && u64::from(point_id) >= point_count
-        {
-            return Err(format!(
-                "point id {point_id} is out of {point_count} points"
-            ));
-        }
-        if let Some(pair) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(format!("point id {} is listed twice", pair[0].0));
-        }
-        Ok(Self { entries })
-    }
-
-    /// Build from the full reindex table (one entry per point).
-    #[cfg(test)]
-    pub(super) fn from_full_table(
-        reindex: &[PointOffsetType],
-        upper_count: u64,
-    ) -> OperationResult<Self> {
-        let back_index = back_index(reindex, upper_count)?;
-        Self::from_back_index(&back_index, reindex.len() as u64)
-            .map_err(OperationError::inconsistent_storage)
-    }
-
-    /// Decode the [`UPPER_REINDEX_FILE`] sidecar of a links file with the
-    /// given point count and number of points on levels > 0.
-    pub(super) fn from_sidecar(
-        bytes: &[u8],
-        point_count: u64,
-        upper_count: u64,
-    ) -> OperationResult<Self> {
-        let result = decode(bytes, point_count, upper_count).and_then(|back_index| {
-            if back_index.len() as u64 != upper_count {
-                return Err(format!(
-                    "{} points listed, the links file has {upper_count} points on levels > 0",
-                    back_index.len(),
-                ));
-            }
-            Self::from_back_index(&back_index, point_count)
-        });
-        result.map_err(|err| {
-            OperationError::inconsistent_storage(format!("{UPPER_REINDEX_FILE}: {err}"))
-        })
-    }
-
-    /// Reindexed position of `point_id`, or `None` if the point is on level 0
-    /// only.
-    pub(super) fn get(&self, point_id: PointOffsetType) -> Option<PointOffsetType> {
-        self.entries
-            .binary_search_by_key(&point_id, |&(id, _)| id)
-            .ok()
-            .map(|index| self.entries[index].1)
-    }
 }
 
 /// Number of points on levels > 0, given the level offsets of a links file
@@ -270,6 +206,13 @@ pub fn save_upper_reindex(dir: &Path, links: &GraphLinks) -> OperationResult<()>
     let view = links.view();
     let point_count = view.reindex.len() as u64;
     let back_index = back_index(view.reindex, upper_count(&view.level_offsets, point_count)?)?;
+    // The reader relies on the serializer order: fail here rather than write
+    // a sidecar it would reject.
+    upper_level_lens(&view.level_offsets)
+        .and_then(|level_lens| UpperReindex::from_back_index(&back_index, &level_lens, point_count))
+        .map_err(|err| {
+            OperationError::service_error(format!("Can't write {UPPER_REINDEX_FILE}: {err}"))
+        })?;
     let bytes = encode(&back_index, point_count)?;
     atomic_save(&upper_reindex_path(dir), |writer| {
         writer.write_all(&bytes)?;
@@ -278,50 +221,4 @@ pub fn save_upper_reindex(dir: &Path, links: &GraphLinks) -> OperationResult<()>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_roundtrip() {
-        let back_index = [5, 7, 1, 2, 9, 0, u32::MAX - 1, 3];
-        let encoded = encode(&back_index, u64::from(u32::MAX)).unwrap();
-        let max_count = back_index.len() as u64;
-        assert_eq!(
-            decode(&encoded, u64::from(u32::MAX), max_count).unwrap(),
-            back_index,
-        );
-
-        let encoded = encode(&[], 0).unwrap();
-        assert!(decode(&encoded, 0, 0).unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_rejects_corruption() {
-        let encoded = encode(&[1, 2, 3], 10).unwrap();
-        assert!(decode(&encoded[..encoded.len() - 1], 10, 3).is_err());
-        assert!(decode(&encoded[..4], 10, 3).is_err());
-        assert!(decode(&encoded, 11, 3).is_err());
-    }
-
-    #[test]
-    fn test_lookup() {
-        // Points 3 and 1 on levels > 0; 0, 2 and 4 on level 0 only.
-        let reindex = [2, 1, 4, 0, 3];
-        let from_table = UpperReindex::from_full_table(&reindex, 2).unwrap();
-        let encoded = encode(&back_index(&reindex, 2).unwrap(), 5).unwrap();
-        let from_sidecar = UpperReindex::from_sidecar(&encoded, 5, 2).unwrap();
-        for upper in [from_table, from_sidecar] {
-            assert_eq!(upper.get(3), Some(0));
-            assert_eq!(upper.get(1), Some(1));
-            assert_eq!(upper.get(0), None);
-            assert_eq!(upper.get(2), None);
-            assert_eq!(upper.get(4), None);
-            assert_eq!(upper.get(100), None);
-        }
-
-        assert!(UpperReindex::from_sidecar(&encoded, 5, 3).is_err());
-        assert!(UpperReindex::from_full_table(&[0, 0, 1], 2).is_err());
-        assert!(UpperReindex::from_back_index(&[1, 1], 5).is_err());
-        assert!(UpperReindex::from_back_index(&[1, 5], 5).is_err());
-    }
-}
+mod tests;
