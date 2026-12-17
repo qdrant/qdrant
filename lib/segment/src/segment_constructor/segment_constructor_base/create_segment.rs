@@ -26,6 +26,7 @@ use crate::id_tracker::{IdTrackerEnum, IdTrackerFormat, IdTrackerRead};
 use crate::index::VectorIndexEnum;
 use crate::index::sparse_index::sparse_vector_index::SparseVectorIndexOpenArgs;
 use crate::index::struct_payload_index::{IndexLoadMode, StorageType, StructPayloadIndex};
+use crate::segment::file_observations::FileObservations;
 use crate::segment::{Segment, VectorData};
 use crate::types::{
     SegmentConfig, SegmentType, SeqNumberType, SparseVectorDataConfig, VectorDataConfig, VectorName,
@@ -187,6 +188,7 @@ pub(super) fn create_segment(
         segment_config: config.clone(),
         error_status: None,
         pending_changes_logs: Default::default(),
+        file_observations: FileObservations::default(),
     })
 }
 

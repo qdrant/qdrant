@@ -528,6 +528,16 @@ where
     // Flush all pending changes of each segment, now wrapped segments won't change anymore.
     // Segment snapshots rely on this: they don't pack the pending changes logs of unwrapped
     // proxies, whose changes this persists into the wrapped segments.
+    //
+    // Segment manifests rely on this too. Their file observations take a file whose size and
+    // modification time didn't change as unchanged. Storages write through mmap, and Linux
+    // updates the modification time only on the first write to a clean page. Later writes to
+    // a page that is already dirty keep it. Flushing writes back and cleans every page, so the
+    // next write updates the modification time again. Without this flush, a partial snapshot
+    // could skip a file that changed since the reader last received it. For the same reason, only
+    // partial snapshots record file observations, after this flush. Other segment manifests may be
+    // built while pages are dirty, so they only look observations up.
+    // See <https://github.com/qdrant/qdrant/pull/11894>.
     segments_lock.flush_all_up_to(FlushMode::Sync, true, applied_up_to)?;
 
     // Apply provided function

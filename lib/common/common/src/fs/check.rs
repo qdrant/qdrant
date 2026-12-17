@@ -6,6 +6,8 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use fs_err as fs;
 #[cfg(fs_type_check_supported)]
@@ -28,6 +30,11 @@ const MAGIC_FILE_SIZE: usize = 32 * 1024; // 32 Kb
 const MAGIC_BYTES_POSITION: usize = MAGIC_FILE_SIZE / 2; // write in the middle
 
 const MAGIC_FILE_NAME: &str = ".qdrant_fs_check";
+
+const MTIME_CHECK_FILE_NAME: &str = ".qdrant_mtime_check";
+
+/// The result of [`check_mmap_updates_mtime`] on the storage path, if it ran at Qdrant startup.
+pub static MMAP_UPDATES_MTIME_CHECK_RESULT: OnceLock<bool> = OnceLock::new();
 
 #[cfg(fs_type_check_supported)]
 #[derive(Debug, PartialEq)]
@@ -246,6 +253,55 @@ pub fn check_mmap_functionality(path: impl AsRef<Path>) -> io::Result<bool> {
     Ok(result)
 }
 
+/// Check that writes through a memory map update the file's modification time
+///
+/// Segment manifests tell changed files from unchanged ones by their size and modification time.
+/// Storages write through mmap, and some platforms, such as Windows, don't update the
+/// modification time for such writes.
+///
+/// Storages also keep their mappings open and flush them between writes. Some file systems, such
+/// as tmpfs, update the modification time on the first write through a mapping, but not on
+/// writes after a flush. So this writes twice through the same mapping, flushing in between, and
+/// checks both writes.
+///
+/// The file's modification time is set an hour back before each write, so the result doesn't
+/// depend on how coarse the file system's clock is.
+pub fn check_mmap_updates_mtime(path: impl AsRef<Path>) -> io::Result<bool> {
+    let path = path.as_ref();
+    let check_file_path = path.join(MTIME_CHECK_FILE_NAME);
+
+    if check_file_path.exists() {
+        fs::remove_file(&check_file_path)?;
+    }
+
+    fs::create_dir_all(path)?;
+
+    let backdated = SystemTime::now() - Duration::from_secs(60 * 60);
+    let file = create_and_ensure_length(&check_file_path, MAGIC_FILE_SIZE)?;
+    file.file().set_modified(backdated)?;
+    drop(file);
+
+    let mut mmap = open_write_mmap(&check_file_path, AdviceSetting::Global, false)?;
+    let mut updates_mtime = true;
+
+    for _ in 0..2 {
+        mmap[MAGIC_BYTES_POSITION..MAGIC_BYTES_POSITION + MAGIC_QDRANT_BYTES.len()]
+            .copy_from_slice(MAGIC_QDRANT_BYTES);
+        mmap.flush()?;
+
+        let modified = fs::metadata(&check_file_path)?.modified()?;
+        updates_mtime &= modified > backdated;
+
+        let file = fs::OpenOptions::new().write(true).open(&check_file_path)?;
+        file.file().set_modified(backdated)?;
+    }
+
+    drop(mmap);
+    fs::remove_file(&check_file_path)?;
+
+    Ok(updates_mtime)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -259,5 +315,16 @@ mod tests {
         println!("Result: {result:?}");
         let result = check_mmap_functionality(temp_dir.path()).unwrap();
         println!("Result: {result}");
+    }
+
+    /// Linux and macOS update a file's modification time on writes through a memory map
+    #[cfg(unix)]
+    #[test]
+    fn test_mmap_updates_mtime() {
+        // Not in the system temp dir: it may be tmpfs, where writes after a flush keep the
+        // modification time
+        let temp_dir = TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert!(check_mmap_updates_mtime(temp_dir.path()).unwrap());
+        assert!(!temp_dir.path().join(MTIME_CHECK_FILE_NAME).exists());
     }
 }
