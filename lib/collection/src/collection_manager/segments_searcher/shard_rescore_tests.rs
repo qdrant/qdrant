@@ -28,12 +28,12 @@ use segment::vector_storage::quantized::quantized_vectors::{
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
 use shard::search::CoreSearchRequestBatch;
 use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::segment_holder::quantization::ShardQuantization;
 use tempfile::Builder;
 
 use super::SegmentsSearcher;
 use super::search_plan::Sampling;
 use super::segment_search::{SegmentResultKind, search_in_segment};
-use super::shard_quantization::ShardQuantization;
 use crate::collection_manager::fixtures::TEST_TIMEOUT;
 use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;

@@ -7,46 +7,33 @@
 //! approximate the original score. While a quantization config change is being applied,
 //! segments of both configs coexist, and the candidates of one config could push out every
 //! better candidate of the other before rescoring. Such searches rescore in each segment
-//! (see `search_plan`).
+//! (see the collection's `search_plan`).
+//!
+//! The [`SegmentHolder`](super::SegmentHolder) keeps the configs of its segments up to date
+//! ([`QuantizationCache`]), so that a search reads them without locking any segment.
 
-use std::time::Duration;
+use std::sync::Arc;
 
 use ahash::AHashMap;
+use parking_lot::Mutex;
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, ProductQuantization, ProductQuantizationConfig,
     QuantizationConfig, ScalarQuantization, ScalarQuantizationConfig, SegmentConfig,
     TurboQuantQuantizationConfig, TurboQuantization, VectorNameBuf,
 };
-use shard::search::BatchSearchParams;
 
-use crate::collection_manager::holders::segment_holder::LockedSegment;
-use crate::operations::types::{CollectionError, CollectionResult};
+use super::SegmentId;
+use crate::search::BatchSearchParams;
 
-/// Quantization configs that the non-empty segments of a shard search each vector with.
+/// Quantization configs that the segments of a shard search each vector with.
 #[derive(Debug, Default)]
-pub(super) struct ShardQuantization {
+pub struct ShardQuantization {
     /// Distinct configs of each vector, as far as they decide the quantized scores, over the
     /// segments that may rescore a search of the vector
     configs: AHashMap<VectorNameBuf, Vec<QuantizationConfig>>,
 }
 
 impl ShardQuantization {
-    /// Configs of the segments that hold points.
-    pub fn of_segments(segments: &[LockedSegment], timeout: Duration) -> CollectionResult<Self> {
-        let mut shard_quantization = Self::default();
-        for segment in segments {
-            let locked_segment = segment.get();
-            let Some(read_segment) = locked_segment.try_read_for(timeout) else {
-                return Err(CollectionError::timeout(timeout, "search"));
-            };
-            // An empty segment returns no candidates, whatever its config
-            if read_segment.available_point_count_without_deferred() > 0 {
-                shard_quantization.add(read_segment.config());
-            }
-        }
-        Ok(shard_quantization)
-    }
-
     /// Adds the configs of a segment.
     pub fn add(&mut self, segment_config: &SegmentConfig) {
         for (vector_name, vector_config) in &segment_config.vector_data {
@@ -62,6 +49,19 @@ impl ShardQuantization {
             let configs = self.configs.entry(vector_name.clone()).or_default();
             if !configs.contains(&key) {
                 configs.push(key);
+            }
+        }
+    }
+
+    /// Adds the configs of other segments.
+    fn merge(&mut self, other: &Self) {
+        let Self { configs } = other;
+        for (vector_name, other_configs) in configs {
+            let configs = self.configs.entry(vector_name.clone()).or_default();
+            for config in other_configs {
+                if !configs.contains(config) {
+                    configs.push(config.clone());
+                }
             }
         }
     }
@@ -153,3 +153,56 @@ fn scoring_key(config: &QuantizationConfig) -> QuantizationConfig {
         }),
     }
 }
+
+/// [`ShardQuantization`] of the segments of a holder, updated as segments are added, removed,
+/// or change their vectors.
+#[derive(Debug, Default)]
+pub(super) struct QuantizationCache {
+    inner: Mutex<CachedQuantization>,
+}
+
+#[derive(Debug, Default)]
+struct CachedQuantization {
+    /// Configs of each segment
+    segments: AHashMap<SegmentId, ShardQuantization>,
+    /// Configs of all segments
+    shard: Arc<ShardQuantization>,
+}
+
+impl QuantizationCache {
+    /// Sets the configs of a segment, added or changed.
+    pub fn set(&self, segment_id: SegmentId, segment_config: &SegmentConfig) {
+        let mut segment = ShardQuantization::default();
+        segment.add(segment_config);
+        let mut inner = self.inner.lock();
+        inner.segments.insert(segment_id, segment);
+        inner.rebuild();
+    }
+
+    /// Forgets the configs of a removed segment.
+    pub fn remove(&self, segment_id: SegmentId) {
+        let mut inner = self.inner.lock();
+        if inner.segments.remove(&segment_id).is_some() {
+            inner.rebuild();
+        }
+    }
+
+    /// Configs of all segments.
+    pub fn get(&self) -> Arc<ShardQuantization> {
+        self.inner.lock().shard.clone()
+    }
+}
+
+impl CachedQuantization {
+    fn rebuild(&mut self) {
+        let mut shard = ShardQuantization::default();
+        for segment in self.segments.values() {
+            shard.merge(segment);
+        }
+        self.shard = Arc::new(shard);
+    }
+}
+
+#[cfg(test)]
+#[path = "quantization_tests.rs"]
+mod tests;

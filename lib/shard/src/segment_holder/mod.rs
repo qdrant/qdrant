@@ -4,6 +4,7 @@ mod flush;
 pub mod locked;
 pub use flush::FlushMode;
 mod proxy;
+pub mod quantization;
 pub mod read_points;
 mod snapshot;
 #[cfg(test)]
@@ -43,6 +44,7 @@ use segment::types::{
 };
 use smallvec::SmallVec;
 
+use self::quantization::{QuantizationCache, ShardQuantization};
 use crate::locked_segment::{DropDataOutcome, LockedSegment};
 use crate::payload_index_schema::PayloadIndexSchema;
 use crate::segment_manifest::{NewSegmentToken, SegmentsManifest};
@@ -141,6 +143,12 @@ pub struct SegmentHolder {
     /// funnels through [`add_existing_locked`](Self::add_existing_locked) and
     /// [`remove`](Self::remove), which reconcile it.
     segment_manifest: Option<Arc<SaveOnDisk<SegmentsManifest>>>,
+
+    /// Quantization configs of the segments, kept up to date by
+    /// [`add_existing_locked`](Self::add_existing_locked), [`remove`](Self::remove) and
+    /// [`refresh_quantization`](Self::refresh_quantization), so that a search reads them
+    /// without locking every segment
+    quantization: QuantizationCache,
 }
 
 impl Drop for SegmentHolder {
@@ -335,7 +343,12 @@ impl SegmentHolder {
             self.get(segment_id).is_none(),
             "cannot add segment with ID {segment_id}, it already exists",
         );
-        if segment.get().read().is_appendable() {
+        let is_appendable = {
+            let read_segment = segment.get().read();
+            self.quantization.set(segment_id, read_segment.config());
+            read_segment.is_appendable()
+        };
+        if is_appendable {
             self.appendable_segments.insert(segment_id, segment);
         } else {
             self.non_appendable_segments.insert(segment_id, segment);
@@ -345,6 +358,7 @@ impl SegmentHolder {
     pub fn remove(&mut self, remove_ids: &[SegmentId]) -> Vec<LockedSegment> {
         let mut removed_segments = vec![];
         for remove_id in remove_ids {
+            self.quantization.remove(*remove_id);
             let removed_segment = self.appendable_segments.remove(remove_id);
             if let Some(segment) = removed_segment {
                 removed_segments.push(segment);
@@ -411,6 +425,19 @@ impl SegmentHolder {
         self.add_existing(segment_id, segment);
 
         Ok(removed.pop().unwrap())
+    }
+
+    /// Quantization configs of the segments.
+    pub fn quantization(&self) -> Arc<ShardQuantization> {
+        self.quantization.get()
+    }
+
+    /// Updates the quantization configs of a segment after its config changed in place, as
+    /// when a vector is created or deleted.
+    pub fn refresh_quantization(&self, segment_id: SegmentId, segment_config: &SegmentConfig) {
+        if self.get(segment_id).is_some() {
+            self.quantization.set(segment_id, segment_config);
+        }
     }
 
     pub fn get(&self, id: SegmentId) -> Option<&LockedSegment> {

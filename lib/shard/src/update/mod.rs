@@ -260,17 +260,23 @@ pub fn process_vector_name_operation(
                 config,
             } = create_data;
 
-            segments.apply_segments(|write_segment| {
-                write_segment.with_upgraded(|segment| {
+            // The vectors of a segment are in its config: so are their quantization configs
+            segments.apply_segments_with_id(|segment_id, write_segment| {
+                let changed = write_segment.with_upgraded(|segment| {
                     segment.create_vector_name(op_num, vector_name, config)
-                })
+                });
+                // Also if it failed: the config may have changed before
+                segments.refresh_quantization(segment_id, write_segment.config());
+                changed
             })
         }
         VectorNameOperations::DeleteVectorName(delete_data) => {
             let DeleteVectorName { vector_name } = delete_data;
-            segments.apply_segments(|write_segment| {
-                write_segment
-                    .with_upgraded(|segment| segment.delete_vector_name(op_num, vector_name))
+            segments.apply_segments_with_id(|segment_id, write_segment| {
+                let changed = write_segment
+                    .with_upgraded(|segment| segment.delete_vector_name(op_num, vector_name));
+                segments.refresh_quantization(segment_id, write_segment.config());
+                changed
             })
         }
     }

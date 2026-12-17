@@ -11,12 +11,12 @@ use segment::types::{PointAtOffset, PointIdType, ScoredPoint, SeqNumberType};
 use shard::search::CoreSearchRequestBatch;
 use shard::search_result_aggregator::SearchResultAggregator;
 use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::segment_holder::quantization::ShardQuantization;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use super::search_plan::{Sampling, candidate_limit};
 use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment};
-use super::shard_quantization::ShardQuantization;
 use super::shard_rescore::{RescoreJob, rescore_in_segment};
 use super::{BatchOffset, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
@@ -383,7 +383,7 @@ impl SegmentsSearcher {
         let start = Instant::now();
         let query_context_arc = Arc::new(query_context);
 
-        let locked_segments: Vec<LockedSegment> = {
+        let (locked_segments, shard_quantization): (Vec<LockedSegment>, _) = {
             // Unfortunately, we have to do `segments.read()` twice, once in blocking task
             // and once here, due to `Send` bounds :/
             let Some(segments_lock) = segments.try_read_for(timeout) else {
@@ -391,19 +391,13 @@ impl SegmentsSearcher {
             };
 
             // Collect the segments first so we don't lock the segment holder during the operations.
-            segments_lock
+            let locked_segments = segments_lock
                 .non_appendable_then_appendable_segments()
-                .collect()
+                .collect();
+            // Quantization configs of these same segments, kept by the holder: candidates of
+            // segments with different configs can't be compared (see `search_plan`)
+            (locked_segments, segments_lock.quantization())
         };
-
-        // Only searches that may return candidates compare quantized scores across segments
-        let shard_quantization = match rescoring_strategy {
-            RescoringStrategy::BySegment => ShardQuantization::default(),
-            RescoringStrategy::Auto | RescoringStrategy::ByShard => {
-                ShardQuantization::of_segments(&locked_segments, timeout)?
-            }
-        };
-        let shard_quantization = Arc::new(shard_quantization);
 
         let context = SearchContext {
             segments: &locked_segments,
