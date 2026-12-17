@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::fs::MMAP_UPDATES_MTIME_CHECK_RESULT;
 use parking_lot::Mutex;
@@ -52,9 +52,21 @@ static ENABLED: LazyLock<bool> = LazyLock::new(|| {
 /// the file's last change.
 ///
 /// Kept in memory only: after a restart every file is seen changing once.
+///
+/// This relies on the wall clock, which file systems take modification times from. If it steps
+/// back, a later write can get a modification time that a recorded file already has. So when the
+/// wall clock falls behind the monotonic clock between two calls, every recorded file is
+/// forgotten, and is seen changing once, as after a restart.
 #[derive(Debug, Default)]
 pub struct FileObservations {
-    observations: Mutex<HashMap<PathBuf, FileObservation>>,
+    observations: Mutex<Observations>,
+}
+
+#[derive(Debug, Default)]
+struct Observations {
+    files: HashMap<PathBuf, FileObservation>,
+    /// The wall clock and the monotonic clock, read at the last call
+    clocks: Option<(SystemTime, Instant)>,
 }
 
 /// Whether [`FileObservations::version`] records a file it sees changing.
@@ -102,7 +114,14 @@ impl FileObservations {
             return None;
         }
 
-        self.version_at(key, path, current_version, observe, SystemTime::now())
+        self.version_at(
+            key,
+            path,
+            current_version,
+            observe,
+            SystemTime::now(),
+            Instant::now(),
+        )
     }
 
     fn version_at(
@@ -112,6 +131,7 @@ impl FileObservations {
         current_version: SeqNumberType,
         observe: Observe,
         now: SystemTime,
+        now_monotonic: Instant,
     ) -> Option<SeqNumberType> {
         let metadata = fs_err::metadata(path).ok()?;
         let len = metadata.len();
@@ -123,11 +143,13 @@ impl FileObservations {
             .map_or(true, |age| age < RACY_WINDOW);
 
         let mut observations = self.observations.lock();
+        observations.forget_if_clock_stepped_back(now, now_monotonic);
 
         // A recently modified file is never taken as unchanged, even if it matches what was
-        // recorded: after the clock stepped back, a write could have kept both
+        // recorded: after the clock stepped back by less than the racy window, which isn't
+        // noticed, a write could have kept both
         if !is_racy
-            && let Some(observation) = observations.get(key)
+            && let Some(observation) = observations.files.get(key)
             && observation.len == len
             && observation.modified == modified
         {
@@ -140,14 +162,14 @@ impl FileObservations {
             Observe::Record => {
                 if is_racy {
                     // Seen as changed again on the next call
-                    observations.remove(key);
+                    observations.files.remove(key);
                 } else {
                     let observation = FileObservation {
                         len,
                         modified,
                         version: current_version,
                     };
-                    observations.insert(key.to_path_buf(), observation);
+                    observations.files.insert(key.to_path_buf(), observation);
                 }
 
                 Some(current_version)
@@ -157,7 +179,41 @@ impl FileObservations {
 
     /// Forget the files `keep` returns `false` for, e.g. the ones a segment no longer has.
     pub fn retain(&self, keep: impl Fn(&Path) -> bool) {
-        self.observations.lock().retain(|key, _| keep(key));
+        self.observations.lock().files.retain(|key, _| keep(key));
+    }
+}
+
+impl Observations {
+    /// Forget every file if the wall clock fell behind the monotonic clock by more than the racy
+    /// window since the last call, i.e. stepped back.
+    ///
+    /// A write can only get a recorded modification time again if the clock steps back by more
+    /// than the racy window: a recorded modification time was at least that old. The monotonic
+    /// clock doesn't count suspended time, so a suspend only moves the wall clock forward and
+    /// doesn't count. A slowly adjusted clock can fall behind too, if calls are far apart: then
+    /// files are only seen changing once more.
+    ///
+    /// Each call reads both clocks one right after the other, so they disagree by far less than
+    /// the racy window. Concurrent calls read their clocks before taking the lock, so a call can
+    /// come with clocks older than the ones of the last call. It's then skipped: compared with
+    /// newer clocks, its wall clock would look behind.
+    fn forget_if_clock_stepped_back(&mut self, now: SystemTime, now_monotonic: Instant) {
+        if let Some((then, then_monotonic)) = self.clocks {
+            if now_monotonic < then_monotonic {
+                return;
+            }
+
+            let expected = then.checked_add(now_monotonic - then_monotonic);
+            let stepped_back = expected
+                .and_then(|expected| expected.duration_since(now).ok())
+                .is_some_and(|behind| behind > RACY_WINDOW);
+
+            if stepped_back {
+                self.files.clear();
+            }
+        }
+
+        self.clocks = Some((now, now_monotonic));
     }
 }
 
@@ -256,19 +312,19 @@ mod tests {
         let later = modified + RACY_WINDOW * 2;
 
         assert_eq!(
-            observations.version_at(key, &path, 10, Observe::Record, racy_now),
+            observations.version_at(key, &path, 10, Observe::Record, racy_now, Instant::now()),
             Some(10)
         );
         assert_eq!(
-            observations.version_at(key, &path, 20, Observe::Record, racy_now),
+            observations.version_at(key, &path, 20, Observe::Record, racy_now, Instant::now()),
             Some(20)
         );
         assert_eq!(
-            observations.version_at(key, &path, 30, Observe::Record, later),
+            observations.version_at(key, &path, 30, Observe::Record, later, Instant::now()),
             Some(30)
         );
         assert_eq!(
-            observations.version_at(key, &path, 40, Observe::Record, later),
+            observations.version_at(key, &path, 40, Observe::Record, later, Instant::now()),
             Some(30)
         );
     }
@@ -323,16 +379,123 @@ mod tests {
         let stepped_back = modified + RACY_WINDOW / 2;
 
         assert_eq!(
-            observations.version_at(key, &path, 10, Observe::Record, later),
+            observations.version_at(key, &path, 10, Observe::Record, later, Instant::now()),
             Some(10)
         );
         assert_eq!(
-            observations.version_at(key, &path, 20, Observe::Lookup, stepped_back),
+            observations.version_at(
+                key,
+                &path,
+                20,
+                Observe::Lookup,
+                stepped_back,
+                Instant::now()
+            ),
             None
         );
         assert_eq!(
-            observations.version_at(key, &path, 30, Observe::Record, stepped_back),
+            observations.version_at(
+                key,
+                &path,
+                30,
+                Observe::Record,
+                stepped_back,
+                Instant::now()
+            ),
             Some(30)
+        );
+    }
+
+    /// A recorded file is forgotten when the wall clock steps back: a write after the step can
+    /// keep the recorded size and modification time, and look unchanged once it's no longer
+    /// recent
+    #[test]
+    fn test_clock_stepping_back_forgets_files() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        let start = Instant::now();
+        let recorded_at = modified + Duration::from_secs(60);
+
+        assert_eq!(
+            observations.version_at(key, &path, 10, Observe::Record, recorded_at, start),
+            Some(10)
+        );
+
+        // Ten seconds later on both clocks, the file is unchanged
+        assert_eq!(
+            observations.version_at(
+                key,
+                &path,
+                20,
+                Observe::Lookup,
+                recorded_at + Duration::from_secs(10),
+                start + Duration::from_secs(10),
+            ),
+            Some(10)
+        );
+
+        // Then the wall clock steps back to the file's modification time, and a write keeps the
+        // file's size and modification time. Five seconds later the file is no longer recent.
+        write_file(&path, b"xyz", modified);
+        let now = modified + Duration::from_secs(5);
+        let now_monotonic = start + Duration::from_secs(15);
+
+        assert_eq!(
+            observations.version_at(key, &path, 30, Observe::Lookup, now, now_monotonic),
+            None
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 40, Observe::Record, now, now_monotonic),
+            Some(40)
+        );
+    }
+
+    /// A call that comes with clocks older than the last call's, as concurrent calls can, is
+    /// not taken as the wall clock stepping back
+    #[test]
+    fn test_older_clocks_are_not_a_step_back() {
+        let dir = Builder::new()
+            .prefix("file_observations")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("page_0.dat");
+        let key = Path::new("page_0.dat");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        write_file(&path, b"abc", modified);
+
+        let observations = FileObservations::default();
+        let start = Instant::now();
+        let recorded_at = modified + Duration::from_secs(30);
+
+        assert_eq!(
+            observations.version_at(key, &path, 10, Observe::Record, recorded_at, start),
+            Some(10)
+        );
+
+        // A call with clocks read 5 seconds later, then one with clocks read before it
+        let later = Duration::from_secs(5);
+        assert_eq!(
+            observations.version_at(
+                key,
+                &path,
+                20,
+                Observe::Lookup,
+                recorded_at + later,
+                start + later,
+            ),
+            Some(10)
+        );
+        assert_eq!(
+            observations.version_at(key, &path, 30, Observe::Lookup, recorded_at, start),
+            Some(10)
         );
     }
 
