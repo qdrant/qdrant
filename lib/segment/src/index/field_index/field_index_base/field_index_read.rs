@@ -69,15 +69,8 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     /// [`PayloadFieldIndexRead::condition_checker`] (build a closure
     /// once, invoke per point).
     ///
-    /// `queried_points` is not a filter: it is the complete set of points the
-    /// returned closure will be called with. An index on cold storage (currently
-    /// only a cold on-disk map index) reads the values of all `queried_points`
-    /// here, in one batched read, so that each call is an in-memory lookup
-    /// instead of a storage round trip. Other indexes ignore `queried_points`
-    /// and read each point when it is asked for.
-    ///
-    /// Calling the closure with a point outside `queried_points` is a bug: a
-    /// cold map index panics on it.
+    /// `queried_points` is a hint, not a filter: the points the closure will
+    /// likely be called with. An index may read them up front, in one batch.
     fn value_retriever<'a, 'q>(
         &'a self,
         queried_points: &AHashSet<PointOffsetType>,

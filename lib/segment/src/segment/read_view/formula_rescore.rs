@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use common::iterator_ext::IteratorExt;
 use common::types::{DeferredBehavior, ScoreType, ScoredPointOffset};
 use itertools::{Either, Itertools};
@@ -33,10 +33,6 @@ where
         score_threshold: Option<ScoreType>,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
-        // Dedup point offsets into a hashset.
-        let mut points_to_rescore =
-            AHashSet::with_capacity(prefetches_scores.first().map_or(0, |scores| scores.len()));
-
         // Transform prefetches results into a hashmap for faster lookup.
         let prefetches_scores = prefetches_scores
             .iter()
@@ -59,9 +55,6 @@ where
                             return;
                         };
 
-                        // callback side effect: keep all uniquely seen point offsets.
-                        points_to_rescore.insert(internal_id);
-
                         scores_by_internal.insert(internal_id, score);
                     },
                 )?;
@@ -70,17 +63,17 @@ where
             })
             .collect::<OperationResult<Vec<_>>>()?;
 
-        let scorer =
-            self.payload_index
-                .formula_scorer(formula, &prefetches_scores, &points_to_rescore)?;
+        let scorer = self
+            .payload_index
+            .formula_scorer(formula, &prefetches_scores)?;
 
         // Perform rescoring.
         let mut error = None;
-        let rescored_iter = points_to_rescore
-            .into_iter()
-            .stop_if(is_stopped)
-            .filter_map(|internal_id| {
-                match scorer.score(internal_id) {
+        let rescored_iter =
+            scorer
+                .scores()
+                .stop_if(is_stopped)
+                .filter_map(|(internal_id, score)| match score {
                     Ok(new_score) => Some(ScoredPointOffset {
                         idx: internal_id,
                         score: new_score,
@@ -91,8 +84,7 @@ where
                         is_stopped.store(true, Ordering::Relaxed);
                         None
                     }
-                }
-            });
+                });
 
         // Handle score threshold.
         let rescored = match score_threshold {
@@ -141,6 +133,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use ahash::AHashSet;
     use common::ambient;
     use serde_json::json;
     use tempfile::Builder;
@@ -245,7 +238,7 @@ mod tests {
                 conditions: vec![Condition::Filter(serde_json::from_value(thirty).unwrap())],
                 defaults: HashMap::new(),
                 formula: ParsedExpression::Sum(vec![
-                    ParsedExpression::new_payload_id(n),
+                    ParsedExpression::new_payload_id(n.clone()),
                     ParsedExpression::new_condition_id(0),
                 ]),
             },
@@ -265,5 +258,14 @@ mod tests {
             let expected = id * 10 + u64::from(id == 3);
             assert_eq!(point.score, expected as f32, "point {id}");
         }
+
+        // A point outside `queried_points` is read on its own
+        let payload_index = segment.payload_index.borrow();
+        let retriever = payload_index.field_indexes[&n][0]
+            .value_retriever(&AHashSet::new())
+            .unwrap()
+            .unwrap();
+        let point = segment.get_internal_id(PointIdType::NumId(3)).unwrap();
+        assert_eq!(retriever(point).unwrap().into_vec(), vec![json!(30)]);
     }
 }
