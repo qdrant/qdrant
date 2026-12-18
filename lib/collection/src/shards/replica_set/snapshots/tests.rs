@@ -186,6 +186,7 @@ async fn test_cancel_snapshot_recovery_before_initializing_flag_does_not_mark_di
     let restore = target_replica_set.restore_local_replica_from(
         &source_shard_path,
         RecoveryType::Full,
+        0,
         target_collection_dir.path(),
         cancel.clone(),
     );
@@ -287,6 +288,7 @@ async fn test_abandoned_snapshot_recovery_does_not_roll_back_the_retry() {
                     .restore_local_replica_from(
                         &stalled_snapshot,
                         RecoveryType::Full,
+                        0,
                         &collection_path,
                         cancel::CancellationToken::new(),
                     )
@@ -317,6 +319,7 @@ async fn test_abandoned_snapshot_recovery_does_not_roll_back_the_retry() {
                     .restore_local_replica_from(
                         &retry_snapshot,
                         RecoveryType::Full,
+                        0,
                         &collection_path,
                         cancel::CancellationToken::new(),
                     )
@@ -414,6 +417,7 @@ async fn test_restored_shard_makes_deferred_points_visible_without_writes() {
         .restore_local_replica_from(
             &source_shard_path,
             RecoveryType::Full,
+            0,
             target_collection_dir.path(),
             cancel::CancellationToken::new(),
         )
@@ -743,6 +747,7 @@ async fn recover(
         .restore_local_replica_from(
             snapshot_path,
             recovery_type,
+            0,
             collection_dir.path(),
             cancel::CancellationToken::new(),
         )

@@ -721,6 +721,8 @@ mod internal_conversions {
                 ongoing_create_snapshot_requests,
                 is_recovering,
                 recovery_timestamp,
+                recoveries_count: _,          // not included in grpc
+                recoveries_received_bytes: _, // not included in grpc
             } = value;
 
             grpc::PartialSnapshotTelemetry {
@@ -886,6 +888,8 @@ mod internal_conversions {
                 ongoing_create_snapshot_requests: value.ongoing_create_snapshot_requests as usize,
                 is_recovering: value.is_recovering,
                 recovery_timestamp: value.recovery_timestamp,
+                recoveries_count: 0,          // not included in grpc
+                recoveries_received_bytes: 0, // not included in grpc
             })
         }
     }

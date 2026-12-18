@@ -195,7 +195,10 @@ impl Collection {
                 tar_unpack_file(&snapshot_path, target_dir)?;
                 snapshot_path.close()?;
             }
-            SnapshotData::Unpacked(snapshot_dir) => {
+            SnapshotData::Unpacked {
+                dir: snapshot_dir,
+                received_bytes: _,
+            } => {
                 // already unpacked snapshot, validate files and move to target dir
                 let snapshot_dir_path = snapshot_dir.path();
                 move_all(snapshot_dir_path, target_dir)?;
@@ -307,6 +310,7 @@ impl Collection {
         &self,
         snapshot_shard_path: &Path,
         recovery_type: RecoveryType,
+        received_bytes: u64,
         shard_id: ShardId,
         cancel: cancel::CancellationToken,
     ) -> CollectionResult<bool> {
@@ -323,6 +327,7 @@ impl Collection {
             .recover_local_shard_from(
                 snapshot_shard_path,
                 recovery_type,
+                received_bytes,
                 &self.path,
                 shard_id,
                 cancel,
@@ -414,6 +419,21 @@ impl Collection {
             .cloned()
             .ok_or_else(|| shard_not_found_error(shard_id))?;
 
+        // Size of the snapshot archive this replica received, for telemetry. An unpacked snapshot
+        // was extracted while it was downloaded, and the download counted its bytes.
+        let received_bytes = match &snapshot_data {
+            SnapshotData::Packed(snapshot_path) => fs_err::metadata(&**snapshot_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or_else(|err| {
+                    log::warn!("Failed to read the size of shard {shard_id} snapshot: {err}");
+                    0
+                }),
+            SnapshotData::Unpacked {
+                dir: _,
+                received_bytes,
+            } => *received_bytes,
+        };
+
         let snapshot_temp_dir = ShardHolder::prepare_shard_snapshot(
             snapshot_data,
             self.name(),
@@ -451,6 +471,7 @@ impl Collection {
                     .restore_shard_snapshot(
                         snapshot_temp_dir.path(),
                         recovery_type,
+                        received_bytes,
                         &collection_path,
                         shard_id,
                         recovery_progress,

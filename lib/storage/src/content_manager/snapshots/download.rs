@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::StorageError;
 use crate::content_manager::snapshots::download_result::DownloadResult;
-use crate::content_manager::snapshots::download_tar::download_and_unpack_tar;
+use crate::content_manager::snapshots::download_tar::{UnpackedTar, download_and_unpack_tar};
 
 fn snapshot_prefix(url: &Url) -> OsString {
     Path::new(url.path())
@@ -23,8 +23,8 @@ fn snapshot_prefix(url: &Url) -> OsString {
 
 /// Download and unpack a snapshot from `url` into a temporary directory.
 ///
-/// Returns a `TempDir` that will delete the downloaded file once it is dropped.
-/// To persist the file, use [`keep()`](TempDir::keep).
+/// Returns a `TempDir` that will delete the downloaded file once it is dropped, with the hash and
+/// size of the downloaded archive. To persist the file, use [`keep()`](TempDir::keep).
 #[must_use = "returns a TempDir, if dropped the downloaded file is deleted"]
 async fn _download_snapshot(
     client: &reqwest::Client,
@@ -32,7 +32,7 @@ async fn _download_snapshot(
     dir_path: &Path,
     compute_checksum: bool,
     recovery_progress: Option<RecoveryProgressHandle>,
-) -> Result<(TempDir, Option<String>), StorageError> {
+) -> Result<(TempDir, UnpackedTar), StorageError> {
     let download_start_time = tokio::time::Instant::now();
 
     let snapshot_name = snapshot_prefix(url);
@@ -42,7 +42,7 @@ async fn _download_snapshot(
         .suffix(".download")
         .tempdir_in(dir_path)?;
 
-    let hash = download_and_unpack_tar(
+    let unpacked = download_and_unpack_tar(
         client,
         url,
         tempdir.path(),
@@ -57,7 +57,7 @@ async fn _download_snapshot(
         download_duration.as_secs_f64(),
     );
 
-    Ok((tempdir, hash))
+    Ok((tempdir, unpacked))
 }
 
 /// Validate that the given path is within the allowed snapshots directory.
@@ -128,7 +128,13 @@ pub async fn download_snapshot(
             })
         }
         "http" | "https" => {
-            let (snapshot_dir, hash) = _download_snapshot(
+            let (
+                snapshot_dir,
+                UnpackedTar {
+                    hash,
+                    received_bytes,
+                },
+            ) = _download_snapshot(
                 client,
                 &url,
                 download_dir,
@@ -137,7 +143,10 @@ pub async fn download_snapshot(
             )
             .await?;
             Ok(DownloadResult {
-                snapshot: SnapshotData::Unpacked(snapshot_dir),
+                snapshot: SnapshotData::Unpacked {
+                    dir: snapshot_dir,
+                    received_bytes,
+                },
                 hash,
             })
         }

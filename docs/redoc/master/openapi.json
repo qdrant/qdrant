@@ -13825,6 +13825,8 @@
         "required": [
           "is_recovering",
           "ongoing_create_snapshot_requests",
+          "recoveries_count",
+          "recoveries_received_bytes",
           "recovery_timestamp"
         ],
         "properties": {
@@ -13837,6 +13839,19 @@
             "type": "boolean"
           },
           "recovery_timestamp": {
+            "description": "When the last snapshot recovery of this replica finished, full or partial, in seconds since the Unix epoch. 0 if there was none since the node started.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "recoveries_count": {
+            "description": "Snapshot recoveries of this replica since the node started, full or partial. Updated together with `recovery_timestamp`. Not included in gRPC.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "recoveries_received_bytes": {
+            "description": "Bytes of snapshot data the recoveries counted in `recoveries_count` received, in total. Not included in gRPC.",
             "type": "integer",
             "format": "uint64",
             "minimum": 0

@@ -106,7 +106,10 @@ async fn snapshot_preparation_releases_shard_holder(
     let snapshot_data = if unpacked {
         let snapshot_dir = tempfile::tempdir().unwrap();
         common::tar_unpack::tar_unpack_file(&snapshot_path, snapshot_dir.path()).unwrap();
-        SnapshotData::Unpacked(snapshot_dir)
+        SnapshotData::Unpacked {
+            dir: snapshot_dir,
+            received_bytes: 0,
+        }
     } else {
         SnapshotData::new_packed_persistent(snapshot_path)
     };
@@ -278,7 +281,10 @@ async fn snapshot_preparation_keeps_temp_dir_until_extraction_finishes(#[case] c
     let preparation = tokio::spawn(
         async move {
             super::ShardHolder::prepare_shard_snapshot(
-                SnapshotData::Unpacked(snapshot_dir),
+                SnapshotData::Unpacked {
+                    dir: snapshot_dir,
+                    received_bytes: 0,
+                },
                 "test",
                 0,
                 1,

@@ -280,7 +280,10 @@ fn test_restore_snapshot_rejects_missing_shards() {
         let target_dir = Builder::new().prefix("test_restore").tempdir().unwrap();
 
         let result = Collection::restore_snapshot(
-            SnapshotData::Unpacked(snapshot_dir),
+            SnapshotData::Unpacked {
+                dir: snapshot_dir,
+                received_bytes: 0,
+            },
             target_dir.path(),
             0,
             false,
@@ -301,7 +304,10 @@ fn test_restore_snapshot_rejects_missing_shards() {
     let snapshot_dir = unpacked_snapshot_with_shard_zero(NonZeroU32::MIN, None);
     let target_dir = Builder::new().prefix("test_restore").tempdir().unwrap();
     Collection::restore_snapshot(
-        SnapshotData::Unpacked(snapshot_dir),
+        SnapshotData::Unpacked {
+            dir: snapshot_dir,
+            received_bytes: 0,
+        },
         target_dir.path(),
         0,
         false,

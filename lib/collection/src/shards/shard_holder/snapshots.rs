@@ -250,7 +250,10 @@ impl ShardHolder {
                         snapshot_path.close()?;
                     }
 
-                    SnapshotData::Unpacked(snapshot_dir) => {
+                    SnapshotData::Unpacked {
+                        dir: snapshot_dir,
+                        received_bytes: _,
+                    } => {
                         move_all(snapshot_dir.path(), snapshot_temp_dir.path())?;
                     }
                 }
@@ -284,10 +287,12 @@ impl ShardHolder {
     /// # Cancel safety
     ///
     /// This method is *not* cancel safe.
+    #[expect(clippy::too_many_arguments)]
     pub async fn restore_shard_snapshot(
         &self,
         snapshot_temp_dir: &Path,
         recovery_type: RecoveryType,
+        received_bytes: u64,
         collection_path: &Path,
         shard_id: ShardId,
         recovery_progress: Option<RecoveryProgressHandle>,
@@ -304,6 +309,7 @@ impl ShardHolder {
             .recover_local_shard_from(
                 snapshot_temp_dir,
                 recovery_type,
+                received_bytes,
                 collection_path,
                 shard_id,
                 cancel,
@@ -332,6 +338,7 @@ impl ShardHolder {
         &self,
         snapshot_shard_path: &Path,
         recovery_type: RecoveryType,
+        received_bytes: u64,
         collection_path: &Path,
         shard_id: ShardId,
         cancel: cancel::CancellationToken,
@@ -360,7 +367,13 @@ impl ShardHolder {
 
         // `ShardReplicaSet::restore_local_replica_from` is *not* cancel safe
         let res = replica_set
-            .restore_local_replica_from(snapshot_shard_path, recovery_type, collection_path, cancel)
+            .restore_local_replica_from(
+                snapshot_shard_path,
+                recovery_type,
+                received_bytes,
+                collection_path,
+                cancel,
+            )
             .await?;
 
         // Mark again, a cleanup may have cleaned the replaced data and removed the first marker

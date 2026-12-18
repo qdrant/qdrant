@@ -341,6 +341,8 @@ pub(super) async fn recover_from_snapshot_data(
             .recover_local_shard_from(
                 &snapshot_shard_path,
                 RecoveryType::Full,
+                // Part of a collection snapshot, there is no archive of this shard alone
+                0,
                 *shard_id,
                 cancel::CancellationToken::new(),
             )

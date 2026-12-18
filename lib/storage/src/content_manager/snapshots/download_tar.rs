@@ -1,6 +1,8 @@
 use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,6 +29,16 @@ const RESPONSE_TIMEOUT: Duration = STREAM_READ_TIMEOUT;
 /// Read buffer between the HTTP body and the tar unpacker, so the unpacker
 /// doesn't block on the async runtime for every small read.
 const STREAM_READ_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
+/// A tar archive downloaded and unpacked by [`download_and_unpack_tar`]
+#[derive(Debug)]
+pub struct UnpackedTar {
+    /// SHA-256 hash of the archive, if it was computed
+    pub hash: Option<String>,
+    /// Bytes of the archive received. Without a checksum, the trailing padding the unpacker
+    /// doesn't read may be left out: up to a few KB.
+    pub received_bytes: u64,
+}
 
 /// An async reader wrapper that times out if no data is received within a specified duration.
 ///
@@ -160,7 +172,7 @@ impl<R: Read> Read for HashingReader<R> {
 ///
 /// # Returns
 ///
-/// Returns `Ok(Some(hash))` if `compute_checksum` is true, `Ok(None)` otherwise.
+/// Returns the bytes received, and the hash if `compute_checksum` is true.
 /// Returns a `StorageError` if the download or extraction fails.
 pub async fn download_and_unpack_tar(
     client: &reqwest::Client,
@@ -168,7 +180,7 @@ pub async fn download_and_unpack_tar(
     target_dir: &Path,
     compute_checksum: bool,
     recovery_progress: Option<RecoveryProgressHandle>,
-) -> Result<Option<String>, StorageError> {
+) -> Result<UnpackedTar, StorageError> {
     download_and_unpack_tar_with_response_timeout(
         client,
         url,
@@ -187,7 +199,7 @@ async fn download_and_unpack_tar_with_response_timeout(
     compute_checksum: bool,
     recovery_progress: Option<RecoveryProgressHandle>,
     response_timeout: Duration,
-) -> Result<Option<String>, StorageError> {
+) -> Result<UnpackedTar, StorageError> {
     log::debug!(
         "Streaming tar download from {url} to {}",
         target_dir.display()
@@ -206,12 +218,18 @@ async fn download_and_unpack_tar_with_response_timeout(
         )));
     }
 
+    let received_bytes = Arc::new(AtomicU64::new(0));
+
     // Convert the response body stream into an AsyncRead with timeout
     let stream = response
         .bytes_stream()
-        .inspect_ok(move |bytes| {
-            if let Some(recovery_progress) = &recovery_progress {
-                recovery_progress.lock().add_bytes(bytes.len());
+        .inspect_ok({
+            let received_bytes = received_bytes.clone();
+            move |bytes| {
+                received_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                if let Some(recovery_progress) = &recovery_progress {
+                    recovery_progress.lock().add_bytes(bytes.len());
+                }
             }
         })
         .map_err(std::io::Error::other);
@@ -259,7 +277,10 @@ async fn download_and_unpack_tar_with_response_timeout(
         target_dir_for_log.display()
     );
 
-    Ok(hash)
+    Ok(UnpackedTar {
+        hash,
+        received_bytes: received_bytes.load(Ordering::Relaxed),
+    })
 }
 
 #[cfg(test)]
@@ -286,11 +307,20 @@ mod tests {
         let client = reqwest::Client::new();
         let temp_dir = tempfile::tempdir().unwrap();
 
-        let hash = download_and_unpack_tar(&client, &url, temp_dir.path(), true, None)
+        let UnpackedTar {
+            hash,
+            received_bytes,
+        } = download_and_unpack_tar(&client, &url, temp_dir.path(), true, None)
             .await
             .unwrap();
 
         let hash = hash.expect("Hash should be computed");
+
+        // The whole archive, its trailing padding included, because the checksum drains it
+        assert_eq!(
+            received_bytes,
+            include_bytes!("./test-shard.snapshot").len() as u64,
+        );
 
         // Verify the expected hash
         assert_eq!(

@@ -1,8 +1,9 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use common::scope_tracker::{ScopeTracker, ScopeTrackerGuard};
+use parking_lot::Mutex;
 
 use crate::operations::types::{CollectionError, CollectionResult};
 
@@ -41,8 +42,9 @@ pub struct PartialSnapshotMeta {
     /// Rejects read requests when partial snapshot recovery is in proggress.
     search_lock: tokio::sync::RwLock<()>,
 
-    /// Timestamp of the last successful snapshot recovery.
-    recovery_timestamp: AtomicU64,
+    /// Snapshot recoveries of this replica, full and partial, since the node started. Its fields
+    /// are updated together, under one lock.
+    recoveries: Mutex<Recoveries>,
 }
 
 impl PartialSnapshotMeta {
@@ -82,17 +84,40 @@ impl PartialSnapshotMeta {
     }
 
     pub fn recovery_timestamp(&self) -> u64 {
-        self.recovery_timestamp.load(Ordering::Relaxed)
+        self.recoveries.lock().timestamp
     }
 
-    pub fn snapshot_recovered(&self) {
+    /// Timestamp, count and received bytes of the recoveries, read together
+    pub fn recoveries(&self) -> Recoveries {
+        *self.recoveries.lock()
+    }
+
+    /// Records a successful snapshot recovery, full or partial, that received `received_bytes`.
+    ///
+    /// Also called with 0 bytes when the source had nothing new for a partial snapshot: the
+    /// replica is up to date as of now, as after a recovery.
+    pub fn snapshot_recovered(&self, received_bytes: u64) {
         let timestamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
-        self.recovery_timestamp.store(timestamp, Ordering::Relaxed);
+        let mut recoveries = self.recoveries.lock();
+        recoveries.timestamp = timestamp;
+        recoveries.count += 1;
+        recoveries.received_bytes += received_bytes;
     }
+}
+
+/// Snapshot recoveries of a replica since the node started
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recoveries {
+    /// When the last one finished, in seconds since the Unix epoch. 0 if there was none.
+    pub timestamp: u64,
+    /// How many there were
+    pub count: u64,
+    /// Bytes of snapshot data they received, in total
+    pub received_bytes: u64,
 }
 
 fn recovery_in_progress() -> CollectionError {

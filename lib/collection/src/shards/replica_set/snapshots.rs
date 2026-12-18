@@ -229,10 +229,13 @@ impl ShardReplicaSet {
     /// # Cancel safety
     ///
     /// This method is *not* cancel safe.
+    /// `received_bytes`: size of the snapshot archive this replica received, 0 if unknown. Only
+    /// reported in telemetry.
     pub async fn restore_local_replica_from(
         &self,
         replica_path: &Path,
         recovery_type: RecoveryType,
+        received_bytes: u64,
         collection_path: &Path,
         cancel: cancel::CancellationToken,
     ) -> CollectionResult<bool> {
@@ -447,9 +450,8 @@ impl ShardReplicaSet {
                 }
                 local.replace(Shard::Local(new_local));
 
-                if recovery_type.is_partial() {
-                    self.partial_snapshot_meta.snapshot_recovered();
-                }
+                self.partial_snapshot_meta
+                    .snapshot_recovered(received_bytes);
 
                 Ok(true)
             }

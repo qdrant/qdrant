@@ -98,8 +98,18 @@ pub struct PartialSnapshotTelemetry {
     pub ongoing_create_snapshot_requests: usize,
     #[anonymize(false)]
     pub is_recovering: bool,
+    /// When the last snapshot recovery of this replica finished, full or partial, in seconds
+    /// since the Unix epoch. 0 if there was none since the node started.
     #[anonymize(false)]
     pub recovery_timestamp: u64,
+    /// Snapshot recoveries of this replica since the node started, full or partial. Updated
+    /// together with `recovery_timestamp`. Not included in gRPC.
+    #[anonymize(false)]
+    pub recoveries_count: u64,
+    /// Bytes of snapshot data the recoveries counted in `recoveries_count` received, in total.
+    /// Not included in gRPC.
+    #[anonymize(false)]
+    pub recoveries_received_bytes: u64,
 }
 
 impl PartialSnapshotTelemetry {
@@ -108,6 +118,8 @@ impl PartialSnapshotTelemetry {
             ongoing_create_snapshot_requests: 0,
             is_recovering: false,
             recovery_timestamp: 0,
+            recoveries_count: 0,
+            recoveries_received_bytes: 0,
         }
     }
 }

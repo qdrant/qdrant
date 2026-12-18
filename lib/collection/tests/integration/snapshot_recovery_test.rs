@@ -279,7 +279,10 @@ async fn test_snapshot_restore_marks_shards_initializing_until_validated() {
     // A failed restore keeps the flag, as a restore interrupted before validation does
     let failed_dir = Builder::new().prefix("test_failed").tempdir().unwrap();
     Collection::restore_snapshot(
-        SnapshotData::Unpacked(unpacked_dir),
+        SnapshotData::Unpacked {
+            dir: unpacked_dir,
+            received_bytes: 0,
+        },
         failed_dir.path(),
         0,
         false,
