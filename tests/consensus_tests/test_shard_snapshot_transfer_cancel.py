@@ -10,6 +10,9 @@ N_SHARDS = 3
 N_REPLICA = 1
 COLLECTION_NAME = "test_collection"
 
+# Upper bound for an abort to take effect on the receiver, measured from the abort request
+CANCEL_TIMEOUT_SEC = 3
+
 
 def update_points_in_loop(peer_url, collection_name, offset=0, throttle=False, duration=None):
     start = time.time()
@@ -31,12 +34,75 @@ def run_update_points_in_background(peer_url, collection_name, init_offset=0, th
     return p
 
 
-# Transfer shards from one node to another while applying updates in parallel
-# Test that data on the both sides is consistent
+def stop_processes(processes):
+    for p in processes:
+        p.kill()
+    for p in processes:
+        p.join()
+
+
+def get_commit(peer_api_uri: str) -> int:
+    return get_cluster_info(peer_api_uri)["raft_info"]["commit"]
+
+
+def has_applied_commit(peer_api_uri: str, commit: int) -> bool:
+    raft_info = get_cluster_info(peer_api_uri)["raft_info"]
+    return raft_info["commit"] >= commit and raft_info["pending_operations"] == 0
+
+
+def get_local_shard_state(peer_api_uri: str, shard_id: int) -> Optional[str]:
+    """State of the local replica of `shard_id` on the peer, `None` if the peer has none"""
+    local_shards = get_collection_cluster_info(peer_api_uri, COLLECTION_NAME)["local_shards"]
+    states = [shard["state"] for shard in local_shards if shard["shard_id"] == shard_id]
+    assert len(states) <= 1, local_shards
+    return states[0] if states else None
+
+
+def get_transfer_peers(peer_api_uris: [str]) -> Tuple[int, int, int]:
+    """Pick a shard on the first peer and the last peer as a receiver that has no replica of it"""
+    sender_info = get_collection_cluster_info(peer_api_uris[0], COLLECTION_NAME)
+    receiver_info = get_collection_cluster_info(peer_api_uris[-1], COLLECTION_NAME)
+
+    shard_id = sender_info['local_shards'][0]['shard_id']
+    assert get_local_shard_state(peer_api_uris[-1], shard_id) is None, receiver_info
+
+    return sender_info['peer_id'], receiver_info['peer_id'], shard_id
+
+
+def request_transfer(peer_api_uri: str, operation: str, shard_id: int, from_peer_id: int, to_peer_id: int):
+    transfer = {
+        "shard_id": shard_id,
+        "from_peer_id": from_peer_id,
+        "to_peer_id": to_peer_id,
+    }
+    if operation != "abort_transfer":
+        transfer["method"] = "snapshot"
+
+    r = requests.post(f"{peer_api_uri}/collections/{COLLECTION_NAME}/cluster", json={operation: transfer})
+    assert_http_ok(r)
+
+
+def assert_consistent_point_counts(peer_api_uris: [str], expected_count: Optional[int] = None):
+    counts = []
+    for uri in peer_api_uris:
+        r = requests.post(
+            f"{uri}/collections/{COLLECTION_NAME}/points/count", json={
+                "exact": True
+            }
+        )
+        assert_http_ok(r)
+        counts.append(r.json()["result"]['count'])
+
+    assert len(set(counts)) == 1, counts
+    if expected_count is not None:
+        assert counts[0] == expected_count, counts
+
+
+# Replicate a shard, abort the transfer right away and replicate it again
+# Test that the second transfer completes and data on all nodes is consistent
 def test_shard_snapshot_transfer_cancel(tmp_path: pathlib.Path):
     assert_project_root()
 
-    # seed port to reuse the same port for the restarted nodes
     peer_api_uris, peer_dirs, bootstrap_uri = start_cluster(tmp_path, N_PEERS)
 
     create_collection(peer_api_uris[0], shard_number=N_SHARDS, replication_factor=N_REPLICA)
@@ -48,82 +114,36 @@ def test_shard_snapshot_transfer_cancel(tmp_path: pathlib.Path):
     # Insert some initial number of points
     upsert_random_points(peer_api_uris[0], 100)
 
-    transfer_collection_cluster_info = get_collection_cluster_info(peer_api_uris[0], COLLECTION_NAME)
-    receiver_collection_cluster_info = get_collection_cluster_info(peer_api_uris[2], COLLECTION_NAME)
+    from_peer_id, to_peer_id, shard_id = get_transfer_peers(peer_api_uris)
 
-    from_peer_id = transfer_collection_cluster_info['peer_id']
-    to_peer_id = receiver_collection_cluster_info['peer_id']
+    request_transfer(peer_api_uris[0], "replicate_shard", shard_id, from_peer_id, to_peer_id)
+    request_transfer(peer_api_uris[0], "abort_transfer", shard_id, from_peer_id, to_peer_id)
+    request_transfer(peer_api_uris[0], "replicate_shard", shard_id, from_peer_id, to_peer_id)
 
-    shard_id = transfer_collection_cluster_info['local_shards'][0]['shard_id']
-
-    # Transfer shard from one node to another
-
-    # Move shard `shard_id` to peer `target_peer_id`
-    r = requests.post(
-        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/cluster", json={
-            "replicate_shard": {
-                "shard_id": shard_id,
-                "from_peer_id": from_peer_id,
-                "to_peer_id": to_peer_id,
-                "method": "snapshot"
-            }
-        })
-    assert_http_ok(r)
-
-    # Cancel shard transfer
-    r = requests.post(
-        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/cluster", json={
-            "abort_transfer": {
-                "shard_id": shard_id,
-                "from_peer_id": from_peer_id,
-                "to_peer_id": to_peer_id,
-            }
-        })
-    assert_http_ok(r)
-
-    r = requests.post(
-        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/cluster", json={
-            "replicate_shard": {
-                "shard_id": shard_id,
-                "from_peer_id": from_peer_id,
-                "to_peer_id": to_peer_id,
-                "method": "snapshot"
-            }
-        })
-    assert_http_ok(r)
-
-    # Wait for end of shard transfer
+    # Wait for end of shard transfer, then for all peers to apply its result
     wait_for_collection_shard_transfers_count(peer_api_uris[0], COLLECTION_NAME, 0)
+    wait_for_same_applied_commit(peer_api_uris)
 
-    receiver_collection_cluster_info = get_collection_cluster_info(peer_api_uris[2], COLLECTION_NAME)
-    number_local_shards = len(receiver_collection_cluster_info['local_shards'])
-    assert number_local_shards == 2
-
-    # Point counts must be consistent across nodes
-    counts = []
+    # The receiver now has an active replica of the shard, next to its own shard
+    assert get_local_shard_state(peer_api_uris[-1], shard_id) == "Active"
+    assert get_collection_local_shards_count(peer_api_uris[-1], COLLECTION_NAME) == 2
     for uri in peer_api_uris:
-        r = requests.post(
-            f"{uri}/collections/{COLLECTION_NAME}/points/count", json={
-                "exact": True
-            }
-        )
-        assert_http_ok(r)
-        counts.append(r.json()["result"]['count'])
-    assert counts[0] == counts[1] == counts[2] == 100
+        assert check_all_replicas_active(uri, COLLECTION_NAME)
+
+    assert_consistent_point_counts(peer_api_uris, expected_count=100)
 
 
-# Transfer shards from one node to another and cancel while applying updates in parallel
+# Move a shard while a fast stream of updates is sent to the cluster and abort the transfer
 #
-# A fast stream of updates is sent to the cluster, the queue proxy will not be
-# able to keep up with it transferring all updates to the receiving node. If we
-# cancel ater 5 seconds during this process, cancellation should still happen
-# normally within 3 seconds.
+# The queue proxy cannot keep up with forwarding all updates to the receiving
+# node. Aborting the transfer must still take effect on the receiver within
+# `CANCEL_TIMEOUT_SEC`.
 #
-# Test that data on the both sides is consistent
+# Test that the sender keeps its shard, the receiver drops its partial one, and
+# data on all nodes is consistent
 def test_shard_snapshot_transfer_cancel_during_updates(tmp_path: pathlib.Path):
     assert_project_root()
 
-    # seed port to reuse the same port for the restarted nodes
     peer_api_uris, peer_dirs, bootstrap_uri = start_cluster(tmp_path, N_PEERS)
 
     create_collection(peer_api_uris[0], shard_number=N_SHARDS, replication_factor=N_REPLICA)
@@ -135,73 +155,43 @@ def test_shard_snapshot_transfer_cancel_during_updates(tmp_path: pathlib.Path):
     # Insert some initial number of points
     upsert_random_points(peer_api_uris[0], 10000)
 
+    from_peer_id, to_peer_id, shard_id = get_transfer_peers(peer_api_uris)
+
     # Start pushing points to the cluster
-    upload_process_1 = run_update_points_in_background(peer_api_uris[0], COLLECTION_NAME, init_offset=100)
-    upload_process_2 = run_update_points_in_background(peer_api_uris[1], COLLECTION_NAME, init_offset=10000)
-    upload_process_3 = run_update_points_in_background(peer_api_uris[2], COLLECTION_NAME, init_offset=20000)
+    upload_processes = [
+        run_update_points_in_background(peer_api_uris[0], COLLECTION_NAME, init_offset=100),
+        run_update_points_in_background(peer_api_uris[1], COLLECTION_NAME, init_offset=10000),
+        run_update_points_in_background(peer_api_uris[2], COLLECTION_NAME, init_offset=20000),
+    ]
 
-    transfer_collection_cluster_info = get_collection_cluster_info(peer_api_uris[0], COLLECTION_NAME)
-    receiver_collection_cluster_info = get_collection_cluster_info(peer_api_uris[2], COLLECTION_NAME)
+    try:
+        request_transfer(peer_api_uris[0], "move_shard", shard_id, from_peer_id, to_peer_id)
+    finally:
+        # Stop right away: with a longer stream of updates the snapshot transfer would
+        # never get through, and the processes must not outlive a failed request
+        stop_processes(upload_processes)
 
-    from_peer_id = transfer_collection_cluster_info['peer_id']
-    to_peer_id = receiver_collection_cluster_info['peer_id']
-
-    shard_id = transfer_collection_cluster_info['local_shards'][0]['shard_id']
-
-    # Transfer shard from one node to another
-
-    # Move shard `shard_id` to peer `target_peer_id`
-    r = requests.post(
-        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/cluster", json={
-            "move_shard": {
-                "shard_id": shard_id,
-                "from_peer_id": from_peer_id,
-                "to_peer_id": to_peer_id,
-                "method": "snapshot"
-            }
-        })
-    assert_http_ok(r)
-
-    upload_process_1.kill()
-    upload_process_2.kill()
-    upload_process_3.kill()
-
-    # Cancel shard transfer
-    cancel_at = time.time()
-    r = requests.post(
-        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/cluster", json={
-            "abort_transfer": {
-                "shard_id": shard_id,
-                "from_peer_id": from_peer_id,
-                "to_peer_id": to_peer_id,
-            }
-        })
-    assert_http_ok(r)
+    cancel_at = time.monotonic()
+    request_transfer(peer_api_uris[0], "abort_transfer", shard_id, from_peer_id, to_peer_id)
 
     # The abort request returns once peer 0 applied it, the receiver can lag behind. It may
-    # still be applying the transfer start, which registers the transfer only after creating
-    # the local shard. Wait until all peers applied the abort.
+    # still be applying the transfer start, which creates the local shard before registering
+    # the transfer. Wait for the receiver to apply everything peer 0 committed, the abort included.
+    abort_commit = get_commit(peer_api_uris[0])
+    wait_for(has_applied_commit, peer_api_uris[-1], abort_commit)
+    wait_for_collection_shard_transfers_count(peer_api_uris[-1], COLLECTION_NAME, 0)
+
+    # Cancellation must take effect on the receiver within the time limit
+    cancel_duration = time.monotonic() - cancel_at
+    assert cancel_duration <= CANCEL_TIMEOUT_SEC, f"cancellation took {cancel_duration:.2f}s"
+
+    # The sender keeps its shard, the receiver dropped the partial one
+    assert get_local_shard_state(peer_api_uris[0], shard_id) == "Active"
+    assert get_local_shard_state(peer_api_uris[-1], shard_id) is None
+    assert get_collection_local_shards_count(peer_api_uris[-1], COLLECTION_NAME) == 1
+
+    # Point counts must be consistent across nodes once all of them applied the abort
     wait_for_same_applied_commit(peer_api_uris)
-
-    # Wait for end of shard transfer
-    wait_for_collection_shard_transfers_count(peer_api_uris[2], COLLECTION_NAME, 0)
-
-    # Cancellation must happen within 3 seconds
-    assert (time.time() - cancel_at) <= 3
-
-    # Should have only one local shard since transfer was cancelled
-    receiver_collection_cluster_info = get_collection_cluster_info(peer_api_uris[2], COLLECTION_NAME)
-    number_local_shards = len(receiver_collection_cluster_info['local_shards'])
-    assert number_local_shards == 1
-
-    # Point counts must be consistent across nodes
-    counts = []
     for uri in peer_api_uris:
-        r = requests.post(
-            f"{uri}/collections/{COLLECTION_NAME}/points/count", json={
-                "exact": True
-            }
-        )
-        assert_http_ok(r)
-        counts.append(r.json()["result"]['count'])
-    assert counts[0] == counts[1] == counts[2]
+        assert check_all_replicas_active(uri, COLLECTION_NAME)
+    assert_consistent_point_counts(peer_api_uris)
