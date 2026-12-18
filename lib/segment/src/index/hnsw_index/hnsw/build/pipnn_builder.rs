@@ -9,6 +9,7 @@ use log::debug;
 use rand::RngExt as _;
 
 use super::block::Block;
+use super::block_seeder::BlockSeeder;
 use super::context::MainGraphProgress;
 use super::graph_builder::GraphBuilderMethod;
 use super::local_builder::LocalBuilder;
@@ -26,6 +27,7 @@ use crate::index::hnsw_index::gpu::pipnn::{GpuScorer, new_gpu_matrix_scorer};
 use crate::index::hnsw_index::graph_algorithm::{MainGraphAlgorithm, PipnnSettings};
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::FINISH_MAIN_GRAPH_LOG_MESSAGE;
+use crate::index::hnsw_index::hnsw::old_index::OldIndex;
 #[cfg(feature = "gpu")]
 use crate::index::hnsw_index::pipnn::prune_backend::PruneBackend;
 use crate::index::hnsw_index::pipnn::vectors::IndexBuildVectors;
@@ -158,7 +160,8 @@ fn count_gpu_pipnn_build(stats: &GpuStats) {
 }
 
 /// Builds every level of the main graph with PiPNN: from overlapping leaves scored with matrix
-/// products, without searching the graph. Payload blocks are built with HNSW.
+/// products, without searching the graph. Payload blocks are built with HNSW, starting from the
+/// links of an old graph if one is given, see [`Self::seed_blocks_from`].
 pub(super) struct PipnnBuilder<'a> {
     pub local: LocalBuilder<'a>,
     /// The vectors HNSW scores: the quantized ones where configured. Every phase of the PiPNN
@@ -178,9 +181,17 @@ pub(super) struct PipnnBuilder<'a> {
     #[cfg(feature = "gpu")]
     gpu_stats: Option<Arc<GpuStats>>,
     settings: PipnnSettings,
+    /// Starts payload blocks from the links of an old graph, if set.
+    blocks: Option<BlockSeeder<'a>>,
 }
 
 impl<'a> PipnnBuilder<'a> {
+    /// Start the payload blocks from the links of `old`, the graph of an older segment that
+    /// this build replaces instead of healing it.
+    pub fn seed_blocks_from(&mut self, old: &'a OldIndex<'a>) {
+        self.blocks = Some(BlockSeeder::new(old));
+    }
+
     /// PiPNN for the main graph of `local`, if it applies: the main graph is still to be built,
     /// it has at least `PIPNN_MIN_POINTS` points, and their vectors have a matrix scorer.
     /// Otherwise `local` comes back.
@@ -216,6 +227,7 @@ impl<'a> PipnnBuilder<'a> {
             #[cfg(feature = "gpu")]
             gpu_stats: None,
             settings,
+            blocks: None,
         })
     }
 
@@ -340,6 +352,11 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
         points: &[PointOffsetType],
         counter: &AtomicU64,
     ) -> OperationResult<()> {
+        if let Some(blocks) = &mut self.blocks
+            && blocks.applies(&self.local)
+        {
+            return blocks.build_block(&mut self.local, points, counter);
+        }
         let block = Block::new(&self.local.ctx, points);
         let local_ids = (0..points.len() as PointOffsetType).collect::<Vec<_>>();
         block.insert(&local_ids, self.local.pool.get()?, counter)?;
@@ -348,11 +365,15 @@ impl GraphBuilderMethod for PipnnBuilder<'_> {
     }
 
     fn finalize(self) -> OperationResult<(GraphLayersBuilder, usize)> {
+        if let Some(blocks) = &self.blocks {
+            blocks.log();
+        }
         Ok(self.local.finalize())
     }
 
     fn seeds_payload_blocks(&self) -> bool {
-        // Never heals: picked without an old index, or when the old one covers too few points
-        false
+        self.blocks
+            .as_ref()
+            .is_some_and(|blocks| blocks.applies(&self.local))
     }
 }

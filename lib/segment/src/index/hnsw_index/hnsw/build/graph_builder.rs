@@ -23,7 +23,7 @@ use crate::index::hnsw_index::gpu::gpu_devices_manager::LockedGpuDevice;
 use crate::index::hnsw_index::graph_algorithm::MainGraphAlgorithm;
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::hnsw::SINGLE_THREADED_HNSW_BUILD_THRESHOLD;
-use crate::index::hnsw_index::hnsw::old_index::{OldIndex, payload_links_reusable};
+use crate::index::hnsw_index::hnsw::old_index::OldIndex;
 #[cfg(feature = "gpu")]
 use crate::vector_storage::VectorStorageRead as _;
 
@@ -92,13 +92,6 @@ const MISSING_POINT_INSERTIONS: f64 = 2.0;
 /// faster with half of the points lacking.
 const PIPNN_INSERTIONS_PER_POINT: f64 = 0.2;
 
-/// The least share of the points of the new index an old graph must hold for healing to be
-/// picked over PiPNN because it starts the payload blocks from the old links, see
-/// [`FromScratchMethod::worth_healing`]. Healing seeds only the points the old graph holds, so
-/// it saves less on the blocks the fewer it holds: with 10 to 20 tenants, healing broke even
-/// with PiPNN at 45 to 60% coverage.
-const MIN_PAYLOAD_SEEDING_COVERAGE: f64 = 0.5;
-
 /// How `select` builds the graph from scratch, without the old one: PiPNN if `main_graph` asks
 /// for it and it applies, see [`PipnnBuilder::new`], HNSW if not. Points keep their levels from
 /// the old graph.
@@ -123,25 +116,16 @@ impl<'a> FromScratchMethod<'a> {
     ///
     /// Over PiPNN, if healing takes at most as long, counted in HNSW insertions: one for each
     /// point the old graph lacks, and [`MISSING_POINT_INSERTIONS`] for each of its points missing
-    /// in the new index, against [`PIPNN_INSERTIONS_PER_POINT`] for each point. Also when
-    /// healing starts the payload blocks of the `payload_indexes` fields from the links of `old`,
-    /// which it does where the payload links keep their size, and `old` holds at least
-    /// [`MIN_PAYLOAD_SEEDING_COVERAGE`] of the points: PiPNN builds the blocks from scratch, and
-    /// they can take longer than the main graph. With one tenant field, healing a graph holding
-    /// half of the points was already about as fast as PiPNN, and twice as fast at 80%.
-    fn worth_healing(&self, old: &OldIndex<'_>, payload_indexes: usize) -> bool {
+    /// in the new index, against [`PIPNN_INSERTIONS_PER_POINT`] for each point.
+    ///
+    /// Payload blocks don't change the choice: PiPNN starts them from the links of `old` just
+    /// like healing does, see [`PipnnBuilder::seed_blocks_from`].
+    fn worth_healing(&self, old: &OldIndex<'_>) -> bool {
         let local = match self {
             Self::Hnsw(_) => return true,
             Self::Pipnn(builder) => &builder.local,
         };
         let points = local.points.len();
-        if payload_indexes > 0
-            && payload_links_reusable(local.ctx.block_params.hnsw_m, &old.index.config)
-            && old.reused_points() as f64 >= MIN_PAYLOAD_SEEDING_COVERAGE * points as f64
-        {
-            debug!("Healing: payload blocks start from the links of the old graph");
-            return true;
-        }
         let inserted = points.saturating_sub(old.reused_points());
         let healing = inserted as f64 + MISSING_POINT_INSERTIONS * old.missing_points() as f64;
         let pipnn = PIPNN_INSERTIONS_PER_POINT * points as f64;
@@ -190,12 +174,13 @@ impl<'a> GraphBuilder<'a> {
     ///    graph, and what fails on the GPU is built by the method of rules 3 and 5, which the
     ///    GPU method keeps for the whole build: the old graph is healed if the GPU fails.
     /// 3. An old graph worth healing: healing. Where rule 4 picks PiPNN, only an old graph that
-    ///    lacks few of the points and lost few is, or one holding at least half of the points
-    ///    whose payload links seed the payload blocks: healing one that lacks or lost more of
-    ///    them takes longer than a PiPNN build, see [`FromScratchMethod::worth_healing`].
+    ///    lacks few of the points and lost few is: healing one that lacks or lost more of them
+    ///    takes longer than a PiPNN build, see [`FromScratchMethod::worth_healing`].
     /// 4. PiPNN, if `options.main_graph` is PiPNN and it applies, see [`PipnnBuilder::new`].
     ///    The caller resolves `main_graph` from the `indexing_algorithm` and `indexing_effort`
-    ///    of the HNSW config and the `pipnn_graph_building` feature flag.
+    ///    of the HNSW config and the `pipnn_graph_building` feature flag. With an old graph not
+    ///    worth healing, the payload blocks start from its links as they would when healing,
+    ///    see [`PipnnBuilder::seed_blocks_from`]. Not with a remote indexer, which builds them.
     /// 5. Otherwise, HNSW.
     ///
     /// With remote indexing, rule 3 comes before rule 2, followed by: a remote indexer, if
@@ -221,8 +206,7 @@ impl<'a> GraphBuilder<'a> {
 
         let local = LocalBuilder::new(ctx, pool, rng, old_index)?;
         let from_scratch = FromScratchMethod::new(local, main_graph.clone());
-        let worth_healing =
-            old_index.filter(|old| from_scratch.worth_healing(old, payload_indexes));
+        let worth_healing = old_index.filter(|old| from_scratch.worth_healing(old));
 
         if let Some(remote) = remote {
             let local = from_scratch.local();
@@ -254,7 +238,7 @@ impl<'a> GraphBuilder<'a> {
             && from_scratch.local().ctx.vector_storage.total_vector_count()
                 >= SINGLE_THREADED_HNSW_BUILD_THRESHOLD
         {
-            return match Self::without_gpu(from_scratch, worth_healing) {
+            return match Self::without_gpu(from_scratch, old_index, worth_healing) {
                 Self::Pipnn(pipnn) => Ok(Self::Pipnn(pipnn.with_gpu(gpu_device)?)),
                 // `without_gpu` picks neither `Gpu` nor `Remote`
                 cpu @ (Self::Hnsw(_) | Self::Healing(_) | Self::Gpu(_)) => {
@@ -267,7 +251,7 @@ impl<'a> GraphBuilder<'a> {
         #[cfg(not(feature = "gpu"))]
         let _ = (gpu_device, has_payload_blocks);
 
-        Ok(Self::without_gpu(from_scratch, worth_healing))
+        Ok(Self::without_gpu(from_scratch, old_index, worth_healing))
     }
 
     /// GPU HNSW, with `cpu` building what the GPU fails to build. `cpu` alone if the GPU fails
@@ -280,19 +264,22 @@ impl<'a> GraphBuilder<'a> {
         })
     }
 
-    /// The method `select` picks without a GPU: healing `old_index` if given, `from_scratch` if
-    /// not.
+    /// The method `select` picks without a GPU: healing `worth_healing` if given,
+    /// `from_scratch` if not. A PiPNN build from scratch starts its payload blocks from
+    /// `old_index`, if there is one.
     fn without_gpu(
-        from_scratch: FromScratchMethod<'a>,
+        mut from_scratch: FromScratchMethod<'a>,
         old_index: Option<&'a OldIndex<'a>>,
+        worth_healing: Option<&'a OldIndex<'a>>,
     ) -> Self {
-        match old_index {
-            Some(old_index) => Self::Healing(HealingBuilder::from_local(
-                from_scratch.into_local(),
-                old_index,
-            )),
-            None => Self::from(from_scratch),
+        if let Some(old) = worth_healing {
+            return Self::Healing(HealingBuilder::from_local(from_scratch.into_local(), old));
         }
+        match (&mut from_scratch, old_index) {
+            (FromScratchMethod::Pipnn(builder), Some(old)) => builder.seed_blocks_from(old),
+            (FromScratchMethod::Pipnn(_), None) | (FromScratchMethod::Hnsw(_), _) => {}
+        }
+        Self::from(from_scratch)
     }
 
     /// Link the blocks of one field worth building, given the graph built so far. Call once per

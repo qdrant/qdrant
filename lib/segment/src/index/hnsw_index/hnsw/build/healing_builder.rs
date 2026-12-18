@@ -1,13 +1,10 @@
-mod seeds;
-
 use std::ops::Deref as _;
 use std::sync::atomic::AtomicU64;
 
 use common::types::PointOffsetType;
 use log::debug;
 
-use self::seeds::BlockSeeds;
-use super::block::Block;
+use super::block_seeder::BlockSeeder;
 use super::context::MainGraphProgress;
 use super::graph_builder::GraphBuilderMethod;
 use super::hnsw_builder::HnswBuilder;
@@ -16,22 +13,16 @@ use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::graph_layers_healer::GraphLayersHealer;
 use crate::index::hnsw_index::hnsw::FINISH_MAIN_GRAPH_LOG_MESSAGE;
-use crate::index::hnsw_index::hnsw::old_index::{OldIndex, payload_links_reusable};
-use crate::vector_storage::VectorStorageRead as _;
+use crate::index::hnsw_index::hnsw::old_index::OldIndex;
 
 /// Heals the graph of an older segment, then inserts the points it lacks with HNSW.
 ///
 /// Payload blocks start from the links their points had to each other in the old graph, if it
-/// has payload links of the same size; see [`BlockSeeds`]. The rest is built with HNSW.
+/// has payload links of the same size; see [`BlockSeeder`]. The rest is built with HNSW.
 pub(super) struct HealingBuilder<'a> {
     hnsw: HnswBuilder<'a>,
     old: &'a OldIndex<'a>,
-    /// Allocated only when the first payload block is seeded on the CPU.
-    seeds: Option<BlockSeeds<'a>>,
-    /// Points of the blocks built, for the log.
-    block_points: usize,
-    /// Of them, the points that kept their links from the old graph.
-    seeded_points: usize,
+    blocks: BlockSeeder<'a>,
 }
 
 impl<'a> HealingBuilder<'a> {
@@ -40,9 +31,7 @@ impl<'a> HealingBuilder<'a> {
         Self {
             hnsw: HnswBuilder(local),
             old,
-            seeds: None,
-            block_points: 0,
-            seeded_points: 0,
+            blocks: BlockSeeder::new(old),
         }
     }
 
@@ -120,17 +109,12 @@ impl GraphBuilderMethod for HealingBuilder<'_> {
     }
 
     fn finalize(self) -> OperationResult<(GraphLayersBuilder, usize)> {
-        if self.seeds.is_some() {
-            debug!(
-                "seeded {} of {} payload block points from the old graph",
-                self.seeded_points, self.block_points,
-            );
-        }
+        self.blocks.log();
         self.hnsw.finalize()
     }
 
     fn seeds_payload_blocks(&self) -> bool {
-        payload_links_reusable(self.hnsw.0.ctx.block_params.hnsw_m, &self.old.index.config)
+        self.blocks.applies(&self.hnsw.0)
     }
 
     /// Points that kept enough links to the block in the old graph start with them, the rest
@@ -143,22 +127,6 @@ impl GraphBuilderMethod for HealingBuilder<'_> {
         if !self.seeds_payload_blocks() {
             return self.hnsw.build_block(points, counter);
         }
-        self.old.populate_links();
-        let local = &mut self.hnsw.0;
-        check_process_stopped(local.ctx.stopped)?;
-        let seeds = self.seeds.get_or_insert_with(|| {
-            BlockSeeds::new(
-                self.old,
-                local.ctx.block_params.hnsw_m,
-                local.ctx.vector_storage.total_vector_count(),
-            )
-        });
-        let block = Block::new(&local.ctx, points);
-        let to_insert = seeds.seed_block(&block, &local.graph, local.pool.get()?, counter)?;
-        self.block_points += points.len();
-        self.seeded_points += points.len() - to_insert.len();
-        block.insert(&to_insert, local.pool.get()?, counter)?;
-        block.merge_into(&mut local.graph);
-        Ok(())
+        self.blocks.build_block(&mut self.hnsw.0, points, counter)
     }
 }

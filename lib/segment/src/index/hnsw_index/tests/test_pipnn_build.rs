@@ -456,14 +456,13 @@ fn heals_a_pipnn_graph_that_lost_few_points(#[case] delete_every: usize, #[case]
 }
 
 /// After a merge, an old graph is healed only if it holds most of the points: healing one that
-/// lacks many of them takes longer than building a new one with PiPNN. Unless healing starts
-/// the payload blocks from its links, which PiPNN builds from scratch, and the old graph holds
-/// at least half of the points: below that, seeding saves too little.
+/// lacks many of them takes longer than building a new one with PiPNN. Payload blocks don't
+/// change that: PiPNN starts them from the links of the old graph too.
 #[rstest]
 #[case::half_of_the_points(POINTS / 2, false, false)]
 #[case::almost_all_points(POINTS - POINTS / 20, false, true)]
-#[case::most_points_with_payload_blocks(POINTS * 3 / 5, true, true)]
-#[case::a_quarter_of_the_points_with_payload_blocks(POINTS / 4, true, false)]
+#[case::most_points_with_payload_blocks(POINTS * 3 / 5, true, false)]
+#[case::almost_all_points_with_payload_blocks(POINTS - POINTS / 20, true, true)]
 fn heals_only_an_old_graph_holding_most_points(
     #[case] old_points: usize,
     #[case] payload_blocks: bool,
@@ -522,6 +521,75 @@ fn index_colors(segment: &mut Segment, points: usize) {
         .borrow_mut()
         .set_indexed(&JsonPath::new("color"), PayloadSchemaType::Keyword)
         .unwrap();
+}
+
+/// A PiPNN build that replaces an old graph instead of healing it starts the payload blocks
+/// from the old links: points the old graph holds keep many more of their old links than in a
+/// build without it, and filtered search keeps its recall.
+#[test]
+fn pipnn_seeds_payload_blocks_from_an_old_graph() {
+    let _scope = ambient::test_guard();
+    // Lacks 30% of the points: not worth healing
+    let old_points = POINTS * 7 / 10;
+    let old_dir = Builder::new().prefix("old_segment_dir").tempdir().unwrap();
+    let mut old_segment = make_segment_of(old_dir.path(), Distance::Cosine, 42, old_points);
+    index_colors(&mut old_segment, old_points);
+    let old_hnsw_dir = Builder::new().prefix("old_hnsw_dir").tempdir().unwrap();
+    let (old_index, _) = build_index(&old_segment, old_hnsw_dir.path(), ANY_SIZE, 4, 1);
+    let (old_links, _) = graph_links(&old_index);
+    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
+        old_index,
+    )))];
+
+    // The old segment's points come first, at the same offsets
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut segment = make_segment(dir.path(), Distance::Cosine, 42);
+    index_colors(&mut segment, POINTS);
+    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("color"),
+        Match::from("c3".to_string()),
+    )));
+
+    // Share of the level 0 links of the old graph's points that the old graph has too
+    let kept_old_links = |index: &HNSWIndex| {
+        let (links, _) = graph_links(index);
+        let (mut kept, mut total) = (0, 0);
+        for (point, old) in old_links.iter().enumerate().take(old_points) {
+            for link in &links[point][0] {
+                total += 1;
+                kept += usize::from(old[0].contains(link));
+            }
+        }
+        kept as f64 / total as f64
+    };
+
+    let seeded_dir = Builder::new().prefix("seeded_dir").tempdir().unwrap();
+    let (seeded, progress) =
+        build_index_from(&segment, seeded_dir.path(), ANY_SIZE, 4, 1, &old_indices);
+    assert!(!healed(&progress, POINTS), "{progress:?}");
+
+    let fresh_dir = Builder::new().prefix("fresh_dir").tempdir().unwrap();
+    let (fresh, progress) = build_index_from(&segment, fresh_dir.path(), ANY_SIZE, 4, 1, &[]);
+    let main_graph = find_progress(&progress, "main_graph").unwrap();
+    assert_eq!(method_of(main_graph, POINTS), Method::Pipnn);
+
+    let (seeded_kept, fresh_kept) = (kept_old_links(&seeded), kept_old_links(&fresh));
+    let (seeded_recall, fresh_recall) = (
+        filtered_recall(&seeded, Some(&filter), 11),
+        filtered_recall(&fresh, Some(&filter), 11),
+    );
+    println!(
+        "old links kept: seeded {seeded_kept:.3}, fresh {fresh_kept:.3}; \
+         filtered recall: seeded {seeded_recall:.3}, fresh {fresh_recall:.3}"
+    );
+    assert!(
+        seeded_kept >= fresh_kept + 0.1,
+        "old links kept: seeded {seeded_kept}, fresh {fresh_kept}",
+    );
+    assert!(
+        seeded_recall >= fresh_recall - 0.05,
+        "filtered recall: seeded {seeded_recall}, fresh {fresh_recall}",
+    );
 }
 
 /// Payload blocks over a PiPNN main graph: blocks of a keyword and an integer field are built
