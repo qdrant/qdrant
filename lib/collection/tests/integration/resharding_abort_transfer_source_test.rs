@@ -464,6 +464,51 @@ async fn test_abort_resharding_down_cleans_late_write() {
     wait_for_total(&collection, POINTS, QUICK).await;
 }
 
+/// A late write leaves points outside the hash ring until its check deletes them, a snapshot taken
+/// in between may archive them
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_shard_snapshot_marks_during_stray_point_check() {
+    let (dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+
+    let check = collection.hold_stray_point_check(RECEIVER).await.unwrap();
+    assert!(shard_snapshot_has_marker(&dir, &collection, RECEIVER).await);
+
+    // The shard is not marked, the snapshot only carries a marker while the check is in progress
+    drop(check);
+    assert!(!is_marked(&collection, RECEIVER).await);
+    assert!(!shard_snapshot_has_marker(&dir, &collection, RECEIVER).await);
+}
+
+async fn shard_snapshot_has_marker(
+    dir: &TempDir,
+    collection: &Collection,
+    shard_id: ShardId,
+) -> bool {
+    let temp_dir = Builder::new().prefix("temp").tempdir().unwrap();
+    let snapshot = collection
+        .create_shard_snapshot(shard_id, temp_dir.path())
+        .await
+        .unwrap();
+
+    let unpacked = Builder::new().prefix("unpacked").tempdir().unwrap();
+    tar_unpack_file(
+        &dir.path()
+            .join("snapshots/shards")
+            .join(shard_id.to_string())
+            .join(snapshot.name),
+        unpacked.path(),
+    )
+    .unwrap();
+
+    unpacked.path().join("cleanup_marker.json").exists()
+}
+
 async fn resharding_down_with_copies() -> (TempDir, Collection, ReshardKey) {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = simple_collection_fixture(dir.path(), 2).await;

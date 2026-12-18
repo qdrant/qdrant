@@ -12,10 +12,11 @@
 //! A write routed with the hash ring of the aborted scale-down can still reach a receiver after
 //! its cleanup: from a peer that applies the abort later, or from a request in flight. Points that
 //! a local write inserts outside the shard's hash ring are deleted right after it, or the shard is
-//! marked again if it can't be cleaned now, see [`StrayPointCheck`].
+//! marked again if it can't be cleaned now, see [`StrayPointCheck`]. A snapshot taken while a check
+//! is in progress carries a marker, the archive may hold these points.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cancel::CancellationToken;
 use segment::types::PointIdType;
@@ -26,6 +27,7 @@ use super::clean::{ShardCleanTasks, delete_local_points};
 use crate::hash_ring::HashRingRouter;
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::point_ops::PointOperations;
+use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::ShardId;
 use crate::shards::shard_holder::{ShardHolder, WeakShardHolder};
 
@@ -233,11 +235,44 @@ impl Collection {
             return None;
         }
 
+        // Counted before the write, so a snapshot that archives its points sees the check
+        let replica_set = shard_holder.get_shard(shard_id)?;
+        let in_progress = StrayCheckInProgress::new(replica_set);
+
         Some(StrayPointCheck {
             trigger: self.marker_cleanup_trigger(),
             shard_id,
             point_ids,
+            in_progress,
         })
+    }
+
+    /// Count a stray point check in progress on shard `shard_id` until the result is dropped
+    #[cfg(feature = "testing")]
+    pub async fn hold_stray_point_check(&self, shard_id: ShardId) -> Option<impl Sized> {
+        let shard_holder = self.shards_holder.read().await;
+        let replica_set = shard_holder.get_shard(shard_id)?;
+        Some(StrayCheckInProgress::new(replica_set))
+    }
+}
+
+/// Counts a stray point check in progress on its shard until dropped, see
+/// [`ShardReplicaSet::stray_checks`]
+struct StrayCheckInProgress(Arc<AtomicU64>);
+
+impl StrayCheckInProgress {
+    fn new(replica_set: &ShardReplicaSet) -> Self {
+        replica_set.stray_checks.fetch_add(1, Ordering::AcqRel);
+        // Also counts as a mark, for a snapshot that loaded the marks before and is archiving now.
+        // Counted second, so a snapshot that loads this mark also sees the check.
+        replica_set.cleanup_marks.fetch_add(1, Ordering::AcqRel);
+        Self(replica_set.stray_checks.clone())
+    }
+}
+
+impl Drop for StrayCheckInProgress {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -259,6 +294,7 @@ pub(super) struct StrayPointCheck {
     trigger: MarkerCleanupTrigger,
     shard_id: ShardId,
     point_ids: Vec<PointIdType>,
+    in_progress: StrayCheckInProgress,
 }
 
 impl StrayPointCheck {
@@ -267,6 +303,8 @@ impl StrayPointCheck {
             trigger,
             shard_id,
             point_ids,
+            // Dropped on return, once the delete is in the WAL or the shard is marked
+            in_progress: _in_progress,
         } = self;
 
         let Some(shard_holder) = trigger.weak_shard_holder.upgrade() else {

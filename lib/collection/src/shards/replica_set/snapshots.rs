@@ -86,14 +86,21 @@ impl ShardReplicaSet {
         // before the data is archived: a cleanup may remove the marker before its deletes reach
         // the archive. Once archived, check whether the shard was marked meanwhile: the data may
         // hold copies whose marker a cleanup already removed again.
+        //
+        // A stray point check in progress counts as a marker too: its write may put points outside
+        // the hash ring into the archive before the check deletes them. A check that starts while
+        // the data is archived counts a mark. It raises `stray_checks` before it counts the mark,
+        // so if `marks_before` already includes that mark, the load below sees the check.
         let marks_before = self.cleanup_marks.load(Ordering::Acquire);
         let (cleanup_marker, recheck_marks) = match &*local_read {
             Some(Shard::Local(_) | Shard::ForwardProxy(_) | Shard::QueueProxy(_))
                 if replica_state.is_local =>
             {
-                match read_marker(&self.shard_path) {
-                    Some(_) => (Some(snapshot_marker()?), None),
-                    None => (None, Some(self.cleanup_marks.clone())),
+                let stray_checks = self.stray_checks.load(Ordering::Acquire);
+                if read_marker(&self.shard_path).is_some() || stray_checks > 0 {
+                    (Some(snapshot_marker()?), None)
+                } else {
+                    (None, Some(self.cleanup_marks.clone()))
                 }
             }
             Some(_) | None => (None, None),

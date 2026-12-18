@@ -139,6 +139,11 @@ pub struct ShardReplicaSet {
     snapshot_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     /// Counts cleanup markers written for this shard, so a snapshot notices a mark while it runs
     pub(crate) cleanup_marks: Arc<AtomicU64>,
+    /// Counts stray point checks in progress on this shard
+    ///
+    /// A write checked by one may leave points outside the hash ring until the check deletes them,
+    /// so a snapshot taken meanwhile carries a cleanup marker.
+    pub(crate) stray_checks: Arc<AtomicU64>,
 }
 
 pub type AbortShardTransfer = Arc<dyn Fn(ShardTransfer, &str) + Send + Sync>;
@@ -240,6 +245,7 @@ impl ShardReplicaSet {
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
             cleanup_marks: Default::default(),
+            stray_checks: Default::default(),
         })
     }
 
@@ -374,6 +380,7 @@ impl ShardReplicaSet {
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
             cleanup_marks: Default::default(),
+            stray_checks: Default::default(),
         };
 
         // `active_remote_shards` includes `Active` and `ReshardingScaleDown` replicas!
@@ -1727,4 +1734,5 @@ common::impl_send_sync_checked!(ShardReplicaSet {
     partial_snapshot_meta,
     snapshot_recovery_lock,
     cleanup_marks,
+    stray_checks,
 });
