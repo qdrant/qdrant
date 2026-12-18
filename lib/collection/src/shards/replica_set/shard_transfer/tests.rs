@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use api::grpc::qdrant as grpc;
 use api::grpc::qdrant::points_internal_server::{PointsInternal, PointsInternalServer};
+use api::grpc::qdrant::qdrant_server::{Qdrant, QdrantServer};
 use api::grpc::update_operation::Update;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
@@ -249,16 +250,21 @@ impl PointsInternal for RecordingRemote {
         let waited = waits.contains(&Some(grpc::WaitUntil::Segment as i32));
         self.batches.lock().push(waits);
 
-        // Writes are blocked if the transfer holds `update_lock` while it waits on us
+        // Writes are blocked if the transfer holds `update_lock` while it waits on us.
+        //
+        // Only the first write is timed, it tells whether writes are blocked. If it goes through,
+        // `update_lock` is free and stays free until we respond, so the rest are written without
+        // a timeout. On a slow runner, `count` writes may take longer than `WRITE_BLOCKED_AFTER`
+        // even if they are not blocked.
         if waited && let Some((replica_set, count)) = &self.write_on_wait {
-            let writes = async {
-                for _ in 0..*count {
-                    upsert_point(replica_set, 1000).await;
-                }
-            };
-            let done = tokio::time::timeout(WRITE_BLOCKED_AFTER, writes)
+            let done = tokio::time::timeout(WRITE_BLOCKED_AFTER, upsert_point(replica_set, 1000))
                 .await
                 .is_ok();
+            if done {
+                for _ in 1..*count {
+                    upsert_point(replica_set, 1000).await;
+                }
+            }
             self.writes_done.lock().push(done);
         }
 
@@ -399,6 +405,22 @@ impl PointsInternal for RecordingRemote {
     }
 }
 
+/// The client health checks a remote that hasn't responded within a second, and retries the request
+/// if the health check fails. Answer it, so slow requests are not retried.
+#[tonic::async_trait]
+impl Qdrant for RecordingRemote {
+    async fn health_check(
+        &self,
+        _request: Request<grpc::HealthCheckRequest>,
+    ) -> Result<Response<grpc::HealthCheckReply>, Status> {
+        Ok(Response::new(grpc::HealthCheckReply {
+            title: "test".to_string(),
+            version: "test".to_string(),
+            commit: None,
+        }))
+    }
+}
+
 /// The last batch is sent without waiting, except for its last operation, which is sent on its
 /// own and waited for
 #[tokio::test]
@@ -476,6 +498,7 @@ async fn serve_recording_remote(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let remote_address = listener.local_addr().unwrap();
     let server = tonic::transport::Server::builder()
+        .add_service(QdrantServer::new(remote.clone()))
         .add_service(PointsInternalServer::new(remote.clone()))
         .serve_with_incoming(TcpIncoming::from(listener));
     let server = AbortOnDropHandle::new(tokio::spawn(server));
