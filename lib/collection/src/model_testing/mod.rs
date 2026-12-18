@@ -599,6 +599,11 @@ pub async fn run(
     // `SetRescoringStrategy` ops change it during the run.
     let rescoring_strategy = rescore::initial_rescoring_strategy(seed);
     println!("model_testing: initial rescoring strategy {rescoring_strategy:?}");
+    let mut variation = fixture::FixtureVariation::from_seed(seed);
+    if common::flags::feature_flags().append_only_mutations {
+        variation.keep_searches_on_plain_scan();
+    }
+    println!("model_testing: {variation:?}");
     let (collection_dir, snapshots_dir, collection) = fixture::fixture(
         shard_count,
         storage_path,
@@ -609,6 +614,7 @@ pub async fn run(
         text_params,
         nested_index_setup,
         rescoring_strategy,
+        variation,
     )
     .await;
     // `Arc` so a background `CreateSnapshot` task can hold the collection alive while the main loop
