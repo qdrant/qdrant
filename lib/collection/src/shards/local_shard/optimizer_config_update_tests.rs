@@ -80,7 +80,6 @@ pub mod worker_restart_hooks {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use common::budget::ResourceBudget;
     use common::save_on_disk::SaveOnDisk;
@@ -93,9 +92,25 @@ mod tests {
         clear_worker_restart_hook, install_worker_restart_hook, update_handler_is_stopped,
     };
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
+    use crate::operations::types::CollectionResult;
     use crate::shards::local_shard::LocalShard;
     use crate::shards::shard_trait::ShardOperation;
     use crate::tests::fixtures::create_collection_config;
+
+    /// Restart a shard's optimizer workers, reporting completion through `completed` if given.
+    ///
+    /// Both futures passed to `join_all` below use this helper, so they have the same type while
+    /// still letting the test observe when the failing sibling has returned.
+    async fn restart_shard(
+        shard: &LocalShard,
+        completed: Option<oneshot::Sender<()>>,
+    ) -> CollectionResult<()> {
+        let result = shard.on_optimizer_config_update().await;
+        if let Some(completed) = completed {
+            let _ = completed.send(());
+        }
+        result
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn optimizer_config_update_refreshes_prevent_unoptimized_flag() {
@@ -246,29 +261,38 @@ mod tests {
 
         let (paused_tx, paused_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
+        let (failed_tx, failed_rx) = oneshot::channel();
         install_worker_restart_hook(pause_collection, fail_collection, paused_tx, release_rx);
 
         let release_task = tokio::spawn(async move {
             paused_rx
                 .await
                 .expect("paused shard should reach the window after wait_workers_stops");
+            // Keep the paused shard stopped until the failing sibling has returned its error.
+            // This holds the exact stop-before-restart window open across the sibling failure,
+            // without relying on a wall-clock timeout that slow CI runners can exceed.
+            failed_rx
+                .await
+                .expect("failing shard should return its error");
             let _ = release_tx.send(());
         });
 
-        // Generous timeout: the two-shard stop/rebuild cycle can exceed 5s on loaded
-        // CI runners (notably Windows). The regression check is not weakened by this:
-        // if join_all drops the sibling restart again, the paused shard is never
-        // released and the timeout still fails the test.
-        let result = tokio::time::timeout(
-            Duration::from_secs(30),
-            future::join_all(vec![
-                paused_shard.on_optimizer_config_update(),
-                failing_shard.on_optimizer_config_update(),
-            ]),
-        )
-        .await
-        .expect("worker restart should complete after the paused shard is released");
-        release_task.await.expect("release task should not panic");
+        let result = future::join_all(vec![
+            restart_shard(&paused_shard, None),
+            restart_shard(&failing_shard, Some(failed_tx)),
+        ])
+        .await;
+
+        // If the paused future was dropped before it could send its pause signal, the release task
+        // would wait forever. The assertions below already report that failure, so stop it here.
+        if !release_task.is_finished() {
+            release_task.abort();
+        }
+        match release_task.await {
+            Ok(()) => {}
+            Err(err) if err.is_cancelled() => {}
+            Err(err) => panic!("release task failed: {err}"),
+        }
         clear_worker_restart_hook();
 
         assert!(
