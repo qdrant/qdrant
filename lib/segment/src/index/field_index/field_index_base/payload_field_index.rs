@@ -7,8 +7,6 @@ use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
-use crate::index::query_optimization::except_plan::ExceptSizes;
-use crate::index::query_optimization::point_set::PointSetContext;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, PayloadKeyType};
 
@@ -77,19 +75,30 @@ pub trait PayloadFieldIndexRead {
         _condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>>;
 
-    /// For a `match: except` condition: a checker that reads the points of the excluded
-    /// values up front, so a point outside them is checked from memory, if `plan`
-    /// accepts the sizes (see [`ExceptSizes`]). `plan` returns how the set is used,
-    /// which picks its representation.
+    /// Whether every point holds at most one value in this index. `false` if unknown.
     ///
-    /// Returns `Ok(None)` when the index can't serve the condition this way, or `plan`
-    /// declines: the condition is then handled as any other.
-    fn except_checker<'a>(
-        &'a self,
-        _condition: &FieldCondition,
-        _plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
-    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(None)
+    /// Then a point holding a value a condition rejects holds no value it accepts, so the
+    /// points a condition rejects are read without checking them (see
+    /// [`materialize_plan`](crate::index::query_optimization::materialize_plan)).
+    fn is_single_valued(&self) -> bool {
+        false
+    }
+
+    /// Push every point of `0..total_points` that holds no value in this index into
+    /// `sink`, read from memory. Deleted points may be pushed too.
+    ///
+    /// Returns `false`, pushing nothing, if the index can't tell from memory: its
+    /// conditions are then never read as the points they reject.
+    #[must_use = "`false` means the index can't list the points without values"]
+    fn points_without_values_into(
+        &self,
+        _total_points: usize,
+        _sink: &mut impl PointSink,
+    ) -> OperationResult<bool>
+    where
+        Self: Sized,
+    {
+        Ok(false)
     }
 
     /// Index-aware check for conditions that need parameters held by

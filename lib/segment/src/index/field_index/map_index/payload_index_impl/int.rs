@@ -7,7 +7,6 @@ use super::super::MapIndex;
 use super::super::key::MapIndexKey;
 use super::super::read_only::ReadOnlyMapIndex;
 use super::super::read_ops::{MapConditionChecker, MapIndexRead};
-use super::is_except;
 use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
 use crate::index::UniversalReadExt;
@@ -17,8 +16,6 @@ use crate::index::field_index::{
     PrimaryCondition,
 };
 use crate::index::query_estimator::combine_should_estimations;
-use crate::index::query_optimization::except_plan::ExceptSizes;
-use crate::index::query_optimization::point_set::PointSetContext;
 use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{
     AnyVariants, FieldCondition, IntPayloadType, Match, MatchAny, MatchExcept, MatchValue,
@@ -86,20 +83,16 @@ impl PayloadFieldIndexRead for MapIndex<IntPayloadType> {
         Ok(condition_checker_impl(self, condition).map(ConditionCheckerEnum::MapIntWritable))
     }
 
-    fn except_checker<'a>(
-        &'a self,
-        condition: &FieldCondition,
-        plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
-    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        if !is_except(condition) {
-            return Ok(None);
-        }
-        let Some(checker) = condition_checker_impl(self, condition) else {
-            return Ok(None);
-        };
-        Ok(checker
-            .read_excluded(self.is_cold(), plan)?
-            .map(ConditionCheckerEnum::MapIntWritable))
+    fn is_single_valued(&self) -> bool {
+        MapIndexRead::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        super::points_without_values_into(self, total_points, sink)
     }
 }
 
@@ -149,20 +142,16 @@ where
         Ok(condition_checker_impl(self, condition).map(S::condition_checker_map_int))
     }
 
-    fn except_checker<'a>(
-        &'a self,
-        condition: &FieldCondition,
-        plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
-    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        if !is_except(condition) {
-            return Ok(None);
-        }
-        let Some(checker) = condition_checker_impl(self, condition) else {
-            return Ok(None);
-        };
-        Ok(checker
-            .read_excluded(self.is_cold(), plan)?
-            .map(S::condition_checker_map_int))
+    fn is_single_valued(&self) -> bool {
+        MapIndexRead::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        super::points_without_values_into(self, total_points, sink)
     }
 }
 

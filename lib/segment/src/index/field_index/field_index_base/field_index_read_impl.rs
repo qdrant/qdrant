@@ -21,8 +21,6 @@ use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
-use crate::index::query_optimization::except_plan::ExceptSizes;
-use crate::index::query_optimization::point_set::PointSetContext;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -150,24 +148,41 @@ impl PayloadFieldIndexRead for FieldIndex {
         }
     }
 
-    fn except_checker<'a>(
-        &'a self,
-        condition: &FieldCondition,
-        plan: &mut dyn FnMut(ExceptSizes) -> Option<PointSetContext>,
-    ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
+    fn is_single_valued(&self) -> bool {
         match self {
-            FieldIndex::IntIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::DatetimeIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::IntMapIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::KeywordIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::FloatIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::GeoIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::BoolIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::FullTextIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::UuidIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::UuidMapIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::NullIndex(idx) => idx.except_checker(condition, plan),
-            FieldIndex::Nested(idx) => idx.except_checker(condition, plan),
+            FieldIndex::IntIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::DatetimeIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::IntMapIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::KeywordIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::FloatIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::GeoIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::BoolIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::FullTextIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::UuidIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::UuidMapIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::NullIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            FieldIndex::Nested(idx) => idx.is_single_valued(),
+        }
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        match self {
+            FieldIndex::IntIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::DatetimeIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::IntMapIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::KeywordIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::FloatIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::GeoIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::BoolIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::FullTextIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::UuidIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::UuidMapIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::NullIndex(idx) => idx.points_without_values_into(total_points, sink),
+            FieldIndex::Nested(idx) => idx.points_without_values_into(total_points, sink),
         }
     }
 

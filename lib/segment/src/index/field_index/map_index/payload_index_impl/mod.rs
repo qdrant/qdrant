@@ -2,23 +2,30 @@ mod int;
 mod str;
 mod uuid;
 
-use crate::types::{FieldCondition, Match};
+use common::types::PointOffsetType;
 
-/// Whether `condition` is a `match: except`, the only condition
-/// [`PayloadFieldIndexRead::except_checker`](crate::index::field_index::PayloadFieldIndexRead::except_checker)
-/// serves.
-fn is_except(condition: &FieldCondition) -> bool {
-    match &condition.r#match {
-        Some(Match::Except(_)) => true,
-        Some(
-            Match::Value(_)
-            | Match::Text(_)
-            | Match::TextAny(_)
-            | Match::Phrase(_)
-            | Match::Any(_)
-            | Match::Prefix(_)
-            | Match::Substring(_),
-        )
-        | None => false,
+use super::key::MapIndexKey;
+use super::read_ops::MapIndexRead;
+use crate::common::operation_error::OperationResult;
+use crate::index::query_optimization::point_sink::PointSink;
+
+/// [`PayloadFieldIndexRead::points_without_values_into`] for every map index variant:
+/// [`MapIndexRead::has_values`] answers from memory in each of them.
+///
+/// [`PayloadFieldIndexRead::points_without_values_into`]: crate::index::field_index::PayloadFieldIndexRead::points_without_values_into
+fn points_without_values_into<'a, N, T>(
+    index: &T,
+    total_points: usize,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    T: MapIndexRead<'a, N>,
+{
+    for point in 0..total_points as PointOffsetType {
+        if !index.has_values(point)? {
+            sink.push(point);
+        }
     }
+    Ok(true)
 }
