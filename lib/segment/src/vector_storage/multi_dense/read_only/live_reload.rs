@@ -1,4 +1,3 @@
-use common::generic_consts::Random;
 use common::sorted_slice::SortedSlice;
 use common::types::PointOffsetType;
 use common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
@@ -44,20 +43,26 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> LiveReload
     ) -> OperationResult<()> {
         // Offsets first: they say how many inner vectors the new points use.
         self.offsets.live_reload(fs, deleted_points, new_points)?;
-        // Rows are appended in point order; the last range determines the end.
-        if let Some(&last_point) = new_points.last() {
-            let offset = self
-                .offsets
-                .get::<Random>(last_point as usize)
-                .and_then(|offsets| offsets.first().copied())
-                .ok_or_else(|| {
-                    OperationError::service_error(format!(
-                        "Offset of published point {last_point} is missing",
-                    ))
-                })?;
-            self.vectors
-                .live_reload_to(fs, (offset.offset + offset.count) as usize)?;
-        }
+        // The vectors must cover the furthest range any new point uses. The last
+        // point's range is not enough: an empty slot (a point without this
+        // vector) owns no vectors and is stored at offset 0, and a point grown
+        // past its capacity is relocated past later points.
+        let mut vectors_end = 0usize;
+        self.offsets
+            .for_each_in_batch(new_points, |_, offsets| {
+                if let Some(offset) = offsets.first()
+                    && offset.count > 0
+                {
+                    let end = offset.offset as usize + offset.count as usize;
+                    vectors_end = vectors_end.max(end);
+                }
+            })
+            .map_err(|err| {
+                OperationError::service_error(format!(
+                    "Offsets of published points are missing: {err}",
+                ))
+            })?;
+        self.vectors.live_reload_to(fs, vectors_end)?;
         self.deleted.insert_all(deleted_points);
         self.deleted.reload_appended(fs, new_points)?;
 

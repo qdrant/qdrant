@@ -314,4 +314,73 @@ mod tests {
         assert_eq!(reader.total_vector_count(), 2);
         assert!(reader.is_deleted_vector(1));
     }
+
+    /// A batch whose last new point has no vector: its empty slot is stored at
+    /// offset 0, so the rows of the earlier new points must still be published.
+    #[test]
+    fn live_reload_batch_ending_with_empty_slot() {
+        const DIM: usize = 8;
+        let dir = Builder::new()
+            .prefix("ro_multi_trailing_empty")
+            .tempdir()
+            .unwrap();
+        let _scope = ambient::test_guard();
+
+        let multi = |value: VectorElementType, inner: usize| {
+            MultiDenseVectorInternal::try_from(vec![vec![value; DIM]; inner]).unwrap()
+        };
+
+        let mut writer = open_appendable_memmap_multi_vector_storage_impl::<VectorElementType>(
+            dir.path(),
+            DIM,
+            Distance::Dot,
+            MultiVectorConfig::default(),
+            AdviceSetting::Global,
+            false,
+        )
+        .unwrap();
+        writer
+            .insert_vector(0, VectorRef::from(&multi(1.0, 1)))
+            .unwrap();
+        writer.flusher()().unwrap();
+
+        let mut reader =
+            ReadOnlyChunkedMultiDenseVectorStorage::<VectorElementType, MmapFile>::open(
+                &MmapFs,
+                dir.path(),
+                DIM,
+                Distance::Dot,
+                MultiVectorConfig::default(),
+                AdviceSetting::Global,
+                Populate::No,
+            )
+            .unwrap();
+
+        writer
+            .insert_vector(1, VectorRef::from(&multi(2.0, 3)))
+            .unwrap();
+        writer.insert_empty(2).unwrap();
+        writer.flusher()().unwrap();
+
+        let new_ids: Vec<PointOffsetType> = vec![1, 2];
+        reader
+            .live_reload(
+                &MmapFs,
+                &SortedSlice::new(&[]).unwrap(),
+                &SortedSlice::new(&new_ids).unwrap(),
+            )
+            .unwrap();
+
+        let stored = reader.get_vector::<Random>(1);
+        let stored: TypedMultiDenseVectorRef<VectorElementType> =
+            stored.as_vec_ref().try_into().unwrap();
+        assert_eq!(stored.to_owned(), multi(2.0, 3));
+
+        let mut read = Vec::new();
+        reader
+            .read_vectors::<Random, _>([(0usize, 1), (1, 2)], |idx, _, _| read.push(idx))
+            .unwrap();
+        assert_eq!(read, vec![0, 1]);
+        assert!(reader.is_deleted_vector(2));
+    }
 }
