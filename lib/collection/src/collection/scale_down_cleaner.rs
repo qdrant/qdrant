@@ -255,6 +255,15 @@ impl Collection {
         let replica_set = shard_holder.get_shard(shard_id)?;
         Some(replica_set.stray_points.begin_write())
     }
+
+    /// Whether a write that may insert stray points into shard `shard_id` is still pending
+    #[cfg(feature = "testing")]
+    pub async fn has_pending_stray_writes(&self, shard_id: ShardId) -> bool {
+        let shard_holder = self.shards_holder.read().await;
+        shard_holder
+            .get_shard(shard_id)
+            .is_some_and(|replica_set| replica_set.stray_points.has_pending_writes())
+    }
 }
 
 /// Who routed a write to a shard

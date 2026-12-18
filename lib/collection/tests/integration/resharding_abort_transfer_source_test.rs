@@ -459,9 +459,21 @@ async fn test_abort_resharding_down_cleans_late_write() {
         .measured(AmbientContext::new())
         .await
         .unwrap();
-    // Deleted right away, without marking the shard and scanning it again
+    // Deleted in the background, without marking the shard and scanning it again
+    wait_for_stray_point_check(&collection, RECEIVER).await;
     assert!(!is_marked(&collection, RECEIVER).await);
     wait_for_total(&collection, POINTS, QUICK).await;
+}
+
+async fn wait_for_stray_point_check(collection: &Collection, shard_id: ShardId) {
+    let deadline = tokio::time::Instant::now() + QUICK;
+    while collection.has_pending_stray_writes(shard_id).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stray point check of shard {shard_id} must end",
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A late write leaves points outside the hash ring until its check deletes them, a snapshot taken

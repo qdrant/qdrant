@@ -47,6 +47,12 @@ impl StrayPointsTracker {
         PendingStrayWrite(self.0.clone())
     }
 
+    /// Whether a write counted by [`Self::begin_write`] is still pending
+    #[cfg(feature = "testing")]
+    pub fn has_pending_writes(&self) -> bool {
+        self.0.pending_stray_writes.load(Ordering::Acquire) > 0
+    }
+
     /// Start watching for stray points, before a snapshot archives the shard's data
     ///
     /// `shard_path` is the shard's directory, which holds its cleanup marker.
