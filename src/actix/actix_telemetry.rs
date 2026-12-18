@@ -36,11 +36,6 @@ where
     actix_web::dev::forward_ready!(service);
 
     fn call(&self, request: ServiceRequest) -> Self::Future {
-        let match_pattern = request
-            .match_pattern()
-            .unwrap_or_else(|| "unknown".to_owned());
-
-        let request_key = format!("{} {}", request.method(), match_pattern);
         let future = self.service.call(request);
         let telemetry_data = self.telemetry_data.clone();
         Box::pin(async move {
@@ -48,8 +43,13 @@ where
             let response = future.await?;
             let status = response.response().status().as_u16();
 
-            let collection_name = response
-                .request()
+            // Routing has now normalized the path and selected a resource using its guards.
+            let request = response.request();
+            let match_pattern = request
+                .match_pattern()
+                .unwrap_or_else(|| "unknown".to_owned());
+            let request_key = format!("{} {}", request.method(), match_pattern);
+            let collection_name = request
                 .match_info()
                 .get("collection_name")
                 .map(|s| s.to_string());
