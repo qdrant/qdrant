@@ -456,6 +456,8 @@ pub trait InvertedIndex {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use common::ambient;
     use common::ambient::AmbientContext;
     use common::ambient::hw::HwMetric;
@@ -475,7 +477,6 @@ mod tests {
     use crate::index::field_index::full_text_index::inverted_index::on_disk_inverted_index::{
         OnDiskInvertedIndex, POINT_TO_DOC_LEN_FILE, POSTINGS_FILE,
     };
-    use std::collections::HashSet;
 
     fn generate_word() -> String {
         let mut rng = rand::rng();

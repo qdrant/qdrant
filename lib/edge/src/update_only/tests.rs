@@ -1410,6 +1410,7 @@ mod store {
 fn optimizing_target_gets_a_created_appendable() {
     use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
     use shard::operations::point_ops::PointOperations::UpsertPoints;
+
     init_serverless_feature_flags();
     let dir = leader_with_ten_points("edge-update-roll");
 
@@ -1464,6 +1465,7 @@ fn optimizing_target_gets_a_created_appendable() {
 fn empty_manifest_shard_bootstraps_an_appendable() {
     use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
     use shard::operations::point_ops::PointOperations::UpsertPoints;
+
     init_serverless_feature_flags();
     let dir = tempfile::Builder::new()
         .prefix("edge-update-bootstrap")

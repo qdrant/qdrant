@@ -423,9 +423,9 @@ pub mod shared {
 /// asymmetric path is covered by `super::query`.
 #[cfg(test)]
 mod tests {
+    use rand::prelude::StdRng;
     // Anonymous `use _` brings the trait into scope for `StdRng::seed_from_u64`
     // without introducing a name rustc then flags as unused.
-    use rand::prelude::StdRng;
     use rand::{RngExt, SeedableRng as _};
 
     use super::super::shared::{encode_to_nearest_centroid, pack_codes, sample_normal_vec};
