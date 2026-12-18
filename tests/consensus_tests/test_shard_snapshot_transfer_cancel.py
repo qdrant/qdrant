@@ -96,7 +96,12 @@ def get_point_counts(peer_api_uris: [str]) -> List[int]:
 
 
 def point_counts_match(peer_api_uris: [str]) -> bool:
-    return len(set(get_point_counts(peer_api_uris))) == 1
+    # A failed count request must not end the wait early, retry it instead
+    try:
+        return len(set(get_point_counts(peer_api_uris))) == 1
+    except Exception as e:
+        print(f"Failed to get point counts, retrying: {e}")
+        return False
 
 
 def assert_consistent_point_counts(peer_api_uris: [str], expected_count: Optional[int] = None):
@@ -104,7 +109,8 @@ def assert_consistent_point_counts(peer_api_uris: [str], expected_count: Optiona
     try:
         wait_for(point_counts_match, peer_api_uris)
     except Exception:
-        pass  # the assert below reports the counts
+        # Timed out, the assert below reports the counts
+        print_clusters_info(peer_api_uris)
 
     counts = get_point_counts(peer_api_uris)
     assert len(set(counts)) == 1, counts
