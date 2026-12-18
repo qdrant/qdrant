@@ -283,7 +283,8 @@ where
 }
 
 /// For [`Condition::HasId`] and [`Condition::CustomIdChecker`].
-pub struct IdsConditionChecker(AHashSet<PointOffsetType>);
+/// Also holds the matches of a condition checked up front.
+pub struct IdsConditionChecker(pub(crate) AHashSet<PointOffsetType>);
 
 impl ConditionChecker for IdsConditionChecker {
     type Error = OperationError;

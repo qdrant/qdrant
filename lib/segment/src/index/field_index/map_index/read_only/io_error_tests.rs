@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ahash::AHashSet;
 use common::ambient;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
@@ -92,7 +93,7 @@ fn test_on_disk_map_index_propagates_read_errors() {
         key.clone(),
         Match::new_except(AnyVariants::Integers(IndexSet::from_iter([1]))),
     );
-    let retriever = index.value_retriever();
+    let retriever = || index.value_retriever(&AHashSet::from([0]));
 
     let check_healthy = || {
         assert_eq!(filter_ids(&index, &match_value), vec![0, 3]);
@@ -108,7 +109,7 @@ fn test_on_disk_map_index_propagates_read_errors() {
         assert_eq!(payload_block_count(&index, &key).unwrap(), 3);
 
         assert_eq!(
-            retriever(0).unwrap(),
+            retriever().unwrap()(0).unwrap(),
             [Value::from(1), Value::from(2)].into()
         );
     };
@@ -135,8 +136,8 @@ fn test_on_disk_map_index_propagates_read_errors() {
         "estimate MatchExcept",
     );
     assert_injected(payload_block_count(&index, &key), "payload blocks");
-    // `get_values`
-    assert_injected(retriever(0), "formula variable");
+    // `for_points_values`
+    assert_injected(retriever().map(|_| ()), "formula variable");
 
     // The failure was transient: nothing was cached as "absent".
     fail_reads.store(false, Ordering::Relaxed);
