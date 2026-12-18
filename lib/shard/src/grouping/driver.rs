@@ -236,6 +236,7 @@ mod tests {
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(false),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         }
     }
 
@@ -280,6 +281,7 @@ mod tests {
             request.with_payload,
             WithPayloadInterface::Fields(vec!["g".parse().unwrap()])
         );
+        assert!(request.payload_from_index);
 
         // One incomplete group left after the response, but the budget is spent.
         driver.add_points(&[point(1, 1.0, "a")]);
@@ -378,6 +380,7 @@ mod tests {
             },
         );
         let request = driver.next_request().unwrap();
+        assert!(!request.payload_from_index);
 
         // project the payload as a shard would
         let selector = WithPayload::from(request.with_payload)

@@ -12,8 +12,7 @@ use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::entry::ReadSegmentEntry;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::{
-    Filter, HasIdCondition, PointAtOffset, PointIdType, ScoredPoint, WithPayload,
-    WithPayloadInterface, WithVector,
+    Filter, HasIdCondition, PointAtOffset, PointIdType, ScoredPoint, WithPayload, WithVector,
 };
 use shard::query::mmr::mmr_from_points_with_vector;
 use shard::query::planned_query::*;
@@ -109,6 +108,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             with_payload,
             with_vector,
             with_prefetch_scores,
+            payload_from_index,
         } = root_plan;
 
         let mut results = self.recurse_prefetch(
@@ -120,6 +120,11 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             with_prefetch_scores,
         )?;
         results.drain(..offset.min(results.len()));
+
+        let with_payload = WithPayload {
+            from_index: payload_from_index,
+            ..WithPayload::from(with_payload)
+        };
 
         let [result] = self
             .fill_with_payload_or_vectors(vec![results], with_payload, with_vector)?
@@ -277,6 +282,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                     with_payload: false.into(),
                     with_vector: false.into(),
                     scroll_order: ScrollOrder::ByField(order_by),
+                    payload_from_index: false,
                 };
 
                 self.query_scroll(&scroll_request)
@@ -319,6 +325,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                         with_payload: false.into(),
                         with_vector: false.into(),
                         scroll_order: ScrollOrder::Random,
+                        payload_from_index: false,
                     };
 
                     self.query_scroll(&scroll_request)
@@ -451,14 +458,13 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
     pub(super) fn fill_with_payload_or_vectors(
         &self,
         query_response: ShardQueryResponse,
-        with_payload: WithPayloadInterface,
+        with_payload: WithPayload,
         with_vector: WithVector,
     ) -> OperationResult<ShardQueryResponse> {
         self.check_stopped()?;
-        if !with_payload.is_required() && !with_vector.is_enabled() {
+        if !with_payload.enable && !with_vector.is_enabled() {
             return Ok(query_response);
         }
-        let with_payload = WithPayload::from(with_payload);
 
         let mut records_map =
             self.retrieve_located(&query_response, &with_payload, &with_vector)?;

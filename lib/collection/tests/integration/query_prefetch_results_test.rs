@@ -134,6 +134,7 @@ fn request(
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::from(with_prefetch_scores),
+        payload_from_index: false,
     }
 }
 

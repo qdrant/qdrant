@@ -17,6 +17,9 @@ pub trait MapIndexKey: Key + StoredValue + Eq + Display + Debug + 'static {
 
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned;
 
+    /// Whether this key type supports reading exact `group_by` values from the index.
+    const SUPPORTS_GROUP_KEYS: bool = false;
+
     /// Whether this key type supports the prefix index; gates writing its
     /// file at build time. Only string keys support it.
     const SUPPORTS_PREFIX_INDEX: bool = false;
@@ -66,6 +69,7 @@ impl MapIndexKey for str {
         EcoString::from(self)
     }
 
+    const SUPPORTS_GROUP_KEYS: bool = true;
     const SUPPORTS_PREFIX_INDEX: bool = true;
 
     fn prefix_index_bytes(&self) -> Option<&[u8]> {
@@ -102,6 +106,8 @@ impl MapIndexKey for str {
 
 impl MapIndexKey for IntPayloadType {
     type Owned = IntPayloadType;
+
+    const SUPPORTS_GROUP_KEYS: bool = true;
 
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned {
         *self

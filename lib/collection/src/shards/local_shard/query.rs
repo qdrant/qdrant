@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::with_prefetch_scores::WithPrefetchScores;
-use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayloadInterface, WithVector};
+use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayload, WithVector};
 use shard::query::planned_query::RescoreStages;
 use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::text::TextSearchRequestInternal;
@@ -110,11 +110,11 @@ impl LocalShard {
     async fn fill_with_payload_or_vectors(
         &self,
         query_response: ShardQueryResponse,
-        with_payload: WithPayloadInterface,
+        with_payload: WithPayload,
         with_vector: WithVector,
         timeout: Duration,
     ) -> CollectionResult<ShardQueryResponse> {
-        if !with_payload.is_required() && !with_vector.is_enabled() {
+        if !with_payload.enable && !with_vector.is_enabled() {
             return Ok(query_response);
         }
 
@@ -131,7 +131,7 @@ impl LocalShard {
             SegmentsSearcher::retrieve(
                 self.segments.clone(),
                 &point_ids,
-                &(&with_payload).into(),
+                &with_payload,
                 &with_vector,
                 &self.search_runtime,
                 timeout,
@@ -174,6 +174,7 @@ impl LocalShard {
             with_payload,
             with_vector,
             with_prefetch_scores,
+            payload_from_index,
         } = root_plan;
 
         // resolve merging plan
@@ -187,6 +188,11 @@ impl LocalShard {
                 with_prefetch_scores,
             )
             .await?;
+
+        let with_payload = WithPayload {
+            from_index: payload_from_index,
+            ..WithPayload::from(with_payload)
+        };
 
         // fetch payloads and vectors if required
         self.fill_with_payload_or_vectors(results, with_payload, with_vector, timeout)
@@ -324,6 +330,7 @@ impl LocalShard {
                     with_payload: false.into(),
                     with_vector: false.into(),
                     scroll_order: ScrollOrder::ByField(order_by),
+                    payload_from_index: false,
                 };
 
                 self.query_scroll_batch(
@@ -393,6 +400,7 @@ impl LocalShard {
                         with_payload: false.into(),
                         with_vector: false.into(),
                         scroll_order: ScrollOrder::Random,
+                        payload_from_index: false,
                     };
 
                     self.query_scroll_batch(
