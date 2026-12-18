@@ -15,6 +15,7 @@ pub mod graph_layers_builder;
 mod graph_layers_healer;
 pub mod graph_links;
 pub mod hnsw;
+mod link_budget;
 mod links_container;
 mod pipnn;
 pub mod point_scorer;
