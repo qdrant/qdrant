@@ -457,11 +457,13 @@ fn heals_a_pipnn_graph_that_lost_few_points(#[case] delete_every: usize, #[case]
 
 /// After a merge, an old graph is healed only if it holds most of the points: healing one that
 /// lacks many of them takes longer than building a new one with PiPNN. Unless healing starts
-/// the payload blocks from its links, which PiPNN builds from scratch.
+/// the payload blocks from its links, which PiPNN builds from scratch, and the old graph holds
+/// at least half of the points: below that, seeding saves too little.
 #[rstest]
 #[case::half_of_the_points(POINTS / 2, false, false)]
 #[case::almost_all_points(POINTS - POINTS / 20, false, true)]
-#[case::half_of_the_points_with_payload_blocks(POINTS / 2, true, true)]
+#[case::most_points_with_payload_blocks(POINTS * 3 / 5, true, true)]
+#[case::a_quarter_of_the_points_with_payload_blocks(POINTS / 4, true, false)]
 fn heals_only_an_old_graph_holding_most_points(
     #[case] old_points: usize,
     #[case] payload_blocks: bool,

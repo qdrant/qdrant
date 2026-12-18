@@ -92,6 +92,13 @@ const MISSING_POINT_INSERTIONS: f64 = 2.0;
 /// faster with half of the points lacking.
 const PIPNN_INSERTIONS_PER_POINT: f64 = 0.2;
 
+/// The least share of the points of the new index an old graph must hold for healing to be
+/// picked over PiPNN because it starts the payload blocks from the old links, see
+/// [`FromScratchMethod::worth_healing`]. Healing seeds only the points the old graph holds, so
+/// it saves less on the blocks the fewer it holds: with 10 to 20 tenants, healing broke even
+/// with PiPNN at 45 to 60% coverage.
+const MIN_PAYLOAD_SEEDING_COVERAGE: f64 = 0.5;
+
 /// How `select` builds the graph from scratch, without the old one: PiPNN if `main_graph` asks
 /// for it and it applies, see [`PipnnBuilder::new`], HNSW if not. Points keep their levels from
 /// the old graph.
@@ -116,23 +123,25 @@ impl<'a> FromScratchMethod<'a> {
     ///
     /// Over PiPNN, if healing takes at most as long, counted in HNSW insertions: one for each
     /// point the old graph lacks, and [`MISSING_POINT_INSERTIONS`] for each of its points missing
-    /// in the new index, against [`PIPNN_INSERTIONS_PER_POINT`] for each point. Also whenever
+    /// in the new index, against [`PIPNN_INSERTIONS_PER_POINT`] for each point. Also when
     /// healing starts the payload blocks of the `payload_indexes` fields from the links of `old`,
-    /// which it does where the payload links keep their size: PiPNN builds them from scratch, and
-    /// blocks can take longer than the main graph. With one tenant field, healing a graph holding
+    /// which it does where the payload links keep their size, and `old` holds at least
+    /// [`MIN_PAYLOAD_SEEDING_COVERAGE`] of the points: PiPNN builds the blocks from scratch, and
+    /// they can take longer than the main graph. With one tenant field, healing a graph holding
     /// half of the points was already about as fast as PiPNN, and twice as fast at 80%.
     fn worth_healing(&self, old: &OldIndex<'_>, payload_indexes: usize) -> bool {
         let local = match self {
             Self::Hnsw(_) => return true,
             Self::Pipnn(builder) => &builder.local,
         };
+        let points = local.points.len();
         if payload_indexes > 0
             && payload_links_reusable(local.ctx.block_params.hnsw_m, &old.index.config)
+            && old.reused_points() as f64 >= MIN_PAYLOAD_SEEDING_COVERAGE * points as f64
         {
             debug!("Healing: payload blocks start from the links of the old graph");
             return true;
         }
-        let points = local.points.len();
         let inserted = points.saturating_sub(old.reused_points());
         let healing = inserted as f64 + MISSING_POINT_INSERTIONS * old.missing_points() as f64;
         let pipnn = PIPNN_INSERTIONS_PER_POINT * points as f64;
@@ -181,8 +190,9 @@ impl<'a> GraphBuilder<'a> {
     ///    graph, and what fails on the GPU is built by the method of rules 3 and 5, which the
     ///    GPU method keeps for the whole build: the old graph is healed if the GPU fails.
     /// 3. An old graph worth healing: healing. Where rule 4 picks PiPNN, only an old graph that
-    ///    lacks few of the points and lost few is: healing one that lacks or lost more of them
-    ///    takes longer than a PiPNN build, see [`FromScratchMethod::worth_healing`].
+    ///    lacks few of the points and lost few is, or one holding at least half of the points
+    ///    whose payload links seed the payload blocks: healing one that lacks or lost more of
+    ///    them takes longer than a PiPNN build, see [`FromScratchMethod::worth_healing`].
     /// 4. PiPNN, if `options.main_graph` is PiPNN and it applies, see [`PipnnBuilder::new`].
     ///    The caller resolves `main_graph` from the `indexing_algorithm` and `indexing_effort`
     ///    of the HNSW config and the `pipnn_graph_building` feature flag.
