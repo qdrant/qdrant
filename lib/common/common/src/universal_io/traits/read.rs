@@ -95,6 +95,29 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
         Ok(async { Ok(()) }.boxed())
     }
 
+    /// Stage the growth of an append-only file on this open handle, fetching the bytes it grew
+    /// by along, so that the next [`live_reload`](Self::live_reload) makes them readable without
+    /// a remote read, even if the file was opened without populate. The bytes this handle already
+    /// holds stay valid.
+    ///
+    /// For a file whose growth every reader is about to read, such as the vector chunk an
+    /// appendable segment appends to. Same contract as [`live_preload`](Self::live_preload).
+    ///
+    /// Returns `None` if this backend cannot stage a growth on an open handle; the caller opens a
+    /// fresh one instead. Only [`DiskCache`] can: a local backend's reopen is a stat and a remap,
+    /// which a fresh handle staged through a [`CachedReadFs`] does ahead of time.
+    ///
+    /// [`CachedReadFs`]: crate::universal_io::CachedReadFs
+    /// [`DiskCache`]: crate::universal_io::DiskCache
+    fn live_preload_growth<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        let _ = get_file_info;
+
+        Ok(None::<std::future::Ready<UioResult<()>>>)
+    }
+
     /// Prefer [`read_batch`] if you need high performance.
     #[inline]
     fn read<P: AccessPattern, T: Item>(

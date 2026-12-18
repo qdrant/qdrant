@@ -505,6 +505,83 @@ mod tests_mod {
         assert_eq!(&*bytes, &new_data[original_len as usize..]);
     }
 
+    /// `live_preload_growth` fetches the growth with the staged reopen whether or not the
+    /// file was opened with populate: after the apply, the grown blocks, and the block the old
+    /// tail ended in, are local and hold the new bytes.
+    #[test]
+    fn live_preload_growth_makes_growth_resident() {
+        let _scope = ambient::test_guard();
+        let mut scn = Scenario::new(BLOCK_SIZE * 2 + 100);
+        let mut cache = scn.open::<R>(PREFILL);
+        let original_len = scn.data.len() as u64;
+
+        // Cache the partial tail block before the remote grows.
+        let _ = cache
+            .read::<_, u8>(ReadRange::one(original_len - 1), Sequential)
+            .unwrap();
+
+        let new_data = scn.grow_remote(BLOCK_SIZE * 2);
+        let staged = cache
+            .live_preload_growth(scn.snapshot_file_info::<R>())
+            .unwrap()
+            .expect("a disk cache stages its growth");
+        futures::executor::block_on(staged).unwrap();
+
+        // Staging stays invisible until the apply.
+        assert_eq!(cache.len::<u8>().unwrap(), original_len);
+
+        cache.live_reload().unwrap();
+
+        assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
+        let tail_block = (original_len / BLOCK_SIZE as u64) as u32;
+        let end_block = (new_data.len() as u64).div_ceil(BLOCK_SIZE as u64) as u32;
+        assert!(
+            cache.state().unwrap().local.contains(tail_block..end_block),
+            "the growth must be local before any read",
+        );
+        let from = tail_block as usize * BLOCK_SIZE;
+        let bytes = cache
+            .read::<_, u8>(
+                ReadRange::new(from as u64, (new_data.len() - from) as u64),
+                Sequential,
+            )
+            .unwrap();
+        assert_eq!(&*bytes, &new_data[from..]);
+    }
+
+    /// A lazy resize already staged for the same length is staged again as a fetch when the
+    /// growth is asked for; plain `live_preload` keeps the lazy resize.
+    #[test]
+    fn live_preload_growth_replaces_a_staged_resize() {
+        let _scope = ambient::test_guard();
+        let mut scn = Scenario::new(BLOCK_SIZE * 2);
+        let mut cache = scn.open::<R>(PREFILL);
+        let original_len = scn.data.len() as u64;
+        let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
+
+        let new_data = scn.grow_remote(BLOCK_SIZE);
+        let new_block = (original_len / BLOCK_SIZE as u64) as u32;
+
+        let staged = cache.live_preload(scn.snapshot_file_info::<R>()).unwrap();
+        futures::executor::block_on(staged).unwrap();
+        let staged = cache
+            .live_preload_growth(scn.snapshot_file_info::<R>())
+            .unwrap()
+            .expect("a disk cache stages its growth");
+        futures::executor::block_on(staged).unwrap();
+        cache.live_reload().unwrap();
+
+        assert!(
+            cache
+                .state()
+                .unwrap()
+                .local
+                .contains(new_block..new_block + 1)
+        );
+        let bytes = cache.read_whole::<u8>().unwrap();
+        assert_eq!(&*bytes, &new_data[..]);
+    }
+
     /// Staging from within an executor (as the edge live reload drives it)
     /// must not enter a nested one.
     #[test]
