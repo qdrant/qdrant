@@ -353,14 +353,8 @@ where
         Ok(())
     }
 
-    /// Collect a batch of reads and ask the storage to fetch all their pages before
-    /// they are read one by one, so a cold batch waits for overlapping IO instead of
-    /// one synchronous fault per item. The batch goes out in file order, so a remote
-    /// store can fetch adjacent blocks in one request.
-    ///
-    /// Batches smaller than [`MIN_PREFETCH_BATCH`] (graph search checks a dozen
-    /// neighbours at a time) are passed through without a hint. The storage itself
-    /// skips the hint when the file is resident.
+    /// Fetch a batch of reads ahead, so a cold batch waits for overlapping IO
+    /// instead of one synchronous fault per item.
     fn prefetch<Item: bytemuck::Pod, U>(
         &self,
         reads: impl Iterator<Item = (U, ReadRange)>,
@@ -760,9 +754,8 @@ mod tests {
         assert_eq!(called, 1);
     }
 
-    /// A cold batch in random order makes as many requests as one in file order.
     #[test]
-    fn test_values_iter_batch_cold_requests() {
+    fn test_cold_batch_requests_do_not_depend_on_order() {
         const N: PointOffsetType = 20_000;
         let _scope = ambient::test_guard();
         let dir = Builder::new().prefix("point_to_values").tempdir().unwrap();
