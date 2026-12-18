@@ -36,17 +36,21 @@ use segment::json_path::JsonPath;
 use segment::types::{
     Condition, FieldCondition, Filter, HasIdCondition, HasVectorCondition, IsEmptyCondition,
     IsNullCondition, Match, MultiVectorConfig, Payload, PayloadField, PayloadFieldSchema,
-    PayloadSchemaParams, PayloadSchemaType, PointIdType, Slice, SliceCondition, VectorNameBuf,
-    VectorStorageDatatype, WithPayloadInterface, WithVector,
+    PayloadSchemaParams, PayloadSchemaType, PointIdType, QuantizationSearchParams, Slice,
+    SliceCondition, VectorNameBuf, VectorStorageDatatype, WithPayloadInterface, WithVector,
 };
 use segment::vector_storage::turbo::{tq_bits, turbo_storage_roundtrip};
 use serde_json::Value;
 use sparse::common::sparse_vector::SparseVector;
 
-use super::{
-    ALL_CANDIDATES, IdSpace, Model, ModelEntry, VectorCandidate, VectorKind, VectorValue,
-    candidate_of,
+use super::rescore::{
+    QUANTIZATION_CHOICES, RESCORING_STRATEGIES, is_quantization_target, score_checkable_names,
 };
+use super::{
+    ALL_CANDIDATES, IdSpace, Model, ModelEntry, QuantizationKind, VectorCandidate, VectorKind,
+    VectorValue, candidate_of,
+};
+use crate::config::RescoringStrategy;
 use crate::operations::point_ops::UpdateMode;
 use crate::operations::types::Datatype;
 
@@ -317,6 +321,53 @@ pub(super) enum Op {
     /// Delete every point matching a generated boolean filter. The engine resolves the filter to
     /// ids when the op is submitted, like `DeleteByFilter`.
     DeleteByExpr(FilterExpr),
+    /// Verification op: nearest searches that set quantization search params (`rescore`,
+    /// `oversampling`, `ignore`), sent as one batch through `core_search_batch`, or one by one
+    /// through the Query API. Unlike `Search`, scores are checked: when every segment returns
+    /// original-vector scores for a request ([`QuantizationHistory::returns_exact_scores`]), each
+    /// returned score must be the model's exact score, and results must be ordered by it. The
+    /// payload and vectors read back with a result must be the model's.
+    ///
+    /// [`QuantizationHistory::returns_exact_scores`]: super::rescore::QuantizationHistory::returns_exact_scores
+    SearchRescore {
+        requests: Vec<RescoreRequest>,
+        api: RescoreApi,
+    },
+    /// Change the quantization config of one dense vector name (`None` disables it), through the
+    /// path a user's `update_collection` with `vectors.<name>.quantization_config` takes: persist
+    /// the vector params diff, then recreate the optimizers, which rebuild the segments in the
+    /// background. Until they are rebuilt (never, while the optimizer is off), segments of the old
+    /// and new config serve searches side by side. The model's points are untouched.
+    SetQuantization {
+        name: VectorNameBuf,
+        kind: Option<QuantizationKind>,
+    },
+    /// Change the collection's `rescoring_strategy`, as a user's `update_collection` does. Read on
+    /// every search: nothing is rebuilt. The model is untouched.
+    SetRescoringStrategy(RescoringStrategy),
+}
+
+/// One request of a `SearchRescore` op.
+#[derive(Debug, Clone)]
+pub(super) struct RescoreRequest {
+    pub(super) vector_name: VectorNameBuf,
+    pub(super) query: VectorValue,
+    pub(super) limit: usize,
+    pub(super) offset: usize,
+    pub(super) filter_num: Option<i64>,
+    pub(super) quantization: QuantizationSearchParams,
+    pub(super) with_payload: bool,
+    pub(super) with_vector: bool,
+}
+
+/// API a `SearchRescore` op goes through.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RescoreApi {
+    /// All requests in one `core_search_batch`: the requests of a batch share each segment's
+    /// search, and may split it into candidates and final results differently.
+    SearchBatch,
+    /// Each request through `Collection::query`.
+    Query,
 }
 
 /// `QueryText` limit meaning "every match": above any id pool the tester is normally run with.
@@ -415,7 +466,7 @@ pub(super) struct Swarm {
 }
 
 impl Swarm {
-    const N: usize = 50;
+    const N: usize = 53;
 
     /// Op names, aligned 1:1 with `BASE` and the `match` arms in `Op::random`.
     const NAMES: [&'static str; Self::N] = [
@@ -469,6 +520,9 @@ impl Swarm {
         "ScrollByExpr",
         "SearchByExpr",
         "DeleteByExpr",
+        "SearchRescore",
+        "SetQuantization",
+        "SetRescoringStrategy",
     ];
 
     /// Each op's *natural* relative weight — the default distribution before swarm masking.
@@ -539,6 +593,12 @@ impl Swarm {
         5, // ScrollByExpr
         5, // SearchByExpr
         2, // DeleteByExpr
+        6, // SearchRescore
+        // Config change that rebuilds every segment of the vector in the background: rare, so
+        // that segments of several configs coexist for a while rather than churn constantly.
+        1, // SetQuantization
+        // Read on every search, nothing to rebuild: cheap.
+        2, // SetRescoringStrategy
     ];
 
     /// Indices kept enabled in every swarm config: without a way to insert points the run can't
@@ -965,6 +1025,39 @@ impl Op {
                 }
             }
             49 => Op::DeleteByExpr(FilterExpr::random(rng)),
+            50 => {
+                let names = score_checkable_names(active);
+                if names.is_empty() {
+                    return upsert_fallback(rng, active, id_space);
+                }
+                let count = rng.random_range(1..=3);
+                let requests = (0..count)
+                    .map(|_| {
+                        let vector_name = (*names.choose(rng).unwrap()).clone();
+                        random_rescore_request(rng, vector_name)
+                    })
+                    .collect();
+                let api = if rng.random_bool(0.5) {
+                    RescoreApi::SearchBatch
+                } else {
+                    RescoreApi::Query
+                };
+                Op::SearchRescore { requests, api }
+            }
+            51 => {
+                let targets: Vec<_> = active
+                    .iter()
+                    .filter(|name| is_quantization_target(name))
+                    .collect();
+                let Some(name) = targets.choose(rng) else {
+                    return upsert_fallback(rng, active, id_space);
+                };
+                Op::SetQuantization {
+                    name: (*name).clone(),
+                    kind: *QUANTIZATION_CHOICES.choose(rng).unwrap(),
+                }
+            }
+            52 => Op::SetRescoringStrategy(*RESCORING_STRATEGIES.choose(rng).unwrap()),
             n => panic!("unexpected op index {n}"),
         }
     }
@@ -1023,7 +1116,45 @@ impl Op {
             Op::ScrollByExpr(_) => "ScrollByExpr",
             Op::SearchByExpr { .. } => "SearchByExpr",
             Op::DeleteByExpr(_) => "DeleteByExpr",
+            Op::SearchRescore { .. } => "SearchRescore",
+            Op::SetQuantization { .. } => "SetQuantization",
+            Op::SetRescoringStrategy(_) => "SetRescoringStrategy",
         }
+    }
+}
+
+/// A nearest request over `vector_name` with random quantization search params: rescoring left
+/// to the config, forced or turned off; `oversampling` unset, 1 or above; quantization
+/// sometimes ignored. An offset sometimes, so the shard rescores `limit + offset`.
+fn random_rescore_request(rng: &mut impl Rng, vector_name: VectorNameBuf) -> RescoreRequest {
+    let query = random_query_for_name(rng, &vector_name);
+    let rescore = match rng.random_range(0..3) {
+        0 => None,
+        1 => Some(true),
+        _ => Some(false),
+    };
+    let oversampling = match rng.random_range(0..3) {
+        0 => None,
+        1 => Some(1.0),
+        _ => Some(rng.random_range(1.5..=4.0)),
+    };
+    RescoreRequest {
+        vector_name,
+        query,
+        limit: rng.random_range(1..=10),
+        offset: if rng.random_bool(0.3) {
+            rng.random_range(1..=3)
+        } else {
+            0
+        },
+        filter_num: rng.random_bool(0.3).then(|| random_num(rng)),
+        quantization: QuantizationSearchParams {
+            ignore: rng.random_bool(0.1),
+            rescore,
+            oversampling,
+        },
+        with_payload: rng.random_bool(0.5),
+        with_vector: rng.random_bool(0.5),
     }
 }
 
