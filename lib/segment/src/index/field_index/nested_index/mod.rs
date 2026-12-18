@@ -584,13 +584,13 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
 
     fn value_retriever<'a, 'q>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q,
     {
         let elements = if self.inner.is_cold() {
-            (points.iter())
+            (queried_points.iter())
                 .flat_map(|&point| self.element_map.point_elements(point))
                 .collect()
         } else {
@@ -704,7 +704,7 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
 
         // Highest first, so the first element of a point is its best
         let mut seen = BitVec::repeat(false, map.points_upper_bound());
-        let scored_points = scored_elements
+        let queried_points = scored_elements
             .into_iter()
             .filter_map(|ScoredPointOffset { idx, score }| {
                 let point = map.element_point(idx)?;
@@ -713,7 +713,7 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
             })
             .take(limit)
             .collect();
-        Ok(Some(scored_points))
+        Ok(Some(queried_points))
     }
 
     fn as_facet_index(&self) -> Option<impl FacetIndex + '_> {

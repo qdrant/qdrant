@@ -229,7 +229,7 @@ impl PayloadIndexRead for PlainPayloadIndex {
         &'q self,
         _parsed_formula: &'q ParsedFormula,
         _prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
-        _points: &AHashSet<PointOffsetType>,
+        _queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         Err(OperationError::service_error(
             "Formula scoring is not supported by PlainPayloadIndex",

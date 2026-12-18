@@ -165,7 +165,7 @@ where
         &'q self,
         parsed_formula: &'q ParsedFormula,
         prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         let ParsedFormula {
             payload_vars,
@@ -174,7 +174,7 @@ where
             formula,
         } = parsed_formula;
 
-        let payload_retrievers = self.retrievers_map(payload_vars.clone(), points)?;
+        let payload_retrievers = self.retrievers_map(payload_vars.clone(), queried_points)?;
 
         let payload_provider = PayloadProvider::new(self.payload.clone());
         let total = self.available_point_count();
@@ -188,10 +188,13 @@ where
             )?
             .into_iter()
             .map(|(checker, _estimation)| {
+                // A checker reading a cold index would make a storage round trip
+                // per point: check all `queried_points` now, in a batch, and keep
+                // only the matches.
                 if !checker.reads_cold_index() {
                     return Ok(checker);
                 }
-                let mut matches = points.iter().copied().collect::<Vec<_>>();
+                let mut matches = queried_points.iter().copied().collect::<Vec<_>>();
                 let count = checker.check_batched(&mut matches, Select::Matches, Rest::Discard)?;
                 matches.truncate(count);
                 let matches = IdsConditionChecker(matches.into_iter().collect());

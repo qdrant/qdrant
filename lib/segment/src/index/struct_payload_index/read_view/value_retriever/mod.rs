@@ -24,10 +24,13 @@ where
     F: FieldIndexRead,
 {
     /// Prepares optimized functions to extract each of the variables, given a point id.
+    ///
+    /// The functions may only be called with ids from `queried_points`; see
+    /// [`FieldIndexRead::value_retriever`].
     pub(crate) fn retrievers_map<'b, 'q>(
         &'b self,
         variables: HashSet<JsonPath>,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<HashMap<JsonPath, VariableRetrieverFn<'q>>>
     where
         'b: 'q,
@@ -39,8 +42,12 @@ where
         for key in variables {
             let payload_provider = payload_provider.clone();
 
-            let retriever =
-                variable_retriever(self.field_indexes, &key, payload_provider.clone(), points)?;
+            let retriever = variable_retriever(
+                self.field_indexes,
+                &key,
+                payload_provider.clone(),
+                queried_points,
+            )?;
 
             var_retrievers.insert(key, retriever);
         }

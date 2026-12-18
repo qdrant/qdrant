@@ -15,7 +15,7 @@ pub(super) fn variable_retriever<'a, 'q, P, F>(
     indices: &'a AHashMap<JsonPath, Vec<F>>,
     json_path: &JsonPath,
     payload_provider: PayloadProvider<P>,
-    points: &AHashSet<PointOffsetType>,
+    queried_points: &AHashSet<PointOffsetType>,
 ) -> OperationResult<VariableRetrieverFn<'q>>
 where
     P: PayloadStorageRead + 'q,
@@ -26,7 +26,7 @@ where
         Some(indices) => {
             let mut found = None;
             for index in indices {
-                if let Some(retriever) = index.value_retriever(points)? {
+                if let Some(retriever) = index.value_retriever(queried_points)? {
                     found = Some(retriever);
                     break;
                 }

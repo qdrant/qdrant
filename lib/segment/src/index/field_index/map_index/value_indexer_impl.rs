@@ -111,27 +111,27 @@ impl ValueIndexer for MapIndex<UuidIntType> {
 impl MapIndex<str> {
     pub fn value_retriever<'a>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<VariableRetrieverFn<'a>> {
-        value_retriever_str(self, cold_on_disk(self), points)
+        value_retriever_str(self, cold_on_disk(self), queried_points)
     }
 }
 
 impl MapIndex<IntPayloadType> {
     pub fn value_retriever<'a>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<VariableRetrieverFn<'a>> {
-        value_retriever_int(self, cold_on_disk(self), points)
+        value_retriever_int(self, cold_on_disk(self), queried_points)
     }
 }
 
 impl MapIndex<UuidIntType> {
     pub fn value_retriever<'a>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<VariableRetrieverFn<'a>> {
-        value_retriever_uuid(self, cold_on_disk(self), points)
+        value_retriever_uuid(self, cold_on_disk(self), queried_points)
     }
 }
 
@@ -141,9 +141,9 @@ where
 {
     pub fn value_retriever<'a>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<VariableRetrieverFn<'a>> {
-        value_retriever_str(self, read_only_cold_on_disk(self), points)
+        value_retriever_str(self, read_only_cold_on_disk(self), queried_points)
     }
 }
 
@@ -153,9 +153,9 @@ where
 {
     pub fn value_retriever<'a>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<VariableRetrieverFn<'a>> {
-        value_retriever_int(self, read_only_cold_on_disk(self), points)
+        value_retriever_int(self, read_only_cold_on_disk(self), queried_points)
     }
 }
 
@@ -165,9 +165,9 @@ where
 {
     pub fn value_retriever<'a>(
         &'a self,
-        points: &AHashSet<PointOffsetType>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<VariableRetrieverFn<'a>> {
-        value_retriever_uuid(self, read_only_cold_on_disk(self), points)
+        value_retriever_uuid(self, read_only_cold_on_disk(self), queried_points)
     }
 }
 
@@ -177,17 +177,19 @@ where
 fn value_retriever_str<'a, T: MapIndexRead<'a, str> + 'a, S: UniversalRead>(
     index: &'a T,
     cold: Option<&OnDiskMapIndex<str, S>>,
-    points: &AHashSet<PointOffsetType>,
+    queried_points: &AHashSet<PointOffsetType>,
 ) -> OperationResult<VariableRetrieverFn<'a>> {
-    value_retriever(index, cold, points, |v| serde_json::to_value(v).ok())
+    value_retriever(index, cold, queried_points, |v| {
+        serde_json::to_value(v).ok()
+    })
 }
 
 fn value_retriever_int<'a, T: MapIndexRead<'a, IntPayloadType> + 'a, S: UniversalRead>(
     index: &'a T,
     cold: Option<&OnDiskMapIndex<IntPayloadType, S>>,
-    points: &AHashSet<PointOffsetType>,
+    queried_points: &AHashSet<PointOffsetType>,
 ) -> OperationResult<VariableRetrieverFn<'a>> {
-    value_retriever(index, cold, points, |v| {
+    value_retriever(index, cold, queried_points, |v| {
         Some(Value::Number(Number::from(*v)))
     })
 }
@@ -195,19 +197,23 @@ fn value_retriever_int<'a, T: MapIndexRead<'a, IntPayloadType> + 'a, S: Universa
 fn value_retriever_uuid<'a, T: MapIndexRead<'a, UuidIntType> + 'a, S: UniversalRead>(
     index: &'a T,
     cold: Option<&OnDiskMapIndex<UuidIntType, S>>,
-    points: &AHashSet<PointOffsetType>,
+    queried_points: &AHashSet<PointOffsetType>,
 ) -> OperationResult<VariableRetrieverFn<'a>> {
-    value_retriever(index, cold, points, |value| {
+    value_retriever(index, cold, queried_points, |value| {
         Some(Value::String(
             UuidPayloadType::from_u128(*value).to_string(),
         ))
     })
 }
 
+/// See [`FieldIndexRead::value_retriever`](crate::index::field_index::FieldIndexRead::value_retriever).
+/// With `cold` set, the values of all `queried_points` are read now, in one
+/// batched read, and the closure only looks them up; without it, the closure
+/// reads each point from `index` when asked.
 fn value_retriever<'a, N, T, S>(
     index: &'a T,
     cold: Option<&OnDiskMapIndex<N, S>>,
-    points: &AHashSet<PointOffsetType>,
+    queried_points: &AHashSet<PointOffsetType>,
     to_json: impl Fn(&N) -> Option<Value> + 'a,
 ) -> OperationResult<VariableRetrieverFn<'a>>
 where
@@ -225,8 +231,8 @@ where
                 .collect())
         }));
     };
-    let mut values = AHashMap::with_capacity(points.len());
-    cold.for_points_values(points.iter().copied(), |point_id, point_values| {
+    let mut values = AHashMap::with_capacity(queried_points.len());
+    cold.for_points_values(queried_points.iter().copied(), |point_id, point_values| {
         let point_values: MultiValue<_> =
             point_values.filter_map(|value| to_json(&value)).collect();
         values.insert(point_id, point_values);
