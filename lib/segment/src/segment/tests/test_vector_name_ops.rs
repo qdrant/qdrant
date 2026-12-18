@@ -21,7 +21,8 @@ use crate::segment_constructor::{
     build_segment, get_vector_index_path, get_vector_storage_path, load_segment,
 };
 use crate::types::{
-    Distance, HnswGlobalConfig, Indexes, SegmentConfig, VectorDataConfig, VectorStorageType,
+    Distance, HnswGlobalConfig, Indexes, MultiVectorComparator, MultiVectorConfig, SegmentConfig,
+    VectorDataConfig, VectorStorageDatatype, VectorStorageType,
 };
 use crate::vector_storage::VectorStorageRead as _;
 
@@ -584,5 +585,98 @@ fn test_persistence_after_delete_with_data() {
             original.is_some(),
             "point {i} should have default vector after reload"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Placeholder storages on immutable segments survive a reload
+// ---------------------------------------------------------------------------
+
+/// A named vector created on an immutable segment has no data: it must stay an
+/// empty placeholder after a reload instead of being materialized as a real
+/// storage with one zeroed slot per point (#10489).
+#[test]
+fn test_reload_keeps_empty_placeholder_on_immutable_segment() {
+    use crate::vector_storage::VectorStorageEnum;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp").tempdir().unwrap();
+    let mut segment = build_immutable_segment_with_data(dir.path(), temp_dir.path());
+    let _scope = ambient::test_guard();
+
+    segment
+        .create_vector_name(100, "v2", &dense_vector_name_config(8))
+        .unwrap();
+    segment
+        .create_vector_name(
+            101,
+            "u8",
+            &VectorNameConfig::dense(DenseVectorConfig {
+                size: 3,
+                distance: Distance::Euclid,
+                multivector_config: None,
+                datatype: Some(VectorStorageDatatype::Uint8),
+            }),
+        )
+        .unwrap();
+    segment
+        .create_vector_name(
+            102,
+            "mv",
+            &VectorNameConfig::dense(DenseVectorConfig {
+                size: 2,
+                distance: Distance::Cosine,
+                multivector_config: Some(MultiVectorConfig {
+                    comparator: MultiVectorComparator::MaxSim,
+                }),
+                datatype: None,
+            }),
+        )
+        .unwrap();
+    segment
+        .create_vector_name(103, "sp", &sparse_vector_name_config())
+        .unwrap();
+
+    let segment_path = segment.data_path();
+    let segment_uuid = segment.uuid;
+    segment.flush(true).unwrap();
+    drop(segment);
+
+    let stopped = AtomicBool::new(false);
+    let loaded = load_segment(&segment_path, segment_uuid, None, &stopped, false).unwrap();
+    assert!(!loaded.appendable_flag);
+
+    // The placeholders keep the properties of their persisted config.
+    let u8_storage = loaded.vector_data["u8"].vector_storage.borrow();
+    assert_eq!(u8_storage.datatype(), VectorStorageDatatype::Uint8);
+    assert_eq!(u8_storage.distance(), Distance::Euclid);
+    drop(u8_storage);
+    let mv_storage = loaded.vector_data["mv"].vector_storage.borrow();
+    assert!(
+        matches!(&*mv_storage, VectorStorageEnum::EmptyDense(storage) if storage.multi_vector_config().is_some()),
+        "vector mv should stay a multivector placeholder after reload",
+    );
+    drop(mv_storage);
+
+    for name in ["v2", "u8", "mv", "sp"] {
+        let storage = loaded.vector_data[name].vector_storage.borrow();
+        assert!(
+            matches!(
+                &*storage,
+                VectorStorageEnum::EmptyDense(_) | VectorStorageEnum::EmptySparse(_)
+            ),
+            "vector {name} should stay an empty placeholder after reload",
+        );
+        assert_eq!(storage.total_vector_count(), NUM_POINTS);
+        assert_eq!(storage.available_vector_count(), 0);
+        drop(storage);
+
+        assert!(
+            !get_vector_storage_path(&segment_path, name).exists(),
+            "vector {name} should not get an on-disk storage after reload",
+        );
+        for i in 1..=NUM_POINTS as u64 {
+            assert!(loaded.vector(name, i.into()).unwrap().is_none());
+        }
     }
 }
