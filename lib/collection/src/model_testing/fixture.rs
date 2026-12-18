@@ -25,7 +25,7 @@ use segment::types::{
 use super::op::nested_indexes;
 use super::{ALL_CANDIDATES, COLLECTION_NAME, PEER_ID, QuantizationKind, VectorKind};
 use crate::collection::{Collection, RequestShardTransfer};
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{CollectionConfigInternal, CollectionParams, RescoringStrategy, WalConfig};
 use crate::operations::config_diff::HnswConfigDiff;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{Datatype, SparseVectorParams, VectorsConfig};
@@ -61,7 +61,7 @@ fn dense_params_builder(
 /// Materialize the schema `QuantizationConfig` for a candidate's declared kind. All fields
 /// are the engine defaults (no quantile / memory-placement / encoding overrides); Scalar
 /// matches the config the inline-storage vector has always used, byte for byte.
-fn quantization_config(kind: QuantizationKind) -> QuantizationConfig {
+pub(super) fn quantization_config(kind: QuantizationKind) -> QuantizationConfig {
     match kind {
         QuantizationKind::Scalar => QuantizationConfig::Scalar(ScalarQuantization {
             scalar: ScalarQuantizationConfig {
@@ -128,6 +128,7 @@ pub(super) async fn fixture(
     on_disk: bool,
     text_params: TextIndexParams,
     nested_index_setup: NestedIndexSetup,
+    rescoring_strategy: RescoringStrategy,
 ) -> (PathBuf, PathBuf, Collection) {
     let collection_dir = storage_path.join("collection");
     let snapshots_dir = storage_path.join("snapshots");
@@ -227,7 +228,7 @@ pub(super) async fn fixture(
         uuid: None,
         metadata: None,
         created_at: None,
-        rescoring_strategy: crate::config::RescoringStrategy::new_collection_default(),
+        rescoring_strategy,
     };
 
     let shards: AHashMap<ShardId, HashSet<PeerId>> = (0..shard_count)

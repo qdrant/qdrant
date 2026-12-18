@@ -2,6 +2,7 @@ mod apply;
 mod edge_verify;
 mod fixture;
 mod op;
+mod rescore;
 mod temp_dir;
 mod trace;
 mod verify;
@@ -431,7 +432,7 @@ pub(super) struct VectorCandidate {
 /// Which `QuantizationConfig` variant the fixture attaches to a dense candidate; the
 /// concrete config (all engine-default fields) is materialized in
 /// `fixture::quantization_config`.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum QuantizationKind {
     /// Int8 scalar quantization.
     Scalar,
@@ -594,6 +595,10 @@ pub async fn run(
     );
     let nested_index_setup = fixture::nested_index_setup(seed);
     println!("model_testing: offers per-element indexes {nested_index_setup:?}");
+    // Also keyed off the seed, so every strategy runs the same op stream;
+    // `SetRescoringStrategy` ops change it during the run.
+    let rescoring_strategy = rescore::initial_rescoring_strategy(seed);
+    println!("model_testing: initial rescoring strategy {rescoring_strategy:?}");
     let (collection_dir, snapshots_dir, collection) = fixture::fixture(
         shard_count,
         storage_path,
@@ -603,6 +608,7 @@ pub async fn run(
         on_disk,
         text_params,
         nested_index_setup,
+        rescoring_strategy,
     )
     .await;
     // `Arc` so a background `CreateSnapshot` task can hold the collection alive while the main loop
@@ -648,6 +654,9 @@ pub async fn run(
     // spawns it; the loop reaps it on completion each iteration and drains it before any
     // close+reopen. `None` when no snapshot is running. See [`drain_snapshot`].
     let mut pending_snapshot: Option<JoinHandle<CollectionResult<SnapshotDescription>>> = None;
+    // Every quantization config each vector name had so far, for the score checks of
+    // `SearchRescore` (`SetQuantization` ops add to it), and what those checks covered.
+    let mut rescore_state = rescore::RescoreState::new();
     let rng = &mut SmallRng::seed_from_u64(seed);
     // Drawn from the seeded rng BEFORE the first swarm config so the pool is fixed for the
     // whole run. A nonzero `uuid_id_fraction` consumes rng draws here and thus shifts the
@@ -904,7 +913,15 @@ pub async fn run(
                     && pending_snapshot
                         .as_ref()
                         .is_none_or(JoinHandle::is_finished);
-                apply::apply(&collection, &mut model, &mut active_names, &op, no_proxies).await;
+                apply::apply(
+                    &collection,
+                    &mut model,
+                    &mut active_names,
+                    &mut rescore_state,
+                    &op,
+                    no_proxies,
+                )
+                .await;
                 if let op::Op::SetOptimizer(state) = op {
                     optimizer_state = state;
                 }
@@ -959,7 +976,15 @@ pub async fn run(
     if !disable_optimizer && optimizer_state == op::OptimizerState::Disabled {
         stage_breadcrumb(&bar, "live: re-enable optimizer");
         let op = op::Op::SetOptimizer(op::OptimizerState::Enabled);
-        apply::apply(&collection, &mut model, &mut active_names, &op, false).await;
+        apply::apply(
+            &collection,
+            &mut model,
+            &mut active_names,
+            &mut rescore_state,
+            &op,
+            false,
+        )
+        .await;
     }
 
     // Confirm the segment optimizer actually fired — but skip on shutdown (short run may
@@ -975,6 +1000,16 @@ pub async fn run(
         "model_testing: {applied} ops applied, {} live points, {segments} segments, {optimized} \
          optimized points",
         model.len(),
+    );
+    let rescore::RescoreStats {
+        requests,
+        exact_requests,
+        exact_points,
+        config_changes,
+    } = rescore_state.stats;
+    println!(
+        "model_testing: SearchRescore {requests} requests, {exact_requests} checked by exact \
+         score ({exact_points} points); {config_changes} quantization/strategy changes",
     );
 
     if interrupted {
