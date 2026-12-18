@@ -94,38 +94,26 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         // Grouping depends on the requests only, so it is computed once and shared by all segments.
         let groups = group_search_batches(searches);
 
-        // Search every segment in parallel on the shard's search pool. Each task derives its own
-        // per-segment query context from the shared `context`.
-        let points_by_segment = self.par_map_segments(|segment| {
-            // Held for the whole batch: shared filters are resolved to this segment's points
-            let segment_guard = segment.read_segment();
-            let shared_filters = share_group_filters(
-                &groups,
-                &*segment_guard,
-                &context.get_segment_query_context(),
-            )?;
-
-            // The groups of a segment (e.g. the dense and the sparse leaf of a hybrid query) run
-            // as parallel tasks where the segment can be shared across threads, so their reads
-            // of cold storage overlap. They all read under `segment_guard`, so every group sees
-            // the segment state its shared filter was resolved against.
-            let group_tasks: Vec<_> = groups.iter().zip(&shared_filters).collect();
-            let points_by_group = match H::shared(&segment_guard) {
-                Some(segment) => self.par_map(&group_tasks, |&(group, shared_filter)| {
-                    search_group(segment, group, shared_filter.as_ref(), &context)
-                })?,
-                None => group_tasks
-                    .iter()
-                    .map(|&(group, shared_filter)| {
-                        self.check_stopped()?;
-                        search_group(&*segment_guard, group, shared_filter.as_ref(), &context)
-                    })
-                    .collect::<OperationResult<Vec<_>>>()?,
-            };
-            drop(segment_guard);
-
-            Ok(points_by_group.into_iter().flatten().collect::<Vec<_>>())
-        })?;
+        // Search every segment in parallel on the shard's search pool, and within a segment its
+        // groups (e.g. the dense and the sparse leaf of a hybrid query), so that their reads of
+        // cold storage overlap. A segment stays read-locked from sharing the filters to its
+        // last group: shared filters are resolved to the points of the segment as it was then.
+        let points_by_segment = self.par_map_segment_tasks(
+            groups.len(),
+            |segment| share_group_filters(&groups, segment, &context.get_segment_query_context()),
+            |segment, shared_filters, group_idx| {
+                search_group(
+                    segment,
+                    &groups[group_idx],
+                    shared_filters[group_idx].as_ref(),
+                    &context,
+                )
+            },
+        )?;
+        let points_by_segment: Vec<Vec<_>> = points_by_segment
+            .into_iter()
+            .map(|points_by_group| points_by_group.into_iter().flatten().collect())
+            .collect();
 
         let mut aggregator =
             BatchResultAggregator::new(searches.iter().map(|search| search.offset + search.limit));

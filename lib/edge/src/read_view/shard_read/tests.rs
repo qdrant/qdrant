@@ -108,18 +108,16 @@ struct CancelOnRead {
 
 impl ReadSegmentHandle for CancelOnRead {
     type Segment = ReadOnlySegment<MmapFile>;
-    type SharedSegment = ReadOnlySegment<MmapFile>;
-
-    fn shared(segment: &Self::Segment) -> Option<&Self::SharedSegment> {
-        Some(segment)
-    }
-
     fn read_segment(&self) -> RwLockReadGuard<'_, Self::Segment> {
         let guard = self.segment.read();
         if self.reads.fetch_add(1, Ordering::Relaxed) + 1 == self.cancel_at {
             self.stopped.store(true, Ordering::Relaxed);
         }
         guard
+    }
+
+    fn try_read_segment(&self) -> Option<RwLockReadGuard<'_, Self::Segment>> {
+        self.segment.try_read()
     }
 
     fn segment_arc(&self) -> Arc<RwLock<Self::Segment>> {

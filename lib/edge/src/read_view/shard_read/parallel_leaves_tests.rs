@@ -49,8 +49,8 @@ fn point(id: u64) -> PointStructPersisted {
     }
 }
 
-/// A follower over `SEGMENTS` indexed segments (plus the empty appendable one).
-fn follower(dir: &tempfile::TempDir) -> ReadOnlyEdgeShard<MmapFile> {
+/// A read-write shard with `SEGMENTS` indexed segments (plus the empty appendable one).
+fn leader(dir: &tempfile::TempDir) -> EdgeShard {
     init_serverless_feature_flags();
     let config = EdgeConfigBuilder::new()
         .vector(
@@ -75,18 +75,21 @@ fn follower(dir: &tempfile::TempDir) -> ReadOnlyEdgeShard<MmapFile> {
         leader.optimize().unwrap();
     }
     leader.flush().unwrap();
+    leader
+}
+
+/// A follower over the segments of [`leader`].
+fn follower(dir: &tempfile::TempDir) -> ReadOnlyEdgeShard<MmapFile> {
+    drop(leader(dir));
     let follower = open_follower(dir.path());
     assert!(follower.segments_count() > SEGMENTS as usize);
     follower
 }
 
-fn view(
-    shard: &ReadOnlyEdgeShard<MmapFile>,
-    threads: usize,
-) -> EdgeReadView<<ReadOnlyEdgeShard<MmapFile> as ReadViewProvider>::Handle> {
+fn view<S: ReadViewProvider>(shard: &S, threads: usize) -> EdgeReadView<S::Handle> {
     EdgeReadView::new(
-        ReadViewProvider::read_segments(shard),
-        ReadViewProvider::config_snapshot(shard),
+        shard.read_segments(),
+        shard.config_snapshot(),
         build_segment_pool("parallel-leaves-test", threads, None).unwrap(),
         &EdgeScope::new(),
     )
@@ -210,6 +213,55 @@ fn parallel_leaves_match_sequential_leaves() {
     assert_eq!(query(&parallel, requests()), query(&sequential, requests()));
 }
 
+/// The read-write shard runs its leaves the same way, over type-erased segments.
+#[test]
+fn parallel_leaves_match_sequential_leaves_in_read_write_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let shard = leader(&dir);
+    let sequential = view(&shard, 1);
+    let parallel = view(&shard, 4);
+
+    let expected = query(&sequential, requests());
+    assert!(expected.iter().all(|points| points.len() > 20));
+    for _ in 0..20 {
+        assert_eq!(query(&parallel, requests()), expected);
+    }
+}
+
+/// The tasks of a segment overlap: each of the two waits for the other one to have started, so
+/// the thread that holds the segment's guard gets through only if a second thread takes a task.
+#[test]
+fn tasks_of_a_segment_run_at_the_same_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let shard = follower(&dir);
+    // More threads than segments: some are free to help whichever threads hold the guards.
+    let parallel = Arc::new(view(&shard, 2 * shard.segments_count()));
+
+    let (finished, wait_finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _scope = parallel.handoff.enter_guard();
+        let threads_by_segment = parallel.par_map_segment_tasks(
+            2,
+            |_segment| Ok(std::sync::Barrier::new(2)),
+            |_segment, both_started, _task| {
+                both_started.wait();
+                Ok(std::thread::current().id())
+            },
+        );
+        let _ = finished.send(threads_by_segment);
+    });
+
+    let threads_by_segment = wait_finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the two tasks of a segment did not overlap")
+        .unwrap();
+    assert_eq!(threads_by_segment.len(), shard.segments_count());
+    for threads in threads_by_segment {
+        assert_eq!(threads.len(), 2);
+        assert_ne!(threads[0], threads[1]);
+    }
+}
+
 #[test]
 fn parallel_leaves_match_one_by_one_queries() {
     let dir = tempfile::tempdir().unwrap();
@@ -260,5 +312,61 @@ fn grouped_leaves_match_single_leaf_queries() {
     assert_ne!(alone[0], alone[2], "the filter must change the result");
     for _ in 0..20 {
         assert_eq!(query(&parallel, leaves.clone()), alone);
+    }
+}
+
+/// Queries and segment writers at the same time. A reload write-locks the segments of a follower
+/// while queries read them, and a read that arrives while a writer waits queues behind it. So a
+/// pool thread that holds a segment's read guard must never take on a task that read-locks a
+/// segment: the task would wait for the writer, which waits for that guard.
+#[test]
+fn parallel_leaves_do_not_deadlock_with_segment_writers() {
+    const QUERY_THREADS: usize = 4;
+    const QUERIES_PER_THREAD: usize = 300;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shard = follower(&dir);
+    let expected = query(&view(&shard, 1), requests());
+    let parallel = Arc::new(view(&shard, 4));
+    let segments = ReadViewProvider::read_segments(&shard);
+
+    let queries_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (finished, wait_finished) = std::sync::mpsc::channel();
+
+    // What a reload does to the segments: write-lock them, one at a time.
+    let writer = {
+        let queries_done = queries_done.clone();
+        std::thread::spawn(move || {
+            while !queries_done.load(std::sync::atomic::Ordering::Relaxed) {
+                for segment in &segments {
+                    drop(segment.write());
+                }
+            }
+        })
+    };
+    let readers: Vec<_> = (0..QUERY_THREADS)
+        .map(|_| {
+            let parallel = parallel.clone();
+            let expected = expected.clone();
+            std::thread::spawn(move || {
+                for _ in 0..QUERIES_PER_THREAD {
+                    assert_eq!(query(&parallel, requests()), expected);
+                }
+            })
+        })
+        .collect();
+    // Joined on a thread of their own, so that a deadlock fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        // Every reader is joined, also after one of them failed.
+        let readers_joined: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+        let readers_ok = readers_joined.iter().all(Result::is_ok);
+        queries_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let writer_ok = writer.join().is_ok();
+        let _ = finished.send(readers_ok && writer_ok);
+    });
+
+    match wait_finished.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(all_ok) => assert!(all_ok, "a query or writer thread panicked"),
+        Err(_) => panic!("queries deadlocked with the segment writers"),
     }
 }
