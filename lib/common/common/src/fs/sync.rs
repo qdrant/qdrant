@@ -40,15 +40,25 @@ pub fn bulk_sync_dir(dir: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn sync_dir_with_fsync(dir: &Path) -> io::Result<()> {
     for entry in fs_err::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_dir_with_fsync(&entry.path())?;
-        } else {
-            File::open(entry.path())?.sync_all()?;
+        // Another writer can remove an entry during the walk, e.g. the temp
+        // dir of an atomic save. A removed entry has nothing left to sync.
+        match sync_entry(entry) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
     }
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_entry(entry: io::Result<fs_err::DirEntry>) -> io::Result<()> {
+    let entry = entry?;
+    if entry.file_type()?.is_dir() {
+        sync_dir_with_fsync(&entry.path())
+    } else {
+        File::open(entry.path())?.sync_all()
+    }
 }
 
 #[cfg(test)]
@@ -65,5 +75,36 @@ mod tests {
         fs_err::create_dir(dir.path().join("sub")).unwrap();
         fs_err::write(dir.path().join("sub").join("data"), b"x").unwrap();
         bulk_sync_dir(dir.path()).unwrap();
+    }
+
+    /// The fsync walk must not fail when another writer removes an entry
+    /// during the walk, like the temp dir of an atomic save.
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_with_fsync_skips_removed_entries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            fs_err::write(dir.path().join(format!("file-{i}")), b"x").unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let dir = dir.path().to_path_buf();
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    crate::fs::atomic_save_json(&dir.join("state"), &0).unwrap();
+                }
+            }
+        });
+
+        let result = (0..500).try_for_each(|_| sync_dir_with_fsync(dir.path()));
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        result.unwrap();
     }
 }
