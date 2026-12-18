@@ -70,9 +70,9 @@ where
             })
             .collect::<OperationResult<Vec<_>>>()?;
 
-        let scorer = self
-            .payload_index
-            .formula_scorer(formula, &prefetches_scores)?;
+        let scorer =
+            self.payload_index
+                .formula_scorer(formula, &prefetches_scores, &points_to_rescore)?;
 
         // Perform rescoring.
         let mut error = None;
@@ -142,6 +142,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use common::ambient;
+    use serde_json::json;
     use tempfile::Builder;
 
     use crate::data_types::named_vectors::NamedVectors;
@@ -150,11 +151,14 @@ mod tests {
     use crate::entry::entry_point::{
         NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
     };
+    use crate::fixtures::segment_fixtures::build_immutable_segment;
+    use crate::index::field_index::FieldIndexRead as _;
     use crate::index::query_optimization::rescore_formula::parsed_formula::{
         ParsedExpression, ParsedFormula,
     };
+    use crate::json_path::JsonPath;
     use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
-    use crate::types::{Distance, PointIdType, ScoredPoint};
+    use crate::types::{Condition, Distance, Indexes, PointIdType, ScoredPoint};
 
     fn scored(id: u64, score: f32) -> ScoredPoint {
         ScoredPoint {
@@ -220,5 +224,46 @@ mod tests {
             scores,
             vec![(PointIdType::NumId(2), 20.0), (PointIdType::NumId(1), 10.0),],
         );
+    }
+
+    #[test]
+    fn rescore_reads_cold_indexes_for_their_own_points() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+
+        let points = (1..=100u64).map(|id| (PointIdType::NumId(id), json!({"n": id * 10})));
+        let schema = json!({"type": "integer", "lookup": true, "range": false, "memory": "cold"});
+        let schemas = [("n", serde_json::from_value(schema).unwrap())];
+        let segment = build_immutable_segment(dir.path(), Indexes::Plain {}, points, schemas);
+        let n = JsonPath::new("n");
+        assert!(segment.payload_index.borrow().field_indexes[&n][0].is_cold());
+
+        let thirty = json!({"must": [{"key": "n", "match": {"value": 30}}]});
+        let ctx = FormulaContext {
+            formula: ParsedFormula {
+                payload_vars: HashSet::from([n.clone()]),
+                conditions: vec![Condition::Filter(serde_json::from_value(thirty).unwrap())],
+                defaults: HashMap::new(),
+                formula: ParsedExpression::Sum(vec![
+                    ParsedExpression::new_payload_id(n),
+                    ParsedExpression::new_condition_id(0),
+                ]),
+            },
+            prefetches_results: vec![(1..=100).map(|id| scored(id, 0.0)).collect()],
+            limit: 100,
+            score_threshold: None,
+            is_stopped: Arc::new(AtomicBool::new(false)),
+        };
+
+        let rescored = segment.rescore_with_formula(Arc::new(ctx)).unwrap();
+
+        assert_eq!(rescored.len(), 100);
+        for point in rescored {
+            let PointIdType::NumId(id) = point.id else {
+                panic!("unexpected id {:?}", point.id);
+            };
+            let expected = id * 10 + u64::from(id == 3);
+            assert_eq!(point.score, expected as f32, "point {id}");
+        }
     }
 }

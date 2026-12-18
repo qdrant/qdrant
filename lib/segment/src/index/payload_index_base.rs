@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use common::generic_consts::AccessPattern;
 use common::types::{DeferredBehavior, PointOffsetType, ScoreType, ScoredPointOffset};
 use serde_json::Value;
@@ -146,10 +146,17 @@ pub trait PayloadIndexRead {
     /// Build a per-query formula scorer that evaluates the given parsed
     /// formula against this index's payload, using the prefetch scores as
     /// extra inputs.
+    ///
+    /// `queried_points` is the complete set of points the scorer will be asked
+    /// to score. Variables on cold indexes and conditions reading cold indexes
+    /// are read for all of them up front, in batches, instead of one storage
+    /// round trip per point. Scoring a point outside `queried_points` is a bug:
+    /// it can panic or see a cold condition as not matching.
     fn formula_scorer<'q>(
         &'q self,
         parsed_formula: &'q ParsedFormula,
         prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>>;
 
     /// Iterate point offsets that match the filter.
