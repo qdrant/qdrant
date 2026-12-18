@@ -1,6 +1,6 @@
 use common::ambient;
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
-use common::universal_io::{MmapFile, MmapFs};
+use common::universal_io::{CachedFs, CachedReadFs, MmapFile, MmapFs};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
@@ -46,8 +46,6 @@ fn preopen_then_load_through_cached_fs(
     #[case] residency: GraphLinksResidency,
 ) {
     let _scope = ambient::test_guard();
-    use common::universal_io::{CachedFs, CachedReadFs};
-
     let num_vectors = 100;
     let dim = 8;
     let top = 5;

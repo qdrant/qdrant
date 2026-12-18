@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use ahash::{AHashMap, AHashSet};
+use blobstore::Blob;
 use common::generic_consts::Random;
 use common::tar_unpack::tar_unpack_file;
 use common::types::{DeferredBehavior, PointOffsetType};
@@ -43,6 +44,7 @@ use crate::entry::entry_point::{
 };
 use crate::entry::{SnapshotEntry as _, StorageSegmentEntry as _};
 use crate::id_tracker::{IdTracker, IdTrackerRead};
+use crate::index::PayloadIndexRead as _;
 use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
 use crate::json_path::JsonPath;
 use crate::segment_constructor::simple_segment_constructor::{
@@ -64,6 +66,7 @@ use crate::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
 };
 use crate::vector_storage::query::{FeedbackItem, NaiveFeedbackCoefficients, NaiveFeedbackQuery};
+use crate::vector_storage::sparse::StoredSparseVector;
 use crate::vector_storage::{VectorStorageRead as _, new_raw_scorer};
 
 fn init_logger() {
@@ -343,8 +346,6 @@ fn test_read_filtered_min_should_overlapping_should(#[case] with_unseen_token: b
 #[case::regular(SnapshotFormat::Regular)]
 #[case::streamable(SnapshotFormat::Streamable)]
 fn test_snapshot(#[case] format: SnapshotFormat) {
-    use crate::entry::StorageSegmentEntry as _;
-
     init_logger();
 
     let data = r#"
@@ -465,8 +466,6 @@ fn test_snapshot(#[case] format: SnapshotFormat) {
 /// segment directory, without the `files/` wrapper.
 #[test]
 fn test_snapshot_streamable_without_files_wrapper() {
-    use crate::entry::StorageSegmentEntry as _;
-
     init_logger();
 
     let data = r#"
@@ -907,10 +906,6 @@ fn test_retrieve_raw_multivec_bytes() {
 /// `StoredSparseVector` bincode form, which decodes back to the original vector.
 #[test]
 fn test_retrieve_raw_sparse_bytes() {
-    use blobstore::Blob;
-
-    use crate::vector_storage::sparse::StoredSparseVector;
-
     init_logger();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
@@ -1154,9 +1149,6 @@ fn test_append_only_clone_stamps_payload_version() {
 /// segment.
 #[test]
 fn test_append_only_delete_is_tombstone_only_on_non_appendable() {
-    use crate::id_tracker::IdTrackerRead as _;
-    use crate::index::PayloadIndexRead as _;
-
     init_logger();
     let dir = Builder::new().prefix("segment").tempdir().unwrap();
     let dim = 4;
@@ -1197,8 +1189,6 @@ fn test_append_only_delete_is_tombstone_only_on_non_appendable() {
 /// would clone the point once per step on an append-only segment.
 #[test]
 fn test_upsert_moved_point_single_slot() {
-    use crate::id_tracker::IdTrackerRead as _;
-
     init_logger();
     let src_dir = Builder::new().prefix("segment_src").tempdir().unwrap();
     let dst_dir = Builder::new().prefix("segment_dst").tempdir().unwrap();
@@ -1261,8 +1251,6 @@ fn test_upsert_moved_point_single_slot() {
 /// which is what the shard's upsert path uses.
 #[test]
 fn test_append_only_every_step_clones() {
-    use crate::id_tracker::IdTrackerRead as _;
-
     init_logger();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let dim = 4;

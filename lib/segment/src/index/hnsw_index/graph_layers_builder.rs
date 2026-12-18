@@ -704,6 +704,10 @@ impl GraphLayersBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use common::ambient;
     use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
     use itertools::Itertools;
@@ -1131,10 +1135,6 @@ mod tests {
     /// is registered in `EntryPoints` with empty `links_layers` on every layer.
     #[test]
     fn test_subgraph_connectivity_isolated_entry_point_does_not_hang() {
-        use std::sync::Arc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
         const DIM: usize = 4;
         let mut rng = SmallRng::seed_from_u64(42);
 

@@ -386,12 +386,16 @@ mod tests_ops {
     use segment::data_types::order_by::OrderByInterface;
     use segment::data_types::vectors::NamedQuery;
     use segment::types::{
-        Condition, ExtendedPointId, Filter, Payload, PointIdType, SearchParams,
+        Condition, Distance, ExtendedPointId, Filter, Payload, PointIdType, SearchParams,
         WithPayloadInterface, WithVector,
     };
     use shard::operations::payload_ops::{DeletePayloadOp, PayloadOps, SetPayloadOp};
     use shard::operations::point_ops::{PointIdsList, PointOperations};
+    use shard::operations::vector_name_ops::{
+        DenseVectorConfig, VectorNameConfig, VectorNameOperationsDiscriminants,
+    };
     use shard::operations::vector_ops::VectorOperations;
+    use shard::operations::{CreateVectorName, DeleteVectorName, VectorNameOperations};
     use strum::IntoEnumIterator as _;
 
     use super::*;
@@ -944,12 +948,6 @@ mod tests_ops {
 
     /// Tests for [`CollectionUpdateOperations::VectorNameOperation`].
     fn check_collection_update_operations_vector_name() {
-        use segment::types::Distance;
-        use shard::operations::vector_name_ops::{
-            DenseVectorConfig, VectorNameConfig, VectorNameOperationsDiscriminants,
-        };
-        use shard::operations::{CreateVectorName, DeleteVectorName, VectorNameOperations};
-
         for discr in VectorNameOperationsDiscriminants::iter() {
             let inner = match discr {
                 VectorNameOperationsDiscriminants::CreateVectorName => {

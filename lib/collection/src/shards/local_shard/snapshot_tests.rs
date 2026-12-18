@@ -1,23 +1,39 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::sync::Arc;
+use std::time::Duration;
 
-use common::ambient::AmbientFutureExt;
+use common::ambient::{AmbientContext, AmbientFutureExt};
+use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::tar_ext;
 use fs_err::File;
+use segment::data_types::vectors::VectorStructInternal;
 use segment::entry::ReadSegmentEntry as _;
 use segment::types::SnapshotFormat;
-use shard::files::{SEGMENT_MANIFEST_FILE, SEGMENTS_PATH};
+use shard::files::{NEWEST_CLOCKS_PATH, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH};
 use shard::fixtures::{build_segment_1, build_segment_2};
+use shard::operations::point_ops::{
+    PointInsertOperationsInternal, PointOperations, PointStructPersisted,
+};
+use shard::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
 use shard::payload_index_schema::PayloadIndexSchema;
 use shard::segment_holder::locked::LockedSegmentHolder;
-use shard::segment_holder::{SegmentHolder, TmpSegmentAbsorbLimits};
+use shard::segment_holder::{FlushMode, SegmentHolder, TmpSegmentAbsorbLimits};
 use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 use tempfile::Builder;
+use tokio::runtime::Handle;
+use tokio::sync::RwLock;
 
+use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::shards::local_shard::LocalShard;
 use crate::shards::local_shard::snapshot::snapshot_all_segments;
-use crate::tests::fixtures::init_test_feature_flags;
+use crate::shards::shard_trait::{ShardOperation, WaitUntil};
+use crate::tests::fixtures::{
+    create_collection_config, delete_point_operation, init_test_feature_flags,
+};
+use crate::update_workers::UpdateWorkers;
+use crate::update_workers::flush_workers::wal_ack_version;
 
 #[test]
 fn test_snapshot_all() {
@@ -187,23 +203,6 @@ fn test_snapshot_includes_segment_manifest() {
 /// flush worker would acknowledge.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_wal_snapshot_pin_keeps_changes_made_during_copy_replayable() {
-    use common::ambient::AmbientContext;
-    use common::budget::ResourceBudget;
-    use segment::data_types::vectors::VectorStructInternal;
-    use shard::operations::CollectionUpdateOperations;
-    use shard::operations::point_ops::{
-        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
-    };
-    use shard::segment_holder::FlushMode;
-    use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
-
-    use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
-    use crate::tests::fixtures::{create_collection_config, delete_point_operation};
-    use crate::update_workers::flush_workers::wal_ack_version;
-
     init_test_feature_flags();
 
     let collection_dir = Builder::new().prefix("wal_snapshot_pin").tempdir().unwrap();
@@ -301,23 +300,6 @@ async fn test_wal_snapshot_pin_keeps_changes_made_during_copy_replayable() {
 /// that never acknowledged, and it is held for the entire snapshot.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_wal_ack_pin_at_zero_does_not_suppress_clock_persistence() {
-    use common::ambient::AmbientContext;
-    use common::budget::ResourceBudget;
-    use segment::data_types::vectors::VectorStructInternal;
-    use shard::files::NEWEST_CLOCKS_PATH;
-    use shard::operations::point_ops::{
-        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
-    };
-    use shard::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
-    use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
-
-    use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
-    use crate::tests::fixtures::create_collection_config;
-    use crate::update_workers::UpdateWorkers;
-
     init_test_feature_flags();
 
     let collection_dir = Builder::new()
@@ -443,25 +425,6 @@ async fn test_wal_ack_pin_at_zero_does_not_suppress_clock_persistence() {
 /// the WAL was acknowledged past it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_flush_pass_respects_wal_ack_pin_taken_while_it_runs() {
-    use std::time::Duration;
-
-    use common::ambient::AmbientContext;
-    use common::budget::ResourceBudget;
-    use segment::data_types::vectors::VectorStructInternal;
-    use shard::operations::CollectionUpdateOperations;
-    use shard::operations::point_ops::{
-        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
-    };
-    use shard::segment_holder::FlushMode;
-    use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
-
-    use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
-    use crate::tests::fixtures::create_collection_config;
-    use crate::update_workers::UpdateWorkers;
-
     /// How long to give the flush pass to reach the next lock.
     const WAIT: Duration = Duration::from_millis(100);
 

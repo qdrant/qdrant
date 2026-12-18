@@ -388,8 +388,8 @@ pub mod shared {
 /// asymmetric path is covered by `super::query`.
 #[cfg(test)]
 mod tests {
-    use rand::SeedableRng as _;
     use rand::prelude::StdRng;
+    use rand::{RngExt, SeedableRng as _};
 
     use super::super::shared::{encode_to_nearest_centroid, pack_codes, sample_normal_vec};
     use super::{CODEBOOK_ABS_MAX, score_2bit_internal_scalar};
@@ -485,8 +485,6 @@ mod tests {
     /// kernels consume directly, as `ErrorCorrection::new` does.
     #[test]
     fn test_score_2bit_internal_folded_matches_reference() {
-        use rand::RngExt;
-
         let mut rng = StdRng::seed_from_u64(0xBADD00D);
         let dim = 256;
         let centroids = TQBits::Bits2.get_centroids();

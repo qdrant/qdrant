@@ -1,3 +1,7 @@
+use std::cell::RefCell;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
 use segment::segment::memory::{PayloadIndexMemoryReport, VectorMemoryReport};
 
 use super::*;
@@ -13,10 +17,6 @@ fn small_reports_use_the_calling_thread() {
 
 #[test]
 fn large_reports_release_their_workers() {
-    use std::cell::RefCell;
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
-
     thread_local! {
         static WORKER_LIFETIME: RefCell<Option<Arc<mpsc::Sender<()>>>> = const { RefCell::new(None) };
     }

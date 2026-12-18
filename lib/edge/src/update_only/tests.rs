@@ -6,13 +6,20 @@
 //! saw, and what it appends is verified through an ordinary follower opened
 //! afterwards.
 
+use std::collections::HashMap;
+
 use common::universal_io::MmapFs;
 use segment::types::{ExtendedPointId, SeqNumberType};
+use shard::files::segment_manifest_path;
 use shard::operations::CollectionUpdateOperations;
 use shard::operations::CollectionUpdateOperations::PointOperation;
+use shard::optimizers::config::TEMP_SEGMENTS_PATH;
+use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 use tempfile::TempDir;
+use uuid::Uuid;
 
 use crate::PointOperations::DeletePoints;
+use crate::read_only::ManifestSegmentEnumerator;
 use crate::read_only::tests::{
     delete as leader_delete, exact_count, init_serverless_feature_flags, open_follower, point,
     scrolled_ids, test_config, upsert,
@@ -210,6 +217,9 @@ mod store {
     use segment::data_types::vectors::{
         MultiDenseVectorInternal, NamedQuery, VectorInternal, VectorStructInternal,
     };
+    use segment::id_tracker::delete_versions::{
+        DeleteLogEntry, DeleteLogReader, DeleteVersioning, delete_log_path,
+    };
     use segment::payload_json;
     use segment::payload_storage::update_only::UpdateOnlyPayloadStorage;
     use segment::segment_constructor::get_vector_storage_path;
@@ -234,8 +244,9 @@ mod store {
     use super::*;
     use crate::read_only::tests::{VECTOR_NAME, assert_follower_vectors, point};
     use crate::{
-        EdgeScope, EdgeShardRead as _, ManifestSegmentEnumerator, QueryRequestBuilder,
-        ReadOnlyEdgeShard, ReadOnlyOpenOptions, RetrieveRequestBuilder,
+        EdgeScope, EdgeShardRead as _, LoadProfile, LocalSegmentEnumerator,
+        ManifestSegmentEnumerator, QueryRequestBuilder, ReadOnlyEdgeShard, ReadOnlyOpenOptions,
+        RetrieveRequestBuilder,
     };
 
     mod point_count;
@@ -364,8 +375,6 @@ mod store {
     /// hiding deferred points still serves the old one.
     #[test]
     fn store_past_deferred_threshold_keeps_the_old_copy() {
-        use crate::{LoadProfile, LocalSegmentEnumerator};
-
         let dir = vacuumed_leader("edge-update-store-deferred");
         recreate_payload_storages_append_only(dir.path());
 
@@ -1329,10 +1338,6 @@ mod store {
     /// number of the batch. Followers that apply deletes at once serve the batch as before.
     #[test]
     fn deletes_record_the_batch_version() {
-        use segment::id_tracker::delete_versions::{
-            DeleteLogEntry, DeleteLogReader, DeleteVersioning,
-        };
-
         let dir = vacuumed_leader("edge-update-delete-versions");
         recreate_payload_storages_append_only(dir.path());
 
@@ -1387,8 +1392,6 @@ mod store {
     /// A writer that does not record versions starts no delete log.
     #[test]
     fn unversioned_deletes_start_no_log() {
-        use segment::id_tracker::delete_versions::{DeleteVersioning, delete_log_path};
-
         let dir = vacuumed_leader("edge-update-delete-unversioned");
         recreate_payload_storages_append_only(dir.path());
 
@@ -1405,18 +1408,8 @@ mod store {
 /// A claimed target opens non-writable; a created appendable takes the writes.
 #[test]
 fn optimizing_target_gets_a_created_appendable() {
-    use std::collections::HashMap;
-
-    use common::universal_io::MmapFs;
-    use shard::files::segment_manifest_path;
     use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
     use shard::operations::point_ops::PointOperations::UpsertPoints;
-    use shard::optimizers::config::TEMP_SEGMENTS_PATH;
-    use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
-    use uuid::Uuid;
-
-    use crate::read_only::ManifestSegmentEnumerator;
-
     init_serverless_feature_flags();
     let dir = leader_with_ten_points("edge-update-roll");
 
@@ -1469,17 +1462,8 @@ fn optimizing_target_gets_a_created_appendable() {
 /// bootstraps the first one.
 #[test]
 fn empty_manifest_shard_bootstraps_an_appendable() {
-    use std::collections::HashMap;
-
-    use common::universal_io::MmapFs;
-    use shard::files::segment_manifest_path;
     use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
     use shard::operations::point_ops::PointOperations::UpsertPoints;
-    use shard::optimizers::config::TEMP_SEGMENTS_PATH;
-
-    use crate::read_only::ManifestSegmentEnumerator;
-    use crate::read_only::tests::{init_serverless_feature_flags, point, test_config};
-
     init_serverless_feature_flags();
     let dir = tempfile::Builder::new()
         .prefix("edge-update-bootstrap")

@@ -475,6 +475,7 @@ mod tests {
     use crate::index::field_index::full_text_index::inverted_index::on_disk_inverted_index::{
         OnDiskInvertedIndex, POINT_TO_DOC_LEN_FILE, POSTINGS_FILE,
     };
+    use std::collections::HashSet;
 
     fn generate_word() -> String {
         let mut rng = rand::rng();
@@ -607,8 +608,6 @@ mod tests {
         #[case] deleted_count: u32,
         #[values(false, true)] phrase_matching: bool,
     ) {
-        use std::collections::HashSet;
-
         let mutable = mutable_inverted_index(indexed_count, deleted_count, phrase_matching);
         let mmap_dir = tempfile::tempdir().unwrap();
 

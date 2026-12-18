@@ -27,7 +27,7 @@ mod tests {
     use common::mmap::AdviceSetting;
     use common::sorted_slice::SortedSlice;
     use common::types::PointOffsetType;
-    use common::universal_io::{MmapFile, MmapFs, Populate};
+    use common::universal_io::{CachedFs, CachedReadFs, MmapFile, MmapFs, Populate};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use tempfile::Builder;
@@ -35,7 +35,10 @@ mod tests {
     use super::*;
     use crate::common::live_reload::LiveReload;
     use crate::data_types::vectors::{DenseVector, VectorElementType, VectorRef};
+    use crate::spaces::simple::DotProductMetric;
     use crate::vector_storage::dense::appendable_dense_vector_storage::open_appendable_memmap_vector_storage_impl;
+    use crate::vector_storage::query_scorer::QueryScorer;
+    use crate::vector_storage::query_scorer::metric_query_scorer::MetricQueryScorer;
     use crate::vector_storage::{VectorStorage, VectorStorageRead};
 
     /// Write vectors (deleting ~10%) through the writable appendable storage,
@@ -122,8 +125,6 @@ mod tests {
     }
 
     fn reload_picks_up_appends_and_deletions(preload: bool) {
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         const DIM: usize = 64;
         let dir = Builder::new().prefix("ro_dense_reload").tempdir().unwrap();
         let mut rng = StdRng::seed_from_u64(7);
@@ -336,10 +337,6 @@ mod tests {
     /// A panic here takes down a rayon search worker instead of failing the query.
     #[test]
     fn score_stored_batch_reports_a_failed_read() {
-        use crate::spaces::simple::DotProductMetric;
-        use crate::vector_storage::query_scorer::QueryScorer;
-        use crate::vector_storage::query_scorer::metric_query_scorer::MetricQueryScorer;
-
         let dir = Builder::new().prefix("ro_dense_err").tempdir().unwrap();
         let _scope = ambient::test_guard();
         let storage = stored_vectors(dir.path());

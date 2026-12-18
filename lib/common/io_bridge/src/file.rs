@@ -278,6 +278,7 @@ mod tests {
 
     use bytes::Bytes;
     use common::ambient;
+    use common::ambient::trace::Op;
     use common::generic_consts::{Random, Sequential};
     use common::universal_io::{
         ListedFile, OpenOptions, ReadRange, UniversalIoError, UniversalReadFs, UniversalReadFsAsync,
@@ -734,8 +735,6 @@ mod tests {
     #[test]
     fn blob_fs_write_ops_round_trip() {
         let _scope = ambient::test_guard();
-        use common::universal_io::UniversalReadFs as _;
-
         let source = MutableMockSource::default();
         let fs = BlobFs::new(source.clone(), BridgeRuntime::global());
         let path = Path::new("obj");
@@ -757,9 +756,6 @@ mod tests {
     #[test]
     fn remote_requests_are_counted_per_op() {
         let _scope = ambient::test_guard();
-        use common::ambient::trace::Op;
-        use common::universal_io::{OpenOptions, UniversalReadFs as _};
-
         let source = MutableMockSource::default();
         let fs = BlobFs::new(source.clone(), BridgeRuntime::global());
         let stats = fs.stats();

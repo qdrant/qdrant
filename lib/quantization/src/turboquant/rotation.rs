@@ -286,6 +286,7 @@ mod test {
     use rand::{Rng, RngExt, SeedableRng};
 
     use super::*;
+    use crate::vector_stats::VectorStats;
 
     #[test]
     fn test_compute_chunk_sizes() {
@@ -325,8 +326,6 @@ mod test {
     /// reducing distortion in vectors where energy is concentrated.
     #[test]
     fn hadamard_reduces_distortion() {
-        use crate::vector_stats::VectorStats;
-
         for dim in [100, 101, 300, 384, 512, 1024, 1025, 1586] {
             let n_vectors = 200;
             let rot = HadamardRotation::new(dim);

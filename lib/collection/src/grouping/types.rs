@@ -35,14 +35,13 @@ pub struct QueryGroupRequest {
 
 #[cfg(test)]
 mod test {
+    use std::convert::TryFrom;
+
     use segment::data_types::groups::GroupId;
+    use serde_json::json;
 
     #[test]
     fn group_key_from_values() {
-        use std::convert::TryFrom;
-
-        use serde_json::json;
-
         let string = GroupId::try_from(&json!("string")).unwrap();
         let int = GroupId::try_from(&json!(1)).unwrap();
 

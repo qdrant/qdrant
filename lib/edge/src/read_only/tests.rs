@@ -12,10 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::ambient;
 use common::flags::{FeatureFlags, init_feature_flags};
 use common::universal_io::{MmapFile, MmapFs};
-use segment::types::{ExtendedPointId, SeqNumberType};
+use segment::types::{
+    ExtendedPointId, Payload, PayloadFieldSchema, PayloadSchemaType, SeqNumberType,
+};
 use shard::files::{SEGMENTS_PATH, segment_manifest_path};
 use shard::operations::CollectionUpdateOperations::PointOperation;
 use shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
+use shard::operations::{CollectionUpdateOperations, CreateIndex, FieldIndexOperations};
 use uuid::Uuid;
 
 use crate::PointOperations::{DeletePoints, UpsertPoints};
@@ -839,8 +842,6 @@ fn failed_reload_reopens_segment() {
 }
 
 pub(crate) fn tagged_points(ids: impl IntoIterator<Item = u64>) -> Vec<PointStructPersisted> {
-    use segment::types::Payload;
-
     ids.into_iter()
         .map(|id| {
             let mut p = point(id);
@@ -852,9 +853,6 @@ pub(crate) fn tagged_points(ids: impl IntoIterator<Item = u64>) -> Vec<PointStru
 }
 
 fn tag_index_operation(create: bool) -> shard::operations::CollectionUpdateOperations {
-    use segment::types::{PayloadFieldSchema, PayloadSchemaType};
-    use shard::operations::{CollectionUpdateOperations, CreateIndex, FieldIndexOperations};
-
     let operation = if create {
         FieldIndexOperations::CreateIndex(CreateIndex {
             field_name: "tag".parse().unwrap(),

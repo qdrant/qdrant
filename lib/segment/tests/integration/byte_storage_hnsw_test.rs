@@ -20,11 +20,14 @@ use segment::fixtures::payload_fixtures::{random_dense_byte_vector, random_int_p
 use segment::fixtures::query_fixtures::QueryVariant;
 use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
 use segment::index::{PayloadIndex, VectorIndexRead};
-use segment::segment_constructor::build_segment;
+use segment::json_path::JsonPath;
+use segment::payload_json;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
+use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
-    Condition, Distance, FieldCondition, Filter, HnswConfig, Indexes, Range, SearchParams,
-    SegmentConfig, SeqNumberType, VectorDataConfig, VectorStorageDatatype, VectorStorageType,
+    Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes,
+    PayloadSchemaType, Range, SearchParams, SegmentConfig, SeqNumberType, VectorDataConfig,
+    VectorStorageDatatype, VectorStorageType,
 };
 use segment::vector_storage::VectorStorageEnum;
 use tempfile::Builder;
@@ -58,11 +61,6 @@ fn test_byte_storage_hnsw(
     #[case] ef: usize,
     #[case] max_failures: usize, // out of 100
 ) {
-    use segment::json_path::JsonPath;
-    use segment::payload_json;
-    use segment::segment_constructor::VectorIndexBuildArgs;
-    use segment::types::{HnswGlobalConfig, PayloadSchemaType};
-
     let stopped = AtomicBool::new(false);
 
     let dim = 8;

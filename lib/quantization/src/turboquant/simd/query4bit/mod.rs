@@ -425,8 +425,8 @@ pub mod shared {
 mod tests {
     // Anonymous `use _` brings the trait into scope for `StdRng::seed_from_u64`
     // without introducing a name rustc then flags as unused.
-    use rand::SeedableRng as _;
     use rand::prelude::StdRng;
+    use rand::{RngExt, SeedableRng as _};
 
     use super::super::shared::{encode_to_nearest_centroid, pack_codes, sample_normal_vec};
     use super::CODEBOOK_ABS_MAX;
@@ -543,8 +543,6 @@ mod tests {
     /// Reconstruction is `int_sum / (CODEBOOK_SCALE² · factor_scale²)`.
     #[test]
     fn test_score_4bit_internal_folded_matches_reference() {
-        use rand::RngExt;
-
         let mut rng = StdRng::seed_from_u64(0xCAFE);
         let centroids = TQBits::Bits4.get_centroids();
         let dim = 256;

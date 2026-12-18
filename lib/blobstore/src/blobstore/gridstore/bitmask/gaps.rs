@@ -315,6 +315,7 @@ impl<S: UniversalWrite> BitmaskGaps<S> {
 #[cfg(debug_assertions)]
 mod tests {
     use common::universal_io::{MmapFile, MmapFs};
+    use fs_err as fs;
     use proptest::prelude::*;
     use tempfile::tempdir;
 
@@ -685,9 +686,6 @@ mod tests {
 
     #[test]
     fn test_region_gaps_persistence() {
-        use fs_err as fs;
-        use tempfile::tempdir;
-
         let dir = tempdir().unwrap();
         let dir_path = dir.path();
 

@@ -748,11 +748,11 @@ mod tests {
         DeletePoints, DenseVector, DenseVectorCreationConfig, Expression, FeedbackItem,
         FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox, GeoDistance,
         GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
-        NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, Query, QueryPoints,
-        RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector, SumExpression,
-        TextIndexParams, UpdateCollection, Vector, VectorInput, VectorsSelector,
-        create_vector_name_request, expression, feedback_strategy, payload_index_params,
-        points_selector, query, vector, vector_input,
+        NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, PointsUpdateOperation, Query,
+        QueryPoints, RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector,
+        SumExpression, TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput,
+        VectorsSelector, create_vector_name_request, expression, feedback_strategy,
+        payload_index_params, points_selector, query, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -1052,10 +1052,6 @@ mod tests {
     #[test]
     fn test_update_batch_validates_filters() {
         use crate::grpc::qdrant::points_update_operation::*;
-        use crate::grpc::qdrant::{
-            Filter, MinShould, PointsSelector, PointsUpdateOperation, UpdateBatchPoints,
-            points_selector,
-        };
 
         // An empty `min_should` with `min_count: 0` matches every point, see #11860
         let filter = |min_count| Filter {
@@ -1212,8 +1208,6 @@ mod tests {
 
     #[test]
     fn test_field_condition_validates_geo_polygon() {
-        use crate::grpc::qdrant::FieldCondition;
-
         // FieldCondition::validate only checks that at least one field is set; it
         // must also reject a malformed geo polygon, otherwise the invalid shape
         // reaches the geo index and panics. An empty exterior is invalid.

@@ -3,13 +3,16 @@ use std::future::{Ready, ready};
 use std::task::{Context, Poll};
 
 use collection::operations::CollectionUpdateOperations;
-use collection::operations::point_ops::PointOperations;
+use collection::operations::point_ops::{
+    PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
+};
 use collection::operations::types::CollectionError;
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::channel_service::ChannelService;
 use collection::shards::remote_shard::RemoteShard;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard_trait::WaitUntil;
+use common::ambient::hw::HwMetric;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use segment::json_path::JsonPath;
 use segment::types::{PayloadFieldSchema, PayloadSchemaType};
@@ -17,7 +20,7 @@ use storage::content_manager::CollectionContainer;
 use storage::content_manager::collection_meta_ops::{
     CollectionMetaOperations, CreatePayloadIndex, DropPayloadIndex,
 };
-use storage::content_manager::consensus_state_machine::Action;
+use storage::content_manager::consensus_state_machine::{Action, CollectionConfigDiff};
 use storage::content_manager::errors::StorageResult;
 use storage::content_manager::toc::TableOfContent;
 use storage::rbac::AccessRequirements;
@@ -45,12 +48,6 @@ fn payload_index_action_forward_failure() {
 
 #[test]
 fn payload_index_committed_updates_bypass_write_limiter() {
-    use collection::operations::point_ops::{
-        PointInsertOperationsInternal, PointStructPersisted, VectorStructPersisted,
-    };
-    use common::ambient::hw::HwMetric;
-    use storage::content_manager::consensus_state_machine::CollectionConfigDiff;
-
     for use_applier in [false, true] {
         for proxy in [false, true] {
             let (_storage_dir, handle, dispatcher) = new_dispatcher();

@@ -648,8 +648,6 @@ fn live_preload_then_reload_chunked_preserves_scores() {
 }
 
 fn reload_chunked_preserves_scores(preload: bool) {
-    use common::universal_io::{CachedFs, CachedReadFs};
-
     let dir = tempfile::Builder::new().prefix("src").tempdir().unwrap();
     let quant_dir = tempfile::Builder::new().prefix("quant").tempdir().unwrap();
     let mut rng = StdRng::seed_from_u64(SEED);

@@ -719,7 +719,7 @@ pub fn segment_overhead() -> usize {
 
 #[cfg(test)]
 mod test {
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Seek, SeekFrom, Write};
     use std::path::Path;
 
     use rand::Rng;
@@ -894,8 +894,6 @@ mod test {
     /// A torn last entry is dropped on open; earlier entries survive and appends resume.
     #[test]
     fn test_open_drops_torn_last_entry() {
-        use std::io::{Seek, SeekFrom, Write};
-
         let (mut segment, dir) = create_segment(4096);
         for entry in [b"0", b"1", b"2"] {
             segment.append(&entry.as_slice()).unwrap();

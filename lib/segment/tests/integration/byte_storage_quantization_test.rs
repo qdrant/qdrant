@@ -24,7 +24,9 @@ use segment::fixtures::payload_fixtures::{random_dense_byte_vector, random_int_p
 use segment::fixtures::query_fixtures::QueryVariant;
 use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
 use segment::index::{PayloadIndex, VectorIndexRead};
-use segment::segment_constructor::build_segment;
+use segment::json_path::JsonPath;
+use segment::payload_json;
+use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
     BinaryQuantizationConfig, CompressionRatio, Condition, Distance, FieldCondition, Filter,
     HnswConfig, HnswGlobalConfig, Indexes, PayloadSchemaType, ProductQuantizationConfig,
@@ -299,10 +301,6 @@ fn test_quantization_over_typed_storage_hnsw(
     #[case] ef: usize,
     #[case] min_acc: f64, // out of 100
 ) {
-    use segment::json_path::JsonPath;
-    use segment::payload_json;
-    use segment::segment_constructor::VectorIndexBuildArgs;
-
     let stopped = AtomicBool::new(false);
 
     let m = 8;

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
 
 use ahash::AHashSet;
-use api::rest::SearchRequestInternal;
+use api::rest::{BatchErrorMode, SearchRequestInternal};
 use collection::operations::CollectionUpdateOperations;
 use collection::operations::payload_ops::{PayloadOps, SetPayloadOp};
 use collection::operations::point_ops::{
@@ -11,8 +11,11 @@ use collection::operations::point_ops::{
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use collection::operations::types::{
-    CountRequestInternal, PointRequestInternal, RecommendRequestInternal, ScrollRequestInternal,
-    ScrollResult, UpdateStatus,
+    CollectionError, CountRequestInternal, PointRequestInternal, RecommendRequestInternal,
+    ScrollRequestInternal, ScrollResult, UpdateStatus,
+};
+use collection::operations::universal_query::collection_query::{
+    CollectionPrefetch, CollectionQueryRequest, Query, VectorInputInternal, VectorQuery,
 };
 use collection::recommendations::recommend_by;
 use collection::shards::replica_set::replica_set_state::{ReplicaSetState, ReplicaState};
@@ -21,11 +24,11 @@ use fs_err::File;
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface};
-use segment::data_types::vectors::VectorStructInternal;
+use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal, VectorStructInternal};
 use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
     Condition, ExtendedPointId, FieldCondition, Filter, HasIdCondition, Payload,
-    PayloadFieldSchema, PayloadSchemaType, PointIdType, WithPayloadInterface,
+    PayloadFieldSchema, PayloadSchemaType, PointIdType, WithPayloadInterface, WithVector,
 };
 use serde_json::Map;
 use shard::query::{MmrInternal, SampleInternal, ScoringQuery, ShardQueryRequest};
@@ -1133,14 +1136,6 @@ async fn test_query_batch_error_mode() {
 }
 
 async fn test_query_batch_error_mode_with_shards(shard_number: u32) {
-    use api::rest::BatchErrorMode;
-    use collection::operations::types::CollectionError;
-    use collection::operations::universal_query::collection_query::{
-        CollectionPrefetch, CollectionQueryRequest, Query, VectorInputInternal, VectorQuery,
-    };
-    use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal};
-    use segment::types::WithVector;
-
     let collection_dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = simple_collection_fixture(collection_dir.path(), shard_number).await;
 

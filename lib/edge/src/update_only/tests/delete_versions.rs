@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use common::universal_io::{MmapFile, MmapFs};
 use parking_lot::Mutex;
+use segment::data_types::vectors::{VectorInternal, VectorStructInternal};
 use segment::id_tracker::delete_versions::DeleteVersioning;
 use segment::types::{ExtendedPointId, SeqNumberType};
 use shard::files::SEGMENTS_PATH;
@@ -121,8 +122,6 @@ fn open_gated(shard: &Path, waterline: SeqNumberType) -> ReadOnlyEdgeShard<MmapF
 
 /// The first vector component the follower serves for `id`, `None` if it serves no such point.
 fn served_vector(follower: &ReadOnlyEdgeShard<MmapFile>, id: u64) -> Option<f32> {
-    use segment::data_types::vectors::{VectorInternal, VectorStructInternal};
-
     let records = follower
         .retrieve(
             RetrieveRequestBuilder::new(vec![ExtendedPointId::NumId(id)])

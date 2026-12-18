@@ -1,14 +1,25 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use common::types::DeferredBehavior;
-use common::universal_io::{MmapFile, MmapFs, Populate};
+use common::universal_io::{
+    DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile, MmapFs, Populate,
+    UniversalReadFs,
+};
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 use tempfile::Builder;
 
+use super::on_disk_format::{
+    E2I_HEADER_SIZE, E2iHeader, I2E_HEADER_SIZE, I2eHeader, NUM_ENTRY_SIZE, SECTION_ALIGN,
+    UUID_ENTRY_SIZE, store_e2i, store_i2e,
+};
 use super::{DiskIdTracker, ReadOnlyDiskIdTracker, VersionsFormat, compact_versions};
 use crate::id_tracker::compressed::compressed_point_mappings::CompressedPointMappings;
 use crate::id_tracker::delete_versions::DeleteGating;
 use crate::id_tracker::immutable_id_tracker::ImmutableIdTracker;
+use crate::id_tracker::immutable_id_tracker::read_only::ReadOnlyImmutableIdTracker;
 use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
 use crate::id_tracker::read_only_tracker_enum::ReadOnlyIdTrackerEnum;
 use crate::id_tracker::{IdTracker, IdTrackerRead};
@@ -294,8 +305,6 @@ fn is_uuid_sidecar_written_and_listed() {
 
 #[test]
 fn iter_random_yields_all_live_points() {
-    use std::collections::HashSet;
-
     let (versions, mappings) = make_data(9);
     let immutable = build_immutable(&versions, mappings.clone());
     let expected: HashSet<(PointIdType, u32)> =
@@ -429,14 +438,6 @@ fn deleted_count_follows_drops() {
 #[test]
 fn deletion_and_live_reload_disk_cache() {
     let _scope = common::ambient::test_guard();
-    use std::sync::Arc;
-
-    use common::universal_io::{
-        DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, UniversalReadFs,
-    };
-
-    use crate::id_tracker::immutable_id_tracker::read_only::ReadOnlyImmutableIdTracker;
-
     let dir = Builder::new().prefix("disk").tempdir().unwrap();
     let remote_root = dir.path().join("remote");
     let local_root = dir.path().join("local");
@@ -522,11 +523,6 @@ fn deletion_and_live_reload_disk_cache() {
 /// offsets must land exactly at the section ends implied by the written bytes.
 #[test]
 fn on_disk_sections_are_aligned() {
-    use super::on_disk_format::{
-        E2I_HEADER_SIZE, E2iHeader, I2E_HEADER_SIZE, I2eHeader, NUM_ENTRY_SIZE, SECTION_ALIGN,
-        UUID_ENTRY_SIZE, store_e2i, store_i2e,
-    };
-
     assert_eq!(I2E_HEADER_SIZE % SECTION_ALIGN, 0);
     assert_eq!(E2I_HEADER_SIZE % SECTION_ALIGN, 0);
 

@@ -1,13 +1,17 @@
 use std::io::Write;
+use std::sync::Arc;
 
-use common::types::PointOffsetType;
-use common::universal_io::{MmapFile, MmapFs};
+use common::types::{DeferredBehavior, PointOffsetType};
+use common::universal_io::{
+    DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile, MmapFs, UniversalReadFs,
+};
 use fs_err as fs;
 use tempfile::Builder;
 
 use super::{LiveReloadResult, ReadOnlyAppendableIdTracker, TrackerProbe};
 use crate::id_tracker::mutable_id_tracker::MutableIdTracker;
 use crate::id_tracker::mutable_id_tracker::mappings_storage::mappings_path;
+use crate::id_tracker::mutable_id_tracker::update_only::UpdateOnlyAppendableIdTracker as Writer;
 use crate::id_tracker::mutable_id_tracker::versions_storage::versions_path;
 use crate::id_tracker::{IdTracker, IdTrackerRead};
 use crate::types::{PointIdType, SeqNumberType};
@@ -310,7 +314,6 @@ fn test_live_reload_serves_update_versioned_alongside_newer_pending_one() {
 #[test]
 fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
     use crate::id_tracker::mutable_id_tracker::update_only::MappingOperation::Insert;
-    use crate::id_tracker::mutable_id_tracker::update_only::UpdateOnlyAppendableIdTracker as Writer;
     let dir = Builder::new().prefix("reload_relink").tempdir().unwrap();
     let resume = || {
         let view = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
@@ -367,8 +370,6 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
 #[test]
 fn test_live_reload_repeated_relinks_keep_the_published_slot() {
     use crate::id_tracker::mutable_id_tracker::update_only::MappingOperation::Insert;
-    use crate::id_tracker::mutable_id_tracker::update_only::UpdateOnlyAppendableIdTracker as Writer;
-
     let dir = Builder::new().prefix("reload_relink").tempdir().unwrap();
     let resume = || {
         let view = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
@@ -866,12 +867,6 @@ fn test_probe_changes_anchors_max_committed_id_and_detects_pure_delete() {
 #[test]
 fn test_probe_committed_over_disk_cache() {
     let _scope = common::ambient::test_guard();
-    use std::sync::Arc;
-
-    use common::universal_io::{
-        DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, UniversalReadFs,
-    };
-
     let tmp = Builder::new()
         .prefix("disk_cache_tracker")
         .tempdir()
@@ -926,8 +921,6 @@ fn test_probe_committed_over_disk_cache() {
 /// zero-filled gaps, after which those slots look committed to a reader of the log.
 #[test]
 fn recovered_relocation_survives_covered_abandoned_slots() {
-    use common::types::DeferredBehavior;
-
     let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let relocated = PointIdType::NumId(203);
     let resolve = |tracker: &dyn Fn(PointIdType) -> Option<PointOffsetType>| tracker(relocated);

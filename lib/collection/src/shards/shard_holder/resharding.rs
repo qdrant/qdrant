@@ -952,6 +952,8 @@ fn shard_key_fmt(key: &Option<ShardKey>) -> &dyn fmt::Display {
 /// returning `bad_request` errors that get silently swallowed.
 #[cfg(test)]
 mod tests {
+    use segment::data_types::vectors::VectorStructInternal;
+    use shard::operations::point_ops::{PointInsertOperationsInternal, PointStructPersisted};
     use uuid::Uuid;
 
     use super::*;
@@ -1034,9 +1036,6 @@ mod tests {
     #[test]
     fn update_only_existing_conversion_is_idempotent() {
         // A leader re-splits forwarded parts, so converting twice must equal converting once
-        use segment::data_types::vectors::VectorStructInternal;
-        use shard::operations::point_ops::{PointInsertOperationsInternal, PointStructPersisted};
-
         let point = PointStructPersisted {
             id: 1.into(),
             vector: VectorStructInternal::from(vec![1.0]).into(),

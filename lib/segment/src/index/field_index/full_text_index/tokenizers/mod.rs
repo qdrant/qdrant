@@ -324,11 +324,12 @@ mod tests {
     use std::sync::Arc;
 
     use itertools::Itertools;
+    use tokens_processor::MAX_TOKEN_CHARS;
 
     use super::*;
     use crate::data_types::index::{
         Language, Snowball, SnowballLanguage, SnowballParams, StemmingAlgorithm,
-        StopwordsInterface, TextIndexType,
+        StopwordsInterface, TextIndexType, TokenizerType,
     };
 
     fn make_stemmer(language: SnowballLanguage) -> Stemmer {
@@ -556,7 +557,6 @@ mod tests {
 
     #[test]
     fn test_tokenizer_with_language_stopwords() {
-        use crate::data_types::index::Language;
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
         let params = TextIndexParams {
@@ -596,7 +596,6 @@ mod tests {
 
     #[test]
     fn test_tokenizer_can_handle_apostrophes_parametrized() {
-        use crate::data_types::index::TokenizerType;
         let text = "you'll be in town";
         let tokenizer_types = [
             TokenizerType::Word,
@@ -641,8 +640,6 @@ mod tests {
     fn test_tokenizer_with_mixed_stopwords() {
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
-
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -728,7 +725,6 @@ mod tests {
     fn test_tokenizer_with_english_stopwords_string() {
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -768,7 +764,6 @@ mod tests {
     fn test_tokenizer_with_languages_english_spanish_custom_aaa() {
         let text = "The quick brown fox jumps over the lazy dog I'd y de";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -1021,8 +1016,6 @@ mod tests {
 
     #[test]
     fn test_prefix_tokenizer_max_token_chars() {
-        use tokens_processor::MAX_TOKEN_CHARS;
-
         // Counted in characters, not bytes: `β` takes two
         let cut = "β".repeat(MAX_TOKEN_CHARS);
         let text = format!("{cut}βββ");

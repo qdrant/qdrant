@@ -333,12 +333,16 @@ mod tests {
     #![expect(clippy::wildcard_enum_match_arm, reason = "test code")]
 
     use proptest::prelude::*;
+    use segment::json_path::MAX_NEW_PAYLOAD_NESTING_DEPTH;
     use segment::types::*;
 
     use super::payload_ops::*;
     use super::point_ops::*;
     use super::vector_ops::*;
     use super::*;
+    use crate::operations::vector_name_ops as vnops;
+    use crate::operations::vector_name_ops::{DenseVectorConfig, SparseVectorConfig};
+    use crate::wal::WalRawRecord;
 
     proptest::proptest! {
         #[test]
@@ -566,10 +570,6 @@ mod tests {
         type Strategy = BoxedStrategy<Self>;
 
         fn arbitrary_with(_: Self::Parameters) -> Self::Strategy {
-            use crate::operations::vector_name_ops::{
-                self as vnops, DenseVectorConfig, SparseVectorConfig,
-            };
-
             let create_dense = Self::CreateVectorName(CreateVectorName {
                 vector_name: "test_vector".into(),
                 config: vnops::VectorNameConfig::dense(DenseVectorConfig {
@@ -623,8 +623,6 @@ mod tests {
 
     #[test]
     fn test_wal_roundtrip_delete_by_filter_with_has_id_uuids() {
-        use crate::wal::WalRawRecord;
-
         let uuids: Vec<PointIdType> = vec![ExtendedPointId::Uuid(
             uuid::Uuid::parse_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8").unwrap(),
         )];
@@ -651,10 +649,6 @@ mod tests {
     /// WAL records with such payloads must be readable, for every operation that carries one.
     #[test]
     fn test_wal_roundtrip_deepest_new_payload() {
-        use segment::json_path::MAX_NEW_PAYLOAD_NESTING_DEPTH;
-
-        use crate::wal::WalRawRecord;
-
         let mut payload = serde_json::Map::new();
         for _ in 1..MAX_NEW_PAYLOAD_NESTING_DEPTH {
             let mut outer = serde_json::Map::new();

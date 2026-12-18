@@ -1,6 +1,7 @@
 //! The read planner on per-element indexes held cold (`memory: cold`).
 
 use super::*;
+use crate::segment::{FilteredReadPlan, StreamRead};
 
 /// A rare value whose elements cluster on few points, like a label in the frames of a few
 /// videos. Converting its element count to points assumes the elements spread randomly,
@@ -218,8 +219,6 @@ fn cold_has_vector_should_prices_index_path_as_full_scan() {
 /// end.
 #[test]
 fn overestimated_stream_falls_back_to_index() {
-    use crate::segment::{FilteredReadPlan, StreamRead};
-
     let _scope = ambient::test_guard();
     let num_points = 100u64;
     let num_offers = 20;

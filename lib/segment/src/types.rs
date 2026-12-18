@@ -5247,6 +5247,8 @@ mod tests {
     use std::assert_matches;
 
     use itertools::Itertools;
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use rstest::rstest;
     use serde_json;
     use validator::Validate;
@@ -5853,9 +5855,6 @@ mod tests {
     /// radius or of the polygon's bounding rectangle.
     #[test]
     fn test_geo_cheap_reject_matches_exact_check() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt as _, SeedableRng as _};
-
         let mut rng = StdRng::seed_from_u64(42);
         for _ in 0..200 {
             let center = GeoPoint::new_unchecked(
