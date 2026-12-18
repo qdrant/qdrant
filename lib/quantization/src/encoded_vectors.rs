@@ -83,8 +83,20 @@ pub trait EncodedVectors: Sized {
     /// Return size in bytes of a quantized vector
     fn quantized_vector_size(&self) -> usize;
 
+    /// Whether scoring a query produced by [`Self::encode_internal_vector`] via by-ID batched
+    /// [`Self::score_points`] — and [`Self::score`] / [`Self::score_bytes`] where supported by
+    /// the implementation — yields values equal under `OrderedFloat` (`score == score_internal`,
+    /// allowing opposite signs of zero) to [`Self::score_internal`] for every valid candidate ID.
+    ///
+    /// Required (no default) so every quantizer (and multivector wrapper) must explicitly opt in
+    /// before HNSW backlink passes reuse its forward heuristic prefix.
+    const INTERNAL_SCORER_MATCHES_PAIR_SCORE: bool;
+
     /// Construct a query from stored vector, so it can be used for scoring.
     /// Some implementations may not support this, in which case they should return `None`.
+    ///
+    /// See [`Self::INTERNAL_SCORER_MATCHES_PAIR_SCORE`] for whether scoring the returned query
+    /// matches [`Self::score_internal`].
     fn encode_internal_vector(&self, id: PointOffsetType) -> Option<Self::EncodedQuery>;
 
     fn vectors_count(&self) -> usize;
