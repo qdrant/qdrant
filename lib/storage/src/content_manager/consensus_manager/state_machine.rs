@@ -69,19 +69,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         for (position, action) in actions.iter().enumerate() {
             self.apply_action(action.clone()).map_err(|error| {
                 let context = format!("Failed to apply action {}/{count} {action}", position + 1);
-
-                #[expect(clippy::wildcard_enum_match_arm, reason = "error handling")]
-                match error {
-                    StorageError::ServiceError {
-                        description,
-                        backtrace,
-                    } => StorageError::ServiceError {
-                        description: format!("{context}: {description}"),
-                        backtrace,
-                    },
-
-                    _ => StorageError::service_error(format!("{context}: {error}")),
-                }
+                error.into_service_error_with_context(context)
             })?;
         }
 
