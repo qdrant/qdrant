@@ -1,5 +1,7 @@
 mod api;
 mod auth;
+#[cfg(test)]
+mod decode_recursion_limit_tests;
 mod forwarded;
 mod logging;
 mod tonic_telemetry;
