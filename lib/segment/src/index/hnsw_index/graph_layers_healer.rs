@@ -38,7 +38,7 @@ impl<'a> GraphLayersHealer<'a> {
             graph_layers.links.to_edges_impl(|point_id, level| {
                 let level_m = graph_layers.hnsw_m.level_m(level);
                 let mut container = LinksContainer::with_capacity(level_m);
-                container.fill_from(graph_layers.links.links(point_id, level).take(level_m));
+                container.fill_from(graph_layers.links.main_links(point_id, level).take(level_m));
                 if container
                     .iter()
                     .any(|neighbor| old_to_new[neighbor as usize].is_none())

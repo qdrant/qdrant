@@ -136,6 +136,8 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         let mut links = Vec::with_capacity(2 * limit * links_batch_size);
         let mut points_ids = Vec::with_capacity(limit * links_batch_size);
 
+        // Without main links (`m` = 0), a graph has only payload links.
+        let main_only = points_scorer.filters().is_unfiltered() && limit != 0;
         let mut round = 0;
         while pop_batch(&mut search_context, &mut batch, links_batch_size) {
             check_process_stopped(is_stopped)?;
@@ -149,6 +151,11 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
             self.links
                 .links(arena, &batch, level, |position, links_iter| {
                     let position = position as u32;
+                    let links_iter = if main_only {
+                        links_iter.sorted_only()
+                    } else {
+                        links_iter
+                    };
                     for id in links_iter {
                         // Q: Why `check_and_update_visited` instead of `check`?
                         // A: To deduplicate ids before passing them to filters.

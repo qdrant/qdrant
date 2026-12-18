@@ -108,6 +108,13 @@ impl GraphLayersBase for GraphLayers {
         self.links.links(point_id, level).for_each(f);
     }
 
+    fn for_each_main_link<F>(&self, point_id: PointOffsetType, level: usize, f: F)
+    where
+        F: FnMut(PointOffsetType),
+    {
+        self.links.main_links(point_id, level).for_each(f);
+    }
+
     fn try_for_each_link<F>(
         &self,
         point_id: PointOffsetType,

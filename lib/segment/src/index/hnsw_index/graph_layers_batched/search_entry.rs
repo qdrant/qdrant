@@ -26,6 +26,7 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         arena: &mut stumpalo::Arena,
     ) -> OperationResult<ScoredPointOffset> {
         let mut links = Vec::with_capacity(2 * self.hnsw_m.level_m(0));
+        let unfiltered = points_scorer.filters().is_unfiltered();
         let mut current_point = ScoredPointOffset {
             idx: entry_point.point_id,
             score: points_scorer.score_point(entry_point.point_id)?,
@@ -33,6 +34,8 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         for level in rev_range(entry_point.level, target_level) {
             trace::mark!("entry_level {level} begin");
             let limit = self.hnsw_m.level_m(level);
+            // Without main links (`m` = 0), a graph has only payload links.
+            let main_only = unfiltered && limit != 0;
 
             let mut changed = true;
             while changed {
@@ -43,7 +46,11 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                 links.clear();
                 self.links
                     .links(arena, &[current_point.idx], level, |_, links_it| {
-                        links.extend(links_it)
+                        if main_only {
+                            links.extend(links_it.sorted_only())
+                        } else {
+                            links.extend(links_it)
+                        }
                     })?;
 
                 points_scorer

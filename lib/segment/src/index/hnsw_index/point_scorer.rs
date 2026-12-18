@@ -138,6 +138,11 @@ impl<'a> ScorerFilters<'a> {
         }
     }
 
+    /// Whether only deleted points are filtered out.
+    pub fn is_unfiltered(&self) -> bool {
+        self.filter_context.is_none()
+    }
+
     /// Return true if vector satisfies current search context for given point:
     /// exists, not deleted, and satisfies filter context.
     pub fn check_vector(&self, point_id: PointOffsetType) -> bool {
