@@ -512,7 +512,7 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
 
     for _i in 0..ATTEMPTS {
         let query = random_vector(&mut rng, DIM).into();
-        let plain_result = test_segments
+        let mut plain_result = test_segments
             .plain_segment
             .search(
                 DEFAULT_VECTOR_NAME,
@@ -544,7 +544,7 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
             "{estimation:#?}",
         );
 
-        let struct_result = test_segments
+        let mut struct_result = test_segments
             .struct_segment
             .search(
                 DEFAULT_VECTOR_NAME,
@@ -575,6 +575,13 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
                     .available_point_count(),
             "{estimation:#?}",
         );
+
+        ensure!(plain_result.len() == struct_result.len());
+
+        // Equal-score results have no guaranteed tie order. Compare the same
+        // point IDs and scores without depending on the search order.
+        plain_result.sort_by(|a, b| a.id.cmp(&b.id));
+        struct_result.sort_by(|a, b| a.id.cmp(&b.id));
 
         for (r1, r2) in plain_result.iter().zip(struct_result.iter()) {
             ensure!(r1.id == r2.id);
