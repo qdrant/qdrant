@@ -1,6 +1,7 @@
 use common::universal_io::UniversalRead;
 
 use super::HNSWIndexReadView;
+use super::dispatch::FilteredStrategy;
 use crate::data_types::vectors::QueryVector;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -56,18 +57,16 @@ where
             self.id_tracker.available_point_count(),
         );
 
-        let threshold = self.config.full_scan_threshold;
-        if cardinality.max < threshold {
-            return FilterChecks::Full;
-        }
-
-        let mut checks = self.graph_filter_checks(query_vectors.len(), top, params);
-        if cardinality.min <= threshold {
+        let checks = self.graph_filter_checks(query_vectors.len(), top, params);
+        match self.filtered_strategy(&cardinality, top, params) {
+            FilteredStrategy::Plain => FilterChecks::Full,
+            FilteredStrategy::Graph => FilterChecks::Lazy {
+                expected_checks: checks,
+            },
             // Sampling picks the strategy first, one check per sample
-            checks = checks.saturating_add(MAX_ESTIMATED_POINTS);
-        }
-        FilterChecks::Lazy {
-            expected_checks: checks,
+            FilteredStrategy::Sample => FilterChecks::Lazy {
+                expected_checks: checks.saturating_add(MAX_ESTIMATED_POINTS),
+            },
         }
     }
 
