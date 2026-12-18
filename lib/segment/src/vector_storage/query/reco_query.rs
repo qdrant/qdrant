@@ -298,8 +298,6 @@ mod test {
         #[case] chosen: Chosen,
         #[case] expected: ScoreType,
     ) {
-        use super::{RecoBestScoreQuery, RecoQuery};
-
         let query = RecoBestScoreQuery::from(RecoQuery::new(positives, negatives));
 
         let dummy_similarity = |x: &isize| *x as ScoreType;

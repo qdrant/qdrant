@@ -1926,8 +1926,6 @@ mod tests {
 
     #[test]
     fn remove_peer_action_channel_failure_retry() {
-        use crate::content_manager::errors::StorageError;
-
         let dir = Builder::new().prefix("raft_state_test").tempdir().unwrap();
         let (manager, _) = setup_storages(vec![], dir.path());
         manager

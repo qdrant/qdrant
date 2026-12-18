@@ -901,7 +901,6 @@ fn remove_if_at<K: Ord>(
 
 #[cfg(test)]
 mod set_link_shadow_tests {
-    use common::bitvec::BitSliceExt as _;
     use common::types::DeferredBehavior;
 
     use super::*;

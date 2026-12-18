@@ -35,8 +35,6 @@ pub struct QueryGroupRequest {
 
 #[cfg(test)]
 mod test {
-    use std::convert::TryFrom;
-
     use segment::data_types::groups::GroupId;
     use serde_json::json;
 
