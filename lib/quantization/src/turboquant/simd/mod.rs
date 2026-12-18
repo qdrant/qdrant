@@ -304,6 +304,21 @@ impl BlockedFactors {
     ///
     /// If `a` or `b` don't hold one code per factor.
     pub(crate) fn score_symmetric(&self, a: &[u8], b: &[u8]) -> i64 {
+        self.score_symmetric_with::<false>(a, b)[0]
+    }
+
+    /// [`Self::score_symmetric`] and the squared norms `Σ q(a, j)²` and `Σ q(b, j)²`, in one
+    /// pass over the codes.
+    ///
+    /// # Panics
+    ///
+    /// If `a` or `b` don't hold one code per factor.
+    pub(crate) fn score_symmetric_norms(&self, a: &[u8], b: &[u8]) -> [i64; 3] {
+        self.score_symmetric_with::<true>(a, b)
+    }
+
+    /// [`Self::score_symmetric`], and with `NORMS` [`Self::score_symmetric_norms`].
+    fn score_symmetric_with<const NORMS: bool>(&self, a: &[u8], b: &[u8]) -> [i64; 3] {
         let layout = self.layout;
         assert_eq!(
             a.len(),
@@ -316,14 +331,22 @@ impl BlockedFactors {
             "codes of b don't match the factors"
         );
         // SAFETY: `a`, `b` and the factors cover `layout.blocks()` blocks
-        let blocked = unsafe {
+        let [dot, norm_a, norm_b] = unsafe {
             match layout.bits {
-                FoldedBits::Two => query2bit::score_2bit_internal_blocked(self, a, b),
-                FoldedBits::Four => query4bit::score_4bit_internal_blocked(self, a, b),
+                FoldedBits::Two => query2bit::score_2bit_internal_blocked::<NORMS>(self, a, b),
+                FoldedBits::Four => query4bit::score_4bit_internal_blocked::<NORMS>(self, a, b),
             }
         };
-        let tail_start = layout.blocked_bytes();
-        blocked + self.score_tail(&a[tail_start..], &b[tail_start..])
+        let (a, b) = (&a[layout.blocked_bytes()..], &b[layout.blocked_bytes()..]);
+        if NORMS {
+            [
+                dot + self.score_tail(a, b),
+                norm_a + self.score_tail(a, a),
+                norm_b + self.score_tail(b, b),
+            ]
+        } else {
+            [dot + self.score_tail(a, b), 0, 0]
+        }
     }
 
     /// `Σ q(a, j) · q(b, j)` of the bytes after the last whole block, in dimension order.
@@ -346,6 +369,8 @@ pub(crate) struct FoldedQuery {
     values: Vec<i16>,
     /// The codes after the last whole block
     tail: Vec<u8>,
+    /// `Σ q(query, j)²`
+    norm: i64,
 }
 
 impl FoldedQuery {
@@ -369,10 +394,18 @@ impl FoldedQuery {
                 FoldedBits::Four => query4bit::fold_4bit_blocked(factors, codes, &mut values),
             }
         }
-        Self {
-            values,
-            tail: codes[layout.blocked_bytes()..].to_vec(),
-        }
+        let tail = codes[layout.blocked_bytes()..].to_vec();
+        let norm = values
+            .iter()
+            .map(|&v| i64::from(v) * i64::from(v))
+            .sum::<i64>()
+            + factors.score_tail(&tail, &tail);
+        Self { values, tail, norm }
+    }
+
+    /// `Σ q(query, j)²`, the squared norm of the folded query.
+    pub(crate) fn norm(&self) -> i64 {
+        self.norm
     }
 
     /// `Σ q(query, j) · q(codes, j)`, as the dimension-order kernels compute it.
@@ -381,6 +414,20 @@ impl FoldedQuery {
     ///
     /// If `codes` don't match the query, or `factors` aren't the ones it was folded with.
     pub(crate) fn score(&self, codes: &[u8], factors: &BlockedFactors) -> i64 {
+        self.score_with::<false>(codes, factors)[0]
+    }
+
+    /// [`Self::score`] and the squared norm `Σ q(codes, j)²`, in one pass over the codes.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::score`].
+    pub(crate) fn score_norm(&self, codes: &[u8], factors: &BlockedFactors) -> [i64; 2] {
+        self.score_with::<true>(codes, factors)
+    }
+
+    /// [`Self::score`], and with `NORM` [`Self::score_norm`].
+    fn score_with<const NORM: bool>(&self, codes: &[u8], factors: &BlockedFactors) -> [i64; 2] {
         let layout = factors.layout;
         assert_eq!(
             self.values.len(),
@@ -393,13 +440,23 @@ impl FoldedQuery {
             "codes don't match the query"
         );
         // SAFETY: `codes`, the factors and the values cover `layout.blocks()` blocks
-        let blocked = unsafe {
+        let [dot, norm] = unsafe {
             match layout.bits {
-                FoldedBits::Two => query2bit::score_2bit_blocked(&self.values, factors, codes),
-                FoldedBits::Four => query4bit::score_4bit_blocked(&self.values, factors, codes),
+                FoldedBits::Two => {
+                    query2bit::score_2bit_blocked::<NORM>(&self.values, factors, codes)
+                }
+                FoldedBits::Four => {
+                    query4bit::score_4bit_blocked::<NORM>(&self.values, factors, codes)
+                }
             }
         };
-        blocked + factors.score_tail(&self.tail, &codes[layout.blocked_bytes()..])
+        let tail = &codes[layout.blocked_bytes()..];
+        let dot = dot + factors.score_tail(&self.tail, tail);
+        if NORM {
+            [dot, norm + factors.score_tail(tail, tail)]
+        } else {
+            [dot, 0]
+        }
     }
 }
 
@@ -546,7 +603,8 @@ mod tests {
     }
 
     /// Every backend scores a folded query and two code vectors exactly as the dimension-order
-    /// kernels, with whole blocks and with bytes after them. Codes without a whole block have no
+    /// kernels, with whole blocks and with bytes after them, and counts their squared norms
+    /// as those score a vector against itself. Codes without a whole block have no
     /// [`BlockedFactors`]: the dimension-order kernels score them.
     #[rstest::rstest]
     fn folded_scores_equal_dimension_order(
@@ -569,12 +627,25 @@ mod tests {
             let blocked = blocked.unwrap();
             for a in &vectors {
                 let query = FoldedQuery::new(a, &blocked);
+                let norm_a = reference(bits, a, a, &factors);
+                assert_eq!(query.norm(), norm_a, "{backend:?}, {bits:?}");
                 for b in &vectors {
                     let expected = reference(bits, a, b, &factors);
+                    let norm_b = reference(bits, b, b, &factors);
                     assert_eq!(query.score(b, &blocked), expected, "{backend:?}, {bits:?}");
+                    assert_eq!(
+                        query.score_norm(b, &blocked),
+                        [expected, norm_b],
+                        "{backend:?}, {bits:?}"
+                    );
                     assert_eq!(
                         blocked.score_symmetric(a, b),
                         expected,
+                        "{backend:?}, {bits:?}"
+                    );
+                    assert_eq!(
+                        blocked.score_symmetric_norms(a, b),
+                        [expected, norm_a, norm_b],
                         "{backend:?}, {bits:?}"
                     );
                 }
@@ -592,11 +663,21 @@ mod tests {
             let a = vec![byte_a; code_bytes];
             let b = vec![byte_b; code_bytes];
             let expected = reference(bits, &a, &b, &factors);
+            let norms = [
+                reference(bits, &a, &a, &factors),
+                reference(bits, &b, &b, &factors),
+            ];
             for backend in backends() {
                 let blocked = BlockedFactors::with_backend(bits, &factors, backend).unwrap();
                 let query = FoldedQuery::new(&a, &blocked);
                 assert_eq!(query.score(&b, &blocked), expected, "{backend:?}, {bits:?}");
+                assert_eq!(query.norm(), norms[0], "{backend:?}, {bits:?}");
+                assert_eq!(query.score_norm(&b, &blocked), [expected, norms[1]]);
                 assert_eq!(blocked.score_symmetric(&a, &b), expected);
+                assert_eq!(
+                    blocked.score_symmetric_norms(&a, &b),
+                    [expected, norms[0], norms[1]]
+                );
             }
         }
     }
