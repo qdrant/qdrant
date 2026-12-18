@@ -104,6 +104,7 @@ pub struct WalConfigDiff {
     /// Number of WAL segments to create ahead of actually used ones
     pub wal_segments_ahead: Option<usize>,
     /// Number of closed WAL segments to retain
+    #[validate(range(min = 1))]
     pub wal_retain_closed: Option<usize>,
 }
 
@@ -710,5 +711,14 @@ mod tests {
         let update: WalConfigDiff = serde_json::from_str(r#"{ "wal_segments_ahead": 2 }"#).unwrap();
         let new_config = base_config.update(&update);
         assert_eq!(new_config.wal_segments_ahead, 2)
+    }
+
+    #[test]
+    fn test_wal_config_diff_rejects_zero_retain_closed() {
+        let diff: WalConfigDiff = serde_json::from_str(r#"{ "wal_retain_closed": 0 }"#).unwrap();
+        assert!(diff.validate().is_err());
+
+        let diff: WalConfigDiff = serde_json::from_str(r#"{ "wal_retain_closed": 1 }"#).unwrap();
+        assert!(diff.validate().is_ok());
     }
 }
