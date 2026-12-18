@@ -1,4 +1,5 @@
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
@@ -46,6 +47,14 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
         &self,
         idx: PointOffsetType,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>>;
+
+    /// Batched counterpart of [`Self::get_values`].
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()>;
 
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>>;
 

@@ -6,6 +6,7 @@
 //! isn't part of the shared trait.
 
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -64,6 +65,19 @@ where
             NumericIndexInner::Mutable(index) => index.get_values(idx),
             NumericIndexInner::Immutable(index) => index.get_values(idx),
             NumericIndexInner::OnDisk(index) => index.get_values(idx),
+        }
+    }
+
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        match self {
+            NumericIndexInner::Mutable(index) => index.for_each_value(items, is_stopped, f),
+            NumericIndexInner::Immutable(index) => index.for_each_value(items, is_stopped, f),
+            NumericIndexInner::OnDisk(index) => index.for_each_value(items, is_stopped, f),
         }
     }
 
