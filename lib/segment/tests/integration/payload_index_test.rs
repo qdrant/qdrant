@@ -2,7 +2,7 @@
 // handled here for backward compatibility with the new `memory` parameter
 #![allow(deprecated)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -25,6 +25,7 @@ use segment::data_types::index::{
     FloatIndexParams, FloatIndexType, GeoIndexParams, GeoIndexType, IntegerIndexParams,
     IntegerIndexType, KeywordIndexParams, KeywordIndexType, TextIndexParams, TextIndexType,
 };
+use segment::data_types::order_by::{Direction, OrderBy, StartFrom};
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use segment::entry::entry_point::{
     NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry, StorageSegmentEntry,
@@ -646,6 +647,7 @@ fn test_read_operations() -> Result<()> {
         test_mmap_keyword_facet,
         test_struct_keyword_facet_filtered,
         test_mmap_keyword_facet_filtered,
+        test_mmap_order_by_value_stream,
     ] {
         let segments = Arc::clone(&test_segments);
         handles.push(std::thread::spawn(move || test_fn(&segments)));
@@ -1730,6 +1732,74 @@ fn test_mmap_keyword_facet_filtered(test_segments: &TestSegments) -> Result<()> 
 
         validate_facet_result(&test_segments.mmap_segment, facet_hits, Some(filter))
             .context(here!())?
+    }
+    Ok(())
+}
+
+fn test_mmap_order_by_value_stream(test_segments: &TestSegments) -> Result<()> {
+    let _scope = ambient::test_guard();
+    let segment = &test_segments.mmap_segment;
+    let is_stopped = AtomicBool::new(false);
+    let visible = DeferredBehavior::VisibleOnly;
+    let mut rng = StdRng::seed_from_u64(42);
+    let orders = [
+        (INT_KEY, Direction::Asc, None),
+        (INT_KEY, Direction::Desc, Some(StartFrom::Integer(250))),
+        (FLT_KEY, Direction::Desc, None),
+        (FLT_KEY, Direction::Asc, Some(StartFrom::Float(5.0))),
+    ];
+    for _ in 0..ATTEMPTS {
+        let geo_radius = GeoRadius {
+            center: GeoPoint::new_unchecked(
+                rng.random_range(LON_RANGE),
+                rng.random_range(LAT_RANGE),
+            ),
+            radius: OrderedFloat(rng.random_range(1.0..1_000_000.0)),
+        };
+        let filter =
+            random_filter(&mut rng, 2).merge_owned(Filter::new_must_not(Condition::Field(
+                FieldCondition::new_geo_radius(JsonPath::new(GEO_KEY), geo_radius),
+            )));
+        let reads_cold_index = segment.payload_index.borrow().with_view(|view| {
+            Ok::<_, anyhow::Error>(view.filter_context(&filter)?.reads_cold_index())
+        })?;
+        ensure!(reads_cold_index, "{filter:?}");
+        let passing: HashSet<_> = segment
+            .read_filtered(None, None, Some(&filter), &is_stopped, visible)?
+            .into_iter()
+            .collect();
+
+        for (key, direction, start_from) in &orders {
+            let order_by = OrderBy {
+                key: JsonPath::new(key),
+                direction: Some(*direction),
+                start_from: *start_from,
+            };
+            let stream = |limit, filter| {
+                segment.with_view(|view| {
+                    view.filtered_read_by_value_stream(
+                        &order_by,
+                        limit,
+                        filter,
+                        &is_stopped,
+                        visible,
+                    )
+                })
+            };
+            let unfiltered = stream(None, None)?;
+            for (limit, expected_checks) in
+                [(Some(1), 1), (Some(10), 3), (Some(100), 5000), (None, 0)]
+            {
+                let expected = unfiltered
+                    .iter()
+                    .filter(|(_, id)| passing.contains(id))
+                    .take(limit.unwrap_or(usize::MAX))
+                    .copied()
+                    .collect_vec();
+                let page = stream(limit, Some((&filter, expected_checks)))?;
+                ensure!(page == expected, "{order_by:?} {limit:?} {filter:?}");
+            }
+        }
     }
     Ok(())
 }
