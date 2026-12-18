@@ -110,7 +110,7 @@ pub fn substitute_resolved_has_ids(
         cardinality
             .primary_clauses
             .iter()
-            .find_map(|primary| match primary {
+            .find_map(|primary| match &primary.condition {
                 PrimaryCondition::Ids(resolved)
                     if same_ids(&resolved.point_ids, &has_id.has_id) =>
                 {
@@ -175,6 +175,7 @@ fn same_ids<T: PartialEq>(a: &MaybeArc<T>, b: &MaybeArc<T>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::field_index::PrimaryClause;
     use crate::json_path::JsonPath;
     use crate::types::{FieldCondition, Match, PointIdType};
 
@@ -186,10 +187,13 @@ mod tests {
     fn resolved(has_id: &HasIdCondition, offsets: Vec<u32>) -> CardinalityEstimation {
         let count = offsets.len();
         CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Ids(ResolvedHasId {
-                point_ids: has_id.has_id.clone(),
-                resolved_point_offsets: offsets,
-            })],
+            primary_clauses: vec![PrimaryClause {
+                condition: PrimaryCondition::Ids(ResolvedHasId {
+                    point_ids: has_id.has_id.clone(),
+                    resolved_point_offsets: offsets,
+                }),
+                exp: count,
+            }],
             min: count,
             exp: count,
             max: count,
