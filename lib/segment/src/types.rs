@@ -3216,7 +3216,7 @@ impl PayloadFieldSchema {
             PayloadFieldSchema::FieldParams(payload_schema_params) => match payload_schema_params {
                 PayloadSchemaParams::Keyword(_) => true,
                 PayloadSchemaParams::Integer(integer_index_params) => {
-                    integer_index_params.lookup == Some(true)
+                    integer_index_params.lookup.unwrap_or(true)
                 }
                 PayloadSchemaParams::Uuid(_) => true,
                 PayloadSchemaParams::Bool(_) => true,
