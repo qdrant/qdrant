@@ -1,4 +1,5 @@
 mod reads;
+mod rescore;
 mod writes;
 
 use std::collections::{BTreeSet, HashMap};
@@ -8,6 +9,7 @@ use segment::index::field_index::full_text_index::Bm25Params;
 use segment::types::VectorNameBuf;
 
 use super::op::{NamedVectors, Op, UrlMatch};
+use super::rescore::RescoreState;
 use super::{Model, VectorValue};
 use crate::collection::Collection;
 use crate::operations::CollectionUpdateOperations;
@@ -17,6 +19,7 @@ pub(super) async fn apply(
     collection: &Collection,
     model: &mut Model,
     active: &mut BTreeSet<VectorNameBuf>,
+    rescore_state: &mut RescoreState,
     op: &Op,
     no_proxies: bool,
 ) {
@@ -230,6 +233,15 @@ pub(super) async fn apply(
                 .await
         }
         Op::DeleteByExpr(expr) => writes::apply_delete_by_expr(collection, model, expr).await,
+        Op::SearchRescore { requests, api } => {
+            rescore::apply_search_rescore(collection, model, rescore_state, requests, *api).await
+        }
+        Op::SetQuantization { name, kind } => {
+            rescore::apply_set_quantization(collection, rescore_state, name, *kind).await
+        }
+        Op::SetRescoringStrategy(strategy) => {
+            rescore::apply_set_rescoring_strategy(collection, rescore_state, *strategy).await
+        }
         // CreateSnapshot needs run-loop context (it spawns a background task against shared
         // collection state), so the loop intercepts it before dispatching here.
         Op::CreateSnapshot => {

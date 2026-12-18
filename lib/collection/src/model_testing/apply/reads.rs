@@ -65,7 +65,7 @@ fn assert_id_sets_eq(
 /// Compare a returned `HashMap<VectorName, VectorInternal>` against the model's `NamedVectors`.
 /// `ctx` is the originating op name (e.g. "RetrieveRandom" / "RetrieveExisting"), prefixed
 /// into every assertion message so failures point at the exact op variant.
-fn assert_named_vectors_match(
+pub(super) fn assert_named_vectors_match(
     returned: &HashMap<VectorNameBuf, VectorInternal>,
     expected: &NamedVectors,
     id: PointIdType,
@@ -302,7 +302,7 @@ fn expect_named<'a>(
 /// The model-side candidate set + size expectation shared by `Search` and `Query`: a point is a
 /// candidate iff it has the queried vector populated *and* passes the optional `num` filter; the
 /// engine should return at most `limit` of them.
-fn nearest_candidates(
+pub(super) fn nearest_candidates(
     model: &Model,
     vector_name: &str,
     filter_num: Option<i64>,
@@ -333,7 +333,7 @@ fn nearest_is_strict(exact: bool, query: &VectorValue) -> bool {
 /// Per-result membership invariants shared by `Search` and `Query`: every returned id must exist
 /// in the model, have the queried vector populated, and (when filtering) match the `num` filter.
 /// `label` is the originating op name, prefixed into failure messages.
-fn assert_nearest_results_valid(
+pub(super) fn assert_nearest_results_valid(
     results_ids: impl IntoIterator<Item = PointIdType>,
     model: &Model,
     vector_name: &str,
@@ -516,7 +516,7 @@ async fn assert_nearest_size_invariant(
     );
 }
 
-fn nearest_internal_query(query: &VectorValue) -> VectorInternal {
+pub(super) fn nearest_internal_query(query: &VectorValue) -> VectorInternal {
     match query {
         VectorValue::Dense(v) => VectorInternal::Dense(v.clone()),
         VectorValue::Sparse(s) => VectorInternal::Sparse(s.clone()),
