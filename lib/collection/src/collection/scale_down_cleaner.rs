@@ -279,7 +279,16 @@ pub(super) struct StrayPointCheck {
 }
 
 impl StrayPointCheck {
-    pub(super) async fn run(self) {
+    /// Run the check in the background, so the reply to the write doesn't wait for it
+    ///
+    /// The delete waits for the shard's update lock, which a filter operation holds while it drains
+    /// the update queue.
+    pub(super) fn spawn(self) {
+        let runtime = self.trigger.runtime.clone();
+        runtime.spawn(self.run());
+    }
+
+    async fn run(self) {
         let Self {
             trigger,
             shard_id,

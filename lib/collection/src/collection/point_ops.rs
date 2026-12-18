@@ -175,7 +175,7 @@ impl Collection {
 
             // Also after a failure, the local shard may have applied it
             if let Some(check) = stray_point_check {
-                check.run().await;
+                check.spawn();
             }
 
             result
@@ -230,7 +230,7 @@ impl Collection {
 
                     // Also after a failure, the local shard may have applied it
                     if let Some(check) = stray_point_check {
-                        check.run().await;
+                        check.spawn();
                     }
 
                     result
