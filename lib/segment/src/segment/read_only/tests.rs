@@ -10,37 +10,54 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ahash::{AHashMap, AHashSet};
+use bytes::Bytes;
 use common::ambient;
 use common::flags::FeatureFlags;
 use common::sorted_slice::SortedSlice;
 use common::types::DeferredBehavior;
-use common::universal_io::{CachedReadFs, MmapFile, MmapFs};
+use common::universal_io::{CachedReadFs, IsNotFound as _, MmapFile, MmapFs, UniversalReadFs};
+use io_bridge_object_store::backends::aws::{AwsConfig, AwsCredentials};
+use io_bridge_object_store::{BlobBackend, BlobFile, BlobFs, ObjectStoreSource};
+use object_store::ObjectStoreExt;
+use object_store::aws::AmazonS3;
+use object_store::path::Path as ObjectPath;
 use ordered_float::OrderedFloat;
 use rstest::rstest;
+use sparse::common::sparse_vector::SparseVector;
 use tempfile::Builder;
 
 use crate::common::live_reload::LiveReload;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::data_types::facets::{FacetParams, FacetValue};
 use crate::data_types::index::{TextIndexParams, TextScoringParams};
 use crate::data_types::load_profile::LoadProfile;
+use crate::data_types::modifier::Modifier;
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
-use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal};
+use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal, VectorRef};
 use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry, SegmentEntry as _, StorageSegmentEntry as _,
 };
+use crate::id_tracker::IdTrackerRead as _;
 use crate::id_tracker::delete_versions::DeleteGating;
+use crate::index::VectorIndexRead as _;
+use crate::index::payload_config::PayloadConfig;
+use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
 use crate::json_path::JsonPath;
 use crate::payload_json;
 use crate::segment::Segment;
 use crate::segment::read_only::{ReadOnlySegment, build_cached_fs_async};
 use crate::segment_constructor::segment_builder::SegmentBuilder;
-use crate::segment_constructor::{build_segment, load_segment};
+use crate::segment_constructor::{
+    build_segment, get_payload_index_path, get_vector_index_path, load_segment,
+};
 use crate::types::{
-    Condition, Distance, FieldCondition, Filter, HasVectorCondition, HnswConfig, HnswGlobalConfig,
-    Indexes, Match, Memory, PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType,
-    PointIdType, QuantizationConfig, Range, ScalarQuantizationConfig, ScalarType, SegmentConfig,
-    ValueVariants, VectorDataConfig, VectorStorageType, WithPayload,
+    Condition, Distance, FieldCondition, Filter, GeoPoint, GeoRadius, HasVectorCondition,
+    HnswConfig, HnswGlobalConfig, Indexes, IsEmptyCondition, IsNullCondition, Match, Memory,
+    PayloadField, PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType, PointIdType,
+    QuantizationConfig, Range, ScalarQuantizationConfig, ScalarType, SegmentConfig,
+    SparseVectorDataConfig, SparseVectorStorageType, ValueVariants, VectorDataConfig,
+    VectorStorageType, WithPayload,
 };
 
 const DIM: usize = 8;
@@ -429,14 +446,6 @@ fn read_only_segment_load_profile_defers_points() {
 #[test]
 #[ignore = "requires a running S3-compatible server (set S3_INTEGRATION_TEST=1)"]
 fn read_only_segment_over_s3() {
-    use bytes::Bytes;
-    use common::universal_io::UniversalReadFs;
-    use io_bridge_object_store::backends::aws::{AwsConfig, AwsCredentials};
-    use io_bridge_object_store::{BlobBackend, BlobFile, BlobFs, ObjectStoreSource};
-    use object_store::ObjectStoreExt;
-    use object_store::aws::AmazonS3;
-    use object_store::path::Path as ObjectPath;
-
     if std::env::var("S3_INTEGRATION_TEST").as_deref() != Ok("1") {
         eprintln!("skipping read_only_segment_over_s3: set S3_INTEGRATION_TEST=1");
         return;
@@ -508,12 +517,6 @@ fn read_only_segment_over_s3() {
 /// deletions from the writer.
 #[test]
 fn read_only_segment_sparse_mutable_ram_matches_mutable() {
-    use sparse::common::sparse_vector::SparseVector;
-
-    use crate::data_types::vectors::VectorRef;
-    use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
-    use crate::types::{SparseVectorDataConfig, SparseVectorStorageType};
-
     const SPARSE_VECTOR_NAME: &str = "sparse";
 
     fn sparse_vector(i: usize) -> SparseVector {
@@ -660,9 +663,6 @@ fn preload_then_reload(
 #[test]
 fn read_only_segment_config_reload_payload_index() {
     let _scope = ambient::test_guard();
-    use crate::index::payload_config::PayloadConfig;
-    use crate::segment_constructor::get_payload_index_path;
-
     let segments_dir = Builder::new().prefix("ro_cfg_segments").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_cfg_builder").tempdir().unwrap();
 
@@ -741,8 +741,6 @@ fn read_only_segment_config_reload_payload_index() {
 #[test]
 fn vanished_segment_classifies_not_found() {
     let _scope = ambient::test_guard();
-    use common::universal_io::IsNotFound as _;
-
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder").tempdir().unwrap();
 
@@ -793,9 +791,6 @@ fn vanished_segment_classifies_not_found() {
 #[test]
 fn deferred_index_reads_nothing_at_open() {
     let _scope = ambient::test_guard();
-    use crate::data_types::load_profile::LoadProfile;
-    use crate::segment_constructor::get_vector_index_path;
-
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder").tempdir().unwrap();
 
@@ -848,8 +843,6 @@ fn deferred_index_reads_nothing_at_open() {
 #[test]
 fn deferred_index_opens_on_first_search() {
     let _scope = ambient::test_guard();
-    use crate::data_types::load_profile::LoadProfile;
-
     let segments_dir = Builder::new().prefix("ro_segments").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("ro_builder").tempdir().unwrap();
 
@@ -1306,8 +1299,6 @@ fn test_live_preload_skips_list_when_unchanged() {
 /// Probing the id tracker must not borrow it mutably while a reader holds it.
 #[test]
 fn test_live_preload_while_reader_holds_id_tracker() {
-    use crate::id_tracker::IdTrackerRead as _;
-
     let segments_dir = Builder::new()
         .prefix("appendable_seg_shared_preload")
         .tempdir()
@@ -1717,17 +1708,6 @@ fn test_partially_failed_live_reload_converges(#[case] stop: PartialStop) {
 #[case::dense_applied(Some(DEFAULT_VECTOR_NAME))]
 #[case::sparse_applied(Some("sp"))]
 fn test_retried_live_reload_matches_fresh_open(#[case] applied: Option<&'static str>) {
-    use sparse::common::sparse_vector::SparseVector;
-
-    use crate::data_types::modifier::Modifier;
-    use crate::data_types::vectors::VectorRef;
-    use crate::index::VectorIndexRead as _;
-    use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
-    use crate::types::{
-        GeoPoint, GeoRadius, IsEmptyCondition, IsNullCondition, PayloadField,
-        SparseVectorDataConfig, SparseVectorStorageType,
-    };
-
     const SPARSE: &str = "sp";
 
     let segments_dir = Builder::new()
@@ -2016,8 +1996,6 @@ fn test_retried_live_reload_matches_fresh_open(#[case] applied: Option<&'static 
 /// it reloads, so facets count only live points, and a fresh open agrees with a reload.
 #[test]
 fn appendable_indexes_drop_tombstoned_points_at_open_and_reload() {
-    use crate::data_types::facets::{FacetParams, FacetValue};
-
     let segments_dir = Builder::new()
         .prefix("appendable_tombstones")
         .tempdir()
@@ -2401,8 +2379,6 @@ fn read_only_segment_batched_lookups_match_single() {
 #[test]
 fn config_reload_upgrades_the_load_profile() {
     let _scope = ambient::test_guard();
-    use crate::segment_constructor::get_vector_index_path;
-
     let segments_dir = Builder::new().prefix("ro_upgrade").tempdir().unwrap();
     let temp_dir = Builder::new()
         .prefix("ro_upgrade_builder")

@@ -11,9 +11,12 @@ use tempfile::{Builder, TempDir};
 
 use crate::common::operation_error::OperationResult;
 use crate::data_types::index::{TextIndexParams, TextScoringParams};
+use crate::data_types::query_context::TextFieldStats;
 use crate::fixtures::payload_fixtures::random_full_text_payload;
 use crate::index::field_index::field_index_base::{PayloadFieldIndex, PayloadFieldIndexRead};
-use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead;
+use crate::index::field_index::full_text_index::full_text_index_read::{
+    FullTextIndexRead, fill_text_statistics,
+};
 use crate::index::field_index::full_text_index::inverted_index::{
     ARRAY_BOUNDARY_SENTINEL, Document, ParsedQuery, TokenId, TokenSet,
 };
@@ -709,9 +712,6 @@ fn removing_a_value_without_tokens_keeps_the_count(#[values(false, true)] phrase
 /// probed into it, three walk it. `rare` is always walked.
 #[rstest]
 fn corpus_frequencies_agree_between_probe_and_walk(#[values(false, true)] phrase_matching: bool) {
-    use crate::data_types::query_context::TextFieldStats;
-    use crate::index::field_index::full_text_index::full_text_index_read::fill_text_statistics;
-
     let _scope = ambient::test_guard();
     let is_stopped = std::sync::atomic::AtomicBool::new(false);
     let points = 3 * posting_list::CHUNK_LEN as PointOffsetType;

@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -887,8 +888,6 @@ fn test_recover_superseding_vector_name_change() {
 /// truncate them rather than append behind them, which would corrupt the log.
 #[test]
 fn test_partial_append_is_truncated_on_next_flush() {
-    use std::io::Write as _;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let mut pending_changes = PendingChanges::new(dir.path(), 0).unwrap();

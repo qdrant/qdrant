@@ -744,6 +744,10 @@ mod tests {
     use crate::data_types::vectors::{DenseVector, MultiDenseVectorInternal};
     use crate::vector_storage::VectorStorageEnum;
     use crate::vector_storage::common::CHUNK_SIZE;
+    use crate::vector_storage::query::{RecoBestScoreQuery, RecoQuery};
+    use crate::vector_storage::query_scorer::QueryScorer;
+    use crate::vector_storage::query_scorer::turbo_multi_custom_query_scorer::TurboMultiCustomQueryScorer;
+    use crate::vector_storage::query_scorer::turbo_multi_query_scorer::TurboMultiQueryScorer;
     use crate::vector_storage::turbo::multi_turbo::read_only::ReadOnlyChunkedMultiTurboVectorStorage;
     use crate::vector_storage::turbo::shared::{TQDT_MODE, TQDT_ROTATION};
 
@@ -1863,9 +1867,6 @@ mod tests {
     /// the sign convention.
     #[test]
     fn multi_nearest_scorer_ranks_self_first() {
-        use crate::vector_storage::query_scorer::QueryScorer;
-        use crate::vector_storage::query_scorer::turbo_multi_query_scorer::TurboMultiQueryScorer;
-
         const COUNT: usize = 8;
 
         for distance in [
@@ -1932,10 +1933,6 @@ mod tests {
     /// and `score_by` folding on top of MaxSim scoring.
     #[test]
     fn multi_custom_reco_scorer_ranks_positive_first() {
-        use crate::vector_storage::query::{RecoBestScoreQuery, RecoQuery};
-        use crate::vector_storage::query_scorer::QueryScorer;
-        use crate::vector_storage::query_scorer::turbo_multi_custom_query_scorer::TurboMultiCustomQueryScorer;
-
         const COUNT: usize = 8;
 
         for distance in [Distance::Dot, Distance::Cosine] {

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nix::libc;
 
 use super::super::*;
+use super::pipeline::IoUringPipeline;
 use super::*;
 use crate::generic_consts::Sequential;
 use crate::universal_io::UioResult;
@@ -313,8 +314,6 @@ fn test_io_uring_eintr_handling() -> UioResult<()> {
 /// The last block extends past EOF, so its read returns a truncated tail of valid bytes.
 #[test]
 fn test_io_uring_direct_io() -> UioResult<()> {
-    use super::pipeline::IoUringPipeline;
-
     let dir = tempfile::tempdir().unwrap();
 
     // 2 + some pages of data

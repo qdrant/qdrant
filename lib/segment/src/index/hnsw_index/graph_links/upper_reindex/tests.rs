@@ -1,3 +1,6 @@
+use std::hint::black_box;
+use std::time::Instant;
+
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -159,9 +162,6 @@ fn test_matches_reindex_table() {
 #[test]
 #[ignore]
 fn bench_lookup() {
-    use std::hint::black_box;
-    use std::time::Instant;
-
     let mut rng = StdRng::seed_from_u64(42);
     for (point_count, m) in [
         (100_000, 16),

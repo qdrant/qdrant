@@ -676,6 +676,7 @@ impl<S: UniversalWrite> Bitmask<S> {
 mod tests {
 
     use bitvec::bits;
+    use bitvec::prelude::Lsb0;
     use common::bitvec::BitVec;
     use common::universal_io::MmapFs;
     use proptest::prelude::*;
@@ -836,7 +837,6 @@ mod tests {
 
     #[test]
     fn test_raw_bitvec() {
-        use bitvec::prelude::Lsb0;
         let bits = bits![
             0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,

@@ -1,10 +1,14 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
 use common::generic_consts::Random;
-use common::universal_io::{MmapFs, UniversalWriteFs};
+use common::universal_io::{MmapFile, MmapFs, Populate, UniversalWriteFs};
 use tempfile::TempDir;
 
 use super::format::{Header, encode};
 use super::{CompactedTracker, FILE_NAME};
-use crate::tracker::{PointOffset, PointerItem, TrackerRead, ValuePointer};
+use crate::tracker::append_only::AppendOnlyTracker;
+use crate::tracker::{PointOffset, PointerItem, Tracker, TrackerRead, ValuePointer};
 
 /// Pointers packed back to back across pages of the given capacity, with `None` at the
 /// given point offsets, as the append-only pages lay values out.
@@ -342,14 +346,6 @@ fn test_packed_mappings_encode_small() {
 #[test]
 #[ignore = "needs a real tracker, see COMPACTED_TRACKER_SOURCE"]
 fn test_convert_real_tracker() {
-    use std::path::PathBuf;
-    use std::time::Instant;
-
-    use common::universal_io::{MmapFile, Populate};
-
-    use crate::tracker::Tracker;
-    use crate::tracker::append_only::AppendOnlyTracker;
-
     let source_dir = PathBuf::from(std::env::var("COMPACTED_TRACKER_SOURCE").unwrap());
     let dir = TempDir::new().unwrap();
 

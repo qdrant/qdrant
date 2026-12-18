@@ -118,7 +118,7 @@ impl<S: UniversalReadExt> ReadOnlyBoolIndex<S> {
 #[cfg(test)]
 mod tests {
     use common::ambient;
-    use common::bitvec::BitSlice;
+    use common::bitvec::{BitSlice, BitVec};
     use common::sorted_slice::SortedSlice;
     use common::universal_io::{
         CachedFs, CachedReadFs, IsNotFound as _, MmapFile, Populate, ReadOnly, UniversalRead,
@@ -129,6 +129,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    use super::super::immutable_bool_index::ImmutableBoolIndex;
     use super::super::mutable_bool_index::{FALSES_DIRNAME, MutableBoolIndex, TRUES_DIRNAME};
     use super::super::read_ops::BoolIndexRead;
     use super::ReadOnlyBoolIndex;
@@ -241,8 +242,6 @@ mod tests {
         #[case] preload: bool,
     ) {
         let _scope = ambient::test_guard();
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         let dir = TempDir::with_prefix("read_only_bool_index_live_reload").unwrap();
 
         // Initial on-disk state: points 0..=5.
@@ -371,10 +370,6 @@ mod tests {
     /// opens, and on live reload.
     #[test]
     fn deleted_points_are_cleared_like_immutable_index() {
-        use common::bitvec::BitVec;
-
-        use super::super::immutable_bool_index::ImmutableBoolIndex;
-
         let dir = TempDir::with_prefix("read_only_bool_index_deleted").unwrap();
         let fixture = [json!(true), json!(false), json!([true, false]), json!(true)];
         let mut builder = ImmutableBoolIndex::builder(dir.path()).unwrap();

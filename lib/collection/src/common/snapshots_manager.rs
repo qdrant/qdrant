@@ -747,8 +747,8 @@ mod tests {
     use std::sync::Arc;
 
     use futures::TryStreamExt;
-    use object_store::ObjectStore;
     use object_store::memory::InMemory;
+    use object_store::{ObjectStore, PutPayload};
 
     use super::*;
 
@@ -1034,8 +1034,6 @@ mod tests {
     /// Objects outside the prefix are invisible: not listed, not readable, not deletable.
     #[tokio::test]
     async fn object_storage_prefix_cannot_be_escaped_by_reads_lists_and_deletes() {
-        use object_store::PutPayload;
-
         let bucket = Arc::new(InMemory::new());
         // Two objects outside the prefix, one of them at the exact key a
         // caller would reach without the prefix.

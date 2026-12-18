@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Seek};
 use std::path::Path;
 
-use common::types::PointOffsetType;
+use common::types::{DeferredBehavior, PointOffsetType};
 use fs_err as fs;
 use itertools::Itertools;
 use rand::prelude::*;
@@ -11,11 +11,12 @@ use uuid::Uuid;
 
 use super::MutableIdTracker;
 use super::change::{MappingChange, read_entry, write_entry};
-use super::mappings_storage::{load_mappings, mappings_path, read_mappings};
+use super::mappings_storage::{load_mappings, mappings_path, read_mappings, read_mappings_iter};
 use super::versions_storage::{
     VERSION_ELEMENT_SIZE, load_versions, store_version_changes, versions_path,
 };
 use crate::id_tracker::compressed::compressed_point_mappings::CompressedPointMappings;
+use crate::id_tracker::delete_versions::DeleteVersioning;
 use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
 use crate::id_tracker::{IdTracker, IdTrackerRead};
 use crate::types::{PointIdType, SeqNumberType};
@@ -786,8 +787,6 @@ fn test_store_versions_extends_without_set_len() {
 /// gets re-applied, so durability hinges on flush-vs-WAL-truncate ordering.
 #[test]
 fn shadow_visible_head_survives_mapping_flush_reload() {
-    use common::types::DeferredBehavior;
-
     let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let cutoff = Some(5 as PointOffsetType);
     let p7 = PointIdType::NumId(7);
@@ -841,9 +840,6 @@ fn shadow_visible_head_survives_mapping_flush_reload() {
 /// delete without a version as a plain delete. Unversioned, every delete is plain.
 #[test]
 fn deletes_persist_the_version_they_are_given() {
-    use super::mappings_storage::read_mappings_iter;
-    use crate::id_tracker::delete_versions::DeleteVersioning;
-
     for (versioning, expected) in [
         (
             DeleteVersioning::Versioned,
@@ -898,8 +894,6 @@ fn deletes_persist_the_version_they_are_given() {
 /// loses it for good: the operation that created it is usually no longer in the WAL.
 #[test]
 fn relocation_without_persisted_version_keeps_previous_copy() {
-    use common::types::DeferredBehavior;
-
     let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let relocated = PointIdType::NumId(203);
     let untouched = PointIdType::NumId(7);

@@ -117,8 +117,9 @@ mod tests {
     use shard::query::{FusionInternal, ScoringQuery};
 
     use super::*;
+    use crate::read_view::ReadViewProvider as _;
     use crate::test_helpers::{VECTOR_NAME, point, test_config, upsert};
-    use crate::{EdgeShard, Prefetch, QueryRequest};
+    use crate::{EdgeConfig, EdgeOptimizersConfig, EdgeShard, Prefetch, QueryRequest};
 
     const FIELD: &str = "body";
     const POINTS: u64 = 35;
@@ -167,9 +168,6 @@ mod tests {
     /// Points without text push the vectors over the indexing threshold; they
     /// hold no token, so BM25 does not count them as documents.
     fn split_text_shard(dir: &std::path::Path) -> EdgeShard {
-        use crate::read_view::ReadViewProvider as _;
-        use crate::{EdgeConfig, EdgeOptimizersConfig};
-
         let config = EdgeConfig {
             optimizers: Some(EdgeOptimizersConfig {
                 indexing_threshold: Some(1),

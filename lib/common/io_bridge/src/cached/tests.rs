@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::ambient;
+use common::ambient::trace::Op;
 use common::universal_io::{
     DiskCacheConfig, ListedFile, OpenOptions, Populate, UniversalWriteFs as _,
 };
@@ -200,8 +201,6 @@ fn rewrite_append_at_offset_zero_creates_the_missing_object() {
 #[test]
 fn rewrite_appends_are_counted_as_remote_requests() {
     let _scope = ambient::test_guard();
-    use common::ambient::trace::Op;
-
     let tmp = tempfile::tempdir().unwrap();
     let source = ThresholdMockSource::default();
     let fs = cached_fs(&source, tmp.path());

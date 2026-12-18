@@ -5,19 +5,31 @@
 mod test_congruence;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::ambient;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
+use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 use tempfile::Builder;
 
-use crate::data_types::index::{TextIndexParams, TextIndexType, TokenizerType};
+use crate::data_types::index::{TextIndexParams, TextIndexType, TextScoringParams, TokenizerType};
+use crate::data_types::query_context::TextFieldStats;
+use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::index::field_index::full_text_index::FullTextIndex;
-use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead;
-use crate::index::field_index::{
-    FieldIndex, FieldIndexBuilderTrait as _, PayloadFieldIndexRead, ValueIndexer,
+use crate::index::field_index::full_text_index::full_text_index_read::{
+    FullTextIndexRead, PayloadMatchQueryType, fill_text_statistics,
 };
-use crate::types::Memory;
+use crate::index::field_index::full_text_index::inverted_index::immutable_inverted_index::ImmutableInvertedIndex;
+use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
+use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
+use crate::index::field_index::{
+    FieldIndex, FieldIndexBuilderTrait as _, PayloadFieldIndexRead, PrimaryClause,
+    PrimaryCondition, ValueIndexer,
+};
+use crate::json_path::JsonPath;
+use crate::types::{FieldCondition, Match, MatchPhrase, MatchTextAny, Memory};
 
 fn movie_titles() -> Vec<String> {
     vec![
@@ -429,9 +441,6 @@ fn test_ascii_folding_in_full_text_index_word() {
 /// which uses `String::contains`, making "good" match "goodness".
 #[test]
 fn test_special_check_condition_match_text_any() {
-    use crate::json_path::JsonPath;
-    use crate::types::{FieldCondition, Match, MatchTextAny};
-
     let _scope = ambient::test_guard();
 
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
@@ -557,8 +566,6 @@ fn two_document_mmap_index(path: PathBuf, scoring: bool) -> FullTextIndex {
 /// carries them.
 #[test]
 fn mmap_builder_records_doc_len() {
-    use crate::index::field_index::full_text_index::inverted_index::immutable_inverted_index::ImmutableInvertedIndex;
-
     let temp_dir = Builder::new().prefix("mmap_doc_len").tempdir().unwrap();
     let index = two_document_mmap_index(temp_dir.path().to_path_buf(), true);
     let FullTextIndex::OnDisk(on_disk) = &index else {
@@ -579,9 +586,6 @@ fn mmap_builder_records_doc_len() {
 /// Without scoring, both open.
 #[test]
 fn new_mmap_without_lengths_is_absent_under_scoring() {
-    use crate::data_types::index::TextScoringParams;
-    use crate::types::Memory;
-
     let config = |scoring: bool| TextIndexParams {
         tokenizer: TokenizerType::Whitespace,
         lowercase: Some(true),
@@ -654,9 +658,6 @@ fn read_surface_reports_absence_without_scoring() {
 /// lengths.
 #[test]
 fn text_statistics_gather_sums_lengths_and_frequencies() {
-    use crate::data_types::query_context::TextFieldStats;
-    use crate::index::field_index::full_text_index::full_text_index_read::fill_text_statistics;
-
     let scoring_dir = Builder::new().prefix("stats_scoring").tempdir().unwrap();
     let index = two_document_mmap_index(scoring_dir.path().to_path_buf(), true);
     let _scope = ambient::test_guard();
@@ -691,9 +692,6 @@ fn text_statistics_gather_sums_lengths_and_frequencies() {
 /// count, for the document count, the frequencies and the total alike.
 #[test]
 fn text_statistics_gather_over_a_corpus() {
-    use crate::data_types::query_context::TextFieldStats;
-    use crate::index::field_index::full_text_index::full_text_index_read::fill_text_statistics;
-
     let seeded = || TextFieldStats {
         df: ["the", "alpha", "absent"]
             .map(|term| (term.to_string(), 0))
@@ -736,8 +734,6 @@ fn text_statistics_gather_over_a_corpus() {
 /// exactly where their subwords are contiguous, and a joined identifier only matches alone.
 #[test]
 fn test_code_tokenizer_phrases() {
-    use super::full_text_index_read::PayloadMatchQueryType;
-
     let _scope = ambient::test_guard();
 
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
@@ -838,9 +834,6 @@ fn test_code_tokenizer_phrases() {
 /// (empty) index result instead of scanning every point.
 #[test]
 fn test_unseen_token_estimation_is_primary() {
-    use crate::index::field_index::{PrimaryClause, PrimaryCondition};
-    use crate::types::{FieldCondition, Match, MatchPhrase};
-
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
     let config = TextIndexParams {
         memory: None,
@@ -903,9 +896,6 @@ fn test_unseen_token_estimation_is_primary() {
 /// preopened it, as on a config reload.
 #[test]
 fn test_cold_open_without_doc_len_sidecar() {
-    use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
-    use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
-
     let _scope = ambient::test_guard();
     let temp_dir = Builder::new().prefix("cold_no_doc_len").tempdir().unwrap();
     drop(two_document_mmap_index(
@@ -936,14 +926,6 @@ fn test_cold_open_without_doc_len_sidecar() {
 /// error, not as a point without values.
 #[test]
 fn test_on_disk_index_reports_unreadable_values() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
-
-    use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
-    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
-
     let _scope = ambient::test_guard();
     let temp_dir = Builder::new().prefix("mmap_unreadable").tempdir().unwrap();
     drop(two_document_mmap_index(temp_dir.path().to_path_buf(), true));

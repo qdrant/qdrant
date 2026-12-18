@@ -312,8 +312,12 @@ fn build_dir_prefix(path: &Path) -> object_store::path::Path {
 mod tests {
     use bytes::Bytes;
     use common::ambient;
+    use common::ambient::trace::Op;
     use common::generic_consts::{Random, Sequential};
-    use common::universal_io::{DiskCacheConfig, ListedFile, ReadRange, UioResult, UniversalRead};
+    use common::universal_io::{
+        DiskCacheConfig, ListedFile, ReadOnly, ReadRange, UioResult, UniversalRead,
+        UniversalReadFsAsync,
+    };
     use io_bridge::{BlobFile, BridgeRuntime};
     use object_store::memory::InMemory;
     use object_store::{PutMode, UpdateVersion};
@@ -552,8 +556,6 @@ mod tests {
     #[test]
     fn read_from_past_eof_errors_raw_but_disambiguates_in_file() {
         let _scope = ambient::test_guard();
-        use common::ambient::trace::Op;
-
         let runtime = BridgeRuntime::global();
         let store = inmemory_with(&runtime, &[("empty", b"")]);
 
@@ -675,8 +677,6 @@ mod tests {
     #[test]
     fn select_files_async_with_inmemory_store() {
         let _scope = ambient::test_guard();
-        use common::universal_io::UniversalReadFsAsync;
-
         let runtime = BridgeRuntime::global();
         let store = inmemory_with(
             &runtime,
@@ -728,7 +728,6 @@ mod tests {
 
     #[test]
     fn read_only_wrapper_compiles_with_blob_file() {
-        use common::universal_io::ReadOnly;
         fn assert_universal_read<R: UniversalRead>() {}
         assert_universal_read::<ReadOnly<BlobFile<InMemorySource>>>();
     }

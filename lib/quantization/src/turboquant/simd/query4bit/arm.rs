@@ -417,8 +417,8 @@ pub(super) unsafe fn score_4bit_internal_blocked_neon(
 
 #[cfg(test)]
 mod tests {
-    use rand::SeedableRng as _;
     use rand::prelude::StdRng;
+    use rand::{RngExt, SeedableRng as _};
 
     use super::super::super::shared::pack_codes;
     use super::super::shared::{PARITY_DIMS, random_inputs};
@@ -430,7 +430,6 @@ mod tests {
     /// Build deterministic non-negative Q15 factors of length `2 · vec_bytes`
     /// for parity tests of the folded kernel.
     fn random_factors(rng: &mut StdRng, vec_bytes: usize) -> Vec<i16> {
-        use rand::RngExt;
         (0..2 * vec_bytes)
             .map(|_| rng.random_range(0..=i16::MAX))
             .collect()

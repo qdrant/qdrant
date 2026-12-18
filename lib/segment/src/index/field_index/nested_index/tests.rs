@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::common::utils::{check_is_empty, check_is_null};
 use crate::data_types::facets::FacetParams;
 use crate::data_types::order_by::{Direction, OrderBy};
+use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
@@ -29,6 +30,8 @@ use crate::entry::entry_point::{
 };
 use crate::id_tracker::IdTrackerRead as _;
 use crate::index::PayloadIndexRead as _;
+use crate::index::field_index::full_text_index::Bm25Params;
+use crate::index::field_index::full_text_index::tokenizers::Tokenizer;
 use crate::index::field_index::nested_index::ElementMapRead as _;
 use crate::index::field_index::null_index::NullIndexRead as _;
 use crate::index::field_index::{FieldIndex, FieldIndexRead as _, PayloadFieldIndexRead as _};
@@ -42,7 +45,7 @@ use crate::segment_constructor::simple_segment_constructor::build_simple_segment
 use crate::types::{
     Distance, ExtendedPointId, FieldCondition, Filter, HnswGlobalConfig, Indexes, Memory,
     OwnedPayloadRef, Payload, PayloadFieldSchema, PayloadSchemaType, SegmentConfig,
-    VectorDataConfig, VectorStorageType,
+    VectorDataConfig, VectorStorageType, WithPayload, WithVector,
 };
 
 mod planner;
@@ -1337,11 +1340,6 @@ fn check_text_against_reference(
     dir: &Path,
     rng: &mut StdRng,
 ) {
-    use crate::data_types::query_context::QueryContext;
-    use crate::index::field_index::full_text_index::Bm25Params;
-    use crate::index::field_index::full_text_index::tokenizers::Tokenizer;
-    use crate::types::{WithPayload, WithVector};
-
     const LIMIT: usize = 5;
 
     // One reference point per element, remembering the point that owns it

@@ -1,6 +1,7 @@
 use std::assert_matches;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -155,8 +156,6 @@ impl Scenario {
     /// Append `additional_bytes` bytes to the remote file in-place.
     /// Returns the full new remote contents.
     fn grow_remote(&mut self, additional_bytes: usize) -> Vec<u8> {
-        use std::io::Write;
-
         let old_len = self.data.len();
         let new_data = make_test_data(old_len + additional_bytes);
         let mut file = fs::OpenOptions::new()

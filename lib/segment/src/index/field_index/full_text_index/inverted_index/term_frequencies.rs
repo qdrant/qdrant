@@ -390,6 +390,8 @@ fn corrupted(what: &str) -> OperationError {
 
 #[cfg(test)]
 mod tests {
+    use common::mmap::AdviceSetting;
+    use common::universal_io::{MmapFs, OpenOptions, Populate, UniversalWriteFs as _};
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
 
@@ -452,9 +454,6 @@ mod tests {
     /// vocabulary. Read through mmap.
     #[test]
     fn on_disk_terms_match_the_whole_file() {
-        use common::mmap::AdviceSetting;
-        use common::universal_io::{MmapFs, OpenOptions, Populate, UniversalWriteFs as _};
-
         let _scope = common::ambient::test_guard();
         let mut rng = SmallRng::seed_from_u64(7);
         let lists: Vec<Vec<u32>> = [0, 3, 128, 300, 1000, 5]

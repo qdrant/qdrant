@@ -456,6 +456,8 @@ pub trait InvertedIndex {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use common::ambient;
     use common::ambient::AmbientContext;
     use common::ambient::hw::HwMetric;
@@ -607,8 +609,6 @@ mod tests {
         #[case] deleted_count: u32,
         #[values(false, true)] phrase_matching: bool,
     ) {
-        use std::collections::HashSet;
-
         let mutable = mutable_inverted_index(indexed_count, deleted_count, phrase_matching);
         let mmap_dir = tempfile::tempdir().unwrap();
 

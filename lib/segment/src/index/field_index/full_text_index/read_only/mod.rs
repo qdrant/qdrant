@@ -47,7 +47,7 @@ pub enum ReadOnlyFullTextIndex<S: UniversalRead> {
 #[cfg(test)]
 mod tests {
     use common::ambient;
-    use common::bitvec::BitSlice;
+    use common::bitvec::{BitSlice, BitVec};
     use common::sorted_slice::SortedSlice;
     use common::types::PointOffsetType;
     use common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFs};
@@ -56,10 +56,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::super::FullTextIndex;
+    use super::super::mutable_text_index::read_only::ReadOnlyAppendableFullTextIndex;
     use super::ReadOnlyFullTextIndex;
-    use crate::data_types::index::{TextIndexParams, TextIndexType, TokenizerType};
+    use crate::data_types::index::{
+        TextIndexParams, TextIndexType, TextScoringParams, TokenizerType,
+    };
     use crate::index::field_index::{
-        LiveReload, PayloadFieldIndex, PayloadFieldIndexRead, ValueIndexer,
+        FieldIndexBuilderTrait as _, LiveReload, PayloadFieldIndex, PayloadFieldIndexRead,
+        ValueIndexer,
     };
     use crate::json_path::JsonPath;
     use crate::types::{FieldCondition, Match, MatchPhrase, Memory};
@@ -88,8 +92,6 @@ mod tests {
     /// rather than answering a length of zero for every point.
     #[test]
     fn appendable_without_lengths_is_absent_under_scoring() {
-        use super::super::mutable_text_index::read_only::ReadOnlyAppendableFullTextIndex;
-
         let dir = TempDir::with_prefix("ro_fulltext_no_lengths").unwrap();
         let config = test_config();
         let _scope = ambient::test_guard();
@@ -147,11 +149,6 @@ mod tests {
     fn immutable_without_lengths_is_absent_under_scoring(
         #[values(Memory::Cold, Memory::Pinned)] memory: Memory,
     ) {
-        use common::bitvec::BitVec;
-
-        use crate::data_types::index::TextScoringParams;
-        use crate::index::field_index::FieldIndexBuilderTrait as _;
-
         let config = |scoring: bool| TextIndexParams {
             scoring: scoring.then(TextScoringParams::default),
             ..test_config()

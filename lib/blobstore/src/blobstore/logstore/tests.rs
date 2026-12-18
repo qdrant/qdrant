@@ -1,7 +1,13 @@
+use std::io::Write as _;
+use std::sync::Arc;
+
 use common::ambient;
 use common::ambient::hw::{self, HwMetric};
 use common::generic_consts::Random;
-use common::universal_io::{MmapFile, MmapFs, Populate};
+use common::universal_io::{
+    CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile,
+    MmapFs, Populate, ReadOnly, UniversalRead, UniversalReadFs,
+};
 use fs_err as fs;
 use tempfile::TempDir;
 
@@ -893,8 +899,6 @@ fn test_compacted_flusher_skips_later_puts() {
 #[tokio::test]
 async fn test_preopen_schedules_compacted_tracker() {
     let _scope = ambient::async_test_guard();
-    use common::universal_io::{CachedFs, CachedReadFs, ReadOnly, UniversalRead, UniversalReadFs};
-
     let (dir, mut storage) = empty_byte_storage(Compression::None);
     ambient::test(|| storage.put_value(0, &vec![7; 10], WRITE)).unwrap();
     storage.flusher()().unwrap();
@@ -934,13 +938,6 @@ async fn test_preopen_schedules_compacted_tracker() {
 #[tokio::test]
 async fn test_preopen_fetches_compacted_tracker_through_disk_cache() {
     let _scope = ambient::async_test_guard();
-    use std::sync::Arc;
-
-    use common::universal_io::{
-        CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
-        UniversalReadFs,
-    };
-
     let dir = TempDir::new().unwrap();
     let remote_root = dir.path().join("remote");
     let local_root = dir.path().join("local");
@@ -1663,7 +1660,6 @@ fn test_reader_never_writes() {
     let tracker_path = path.join("log_tracker.dat");
     let page_path = path.join("log_page_0.dat");
     {
-        use std::io::Write as _;
         let mut file = fs::OpenOptions::new()
             .append(true)
             .open(&tracker_path)

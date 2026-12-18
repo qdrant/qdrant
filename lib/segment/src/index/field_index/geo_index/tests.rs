@@ -1,10 +1,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::ambient;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
-use common::universal_io::MmapFile;
+use common::universal_io::{
+    CachedFs, CachedReadFs as _, MmapFile, ReadOnly, UniversalRead, UniversalReadFs as _,
+};
+use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use rand::SeedableRng;
@@ -15,12 +20,14 @@ use tempfile::{Builder, TempDir};
 
 use super::builders::{GeoIndexGridstoreBuilder, GeoIndexMmapBuilder};
 use super::on_disk_geo_index::OnDiskGeoIndex;
+use super::read_only::ReadOnlyGeoIndex;
 use super::read_ops::GeoIndexRead;
 use super::{GEO_QUERY_MAX_REGION, GeoIndex};
 use crate::fixtures::payload_fixtures::random_geo_payload;
 use crate::index::field_index::geo_hash::{
     GeoHash, circle_hashes, encode_max_precision, polygon_hashes,
 };
+use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndex, PayloadFieldIndexRead,
     ValueIndexer,
@@ -1305,10 +1312,6 @@ fn test_block_index_fallback_equivalence() {
 #[test]
 fn test_block_index_preopen() {
     let _scope = ambient::test_guard();
-    use common::universal_io::{
-        CachedFs, CachedReadFs as _, ReadOnly, UniversalRead, UniversalReadFs as _,
-    };
-
     type Storage = ReadOnly<MmapFile>;
     type RoFs = <Storage as UniversalRead>::Fs;
 
@@ -1396,14 +1399,6 @@ fn test_on_disk_filter_reports_unreadable_values() {
 /// not as a point without values.
 #[test]
 fn test_on_disk_index_reports_unreadable_values() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
-
-    use super::read_only::ReadOnlyGeoIndex;
-    use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
-
     let (mut builder, temp_dir, _db) = create_builder(IndexType::OnDisk);
     let payload = json!({ "lon": BERLIN.lon, "lat": BERLIN.lat });
     ambient::test(|| builder.add_point(0, &[&payload])).unwrap();

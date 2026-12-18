@@ -211,8 +211,6 @@ mod tests {
     }
 
     fn reload_picks_up_appends_and_deletions(preload: bool) {
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         let dir = Builder::new().prefix("ro_sparse_reload").tempdir().unwrap();
         let _scope = ambient::test_guard();
 

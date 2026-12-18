@@ -1,26 +1,44 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use common::ambient;
+use common::types::DeferredBehavior;
 use parking_lot::RwLock;
+use segment::common::operation_error::OperationError;
+use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
-use segment::entry::ReadSegmentEntry as _;
-use segment::entry::entry_point::SegmentEntry as _;
+use segment::entry::entry_point::SegmentEntry;
+use segment::entry::{
+    NonAppendableSegmentEntry as _, ReadSegmentEntry as _, StorageSegmentEntry as _,
+};
+use segment::json_path::{JsonPath, MAX_PAYLOAD_NESTING_DEPTH};
 use segment::payload_json;
+use segment::segment_constructor::load_segment;
+use segment::segment_constructor::simple_segment_constructor::{
+    VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
+};
 use segment::types::{
-    Condition, FieldCondition, Filter, Match, MatchValue, PayloadKeyType, PointIdType,
-    ValueVariants,
+    Condition, Distance, FieldCondition, Filter, Match, MatchValue, PayloadContainer as _,
+    PayloadFieldSchema, PayloadKeyType, PayloadSchemaType, PointIdType, ValueVariants,
 };
 use tempfile::Builder;
+use uuid::Uuid;
 
 use crate::fixtures::{
     build_segment_1, build_segment_2, empty_segment, empty_segment_with_deferred,
 };
-use crate::operations::point_ops::{PointStructRawPersisted, RawVectorsPersisted};
+use crate::operations::payload_ops::{PayloadOps, SetPayloadOp};
+use crate::operations::point_ops::{
+    PointStructPersisted, PointStructRawPersisted, RawVectorsPersisted, VectorPersisted,
+    VectorStructPersisted,
+};
 use crate::segment_holder::{FlushMode, SegmentHolder};
+use crate::update::payload::PAYLOAD_OP_BATCH_SIZE;
 use crate::update::{
     clear_payload_by_filter, create_field_index, delete_payload_by_filter, delete_points_by_filter,
-    delete_vectors_by_filter, overwrite_payload_by_filter, set_payload_by_filter, sync_points_raw,
-    upsert_points_raw,
+    delete_vectors_by_filter, overwrite_payload_by_filter, process_payload_operation, set_payload,
+    set_payload_by_filter, sync_points_raw, upsert_points, upsert_points_raw,
 };
 
 #[test]
@@ -757,21 +775,6 @@ fn test_delete_vectors_by_filter_deferred_filter_matches_old_copy() {
 /// carried over from the old record.
 #[test]
 fn test_upsert_cow_move_replaces_whole_point() {
-    use std::collections::HashMap;
-
-    use common::types::DeferredBehavior;
-    use segment::data_types::named_vectors::NamedVectors;
-    use segment::entry::entry_point::SegmentEntry;
-    use segment::segment_constructor::simple_segment_constructor::{
-        VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
-    };
-    use segment::types::{Distance, PointIdType};
-
-    use crate::operations::point_ops::{
-        PointStructPersisted, VectorPersisted, VectorStructPersisted,
-    };
-    use crate::update::upsert_points;
-
     const DIM: usize = 4;
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
@@ -860,14 +863,6 @@ fn test_upsert_cow_move_replaces_whole_point() {
 /// invisible to filtered reads forever.
 #[test]
 fn create_field_index_pins_pending_payload_state() {
-    use std::sync::atomic::AtomicBool;
-
-    use common::types::DeferredBehavior;
-    use segment::entry::{NonAppendableSegmentEntry as _, StorageSegmentEntry as _};
-    use segment::segment_constructor::load_segment;
-    use segment::types::{PayloadFieldSchema, PayloadSchemaType};
-    use uuid::Uuid;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let key: PayloadKeyType = "city".parse().unwrap();
@@ -941,11 +936,6 @@ fn create_field_index_pins_pending_payload_state() {
 /// model-testing reload divergence (#10095).
 #[test]
 fn create_field_index_flushes_cow_destinations_before_source() {
-    use segment::entry::NonAppendableSegmentEntry as _;
-    use segment::types::{PayloadFieldSchema, PayloadSchemaType};
-
-    use crate::update::set_payload;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let key: PayloadKeyType = "color".parse().unwrap();
@@ -1015,15 +1005,6 @@ fn create_field_index_flushes_cow_destinations_before_source() {
 /// restart. That is #10402.
 #[test]
 fn flush_between_batches_of_one_operation_keeps_the_rest_replayable() {
-    use std::sync::atomic::AtomicBool;
-
-    use common::types::DeferredBehavior;
-    use segment::segment_constructor::load_segment;
-    use uuid::Uuid;
-
-    use crate::update::payload::PAYLOAD_OP_BATCH_SIZE;
-    use crate::update::set_payload;
-
     /// More than one batch, so the operation cannot be applied in a single locked step
     const POINT_COUNT: u64 = PAYLOAD_OP_BATCH_SIZE as u64 + 8;
 
@@ -1121,13 +1102,6 @@ fn flush_between_batches_of_one_operation_keeps_the_rest_replayable() {
 /// replay skips it.
 #[test]
 fn test_set_payload_refuses_too_deep_payload() {
-    use segment::common::operation_error::OperationError;
-    use segment::json_path::{JsonPath, MAX_PAYLOAD_NESTING_DEPTH};
-    use segment::types::PayloadContainer as _;
-
-    use crate::operations::payload_ops::{PayloadOps, SetPayloadOp};
-    use crate::update::process_payload_operation;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
