@@ -4,6 +4,7 @@ mod test_immutable_payload_index_files;
 #[cfg(not(windows))]
 mod test_manifest_file_versions;
 mod test_max_available_vectors_size;
+mod test_rescore_at;
 mod test_snapshot_validation;
 mod test_vector_name_ops;
 

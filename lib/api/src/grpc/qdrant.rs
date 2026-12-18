@@ -2973,14 +2973,17 @@ impl ShardingMethod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum RescoringStrategy {
-    /// Not chosen by the user: the strategy recommended by this Qdrant version, RescoringByShard.
+    /// Not chosen by the user: the strategy recommended by this Qdrant version.
+    /// RescoringByShard, except that a segment whose original vectors are kept in RAM
+    /// (not `memory: cold`) rescores by itself its probabilistic share of
+    /// `oversampling * limit`, when the search is sampled over several segments.
     /// Default for new collections; not reported in collection info.
     RescoringAuto = 0,
     /// Each segment rescores `oversampling` times its own result count.
     /// Collections created before this setting existed use it.
     RescoringBySegment = 1,
-    /// `oversampling` applies to the shard: each segment rescores its share of
-    /// `oversampling * limit`.
+    /// `oversampling` applies to the shard: the shard keeps the best
+    /// `oversampling * limit` candidates of all segments by quantized score and rescores only those.
     RescoringByShard = 2,
 }
 impl RescoringStrategy {
