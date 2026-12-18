@@ -148,9 +148,13 @@ pub trait GraphLayersBase {
                 }
 
                 if points_scorer.filters().check_vector(hop1) {
+                    // Payload links can still contain deleted bridges after the live quota.
+                    if to_score.len() >= hop1_limit {
+                        return ControlFlow::Continue(());
+                    }
                     hop1_visited_list.check_and_update_visited(hop1);
                     to_score.push(hop1);
-                    if to_score.len() >= hop1_limit {
+                    if !expand_deleted && to_score.len() >= hop1_limit {
                         return ControlFlow::Break(());
                     }
                 } else if is_head {

@@ -92,7 +92,14 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
             self.links
                 .links(arena, &batch, level, |source_idx, links_iter| {
                     for (dest_idx, hop1) in links_iter.enumerate() {
-                        if !hop1_visited_list.check_and_update_visited(hop1) {
+                        // Without a payload filter, defer deduplication until admission.
+                        // Another source in this batch may still have quota for this link.
+                        let visited = if expand_deleted {
+                            hop1_visited_list.check(hop1)
+                        } else {
+                            hop1_visited_list.check_and_update_visited(hop1)
+                        };
+                        if !visited {
                             unchecked_links.push(Link {
                                 id: hop1,
                                 position: hop1_links.len() as u32,
@@ -136,9 +143,19 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                 let mut matches = 0;
                 tail_bridges.clear();
                 for l in links {
-                    if matches == hop1_limit {
+                    if expand_deleted {
+                        // Deleted bridges are independent of the live-neighbor quota.
+                        if (l.is_match && matches == hop1_limit)
+                            || hop1_visited_list.check_and_update_visited(l.id)
+                        {
+                            continue;
+                        }
+                    } else if matches == hop1_limit {
                         hop1_visited_list.unvisit(l.id);
-                    } else if l.is_match {
+                        continue;
+                    }
+
+                    if l.is_match {
                         matches += 1;
                         to_score.push(l.id);
                     } else if (l.dest_idx as usize) < hop1_limit {
@@ -184,8 +201,10 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                             if !budget.visit_link() {
                                 break;
                             }
+                            // A live point can exceed one bridge's quota but fit another's.
                             if !hop1_visited_list.check(hop2)
-                                && !hop2_visited_list.check_and_update_visited(hop2)
+                                && (expand_deleted
+                                    || !hop2_visited_list.check_and_update_visited(hop2))
                             {
                                 unchecked_links.push(Link { id: hop2, position });
                             }
@@ -204,23 +223,32 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                     },
                 )?;
                 let (matches, non_matches) = unchecked_links.split_at(n);
+                let quotas = arena.alloc_slice_fill_with(bridge_count, |_| hop2_limit);
                 if expand_deleted {
                     for link in non_matches {
+                        if hop1_visited_list.check_and_update_visited(link.id) {
+                            continue;
+                        }
                         if !budget.visit_deleted() {
                             break;
                         }
-                        hop1_visited_list.check_and_update_visited(link.id);
                         to_explore.push(link.id);
                     }
+                    budget.check()?;
+
+                    for link in matches {
+                        let quota = &mut quotas[link.position as usize];
+                        if *quota > 0 && !hop1_visited_list.check_and_update_visited(link.id) {
+                            *quota -= 1;
+                            to_score.push(link.id);
+                        }
+                    }
+                } else {
+                    admit_matches(matches, quotas, &mut hop2_visited_list, |id| {
+                        hop1_visited_list.check_and_update_visited(id);
+                        to_score.push(id);
+                    });
                 }
-
-                budget.check()?;
-
-                let quotas = arena.alloc_slice_fill_with(bridge_count, |_| hop2_limit);
-                admit_matches(matches, quotas, &mut hop2_visited_list, |id| {
-                    hop1_visited_list.check_and_update_visited(id);
-                    to_score.push(id);
-                });
                 explored = end;
             }
 

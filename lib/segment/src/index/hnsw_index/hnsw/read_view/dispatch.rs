@@ -350,6 +350,109 @@ mod tests {
         QuantizedVectors, QuantizedVectorsStorageType,
     };
 
+    fn open_test_graph(
+        layers: GraphLayers,
+        dir: &std::path::Path,
+        batched: bool,
+    ) -> HnswGraph<MmapFile> {
+        if batched {
+            atomic_save_bin(
+                &GraphLayers::get_path(dir),
+                &GraphLayerData {
+                    m: layers.hnsw_m.m,
+                    m0: layers.hnsw_m.m0,
+                    ef_construct: 8,
+                    entry_points: Cow::Borrowed(&layers.entry_points),
+                },
+            )
+            .unwrap();
+            fs_err::write(
+                GraphLayers::get_links_path(dir, layers.links.format()),
+                layers.links.as_bytes().unwrap(),
+            )
+            .unwrap();
+            HnswGraph::<MmapFile>::Batched(Arc::new(
+                GraphLayersBatched::open(&MmapFs, dir, GraphLinksResidency::Cold).unwrap(),
+            ))
+        } else {
+            HnswGraph::Direct(Arc::new(layers))
+        }
+    }
+
+    // M0 = 4. Points 1..=4 score below the entry and 7 is the best match.
+    // Both live neighbors and deleted bridges can share a destination.
+    #[rstest]
+    #[case::payload_tail(vec![1, 2, 3, 4, 5], vec![7], vec![], 1, &[5, 6])]
+    #[case::second_bridge(vec![5, 6], vec![1, 2, 3, 4, 7], vec![7], 1, &[5, 6])]
+    #[case::second_source(vec![5, 6], vec![1, 2, 3, 4, 7], vec![7], 2, &[])]
+    #[case::duplicate(vec![5, 6], vec![7], vec![7], 8, &[5, 6])]
+    fn unfiltered_acorn_admits_live_neighbors_per_source(
+        #[case] entry: Vec<PointOffsetType>,
+        #[case] first: Vec<PointOffsetType>,
+        #[case] second: Vec<PointOffsetType>,
+        #[case] top: usize,
+        #[case] deleted: &[PointOffsetType],
+        #[values(false, true)] batched: bool,
+    ) {
+        let _scope = ambient::test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+        for point in 0..8_u64 {
+            let x = match point {
+                0 => 0.5,
+                5 => 0.8,
+                6 => 0.7,
+                7 => 1.0,
+                _ => 0.0,
+            };
+            segment
+                .upsert_point(point, point.into(), only_default_vector(&[x, 0.0]))
+                .unwrap();
+        }
+        for &point in deleted {
+            segment.delete_point(8, u64::from(point).into()).unwrap();
+        }
+
+        let mut links = vec![vec![vec![]]; 8];
+        links[0][0] = entry;
+        links[5][0] = first;
+        links[6][0] = second;
+        let hnsw_m = HnswM::new2(2);
+        let layers = GraphLayers {
+            hnsw_m,
+            links: GraphLinks::new_from_edges(links, GraphLinksFormatParam::Compressed, hnsw_m)
+                .unwrap(),
+            entry_points: EntryPoints::new(1),
+            visited_pool: VisitedPool::new(),
+            residency: GraphLinksResidency::Pinned,
+            upper_reindex_file: UpperReindexFile::Absent,
+        };
+        let graph = open_test_graph(layers, dir.path(), batched);
+        let storage = segment.vector_data[DEFAULT_VECTOR_NAME]
+            .vector_storage
+            .borrow();
+        let ids = segment.id_tracker.borrow();
+        let scorer = FilteredScorer::new_for_test(
+            vec![1.0, 0.0].into(),
+            &storage,
+            ids.deleted_point_bitslice(),
+        );
+        let found = graph
+            .search(GraphSearchArgs {
+                top,
+                ef: top,
+                algorithm: SearchAlgorithm::Acorn,
+                scorers: SearchScorers::Regular(scorer),
+                custom_entry_points: Some(&[0]),
+                filtered_points_reader: None,
+                is_stopped: &crate::vector_storage::DEFAULT_STOPPED,
+            })
+            .unwrap();
+        assert_eq!(found[0].idx, 7);
+        assert_eq!(found.iter().filter(|p| p.idx == 7).count(), 1);
+        assert!(found.iter().all(|p| !deleted.contains(&p.idx)));
+    }
+
     #[derive(Clone, Copy)]
     enum Deletion {
         Point,
@@ -358,13 +461,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::points(Deletion::Point, false)]
-    #[case::vectors(Deletion::Vector, false)]
-    #[case::proxy(Deletion::Proxy, false)]
-    #[case::inline(Deletion::Point, true)]
+    #[case::points(Deletion::Point, false, Some(true))]
+    #[case::vectors(Deletion::Vector, false, Some(true))]
+    #[case::proxy(Deletion::Proxy, false, Some(true))]
+    #[case::inline(Deletion::Point, true, Some(true))]
+    #[case::inline_default(Deletion::Point, true, None)]
     fn unfiltered_search_reaches_live_points_after_deletions(
         #[case] deletion: Deletion,
         #[case] inline: bool,
+        #[case] rescore: Option<bool>,
         #[values(true, false)] with_indexed_count: bool,
         #[values(1, 2, 256)] bridge_count: usize,
         #[values(false, true)] batched: bool,
@@ -373,8 +478,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
         let point_count = bridge_count + 2;
+        // This score changes under scalar quantization, unlike an exact endpoint.
+        let target = if inline { 0.9237 } else { 1.0 };
         for point in 0..point_count {
-            let x = point as f32 / (point_count - 1) as f32;
+            let x = target * (point as f32 / (point_count - 1) as f32);
             segment
                 .upsert_point(
                     point as u64,
@@ -441,28 +548,7 @@ mod tests {
             residency: GraphLinksResidency::Pinned,
             upper_reindex_file: UpperReindexFile::Absent,
         };
-        let graph = if batched {
-            atomic_save_bin(
-                &GraphLayers::get_path(dir.path()),
-                &GraphLayerData {
-                    m: hnsw_m.m,
-                    m0: hnsw_m.m0,
-                    ef_construct: 8,
-                    entry_points: Cow::Borrowed(&layers.entry_points),
-                },
-            )
-            .unwrap();
-            fs_err::write(
-                GraphLayers::get_links_path(dir.path(), layers.links.format()),
-                layers.links.as_bytes().unwrap(),
-            )
-            .unwrap();
-            HnswGraph::<MmapFile>::Batched(Arc::new(
-                GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap(),
-            ))
-        } else {
-            HnswGraph::Direct(Arc::new(layers))
-        };
+        let graph = open_test_graph(layers, dir.path(), batched);
         let mut config = HnswGraphConfig::new(2, 8, 0, 1, None, point_count);
         if !with_indexed_count {
             config.indexed_vector_count = None;
@@ -550,7 +636,7 @@ mod tests {
                             acorn,
                             quantization: inline.then_some(QuantizationSearchParams {
                                 ignore: false,
-                                rescore: Some(true),
+                                rescore,
                                 oversampling: None,
                             }),
                             ..Default::default()
@@ -582,7 +668,7 @@ mod tests {
 
         let expected = vec![ScoredPointOffset {
             idx: (point_count - 1) as PointOffsetType,
-            score: 1.0,
+            score: target,
         }];
         let mut deleted = BitVec::repeat(false, point_count);
         assert_eq!(search(&segment, false, &deleted, None), expected);
@@ -595,7 +681,8 @@ mod tests {
             );
         }
         assert_eq!(search(&segment, true, &deleted, None), expected);
-        assert_eq!(search(&segment, false, &deleted, None), expected);
+        let result = search(&segment, false, &deleted, None);
+        assert_eq!(result, expected);
 
         // Explicit requests can retain ordinary HNSW's one-hop traversal.
         let one_hop_result = vec![ScoredPointOffset { idx: 0, score: 0.0 }];

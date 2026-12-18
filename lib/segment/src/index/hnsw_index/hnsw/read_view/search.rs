@@ -117,6 +117,25 @@ where
         };
 
         let regular_search = || -> OperationResult<Vec<ScoredPointOffset>> {
+            // Inline search normally scores results with the original vectors. Keep
+            // that default for both unfiltered ACORN and its budget fallback.
+            let mut inline_params;
+            let params = if filter.is_none()
+                && algorithm == SearchAlgorithm::Acorn
+                && self.graph.has_inline_vectors()
+                && is_quantized_search(self.quantized_vectors, params)
+            {
+                inline_params = params.cloned().unwrap_or_default();
+                inline_params
+                    .quantization
+                    .get_or_insert_default()
+                    .rescore
+                    .get_or_insert(true);
+                Some(&inline_params)
+            } else {
+                params
+            };
+
             trace::mark!("filter_context begin");
             let filter_context = filter.map(|f| self.graph_filter_context(f)).transpose()?;
             trace::mark!("search_scorer begin");
