@@ -8,7 +8,7 @@ use std::path::Path;
 
 use futures::FutureExt as _;
 
-use super::DiskCache;
+use super::{DiskCache, Growth};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::cached_fs::FileInfo;
@@ -23,6 +23,23 @@ impl<R> DiskCache<R>
 where
     R: DiskCacheRemote,
 {
+    /// Body of [`UniversalRead::live_preload`] and [`UniversalRead::live_preload_growth`].
+    fn live_preload_staged<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        get_file_info: F,
+        growth: Growth,
+    ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static + use<R, F>> {
+        let mut future = self.live_preload_impl(get_file_info, growth)?;
+
+        // Poll once so that actual async work begins right away
+        let future = match (&mut future).now_or_never() {
+            Some(result) => ready(result).left_future(),
+            None => future.right_future(),
+        };
+
+        Ok(future.map(|result| result.map_err(|err| err.duplicate())))
+    }
+
     /// Make sure every byte from `byte_start` to the end of the file is present on the local file
     fn populate_from(&self, byte_start: u64) -> UioResult<()> {
         // The mirror is sized to the remote file on init: no remote round-trip needed
@@ -66,15 +83,15 @@ where
         &self,
         get_file_info: F,
     ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static> {
-        let mut future = self.live_preload_impl(get_file_info)?;
+        self.live_preload_staged(get_file_info, Growth::OnDemand)
+    }
 
-        // Poll once so that actual async work begins right away
-        let future = match (&mut future).now_or_never() {
-            Some(result) => ready(result).left_future(),
-            None => future.right_future(),
-        };
-
-        Ok(future.map(|result| result.map_err(|err| err.duplicate())))
+    fn live_preload_growth<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        self.live_preload_staged(get_file_info, Growth::Fetch)
+            .map(Some)
     }
 
     fn read_bytes<P: AccessPattern>(

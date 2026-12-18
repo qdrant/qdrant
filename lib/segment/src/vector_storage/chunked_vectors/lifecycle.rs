@@ -68,6 +68,7 @@ where
             directory: directory.to_owned(),
             advice,
             populate,
+            grown_in_place: parking_lot::Mutex::new(None),
         };
         Ok(Self { inner, status, fs })
     }

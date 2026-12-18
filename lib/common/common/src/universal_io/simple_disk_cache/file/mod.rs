@@ -128,6 +128,15 @@ pub(crate) enum State<R: UniversalRead + 'static> {
     },
 }
 
+/// How a staged reopen of an unpopulated mirror handles the bytes the remote grew by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Growth {
+    /// Resize the mirror; readers fetch the new blocks on demand.
+    OnDemand,
+    /// Fetch the new blocks with the staged reopen, so the apply writes them into the mirror.
+    Fetch,
+}
+
 /// The obligation of the next [`live_reload`](UniversalRead::live_reload), staged ahead
 /// of time by [`live_preload`](UniversalRead::live_preload).
 ///

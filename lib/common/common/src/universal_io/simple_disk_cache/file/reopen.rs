@@ -12,7 +12,7 @@ use std::sync::Arc;
 use aligned_vec::AVec;
 use futures::FutureExt;
 
-use super::{DiskCache, ScheduledReopen, SharedFetch, State};
+use super::{DiskCache, Growth, ScheduledReopen, SharedFetch, State};
 use crate::generic_consts::Sequential;
 use crate::universal_io::cached_fs::FileInfo;
 use crate::universal_io::simple_disk_cache::pipeline::REMOTE_READ_ALIGNMENT;
@@ -33,7 +33,7 @@ where
 
         // If not previously done, schedule and wait blockingly. A failed fetch
         // is reported by the apply, which owns its error.
-        let _ = futures::executor::block_on(self.live_preload_with_len(None)?);
+        let _ = futures::executor::block_on(self.live_preload_with_len(None, Growth::OnDemand)?);
         self.resolve_pending_reload()?;
 
         Ok(())
@@ -136,9 +136,10 @@ where
     pub(super) fn live_preload_impl<F: FnOnce(&Path) -> Option<FileInfo>>(
         &self,
         get_file_info: F,
+        growth: Growth,
     ) -> UioResult<SharedFetch> {
         let file_info = get_file_info(&self.remote_path);
-        let fut = self.live_preload_with_len(file_info.as_ref().map(|info| info.size))?;
+        let fut = self.live_preload_with_len(file_info.as_ref().map(|info| info.size), growth)?;
         if let Some(file_info) = file_info {
             self.set_etag(file_info.etag);
         }
@@ -153,7 +154,14 @@ where
     /// apply.
     ///
     /// [`UniversalRead::live_preload`]: crate::universal_io::UniversalRead::live_preload
-    pub(super) fn live_preload_with_len(&self, known_len: Option<u64>) -> UioResult<SharedFetch> {
+    ///
+    /// With [`Growth::Fetch`] an unpopulated file of known length stages its tail fetch too, as a
+    /// populated one does.
+    pub(super) fn live_preload_with_len(
+        &self,
+        known_len: Option<u64>,
+        growth: Growth,
+    ) -> UioResult<SharedFetch> {
         // Wait for scheduled prefill, if any.
         //
         // warn: this will do a length request if uninit, but when using a
@@ -178,6 +186,8 @@ where
             && !scheduled.has_failed()
         {
             let already_staged = match (scheduled, known_len) {
+                // A staged resize does not fetch the growth the caller now asks for.
+                (ScheduledReopen::Resize { .. }, Some(_)) if growth == Growth::Fetch => false,
                 (_, Some(len)) => scheduled.target_len() == Some(len),
                 (ScheduledReopen::UnboundedTail { .. }, None) => true,
                 _ => false,
@@ -185,6 +195,19 @@ where
             if already_staged {
                 return Ok(scheduled.future());
             }
+        }
+
+        let populated = match self.open_options.populate {
+            Populate::Blocking | Populate::PreferBackground => true,
+            Populate::Auto | Populate::No | Populate::Partial(_) => false,
+        };
+        if !populated
+            && growth == Growth::Fetch
+            && let Some(remote_len) = known_len
+            && remote_len != local_len
+        {
+            check_not_shrunk(local_len, remote_len)?;
+            return self.schedule_bounded_tail(scheduled_reopen, local_len, remote_len);
         }
 
         match self.open_options.populate {

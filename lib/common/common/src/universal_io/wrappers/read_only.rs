@@ -127,6 +127,14 @@ where
     }
 
     #[inline]
+    fn live_preload_growth<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        self.0.live_preload_growth(get_file_info)
+    }
+
+    #[inline]
     fn read<P: AccessPattern, T: Item>(
         &self,
         range: ReadRange,
