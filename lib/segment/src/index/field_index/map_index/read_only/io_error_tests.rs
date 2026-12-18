@@ -90,7 +90,7 @@ fn test_on_disk_map_index_propagates_read_errors() {
     let match_any = FieldCondition::new_match(key.clone(), Match::from(vec![1, 3]));
     let match_except = FieldCondition::new_match(
         key.clone(),
-        Match::new_except(AnyVariants::Integers(IndexSet::from_iter([1]))),
+        Match::new_except(AnyVariants::Integers(IndexSet::from_iter([1]).into())),
     );
     let retriever = index.value_retriever();
 

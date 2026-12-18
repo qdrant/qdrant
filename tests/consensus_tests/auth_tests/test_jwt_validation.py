@@ -163,6 +163,16 @@ def test_recommend_collection_lookup(collection_readonly_token):
     )
 
 
+def test_filter_from_checks_source_access(collection_readonly_token):
+    res = requests.post(
+        f"{REST_URI}/collections/{COLL_NAME}/points/query",
+        json={"filter_from": {"collection": OTHER_COLL_NAME, "key": "owner", "limit": 10}},
+        headers={"Authorization": f"Bearer {collection_readonly_token}"},
+    )
+    assert res.status_code == 403, res.json()
+    assert res.json()["status"]["error"] == f"Forbidden: Access to collection {OTHER_COLL_NAME} is required"
+
+
 def test_query_recommendation_collection_lookup(collection_readonly_token):
     # delete other collection if exists
     fixtures.drop_collection(REST_URI, OTHER_COLL_NAME, headers=API_KEY_HEADERS)

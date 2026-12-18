@@ -15,6 +15,10 @@ use crate::types::{IntPayloadType, UuidIntType};
 pub trait MapIndexKey: Key + StoredValue + Eq + Display + Debug + 'static {
     type Owned: Borrow<Self> + Hash + Eq + Ord + Clone + FromStr + Default + 'static;
 
+    /// Key representation used in query sets. Keyword queries hold Strings,
+    /// even when the index stores its own keys as EcoStrings.
+    type QueryKey: Borrow<Self> + Hash + Eq + 'static;
+
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned;
 
     /// Whether this key type supports the prefix index; gates writing its
@@ -61,6 +65,7 @@ pub trait MapIndexKey: Key + StoredValue + Eq + Display + Debug + 'static {
 
 impl MapIndexKey for str {
     type Owned = EcoString;
+    type QueryKey = String;
 
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned {
         EcoString::from(self)
@@ -102,6 +107,7 @@ impl MapIndexKey for str {
 
 impl MapIndexKey for IntPayloadType {
     type Owned = IntPayloadType;
+    type QueryKey = IntPayloadType;
 
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned {
         *self
@@ -117,6 +123,7 @@ impl MapIndexKey for IntPayloadType {
 
 impl MapIndexKey for UuidIntType {
     type Owned = UuidIntType;
+    type QueryKey = UuidIntType;
 
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned {
         *self

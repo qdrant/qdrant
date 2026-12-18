@@ -20,7 +20,6 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndex, PayloadFieldIndexRead,
     PrimaryCondition,
 };
-use crate::index::query_estimator::combine_should_estimations;
 use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{
     AnyVariants, FieldCondition, Match, MatchAny, MatchExcept, MatchPrefix, MatchSubstring,
@@ -176,7 +175,7 @@ fn filter_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRead>(
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
             AnyVariants::Strings(keywords) => {
-                Some(index.iter_for_values(keywords.iter().map(AsRef::as_ref))?)
+                Some(index.iter_for_values(index.match_any_values(keywords)?)?)
             }
             AnyVariants::Integers(integers) => {
                 if integers.is_empty() {
@@ -233,20 +232,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
             AnyVariants::Strings(keywords) => {
-                let mut estimations = Vec::with_capacity(keywords.len());
-                index.count_for_values_batch(keywords.iter().map(String::as_str), |count| {
-                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
-                })?;
-                let estimation = if estimations.is_empty() {
-                    CardinalityEstimation::exact(0)
-                } else {
-                    combine_should_estimations(&estimations, index.get_indexed_points())
-                };
-                Some(
-                    estimation.with_primary_clause(PrimaryCondition::Condition(Box::new(
-                        condition.clone(),
-                    ))),
-                )
+                Some(index.match_any_cardinality(keywords, condition)?)
             }
             AnyVariants::Integers(integers) => {
                 if integers.is_empty() {

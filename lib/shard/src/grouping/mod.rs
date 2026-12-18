@@ -120,7 +120,7 @@ fn values_to_any_variants(values: &[Value]) -> Vec<AnyVariants> {
     let ints: IndexSet<_, FnvBuildHasher> = values.iter().filter_map(|v| v.as_i64()).collect();
 
     if !ints.is_empty() {
-        any_variants.push(AnyVariants::Integers(ints));
+        any_variants.push(AnyVariants::Integers(ints.into()));
     }
 
     // gather string values
@@ -130,7 +130,7 @@ fn values_to_any_variants(values: &[Value]) -> Vec<AnyVariants> {
         .collect();
 
     if !strs.is_empty() {
-        any_variants.push(AnyVariants::Strings(strs));
+        any_variants.push(AnyVariants::Strings(strs.into()));
     }
 
     any_variants

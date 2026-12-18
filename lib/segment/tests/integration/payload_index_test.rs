@@ -1506,7 +1506,7 @@ fn test_any_matcher_cardinality_estimation(test_segments: &TestSegments) -> Resu
         .collect();
     let any_match = FieldCondition::new_match(
         JsonPath::new(STR_KEY),
-        Match::new_any(AnyVariants::Strings(keywords)),
+        Match::new_any(AnyVariants::Strings(keywords.into())),
     );
 
     let filter = Filter::new_must(Condition::Field(any_match.clone()));

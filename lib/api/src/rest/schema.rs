@@ -654,6 +654,34 @@ pub enum VectorInput {
     Object(InferenceObject),
 }
 
+/// Restrict a query to points whose payload key matches a value from a filtered collection.
+/// Across a batch, the sum of source limits N cannot exceed 1,000,000 points.
+/// Before deduplication, the batch accepts at most max(10,000, N) non-null values
+/// and max(1 MiB, 36 * N bytes) of key data. Exceeding a bound fails the request.
+/// The lookup runs before the query. The two reads do not share a snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Validate)]
+pub struct FilterFrom {
+    /// Name of the collection to read.
+    #[validate(
+        length(min = 1, max = 255),
+        custom(function = "common::validation::validate_collection_name_legacy")
+    )]
+    pub collection: String,
+    /// Payload key on the points being queried.
+    pub key: JsonPath,
+    /// Payload key to read from the source. Accepts strings, integers and arrays of either.
+    /// Missing and null values are skipped. If omitted, use source point IDs instead.
+    pub source_key: Option<JsonPath>,
+    /// Only use source points matching this filter.
+    #[validate(nested)]
+    pub filter: Option<Filter>,
+    /// Maximum number of matching source points. Exceeding the limit fails the request.
+    #[validate(range(min = 1, max = 1_000_000))]
+    pub limit: usize,
+    /// Shard keys to read in the source collection. Defaults to all shards.
+    pub shard_key: Option<ShardKeySelector>,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
 pub struct QueryRequestInternal {
     /// Sub-requests to perform first. If present, the query will be performed on the results of the prefetch(es).
@@ -699,6 +727,10 @@ pub struct QueryRequestInternal {
     /// Note: the other collection vectors should have the same vector size as the 'using' vector in the current collection
     #[serde(default)]
     pub lookup_from: Option<LookupLocation>,
+
+    /// Require a match in a filtered collection in addition to the query filter.
+    #[validate(nested)]
+    pub filter_from: Option<FilterFrom>,
 
     /// Options for returning the score of each point in every prefetch of the request. Default is false.
     /// The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.

@@ -423,8 +423,8 @@ impl FromPyObject<'_, '_> for PyAnyVariants {
         }
 
         let value = match value.extract()? {
-            Helper::Strings(str) => AnyVariants::Strings(str),
-            Helper::Integers(int) => AnyVariants::Integers(int),
+            Helper::Strings(str) => AnyVariants::Strings(str.into()),
+            Helper::Integers(int) => AnyVariants::Integers(int.into()),
         };
 
         Ok(Self(value))
@@ -457,8 +457,8 @@ impl<'py> IntoPyObject<'py> for &PyAnyVariants {
 impl Repr for PyAnyVariants {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            AnyVariants::Strings(str) => f.list(str),
-            AnyVariants::Integers(int) => f.list(int),
+            AnyVariants::Strings(str) => f.list(str.iter()),
+            AnyVariants::Integers(int) => f.list(int.iter()),
         }
     }
 }

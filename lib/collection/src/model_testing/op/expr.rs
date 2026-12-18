@@ -279,7 +279,7 @@ impl Leaf {
             Leaf::NumAny(nums) => field(
                 "num",
                 Match::Any(MatchAny {
-                    any: AnyVariants::Integers(nums.iter().copied().collect()),
+                    any: AnyVariants::Integers(std::sync::Arc::new(nums.iter().copied().collect())),
                 }),
             ),
             Leaf::FloatRange { gte, lt } => float_range("f", *gte, *lt),
@@ -299,7 +299,9 @@ impl Leaf {
             Leaf::TagAny(tags) => field(
                 "tag",
                 Match::Any(MatchAny {
-                    any: AnyVariants::Strings(tags.iter().map(|tag| (*tag).to_string()).collect()),
+                    any: AnyVariants::Strings(std::sync::Arc::new(
+                        tags.iter().map(|tag| (*tag).to_string()).collect(),
+                    )),
                 }),
             ),
             Leaf::UrlPrefix(prefix) => field("url", Match::new_prefix(prefix)),
