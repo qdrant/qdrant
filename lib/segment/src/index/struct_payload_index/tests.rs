@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tempfile::Builder;
 use uuid::Uuid;
 
-use super::{IndexLoadMode, StorageType, StructPayloadIndex};
+use super::{IndexLoadMode, MaterializationHint, StorageType, StructPayloadIndex};
 use crate::common::utils::IndexesMap;
 use crate::data_types::index::IntegerIndexParams;
 use crate::data_types::vectors::only_default_vector;
@@ -32,7 +32,6 @@ use crate::index::payload_config::{
     FullPayloadIndexType, IndexMutability, PayloadConfig, PayloadIndexType,
 };
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
-use crate::index::struct_payload_index::MaterializationHint;
 use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;

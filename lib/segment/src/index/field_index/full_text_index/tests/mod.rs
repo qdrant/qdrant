@@ -14,13 +14,12 @@ use common::types::PointOffsetType;
 use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 use tempfile::Builder;
 
-use super::full_text_index_read::PayloadMatchQueryType;
 use crate::data_types::index::{TextIndexParams, TextIndexType, TextScoringParams, TokenizerType};
 use crate::data_types::query_context::TextFieldStats;
 use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::index::field_index::full_text_index::FullTextIndex;
 use crate::index::field_index::full_text_index::full_text_index_read::{
-    FullTextIndexRead, fill_text_statistics,
+    FullTextIndexRead, PayloadMatchQueryType, fill_text_statistics,
 };
 use crate::index::field_index::full_text_index::inverted_index::immutable_inverted_index::ImmutableInvertedIndex;
 use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;

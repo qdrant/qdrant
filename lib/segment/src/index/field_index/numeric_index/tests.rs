@@ -21,10 +21,10 @@ use rstest::rstest;
 use serde_json::Value;
 use tempfile::{Builder, TempDir};
 
+use super::on_disk_numeric_index::OnDiskNumericIndex;
 use super::*;
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::deleted_mask::{DELETED_MASK_FILE, deleted_mask_path};
-use crate::index::field_index::numeric_index::on_disk_numeric_index::OnDiskNumericIndex;
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,

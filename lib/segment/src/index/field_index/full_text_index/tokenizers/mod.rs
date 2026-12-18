@@ -324,8 +324,8 @@ mod tests {
     use std::sync::Arc;
 
     use itertools::Itertools;
-    use tokens_processor::MAX_TOKEN_CHARS;
 
+    use super::tokens_processor::MAX_TOKEN_CHARS;
     use super::*;
     use crate::data_types::index::{
         Language, Snowball, SnowballLanguage, SnowballParams, StemmingAlgorithm,

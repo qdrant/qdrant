@@ -338,10 +338,9 @@ mod tests {
 
     use super::payload_ops::*;
     use super::point_ops::*;
+    use super::vector_name_ops::{self as vnops, DenseVectorConfig, SparseVectorConfig};
     use super::vector_ops::*;
     use super::*;
-    use crate::operations::vector_name_ops as vnops;
-    use crate::operations::vector_name_ops::{DenseVectorConfig, SparseVectorConfig};
     use crate::wal::WalRawRecord;
 
     proptest::proptest! {
