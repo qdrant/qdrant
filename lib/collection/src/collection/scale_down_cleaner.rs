@@ -206,26 +206,32 @@ impl Collection {
         routed_by: RoutedBy,
     ) -> Option<StrayPointCheck> {
         let point_ids = inserted_point_ids(operation)?;
-        let point_ids = match (shard_holder.hash_ring_router(shard_id)?, routed_by) {
-            // A resharding that ends before the write is applied can leave points outside the ring
-            (HashRingRouter::Resharding { .. }, RoutedBy::ThisPeer | RoutedBy::OtherPeer) => {
+        let point_ids: Vec<_> = match (shard_holder.hash_ring_router(shard_id)?, routed_by) {
+            // A resharding that ends before the write is applied can leave points outside the
+            // ring. It ends with its old or its new ring, so a point that both route to the shard
+            // stays in it.
+            (HashRingRouter::Resharding { old, new }, RoutedBy::ThisPeer | RoutedBy::OtherPeer) => {
                 point_ids
+                    .into_iter()
+                    .filter(|point_id| {
+                        old.get(point_id) != Some(&shard_id) || new.get(point_id) != Some(&shard_id)
+                    })
+                    .collect()
             }
+
             // Routed with this ring, every point is in the shard
             (HashRingRouter::Single(_), RoutedBy::ThisPeer) => return None,
+
             // The ring only leaves single mode for a resharding, which routes every point of the
             // shard to it still
-            (ring @ HashRingRouter::Single(_), RoutedBy::OtherPeer) => {
-                let stray = point_ids
-                    .into_iter()
-                    .filter(|point_id| !ring.is_in_shard(point_id, shard_id))
-                    .collect::<Vec<_>>();
-                if stray.is_empty() {
-                    return None;
-                }
-                stray
-            }
+            (ring @ HashRingRouter::Single(_), RoutedBy::OtherPeer) => point_ids
+                .into_iter()
+                .filter(|point_id| !ring.is_in_shard(point_id, shard_id))
+                .collect(),
         };
+        if point_ids.is_empty() {
+            return None;
+        }
 
         Some(StrayPointCheck {
             trigger: self.marker_cleanup_trigger(),
