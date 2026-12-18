@@ -167,6 +167,20 @@ fn build_index<R: Rng + ?Sized>(
     build_index_counting(rng, path, segment, old_indices).0
 }
 
+/// Like [`build_index`], with `ef_construct = payload_m`, for tests that check which points are
+/// linked and their levels, not the recall: the lowest `ef_construct` that still fills the
+/// links is enough, and the builds take a fraction of the time.
+fn build_index_links_only<R: Rng + ?Sized>(
+    rng: &mut R,
+    path: &Path,
+    segment: &Segment,
+    old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
+) -> HNSWIndex {
+    let open_args =
+        open_args(path, segment).tap_mut(|args| args.hnsw_config.ef_construct = Some(PAYLOAD_M));
+    build_counting(rng, open_args, old_indices).0
+}
+
 /// Like [`build_index`]. Also returns how many points the build linked in the payload blocks
 /// of the tags, each counted once per block it was linked in.
 fn build_index_counting<R: Rng + ?Sized>(
@@ -354,7 +368,7 @@ fn test_second_field_over_budget_gets_a_main_graph() {
         .set_indexed(&JsonPath::new(GROUP_KEY), PayloadSchemaType::Keyword)
         .unwrap();
     let hnsw_path = dir.path().join("hnsw");
-    let index = build_index(&mut rng, &hnsw_path, &segment, &[]);
+    let index = build_index_links_only(&mut rng, &hnsw_path, &segment, &[]);
 
     assert_eq!(saved_config(&hnsw_path).m, PAYLOAD_M);
     assert_eq!(linked_untagged_points(&index), POINTS / UNTAGGED_EVERY);
@@ -468,17 +482,17 @@ fn test_graph_with_added_main_graph_is_healed() {
 
     let vectors = vectors(&mut rng);
     let (segment, _) = make_segment(&dir.path().join("segment"), &vectors, OVER_BUDGET);
-    let old = build_index(&mut rng, &dir.path().join("hnsw_old"), &segment, &[]);
+    let old = build_index_links_only(&mut rng, &dir.path().join("hnsw_old"), &segment, &[]);
     let old_levels = levels(&old);
 
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(old)))];
     let healed_path = dir.path().join("hnsw_healed");
-    let healed = build_index(&mut rng, &healed_path, &segment, &old_indices);
+    let healed = build_index_links_only(&mut rng, &healed_path, &segment, &old_indices);
     assert_eq!(saved_config(&healed_path).m, PAYLOAD_M);
     assert_eq!(levels(&healed), old_levels);
     assert_eq!(linked_untagged_points(&healed), POINTS / UNTAGGED_EVERY);
 
-    let fresh = build_index(&mut rng, &dir.path().join("hnsw_fresh"), &segment, &[]);
+    let fresh = build_index_links_only(&mut rng, &dir.path().join("hnsw_fresh"), &segment, &[]);
     assert_ne!(levels(&fresh), old_levels);
 }
 
