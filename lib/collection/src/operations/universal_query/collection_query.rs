@@ -49,6 +49,8 @@ pub struct CollectionQueryRequest {
     pub with_vector: WithVector,
     pub with_payload: WithPayloadInterface,
     pub lookup_from: Option<LookupLocation>,
+    /// Resolved by the coordinator before dispatch to shards.
+    pub filter_from: Option<Box<rest::FilterFrom>>,
     /// Return the results of each point in every prefetch
     pub with_prefetch_scores: WithPrefetchScores,
 }
@@ -750,6 +752,11 @@ impl CollectionQueryRequest {
         collection_name: &str,
         ids_to_vectors: &ReferencedVectors,
     ) -> CollectionResult<ShardQueryRequest> {
+        if self.filter_from.is_some() {
+            return Err(CollectionError::service_error(
+                "Unresolved filter_from in shard query",
+            ));
+        }
         Self::validation(
             &self.query,
             &self.using,
@@ -1073,6 +1080,7 @@ mod tests {
                 with_vector: CollectionQueryRequest::DEFAULT_WITH_VECTOR,
                 with_payload: CollectionQueryRequest::DEFAULT_WITH_PAYLOAD,
                 lookup_from: None,
+                filter_from: None,
                 with_prefetch_scores: WithPrefetchScores::DISABLED,
             }
         }
