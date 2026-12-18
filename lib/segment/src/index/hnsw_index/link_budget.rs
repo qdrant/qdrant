@@ -11,6 +11,10 @@
 //! links of payload blocks.
 //!
 //! Graph building isn't affected: its nodes never hold more than `m` links.
+//!
+//! Only the in-memory searches use this rule. The batched search (`graph_layers_batched`) still
+//! takes the first `m` unvisited links that pass the filter: telling the visited links that failed
+//! the filter apart there needs a second visited list, which costs more than it saves.
 
 use common::condition_checker::CheckItem;
 use common::types::PointOffsetType;

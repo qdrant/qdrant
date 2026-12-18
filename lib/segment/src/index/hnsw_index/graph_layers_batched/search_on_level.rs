@@ -5,13 +5,12 @@ use std::sync::atomic::AtomicBool;
 use common::ambient::trace;
 use common::condition_checker::{ConditionChecker, Rest, Select};
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
-use common::types::{PointOffsetType, ScoredPointOffset};
+use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
 
 use super::GraphLayersBatched;
-use super::helpers::{Link, nth, pop_batch};
+use super::helpers::{Link, admit_matches, nth, pop_batch};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
-use crate::index::hnsw_index::link_budget::link_budget;
 use crate::index::hnsw_index::point_scorer::{FilteredBytesScorer, FilteredScorer};
 use crate::index::hnsw_index::search_context::SearchContext;
 use crate::vector_storage::query_scorer::QueryScorerBytes;
@@ -36,14 +35,10 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
             SearchContext::with_entries(ef, level_entries, &mut visited_list);
         let mut base_search_context = SearchContext::new(ef);
 
-        // Links that failed the filter. They are in `visited_list` too, so as not to check them
-        // again, but unlike the other visited links they don't use the link budget.
-        let mut rejected_list = self.visited_pool.get(self.num_points());
-
         let limit = self.hnsw_m.level_m(level);
+        let member_limit = if limit == 0 { usize::MAX } else { limit };
         let mut batch = Vec::with_capacity(links_batch_size);
-        let mut links: Vec<Link> = Vec::with_capacity(2 * limit);
-        let mut unvisited: Vec<PointOffsetType> = Vec::with_capacity(2 * limit);
+        let mut links = Vec::with_capacity(2 * limit);
 
         let mut round = 0;
         loop {
@@ -81,43 +76,30 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
                     links.clear();
                     links.reserve(links_iter.size_hint().0);
-                    unvisited.clear();
                     for (position, id) in links_iter.enumerate() {
                         let position = position as u32;
-                        links.push(Link { id, position });
-                        if !visited_list.check(id) {
-                            unvisited.push(id);
+                        if !visited_list.check_and_update_visited(id) {
+                            links.push(Link { id, position });
                         }
                     }
 
                     let n = links_scorer.filters.check_batched(
-                        &mut unvisited,
+                        &mut links,
                         Select::Matches,
-                        Rest::Keep,
+                        Rest::Discard,
                     )?;
-                    for &id in &unvisited[n..] {
-                        visited_list.check_and_update_visited(id);
-                        rejected_list.check_and_update_visited(id);
+                    let scored = n.min(member_limit);
+                    for link in &links[scored..n] {
+                        visited_list.unvisit(link.id);
                     }
 
-                    // See `link_budget` for how a node spends it.
-                    let mut budget = link_budget(limit);
-                    for &Link { id, position } in &links {
-                        if budget == 0 {
-                            break;
-                        }
-                        if rejected_list.check(id) {
-                            continue;
-                        }
-                        budget -= 1;
-                        if !visited_list.check_and_update_visited(id) {
-                            links_search_context.process_candidate(ScoredPointOffset {
-                                idx: id,
-                                score: links_scorer
-                                    .scorer_bytes
-                                    .score_bytes(nth(&link_vectors, position as usize)),
-                            });
-                        }
+                    for link in &links[..scored] {
+                        links_search_context.process_candidate(ScoredPointOffset {
+                            idx: link.id,
+                            score: links_scorer
+                                .scorer_bytes
+                                .score_bytes(nth(&link_vectors, link.position as usize)),
+                        });
                     }
                     Ok(())
                 },
@@ -147,16 +129,11 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         let mut visited_list = self.visited_pool.get(self.num_points());
         let mut search_context = SearchContext::with_entries(ef, level_entries, &mut visited_list);
 
-        // Links that failed the filter. They are in `visited_list` too, so as not to check them
-        // again, but unlike the other visited links they don't use the link budget.
-        let mut rejected_list = self.visited_pool.get(self.num_points());
-
         let limit = self.hnsw_m.level_m(level);
+        let member_limit = if limit == 0 { usize::MAX } else { limit };
 
         let mut batch = Vec::with_capacity(links_batch_size);
-        // All links of the batch, in storage order for each node.
-        let mut links: Vec<Link> = Vec::with_capacity(2 * limit * links_batch_size);
-        let mut unvisited: Vec<PointOffsetType> = Vec::with_capacity(2 * limit * links_batch_size);
+        let mut links = Vec::with_capacity(2 * limit * links_batch_size);
         let mut points_ids = Vec::with_capacity(limit * links_batch_size);
 
         let mut round = 0;
@@ -167,49 +144,29 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
             arena.reset();
             links.clear();
-            unvisited.clear();
             points_ids.clear();
 
             self.links
                 .links(arena, &batch, level, |position, links_iter| {
                     let position = position as u32;
                     for id in links_iter {
-                        links.push(Link { id, position });
                         // Q: Why `check_and_update_visited` instead of `check`?
                         // A: To deduplicate ids before passing them to filters.
                         if !visited_list.check_and_update_visited(id) {
-                            unvisited.push(id);
+                            links.push(Link { id, position });
                         }
                     }
                 })?;
 
             let n = points_scorer.filters().check_batched(
-                &mut unvisited,
+                &mut links,
                 Select::Matches,
-                Rest::Keep,
+                Rest::Discard,
             )?;
-            let (matches, rejects) = unvisited.split_at(n);
-            for &id in rejects {
-                rejected_list.check_and_update_visited(id);
-            }
-            // A match is visited again when a node takes it below. If it fits in no budget, it
-            // can be found again in the next rounds.
-            for &id in matches {
-                visited_list.unvisit(id);
-            }
+            let (matches, _) = links.split_at(n);
 
-            // See `link_budget` for how a node spends it.
-            let budgets = arena.alloc_slice_fill_with(batch.len(), |_| link_budget(limit));
-            for &Link { id, position } in &links {
-                let budget = &mut budgets[position as usize];
-                if *budget == 0 || rejected_list.check(id) {
-                    continue;
-                }
-                *budget -= 1;
-                if !visited_list.check_and_update_visited(id) {
-                    points_ids.push(id);
-                }
-            }
+            let quotas = arena.alloc_slice_fill_with(batch.len(), |_| member_limit);
+            admit_matches(matches, quotas, &mut visited_list, |id| points_ids.push(id));
             trace::mark!("round links done ({} to score)", points_ids.len());
 
             points_scorer
