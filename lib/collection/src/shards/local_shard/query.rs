@@ -121,7 +121,7 @@ impl LocalShard {
         }
 
         // A point a search of this shard located is read by offset from the segment that
-        // scored it; the rest by id (deduplication happens in the searcher)
+        // scored it; the rest by id. A point in several result lists is read once.
         let mut seen = AHashSet::new();
         let mut located = Vec::new();
         let mut unlocated = Vec::new();

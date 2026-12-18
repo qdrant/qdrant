@@ -73,19 +73,21 @@ pub fn retrieve_located_blocking(
             .collect()
     };
 
+    let mut located_by_segment: AHashMap<Uuid, Vec<PointAtOffset>> = AHashMap::new();
+    for &(segment_uuid, point) in located {
+        located_by_segment
+            .entry(segment_uuid)
+            .or_default()
+            .push(point);
+    }
+
     let mut records: AHashMap<PointIdType, RecordInternal> = AHashMap::new();
-    if !located.is_empty() {
-        for segment in &segments {
-            let segment = segment.read();
-            let uuid = segment.segment_uuid();
-            let points: Vec<_> = located
-                .iter()
-                .filter(|(segment_uuid, _)| *segment_uuid == uuid)
-                .map(|&(_, point)| point)
-                .collect();
-            if points.is_empty() {
-                continue;
-            }
+    for segment in &segments {
+        if located_by_segment.is_empty() {
+            break;
+        }
+        let segment = segment.read();
+        if let Some(points) = located_by_segment.remove(&segment.segment_uuid()) {
             let found = segment.retrieve_at(
                 &points,
                 with_payload,
