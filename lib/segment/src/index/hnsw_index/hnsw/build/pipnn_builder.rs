@@ -182,14 +182,14 @@ pub(super) struct PipnnBuilder<'a> {
     gpu_stats: Option<Arc<GpuStats>>,
     settings: PipnnSettings,
     /// Starts payload blocks from the links of an old graph, if set.
-    blocks: Option<BlockSeeder<'a>>,
+    blocks: Option<Box<BlockSeeder<'a>>>,
 }
 
 impl<'a> PipnnBuilder<'a> {
     /// Start the payload blocks from the links of `old`, the graph of an older segment that
     /// this build replaces instead of healing it.
     pub fn seed_blocks_from(&mut self, old: &'a OldIndex<'a>) {
-        self.blocks = Some(BlockSeeder::new(old));
+        self.blocks = Some(Box::new(BlockSeeder::new(old)));
     }
 
     /// PiPNN for the main graph of `local`, if it applies: the main graph is still to be built,
