@@ -20,9 +20,9 @@ use crate::operations::routing::RoutingToken;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::*;
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
-use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::ShardId;
 use crate::shards::shard_holder::OperationsByMode;
+use crate::shards::shard_holder::shared_shard_holder::SharedShardHolder;
 use crate::shards::shard_trait::WaitUntil;
 
 impl Collection {
@@ -157,12 +157,12 @@ impl Collection {
                     }
 
                     // Split with this peer's resharding state, as for an update from a client
-                    let operations = shards_holder
-                        .read()
-                        .await
-                        .split_by_mode(shard_selection, operation.operation);
+                    let split = move |operation| {
+                        split_by_mode(shards_holder, shard_selection, operation)
+                    };
 
-                    update_by_mode(&shard, operations, wait, timeout, ordering)
+                    shard
+                        .update_with_consistency(operation.operation, wait, timeout, ordering, split)
                         .await
                         .map(Some)
                 }
@@ -203,12 +203,20 @@ impl Collection {
             let operations = shard_holder.split_by_shard(operation, &shard_keys_selection)?;
 
             for (shard, operation) in operations {
-                let operation = shard_holder.split_by_mode(shard.shard_id, operation);
-
                 let shard = shard.clone();
+                let shards_holder = self.shards_holder.clone();
 
                 updates.push(async move {
-                    update_by_mode(&shard, operation, wait, timeout, ordering).await
+                    let shard_id = shard.shard_id;
+                    shard
+                        .update_with_consistency(
+                            operation,
+                            wait,
+                            timeout,
+                            ordering,
+                            move |operation| split_by_mode(shards_holder, shard_id, operation),
+                        )
+                        .await
                 });
             }
         }
@@ -533,43 +541,14 @@ fn check_quota(operation: &CollectionUpdateOperations) -> CollectionResult<()> {
     Ok(shard::quota::global().check_update()?)
 }
 
-/// Apply an update split by resharding mode; missing points are fine in the update-only-existing part.
-///
-/// # Cancel safety
-///
-/// This function is *not* cancel safe.
-async fn update_by_mode(
-    shard: &ShardReplicaSet,
-    operations: OperationsByMode,
-    wait: WaitUntil,
-    timeout: Option<Duration>,
-    ordering: WriteOrdering,
-) -> CollectionResult<UpdateResult> {
-    let mut result = UpdateResult {
-        operation_id: None,
-        status: UpdateStatus::Acknowledged,
-        clock_tag: None,
-    };
-
-    for operation in operations.update_all {
-        result = shard
-            .update_with_consistency(operation, wait, timeout, ordering, false)
-            .await?;
-    }
-
-    for operation in operations.update_only_existing {
-        let res = shard
-            .update_with_consistency(operation, wait, timeout, ordering, true)
-            .await;
-
-        if let Err(err) = &res
-            && err.is_missing_point()
-        {
-            continue;
-        }
-
-        result = res?;
-    }
-
-    Ok(result)
+/// Split an update by resharding mode, with the current resharding state of this peer.
+async fn split_by_mode(
+    shards_holder: SharedShardHolder,
+    shard_id: ShardId,
+    operation: CollectionUpdateOperations,
+) -> OperationsByMode {
+    shards_holder
+        .read()
+        .await
+        .split_by_mode(shard_id, operation)
 }
