@@ -19,10 +19,20 @@ use crate::index::payload_config::{IndexMutability, StorageType};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
 
+/// How [`for_each_point_except`] reaches the points of the kept values.
+#[derive(Clone, Copy)]
+enum ExceptRead {
+    /// Walk every value together with its posting.
+    AllPostings,
+    /// Walk the values, then look up the kept ones in one batch.
+    KeptValues,
+}
+
 /// Calls `f` for every point of every value that is not in `excluded`.
 fn for_each_point_except<'a, N, I, K, A>(
     index: &I,
     excluded: &IndexSet<K, A>,
+    read: ExceptRead,
     mut f: impl FnMut(PointOffsetType),
 ) -> OperationResult<()>
 where
@@ -31,12 +41,27 @@ where
     A: BuildHasher,
     K: Borrow<N> + Hash + Eq,
 {
-    index.for_each_value(|key| {
-        if !excluded.contains(key.borrow()) {
-            index.get_iterator(key.borrow())?.for_each(&mut f);
+    match read {
+        ExceptRead::AllPostings => index.for_each_value_map(|key, points| {
+            if !excluded.contains(key.borrow()) {
+                points.for_each(&mut f);
+            }
+            Ok(())
+        }),
+        ExceptRead::KeptValues => {
+            let mut kept = Vec::new();
+            index.for_each_value(|key| {
+                if !excluded.contains(key.borrow()) {
+                    kept.push(MapIndexKey::to_owned(key));
+                }
+                Ok(())
+            })?;
+            index.for_values_map(kept.iter().map(Borrow::borrow), |_, points| {
+                points.for_each(&mut f);
+                Ok(())
+            })
         }
-        Ok(())
-    })
+    }
 }
 
 /// Read-only operations supported by every map-index storage variant
@@ -86,6 +111,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>>;
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()>;
+
+    /// Whether [`Self::for_each_value`] reads the values without their postings.
+    /// If not, it reads as much as [`Self::for_each_value_map`].
+    fn for_each_value_skips_postings(&self) -> bool {
+        true
+    }
 
     /// Iterate `(value, count)` pairs.
     ///
@@ -240,19 +271,27 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         // Same rule as `posting_prefers_bits`: a bitset over the indexed points is cheaper
         // once the list of matching points would be as large.
         let mut excluded_values = 0;
-        for value in excluded {
-            excluded_values += self.get_count_for_value(value.borrow())?.unwrap_or(0);
-        }
+        self.count_for_values_batch(excluded.iter().map(Borrow::borrow), |count| {
+            excluded_values += count.unwrap_or(0);
+        })?;
         let max_points = self.get_values_count().saturating_sub(excluded_values);
         let bitset_bytes = self.get_indexed_points().div_ceil(8);
+        // Most postings are excluded: look the kept values up rather than read every posting,
+        // unless the walk over the values reads every posting anyway.
+        let read = if excluded_values > max_points && self.for_each_value_skips_postings() {
+            ExceptRead::KeptValues
+        } else {
+            ExceptRead::AllPostings
+        };
 
         let mut points = Vec::new();
         if max_points * size_of::<PointOffsetType>() >= bitset_bytes {
             let mut seen = BitVec::new();
-            for_each_point_except(self, excluded, |point| {
+            for_each_point_except(self, excluded, read, |point| {
                 let idx = point as usize;
                 if idx >= seen.len() {
-                    seen.resize(idx + 1, false);
+                    // Grow geometrically: points usually arrive in ascending order.
+                    seen.resize((idx + 1).max(2 * seen.len()), false);
                 }
                 if !seen.replace(idx, true) {
                     points.push(point);
@@ -261,7 +300,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         } else {
             let mut seen =
                 ahash::HashSet::with_capacity_and_hasher(max_points, ahash::RandomState::new());
-            for_each_point_except(self, excluded, |point| {
+            for_each_point_except(self, excluded, read, |point| {
                 if seen.insert(point) {
                     points.push(point);
                 }
@@ -507,6 +546,14 @@ where
             MapIndex::Mutable(index) => index.iter_for_values(values),
             MapIndex::Immutable(index) => index.iter_for_values(values),
             MapIndex::OnDisk(index) => index.iter_for_values(values),
+        }
+    }
+
+    fn for_each_value_skips_postings(&self) -> bool {
+        match self {
+            MapIndex::Mutable(index) => index.for_each_value_skips_postings(),
+            MapIndex::Immutable(index) => index.for_each_value_skips_postings(),
+            MapIndex::OnDisk(index) => index.for_each_value_skips_postings(),
         }
     }
 
