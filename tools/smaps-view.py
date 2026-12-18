@@ -102,8 +102,9 @@ def parse_smaps(smaps_content: str, pattern: str, verbose: bool = False) -> Dict
                     print()
             
             # Extract file path and permissions from the line
-            parts = line.split()
-            current_file = parts[-1] if len(parts) > 5 else None
+            # The pathname can contain whitespace, including a " (deleted)" suffix.
+            parts = line.split(maxsplit=5)
+            current_file = parts[5] if len(parts) > 5 else None
             current_size = 0
             current_rss = 0
             # Store full permissions string
