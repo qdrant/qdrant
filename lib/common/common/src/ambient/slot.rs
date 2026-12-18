@@ -52,6 +52,11 @@ pub(super) fn with_context<R>(what: &str, f: impl FnOnce(Option<&AmbientContext>
     borrow(Target::current(what).node(), f)
 }
 
+/// [`with_context`] without the misuse check: outside of any scope there is no context.
+pub(super) fn with_context_unchecked<R>(f: impl FnOnce(Option<&AmbientContext>) -> R) -> R {
+    borrow(Target::current_unchecked().node(), f)
+}
+
 /// Run `f` on the context of the current scope, if measured.
 #[cfg_attr(debug_assertions, track_caller)]
 pub(super) fn with_measured<R>(what: &str, f: impl FnOnce(Option<&AmbientContext>) -> R) -> R {

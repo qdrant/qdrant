@@ -233,7 +233,7 @@ impl UniversalRead for IoUringFile {
         file.seek(io::SeekFrom::Start(0))?;
 
         let mut buffer = vec![0u8; 1024 * 1024];
-        while file.read(&mut buffer)? > 0 {}
+        while !crate::ambient::is_stopped() && file.read(&mut buffer)? > 0 {}
 
         Ok(())
     }

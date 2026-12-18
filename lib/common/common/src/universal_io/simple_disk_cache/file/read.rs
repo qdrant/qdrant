@@ -33,6 +33,7 @@ where
 
         let one_byte_per_block = (byte_start..len)
             .step_by(BLOCK_SIZE)
+            .take_while(|_| !crate::ambient::is_stopped())
             .map(|byte_offset| ((), ReadRange::one(byte_offset)));
 
         // Read one byte per block purely to fault each block into the local

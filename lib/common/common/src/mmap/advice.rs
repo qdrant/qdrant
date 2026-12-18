@@ -10,6 +10,8 @@ use std::{io, slice};
 use memmap2::UncheckedAdvice;
 use serde::Deserialize;
 
+use crate::populate_stop;
+
 /// Global [`Advice`] value, to trivially set [`Advice`] value
 /// used by all memmaps created by the `segment` crate.
 ///
@@ -114,12 +116,19 @@ pub trait Madviseable {
     #[cfg(unix)]
     fn advise_impl(&self, advice: memmap2::Advice) -> io::Result<()>;
 
+    /// Read the whole mapping into the page cache.
+    ///
+    /// Works in steps of [`populate_stop::POPULATE_CHUNK_BYTES`] and returns early once the
+    /// operation running it is stopped, see [`populate_stop`]: a single populate of a mapping
+    /// larger than the memory can otherwise take minutes, and nothing could cancel it.
     fn populate(&self) {
         // Low-memory mode `no_populate` suppresses mmap prefault globally.
         // Pages will be faulted in on demand when queries touch them.
         if crate::low_memory::low_memory_mode().skip_populate() {
             return;
         }
+
+        let bytes = self.mapped_bytes();
 
         #[cfg(target_os = "linux")]
         {
@@ -130,14 +139,24 @@ pub trait Madviseable {
                 LazyLock::new(|| memmap2::Advice::PopulateRead.is_supported());
 
             if *POPULATE_READ_IS_SUPPORTED {
-                // Under `MADV_RANDOM` (the global default) readahead is off, and
-                // `MADV_POPULATE_READ` alone faults the mapping in one synchronous 4 KiB
-                // read at a time. Request readahead of the whole mapping first, so
-                // populating waits on a few large reads instead.
-                self.will_need_impl();
-                match self.advise_impl(memmap2::Advice::PopulateRead) {
-                    Ok(()) => return,
-                    Err(err) => log::warn!(
+                let mut error = None;
+                populate_stop::populate_in_chunks(bytes.len(), |offset, len| {
+                    if error.is_some() {
+                        return;
+                    }
+                    let chunk = &bytes[offset..offset + len];
+                    // Under `MADV_RANDOM` (the global default) readahead is off, and
+                    // `MADV_POPULATE_READ` alone faults the mapping in one synchronous 4 KiB
+                    // read at a time. Request readahead of the chunk first, so populating
+                    // waits on a few large reads instead.
+                    will_need(chunk);
+                    if let Err(err) = populate_read(chunk) {
+                        error = Some(err);
+                    }
+                });
+                match error {
+                    None => return,
+                    Some(err) => log::warn!(
                         "Failed to populate with MADV_POPULATE_READ: {err}. \
                          Falling back to naive approach."
                     ),
@@ -145,13 +164,13 @@ pub trait Madviseable {
             }
         }
 
-        self.populate_simple_impl();
+        populate_stop::populate_in_chunks(bytes.len(), |offset, len| {
+            populate_simple(&bytes[offset..offset + len]);
+        });
     }
 
-    fn populate_simple_impl(&self);
-
-    /// Call [`will_need`] on the whole mapping.
-    fn will_need_impl(&self);
+    /// The whole mapping, as bytes.
+    fn mapped_bytes(&self) -> &[u8];
 
     /// Hint to the OS that pages backing this memory map can be reclaimed.
     ///
@@ -246,12 +265,8 @@ impl Madviseable for memmap2::Mmap {
         self.advise(advice)
     }
 
-    fn populate_simple_impl(&self) {
-        populate_simple(self);
-    }
-
-    fn will_need_impl(&self) {
-        will_need(self);
+    fn mapped_bytes(&self) -> &[u8] {
+        self
     }
 
     #[cfg(unix)]
@@ -271,12 +286,8 @@ impl Madviseable for memmap2::MmapMut {
         self.advise(advice)
     }
 
-    fn populate_simple_impl(&self) {
-        populate_simple(self);
-    }
-
-    fn will_need_impl(&self) {
-        will_need(self);
+    fn mapped_bytes(&self) -> &[u8] {
+        self
     }
 
     #[cfg(unix)]
@@ -296,14 +307,8 @@ impl Madviseable for memmap2::MmapRaw {
         self.advise(advice)
     }
 
-    fn populate_simple_impl(&self) {
-        let mmap = unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) };
-        populate_simple(mmap);
-    }
-
-    fn will_need_impl(&self) {
-        let mmap = unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) };
-        will_need(mmap);
+    fn mapped_bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) }
     }
 
     #[cfg(unix)]
@@ -316,6 +321,26 @@ impl Madviseable for memmap2::MmapRaw {
         let mmap = unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) };
         pageout_slice(mmap);
     }
+}
+
+/// Fault `region` of a memory map into the page cache with `madvise(MADV_POPULATE_READ)`.
+///
+/// `region` must start at a page boundary.
+#[cfg(target_os = "linux")]
+fn populate_read(region: &[u8]) -> io::Result<()> {
+    // Safety: `region` is part of a live mapping, and `MADV_POPULATE_READ` only reads its pages
+    // in, it doesn't change the mapping or its contents.
+    let res = unsafe {
+        nix::libc::madvise(
+            region.as_ptr() as *mut _,
+            region.len(),
+            nix::libc::MADV_POPULATE_READ,
+        )
+    };
+    if res != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// On older Linuxes and non-Unix platforms, we just read every 512th byte to

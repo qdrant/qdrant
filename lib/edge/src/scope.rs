@@ -10,6 +10,7 @@ use crate::{HardwareData, HwSharedDrain};
 ///
 /// [`EdgeShard::with`]: crate::EdgeShard::with
 pub struct EdgeScope {
+    /// Carries `is_stopped`, see [`AmbientContext::with_stop`].
     ctx: AmbientContext,
     is_stopped: Arc<AtomicBool>,
 }
@@ -17,9 +18,16 @@ pub struct EdgeScope {
 impl EdgeScope {
     /// Create a new scope.
     pub fn new() -> Self {
+        Self::stoppable(
+            AmbientContext::root("", None, None),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn stoppable(ctx: AmbientContext, is_stopped: Arc<AtomicBool>) -> Self {
         Self {
-            ctx: AmbientContext::root("", None, None),
-            is_stopped: Arc::new(AtomicBool::new(false)),
+            ctx: ctx.with_stop(Arc::clone(&is_stopped)),
+            is_stopped,
         }
     }
 
@@ -27,10 +35,7 @@ impl EdgeScope {
     /// they are measured into its request and traced under its span.
     #[cfg(feature = "serverless")]
     pub fn from_context(ctx: AmbientContext) -> Self {
-        Self {
-            ctx,
-            is_stopped: Arc::new(AtomicBool::new(false)),
-        }
+        Self::stoppable(ctx, Arc::new(AtomicBool::new(false)))
     }
 
     /// Attach a cancellation flag.
@@ -40,9 +45,9 @@ impl EdgeScope {
     ///
     /// [`OperationError::Cancelled`]: crate::OperationError::Cancelled
     #[must_use]
-    pub fn with_cancellation(mut self, is_stopped: Arc<AtomicBool>) -> Self {
-        self.is_stopped = is_stopped;
-        self
+    pub fn with_cancellation(self, is_stopped: Arc<AtomicBool>) -> Self {
+        // The new stop flag overrides the one `ctx` already carries
+        Self::stoppable(self.ctx, is_stopped)
     }
 
     /// Attach a drain to collect hardware usage.
@@ -50,9 +55,8 @@ impl EdgeScope {
     /// Doesn't affect [`EdgeScope::hw_data()`], which is always collected.
     #[cfg(feature = "serverless")]
     #[must_use]
-    pub fn with_drain(mut self, drain: Arc<HwSharedDrain>) -> Self {
-        self.ctx = AmbientContext::root("", Some(drain), None);
-        self
+    pub fn with_drain(self, drain: Arc<HwSharedDrain>) -> Self {
+        Self::stoppable(AmbientContext::root("", Some(drain), None), self.is_stopped)
     }
 
     /// Get hardware usage for this scope.

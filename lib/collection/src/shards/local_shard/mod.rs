@@ -750,10 +750,13 @@ impl LocalShard {
                 payload_storage_type: config.params.payload_storage_type(),
                 id_tracker_memory: config.params.id_tracker_memory(),
             };
+            let handoff = Handoff::unmeasured(reason("Building segments of a new shard"));
             let segment = thread::Builder::new()
                 .name(format!("shard-build-{collection_id}-{id}"))
                 .spawn(move || {
-                    build_segment(&path_clone, &segment_config, deferred_internal_id, true)
+                    handoff.enter(|| {
+                        build_segment(&path_clone, &segment_config, deferred_internal_id, true)
+                    })
                 })
                 .unwrap();
             build_handlers.push(segment);

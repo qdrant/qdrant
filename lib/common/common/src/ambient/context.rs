@@ -2,6 +2,7 @@ use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ecow::EcoString;
 
@@ -17,6 +18,9 @@ pub struct AmbientContext(Arc<Node>);
 pub(super) struct Node {
     root: Arc<Root>,
     span: Option<SpanId>,
+    /// The stop flag of the operation this node belongs to, see [`super::is_stopped`].
+    /// Inherited by child nodes.
+    stop: Option<Arc<AtomicBool>>,
     /// Kept alive, so it ends after its children.
     _parent: Option<AmbientContext>,
 }
@@ -40,7 +44,21 @@ impl AmbientContext {
             cpu_utilization: CpuUtilization::new(),
             sink: sink.filter(Sink::is_started),
         });
-        Self::node(root, None, || EcoString::from(name))
+        Self::node(root, None, None, || EcoString::from(name))
+    }
+
+    /// A child of this context, with `stop` as the stop flag of everything run in it, see
+    /// [`super::is_stopped`]. Measured into the same request, traced as a `stoppable` span.
+    #[must_use]
+    pub fn with_stop(&self, stop: Arc<AtomicBool>) -> Self {
+        Self::node(Arc::clone(&self.0.root), Some(self), Some(stop), || {
+            EcoString::from("stoppable")
+        })
+    }
+
+    /// The stop flag of this context, if any, see [`Self::with_stop`].
+    pub(super) fn stop(&self) -> Option<&AtomicBool> {
+        self.0.stop.as_deref()
     }
 
     #[cfg(feature = "testing")]
@@ -56,7 +74,12 @@ impl AmbientContext {
 
     /// A child span, see [`super::trace::span!`].
     pub(super) fn child(&self, name: impl FnOnce() -> EcoString) -> Self {
-        Self::node(Arc::clone(&self.0.root), Some(self), name)
+        Self::node(
+            Arc::clone(&self.0.root),
+            Some(self),
+            self.0.stop.clone(),
+            name,
+        )
     }
 
     pub fn cpu_utilization(&self) -> CpuUtilization {
@@ -93,7 +116,12 @@ impl AmbientContext {
         Some((self.0.root.sink.as_ref()?, self.0.span?))
     }
 
-    fn node(root: Arc<Root>, parent: Option<&Self>, name: impl FnOnce() -> EcoString) -> Self {
+    fn node(
+        root: Arc<Root>,
+        parent: Option<&Self>,
+        stop: Option<Arc<AtomicBool>>,
+        name: impl FnOnce() -> EcoString,
+    ) -> Self {
         let span = root.sink.as_ref().map(|sink| {
             let id = trace::next_id();
             sink.send(Event::SpanStart {
@@ -107,6 +135,7 @@ impl AmbientContext {
         Self(Arc::new(Node {
             root,
             span,
+            stop,
             _parent: parent.cloned(),
         }))
     }
