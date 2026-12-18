@@ -353,19 +353,15 @@ where
         Ok(())
     }
 
-    /// Collect a batch of reads and ask the storage to fetch all their pages before
-    /// they are read one by one, so a cold batch waits for overlapping IO instead of
-    /// one synchronous fault per item.
-    ///
-    /// Batches smaller than [`MIN_PREFETCH_BATCH`] (graph search checks a dozen
-    /// neighbours at a time) are passed through without a hint. The storage itself
-    /// skips the hint when the file is resident.
+    /// Fetch a batch of reads ahead, so a cold batch waits for overlapping IO
+    /// instead of one synchronous fault per item.
     fn prefetch<Item: bytemuck::Pod, U>(
         &self,
         reads: impl Iterator<Item = (U, ReadRange)>,
     ) -> impl Iterator<Item = (U, ReadRange)> {
-        let reads: Vec<_> = reads.collect();
+        let mut reads: Vec<_> = reads.collect();
         if reads.len() >= MIN_PREFETCH_BATCH {
+            reads.sort_unstable_by_key(|(_, range)| range.byte_offset);
             self.store.will_need(
                 reads
                     .iter()
@@ -547,6 +543,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use common::ambient;
+    use common::ambient::trace::Op;
     #[cfg(target_os = "linux")]
     use common::universal_io::IoUringFs;
     use common::universal_io::{MmapFile, MmapFs};
@@ -554,6 +551,7 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+    use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
     use crate::types::GeoPoint;
 
     #[test]
@@ -754,5 +752,36 @@ mod tests {
         let result = ptv.values_iter_batch(items(), &deleted, &is_stopped, |_, _| called += 1);
         assert!(matches!(result, Err(OperationError::Cancelled { .. })));
         assert_eq!(called, 1);
+    }
+
+    #[test]
+    fn test_cold_batch_requests_do_not_depend_on_order() {
+        const N: PointOffsetType = 20_000;
+        let _scope = ambient::test_guard();
+        let dir = Builder::new().prefix("point_to_values").tempdir().unwrap();
+        let values = (0..N).map(|id| [id]).collect_vec();
+        OnDiskPointToValues::<u32, MmapFile>::build_from_iter(
+            dir.path(),
+            values
+                .iter()
+                .enumerate()
+                .map(|(id, v)| (id as PointOffsetType, v.iter())),
+        )
+        .unwrap();
+        let deleted = DeletedBitVec::new(BitVec::repeat(false, N as usize));
+        let requests = |ids: Vec<PointOffsetType>| {
+            let cold = ColdFs::new(dir.path());
+            let ptv =
+                OnDiskPointToValues::<u32, ColdFile>::open(&cold.fs, dir.path(), Populate::No)
+                    .unwrap();
+            let items = ids.into_iter().map(|id| (id, id));
+            let (result, cost) = cold.measure(|| {
+                ptv.values_iter_batch(items, &deleted, &AtomicBool::new(false), |_, _| ())
+            });
+            result.unwrap();
+            cost.requests.op(Op::Read).started
+        };
+        let shuffled = (0..N).map(|i| i * 7919 % N).collect();
+        assert_eq!(requests(shuffled), requests((0..N).collect()));
     }
 }
