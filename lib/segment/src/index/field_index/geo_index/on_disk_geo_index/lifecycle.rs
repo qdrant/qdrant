@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use ahash::AHashSet;
 use common::ambient::hw::HwMetric;
@@ -311,6 +312,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
+            &AtomicBool::new(false),
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }

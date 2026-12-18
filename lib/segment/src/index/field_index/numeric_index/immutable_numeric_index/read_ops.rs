@@ -1,4 +1,5 @@
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -7,7 +8,7 @@ use common::universal_io::{UniversalRead, UserData};
 use super::super::Encodable;
 use super::super::numeric_index_read::NumericIndexRead;
 use super::ImmutableNumericIndex;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
@@ -65,6 +66,20 @@ where
             .point_to_values
             .get_values(idx)
             .map(|iter| Box::new(iter.copied()) as Box<dyn Iterator<Item = T>>))
+    }
+
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        mut f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        for (tag, idx) in items {
+            check_process_stopped(is_stopped)?;
+            let values = self.point_to_values.get_values(idx).into_iter().flatten();
+            values.for_each(|value| f(tag, *value));
+        }
+        Ok(())
     }
 
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
