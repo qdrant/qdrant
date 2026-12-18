@@ -16,7 +16,9 @@ use common::universal_io::{OkNotFound, Populate, UniversalRead, UniversalReadFs,
 use itertools::Itertools;
 
 use super::entry_points::EntryPoints;
-use super::graph_layers::{GraphLayerData, GraphLayers, SearchAlgorithm, SearchEntry};
+use super::graph_layers::{
+    GraphLayerData, GraphLayers, GraphSearchError, SearchAlgorithm, SearchEntry,
+};
 use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksResidency, upper_reindex_path};
 use super::point_scorer::FilteredScorer;
 use super::{GraphWithVectorsScorers, HnswM};
@@ -85,7 +87,7 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         entry: &SearchEntry,
         batch_size: usize,
         is_stopped: &AtomicBool,
-    ) -> OperationResult<Vec<ScoredPointOffset>> {
+    ) -> Result<Vec<ScoredPointOffset>, GraphSearchError> {
         let mut arena = stumpalo::Arena::new();
 
         let entry: &[_] = match entry {
@@ -99,12 +101,11 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         trace::mark!("level0 begin (bs={batch_size})");
         let nearest = match algorithm {
             SearchAlgorithm::Hnsw => {
-                self.search_on_level(entry, 0, ef, scorer, batch_size, is_stopped, &mut arena)
+                self.search_on_level(entry, 0, ef, scorer, batch_size, is_stopped, &mut arena)?
             }
-            SearchAlgorithm::Acorn => {
-                self.search_on_level_acorn(entry, 0, ef, scorer, batch_size, is_stopped, &mut arena)
-            }
-        }?;
+            SearchAlgorithm::Acorn => self
+                .search_on_level_acorn(entry, 0, ef, scorer, batch_size, is_stopped, &mut arena)?,
+        };
         Ok(nearest.into_iter_sorted().take(top).collect_vec())
     }
 
