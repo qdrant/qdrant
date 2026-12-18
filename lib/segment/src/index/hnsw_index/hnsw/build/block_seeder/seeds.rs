@@ -15,7 +15,8 @@ use crate::index::hnsw_index::hnsw::HNSW_BUILD_MAX_PAR_LEN;
 use crate::index::hnsw_index::hnsw::old_index::OldIndex;
 use crate::index::hnsw_index::links_container::{ItemsBuffer, LinksContainer};
 
-/// Starts payload blocks from the graph of the index being healed.
+/// Starts payload blocks from the graph of an older index: the one being healed, or the one a
+/// PiPNN build replaces.
 ///
 /// The old graph keeps a point's main graph links and payload links in one list. Restricted to
 /// the points of a block, that list holds the old links between block points: the payload links
