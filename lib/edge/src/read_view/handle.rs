@@ -27,6 +27,18 @@ pub trait ReadSegmentHandle: Send + Sync {
     /// call several methods on the same segment observe a consistent state.
     fn read_segment(&self) -> RwLockReadGuard<'_, Self::Segment>;
 
+    /// Acquire a read guard if that takes no waiting: `None` while a writer holds the segment
+    /// or waits for it.
+    ///
+    /// For the threads that help with the tasks of a per-segment operation while its own thread
+    /// holds a [`Self::read_segment`] guard, see [`EdgeReadView::par_map_segment_tasks`]. They
+    /// do not wait: when a writer waits for the operation's guard, a read queued behind it
+    /// would get the segment only once the operation is over, and block a pool thread until
+    /// then.
+    ///
+    /// [`EdgeReadView::par_map_segment_tasks`]: crate::read_view::EdgeReadView::par_map_segment_tasks
+    fn try_read_segment(&self) -> Option<RwLockReadGuard<'_, Self::Segment>>;
+
     /// Owned handle for the retrieval / version-dedup path ([`retrieve_over`]).
     ///
     /// [`retrieve_over`]: shard::retrieve::retrieve_blocking::retrieve_over
@@ -43,6 +55,10 @@ where
         self.read()
     }
 
+    fn try_read_segment(&self) -> Option<RwLockReadGuard<'_, ReadOnlySegment<S>>> {
+        self.try_read()
+    }
+
     fn segment_arc(&self) -> Arc<RwLock<ReadOnlySegment<S>>> {
         self.clone()
     }
@@ -53,6 +69,10 @@ impl ReadSegmentHandle for LockedSegment {
 
     fn read_segment(&self) -> RwLockReadGuard<'_, dyn ReadSegmentEntry> {
         self.get_read().read()
+    }
+
+    fn try_read_segment(&self) -> Option<RwLockReadGuard<'_, dyn ReadSegmentEntry>> {
+        self.get_read().try_read()
     }
 
     fn segment_arc(&self) -> Arc<RwLock<dyn ReadSegmentEntry>> {
