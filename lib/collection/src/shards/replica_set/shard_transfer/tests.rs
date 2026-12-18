@@ -3,6 +3,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::grpc::qdrant as grpc;
+use api::grpc::qdrant::points_internal_server::{PointsInternal, PointsInternalServer};
+use api::grpc::update_operation::Update;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
@@ -12,6 +15,9 @@ use segment::types::Distance;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
+use tokio_util::task::AbortOnDropHandle;
+use tonic::transport::server::TcpIncoming;
+use tonic::{Request, Response, Status};
 
 use super::*;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
@@ -210,6 +216,277 @@ async fn test_queue_proxy_waits_for_update_outside_locks() {
     )
     .await
     .expect("reverting the queue proxy must not wait for an update to be applied");
+}
+
+/// How long a write during a waited request may take before we consider it blocked
+const WRITE_BLOCKED_AFTER: Duration = Duration::from_secs(1);
+
+/// A remote that records the wait level of each operation in every update batch it receives
+#[derive(Clone, Default)]
+struct RecordingRemote {
+    batches: Arc<Mutex<Vec<Vec<Option<i32>>>>>,
+    /// On every waited request, write this many points to the replica set
+    write_on_wait: Option<(Arc<ShardReplicaSet>, usize)>,
+    /// For every waited request, whether the writes went through or were blocked
+    writes_done: Arc<Mutex<Vec<bool>>>,
+}
+
+#[tonic::async_trait]
+impl PointsInternal for RecordingRemote {
+    async fn update_batch(
+        &self,
+        request: Request<grpc::UpdateBatchInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        let waits = request
+            .into_inner()
+            .operations
+            .into_iter()
+            .map(|operation| match operation.update {
+                Some(Update::Upsert(upsert)) => upsert.wait_override,
+                other => panic!("unexpected update: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        let waited = waits.contains(&Some(grpc::WaitUntil::Segment as i32));
+        self.batches.lock().push(waits);
+
+        // Writes are blocked if the transfer holds `update_lock` while it waits on us
+        if waited && let Some((replica_set, count)) = &self.write_on_wait {
+            let writes = async {
+                for _ in 0..*count {
+                    upsert_point(replica_set, 1000).await;
+                }
+            };
+            let done = tokio::time::timeout(WRITE_BLOCKED_AFTER, writes)
+                .await
+                .is_ok();
+            self.writes_done.lock().push(done);
+        }
+
+        Ok(Response::new(grpc::PointsOperationResponseInternal {
+            result: Some(grpc::UpdateResultInternal {
+                operation_id: Some(0),
+                status: grpc::UpdateStatus::Completed as i32,
+                clock_tag: None,
+            }),
+            time: 0.0,
+            hardware_usage: None,
+            inference_usage: None,
+        }))
+    }
+
+    async fn upsert(
+        &self,
+        _request: Request<grpc::UpsertPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn sync(
+        &self,
+        _request: Request<grpc::SyncPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete(
+        &self,
+        _request: Request<grpc::DeletePointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn update_vectors(
+        &self,
+        _request: Request<grpc::UpdateVectorsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_vectors(
+        &self,
+        _request: Request<grpc::DeleteVectorsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn set_payload(
+        &self,
+        _request: Request<grpc::SetPayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn overwrite_payload(
+        &self,
+        _request: Request<grpc::SetPayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_payload(
+        &self,
+        _request: Request<grpc::DeletePayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn clear_payload(
+        &self,
+        _request: Request<grpc::ClearPayloadPointsInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn create_field_index(
+        &self,
+        _request: Request<grpc::CreateFieldIndexCollectionInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_field_index(
+        &self,
+        _request: Request<grpc::DeleteFieldIndexCollectionInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn create_vector_name(
+        &self,
+        _request: Request<grpc::CreateVectorNameInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn delete_vector_name(
+        &self,
+        _request: Request<grpc::DeleteVectorNameInternal>,
+    ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn core_search_batch(
+        &self,
+        _request: Request<grpc::CoreSearchBatchPointsInternal>,
+    ) -> Result<Response<grpc::SearchBatchResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn recommend(
+        &self,
+        _request: Request<grpc::RecommendPointsInternal>,
+    ) -> Result<Response<grpc::RecommendResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn query_batch(
+        &self,
+        _request: Request<grpc::QueryBatchPointsInternal>,
+    ) -> Result<Response<grpc::QueryBatchResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+    async fn facet(
+        &self,
+        _request: Request<grpc::FacetCountsInternal>,
+    ) -> Result<Response<grpc::FacetResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn scroll(
+        &self,
+        _request: Request<grpc::ScrollPointsInternal>,
+    ) -> Result<Response<grpc::ScrollResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn count(
+        &self,
+        _request: Request<grpc::CountPointsInternal>,
+    ) -> Result<Response<grpc::CountResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn get(
+        &self,
+        _request: Request<grpc::GetPointsInternal>,
+    ) -> Result<Response<grpc::GetResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+}
+
+/// The last batch is sent without waiting, except for its last operation, which is sent on its
+/// own and waited for
+#[tokio::test]
+async fn test_queue_proxy_waits_on_last_operation_only() {
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let replica_set = new_shard_replica_set(&collection_dir).await;
+
+    upsert_point(&replica_set, 1).await;
+    let from_version = replica_set.wal_version().await.unwrap();
+    upsert_point(&replica_set, 2).await;
+    upsert_point(&replica_set, 3).await;
+
+    let remote = RecordingRemote::default();
+    let (remote_shard, _server) = serve_recording_remote(&remote).await;
+
+    let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
+    replica_set
+        .queue_proxify_local(remote_shard, from_version, progress)
+        .await
+        .unwrap();
+    replica_set.queue_proxy_flush().await.unwrap();
+
+    let wal = Some(grpc::WaitUntil::Wal as i32);
+    let segment = Some(grpc::WaitUntil::Segment as i32);
+    assert_eq!(*remote.batches.lock(), vec![vec![wal, wal], vec![segment]]);
+
+    replica_set.revert_queue_proxy_local().await;
+    replica_set.stop_gracefully().await;
+}
+
+/// A large tail of the WAL is sent without `update_lock`, at most `MAX_UNLOCKED_TAIL_ROUNDS`
+/// times, so writes go through meanwhile. The last tail is always sent under `update_lock`.
+#[tokio::test]
+async fn test_queue_proxy_sends_large_tail_unlocked() {
+    use crate::shards::queue_proxy_shard::{MAX_LOCKED_TAIL_OPS, MAX_UNLOCKED_TAIL_ROUNDS};
+
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let replica_set = Arc::new(new_shard_replica_set(&collection_dir).await);
+
+    // Start with, and write on every waited request, a tail too large to send under the lock
+    let tail_ops = MAX_LOCKED_TAIL_OPS + 1;
+    upsert_point(&replica_set, 0).await;
+    let from_version = replica_set.wal_version().await.unwrap();
+    for id in 1..tail_ops as u64 {
+        upsert_point(&replica_set, id).await;
+    }
+    let remote = RecordingRemote {
+        write_on_wait: Some((Arc::clone(&replica_set), tail_ops)),
+        ..RecordingRemote::default()
+    };
+    let (remote_shard, _server) = serve_recording_remote(&remote).await;
+
+    let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
+    replica_set
+        .queue_proxify_local(remote_shard, from_version, progress)
+        .await
+        .unwrap();
+    replica_set.queue_proxy_flush().await.unwrap();
+
+    // Writes go through during the unlocked rounds, and are blocked during the locked one
+    let mut expected_writes = vec![true; MAX_UNLOCKED_TAIL_ROUNDS];
+    expected_writes.push(false);
+    assert_eq!(*remote.writes_done.lock(), expected_writes);
+
+    replica_set.revert_queue_proxy_local().await;
+}
+
+/// Serve `remote` on a local port, and return a remote shard that sends to it
+async fn serve_recording_remote(
+    remote: &RecordingRemote,
+) -> (
+    RemoteShard,
+    AbortOnDropHandle<Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_address = listener.local_addr().unwrap();
+    let server = tonic::transport::Server::builder()
+        .add_service(PointsInternalServer::new(remote.clone()))
+        .serve_with_incoming(TcpIncoming::from(listener));
+    let server = AbortOnDropHandle::new(tokio::spawn(server));
+
+    let remote_shard = remote_shard();
+    remote_shard.channel_service.id_to_address.write().insert(
+        TEST_REMOTE_PEER_ID,
+        format!("http://{remote_address}").parse().unwrap(),
+    );
+
+    (remote_shard, server)
 }
 
 async fn local_wal(replica_set: &ShardReplicaSet) -> LockedWal {
