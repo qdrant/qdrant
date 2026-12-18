@@ -1,9 +1,12 @@
 //! Tells a snapshot of a local shard whether its archive may hold points outside the shard's hash
 //! ring, so it carries a cleanup marker and the shard it is restored into gets cleaned.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::Notify;
 
 use crate::shards::shard_holder::cleanup_marker::read_marker;
 
@@ -23,6 +26,8 @@ struct Counters {
     stray_events: AtomicU64,
     /// Writes whose stray points are not deleted yet, and not covered by a marker
     pending_stray_writes: AtomicU64,
+    /// Notified when the last pending write ends
+    no_pending_writes: Notify,
 }
 
 impl StrayPointsTracker {
@@ -48,9 +53,27 @@ impl StrayPointsTracker {
     }
 
     /// Whether a write counted by [`Self::begin_write`] is still pending
-    #[cfg(feature = "testing")]
     pub fn has_pending_writes(&self) -> bool {
         self.0.pending_stray_writes.load(Ordering::Acquire) > 0
+    }
+
+    /// Resolves once no write counted by [`Self::begin_write`] is pending
+    ///
+    /// Doesn't borrow the tracker, so it can be awaited without holding the shard holder.
+    pub fn no_pending_writes(&self) -> impl Future<Output = ()> + Send + 'static {
+        let counters = self.0.clone();
+        async move {
+            loop {
+                let notified = counters.no_pending_writes.notified();
+                let mut notified = std::pin::pin!(notified);
+                // Registered before the load, so the last write ending in between still wakes us
+                notified.as_mut().enable();
+                if counters.pending_stray_writes.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        }
     }
 
     /// Start watching for stray points, before a snapshot archives the shard's data
@@ -78,7 +101,9 @@ pub struct PendingStrayWrite(Arc<Counters>);
 
 impl Drop for PendingStrayWrite {
     fn drop(&mut self) {
-        self.0.pending_stray_writes.fetch_sub(1, Ordering::AcqRel);
+        if self.0.pending_stray_writes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.no_pending_writes.notify_waiters();
+        }
     }
 }
 
@@ -129,5 +154,22 @@ mod tests {
         // None since the snapshot started
         let watch = tracking.watch(dir.path());
         assert!(!watch.may_hold_stray_points());
+    }
+
+    #[tokio::test]
+    async fn test_no_pending_writes() {
+        let tracking = StrayPointsTracker::default();
+        tracking.no_pending_writes().await;
+
+        let first = tracking.begin_write();
+        let second = tracking.begin_write();
+        let mut done = std::pin::pin!(tracking.no_pending_writes());
+        assert!(futures::poll!(done.as_mut()).is_pending());
+
+        drop(first);
+        assert!(futures::poll!(done.as_mut()).is_pending());
+
+        drop(second);
+        assert!(futures::poll!(done.as_mut()).is_ready());
     }
 }

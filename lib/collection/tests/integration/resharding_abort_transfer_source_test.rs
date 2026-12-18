@@ -465,6 +465,61 @@ async fn test_abort_resharding_down_cleans_late_write() {
     wait_for_total(&collection, POINTS, QUICK).await;
 }
 
+/// A cleanup request must not report a shard clean while a late write's stray points may remain
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleanup_request_waits_for_stray_point_check() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+    let result = collection
+        .cleanup_local_shard(RECEIVER, true, Some(QUICK))
+        .await
+        .unwrap();
+    assert_eq!(result.status, UpdateStatus::Completed);
+
+    // The earlier clean task finished, but a check is pending
+    let write = collection.hold_pending_stray_write(RECEIVER).await.unwrap();
+    let result = collection
+        .cleanup_local_shard(RECEIVER, false, None)
+        .await
+        .unwrap();
+    assert_eq!(result.status, UpdateStatus::Acknowledged);
+    let result = collection
+        .cleanup_local_shard(RECEIVER, true, Some(NOTHING_RUNS))
+        .await
+        .unwrap();
+    assert_eq!(result.status, UpdateStatus::Acknowledged);
+    assert!(matches!(
+        collection
+            .clean_local_shards_statuses()
+            .await
+            .get(&RECEIVER),
+        Some(ShardCleanStatusTelemetry::Started),
+    ));
+
+    // Waiting without a timeout completes once the check ends
+    let end_check = async {
+        tokio::time::sleep(NOTHING_RUNS).await;
+        drop(write);
+    };
+    let (result, ()) = tokio::join!(
+        collection.cleanup_local_shard(RECEIVER, true, None),
+        end_check
+    );
+    assert_eq!(result.unwrap().status, UpdateStatus::Completed);
+    assert!(matches!(
+        collection
+            .clean_local_shards_statuses()
+            .await
+            .get(&RECEIVER),
+        Some(ShardCleanStatusTelemetry::Done),
+    ));
+}
+
 async fn wait_for_stray_point_check(collection: &Collection, shard_id: ShardId) {
     let deadline = tokio::time::Instant::now() + QUICK;
     while collection.has_pending_stray_writes(shard_id).await {
