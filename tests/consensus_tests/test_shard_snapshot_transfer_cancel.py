@@ -82,7 +82,7 @@ def request_transfer(peer_api_uri: str, operation: str, shard_id: int, from_peer
     assert_http_ok(r)
 
 
-def assert_consistent_point_counts(peer_api_uris: [str], expected_count: Optional[int] = None):
+def get_point_counts(peer_api_uris: [str]) -> List[int]:
     counts = []
     for uri in peer_api_uris:
         r = requests.post(
@@ -92,7 +92,21 @@ def assert_consistent_point_counts(peer_api_uris: [str], expected_count: Optiona
         )
         assert_http_ok(r)
         counts.append(r.json()["result"]['count'])
+    return counts
 
+
+def point_counts_match(peer_api_uris: [str]) -> bool:
+    return len(set(get_point_counts(peer_api_uris))) == 1
+
+
+def assert_consistent_point_counts(peer_api_uris: [str], expected_count: Optional[int] = None):
+    # Upserts sent before the upload processes stopped can still be applying
+    try:
+        wait_for(point_counts_match, peer_api_uris)
+    except Exception:
+        pass  # the assert below reports the counts
+
+    counts = get_point_counts(peer_api_uris)
     assert len(set(counts)) == 1, counts
     if expected_count is not None:
         assert counts[0] == expected_count, counts
