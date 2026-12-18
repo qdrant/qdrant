@@ -4,10 +4,12 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::modifier::Modifier;
 use segment::data_types::query_context::QueryContext;
 use segment::entry::ReadSegmentEntry;
-use segment::types::{DEFAULT_FULL_SCAN_THRESHOLD, Distance, ScoredPoint, validate_search_params};
+use segment::types::{
+    DEFAULT_FULL_SCAN_THRESHOLD, Distance, Filter, ScoredPoint, validate_search_params,
+};
 use shard::query::query_context::init_query_context_with_stopping_flag;
 use shard::query::query_enum::QueryEnum;
-use shard::search::{CoreSearchRequest, group_search_batches};
+use shard::search::{CoreSearchRequest, SearchBatchGroup, group_search_batches};
 use shard::search_result_aggregator::BatchResultAggregator;
 use shard::search_shared_filter::share_group_filters;
 
@@ -95,31 +97,34 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         // Search every segment in parallel on the shard's search pool. Each task derives its own
         // per-segment query context from the shared `context`.
         let points_by_segment = self.par_map_segments(|segment| {
-            let segment_query_context = context.get_segment_query_context();
             // Held for the whole batch: shared filters are resolved to this segment's points
-            let segment = segment.read_segment();
-            let shared_filters = share_group_filters(&groups, &*segment, &segment_query_context)?;
+            let segment_guard = segment.read_segment();
+            let shared_filters = share_group_filters(
+                &groups,
+                &*segment_guard,
+                &context.get_segment_query_context(),
+            )?;
 
-            let mut points_by_request = Vec::with_capacity(searches.len());
-            for (group, shared_filter) in groups.iter().zip(&shared_filters) {
-                self.check_stopped()?;
-                let query_vectors: Vec<_> = group.query_vectors.iter().collect();
-                let batched_points = segment.search_batch(
-                    group.params.vector_name,
-                    &query_vectors,
-                    &group.params.with_payload,
-                    &group.params.with_vector,
-                    shared_filter.as_ref().or(group.params.filter),
-                    group.params.top,
-                    group.params.params,
-                    &segment_query_context,
-                )?;
+            // The groups of a segment (e.g. the dense and the sparse leaf of a hybrid query) run
+            // as parallel tasks where the segment can be shared across threads, so their reads
+            // of cold storage overlap. They all read under `segment_guard`, so every group sees
+            // the segment state its shared filter was resolved against.
+            let group_tasks: Vec<_> = groups.iter().zip(&shared_filters).collect();
+            let points_by_group = match H::shared(&segment_guard) {
+                Some(segment) => self.par_map(&group_tasks, |&(group, shared_filter)| {
+                    search_group(segment, group, shared_filter.as_ref(), &context)
+                })?,
+                None => group_tasks
+                    .iter()
+                    .map(|&(group, shared_filter)| {
+                        self.check_stopped()?;
+                        search_group(&*segment_guard, group, shared_filter.as_ref(), &context)
+                    })
+                    .collect::<OperationResult<Vec<_>>>()?,
+            };
+            drop(segment_guard);
 
-                debug_assert_eq!(batched_points.len(), group.query_vectors.len());
-                points_by_request.extend(batched_points);
-            }
-
-            Ok(points_by_request)
+            Ok(points_by_group.into_iter().flatten().collect::<Vec<_>>())
         })?;
 
         let mut aggregator =
@@ -184,6 +189,29 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         }
         Ok(Some(query_context))
     }
+}
+
+/// Search one group of a batch in `segment`, with the group's shared filter if it has one.
+/// Returns one result list per query vector of the group.
+fn search_group(
+    segment: &(impl ReadSegmentEntry + ?Sized),
+    group: &SearchBatchGroup<'_>,
+    shared_filter: Option<&Filter>,
+    context: &QueryContext,
+) -> OperationResult<Vec<Vec<ScoredPoint>>> {
+    let query_vectors: Vec<_> = group.query_vectors.iter().collect();
+    let batched_points = segment.search_batch(
+        group.params.vector_name,
+        &query_vectors,
+        &group.params.with_payload,
+        &group.params.with_vector,
+        shared_filter.or(group.params.filter),
+        group.params.top,
+        group.params.params,
+        &context.get_segment_query_context(),
+    )?;
+    debug_assert_eq!(batched_points.len(), group.query_vectors.len());
+    Ok(batched_points)
 }
 
 /// Turn the raw segment scores of a single request into the scores the caller expects: apply the

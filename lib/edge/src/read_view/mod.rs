@@ -98,6 +98,74 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
     }
 }
 
+impl<H: ReadSegmentHandle> EdgeReadView<H> {
+    /// Run `f` over `items` in parallel on the shard's search thread pool, returning the results
+    /// in item order. For independent sub-tasks of one read (the vector groups of a segment, the
+    /// leaves of a query), so that one waiting on cold storage does not hold back the others:
+    /// even on a pool pinned to one core, a thread blocked on IO leaves the core to the rest.
+    ///
+    /// Zero or one item, or a single-threaded pool, runs inline on the calling thread.
+    pub(crate) fn par_map<T, R, F>(&self, items: &[T], f: F) -> OperationResult<Vec<R>>
+    where
+        T: Sync,
+        F: Fn(&T) -> OperationResult<R> + Send + Sync,
+        R: Send,
+    {
+        self.check_stopped()?;
+        if items.len() <= 1 || self.pool.current_num_threads() <= 1 {
+            return items
+                .iter()
+                .map(|item| {
+                    self.check_stopped()?;
+                    f(item)
+                })
+                .collect();
+        }
+        let result = ambient::parallel(|handoff| {
+            self.pool.install(|| {
+                items
+                    .par_iter()
+                    .map(|item| {
+                        self.check_stopped()?;
+                        let _scope = handoff.enter_guard();
+                        f(item)
+                    })
+                    .collect()
+            })
+        });
+        self.check_stopped()?;
+        result
+    }
+
+    /// Run `a` and `b` concurrently on the shard's search thread pool, see [`Self::par_map`].
+    /// A single-threaded pool runs them one after the other on the calling thread.
+    pub(crate) fn par_join<A, B, RA, RB>(&self, a: A, b: B) -> (RA, RB)
+    where
+        A: FnOnce() -> RA + Send,
+        B: FnOnce() -> RB + Send,
+        RA: Send,
+        RB: Send,
+    {
+        if self.pool.current_num_threads() <= 1 {
+            return (a(), b());
+        }
+        ambient::parallel(|handoff| {
+            self.pool.install(|| {
+                rayon::join(
+                    || {
+                        let _scope = handoff.enter_guard();
+                        a()
+                    },
+                    || {
+                        let _scope = handoff.enter_guard();
+                        b()
+                    },
+                )
+            })
+        })
+    }
+}
+
 /// Build a shard's per-segment thread pool with `num_threads` worker threads, its threads named
 /// `{thread_name_prefix}-{idx}`. Shards build their pools at open and keep them for their lifetime, so
 /// per-segment work doesn't spawn fresh threads per operation.

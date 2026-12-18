@@ -12,12 +12,12 @@ use crate::read_view::{EdgeReadView, ReadSegmentHandle};
 
 impl<H: ReadSegmentHandle> EdgeReadView<H> {
     /// Run the BM25 leaves of a planned query, one result list per leaf, each
-    /// cut at its score threshold.
+    /// cut at its score threshold. The leaves run in parallel on the shard's pool.
     pub(crate) fn text_search_batch(
         &self,
         texts: &[TextSearchRequestInternal],
     ) -> OperationResult<Vec<Vec<ScoredPoint>>> {
-        texts.iter().map(|text| self.text_search(text)).collect()
+        self.par_map(texts, |text| self.text_search(text))
     }
 
     /// Rank the points by BM25 over the text index of the leaf's field and

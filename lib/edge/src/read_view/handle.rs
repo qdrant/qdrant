@@ -27,6 +27,15 @@ pub trait ReadSegmentHandle: Send + Sync {
     /// call several methods on the same segment observe a consistent state.
     fn read_segment(&self) -> RwLockReadGuard<'_, Self::Segment>;
 
+    /// [`Self::Segment`] when other threads may read it too, see [`Self::shared`].
+    type SharedSegment: ReadSegmentEntry + Sync + ?Sized;
+
+    /// `segment`, read-locked by the caller, as a reference other threads may read from, so the
+    /// independent sub-tasks of one per-segment operation (e.g. the vector groups of a batch
+    /// search) run in parallel under the caller's single guard. `None` when the segment type
+    /// cannot be shared across threads: the caller runs those sub-tasks one after the other.
+    fn shared(segment: &Self::Segment) -> Option<&Self::SharedSegment>;
+
     /// Owned handle for the retrieval / version-dedup path ([`retrieve_over`]).
     ///
     /// [`retrieve_over`]: shard::retrieve::retrieve_blocking::retrieve_over
@@ -38,9 +47,14 @@ where
     S::Fs: Send + Sync,
 {
     type Segment = ReadOnlySegment<S>;
+    type SharedSegment = ReadOnlySegment<S>;
 
     fn read_segment(&self) -> RwLockReadGuard<'_, ReadOnlySegment<S>> {
         self.read()
+    }
+
+    fn shared(segment: &ReadOnlySegment<S>) -> Option<&ReadOnlySegment<S>> {
+        Some(segment)
     }
 
     fn segment_arc(&self) -> Arc<RwLock<ReadOnlySegment<S>>> {
@@ -50,9 +64,15 @@ where
 
 impl ReadSegmentHandle for LockedSegment {
     type Segment = dyn ReadSegmentEntry;
+    type SharedSegment = dyn ReadSegmentEntry + Sync;
 
     fn read_segment(&self) -> RwLockReadGuard<'_, dyn ReadSegmentEntry> {
         self.get_read().read()
+    }
+
+    fn shared(_segment: &Self::Segment) -> Option<&Self::SharedSegment> {
+        // A type-erased segment of the read-write shard is not known to be `Sync`.
+        None
     }
 
     fn segment_arc(&self) -> Arc<RwLock<dyn ReadSegmentEntry>> {

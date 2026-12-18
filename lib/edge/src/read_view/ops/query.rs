@@ -68,15 +68,20 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             texts,
         } = planned_query;
 
-        let mut search_results = self.search_batch(&searches)?;
-
-        let mut scroll_results = Vec::with_capacity(scrolls.len());
-        for scroll in &scrolls {
-            self.check_stopped()?;
-            scroll_results.push(self.query_scroll(scroll)?);
-        }
-
-        let mut text_results = self.text_search_batch(&texts)?;
+        // The leaves are independent: the vector searches, the scrolls and the BM25 searches run
+        // concurrently, so a leaf waiting on cold storage does not hold back the others.
+        let run_searches = || self.search_batch(&searches);
+        let run_scrolls = || self.par_map(&scrolls, |scroll| self.query_scroll(scroll));
+        let run_texts = || self.text_search_batch(&texts);
+        let (search_results, (scroll_results, text_results)) =
+            if scrolls.is_empty() && texts.is_empty() {
+                (run_searches(), (Ok(Vec::new()), Ok(Vec::new())))
+            } else {
+                self.par_join(run_searches, || self.par_join(run_scrolls, run_texts))
+            };
+        let mut search_results = search_results?;
+        let mut scroll_results = scroll_results?;
+        let mut text_results = text_results?;
 
         let mut scored_points_batch = Vec::with_capacity(root_plans.len());
         for (root_plan, offset) in root_plans.into_iter().zip(offsets) {
