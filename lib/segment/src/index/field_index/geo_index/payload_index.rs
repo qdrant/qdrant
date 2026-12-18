@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use serde_json::Value;
@@ -121,9 +122,10 @@ impl PayloadFieldIndexRead for GeoIndex {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        read_ops::filter_into(self, condition, sink)
+        read_ops::filter_into(self, condition, is_stopped, sink)
     }
 
     fn estimate_cardinality(

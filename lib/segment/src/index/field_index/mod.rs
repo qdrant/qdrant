@@ -24,6 +24,7 @@ pub mod null_index;
 pub mod numeric_index;
 mod numeric_point;
 mod on_disk_point_to_values;
+pub(crate) use on_disk_point_to_values::NOT_STOPPABLE;
 mod primary_clause;
 pub mod schema_transition;
 mod stat_tools;

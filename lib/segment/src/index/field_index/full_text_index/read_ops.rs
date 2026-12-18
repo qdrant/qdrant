@@ -244,9 +244,10 @@ impl PayloadFieldIndexRead for FullTextIndex {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        filter_into(self, condition, sink)
+        filter_into(self, condition, is_stopped, sink)
     }
 
     fn estimate_cardinality(
@@ -342,6 +343,7 @@ pub fn filter<'a, T: FullTextIndexRead>(
 pub fn filter_into<T: FullTextIndexRead>(
     index: &T,
     condition: &FieldCondition,
+    _is_stopped: &AtomicBool,
     sink: &mut impl PointSink,
 ) -> OperationResult<bool> {
     let Some(parsed_query_opt) = parse_condition_query(index, condition)? else {

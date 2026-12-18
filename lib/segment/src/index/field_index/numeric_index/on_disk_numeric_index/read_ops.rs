@@ -15,7 +15,7 @@ use super::lazy_range::LazyRange;
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
-use crate::index::field_index::on_disk_point_to_values::StoredValue;
+use crate::index::field_index::on_disk_point_to_values::{NOT_STOPPABLE, StoredValue};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 
 impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalRead>
@@ -44,7 +44,9 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
-            &AtomicBool::new(false),
+            // Only condition checkers call this, one batch of candidates at a time:
+            // their callers check the stop flag between batches.
+            &NOT_STOPPABLE,
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }

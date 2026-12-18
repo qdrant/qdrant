@@ -68,21 +68,22 @@ impl PayloadFieldIndexRead for FieldIndex {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         match self {
-            FieldIndex::IntIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::DatetimeIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::IntMapIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::KeywordIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::FloatIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::GeoIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::BoolIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::FullTextIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::UuidIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::UuidMapIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::NullIndex(idx) => idx.filter_into(condition, sink),
-            FieldIndex::Nested(idx) => idx.filter_into(condition, sink),
+            FieldIndex::IntIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::DatetimeIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::IntMapIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::KeywordIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::FloatIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::GeoIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::BoolIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::FullTextIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::UuidIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::UuidMapIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::NullIndex(idx) => idx.filter_into(condition, is_stopped, sink),
+            FieldIndex::Nested(idx) => idx.filter_into(condition, is_stopped, sink),
         }
     }
 

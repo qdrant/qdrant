@@ -3,6 +3,8 @@ pub mod mutable_bool_index;
 pub mod read_only_bool_index;
 mod read_ops;
 
+use std::sync::atomic::AtomicBool;
+
 use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 pub use immutable_bool_index::ImmutableBoolIndex;
@@ -124,6 +126,7 @@ impl PayloadFieldIndexRead for BoolIndex {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        _is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         Ok(push_filtered(self.filter(condition)?, sink))
@@ -192,6 +195,7 @@ impl FacetIndex for BoolIndex {
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        _is_stopped: &AtomicBool,
         mut f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         for point_id in points {

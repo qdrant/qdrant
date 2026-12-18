@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
@@ -50,10 +51,11 @@ impl<S: UniversalRead> GeoIndexRead for OnDiskGeoIndex<S> {
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&GeoPoint) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
-        OnDiskGeoIndex::for_each_matching_value(self, items, check_fn, on_match)
+        OnDiskGeoIndex::for_each_matching_value(self, items, is_stopped, check_fn, on_match)
     }
 
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {

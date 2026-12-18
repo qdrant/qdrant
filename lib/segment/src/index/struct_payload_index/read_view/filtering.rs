@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use common::types::{DeferredBehavior, PointOffsetType};
 
 use super::StructPayloadIndexReadView;
@@ -47,6 +49,7 @@ where
         &'q self,
         condition: &'q PrimaryCondition,
         first: Option<usize>,
+        is_stopped: &AtomicBool,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'q>>> {
         match condition {
             PrimaryCondition::Condition(field_condition) => {
@@ -60,7 +63,7 @@ where
                         && !reads_posting_list(field_condition)
                     {
                         let mut points = Vec::new();
-                        if field_index.filter_into(field_condition, &mut points)? {
+                        if field_index.filter_into(field_condition, is_stopped, &mut points)? {
                             return Ok(Some(Box::new(points.into_iter())));
                         }
                     }

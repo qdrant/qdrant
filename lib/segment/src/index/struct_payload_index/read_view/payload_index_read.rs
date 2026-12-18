@@ -249,7 +249,7 @@ where
             let primary_clause_iterators: OperationResult<Option<Vec<_>>> = query_cardinality
                 .primary_clauses
                 .iter()
-                .map(|clause| self.query_field(&clause.condition, first))
+                .map(|clause| self.query_field(&clause.condition, first, is_stopped))
                 .collect();
 
             if let Some(primary_iterators) = primary_clause_iterators? {
@@ -334,7 +334,13 @@ where
             .primary_clauses
             .iter()
             // Read lazily: the listing stops after `max_points + 1` candidates
-            .map(|clause| self.query_field(&clause.condition, Some(max_points.saturating_add(1))))
+            .map(|clause| {
+                self.query_field(
+                    &clause.condition,
+                    Some(max_points.saturating_add(1)),
+                    is_stopped,
+                )
+            })
             .collect::<OperationResult<_>>()?;
         let Some(primary_iterators) = primary_iterators else {
             return Ok(None);

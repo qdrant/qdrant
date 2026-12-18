@@ -18,6 +18,11 @@ use zerocopy::IntoBytes;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 
+/// Stop flag of a batched read that no request stop flag reaches: the read runs to its end.
+///
+/// Each use says why that is fine. Pass the request's flag instead wherever one is in reach.
+pub static NOT_STOPPABLE: AtomicBool = AtomicBool::new(false);
+
 const POINT_TO_VALUES_PATH: &str = "point_to_values.bin";
 const NOT_ENOUGH_BYTES_ERROR_MESSAGE: &str = "Not enough bytes to operate with slice in file `point_to_values.bin`. Is the storage corrupted?";
 const PADDING_SIZE: usize = 4096;
@@ -467,7 +472,8 @@ where
         self.values_iter_batch(
             (0..self.len() as PointOffsetType).map(|point_id| (point_id, point_id)),
             &blank_bitmask,
-            &AtomicBool::new(false),
+            // Loading an index: no request to stop.
+            &NOT_STOPPABLE,
             |point_id, values| {
                 if values.count > 0 {
                     f(point_id, values);

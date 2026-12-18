@@ -18,6 +18,7 @@
 use std::cmp::{max, min};
 use std::iter;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
 use common::types::PointOffsetType;
@@ -29,6 +30,7 @@ use crate::index::field_index::geo_hash::{
     GeoHash, circle_hashes, common_hash_prefix, geo_hash_to_box, polygon_hashes,
     polygon_hashes_estimation, rectangle_hashes,
 };
+use crate::index::field_index::on_disk_point_to_values::NOT_STOPPABLE;
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
 use crate::index::payload_config::StorageType;
@@ -72,6 +74,7 @@ pub trait GeoIndexRead {
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&GeoPoint) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()>;
@@ -279,7 +282,8 @@ pub(super) fn filter_eager<'a, G: GeoIndexRead + ?Sized>(
     condition: &FieldCondition,
 ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
     let mut points = Vec::new();
-    if !filter_into(geo, condition, &mut points)? {
+    // `PayloadFieldIndexRead::filter` has no stop flag.
+    if !filter_into(geo, condition, &NOT_STOPPABLE, &mut points)? {
         return Ok(None);
     }
     Ok(Some(Box::new(points.into_iter())))
@@ -289,23 +293,24 @@ pub(super) fn filter_eager<'a, G: GeoIndexRead + ?Sized>(
 pub(super) fn filter_into<G: GeoIndexRead + ?Sized>(
     geo: &G,
     condition: &FieldCondition,
+    is_stopped: &AtomicBool,
     sink: &mut impl PointSink,
 ) -> OperationResult<bool> {
     if let Some(geo_bounding_box) = &condition.geo_bounding_box {
         let geo_hashes = rectangle_hashes(geo_bounding_box, GEO_QUERY_MAX_REGION)?;
-        push_matching(geo, geo_hashes, geo_bounding_box, sink)?;
+        push_matching(geo, geo_hashes, geo_bounding_box, is_stopped, sink)?;
         return Ok(true);
     }
 
     if let Some(geo_radius) = &condition.geo_radius {
         let geo_hashes = circle_hashes(geo_radius, GEO_QUERY_MAX_REGION)?;
-        push_matching(geo, geo_hashes, geo_radius, sink)?;
+        push_matching(geo, geo_hashes, geo_radius, is_stopped, sink)?;
         return Ok(true);
     }
 
     if let Some(geo_polygon) = &condition.geo_polygon {
         let geo_hashes = polygon_hashes(geo_polygon, GEO_QUERY_MAX_REGION)?;
-        push_matching(geo, geo_hashes, &geo_polygon.convert(), sink)?;
+        push_matching(geo, geo_hashes, &geo_polygon.convert(), is_stopped, sink)?;
         return Ok(true);
     }
 
@@ -316,10 +321,12 @@ fn push_matching<G: GeoIndexRead + ?Sized>(
     geo: &G,
     geo_hashes: Vec<GeoHash>,
     shape: &impl CheckGeoPoint,
+    is_stopped: &AtomicBool,
     sink: &mut impl PointSink,
 ) -> OperationResult<()> {
     geo.for_each_matching_value(
         geo.iterator(geo_hashes)?.map(|point| (point, point)),
+        is_stopped,
         |value| shape.check_point(value),
         |point, matched| {
             if matched {
@@ -441,6 +448,8 @@ where
         let p = Partitioner::new(ids);
         self.geo.for_each_matching_value(
             p.iter().map(|item| (item, item.point_id())),
+            // One batch of candidates: callers check the stop flag between batches.
+            &NOT_STOPPABLE,
             |value| self.filter.check_point(value),
             |item, matched| p.write(item, matched == select.is_match()),
         )?;
