@@ -11,7 +11,9 @@ use tempfile::Builder;
 use super::{LiveReloadResult, ReadOnlyAppendableIdTracker, TrackerProbe};
 use crate::id_tracker::mutable_id_tracker::MutableIdTracker;
 use crate::id_tracker::mutable_id_tracker::mappings_storage::mappings_path;
-use crate::id_tracker::mutable_id_tracker::update_only::UpdateOnlyAppendableIdTracker as Writer;
+use crate::id_tracker::mutable_id_tracker::update_only::{
+    MappingOperation, UpdateOnlyAppendableIdTracker,
+};
 use crate::id_tracker::mutable_id_tracker::versions_storage::versions_path;
 use crate::id_tracker::{IdTracker, IdTrackerRead};
 use crate::types::{PointIdType, SeqNumberType};
@@ -313,11 +315,10 @@ fn test_live_reload_serves_update_versioned_alongside_newer_pending_one() {
 
 #[test]
 fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
-    use crate::id_tracker::mutable_id_tracker::update_only::MappingOperation::Insert;
     let dir = Builder::new().prefix("reload_relink").tempdir().unwrap();
     let resume = || {
         let view = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
-        Writer::new(
+        UpdateOnlyAppendableIdTracker::new(
             &MmapFs,
             dir.path(),
             view.max_claimed_internal_id(),
@@ -328,13 +329,13 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
     };
     let mut writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[0], &[100]).unwrap();
     let mut reader = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
 
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[1], &[101]).unwrap();
     // The first reload reports slot 1, but a component fails, preventing publication.
@@ -344,11 +345,11 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
 
     // A store at slot 2 fails. Recovery relinks 1 and commits another point at 3.
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(200.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(200.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[3], &[103]).unwrap();
     let fresh = reader.live_reload(&MmapFs, None).unwrap();
@@ -369,11 +370,10 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
 
 #[test]
 fn test_live_reload_repeated_relinks_keep_the_published_slot() {
-    use crate::id_tracker::mutable_id_tracker::update_only::MappingOperation::Insert;
     let dir = Builder::new().prefix("reload_relink").tempdir().unwrap();
     let resume = || {
         let view = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
-        Writer::new(
+        UpdateOnlyAppendableIdTracker::new(
             &MmapFs,
             dir.path(),
             view.max_claimed_internal_id(),
@@ -384,18 +384,18 @@ fn test_live_reload_repeated_relinks_keep_the_published_slot() {
     };
     let mut writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[0], &[100]).unwrap();
     let mut reader = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
 
     // A failed update to point 100, followed by recovery and a successful other insert.
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(200.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(200.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[2], &[102]).unwrap();
     let mut pending = reader.live_reload(&MmapFs, None).unwrap();
@@ -405,11 +405,11 @@ fn test_live_reload_repeated_relinks_keep_the_published_slot() {
 
     // Another failed update to 100, recovery, and successful insert of a third point.
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(300.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(300.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[4], &[104]).unwrap();
     let fresh = reader.live_reload(&MmapFs, None).unwrap();
