@@ -420,6 +420,162 @@ async fn test_abort_resharding_down_shard_snapshot_marks_restored_shard() {
     assert!(!unpacked.path().join("cleanup_marker.json").exists());
 }
 
+/// A write routed with the resharding ring can reach the receiver after the abort's cleanup, from a
+/// peer that applied the abort later or a request in flight
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleans_late_write() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+
+    // A write routed with the current ring marks nothing
+    collection
+        .update_from_client(
+            upsert_all(),
+            WaitUntil::Segment,
+            None,
+            WriteOrdering::default(),
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    assert!(!is_marked(&collection, RECEIVER).await);
+    assert!(!is_marked(&collection, REMOVED).await);
+
+    // A late write from a peer still on the resharding ring copies every point into the receiver
+    collection
+        .update_from_peer(
+            OperationWithClockTag::from(upsert_all()),
+            RECEIVER,
+            WaitUntil::Segment,
+            None,
+            WriteOrdering::Weak,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    // Deleted in the background, without marking the shard and scanning it again
+    wait_for_stray_point_check(&collection, RECEIVER).await;
+    assert!(!is_marked(&collection, RECEIVER).await);
+    wait_for_total(&collection, POINTS, QUICK).await;
+}
+
+/// A cleanup request must not report a shard clean while a late write's stray points may remain
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_cleanup_request_waits_for_stray_point_check() {
+    let (_dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+    let result = collection
+        .cleanup_local_shard(RECEIVER, true, Some(QUICK))
+        .await
+        .unwrap();
+    assert_eq!(result.status, UpdateStatus::Completed);
+
+    // The earlier clean task finished, but a check is pending
+    let write = collection.hold_pending_stray_write(RECEIVER).await.unwrap();
+    let result = collection
+        .cleanup_local_shard(RECEIVER, false, None)
+        .await
+        .unwrap();
+    assert_eq!(result.status, UpdateStatus::Acknowledged);
+    let result = collection
+        .cleanup_local_shard(RECEIVER, true, Some(NOTHING_RUNS))
+        .await
+        .unwrap();
+    assert_eq!(result.status, UpdateStatus::Acknowledged);
+    assert!(matches!(
+        collection
+            .clean_local_shards_statuses()
+            .await
+            .get(&RECEIVER),
+        Some(ShardCleanStatusTelemetry::Started),
+    ));
+
+    // Waiting without a timeout completes once the check ends
+    let end_check = async {
+        tokio::time::sleep(NOTHING_RUNS).await;
+        drop(write);
+    };
+    let (result, ()) = tokio::join!(
+        collection.cleanup_local_shard(RECEIVER, true, None),
+        end_check
+    );
+    assert_eq!(result.unwrap().status, UpdateStatus::Completed);
+    assert!(matches!(
+        collection
+            .clean_local_shards_statuses()
+            .await
+            .get(&RECEIVER),
+        Some(ShardCleanStatusTelemetry::Done),
+    ));
+}
+
+async fn wait_for_stray_point_check(collection: &Collection, shard_id: ShardId) {
+    let deadline = tokio::time::Instant::now() + QUICK;
+    while collection.has_pending_stray_writes(shard_id).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stray point check of shard {shard_id} must end",
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A late write leaves points outside the hash ring until its check deletes them, a snapshot taken
+/// in between may archive them
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_resharding_down_shard_snapshot_marks_during_stray_point_check() {
+    let (dir, collection, key) = resharding_down_with_copies().await;
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    collection.enable_marker_cleanup();
+    wait_for_total(&collection, POINTS, QUICK).await;
+
+    let write = collection.hold_pending_stray_write(RECEIVER).await.unwrap();
+    assert!(shard_snapshot_has_marker(&dir, &collection, RECEIVER).await);
+
+    // The shard is not marked, the snapshot only carries a marker while the write is pending
+    drop(write);
+    assert!(!is_marked(&collection, RECEIVER).await);
+    assert!(!shard_snapshot_has_marker(&dir, &collection, RECEIVER).await);
+}
+
+async fn shard_snapshot_has_marker(
+    dir: &TempDir,
+    collection: &Collection,
+    shard_id: ShardId,
+) -> bool {
+    let temp_dir = Builder::new().prefix("temp").tempdir().unwrap();
+    let snapshot = collection
+        .create_shard_snapshot(shard_id, temp_dir.path())
+        .await
+        .unwrap();
+
+    let unpacked = Builder::new().prefix("unpacked").tempdir().unwrap();
+    tar_unpack_file(
+        &dir.path()
+            .join("snapshots/shards")
+            .join(shard_id.to_string())
+            .join(snapshot.name),
+        unpacked.path(),
+    )
+    .unwrap();
+
+    unpacked.path().join("cleanup_marker.json").exists()
+}
+
 async fn resharding_down_with_copies() -> (TempDir, Collection, ReshardKey) {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = simple_collection_fixture(dir.path(), 2).await;

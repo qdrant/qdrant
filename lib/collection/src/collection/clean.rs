@@ -579,21 +579,7 @@ async fn clean_task(
             .collect();
 
         // Delete points from local shard, only wait for the WAL while holding the lock
-        let delete_operation = OperationWithClockTag::from(
-            CollectionUpdateOperations::PointOperation(PointOperations::DeletePoints { ids }),
-        );
-        let applied = match shard
-            .update_local(delete_operation, WaitUntil::Wal, None, false)
-            .unmeasured(reason("Internal operation"))
-            .await
-        {
-            Ok(result) => result.is_some(),
-            Err(err) => {
-                return Err(CollectionError::service_error(format!(
-                    "Failed to delete points from shard: {err}",
-                )));
-            }
-        };
+        let applied = delete_local_points(shard, ids).await?;
         // A replica in a state that rejects updates skips the delete, keep the marker
         if mode.is_marker() && !applied {
             return Ok(CleanEnd::Stopped);
@@ -631,6 +617,29 @@ async fn clean_task(
     Ok(CleanEnd::Done)
 }
 
+/// Delete points from the local replica of `shard`, only wait for the WAL
+///
+/// Returns `false` if the replica is in a state that rejects updates and skipped the delete.
+pub(super) async fn delete_local_points(
+    shard: &ShardReplicaSet,
+    ids: Vec<ExtendedPointId>,
+) -> CollectionResult<bool> {
+    let delete_operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
+        PointOperations::DeletePoints { ids },
+    ));
+    // Internal operation, users are not billed for it
+    match shard
+        .update_local(delete_operation, WaitUntil::Wal, None, false)
+        .unmeasured(reason("Internal operation"))
+        .await
+    {
+        Ok(result) => Ok(result.is_some()),
+        Err(err) => Err(CollectionError::service_error(format!(
+            "Failed to delete points from shard: {err}",
+        ))),
+    }
+}
+
 impl Collection {
     pub async fn cleanup_local_shard(
         &self,
@@ -639,7 +648,7 @@ impl Collection {
         timeout: Option<Duration>,
     ) -> CollectionResult<UpdateResult> {
         // Ensure we have this local shard
-        let marker = {
+        let no_pending_stray_writes = {
             let shard_holder = self.shards_holder.read().await;
             let Some(shard) = shard_holder.get_shard(shard_id) else {
                 return Err(CollectionError::not_found(format!(
@@ -651,9 +660,25 @@ impl Collection {
                     "Shard {shard_id} is not a local shard",
                 )));
             }
-            shard_holder.cleanup_marker(shard_id)
+            shard.stray_points.no_pending_writes()
         };
 
+        // A late write's stray point check deletes its points or marks the shard. A finished clean
+        // task doesn't cover them, so wait for the check before reading the marker.
+        let start = Instant::now();
+        let stray_points_pending = match (wait, timeout) {
+            (false, _) => no_pending_stray_writes.now_or_never().is_none(),
+            (true, None) => {
+                no_pending_stray_writes.await;
+                false
+            }
+            (true, Some(timeout)) => tokio::time::timeout(timeout, no_pending_stray_writes)
+                .await
+                .is_err(),
+        };
+        let timeout = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+
+        let marker = self.shards_holder.read().await.cleanup_marker(shard_id);
         let status = match marker {
             None => {
                 self.shard_clean_tasks
@@ -664,6 +689,13 @@ impl Collection {
                 self.cleanup_marked_local_shard(shard_id, marker, wait, timeout)
                     .await?
             }
+        };
+        let status = match status {
+            UpdateStatus::Completed if stray_points_pending => UpdateStatus::Acknowledged,
+            UpdateStatus::Completed
+            | UpdateStatus::Acknowledged
+            | UpdateStatus::WaitTimeout
+            | UpdateStatus::ClockRejected => status,
         };
 
         Ok(UpdateResult {
@@ -748,9 +780,21 @@ impl Collection {
             .collect();
 
         // A marked shard is not clean, whatever an earlier task reported. Report it as started
-        // until a cleanup removes the marker, so cluster manager doesn't take it for clean.
-        let marked = self.shards_holder.read().await.marked_shards();
-        for (shard_id, _, _) in marked {
+        // until a cleanup removes the marker, so cluster manager doesn't take it for clean. Same
+        // for a shard whose stray point check didn't delete a late write's points yet.
+        let not_clean: Vec<ShardId> = {
+            let shard_holder = self.shards_holder.read().await;
+            let marked = shard_holder
+                .marked_shards()
+                .into_iter()
+                .map(|(shard_id, _, _)| shard_id);
+            let pending = shard_holder
+                .get_shards()
+                .filter(|(_, shard)| shard.stray_points.has_pending_writes())
+                .map(|(shard_id, _)| shard_id);
+            marked.chain(pending).collect()
+        };
+        for shard_id in not_clean {
             let status = statuses
                 .entry(shard_id)
                 .or_insert(ShardCleanStatusTelemetry::Started);
