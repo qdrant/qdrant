@@ -487,6 +487,7 @@ name = "api"
 version = "1.20.5-dev"
 dependencies = [
  "ahash",
+ "arc-swap",
  "chrono",
  "common",
  "itertools 0.15.0",

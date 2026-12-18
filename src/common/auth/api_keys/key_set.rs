@@ -139,6 +139,10 @@ impl ApiKeySet {
     pub fn jwt_parsers(&self) -> &[JwtParser] {
         &self.jwt_parsers
     }
+
+    pub fn read_write(&self) -> &[NamedKey] {
+        &self.read_write
+    }
 }
 
 /// One JWT parser per secret. `kind` names the secrets in the error.
