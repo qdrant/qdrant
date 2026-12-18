@@ -553,7 +553,7 @@ fn pipnn_seeds_payload_blocks_from_an_old_graph() {
     // Share of the level 0 links of the old graph's points that the old graph has too
     let kept_old_links = |index: &HNSWIndex| {
         let (links, _) = graph_links(index);
-        let (mut kept, mut total) = (0, 0);
+        let (mut kept, mut total) = (0usize, 0usize);
         for (point, old) in old_links.iter().enumerate().take(old_points) {
             for link in &links[point][0] {
                 total += 1;
