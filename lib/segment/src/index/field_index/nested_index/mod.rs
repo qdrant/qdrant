@@ -426,6 +426,9 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
         &'a self,
         condition: &'a FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
+        if !serves_condition(condition) {
+            return Ok(None);
+        }
         let Some(elements) = self.inner.filter(condition)? else {
             return Ok(None);
         };
@@ -449,6 +452,9 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
         &self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<CardinalityEstimation>> {
+        if !serves_condition(condition) {
+            return Ok(None);
+        }
         let Some(estimation) = self.inner.estimate_cardinality(condition)? else {
             return Ok(None);
         };
@@ -497,6 +503,9 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
+        if !serves_condition(condition) {
+            return Ok(None);
+        }
         let Some(inner) = self.inner.condition_checker(condition)? else {
             return Ok(None);
         };
@@ -515,6 +524,12 @@ impl<I: NestedInnerIndex, M: ElementMapRead> PayloadFieldIndexRead for NestedFie
     ) -> OperationResult<Option<bool>> {
         self.inner.special_check_condition(condition, payload_value)
     }
+}
+
+/// Whether a per-element index can serve `condition`: not `values_count`, which
+/// counts the values of a point, while the inner index sees one element at a time.
+fn serves_condition(condition: &FieldCondition) -> bool {
+    condition.values_count.is_none()
 }
 
 impl PayloadFieldIndex for NestedFieldIndex {

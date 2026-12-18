@@ -1,9 +1,10 @@
 use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 
+use super::super::ValuesCounts;
 use super::super::read_ops::{self, NullIndexRead};
 use super::ImmutableNullIndex;
-use crate::common::flags::roaring_flags::RoaringFlags;
+use crate::common::flags::roaring_flags::{RoaringFlags, RoaringFlagsRead as _};
 use crate::common::operation_error::OperationResult;
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::{
@@ -16,15 +17,28 @@ impl NullIndexRead for ImmutableNullIndex {
     type Flags = RoaringFlags<MmapFile>;
 
     fn has_values_flags(&self) -> &Self::Flags {
-        self.0.has_values_flags()
+        self.inner.has_values_flags()
     }
 
     fn is_null_flags(&self) -> &Self::Flags {
-        self.0.is_null_flags()
+        self.inner.is_null_flags()
     }
 
     fn total_point_count(&self) -> usize {
-        self.0.total_point_count()
+        self.inner.total_point_count()
+    }
+
+    fn values_counts(&self) -> OperationResult<Option<&ValuesCounts>> {
+        self.values_counts.get()
+    }
+
+    fn files(&self) -> Vec<std::path::PathBuf> {
+        let mut files = self.has_values_flags().files();
+        files.extend(self.is_null_flags().files());
+        if let Some(values_counts) = self.values_counts.file_path() {
+            files.push(values_counts.to_path_buf());
+        }
+        files
     }
 
     fn telemetry_index_type(&self) -> &'static str {
@@ -77,6 +91,6 @@ impl PayloadFieldIndexRead for ImmutableNullIndex {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(read_ops::condition_checker(self, condition).map(ConditionCheckerEnum::NullImmutable))
+        Ok(read_ops::condition_checker(self, condition)?.map(ConditionCheckerEnum::NullImmutable))
     }
 }

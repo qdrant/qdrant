@@ -21,10 +21,13 @@ use std::path::PathBuf;
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use common::types::PointOffsetType;
 
+use super::values_counts::serves_values_count_on;
+use super::{ValuesCountMatcher, ValuesCounts};
 use crate::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::{CardinalityEstimation, PrimaryCondition};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
+use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::FieldCondition;
 
@@ -39,6 +42,10 @@ pub trait NullIndexRead {
     fn has_values_flags(&self) -> &Self::Flags;
     fn is_null_flags(&self) -> &Self::Flags;
     fn total_point_count(&self) -> usize;
+
+    /// Per-point value counts, to serve `values_count` conditions, read on the
+    /// first call. `None` if the index has none: only immutable segments do.
+    fn values_counts(&self) -> OperationResult<Option<&ValuesCounts>>;
 
     /// Per-variant telemetry tag (e.g. `"mutable_null_index"`).
     fn telemetry_index_type(&self) -> &'static str;
@@ -127,7 +134,7 @@ pub(super) fn filter<'a, N: NullIndexRead>(
         geo_bounding_box: _,
         geo_radius: _,
         geo_polygon: _,
-        values_count: _,
+        values_count,
         is_empty,
         is_null,
     } = condition;
@@ -158,11 +165,28 @@ pub(super) fn filter<'a, N: NullIndexRead>(
                 end..total_point_count as u32
             }))
         }
+    } else if let Some(values_count) = values_count {
+        match served_values_counts(null_index, &condition.key)? {
+            Some(counts) => Box::new(counts.matching_points(values_count)),
+            None => return Ok(None),
+        }
     } else {
         return Ok(None);
     };
 
     Ok(Some(iter))
+}
+
+/// The value counts of the index, to serve a `values_count` condition on `key`.
+/// `None` if it has none, or can't serve `key`.
+fn served_values_counts<'a, N: NullIndexRead>(
+    null_index: &'a N,
+    key: &JsonPath,
+) -> OperationResult<Option<&'a ValuesCounts>> {
+    if !serves_values_count_on(key) {
+        return Ok(None);
+    }
+    null_index.values_counts()
 }
 
 pub(super) fn estimate_cardinality<N: NullIndexRead>(
@@ -176,7 +200,7 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
         geo_bounding_box: _,
         geo_radius: _,
         geo_polygon: _,
-        values_count: _,
+        values_count,
         is_empty,
         is_null,
     } = condition;
@@ -225,6 +249,14 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
             }
             .with_primary_clause(PrimaryCondition::from(condition))
         }
+    } else if let Some(values_count) = values_count {
+        let Some(counts) = served_values_counts(null_index, key)? else {
+            return Ok(None);
+        };
+        // Upper bound: may include soft-deleted offsets (index has no deleted bitslice).
+        CardinalityEstimation::exact(counts.count_matching(values_count)).with_primary_clause(
+            PrimaryCondition::from(FieldCondition::new_values_count(key.clone(), *values_count)),
+        )
     } else {
         return Ok(None);
     };
@@ -235,56 +267,68 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
 pub(super) fn condition_checker<'a, N: NullIndexRead>(
     null_index: &'a N,
     condition: &FieldCondition,
-) -> Option<NullConditionChecker<'a, N>> {
+) -> OperationResult<Option<NullConditionChecker<'a, N>>> {
     // Destructure explicitly (no `..`) so a new field added to
     // `FieldCondition` forces this method to be revisited.
     let FieldCondition {
-        key: _,
+        key,
         r#match: _,
         range: _,
         geo_radius: _,
         geo_bounding_box: _,
         geo_polygon: _,
-        values_count: _,
+        values_count,
         is_empty,
         is_null,
     } = condition;
 
     if let Some(is_empty) = *is_empty {
-        return Some(NullConditionChecker {
+        return Ok(Some(NullConditionChecker {
             null_index,
             kind: CheckKind::IsEmpty,
             expected: is_empty,
-        });
+        }));
     }
     if let Some(is_null) = *is_null {
-        return Some(NullConditionChecker {
+        return Ok(Some(NullConditionChecker {
             null_index,
             kind: CheckKind::IsNull,
             expected: is_null,
-        });
+        }));
     }
-    None
+    if let Some(values_count) = values_count
+        && let Some(counts) = served_values_counts(null_index, key)?
+    {
+        return Ok(Some(NullConditionChecker {
+            null_index,
+            kind: CheckKind::ValuesCount(counts.matcher(values_count)),
+            expected: true,
+        }));
+    }
+    Ok(None)
 }
 
 pub struct NullConditionChecker<'a, N> {
     null_index: &'a N,
-    kind: CheckKind,
+    kind: CheckKind<'a>,
     expected: bool,
 }
 
-enum CheckKind {
+enum CheckKind<'a> {
     IsEmpty,
     IsNull,
+    /// Count of values matches, from the value counts of the index
+    ValuesCount(ValuesCountMatcher<'a>),
 }
 
 impl<N: NullIndexRead> ConditionChecker for NullConditionChecker<'_, N> {
     type Error = OperationError;
 
     fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
-        let actual = match self.kind {
+        let actual = match &self.kind {
             CheckKind::IsEmpty => self.null_index.values_is_empty(point_id)?,
             CheckKind::IsNull => self.null_index.values_is_null(point_id)?,
+            CheckKind::ValuesCount(matcher) => matcher.check(point_id),
         };
         Ok(actual == self.expected)
     }

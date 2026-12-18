@@ -2,6 +2,7 @@ pub mod immutable_null_index;
 pub mod mutable_null_index;
 pub mod read_only_null_index;
 mod read_ops;
+mod values_counts;
 
 use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
@@ -10,6 +11,9 @@ pub use mutable_null_index::MutableNullIndex;
 pub use read_only_null_index::ReadOnlyNullIndex;
 pub use read_ops::{NullConditionChecker, NullIndexRead};
 use serde_json::Value;
+pub use values_counts::{
+    LazyValuesCounts, ValuesCountMatcher, ValuesCounts, ValuesCountsBuilder, payload_count,
+};
 
 use super::{PayloadFieldIndex, PayloadFieldIndexRead};
 use crate::common::flags::roaring_flags::RoaringFlags;
@@ -82,6 +86,20 @@ impl NullIndexRead for NullIndex {
         match self {
             NullIndex::Mutable(m) => m.total_point_count(),
             NullIndex::Immutable(i) => i.total_point_count(),
+        }
+    }
+
+    fn values_counts(&self) -> OperationResult<Option<&ValuesCounts>> {
+        match self {
+            NullIndex::Mutable(m) => m.values_counts(),
+            NullIndex::Immutable(i) => i.values_counts(),
+        }
+    }
+
+    fn files(&self) -> Vec<std::path::PathBuf> {
+        match self {
+            NullIndex::Mutable(m) => NullIndexRead::files(m),
+            NullIndex::Immutable(i) => NullIndexRead::files(i),
         }
     }
 
