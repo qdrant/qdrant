@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use atomic_refcell::AtomicRefCell;
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use common::generic_consts::AccessPattern;
@@ -229,7 +229,6 @@ impl PayloadIndexRead for PlainPayloadIndex {
         &'q self,
         _parsed_formula: &'q ParsedFormula,
         _prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
-        _queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         Err(OperationError::service_error(
             "Formula scoring is not supported by PlainPayloadIndex",

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::condition_checker::{ConditionChecker as _, Rest, Select};
 use common::either_variant::EitherVariant;
@@ -165,7 +165,6 @@ where
         &'q self,
         parsed_formula: &'q ParsedFormula,
         prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
-        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         let ParsedFormula {
             payload_vars,
@@ -174,41 +173,43 @@ where
             formula,
         } = parsed_formula;
 
-        let payload_retrievers = self.retrievers_map(payload_vars.clone(), queried_points)?;
-
-        let payload_provider = PayloadProvider::new(self.payload.clone());
-        let total = self.available_point_count();
-        let condition_checkers = self
-            .convert_conditions(
-                conditions,
-                payload_provider,
-                total,
-                DeferredBehavior::VisibleOnly,
-                None,
-            )?
-            .into_iter()
-            .map(|(checker, _estimation)| {
-                // A checker reading a cold index would make a storage round trip
-                // per point: check all `queried_points` now, in a batch, and keep
-                // only the matches.
-                if !checker.reads_cold_index() {
-                    return Ok(checker);
-                }
-                let mut matches = queried_points.iter().copied().collect::<Vec<_>>();
-                let count = checker.check_batched(&mut matches, Select::Matches, Rest::Discard)?;
-                matches.truncate(count);
-                let matches = IdsConditionChecker(matches.into_iter().collect());
-                Ok(ConditionCheckerEnum::Ids(matches))
-            })
-            .collect::<OperationResult<_>>()?;
-
-        Ok(FormulaScorer::new(
+        FormulaScorer::new(
             formula.clone(),
             prefetches_scores,
-            payload_retrievers,
-            condition_checkers,
             defaults.clone(),
-        ))
+            |points| {
+                let payload_retrievers = self.retrievers_map(payload_vars.clone(), points)?;
+
+                let payload_provider = PayloadProvider::new(self.payload.clone());
+                let total = self.available_point_count();
+                let condition_checkers = self
+                    .convert_conditions(
+                        conditions,
+                        payload_provider,
+                        total,
+                        DeferredBehavior::VisibleOnly,
+                        None,
+                    )?
+                    .into_iter()
+                    .map(|(checker, _estimation)| {
+                        // A checker reading a cold index would make a storage round trip
+                        // per point: check all `points` now, in a batch, and keep only
+                        // the matches.
+                        if !checker.reads_cold_index() {
+                            return Ok(checker);
+                        }
+                        let mut matches = points.iter().copied().collect::<Vec<_>>();
+                        let count =
+                            checker.check_batched(&mut matches, Select::Matches, Rest::Discard)?;
+                        matches.truncate(count);
+                        let matches = IdsConditionChecker(matches.into_iter().collect());
+                        Ok(ConditionCheckerEnum::Ids(matches))
+                    })
+                    .collect::<OperationResult<_>>()?;
+
+                Ok((payload_retrievers, condition_checkers))
+            },
+        )
     }
 
     fn iter_filtered_points_first<'b>(
