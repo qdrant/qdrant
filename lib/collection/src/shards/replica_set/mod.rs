@@ -4,6 +4,7 @@ mod locally_disabled_peers;
 mod partial_snapshot_meta;
 mod read_errors;
 mod read_ops;
+mod recoveries;
 pub mod replica_set_state;
 mod shard_transfer;
 pub mod snapshots;
@@ -36,6 +37,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::task::AbortOnDropHandle;
 
 use self::partial_snapshot_meta::PartialSnapshotMeta;
+use self::recoveries::Recoveries;
 use super::CollectionId;
 use super::local_shard::clock_map::RecoveryPoint;
 use super::local_shard::{LocalShard, LocalShardOptimizations};
@@ -133,6 +135,8 @@ pub struct ShardReplicaSet {
     /// Local clock set, used to tag new operations on this shard.
     clock_set: Mutex<ClockSet>,
     pub partial_snapshot_meta: PartialSnapshotMeta,
+    /// Snapshot recoveries of the local replica, full and partial, for telemetry
+    pub recoveries: Recoveries,
     /// Serializes full snapshot recoveries of this shard.
     ///
     /// See [`ShardReplicaSet::take_snapshot_recovery_lock`].
@@ -238,6 +242,7 @@ impl ShardReplicaSet {
             write_ordering_lock: Mutex::new(()),
             clock_set: Default::default(),
             partial_snapshot_meta: PartialSnapshotMeta::default(),
+            recoveries: Recoveries::default(),
             snapshot_recovery_lock: Default::default(),
             cleanup_marks: Default::default(),
         })
@@ -372,6 +377,7 @@ impl ShardReplicaSet {
             write_ordering_lock: Mutex::new(()),
             clock_set: Default::default(),
             partial_snapshot_meta: PartialSnapshotMeta::default(),
+            recoveries: Recoveries::default(),
             snapshot_recovery_lock: Default::default(),
             cleanup_marks: Default::default(),
         };
@@ -1725,6 +1731,7 @@ common::impl_send_sync_checked!(ShardReplicaSet {
     write_ordering_lock,
     clock_set,
     partial_snapshot_meta,
+    recoveries,
     snapshot_recovery_lock,
     cleanup_marks,
 });

@@ -111,15 +111,15 @@ def test_partial_snapshot(
         # another optimization; wait so the partial snapshot is not mid-opt.
         wait_collection_green(write_peer, COLLECTION)
 
-    before = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']
+    before = get_telemetry_collections(read_peer)[0]['shards'][0]['recoveries']
     downloaded = recover_partial_snapshot_from(read_peer, write_peer)
     assert_consistency(read_peer, write_peer)
 
     # Every recovery is counted. One that downloaded a snapshot counts the bytes of its archive,
     # an empty one (the source had nothing new) counts none.
-    after = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']
-    assert after['recoveries_count'] == before['recoveries_count'] + 1
-    received = after['recoveries_received_bytes'] - before['recoveries_received_bytes']
+    after = get_telemetry_collections(read_peer)[0]['shards'][0]['recoveries']
+    assert after['count'] == before['count'] + 1
+    received = after['received_bytes'] - before['received_bytes']
     if downloaded:
         assert received > 0
     else:
@@ -175,12 +175,16 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     # peer's files, turning the expected empty (304) partial snapshot into a 200.
     wait_collection_green(read_peer, COLLECTION)
 
-    # Recovering from a collection snapshot is a full recovery of the shard: it's counted like a
-    # partial one. A collection snapshot has no archive of this shard alone, so no bytes are counted.
-    after_full = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']
-    assert after_full['recovery_timestamp'] > 0
-    assert after_full['recoveries_count'] == 1
-    assert after_full['recoveries_received_bytes'] == 0
+    # Collection snapshot doesn't affect partial snapshot recovery timestamp
+    recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
+    assert recovery_ts == 0
+
+    # But it's counted as a recovery. A collection snapshot has no archive of this shard alone, so
+    # no bytes are counted.
+    after_full = get_telemetry_collections(read_peer)[0]['shards'][0]['recoveries']
+    assert after_full['timestamp'] > 0
+    assert after_full['count'] == 1
+    assert after_full['received_bytes'] == 0
 
     # The read peer was recovered from a collection snapshot of the write peer, and applied no
     # updates of its own since: it shares the write peer's visible generations
@@ -200,11 +204,15 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered
 
-    # An empty partial snapshot is counted as a recovery that received nothing
-    empty = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']
-    assert empty['recovery_timestamp'] >= after_full['recovery_timestamp']
-    assert empty['recoveries_count'] == 2
-    assert empty['recoveries_received_bytes'] == after_full['recoveries_received_bytes']
+    # recovery ts should be updated despite empty partial snapshot
+    recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
+    assert recovery_ts > 0
+
+    # and it's counted as a recovery that received nothing
+    empty = get_telemetry_collections(read_peer)[0]['shards'][0]['recoveries']
+    assert empty['timestamp'] >= after_full['timestamp']
+    assert empty['count'] == 2
+    assert empty['received_bytes'] == 0
 
 def test_partial_snapshot_update_payload_index_schema(tmp_path: pathlib.Path):
     assert_project_root()

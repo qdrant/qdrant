@@ -12845,6 +12845,17 @@
                 "nullable": true
               }
             ]
+          },
+          "recoveries": {
+            "description": "Not included in gRPC",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecoveriesTelemetry"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -13825,8 +13836,6 @@
         "required": [
           "is_recovering",
           "ongoing_create_snapshot_requests",
-          "recoveries_count",
-          "recoveries_received_bytes",
           "recovery_timestamp"
         ],
         "properties": {
@@ -13839,19 +13848,35 @@
             "type": "boolean"
           },
           "recovery_timestamp": {
-            "description": "When the last snapshot recovery of this replica finished, full or partial, in seconds since the Unix epoch. 0 if there was none since the node started.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
+      },
+      "RecoveriesTelemetry": {
+        "description": "Snapshot recoveries of a replica since the node started, full and partial. The fields are updated together.",
+        "type": "object",
+        "required": [
+          "count",
+          "received_bytes",
+          "timestamp"
+        ],
+        "properties": {
+          "timestamp": {
+            "description": "When the last recovery finished, in seconds since the Unix epoch. 0 if there was none.",
             "type": "integer",
             "format": "uint64",
             "minimum": 0
           },
-          "recoveries_count": {
-            "description": "Snapshot recoveries of this replica since the node started, full or partial. Updated together with `recovery_timestamp`. Not included in gRPC.",
+          "count": {
+            "description": "How many recoveries there were. A partial snapshot recovery that found the replica up to date counts too, with 0 bytes.",
             "type": "integer",
             "format": "uint64",
             "minimum": 0
           },
-          "recoveries_received_bytes": {
-            "description": "Bytes of snapshot data the recoveries counted in `recoveries_count` received, in total. Not included in gRPC.",
+          "received_bytes": {
+            "description": "Bytes of snapshot data the recoveries received, in total",
             "type": "integer",
             "format": "uint64",
             "minimum": 0

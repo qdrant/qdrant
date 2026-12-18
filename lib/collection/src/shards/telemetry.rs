@@ -24,6 +24,9 @@ pub struct ReplicaSetTelemetry {
     pub replicate_states: HashMap<PeerId, ReplicaState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_snapshot: Option<PartialSnapshotTelemetry>,
+    /// Not included in gRPC
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recoveries: Option<RecoveriesTelemetry>,
 }
 
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize)]
@@ -98,18 +101,8 @@ pub struct PartialSnapshotTelemetry {
     pub ongoing_create_snapshot_requests: usize,
     #[anonymize(false)]
     pub is_recovering: bool,
-    /// When the last snapshot recovery of this replica finished, full or partial, in seconds
-    /// since the Unix epoch. 0 if there was none since the node started.
     #[anonymize(false)]
     pub recovery_timestamp: u64,
-    /// Snapshot recoveries of this replica since the node started, full or partial. Updated
-    /// together with `recovery_timestamp`. Not included in gRPC.
-    #[anonymize(false)]
-    pub recoveries_count: u64,
-    /// Bytes of snapshot data the recoveries counted in `recoveries_count` received, in total.
-    /// Not included in gRPC.
-    #[anonymize(false)]
-    pub recoveries_received_bytes: u64,
 }
 
 impl PartialSnapshotTelemetry {
@@ -118,8 +111,22 @@ impl PartialSnapshotTelemetry {
             ongoing_create_snapshot_requests: 0,
             is_recovering: false,
             recovery_timestamp: 0,
-            recoveries_count: 0,
-            recoveries_received_bytes: 0,
         }
     }
+}
+
+/// Snapshot recoveries of a replica since the node started, full and partial. The fields are
+/// updated together.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Serialize, JsonSchema, Anonymize)]
+pub struct RecoveriesTelemetry {
+    /// When the last recovery finished, in seconds since the Unix epoch. 0 if there was none.
+    #[anonymize(false)]
+    pub timestamp: u64,
+    /// How many recoveries there were. A partial snapshot recovery that found the replica up to
+    /// date counts too, with 0 bytes.
+    #[anonymize(false)]
+    pub count: u64,
+    /// Bytes of snapshot data the recoveries received, in total
+    #[anonymize(false)]
+    pub received_bytes: u64,
 }

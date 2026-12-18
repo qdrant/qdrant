@@ -450,8 +450,10 @@ impl ShardReplicaSet {
                 }
                 local.replace(Shard::Local(new_local));
 
-                self.partial_snapshot_meta
-                    .snapshot_recovered(received_bytes);
+                if recovery_type.is_partial() {
+                    self.partial_snapshot_meta.snapshot_recovered();
+                }
+                self.recoveries.recovered(received_bytes);
 
                 Ok(true)
             }
