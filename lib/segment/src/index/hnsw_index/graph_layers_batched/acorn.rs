@@ -213,41 +213,41 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                 )?;
                 budget.check()?;
 
-                let n = points_scorer.filters().check_batched(
-                    &mut unchecked_links,
-                    Select::Matches,
-                    if expand_deleted {
-                        Rest::Keep
-                    } else {
-                        Rest::Discard
-                    },
-                )?;
-                let (matches, non_matches) = unchecked_links.split_at(n);
                 let quotas = arena.alloc_slice_fill_with(bridge_count, |_| hop2_limit);
                 if expand_deleted {
-                    for link in non_matches {
-                        if hop1_visited_list.check_and_update_visited(link.id) {
-                            continue;
+                    // Only deletion bits matter here. Check them in link order:
+                    // partitioning with Rest::Keep can move a tail link ahead of
+                    // an earlier live neighbor and consume its quota.
+                    for link in &unchecked_links {
+                        if points_scorer.filters().check_vector(link.id) {
+                            let quota = &mut quotas[link.position as usize];
+                            if *quota > 0 && !hop1_visited_list.check_and_update_visited(link.id) {
+                                *quota -= 1;
+                                to_score.push(link.id);
+                            }
+                        } else if !hop1_visited_list.check_and_update_visited(link.id) {
+                            if !budget.visit_deleted() {
+                                break;
+                            }
+                            to_explore.push(link.id);
                         }
-                        if !budget.visit_deleted() {
-                            break;
-                        }
-                        to_explore.push(link.id);
                     }
                     budget.check()?;
-
-                    for link in matches {
-                        let quota = &mut quotas[link.position as usize];
-                        if *quota > 0 && !hop1_visited_list.check_and_update_visited(link.id) {
-                            *quota -= 1;
-                            to_score.push(link.id);
-                        }
-                    }
                 } else {
-                    admit_matches(matches, quotas, &mut hop2_visited_list, |id| {
-                        hop1_visited_list.check_and_update_visited(id);
-                        to_score.push(id);
-                    });
+                    let n = points_scorer.filters().check_batched(
+                        &mut unchecked_links,
+                        Select::Matches,
+                        Rest::Discard,
+                    )?;
+                    admit_matches(
+                        &unchecked_links[..n],
+                        quotas,
+                        &mut hop2_visited_list,
+                        |id| {
+                            hop1_visited_list.check_and_update_visited(id);
+                            to_score.push(id);
+                        },
+                    );
                 }
                 explored = end;
             }

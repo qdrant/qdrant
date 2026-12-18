@@ -344,7 +344,9 @@ mod tests {
     use crate::index::visited_pool::VisitedPool;
     use crate::segment::Segment;
     use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
-    use crate::types::{AcornSearchParams, Distance, QuantizationConfig, ScalarQuantizationConfig};
+    use crate::types::{
+        AcornSearchParams, Distance, PointIdType, QuantizationConfig, ScalarQuantizationConfig,
+    };
     use crate::vector_storage::VectorStorage;
     use crate::vector_storage::quantized::quantized_vectors::{
         QuantizedVectors, QuantizedVectorsStorageType,
@@ -385,6 +387,8 @@ mod tests {
     #[case::payload_tail(vec![1, 2, 3, 4, 5], vec![7], vec![], 1, &[5, 6])]
     #[case::second_bridge(vec![5, 6], vec![1, 2, 3, 4, 7], vec![7], 1, &[5, 6])]
     #[case::second_source(vec![5, 6], vec![1, 2, 3, 4, 7], vec![7], 2, &[])]
+    // After skipping deleted point 1, the first four live links must be 2, 3, 4, 7.
+    #[case::link_order(vec![5], vec![1, 2, 3, 4, 7, 8], vec![], 1, &[1, 5])]
     #[case::duplicate(vec![5, 6], vec![7], vec![7], 8, &[5, 6])]
     fn unfiltered_acorn_admits_live_neighbors_per_source(
         #[case] entry: Vec<PointOffsetType>,
@@ -397,7 +401,7 @@ mod tests {
         let _scope = ambient::test_guard();
         let dir = tempfile::tempdir().unwrap();
         let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
-        for point in 0..8_u64 {
+        for point in 0..9_u64 {
             let x = match point {
                 0 => 0.5,
                 5 => 0.8,
@@ -406,14 +410,20 @@ mod tests {
                 _ => 0.0,
             };
             segment
-                .upsert_point(point, point.into(), only_default_vector(&[x, 0.0]))
+                .upsert_point(
+                    point,
+                    PointIdType::from(point),
+                    only_default_vector(&[x, 0.0]),
+                )
                 .unwrap();
         }
         for &point in deleted {
-            segment.delete_point(8, u64::from(point).into()).unwrap();
+            segment
+                .delete_point(9, PointIdType::from(u64::from(point)))
+                .unwrap();
         }
 
-        let mut links = vec![vec![vec![]]; 8];
+        let mut links = vec![vec![vec![]]; 9];
         links[0][0] = entry;
         links[5][0] = first;
         links[6][0] = second;
@@ -433,7 +443,7 @@ mod tests {
             .borrow();
         let ids = segment.id_tracker.borrow();
         let scorer = FilteredScorer::new_for_test(
-            vec![1.0, 0.0].into(),
+            QueryVector::from(vec![1.0, 0.0]),
             &storage,
             ids.deleted_point_bitslice(),
         );
