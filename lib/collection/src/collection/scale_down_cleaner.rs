@@ -209,35 +209,52 @@ impl Collection {
         routed_by: RoutedBy,
     ) -> Option<StrayPointCheck> {
         let point_ids = inserted_point_ids(operation)?;
-        let point_ids: Vec<_> = match (shard_holder.hash_ring_router(shard_id)?, routed_by) {
-            // A resharding that ends before the write is applied can leave points outside the
-            // ring. It ends with its old or its new ring, so a point that both route to the shard
-            // stays in it.
-            (HashRingRouter::Resharding { old, new }, RoutedBy::ThisPeer | RoutedBy::OtherPeer) => {
-                point_ids
-                    .into_iter()
-                    .filter(|point_id| {
-                        old.get(point_id) != Some(&shard_id) || new.get(point_id) != Some(&shard_id)
-                    })
-                    .collect()
-            }
+        let (point_ids, counted): (Vec<_>, _) =
+            match (shard_holder.hash_ring_router(shard_id)?, routed_by) {
+                // A resharding that ends before the write is applied can leave points outside
+                // the ring. It ends with its old or its new ring, so a point that both route to
+                // the shard stays in it.
+                //
+                // Not counted for snapshots: during a resharding the shard holds such points
+                // anyway, whether a write runs or not. Its end cleans or marks the shard.
+                (
+                    HashRingRouter::Resharding { old, new },
+                    RoutedBy::ThisPeer | RoutedBy::OtherPeer,
+                ) => {
+                    let point_ids = point_ids
+                        .into_iter()
+                        .filter(|point_id| {
+                            old.get(point_id) != Some(&shard_id)
+                                || new.get(point_id) != Some(&shard_id)
+                        })
+                        .collect();
+                    (point_ids, CountForSnapshot::No)
+                }
 
-            // Routed with this ring, every point is in the shard
-            (HashRingRouter::Single(_), RoutedBy::ThisPeer) => return None,
+                // Routed with this ring, every point is in the shard
+                (HashRingRouter::Single(_), RoutedBy::ThisPeer) => return None,
 
-            // The ring only leaves single mode for a resharding, which routes every point of the
-            // shard to it still
-            (ring @ HashRingRouter::Single(_), RoutedBy::OtherPeer) => point_ids
-                .into_iter()
-                .filter(|point_id| !ring.is_in_shard(point_id, shard_id))
-                .collect(),
-        };
+                // The ring only leaves single mode for a resharding, which routes every point of
+                // the shard to it still
+                (ring @ HashRingRouter::Single(_), RoutedBy::OtherPeer) => {
+                    let point_ids = point_ids
+                        .into_iter()
+                        .filter(|point_id| !ring.is_in_shard(point_id, shard_id))
+                        .collect();
+                    (point_ids, CountForSnapshot::Yes)
+                }
+            };
         if point_ids.is_empty() {
             return None;
         }
 
         // Counted before the write, so a snapshot that archives its points sees it
-        let pending = shard_holder.get_shard(shard_id)?.stray_points.begin_write();
+        let pending = match counted {
+            CountForSnapshot::Yes => {
+                Some(shard_holder.get_shard(shard_id)?.stray_points.begin_write())
+            }
+            CountForSnapshot::No => None,
+        };
 
         Some(StrayPointCheck {
             trigger: self.marker_cleanup_trigger(),
@@ -266,6 +283,13 @@ impl Collection {
     }
 }
 
+/// Whether a snapshot must see a write's stray points, see [`Collection::stray_point_check`]
+#[derive(Clone, Copy, Debug)]
+enum CountForSnapshot {
+    Yes,
+    No,
+}
+
 /// Who routed a write to a shard
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RoutedBy {
@@ -284,7 +308,8 @@ pub(super) struct StrayPointCheck {
     trigger: MarkerCleanupTrigger,
     shard_id: ShardId,
     point_ids: Vec<PointIdType>,
-    pending: PendingStrayWrite,
+    /// `None` during a resharding, see [`Collection::stray_point_check`]
+    pending: Option<PendingStrayWrite>,
 }
 
 impl StrayPointCheck {
