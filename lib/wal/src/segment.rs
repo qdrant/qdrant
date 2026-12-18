@@ -427,6 +427,18 @@ impl Segment {
         self.truncated_end > 0
     }
 
+    pub(crate) fn has_pending_flush(&self) -> bool {
+        self.flush_offset < max(self.size(), self.truncated_end)
+    }
+
+    pub(crate) fn flush_offset(&self) -> usize {
+        self.flush_offset
+    }
+
+    pub(crate) fn mark_unflushed_from(&mut self, offset: usize) {
+        self.flush_offset = min(self.flush_offset, offset);
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_flush_range(&self) -> Option<(usize, usize)> {
         let end = max(self.size(), self.truncated_end);
