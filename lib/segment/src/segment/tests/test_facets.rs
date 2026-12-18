@@ -11,6 +11,7 @@
 //! | `sampling_veto_multi_valued_*`         | tag ×2 | seq <  1%  | full → filter iter    |
 //! | `sampling_filter_matching_nothing_*`   | tag    | unindexed  | sampling → no cands   |
 //! | `all_points_deleted_*`                 | tag    | any        | empty segment         |
+//! | `cold_sampling_broad_filter_*`         | tag    | colour≠red | sampling → batched    |
 //!
 //! Each test asserts the [`FacetPlan`] it actually executed, not just the
 //! counts: every plan returns identical counts, so a threshold change could
@@ -38,14 +39,17 @@ use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
     StorageSegmentEntry as _,
 };
+use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
+use crate::fixtures::segment_fixtures::build_immutable_segment;
 use crate::json_path::JsonPath;
 use crate::payload_json;
 use crate::segment::Segment;
+use crate::segment::read_only::ReadOnlySegment;
 use crate::segment::read_view::{FacetPlan, default_sample_target};
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{
-    Condition, Distance, FieldCondition, Filter, Match, PayloadFieldSchema, PayloadSchemaType,
-    PointIdType, Range, ValueVariants,
+    Condition, Distance, FieldCondition, Filter, Indexes, Match, MatchExcept, PayloadFieldSchema,
+    PayloadSchemaType, PointIdType, Range, ValueVariants,
 };
 
 const N_POINTS: usize = 2_000;
@@ -415,4 +419,56 @@ fn all_points_deleted_returns_empty() {
         let hits = run_facet(&segment, TAG_KEY, filter, FacetPlan::EmptySegment);
         assert!(hits.is_empty());
     }
+}
+
+/// Sampling budget for [`cold_sampling_broad_filter_walks_facet_index`]: the planner
+/// prices a check on a cold index higher, so the draws must stay a small share of the segment.
+const COLD_SAMPLE_TARGET: usize = 100;
+
+/// sampling → batched on a cold read-only segment, where the draws and the
+/// walk over the candidates' postings check the filter in batches.
+/// The filter leaves one of the two points of most values, so a count given to the wrong value shows.
+#[test]
+fn cold_sampling_broad_filter_walks_facet_index() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new()
+        .prefix("cold_facet_segment")
+        .tempdir()
+        .unwrap();
+    let n = 24_002;
+    let points = (0..n).map(|i| {
+        let payload =
+            serde_json::json!({TAG_KEY: format!("tag_{}", i % (n / 2)), COLOUR_KEY: COLOURS[i % 3]});
+        (PointIdType::from(i as u64 + 1), payload)
+    });
+    let cold = |kind| serde_json::from_value(serde_json::json!({"type": kind, "memory": "cold"}));
+    let schemas = [
+        (TAG_KEY, cold("keyword").unwrap()),
+        (COLOUR_KEY, cold("keyword").unwrap()),
+    ];
+    let segment = build_immutable_segment(dir.path(), Indexes::Plain {}, points, schemas);
+    let cold_fs = ColdFs::new(&segment.data_path());
+    let read_only = ReadOnlySegment::<ColdFile>::open(
+        &cold_fs.fs,
+        &segment.data_path(),
+        segment.uuid,
+        None,
+        None,
+    )
+    .unwrap();
+    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new(COLOUR_KEY),
+        Match::Except(MatchExcept::from(vec!["red".to_string()])),
+    )));
+    let request = facet_request(TAG_KEY, Some(filter.clone()));
+
+    let (hits, plan) = read_only
+        .with_view(|view| {
+            view.approximate_facet_planned(&request, COLD_SAMPLE_TARGET, &AtomicBool::new(false))
+        })
+        .unwrap();
+
+    assert_eq!(plan, FacetPlan::SamplingFacetIterBatched);
+    assert!(!hits.is_empty());
+    assert_counts_exact(&segment, TAG_KEY, Some(&filter), &hits);
 }

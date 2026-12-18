@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::condition_checker::ConditionChecker;
+use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select};
 use common::iterator_ext::IteratorExt;
 use common::types::{DeferredBehavior, PointOffsetType};
 use itertools::Itertools;
@@ -12,10 +12,11 @@ use crate::data_types::facets::{FacetParams, FacetValue, FacetValueRef};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::{CardinalityEstimation, FacetIndex};
-use crate::index::query_optimization::optimized_filter::OptimizedFilter;
+use crate::index::query_optimization::optimized_filter::{CHECK_BATCH_SIZE, OptimizedFilter};
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
+use crate::segment::read_view::stream_matches::StreamMatches;
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{Condition, FieldCondition, Filter, IntPayloadType, Match, ValueVariants};
 
@@ -99,6 +100,8 @@ pub(crate) enum FacetPlan {
     SamplingFilterIter,
     /// Sampling, broad filter: walk candidates' postings against a lazy probe.
     SamplingFacetIter,
+    /// Sampling, broad filter on a cold index: walk candidates' postings, checking in batches.
+    SamplingFacetIterBatched,
 }
 
 /// How the user filter is use to check individual points.
@@ -260,13 +263,11 @@ where
             return Ok((hits, FacetPlan::SamplingCounts));
         };
 
-        let probe = FilterProbe::Lazy {
-            context: self.payload_index.filter_context(filter)?,
-        };
+        let context = self.payload_index.filter_context(filter)?;
 
         // Phase 1: sample candidate values that match the filter.
         let candidates =
-            self.collect_candidate_values(sample_target, facet_index, Some(&probe), is_stopped)?;
+            self.collect_candidate_values(sample_target, facet_index, Some(&context), is_stopped)?;
         if candidates.is_empty() {
             return Ok((HashMap::new(), FacetPlan::SamplingNoCandidates));
         }
@@ -290,8 +291,14 @@ where
             let hits =
                 self.visit_filter_iter(facet_index, &new_filter, &new_cardinality, is_stopped)?;
             Ok((hits, FacetPlan::SamplingFilterIter))
+        } else if context.reads_cold_index() {
+            // Walk the candidates' postings and check the filter in batches.
+            let hits =
+                self.visit_candidates_batched(facet_index, &context, candidates, is_stopped)?;
+            Ok((hits, FacetPlan::SamplingFacetIterBatched))
         } else {
             // Walk each values' posting and check the probe.
+            let probe = FilterProbe::Lazy { context };
             let hits = self.visit_facet_iter(facet_index, &probe, Some(candidates), is_stopped)?;
             Ok((hits, FacetPlan::SamplingFacetIter))
         }
@@ -384,6 +391,53 @@ where
         Ok(hits)
     }
 
+    /// [`Self::visit_facet_iter`] of the `candidates` with a filter that reads a cold index:
+    /// the points are checked across postings in batches, so that the reads of a batch overlap.
+    fn visit_candidates_batched<F: FacetIndex>(
+        &self,
+        facet_index: &F,
+        filter: &OptimizedFilter<'_>,
+        candidates: HashSet<FacetValue>,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<HashMap<FacetValue, usize>> {
+        let max_id = self.deferred_internal_id().unwrap_or(PointOffsetType::MAX);
+        let mut values = Vec::with_capacity(candidates.len());
+        let mut counts = vec![0; candidates.len()];
+        let mut batch = Vec::with_capacity(CHECK_BATCH_SIZE);
+        let mut checks = 0;
+        let mut check_batch = |batch: &mut Vec<PostingPoint>| -> OperationResult<()> {
+            let matched = filter.check_batched(batch, Select::Matches, Rest::Discard)?;
+            for point in &batch[..matched] {
+                counts[point.value_index] += 1;
+            }
+            batch.clear();
+            Ok(())
+        };
+        facet_index.for_values_map(candidates.into_iter(), |value, iter| {
+            check_process_stopped(is_stopped)?;
+            for id in iter.dedup().take_while(|&point_id| point_id < max_id) {
+                batch.push(PostingPoint {
+                    value_index: values.len(),
+                    id,
+                });
+                // The points of a posting are sorted, so a batch of them reads few blocks of the filter's index.
+                // Batches grow with the checks made so far.
+                if batch.len() == CHECK_BATCH_SIZE.max(checks) {
+                    checks += batch.len();
+                    check_batch(&mut batch)?;
+                }
+            }
+            values.push(value);
+            Ok(())
+        })?;
+        check_batch(&mut batch)?;
+        Ok(values
+            .into_iter()
+            .zip(counts)
+            .filter(|&(_, count)| count > 0)
+            .collect())
+    }
+
     fn get_facet_counts(
         &self,
         facet_index: &impl FacetIndex,
@@ -423,49 +477,26 @@ where
         &self,
         sample_target: usize,
         facet_index: &F,
-        probe: Option<&FilterProbe<'_>>,
+        filter: Option<&OptimizedFilter<'_>>,
         is_stopped: &AtomicBool,
     ) -> OperationResult<HashSet<FacetValue>> {
-        let mut seen: HashSet<FacetValue> = HashSet::with_capacity(sample_target);
-
         // Build a stream of random internal point IDs to draw from.
-        let id_stream = self
+        let draws = self
             .id_tracker
             .point_mappings()
             .iter_random_visible()
-            .map(|(_external_id, internal_id)| internal_id)
-            .filter(move |&internal_id| probe.is_none_or(|probe| probe.check(internal_id)));
-
-        let mut seen_streak: usize = 0;
-        let is_finished = AtomicBool::new(false);
-        // A batched index reads all its input before calling back: chunks let `is_finished` stop it.
-        // A chunk of `sample_target` points overshoots the sample by at most one sample.
-        let mut id_stream = id_stream
-            .stop_if(is_stopped)
-            .stop_if(&is_finished)
-            .peekable();
-        while id_stream.peek().is_some() {
-            facet_index.for_points_values(
-                id_stream
-                    .by_ref()
-                    .take(MAX_NO_NEW_POINTS.min(sample_target)),
-                |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
-                    for v in vals_iter {
-                        if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
-                            is_finished.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        if seen.insert(v.to_owned()) {
-                            seen_streak = 0;
-                        } else {
-                            seen_streak += 1;
-                        }
-                    }
-                },
-            )?;
+            .map(|(_external_id, internal_id)| internal_id);
+        let Some(filter) = filter else {
+            return sample_values(draws, sample_target, facet_index, is_stopped);
+        };
+        if !filter.reads_cold_index() {
+            let draws = draws.filter(|&internal_id| filter.check_infallible(internal_id));
+            return sample_values(draws, sample_target, facet_index, is_stopped);
         }
-
-        Ok(seen)
+        let draws = draws.map(|internal_id| ((), internal_id));
+        StreamMatches::new(filter, draws.stop_if(is_stopped), None, None)
+            .map_ok(|((), internal_id)| internal_id)
+            .process_results(|draws| sample_values(draws, sample_target, facet_index, is_stopped))?
     }
 
     /// Resolve the facet index for `request`, erroring if the field is not a
@@ -511,5 +542,52 @@ where
         };
 
         Ok(values)
+    }
+}
+
+/// Distinct values of the points of `draws`, until `sample_target` of them are seen or [`MAX_NO_NEW_POINTS`] draws in a row bring no new one.
+fn sample_values(
+    draws: impl Iterator<Item = PointOffsetType>,
+    sample_target: usize,
+    facet_index: &impl FacetIndex,
+    is_stopped: &AtomicBool,
+) -> OperationResult<HashSet<FacetValue>> {
+    let mut seen: HashSet<FacetValue> = HashSet::with_capacity(sample_target);
+    let mut seen_streak: usize = 0;
+    let is_finished = AtomicBool::new(false);
+    // A batched index reads all its input before calling back: chunks let `is_finished` stop it.
+    // A chunk of `sample_target` points overshoots the sample by at most one sample.
+    let mut draws = draws.stop_if(is_stopped).stop_if(&is_finished).peekable();
+    while draws.peek().is_some() {
+        facet_index.for_points_values(
+            draws.by_ref().take(MAX_NO_NEW_POINTS.min(sample_target)),
+            |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
+                for v in vals_iter {
+                    if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
+                        is_finished.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    if seen.insert(v.to_owned()) {
+                        seen_streak = 0;
+                    } else {
+                        seen_streak += 1;
+                    }
+                }
+            },
+        )?;
+    }
+    Ok(seen)
+}
+
+/// A point of a posting, and the index of the posting's value in the visited values.
+#[derive(Clone, Copy, Debug)]
+struct PostingPoint {
+    value_index: usize,
+    id: PointOffsetType,
+}
+
+impl CheckItem for PostingPoint {
+    fn point_id(self) -> PointOffsetType {
+        self.id
     }
 }
