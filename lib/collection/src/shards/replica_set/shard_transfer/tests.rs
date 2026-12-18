@@ -218,10 +218,17 @@ async fn test_queue_proxy_waits_for_update_outside_locks() {
     .expect("reverting the queue proxy must not wait for an update to be applied");
 }
 
+/// How long a write during a waited request may take before we consider it blocked
+const WRITE_BLOCKED_AFTER: Duration = Duration::from_secs(1);
+
 /// A remote that records the wait level of each operation in every update batch it receives
 #[derive(Clone, Default)]
 struct RecordingRemote {
     batches: Arc<Mutex<Vec<Vec<Option<i32>>>>>,
+    /// On every waited request, write this many points to the replica set
+    write_on_wait: Option<(Arc<ShardReplicaSet>, usize)>,
+    /// For every waited request, whether the writes went through or were blocked
+    writes_done: Arc<Mutex<Vec<bool>>>,
 }
 
 #[tonic::async_trait]
@@ -238,8 +245,23 @@ impl PointsInternal for RecordingRemote {
                 Some(Update::Upsert(upsert)) => upsert.wait_override,
                 other => panic!("unexpected update: {other:?}"),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let waited = waits.contains(&Some(grpc::WaitUntil::Segment as i32));
         self.batches.lock().push(waits);
+
+        // Writes are blocked if the transfer holds `update_lock` while it waits on us
+        if waited && let Some((replica_set, count)) = &self.write_on_wait {
+            let writes = async {
+                for _ in 0..*count {
+                    upsert_point(replica_set, 1000).await;
+                }
+            };
+            let done = tokio::time::timeout(WRITE_BLOCKED_AFTER, writes)
+                .await
+                .is_ok();
+            self.writes_done.lock().push(done);
+        }
+
         Ok(Response::new(grpc::PointsOperationResponseInternal {
             result: Some(grpc::UpdateResultInternal {
                 operation_id: Some(0),
@@ -390,18 +412,7 @@ async fn test_queue_proxy_waits_on_last_operation_only() {
     upsert_point(&replica_set, 3).await;
 
     let remote = RecordingRemote::default();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let remote_address = listener.local_addr().unwrap();
-    let server = tonic::transport::Server::builder()
-        .add_service(PointsInternalServer::new(remote.clone()))
-        .serve_with_incoming(TcpIncoming::from(listener));
-    let _server = AbortOnDropHandle::new(tokio::spawn(server));
-
-    let remote_shard = remote_shard();
-    remote_shard.channel_service.id_to_address.write().insert(
-        TEST_REMOTE_PEER_ID,
-        format!("http://{remote_address}").parse().unwrap(),
-    );
+    let (remote_shard, _server) = serve_recording_remote(&remote).await;
 
     let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
     replica_set
@@ -416,6 +427,66 @@ async fn test_queue_proxy_waits_on_last_operation_only() {
 
     replica_set.revert_queue_proxy_local().await;
     replica_set.stop_gracefully().await;
+}
+
+/// A large tail of the WAL is sent without `update_lock`, at most `MAX_UNLOCKED_TAIL_ROUNDS`
+/// times, so writes go through meanwhile. The last tail is always sent under `update_lock`.
+#[tokio::test]
+async fn test_queue_proxy_sends_large_tail_unlocked() {
+    use crate::shards::queue_proxy_shard::{MAX_LOCKED_TAIL_OPS, MAX_UNLOCKED_TAIL_ROUNDS};
+
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let replica_set = Arc::new(new_shard_replica_set(&collection_dir).await);
+
+    // Start with, and write on every waited request, a tail too large to send under the lock
+    let tail_ops = MAX_LOCKED_TAIL_OPS + 1;
+    upsert_point(&replica_set, 0).await;
+    let from_version = replica_set.wal_version().await.unwrap();
+    for id in 1..tail_ops as u64 {
+        upsert_point(&replica_set, id).await;
+    }
+    let remote = RecordingRemote {
+        write_on_wait: Some((Arc::clone(&replica_set), tail_ops)),
+        ..RecordingRemote::default()
+    };
+    let (remote_shard, _server) = serve_recording_remote(&remote).await;
+
+    let progress = Arc::new(Mutex::new(TransferTaskProgress::new()));
+    replica_set
+        .queue_proxify_local(remote_shard, from_version, progress)
+        .await
+        .unwrap();
+    replica_set.queue_proxy_flush().await.unwrap();
+
+    // Writes go through during the unlocked rounds, and are blocked during the locked one
+    let mut expected_writes = vec![true; MAX_UNLOCKED_TAIL_ROUNDS];
+    expected_writes.push(false);
+    assert_eq!(*remote.writes_done.lock(), expected_writes);
+
+    replica_set.revert_queue_proxy_local().await;
+}
+
+/// Serve `remote` on a local port, and return a remote shard that sends to it
+async fn serve_recording_remote(
+    remote: &RecordingRemote,
+) -> (
+    RemoteShard,
+    AbortOnDropHandle<Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_address = listener.local_addr().unwrap();
+    let server = tonic::transport::Server::builder()
+        .add_service(PointsInternalServer::new(remote.clone()))
+        .serve_with_incoming(TcpIncoming::from(listener));
+    let server = AbortOnDropHandle::new(tokio::spawn(server));
+
+    let remote_shard = remote_shard();
+    remote_shard.channel_service.id_to_address.write().insert(
+        TEST_REMOTE_PEER_ID,
+        format!("http://{remote_address}").parse().unwrap(),
+    );
+
+    (remote_shard, server)
 }
 
 async fn local_wal(replica_set: &ShardReplicaSet) -> LockedWal {

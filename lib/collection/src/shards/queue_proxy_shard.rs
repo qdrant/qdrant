@@ -60,10 +60,10 @@ const BATCH_RETRIES: usize = MAX_RETRY_COUNT;
 /// Largest batch at the end of the WAL that is transferred while holding `update_lock`.
 /// A larger one is transferred without the lock first, so writes to the shard are only blocked
 /// for the few operations that arrive meanwhile.
-const MAX_LOCKED_TAIL_OPS: usize = 64;
+pub(crate) const MAX_LOCKED_TAIL_OPS: usize = 64;
 
 /// Maximum number of times the end of the WAL is transferred without `update_lock`.
-const MAX_UNLOCKED_TAIL_ROUNDS: usize = 4;
+pub(crate) const MAX_UNLOCKED_TAIL_ROUNDS: usize = 4;
 
 /// QueueProxyShard shard
 ///
