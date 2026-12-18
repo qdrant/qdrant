@@ -64,6 +64,15 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         }
     }
 
+    /// From memory: the deletion bitvec also marks the points that had no values at build.
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.storage.deleted.is_active(idx))
+    }
+
+    fn is_single_valued(&self) -> bool {
+        self.single_valued
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         if self.storage.deleted.is_active(idx) {
             self.storage.point_to_values.get_values_count(idx)

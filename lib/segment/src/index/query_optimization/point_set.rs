@@ -166,6 +166,40 @@ impl PointSet {
         result
     }
 
+    /// Points of `self` that are not in `other`. Keeps the representation of `self`: the
+    /// result is never larger, so a list stays a list and a bitset is reused in place.
+    pub fn difference(self, other: &PointSet) -> Self {
+        if other.is_empty_fast() {
+            return self;
+        }
+        match (self, other) {
+            (PointSet::Bits(mut own), PointSet::Bits(other)) => {
+                and_not_bits(&mut own, other);
+                PointSet::Bits(own)
+            }
+            (PointSet::Bits(mut own), PointSet::Sorted(other)) => {
+                for &point in other {
+                    if let Some(mut bit) = own.get_mut(point as usize) {
+                        *bit = false;
+                    }
+                }
+                PointSet::Bits(own)
+            }
+            (PointSet::Sorted(mut points), other) => {
+                points.retain(|&point| !other.contains(point));
+                PointSet::Sorted(points)
+            }
+        }
+    }
+
+    /// Whether the set is known to be empty without counting a bitset.
+    fn is_empty_fast(&self) -> bool {
+        match self {
+            PointSet::Bits(_) => false,
+            PointSet::Sorted(points) => points.is_empty(),
+        }
+    }
+
     /// Keep only the points that are also in `bits`.
     fn retain_in(self, bits: &BitVec) -> Self {
         match self {
@@ -372,6 +406,14 @@ fn and_bits(bits: &mut BitVec, other: &BitVec) {
     debug_assert_eq!(bits.len(), other.len());
     for (word, other) in bits.as_raw_mut_slice().iter_mut().zip(other.as_raw_slice()) {
         *word &= *other;
+    }
+}
+
+/// `bits &= !other`, word by word. Both are sized for the same segment.
+fn and_not_bits(bits: &mut BitVec, other: &BitVec) {
+    debug_assert_eq!(bits.len(), other.len());
+    for (word, other) in bits.as_raw_mut_slice().iter_mut().zip(other.as_raw_slice()) {
+        *word &= !*other;
     }
 }
 

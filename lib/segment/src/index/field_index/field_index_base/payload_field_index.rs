@@ -75,6 +75,32 @@ pub trait PayloadFieldIndexRead {
         _condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>>;
 
+    /// Whether every point holds at most one value in this index. `false` if unknown.
+    ///
+    /// Then a point holding a value a condition rejects holds no value it accepts, so the
+    /// points a condition rejects are read without checking them (see
+    /// [`materialize_plan`](crate::index::query_optimization::materialize_plan)).
+    fn is_single_valued(&self) -> bool {
+        false
+    }
+
+    /// Push every point of `0..total_points` that holds no value in this index into
+    /// `sink`, read from memory. Deleted points may be pushed too.
+    ///
+    /// Returns `false`, pushing nothing, if the index can't tell from memory: its
+    /// conditions are then never read as the points they reject.
+    #[must_use = "`false` means the index can't list the points without values"]
+    fn points_without_values_into(
+        &self,
+        _total_points: usize,
+        _sink: &mut impl PointSink,
+    ) -> OperationResult<bool>
+    where
+        Self: Sized,
+    {
+        Ok(false)
+    }
+
     /// Index-aware check for conditions that need parameters held by
     /// the index (today: full-text tokenizers).
     ///

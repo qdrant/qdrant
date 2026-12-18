@@ -152,6 +152,62 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyFieldIndex<S> {
         }
     }
 
+    fn is_single_valued(&self) -> bool {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::DatetimeIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::KeywordIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::FloatIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::GeoIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::BoolIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::FullTextIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::UuidIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::NullIndex(idx) => PayloadFieldIndexRead::is_single_valued(idx),
+            ReadOnlyFieldIndex::Nested(idx) => idx.is_single_valued(),
+        }
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(idx) => idx.points_without_values_into(total_points, sink),
+            ReadOnlyFieldIndex::DatetimeIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::IntMapIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::KeywordIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::FloatIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::GeoIndex(idx) => idx.points_without_values_into(total_points, sink),
+            ReadOnlyFieldIndex::BoolIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::FullTextIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::UuidIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::NullIndex(idx) => {
+                idx.points_without_values_into(total_points, sink)
+            }
+            ReadOnlyFieldIndex::Nested(idx) => idx.points_without_values_into(total_points, sink),
+        }
+    }
+
     fn special_check_condition(
         &self,
         condition: &FieldCondition,

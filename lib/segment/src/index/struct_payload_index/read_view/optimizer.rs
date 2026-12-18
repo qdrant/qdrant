@@ -1,12 +1,11 @@
 use std::cmp::Reverse;
-use std::sync::Arc;
 
 use common::types::DeferredBehavior;
 use itertools::Itertools;
 
 use super::StructPayloadIndexReadView;
 use super::materialization::{
-    ConvertedCondition, MaterializationHint, PostingMerge, merge_postings, reads_posting_list,
+    ConvertedCondition, MaterializationHint, PostingMerge, merge_postings,
 };
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
@@ -16,11 +15,12 @@ use crate::index::query_estimator::{
     combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
     invert_estimation,
 };
+use crate::index::query_optimization::materialized::Materialized;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
-use crate::index::query_optimization::point_set::{PointSet, PointSetBuilder, PointSetContext};
+use crate::index::query_optimization::point_set::PointSetContext;
 use crate::payload_storage::PayloadStorageRead;
-use crate::types::{Condition, FieldCondition, Filter, MinShould};
+use crate::types::{Condition, Filter, MinShould};
 use crate::vector_storage::VectorStorageRead;
 
 impl<'a, P, I, V, F> StructPayloadIndexReadView<'a, P, I, V, F>
@@ -46,10 +46,10 @@ where
     /// * `payload_provider` - provides the payload storage
     /// * `total` - total number of points in segment (used for cardinality estimation)
     /// * `materialization` - how many points the caller will check against the result,
-    ///   and which primary clauses produce them, if known. A field condition whose posting
-    ///   list is small relative to the number of checks is read up front instead of being
-    ///   checked through its index point by point; the posting lists of one clause are
-    ///   merged into a single [`PointSet`].
+    ///   and which primary clauses produce them, if known. A field condition whose
+    ///   accepted or rejected points are few relative to the number of checks is read up
+    ///   front instead of being checked through its index point by point; the sets of one
+    ///   clause are merged into a single [`Materialized`].
     ///
     /// # Result
     ///
@@ -131,8 +131,8 @@ where
         ))
     }
 
-    /// Convert each condition into a checker. Posting lists read up front (see
-    /// [`MaterializationHint`]) become one [`PointSet`] each, not merged.
+    /// Convert each condition into a checker. Conditions read up front (see
+    /// [`MaterializationHint`]) become one set each, not merged.
     pub fn convert_conditions<'b, S: PayloadStorageRead + 'b>(
         &'b self,
         conditions: &'b [Condition],
@@ -141,8 +141,6 @@ where
         deferred_behavior: DeferredBehavior,
         materialization: Option<MaterializationHint<'_>>,
     ) -> OperationResult<Vec<(ConditionCheckerEnum<'b>, CardinalityEstimation)>> {
-        let context =
-            materialization.map(|hint| hint.point_set_context(self.id_tracker.total_point_count()));
         Ok(self
             .convert_conditions_with_postings(
                 conditions,
@@ -155,22 +153,15 @@ where
             .map(|(converted, estimation)| {
                 let checker = match converted {
                     ConvertedCondition::Checker(checker) => checker,
-                    ConvertedCondition::Posting(posting) => {
-                        // A posting is only read when there is a hint, so a context too.
-                        let context = context.expect("posting read without a hint");
-                        ConditionCheckerEnum::Points(Arc::new(PointSet::union_sets(
-                            vec![posting],
-                            context,
-                        )))
-                    }
+                    ConvertedCondition::Materialized(set) => set.into_checker(),
                 };
                 (checker, estimation)
             })
             .collect())
     }
 
-    /// Convert each condition into a checker, or read its posting list up front when that
-    /// is cheaper than checking it point by point; the caller merges the posting lists.
+    /// Convert each condition into a checker, or read it up front when that is cheaper
+    /// than checking it point by point; the caller merges the sets.
     fn convert_conditions_with_postings<'b, S: PayloadStorageRead + 'b>(
         &'b self,
         conditions: &'b [Condition],
@@ -182,19 +173,13 @@ where
         conditions
             .iter()
             .map(|condition| match condition {
-                Condition::Filter(filter) => {
-                    let (optimized_filter, estimation) = self.optimize_filter(
-                        filter,
-                        payload_provider.clone(),
-                        total,
-                        deferred_behavior,
-                        materialization,
-                    )?;
-                    Ok((
-                        ConvertedCondition::Checker(ConditionCheckerEnum::Filter(optimized_filter)),
-                        estimation,
-                    ))
-                }
+                Condition::Filter(filter) => self.convert_nested_filter(
+                    filter,
+                    payload_provider.clone(),
+                    total,
+                    deferred_behavior,
+                    materialization,
+                ),
                 Condition::Field(_)
                 | Condition::IsEmpty(_)
                 | Condition::IsNull(_)
@@ -206,26 +191,64 @@ where
                 | Condition::ResolvedPoints(_) => {
                     let estimation =
                         self.condition_cardinality(condition, None, deferred_behavior)?;
-                    if let Some(hint) = materialization
-                        && let Condition::Field(field_condition) = condition
-                        && let Some(posting) = self.read_posting(
-                            field_condition,
-                            hint.is_primary(condition),
-                            &estimation,
-                            hint,
-                        )?
-                    {
-                        return Ok((ConvertedCondition::Posting(posting), estimation));
-                    }
-                    let condition_checker = self.condition_converter(
+                    let converted = self.convert_leaf(
                         condition,
+                        &estimation,
                         payload_provider.clone(),
                         deferred_behavior,
+                        materialization,
                     )?;
-                    Ok((ConvertedCondition::Checker(condition_checker), estimation))
+                    Ok((converted, estimation))
                 }
             })
             .collect()
+    }
+
+    fn convert_nested_filter<'b, S: PayloadStorageRead + 'b>(
+        &'b self,
+        filter: &'b Filter,
+        payload_provider: PayloadProvider<S>,
+        total: usize,
+        deferred_behavior: DeferredBehavior,
+        materialization: Option<MaterializationHint<'_>>,
+    ) -> OperationResult<(ConvertedCondition<'b>, CardinalityEstimation)> {
+        let (optimized_filter, estimation) = self.optimize_filter(
+            filter,
+            payload_provider,
+            total,
+            deferred_behavior,
+            materialization,
+        )?;
+        Ok((
+            ConvertedCondition::Checker(ConditionCheckerEnum::Filter(optimized_filter)),
+            estimation,
+        ))
+    }
+
+    /// Convert a condition other than a nested filter: read it up front if `materialization`
+    /// makes that cheaper than checking it point by point, else a checker.
+    fn convert_leaf<'b, S: PayloadStorageRead + 'b>(
+        &'b self,
+        condition: &'b Condition,
+        estimation: &CardinalityEstimation,
+        payload_provider: PayloadProvider<S>,
+        deferred_behavior: DeferredBehavior,
+        materialization: Option<MaterializationHint<'_>>,
+    ) -> OperationResult<ConvertedCondition<'b>> {
+        if let Some(hint) = materialization
+            && let Condition::Field(field_condition) = condition
+            && let Some(set) = self.materialize(
+                field_condition,
+                hint.is_primary(condition),
+                estimation,
+                hint,
+            )?
+        {
+            return Ok(ConvertedCondition::Materialized(set));
+        }
+        let condition_checker =
+            self.condition_converter(condition, payload_provider, deferred_behavior)?;
+        Ok(ConvertedCondition::Checker(condition_checker))
     }
 
     fn optimize_should<'b, S: PayloadStorageRead + 'b>(
@@ -301,13 +324,48 @@ where
         deferred_behavior: DeferredBehavior,
         materialization: Option<MaterializationHint<'_>>,
     ) -> OperationResult<(Vec<ConditionCheckerEnum<'b>>, CardinalityEstimation)> {
-        let mut converted = self.convert_conditions_with_postings(
-            conditions,
-            payload_provider,
-            total,
-            deferred_behavior,
-            materialization,
-        )?;
+        let mut converted = Vec::with_capacity(conditions.len());
+        let mut leaves = Vec::with_capacity(conditions.len());
+        for condition in conditions {
+            match condition {
+                Condition::Filter(filter) => converted.push(self.convert_nested_filter(
+                    filter,
+                    payload_provider.clone(),
+                    total,
+                    deferred_behavior,
+                    materialization,
+                )?),
+                Condition::Field(_)
+                | Condition::IsEmpty(_)
+                | Condition::IsNull(_)
+                | Condition::HasId(_)
+                | Condition::HasVector(_)
+                | Condition::Slice(_)
+                | Condition::Nested(_)
+                | Condition::CustomIdChecker(_)
+                | Condition::ResolvedPoints(_) => leaves.push((
+                    condition,
+                    self.condition_cardinality(condition, None, deferred_behavior)?,
+                )),
+            }
+        }
+        // Less probable conditions first: a set one of them reads leaves only its points
+        // to check against the following ones, which may then not be worth reading.
+        leaves.sort_by_key(|(_, estimation)| estimation.exp);
+        let mut hint = materialization;
+        for (condition, estimation) in leaves {
+            let leaf = self.convert_leaf(
+                condition,
+                &estimation,
+                payload_provider.clone(),
+                deferred_behavior,
+                hint,
+            )?;
+            if let ConvertedCondition::Materialized(Materialized::Include(set)) = &leaf {
+                hint = hint.map(|hint| hint.narrowed_to(set.len()));
+            }
+            converted.push((leaf, estimation));
+        }
         // Less probable conditions first
         converted.sort_by_key(|(_, estimation)| estimation.exp);
         let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
@@ -362,43 +420,5 @@ where
         materialization: Option<MaterializationHint<'_>>,
     ) -> Option<PointSetContext> {
         materialization.map(|hint| hint.point_set_context(self.id_tracker.total_point_count()))
-    }
-
-    /// Read the posting list of `condition`, if that is cheaper than checking the
-    /// expected points through the index one by one
-    /// (see [`ExpectedChecks::reads_posting`]).
-    ///
-    /// [`ExpectedChecks::reads_posting`]: crate::index::query_optimization::expected_checks::ExpectedChecks::reads_posting
-    fn read_posting(
-        &self,
-        condition: &FieldCondition,
-        is_primary: bool,
-        estimation: &CardinalityEstimation,
-        hint: MaterializationHint<'_>,
-    ) -> OperationResult<Option<PointSet>> {
-        let expected_checks = hint.expected_checks;
-        if !reads_posting_list(condition) {
-            return Ok(None);
-        }
-        let Some(indexes) = self.field_indexes.get(&condition.key) else {
-            return Ok(None);
-        };
-        for index in indexes {
-            // In RAM, checking a primary's own candidates costs less than reading its posting again
-            if is_primary && !index.is_cold() {
-                continue;
-            }
-            if !expected_checks.reads_posting(estimation.exp, index.is_cold()) {
-                continue;
-            }
-            let context = hint.point_set_context(self.id_tracker.total_point_count());
-            // Pushed straight into the set: an index that reads its postings in a callback
-            // doesn't collect them for an iterator first.
-            let mut builder = PointSetBuilder::for_posting(estimation.exp, context);
-            if index.filter_into(condition, &mut builder)? {
-                return Ok(Some(builder.build()));
-            }
-        }
-        Ok(None)
     }
 }
