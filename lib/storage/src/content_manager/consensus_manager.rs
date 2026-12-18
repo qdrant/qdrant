@@ -1523,6 +1523,8 @@ pub fn raft_error_other(e: impl std::error::Error) -> raft::Error {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
@@ -1530,20 +1532,23 @@ mod tests {
     use parking_lot::RwLock;
     use proptest::prelude::*;
     use raft::eraftpb::{
-        ConfChange, ConfChangeSingle, ConfChangeType, ConfChangeV2, Entry, EntryType,
+        ConfChange, ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType,
+        Snapshot, SnapshotMetadata,
     };
     use raft::storage::{MemStorage, Storage};
     use tempfile::Builder;
     use tokio::sync::broadcast;
 
-    use super::{ConsensusManager, ConsensusOperations};
+    use super::{ConsensusManager, ConsensusOperations, SnapshotData};
+    use crate::StorageError;
     use crate::content_manager::CollectionContainer;
     use crate::content_manager::consensus::consensus_wal::ConsensusOpWal;
     use crate::content_manager::consensus::entry_queue::EntryApplyProgressQueue;
     use crate::content_manager::consensus::operation_sender::OperationSender;
     use crate::content_manager::consensus::persistent::Persistent;
+    use crate::content_manager::consensus_state_machine::Action;
     use crate::quota::QuotaConfig;
-    use crate::types::PeerAddressById;
+    use crate::types::{PeerAddressById, PeerMetadataById};
 
     #[test]
     fn update_is_applied() {
@@ -1771,8 +1776,6 @@ mod tests {
 
     #[test]
     fn state_machine_service_error_notifies_and_reloads_for_replay() {
-        use std::sync::atomic::Ordering;
-
         let dir = Builder::new().prefix("raft_state_test").tempdir().unwrap();
         let operation = ConsensusOperations::UpdateClusterMetadata {
             key: "owner".into(),
@@ -1846,8 +1849,6 @@ mod tests {
 
     #[test]
     fn state_machine_peer_cleanup_failure_keeps_awaiter_for_replay() {
-        use crate::StorageError;
-
         let dir = Builder::new().prefix("raft_state_test").tempdir().unwrap();
         let entry = conf_change_v2(1, &[(ConfChangeType::RemoveNode, 1)]);
         let (manager, _) = setup_storages(vec![entry], dir.path());
@@ -1925,9 +1926,6 @@ mod tests {
 
     #[test]
     fn remove_peer_action_channel_failure_retry() {
-        use crate::content_manager::consensus_state_machine::Action;
-        use crate::content_manager::errors::StorageError;
-
         let dir = Builder::new().prefix("raft_state_test").tempdir().unwrap();
         let (manager, _) = setup_storages(vec![], dir.path());
         manager
@@ -2315,13 +2313,6 @@ mod tests {
     /// peer's bootstrap.
     #[test]
     fn apply_snapshot_notifies_pending_add_peer() {
-        use std::collections::HashMap;
-
-        use raft::eraftpb::{ConfState, Snapshot, SnapshotMetadata};
-
-        use super::{ConsensusOperations, SnapshotData};
-        use crate::types::{PeerAddressById, PeerMetadataById};
-
         let dir = Builder::new().prefix("raft_state_test").tempdir().unwrap();
         let persistent = Persistent::load_or_init(dir.path(), true, false, None).unwrap();
         let (sender, _) = mpsc::channel();
@@ -2394,13 +2385,6 @@ mod tests {
     /// falsely told the operation succeeded.
     #[test]
     fn apply_snapshot_does_not_notify_unrelated_add_peer() {
-        use std::collections::HashMap;
-
-        use raft::eraftpb::{ConfState, Snapshot, SnapshotMetadata};
-
-        use super::{ConsensusOperations, SnapshotData};
-        use crate::types::{PeerAddressById, PeerMetadataById};
-
         let dir = Builder::new().prefix("raft_state_test").tempdir().unwrap();
         let persistent = Persistent::load_or_init(dir.path(), true, false, None).unwrap();
         let (sender, _) = mpsc::channel();

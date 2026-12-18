@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use actix_web::Responder as _;
 use common::ambient::{self, AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
@@ -96,8 +97,6 @@ async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] 
     let original_sender = local.update_sender.swap(Arc::new(sender));
     let mut snapshot = Box::pin(async {
         if streaming {
-            use actix_web::Responder as _;
-
             let stream = collection
                 .stream_shard_snapshot(0, None, temp_dir.path())
                 .await?;

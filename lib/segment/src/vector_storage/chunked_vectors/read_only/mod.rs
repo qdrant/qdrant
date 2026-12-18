@@ -46,11 +46,16 @@ pub struct ReadOnlyChunkedVectors<T: bytemuck::Pod + Send, S: UniversalRead> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use common::ambient;
     use common::generic_consts::Random;
     use common::sorted_slice::SortedSlice;
     use common::types::PointOffsetType;
-    use common::universal_io::{MmapFile, MmapFs};
+    use common::universal_io::{
+        CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
+        MmapFile, MmapFs, UniversalReadFs,
+    };
     use tempfile::Builder;
 
     use super::super::chunks::chunk_name;
@@ -150,8 +155,6 @@ mod tests {
     /// new chunk.
     #[test]
     fn live_preload_unchanged_last_chunk_keeps_handle() {
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         const DIM: usize = 32; // 4096 vectors per test chunk
         let dir = Builder::new().prefix("chunked_boundary").tempdir().unwrap();
         let _scope = ambient::test_guard();
@@ -261,12 +264,6 @@ mod tests {
     /// reproduces (mmap readers are read-through and can't catch it).
     #[test]
     fn live_reload_over_disk_cache_sees_in_place_appends() {
-        use std::sync::Arc;
-
-        use common::universal_io::{
-            DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, UniversalReadFs,
-        };
-
         const DIM: usize = 32;
         let tmp = Builder::new().prefix("chunked_reload").tempdir().unwrap();
         let remote_root = tmp.path().join("remote");
@@ -337,13 +334,6 @@ mod tests {
         CachedDiskCacheFs,
         DiskCacheReader,
     ) {
-        use std::sync::Arc;
-
-        use common::universal_io::{
-            CachedFs, CachedReadFs, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
-            UniversalReadFs,
-        };
-
         let tmp = Builder::new().prefix("chunked_race").tempdir().unwrap();
         let remote_root = tmp.path().join("remote");
         let local_root = tmp.path().join("local");
@@ -402,8 +392,6 @@ mod tests {
     /// handles do not hold.
     #[test]
     fn live_reload_sizes_from_published_points_not_newer_status() {
-        use common::universal_io::CachedReadFs;
-
         const DIM: usize = 32;
         let _scope = ambient::test_guard();
         let (_tmp, _writer, mut cached_fs, mut reader) = status_newer_than_snapshot(DIM);
@@ -441,13 +429,6 @@ mod tests {
     /// `open` caps the status file at the chunk lengths too.
     #[test]
     fn open_caps_newer_status_at_chunk_capacity() {
-        use std::sync::Arc;
-
-        use common::universal_io::{
-            CachedFs, CachedReadFs, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
-            UniversalReadFs,
-        };
-
         const DIM: usize = 32;
         let tmp = Builder::new()
             .prefix("chunked_open_race")

@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::atomic::AtomicBool;
 
-use common::ambient;
 use common::flags::FeatureFlags;
+use common::tar_unpack::tar_unpack_file;
 use common::types::DeferredBehavior;
+use common::{ambient, tar_ext};
+use fs_err::File;
 use serde_json::json;
 use tempfile::Builder;
 
@@ -24,6 +26,7 @@ use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
     StorageSegmentEntry as _,
 };
+use crate::entry::snapshot_entry::SnapshotEntry as _;
 use crate::json_path::JsonPath;
 use crate::segment::Segment;
 use crate::segment_constructor::segment_builder::SegmentBuilder;
@@ -484,12 +487,6 @@ fn payload_index_files_are_immutable_after_build() {
 #[case::regular(crate::types::SnapshotFormat::Regular)]
 #[case::streamable(crate::types::SnapshotFormat::Streamable)]
 fn snapshot_roundtrip_recovers_block_index_sidecars(#[case] format: crate::types::SnapshotFormat) {
-    use common::tar_ext;
-    use common::tar_unpack::tar_unpack_file;
-    use fs_err::File;
-
-    use crate::entry::snapshot_entry::SnapshotEntry as _;
-
     fn block_index_sidecars(payload_index_dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         snapshot_dir(payload_index_dir)
             .into_iter()

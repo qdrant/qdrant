@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::hint::black_box;
 use std::path::Path;
 
@@ -7,21 +8,27 @@ use blobstore::Blob;
 use common::ambient;
 use common::ambient::hw::{self, HwMetric};
 use common::bitvec::BitVec;
+use common::condition_checker::ConditionChecker as _;
 use common::types::PointOffsetType;
 use ecow::EcoString;
 use indexmap::IndexSet;
 use rstest::rstest;
 use serde_json::Value;
 use tempfile::Builder;
+use uuid::Uuid;
 
 use super::MapIndex;
 use super::key::MapIndexKey;
+use super::prefix_index::PREFIX_INDEX_PATH;
 use super::read_ops::MapIndexRead;
 use crate::index::field_index::{
-    CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndex, PayloadFieldIndexRead,
-    ValueIndexer,
+    CardinalityEstimation, FieldIndex, FieldIndexBuilderTrait, PayloadFieldIndex,
+    PayloadFieldIndexRead, ValueIndexer,
 };
-use crate::types::{FieldCondition, IntPayloadType, Memory, PayloadKeyType, UuidIntType};
+use crate::json_path::JsonPath;
+use crate::types::{
+    AnyVariants, FieldCondition, IntPayloadType, Match, Memory, PayloadKeyType, UuidIntType,
+};
 
 /// Generous default size for the deleted-points bitslice used in tests.
 ///
@@ -653,11 +660,6 @@ const PREFIX_PROBES: &[&str] = &[
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_prefix_match(#[case] index_type: IndexType) {
-    use common::condition_checker::ConditionChecker as _;
-
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -737,11 +739,6 @@ const SUBSTRING_PROBES: &[&str] = &[
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_substring_match(#[case] index_type: IndexType) {
-    use common::condition_checker::ConditionChecker as _;
-
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new()
         .prefix("substring_index_dir")
         .tempdir()
@@ -803,11 +800,6 @@ fn test_str_substring_match(#[case] index_type: IndexType) {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_match_without_dictionary(#[case] index_type: IndexType) {
-    use common::condition_checker::ConditionChecker as _;
-
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("no_prefix_index").tempdir().unwrap();
     let data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -893,9 +885,6 @@ fn test_str_match_without_dictionary(#[case] index_type: IndexType) {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_prefix_match_after_deletion(#[case] index_type: IndexType) {
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let mut data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -928,9 +917,6 @@ fn test_str_prefix_match_after_deletion(#[case] index_type: IndexType) {
 #[test]
 fn test_str_prefix_payload_blocks() {
     let _scope = ambient::test_guard();
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     // 4 points per qdrant url (8 under "https://qdrant.tech" total, sharing
     // "https://" with 4 more), 4 under "tag*".
@@ -986,10 +972,6 @@ fn test_str_prefix_payload_blocks() {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_prefix_payload_blocks_utf8(#[case] index_type: IndexType) {
-    use crate::index::field_index::FieldIndex;
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let _scope = ambient::test_guard();
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let data: Vec<Vec<EcoString>> = ["az", "az", "aé", "aê", "bz", "bé", "bê", "céa", "céb"]
@@ -1034,10 +1016,6 @@ fn test_str_prefix_payload_blocks_utf8(#[case] index_type: IndexType) {
 #[case(false)]
 #[case(true)]
 fn test_prefix_index_file_tracking(#[case] with_prefix: bool) {
-    use std::ffi::OsStr;
-
-    use super::prefix_index::PREFIX_INDEX_PATH;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -1133,10 +1111,6 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_uuid_except_filter(#[case] index_type: IndexType) {
-    use uuid::Uuid;
-
-    use crate::types::{AnyVariants, Match};
-
     let _scope = ambient::test_guard();
     let uuids: Vec<UuidIntType> = (1..=4).map(|i| i * 1_000_000_007).collect();
     let data: Vec<Vec<UuidIntType>> = (0..200)
@@ -1205,10 +1179,6 @@ fn test_on_disk_count_per_value(#[case] memory: Memory) {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_except_filter_few_matches_at_high_offsets(#[case] index_type: IndexType) {
-    use uuid::Uuid;
-
-    use crate::types::{AnyVariants, Match};
-
     let _scope = ambient::test_guard();
     let uuids: Vec<UuidIntType> = (1..=3).map(|i| i * 1_000_000_007).collect();
     let num_points = 10_000;

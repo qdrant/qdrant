@@ -454,24 +454,33 @@ pub fn check_grouping_field(
 mod test {
     use std::sync::Arc;
 
-    use api::rest::{PointInsertOperations, PointStruct, PointsList, SearchRequestInternal};
+    use api::rest::{
+        PointInsertOperations, PointStruct, PointsList, SearchMatrixRequestInternal,
+        SearchRequestInternal,
+    };
     use common::ambient::{AmbientContext, AmbientFutureExt};
     use common::budget::ResourceBudget;
+    use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
     use segment::types::{
         Condition, FieldCondition, Filter, Match, PayloadFieldSchema, PayloadSchemaType,
-        SearchParams, StrictModeConfig, ValueVariants,
+        SearchParams, StrictModeConfig, ValueVariants, WithPayloadInterface, WithVector,
     };
+    use shard::scroll::ScrollRequestInternal;
     use tempfile::Builder;
 
     use super::StrictModeVerification;
+    use crate::collection::distance_matrix::CollectionSearchMatrixRequest;
     use crate::collection::{Collection, RequestShardTransfer};
     use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+    use crate::operations::payload_ops::{DeletePayload, SetPayload};
     use crate::operations::point_ops::{FilterSelector, PointsSelector};
     use crate::operations::shared_storage_config::SharedStorageConfig;
     use crate::operations::types::{
         CollectionError, CountRequestInternal, DiscoverRequestInternal, SearchRequest,
         SearchRequestBatch,
     };
+    use crate::operations::universal_query::collection_query::CollectionQueryGroupsRequest;
+    use crate::operations::vector_ops::DeleteVectors;
     use crate::optimizers_builder::OptimizersConfig;
     use crate::shards::channel_service::ChannelService;
     use crate::shards::collection_shard_distribution::CollectionShardDistribution;
@@ -502,13 +511,6 @@ mod test {
     }
 
     async fn test_query_limit_overflow(collection: &Collection) {
-        use api::rest::SearchMatrixRequestInternal;
-        use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
-        use segment::types::{WithPayloadInterface, WithVector};
-
-        use crate::collection::distance_matrix::CollectionSearchMatrixRequest;
-        use crate::operations::universal_query::collection_query::CollectionQueryGroupsRequest;
-
         let overflow_limit = 1usize << (usize::BITS - 2);
         let group_size = 4;
 
@@ -550,8 +552,6 @@ mod test {
     }
 
     async fn test_scroll_query_limit(collection: &Collection) {
-        use shard::scroll::ScrollRequestInternal;
-
         // Default limit (10) exceeds max_query_limit (4), so omitted limit should error
         let request_omitted_limit = ScrollRequestInternal {
             offset: None,
@@ -733,12 +733,6 @@ mod test {
 
     #[test]
     fn test_consumes_memory_flags() {
-        use api::rest::{PointInsertOperations, PointsList};
-
-        use crate::operations::payload_ops::{DeletePayload, SetPayload};
-        use crate::operations::point_ops::{FilterSelector, PointsSelector};
-        use crate::operations::vector_ops::DeleteVectors;
-
         // Insert-type ops consume memory.
         let insert = PointInsertOperations::PointsList(PointsList {
             points: vec![],

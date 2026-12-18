@@ -179,10 +179,13 @@ impl<T: SeqLockSafe> SeqLockWriter<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
+
+    use static_assertions::{assert_impl_all, assert_not_impl_any};
 
     use super::*;
 
@@ -284,11 +287,6 @@ mod tests {
 
     #[expect(dead_code)] // body is compile-time `assert_impl_all!` checks, function is never called
     fn assert_correct_send_sync() {
-        use std::rc::Rc;
-        use std::sync::Mutex;
-
-        use static_assertions::{assert_impl_all, assert_not_impl_any};
-
         // ==============
         // SeqLockWriter
         // ==============

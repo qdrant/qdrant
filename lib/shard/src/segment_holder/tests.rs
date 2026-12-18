@@ -1,19 +1,36 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::atomic::AtomicUsize;
 
-use common::ambient;
+use common::tar_unpack::tar_unpack_file;
+use common::{ambient, tar_ext};
 use rand::RngExt;
-use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal};
+use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
+use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal, only_default_vector};
+use segment::entry::SnapshotEntry as _;
+use segment::id_tracker::IdTrackerRead as _;
 use segment::json_path::JsonPath;
 use segment::payload_json;
+use segment::pending_changes::{
+    PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
+};
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
-use segment::types::{Distance, PayloadContainer};
+use segment::segment_constructor::{get_vector_storage_path, load_segment, normalize_segment_dir};
+use segment::types::{
+    Distance, Indexes, PayloadContainer, SnapshotFormat, VectorDataConfig, VectorStorageDatatype,
+    VectorStorageType,
+};
 use serde_json::Value;
 use tempfile::Builder;
 
 use super::*;
 use crate::fixtures::*;
+use crate::operations::point_ops::{PointStructPersisted, VectorStructPersisted};
+use crate::optimize::unwrap_proxy;
+use crate::proxy_segment::ProxySegment;
 use crate::segment_holder::locked::LockedSegmentHolder;
+use crate::segment_manifest::SegmentsManifest;
+use crate::update::upsert_points;
 
 #[test]
 fn test_add_and_swap() {
@@ -373,8 +390,6 @@ fn test_cow_operation() {
 /// fused write (`upsert_moved_point`), not one clone per part.
 #[test]
 fn test_cow_move_append_only_single_slot() {
-    use segment::id_tracker::IdTrackerRead as _;
-
     const PAYLOAD_KEY: &str = "test-value";
 
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
@@ -452,9 +467,6 @@ fn test_cow_move_append_only_single_slot() {
 /// the segment roles swapped instead of flipping flags under a live holder.
 #[test]
 fn test_cow_move_does_not_degrade_turbo_vectors() {
-    use segment::data_types::vectors::only_default_vector;
-    use segment::types::{Indexes, VectorDataConfig, VectorStorageDatatype, VectorStorageType};
-
     const DIM: usize = 128;
     const ROUNDTRIPS: u64 = 32;
 
@@ -563,8 +575,6 @@ fn test_cow_move_does_not_degrade_turbo_vectors() {
 /// fresh direct ingest of the same data.
 #[test]
 fn test_cow_move_overlay_preserves_untouched_turbo_vector() {
-    use segment::types::{Indexes, VectorDataConfig, VectorStorageDatatype, VectorStorageType};
-
     const DIM: usize = 128;
     const KEEP: &str = "keep";
     const REPLACE: &str = "replace";
@@ -680,8 +690,6 @@ fn test_cow_move_overlay_preserves_untouched_turbo_vector() {
 /// verbatim bytes (bit-identical read-back).
 #[test]
 fn test_cow_move_delete_name_preserves_survivor() {
-    use segment::types::{Indexes, VectorDataConfig, VectorStorageDatatype, VectorStorageType};
-
     const DIM: usize = 128;
     const KEEP: &str = "keep";
     const DROP: &str = "drop";
@@ -779,8 +787,6 @@ fn test_cow_move_delete_name_preserves_survivor() {
 /// an optimized segment.
 #[test]
 fn test_cow_move_allows_role_config_differences() {
-    use segment::types::{Indexes, VectorDataConfig, VectorStorageType};
-
     const DIM: usize = 128;
 
     let make_config = |storage_type: VectorStorageType| SegmentConfig {
@@ -1160,8 +1166,6 @@ fn test_points_deduplication_randomized() {
 /// Base test without deferred points
 #[test]
 fn test_find_points_to_update_and_delete() {
-    use std::collections::HashSet;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let vec4 = segment::data_types::vectors::only_default_vector(&[0.0, 0.0, 0.0, 0.0]);
@@ -1242,10 +1246,6 @@ fn test_find_points_to_update_and_delete() {
 /// version if it is strictly newer than all non-deferred versions.
 #[test]
 fn test_find_points_to_update_and_delete_with_deferred() {
-    use std::collections::HashSet;
-
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let vec4 = segment::data_types::vectors::only_default_vector(&[0.0, 0.0, 0.0, 0.0]);
@@ -1320,10 +1320,6 @@ fn test_find_points_to_update_and_delete_with_deferred() {
 /// Test that a deferred-only point (no non-deferred copy anywhere) is kept for update.
 #[test]
 fn test_find_points_to_update_and_delete_with_deferred_only() {
-    use std::collections::HashSet;
-
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     // Segment with deferred: points 1-5 at version 6
@@ -1357,10 +1353,6 @@ fn test_find_points_to_update_and_delete_with_deferred_only() {
 /// is kept for update alongside the latest non-deferred copy.
 #[test]
 fn test_find_points_to_update_and_delete_with_deferred_winning() {
-    use std::collections::HashSet;
-
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let vec4 = segment::data_types::vectors::only_default_vector(&[0.0, 0.0, 0.0, 0.0]);
@@ -1428,10 +1420,6 @@ fn test_find_points_to_update_and_delete_with_deferred_winning() {
 /// seg1's stale copy must be deleted.
 #[test]
 fn test_find_points_to_update_and_delete_with_deferred_three_segments() {
-    use std::collections::HashSet;
-
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let vec4 = segment::data_types::vectors::only_default_vector(&[0.0, 0.0, 0.0, 0.0]);
@@ -1489,8 +1477,6 @@ fn test_find_points_to_update_and_delete_with_deferred_three_segments() {
 /// - Multiple deferred copies are reduced to one
 #[test]
 fn test_points_deduplication_with_deferred() {
-    use crate::fixtures::empty_segment_with_deferred;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let vec4 = segment::data_types::vectors::only_default_vector(&[0.0; 4]);
@@ -1648,8 +1634,6 @@ fn test_points_deduplication_with_deferred() {
 /// - If the latest version is deferred-only, older non-deferred copies are preserved
 #[test]
 fn test_points_deduplication_with_deferred_randomized() {
-    use crate::fixtures::empty_segment_with_deferred;
-
     const POINT_COUNT: u64 = 200;
     const SEGMENT_COUNT: usize = 5;
 
@@ -1990,8 +1974,6 @@ fn test_double_proxies() {
 /// fully materialized). In that case, the source must NOT be deleted to avoid data loss.
 #[test]
 fn test_cow_skips_delete_when_destination_is_deferred() {
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let vec4 = segment::data_types::vectors::only_default_vector(&[0.0, 0.0, 0.0, 0.0]);
@@ -2047,8 +2029,6 @@ fn test_cow_skips_delete_when_destination_is_deferred() {
 /// capping the returned WAL acknowledge until it finally completes.
 #[test]
 fn test_post_flush_action_retry_keeps_ack_pin() {
-    use std::sync::atomic::AtomicUsize;
-
     const ACK_PIN: SeqNumberType = 5;
     const WATERLINE: SeqNumberType = 100;
 
@@ -2290,8 +2270,6 @@ fn test_cow_move_prefers_appendable_segment_below_size_cap() {
 /// segment, and the point stays visible through the retained source.
 #[test]
 fn test_cow_move_into_capped_deferred_staging_segment_keeps_point_visible() {
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
@@ -2359,8 +2337,6 @@ fn test_cow_move_into_capped_deferred_staging_segment_keeps_point_visible() {
 /// staging segment.
 #[test]
 fn test_cow_move_prefers_uncapped_segment_over_full_deferred_staging_segment() {
-    use crate::fixtures::build_segment_with_deferred_1;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
@@ -2537,8 +2513,6 @@ fn test_flush_up_to_keeps_cow_dependency_past_the_bound() {
 /// gets acknowledged in the WAL — advances past operations that only live in the proxy.
 #[test]
 fn test_proxy_segment_does_not_hold_back_wal_ack() {
-    use crate::proxy_segment::ProxySegment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let mut holder = SegmentHolder::default();
@@ -2581,9 +2555,6 @@ fn test_proxy_segment_does_not_hold_back_wal_ack() {
 /// after a restart replays the pending changes log.
 #[test]
 fn test_unwrap_proxy_propagates_pending_changes() {
-    use crate::optimize::unwrap_proxy;
-    use crate::proxy_segment::ProxySegment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let mut holder = SegmentHolder::default();
@@ -2630,12 +2601,6 @@ fn test_unwrap_proxy_propagates_pending_changes() {
 /// recoverable from the pending changes log on the next restart.
 #[test]
 fn test_unwrap_proxy_reports_failed_propagation() {
-    use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-    use segment::segment_constructor::get_vector_storage_path;
-
-    use crate::optimize::unwrap_proxy;
-    use crate::proxy_segment::ProxySegment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let wrapped_segment = LockedSegment::new(build_segment_1(dir.path()));
@@ -2691,8 +2656,6 @@ fn test_unwrap_proxy_reports_failed_propagation() {
 /// half of.
 #[test]
 fn test_flush_all_up_to_does_not_claim_unfinished_operation_through_proxy() {
-    use crate::proxy_segment::ProxySegment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let wrapped_segment = LockedSegment::new(build_segment_1(dir.path()));
@@ -2779,14 +2742,6 @@ fn delete_through_proxies(
 /// not listed either: a snapshot gets its changes from the wrapped segment, which it flushes first.
 #[test]
 fn test_snapshot_proxies_clean_up_pending_changes_logs() {
-    use common::tar_ext;
-    use common::tar_unpack::tar_unpack_file;
-    use segment::pending_changes::{
-        PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
-    };
-    use segment::segment_constructor::load_segment;
-    use segment::types::SnapshotFormat;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let segment = build_segment_1(dir.path());
     let segment_path = segment.segment_path.clone();
@@ -2874,8 +2829,6 @@ fn test_snapshot_proxies_clean_up_pending_changes_logs() {
 /// logs of the layers wrapping it.
 #[test]
 fn test_nested_proxies_pending_changes_logs() {
-    use segment::entry::SnapshotEntry as _;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let segment = build_segment_1(dir.path());
@@ -2952,13 +2905,6 @@ pub(crate) fn between_unproxy_phases_hook() {
 #[test]
 fn unproxy_phase_two_propagation_failure_keeps_change_recoverable() {
     let _scope = ambient::test_guard();
-    use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-    use segment::pending_changes::list_pending_changes_log_files;
-    use segment::segment_constructor::get_vector_storage_path;
-
-    use crate::optimize::unwrap_proxy;
-    use crate::proxy_segment::ProxySegment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let vector_config = VectorNameConfig::dense(DenseVectorConfig {
         size: 4,
@@ -3172,9 +3118,6 @@ fn test_appendable_segment_with_outgoing_moves_does_not_count() {
 /// Writes made while a snapshot runs, for the temp segment tests: insert point 100 and update
 /// point 1, which lives in the snapshotted segment. Runs once, for the single proxied segment.
 fn write_during_snapshot(segments: &SegmentHolder) -> OperationResult<()> {
-    use crate::operations::point_ops::{PointStructPersisted, VectorStructPersisted};
-    use crate::update::upsert_points;
-
     let inserted = PointStructPersisted {
         id: 100.into(),
         vector: VectorStructPersisted::Single(vec![0.0, 1.0, 0.0, 1.0]),
@@ -3262,8 +3205,6 @@ fn test_snapshot_absorbs_temp_segment(#[case] append_only_mutations: bool) {
 /// persisted (op 1) and acknowledged before the snapshot. So point 1 must survive on disk.
 #[test]
 fn test_absorb_into_source_segment_survives_crash_before_versions_flush() {
-    use segment::segment_constructor::load_segment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let mut holder = SegmentHolder::default();
@@ -3435,8 +3376,6 @@ fn test_absorbed_temp_segment_is_dropped_after_flush() {
 /// leave the manifest before its files are deleted after the next flush.
 #[test]
 fn test_absorbed_temp_segment_leaves_segment_manifest() {
-    use crate::segment_manifest::SegmentsManifest;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let manifest = Arc::new(
@@ -3474,8 +3413,6 @@ fn test_absorbed_temp_segment_leaves_segment_manifest() {
 /// removing it never waits for readers that still use it.
 #[test]
 fn test_empty_temp_segment_is_dropped_after_flush() {
-    use crate::segment_manifest::SegmentsManifest;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let manifest = Arc::new(
@@ -3534,11 +3471,6 @@ fn test_empty_temp_segment_is_dropped_after_flush() {
 /// absorb must remove the log once it flushed the segment.
 #[test]
 fn test_absorb_removes_pending_changes_log_of_target() {
-    use segment::pending_changes::{
-        PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
-    };
-    use segment::segment_constructor::{load_segment, normalize_segment_dir};
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let segment = build_segment_1(dir.path());
@@ -3620,10 +3552,6 @@ fn test_absorb_skips_target_with_unflushed_moves_out(
     #[case] depends_on_temp_segment: bool,
     #[case] absorbed: bool,
 ) {
-    use segment::data_types::vectors::only_default_vector;
-
-    use crate::fixtures::empty_segment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let mut holder = SegmentHolder::default();
@@ -3668,8 +3596,6 @@ fn test_snapshot_absorb_respects_indexing_threshold(
     #[case] extra_points: u64,
     #[case] expected_segments: usize,
 ) {
-    use segment::data_types::vectors::only_default_vector;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let mut segment = build_segment_1(dir.path());
@@ -3715,8 +3641,6 @@ fn test_snapshot_absorb_respects_deferred_threshold(
     #[case] deferred_internal_id: u32,
     #[case] expected_segments: usize,
 ) {
-    use segment::data_types::vectors::only_default_vector;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let mut segment = empty_segment_with_deferred(dir.path(), deferred_internal_id);

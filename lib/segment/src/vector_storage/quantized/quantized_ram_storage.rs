@@ -240,9 +240,11 @@ impl quantization::EncodedStorageBuilder for QuantizedRamStorageBuilder {
 #[cfg(test)]
 mod tests {
     use common::universal_io::{MmapFile, MmapFs};
+    use quantization::EncodedStorage;
 
     use super::*;
     use crate::common::operation_error::OperationError;
+    use crate::vector_storage::common::CHUNK_SIZE;
 
     #[test]
     fn rejects_zero_quantized_vector_size() {
@@ -276,8 +278,6 @@ mod tests {
 
     #[test]
     fn loads_complete_vectors() {
-        use quantization::EncodedStorage;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("quantized.bin");
         fs::write(&path, [1, 2, 3, 4]).unwrap();
@@ -295,10 +295,6 @@ mod tests {
     /// front to back, so its runs also arrive in order.
     #[test]
     fn runs_match_per_point_reads_across_chunk_boundary() {
-        use quantization::EncodedStorage;
-
-        use crate::vector_storage::common::CHUNK_SIZE;
-
         const VECTOR_SIZE: usize = 68;
         // Enough vectors to cross the first chunk boundary.
         let count = CHUNK_SIZE / VECTOR_SIZE + 100;

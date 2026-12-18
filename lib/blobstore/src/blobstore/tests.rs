@@ -4,10 +4,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use ahash::AHashMap;
 use common::ambient;
 use common::ambient::hw::HwMetric;
 use common::generic_consts::{Random, Sequential};
-use common::universal_io::{MmapFile, MmapFs};
+use common::universal_io::{
+    CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile,
+    MmapFs, Populate, ReadOnly, UniversalRead, UniversalReadFs,
+};
 use fs_err as fs;
 use fs_err::File;
 use itertools::Itertools;
@@ -595,8 +599,6 @@ fn test_behave_like_hashmap(
     #[values(1_048_576, 2_097_152, DEFAULT_PAGE_SIZE_BYTES)] page_size: usize,
     #[values(Compression::None, Compression::LZ4)] compression: Compression,
 ) {
-    use ahash::AHashMap;
-
     let operation_count = 10_000;
     let max_point_offset = 10_000u32;
 
@@ -1091,8 +1093,6 @@ fn test_different_block_sizes(
     #[case] block_size_bytes: usize,
     #[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode,
 ) {
-    use crate::fixtures::minimal_payload;
-
     let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
     // Small pages keep the number of values needed to fill three pages low
     const PAGE_SIZE_BYTES: usize = 1024 * 1024;
@@ -1507,12 +1507,6 @@ fn test_live_reload(#[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode) {
 /// [`ReadOnlyTracker::live_reload`]: crate::tracker::ReadOnlyTracker::live_reload
 #[test]
 fn test_live_reload_disk_cache() {
-    use std::sync::Arc;
-
-    use common::universal_io::{
-        DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile, UniversalReadFs,
-    };
-
     let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
     let remote_root = dir.path().join("remote");
     let local_root = dir.path().join("local");
@@ -1581,9 +1575,6 @@ fn test_live_reload_disk_cache() {
 /// and verifies that live_reload picks up the new pages too.
 #[test]
 fn test_live_reload_across_pages() {
-    use crate::config::DEFAULT_BLOCK_SIZE_BYTES;
-    use crate::fixtures::minimal_payload;
-
     let dir = Builder::new().prefix("test-storage").tempdir().unwrap();
     let path = dir.path().to_path_buf();
 
@@ -1910,9 +1901,6 @@ async fn test_preopen_schedules_files_for_open(
     #[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode,
 ) {
     let _scope = ambient::async_test_guard();
-    use common::universal_io::{
-        CachedFs, CachedReadFs, Populate, ReadOnly, UniversalRead, UniversalReadFs,
-    };
 
     // Build a storage, write one value, flush, then drop it.
     let (dir, mut storage) = empty_storage_mode(mode);
@@ -1962,8 +1950,6 @@ async fn test_preopen_schedules_files_for_open(
 /// opens its pages and tracker read-only.
 #[test]
 fn read_only_reader_over_write_enforced_backend() {
-    use common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFs};
-
     let _scope = ambient::test_guard();
 
     // Build a writable gridstore, write one value, flush, then drop it.

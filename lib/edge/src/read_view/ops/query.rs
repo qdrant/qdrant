@@ -568,12 +568,15 @@ fn filter_by_point_ids(points: &[Vec<ScoredPoint>]) -> Filter {
 #[cfg(test)]
 mod tests {
     use segment::data_types::vectors::{NamedQuery, VectorInternal};
-    use segment::types::{Condition, SearchParams, WithPayloadInterface};
+    use segment::types::{Condition, PointIdType, SearchParams, WithPayloadInterface, WithVector};
     use shard::query::query_enum::QueryEnum;
 
     use super::*;
     use crate::test_helpers::{VECTOR_NAME, point, point_with_group, test_config, upsert};
-    use crate::{EdgeShard, PrefetchBuilder, QueryRequest, QueryRequestBuilder};
+    use crate::{
+        EdgeConfig, EdgeOptimizersConfig, EdgeShard, PrefetchBuilder, QueryRequest,
+        QueryRequestBuilder, RetrieveRequest,
+    };
 
     fn nearest_query(value: f32) -> ScoringQuery {
         ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery::new(
@@ -888,10 +891,6 @@ mod tests {
     /// fusion and MMR.
     #[test]
     fn query_payloads_match_retrieve() {
-        use segment::types::{PointIdType, WithVector};
-
-        use crate::{EdgeConfig, EdgeOptimizersConfig, RetrieveRequest};
-
         let dir = tempfile::tempdir().unwrap();
         let config = EdgeConfig {
             optimizers: Some(EdgeOptimizersConfig {

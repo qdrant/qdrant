@@ -12,7 +12,8 @@ use common::generic_consts::Sequential;
 use common::universal_io::{
     CachedFs, CachedReadFs as _, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, ListedFile,
     MirrorMode, MmapFs, OpenExtra as _, OpenOptions, OwnedPipeline, Populate, ReadRange, UioResult,
-    UniversalIoError, UniversalKind, UniversalRead, UniversalReadFs, UniversalReadFsAsync,
+    UniversalIoError, UniversalKind, UniversalRead, UniversalReadAsync, UniversalReadFs,
+    UniversalReadFsAsync,
 };
 use futures::stream::{BoxStream, StreamExt};
 
@@ -503,8 +504,6 @@ struct TestSink(Vec<(u64, Vec<u8>)>);
 #[tokio::test]
 async fn blob_file_read_from_into_async_tail_and_empty() {
     let _scope = ambient::async_test_guard();
-    use common::universal_io::UniversalReadAsync;
-
     let source = CountingSource::new(DATA);
     let counters = source.counters.clone();
     let file = BlobFile::new(source, BridgeRuntime::global(), "obj");

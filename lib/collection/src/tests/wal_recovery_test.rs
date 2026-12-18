@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use ahash::AHashSet;
 use common::ambient::{self, AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
@@ -8,14 +9,16 @@ use common::types::DeferredBehavior;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorStructInternal};
 use segment::pending_changes::PersistedProxyChanges;
 use segment::types::{
-    Distance, MultiVectorConfig, PayloadFieldSchema, PayloadSchemaType, PointIdType, RawPayload,
-    WithPayload, WithVector,
+    Condition, Distance, Filter, MultiVectorConfig, PayloadFieldSchema, PayloadSchemaType,
+    PointIdType, RawPayload, WithPayload, WithVector,
 };
-use shard::operations::CollectionUpdateOperations;
 use shard::operations::point_ops::{
-    PointInsertOperationsInternal, PointOperations, PointStructPersisted, PointStructRawPersisted,
-    VectorPersisted, VectorStructPersisted,
+    ConditionalInsertOperationInternal, PointInsertOperationsInternal, PointOperations,
+    PointStructPersisted, PointStructRawPersisted, UpdateMode, VectorPersisted,
+    VectorStructPersisted,
 };
+use shard::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
+use shard::proxy_segment::UnsyncedProxySegment;
 use shard::segment_holder::FlushMode;
 use shard::wal::{SerdeWal, WalRawRecord};
 use sparse::common::sparse_vector::SparseVector;
@@ -1184,11 +1187,6 @@ async fn test_wal_replay_with_smaller_queue_size() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_filter_ops_resolved_to_ids_in_wal() {
     let _scope = ambient::async_test_guard();
-    use ahash::AHashSet;
-    use segment::types::{Condition, Filter};
-    use shard::operations::point_ops::{ConditionalInsertOperationInternal, UpdateMode};
-    use shard::operations::{ClockTag, OperationWithClockTag};
-
     let _ = env_logger::builder().is_test(true).try_init();
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
 
@@ -1369,10 +1367,6 @@ async fn test_filter_ops_resolved_to_ids_in_wal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_old_wal_filter_op_replays_with_apply_semantics() {
     let _scope = ambient::async_test_guard();
-    use ahash::AHashSet;
-    use segment::types::{Condition, Filter};
-    use shard::operations::OperationWithClockTag;
-
     let _ = env_logger::builder().is_test(true).try_init();
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
 
@@ -1779,8 +1773,6 @@ async fn test_malformed_multivector_raw_upsert_is_skipped_on_wal_replay() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_proxy_pending_changes_crash_recovery() {
     let _scope = ambient::async_test_guard();
-    use shard::proxy_segment::UnsyncedProxySegment;
-
     init_test_feature_flags();
 
     let _ = env_logger::builder().is_test(true).try_init();

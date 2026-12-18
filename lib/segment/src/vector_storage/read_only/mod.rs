@@ -173,7 +173,9 @@ impl<S: UniversalRead> RawScorerBuilder for VectorStorageReadEnum<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
 
     use common::ambient;
     use common::generic_consts::Random;
@@ -206,7 +208,14 @@ mod tests {
         self, open_appendable_memmap_multi_vector_storage_impl,
     };
     use crate::vector_storage::query::RecoQuery;
-    use crate::vector_storage::{RawScorerBuilder, VectorStorage, VectorStorageRead};
+    use crate::vector_storage::turbo::multi_turbo::open_appendable_turbo_multi_vector_storage;
+    use crate::vector_storage::turbo::{
+        TurboVectorStorageImpl, open_appendable_turbo_vector_storage,
+    };
+    use crate::vector_storage::{
+        DenseTQVectorStorage, MultiTQVectorStorageRead, RawScorerBuilder, VectorStorage,
+        VectorStorageRead, raw_turbo_multi_scorer_impl, raw_turbo_scorer_impl,
+    };
 
     const DIM: usize = 16;
 
@@ -707,15 +716,6 @@ mod tests {
 
     #[test]
     fn read_only_turbo_dense_round_trip() {
-        use std::borrow::Cow;
-        use std::sync::atomic::AtomicBool;
-
-        use crate::data_types::vectors::QueryVector;
-        use crate::vector_storage::turbo::{
-            TurboVectorStorageImpl, open_appendable_turbo_vector_storage,
-        };
-        use crate::vector_storage::{DenseTQVectorStorage, VectorStorage, raw_turbo_scorer_impl};
-
         /// Bulk-load `encoded` into a freshly-opened writable target and flush it,
         /// so the read-only reopen below must round-trip through disk.
         fn build_target(
@@ -876,10 +876,6 @@ mod tests {
 
     #[test]
     fn read_only_turbo_multi_round_trip() {
-        use crate::data_types::vectors::QueryVector;
-        use crate::vector_storage::turbo::multi_turbo::open_appendable_turbo_multi_vector_storage;
-        use crate::vector_storage::{MultiTQVectorStorageRead, raw_turbo_multi_scorer_impl};
-
         const COUNT: PointOffsetType = 128;
         let multivector_config = MultiVectorConfig::default();
         let dir = Builder::new().prefix("ro_turbo_multi").tempdir().unwrap();

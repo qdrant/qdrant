@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::slice::from_raw_parts;
 
 use common::universal_io::{MmapFile, MmapFs, UniversalFlush as _};
 use rstest::rstest;
@@ -421,8 +422,6 @@ fn test_layout_compatibility() {
     unsafe { compare_layout(&old_value, &new_value) };
 
     unsafe fn compare_layout<A, B>(a: &A, b: &B) {
-        use std::slice::from_raw_parts;
-
         let a_data =
             unsafe { from_raw_parts((a as *const A).cast::<u8>(), std::mem::size_of::<A>()) };
         let b_data =

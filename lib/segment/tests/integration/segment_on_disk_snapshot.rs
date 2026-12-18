@@ -24,9 +24,9 @@ use segment::segment_constructor::load_segment;
 use segment::segment_constructor::segment_builder::SegmentBuilder;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::types::{
-    Distance, HnswConfig, Indexes, PayloadFieldSchema, PayloadSchemaParams, PayloadStorageType,
-    QuantizationConfig, ScalarQuantizationConfig, ScalarType, SegmentConfig, SnapshotFormat,
-    VectorDataConfig, VectorStorageType,
+    Distance, HnswConfig, HnswGlobalConfig, Indexes, PayloadFieldSchema, PayloadSchemaParams,
+    PayloadStorageType, QuantizationConfig, ScalarQuantizationConfig, ScalarType, SegmentConfig,
+    SnapshotFormat, VectorDataConfig, VectorStorageType,
 };
 use segment::vector_storage::VectorStorageRead;
 use tempfile::Builder;
@@ -40,8 +40,6 @@ fn test_on_disk_segment_snapshot(
     #[case] format: SnapshotFormat,
     #[values(false, true)] inline_storage: bool,
 ) {
-    use segment::types::HnswGlobalConfig;
-
     let _ = env_logger::builder().is_test(true).try_init();
 
     let data = r#"

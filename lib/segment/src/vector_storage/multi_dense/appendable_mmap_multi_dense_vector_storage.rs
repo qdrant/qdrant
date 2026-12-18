@@ -703,6 +703,7 @@ mod tests {
 
     use super::*;
     use crate::data_types::vectors::MultiDenseVectorInternal;
+    use crate::vector_storage::common::CHUNK_SIZE;
 
     const RAND_SEED: u64 = 42;
 
@@ -846,8 +847,6 @@ mod tests {
     /// new reader still recovers the point as a single-chunk borrow.
     #[test]
     fn reads_legacy_layout_with_chunk_tail_padding() {
-        use crate::vector_storage::common::CHUNK_SIZE;
-
         const DIM: usize = 128;
         let dir = Builder::new().prefix("legacy_pad").tempdir().unwrap();
         let _scope = ambient::test_guard();

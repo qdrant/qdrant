@@ -618,7 +618,7 @@ impl<W: Weight, S: UniversalRead + Debug + 'static> InvertedIndexCompressedMmap<
 #[cfg(test)]
 mod tests {
     use common::ambient;
-    use common::universal_io::MmapFile;
+    use common::universal_io::{CachedFs, CachedReadFs, MmapFile};
     use tempfile::Builder;
 
     use super::*;
@@ -770,8 +770,6 @@ mod tests {
     #[tokio::test]
     async fn preopen_then_open_ro_through_cached_fs() {
         let _scope = ambient::async_test_guard();
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         let mut builder = InvertedIndexBuilder::new();
         builder.add(1, [(1, 10.0), (2, 10.0), (3, 10.0)].into());
         builder.add(2, [(1, 20.0), (3, 20.0)].into());

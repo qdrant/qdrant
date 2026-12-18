@@ -6,18 +6,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use blobstore::Blob;
 use common::ambient;
 use common::bitvec::{BitSlice, BitVec};
+use common::stored_bitmask::save_bitmask;
 use common::types::PointOffsetType;
+use common::universal_io::{
+    CachedFs, CachedReadFs as _, MmapFile, MmapFs, ReadOnly, UniversalReadFs as _,
+};
 use io_bridge_object_store::{AsyncRead, BlobFile, BlobFs, BridgeRuntime};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
+use roaring::RoaringBitmap;
 use rstest::rstest;
 use serde_json::Value;
 use tempfile::{Builder, TempDir};
 
+use super::on_disk_numeric_index::OnDiskNumericIndex;
 use super::*;
 use crate::common::operation_error::OperationResult;
+use crate::index::field_index::deleted_mask::{DELETED_MASK_FILE, deleted_mask_path};
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
@@ -27,7 +34,9 @@ use crate::index::query_optimization::rescore_formula::parsed_formula::{
     ParsedExpression, VariableId,
 };
 use crate::json_path::JsonPath;
-use crate::types::{FieldCondition, FloatPayloadType, Memory, Range, RangeInterface};
+use crate::types::{
+    FieldCondition, FloatPayloadType, IntPayloadType, Memory, Range, RangeInterface,
+};
 
 /// Generous default size for the deleted-points bitslice used in tests.
 ///
@@ -751,12 +760,6 @@ fn test_numeric_index_reload_short_deleted_bitslice(#[case] index_type: IndexTyp
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_numeric_index_open_compact_deleted_mask(#[case] index_type: IndexType) {
-    use common::stored_bitmask::save_bitmask;
-    use common::universal_io::MmapFs;
-    use roaring::RoaringBitmap;
-
-    use crate::index::field_index::deleted_mask::{DELETED_MASK_FILE, deleted_mask_path};
-
     let (temp_dir, mut index_builder) = get_index_builder(index_type);
 
     // Same setup as `test_numeric_index_reload_short_deleted_bitslice`:
@@ -845,8 +848,6 @@ fn test_empty_cardinality(#[case] index_type: IndexType) {
 /// `lib/segment/src/segment/tests/test_immutable_payload_index_files.rs`.
 #[test]
 fn test_remove_reopen() {
-    use crate::index::field_index::PayloadFieldIndexRead;
-
     let _scope = ambient::test_guard();
     let (temp_dir, mut builder) = get_index_builder(IndexType::Mmap);
     let values = [10.0_f64, 20.0, 30.0, 40.0];
@@ -896,8 +897,6 @@ fn test_remove_reopen() {
 /// `f64`-comparison semantics for every fractional bound.
 #[test]
 fn test_integer_index_fractional_range_bounds() {
-    use crate::types::IntPayloadType;
-
     let temp_dir = Builder::new()
         .prefix("test_integer_index_fractional_range_bounds")
         .tempdir()
@@ -1062,10 +1061,6 @@ fn test_block_index_fallback_equivalence() {
 #[test]
 fn test_block_index_preopen() {
     let _scope = ambient::test_guard();
-    use common::universal_io::{CachedFs, CachedReadFs as _, MmapFile, ReadOnly};
-
-    use crate::index::field_index::numeric_index::on_disk_numeric_index::OnDiskNumericIndex;
-
     type Storage = ReadOnly<MmapFile>;
     type RoFs = <Storage as common::universal_io::UniversalRead>::Fs;
 
@@ -1077,7 +1072,6 @@ fn test_block_index_preopen() {
     let deleted = empty_deleted();
 
     // Same order as the segment open path: snapshot, then preopen, then open.
-    use common::universal_io::UniversalReadFs as _;
     let fs = RoFs::from_context(Default::default()).unwrap();
     let mut cached_fs = CachedFs::new(fs.clone(), temp_dir.path()).unwrap();
     cached_fs.cache_file_info().unwrap();

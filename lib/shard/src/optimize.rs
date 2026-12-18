@@ -941,14 +941,23 @@ pub fn execute_optimization<F: ?Sized + OptimizationStrategy>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use common::ambient;
+    use common::storage_version::VERSION_FILE;
     use common::types::DeferredBehavior;
-    use segment::entry::NonAppendableSegmentEntry as _;
+    use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
+    use segment::data_types::vectors::only_default_vector;
+    use segment::entry::{NonAppendableSegmentEntry as _, SegmentEntry as _};
+    use segment::pending_changes::{PersistedProxyChanges, recover_pending_changes};
+    use segment::segment_constructor::{load_segment, normalize_segment_dir};
+    use segment::types::{Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType};
     use tempfile::Builder;
 
     use super::*;
-    use crate::fixtures::build_segment_1;
+    use crate::fixtures::{build_segment_1, empty_segment};
     use crate::proxy_segment::ProxySegment;
-    use crate::segment_holder::SegmentHolder;
+    use crate::segment_holder::{FlushMode, SegmentHolder};
 
     /// A cancelled optimization puts the wrapped segments back into the holder, so the deletions
     /// recorded on the proxy while the optimization ran must reach the wrapped segment first.
@@ -1003,8 +1012,6 @@ mod tests {
     /// requiring a restart.
     #[test]
     fn unwrap_proxy_removes_pending_changes_log_after_flush() {
-        use crate::segment_holder::FlushMode;
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
         let wrapped = LockedSegment::new(build_segment_1(dir.path()));
@@ -1057,9 +1064,6 @@ mod tests {
     /// See: <https://github.com/qdrant/qdrant/pull/10507>
     #[test]
     fn finish_optimization_propagates_index_vector_name_and_delete() {
-        use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-        use segment::types::{Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType};
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
         let wrapped = LockedSegment::new(build_segment_1(dir.path()));
@@ -1139,8 +1143,6 @@ mod tests {
     /// created on the proxy during the build must not reach it; a point delete still does.
     #[test]
     fn finish_optimization_skips_index_changes_under_a_payload_schema() {
-        use segment::types::{PayloadFieldSchema, PayloadKeyType, PayloadSchemaType};
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let wrapped = LockedSegment::new(build_segment_1(dir.path()));
         let mut holder = SegmentHolder::default();
@@ -1194,12 +1196,6 @@ mod tests {
     #[case::absorbed(10)]
     #[case::over_limit(1)]
     fn finish_optimization_absorbs_temp_segment(#[case] absorb_max_points: usize) {
-        use common::ambient;
-        use segment::data_types::vectors::only_default_vector;
-        use segment::entry::SegmentEntry as _;
-
-        use crate::fixtures::empty_segment;
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let _scope = ambient::test_guard();
 
@@ -1277,12 +1273,6 @@ mod tests {
         #[case] tmp_point_count: u64,
         #[case] absorb_max_points: usize,
     ) {
-        use common::ambient;
-        use segment::data_types::vectors::only_default_vector;
-        use segment::entry::SegmentEntry as _;
-
-        use crate::fixtures::empty_segment;
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let _scope = ambient::test_guard();
 
@@ -1366,9 +1356,6 @@ mod tests {
     /// applied there rather than be applied for the first time and silently gated out.
     #[test]
     fn finish_optimization_propagates_only_changes_since_first_pass() {
-        use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-        use segment::types::{Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType};
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
         let wrapped = LockedSegment::new(build_segment_1(dir.path()));
@@ -1481,14 +1468,6 @@ mod tests {
     /// has the rest.
     #[test]
     fn finish_optimization_post_swap_failure_keeps_acknowledged_changes_recoverable() {
-        use std::sync::Arc;
-
-        use common::storage_version::VERSION_FILE;
-        use segment::pending_changes::{PersistedProxyChanges, recover_pending_changes};
-        use segment::segment_constructor::{load_segment, normalize_segment_dir};
-
-        use crate::segment_holder::FlushMode;
-
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
         let wrapped_segment = build_segment_1(dir.path());

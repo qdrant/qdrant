@@ -19,6 +19,7 @@ mod sparse_vectors_validation_tests;
 mod wal_recovery_test;
 
 use std::assert_matches;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -35,6 +36,7 @@ use segment::index::hnsw_index::get_num_indexing_threads;
 use segment::types::{Distance, PointIdType};
 use shard::operations::optimization::OptimizerThresholds;
 use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::segment_manifest::SegmentsManifest;
 use tempfile::Builder;
 use tokio::time::{Instant, sleep};
 
@@ -174,8 +176,6 @@ async fn test_optimization_process() {
 /// correct here.
 #[tokio::test]
 async fn optimization_keeps_manifest_consistent_with_live_segments() {
-    use shard::segment_manifest::SegmentsManifest;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
 
@@ -446,10 +446,6 @@ async fn test_new_segment_when_all_over_capacity() {
 /// backstop never runs), so the holder's in-place registration is the only thing keeping it correct.
 #[tokio::test]
 async fn ensure_appendable_segment_registers_in_manifest() {
-    use std::collections::HashSet;
-
-    use shard::segment_manifest::SegmentsManifest;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let dim = 256;
     let collection_params = CollectionParams {

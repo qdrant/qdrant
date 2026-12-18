@@ -1214,7 +1214,6 @@ mod tests {
         similarity: f32,
         rng: &mut rand::prelude::StdRng,
     ) -> (Vec<f32>, Vec<f32>) {
-        use rand::RngExt;
         let a: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
         let noise: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
         let b: Vec<f32> = a
@@ -1409,9 +1408,6 @@ mod tests {
     /// Quantizing the same vector twice must produce identical output.
     #[test]
     fn quantize_deterministic() {
-        use rand::prelude::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         let mut rng = StdRng::seed_from_u64(123);
 
         for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
@@ -1461,9 +1457,6 @@ mod tests {
     /// into power-of-2 chunks internally).
     #[test]
     fn quantize_non_power_of_two_dims() {
-        use rand::prelude::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         let mut rng = StdRng::seed_from_u64(42);
         // Focus on small and odd dims where the Hadamard decomposition
         // into power-of-2 chunks is most likely to trip. The larger
@@ -1500,9 +1493,6 @@ mod tests {
     /// values — across a variety of dims and bit widths.
     #[test]
     fn pack_unpack_vector_roundtrip() {
-        use rand::prelude::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         let mut rng = StdRng::seed_from_u64(321);
 
         for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {

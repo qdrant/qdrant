@@ -82,7 +82,9 @@ mod tests {
     use std::assert_matches;
 
     use ordered_float::NotNan;
-    use segment::data_types::index::{StemmingAlgorithm, StopwordsInterface};
+    use segment::data_types::index::{
+        DisabledStemmerParams, NoStemmer, StemmingAlgorithm, StopwordsInterface,
+    };
 
     use super::*;
 
@@ -123,8 +125,6 @@ mod tests {
 
     #[test]
     fn disabled_stemmer_keeps_inflections_distinct() {
-        use segment::data_types::index::{DisabledStemmerParams, NoStemmer};
-
         let stemmed = EdgeBm25::new(EdgeBm25Config::default()).unwrap();
         // English default stems "running" -> "run", colliding with "run".
         let stemmed_vec = stemmed.embed_document("running run");

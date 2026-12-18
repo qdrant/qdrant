@@ -57,6 +57,7 @@ impl JwtParser {
 mod tests {
     use std::assert_matches;
 
+    use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
     use storage::rbac::{
         Access, CollectionAccess, CollectionAccessList, CollectionAccessMode, GlobalAccessMode,
@@ -65,8 +66,6 @@ mod tests {
     use super::*;
 
     pub fn create_token(claims: &Claims) -> String {
-        use jsonwebtoken::{EncodingKey, Header, encode};
-
         let key = EncodingKey::from_secret("secret".as_ref()).unwrap();
         let header = Header::new(JwtParser::ALGORITHM);
         encode(&header, claims, &key).unwrap()
