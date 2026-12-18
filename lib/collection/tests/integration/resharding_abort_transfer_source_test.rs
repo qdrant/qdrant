@@ -476,11 +476,11 @@ async fn test_abort_resharding_down_shard_snapshot_marks_during_stray_point_chec
     collection.enable_marker_cleanup();
     wait_for_total(&collection, POINTS, QUICK).await;
 
-    let check = collection.hold_stray_point_check(RECEIVER).await.unwrap();
+    let write = collection.hold_pending_stray_write(RECEIVER).await.unwrap();
     assert!(shard_snapshot_has_marker(&dir, &collection, RECEIVER).await);
 
-    // The shard is not marked, the snapshot only carries a marker while the check is in progress
-    drop(check);
+    // The shard is not marked, the snapshot only carries a marker while the write is pending
+    drop(write);
     assert!(!is_marked(&collection, RECEIVER).await);
     assert!(!shard_snapshot_has_marker(&dir, &collection, RECEIVER).await);
 }
