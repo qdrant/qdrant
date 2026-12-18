@@ -29,6 +29,7 @@ use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 mod block;
 mod block_budget;
 mod block_filter;
+mod block_seeder;
 mod build_pool;
 mod context;
 #[cfg(feature = "gpu")]
