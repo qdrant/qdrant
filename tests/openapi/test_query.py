@@ -542,6 +542,58 @@ def test_weighted_dbsf(collection_name):
         assert isclose(result_by_id[expected["id"]], expected["score"], rel_tol=1e-5)
 
 
+@pytest.mark.parametrize("distance", ["Euclid", "Manhattan"])
+def test_dbsf_on_a_distance_ranks_the_closest_first(collection_name, distance):
+    """Smaller scores are better under a distance: DBSF must rank the closest points first."""
+    distance_collection = f"{collection_name}_dbsf_{distance.lower()}"
+    drop_collection(collection_name=distance_collection)
+    response = request_with_validation(
+        api="/collections/{collection_name}",
+        method="PUT",
+        path_params={"collection_name": distance_collection},
+        body={"vectors": {"size": 2, "distance": distance}},
+    )
+    assert response.ok
+    response = request_with_validation(
+        api="/collections/{collection_name}/points",
+        method="PUT",
+        path_params={"collection_name": distance_collection},
+        query_params={"wait": "true"},
+        body={
+            "points": [
+                {"id": 1, "vector": [0.0, 0.0]},
+                {"id": 2, "vector": [1.0, 0.0]},
+                {"id": 3, "vector": [5.0, 0.0]},
+                {"id": 4, "vector": [2.0, 0.0]},
+            ]
+        },
+    )
+    assert response.ok
+
+    def query(body):
+        response = request_with_validation(
+            api="/collections/{collection_name}/points/query",
+            method="POST",
+            path_params={"collection_name": distance_collection},
+            body=body,
+        )
+        assert response.ok, response.json()
+        return [point["id"] for point in response.json()["result"]["points"]]
+
+    stages = [{"query": [0.0, 0.0], "limit": 4}, {"query": [0.1, 0.0], "limit": 4}]
+    closest_first = [1, 2, 4, 3]
+    assert query({"query": [0.0, 0.0], "limit": 4}) == closest_first
+
+    # Fused at the collection level
+    assert query({"prefetch": stages, "query": {"fusion": "dbsf"}}) == closest_first
+
+    # Fused at the shard level, inside a prefetch
+    nested = {"prefetch": stages, "query": {"fusion": "dbsf"}, "limit": 4}
+    assert query({"prefetch": [nested], "query": {"fusion": "rrf"}}) == closest_first
+
+    drop_collection(collection_name=distance_collection)
+
+
 def test_nearest_with_mmr(collection_name):
     # Regular nearest neighbor search
     response = request_with_validation(

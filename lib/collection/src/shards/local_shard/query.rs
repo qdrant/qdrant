@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::with_prefetch_scores::WithPrefetchScores;
-use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayloadInterface, WithVector};
+use segment::types::{
+    Filter, HasIdCondition, Order, ScoredPoint, WithPayloadInterface, WithVector,
+};
 use shard::query::planned_query::RescoreStages;
 use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::text::TextSearchRequestInternal;
@@ -21,6 +23,7 @@ use super::LocalShard;
 use crate::collection::mmr::mmr_from_points_with_vector;
 use crate::collection_manager::segments_searcher::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::CollectionParams;
 use crate::operations::types::{
     CollectionError, CollectionResult, CoreSearchRequest, QueryScrollRequestInternal, ScrollOrder,
 };
@@ -28,7 +31,7 @@ use crate::operations::universal_query::planned_query::{
     MergePlan, PlannedQuery, RescoreParams, RootPlan, Source,
 };
 use crate::operations::universal_query::shard_query::{
-    FusionInternal, MmrInternal, SampleInternal, ScoringQuery, ShardQueryResponse,
+    self, FusionInternal, MmrInternal, SampleInternal, ScoringQuery, ShardQueryResponse,
 };
 
 pub enum FetchedSource {
@@ -38,6 +41,8 @@ pub enum FetchedSource {
 }
 
 struct PrefetchResults {
+    /// The searches the search results answer, in the same order
+    searches: Arc<CoreSearchRequestBatch>,
     search_results: Mutex<Vec<Vec<ScoredPoint>>>,
     scroll_results: Mutex<Vec<Vec<ScoredPoint>>>,
     text_results: Mutex<Vec<Vec<ScoredPoint>>>,
@@ -45,15 +50,43 @@ struct PrefetchResults {
 
 impl PrefetchResults {
     fn new(
+        searches: Arc<CoreSearchRequestBatch>,
         search_results: Vec<Vec<ScoredPoint>>,
         scroll_results: Vec<Vec<ScoredPoint>>,
         text_results: Vec<Vec<ScoredPoint>>,
     ) -> Self {
         Self {
+            searches,
             scroll_results: Mutex::new(scroll_results),
             search_results: Mutex::new(search_results),
             text_results: Mutex::new(text_results),
         }
+    }
+
+    /// The order of the scores of `source`: smaller first for a source scored by a distance.
+    fn source_order(
+        &self,
+        source: &Source,
+        collection_params: &CollectionParams,
+    ) -> CollectionResult<Order> {
+        let order = match source {
+            Source::SearchesIdx(idx) => match self.searches.searches.get(*idx) {
+                Some(search) if search.query.is_distance_scored() => collection_params
+                    .get_distance(search.query.get_vector_name())?
+                    .distance_order(),
+                _ => Order::LargeBetter,
+            },
+            Source::ScrollsIdx(_) | Source::TextsIdx(_) => Order::LargeBetter,
+            Source::Prefetch(merge_plan) => match &merge_plan.rescore_stages {
+                Some(RescoreStages {
+                    shard_level: Some(params),
+                    collection_level: _,
+                }) => shard_query::query_result_order(Some(&params.rescore), collection_params)?
+                    .unwrap_or(Order::LargeBetter),
+                _ => Order::LargeBetter,
+            },
+        };
+        Ok(order)
     }
 
     fn get(&self, element: FetchedSource) -> CollectionResult<Vec<ScoredPoint>> {
@@ -74,13 +107,10 @@ impl LocalShard {
         timeout: Duration,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let start_time = std::time::Instant::now();
-        let searches_f = self.do_search(
-            Arc::new(CoreSearchRequestBatch {
-                searches: request.searches,
-            }),
-            search_runtime_handle,
-            timeout,
-        );
+        let searches = Arc::new(CoreSearchRequestBatch {
+            searches: request.searches,
+        });
+        let searches_f = self.do_search(searches.clone(), search_runtime_handle, timeout);
 
         let scrolls_f =
             self.query_scroll_batch(Arc::new(request.scrolls), search_runtime_handle, timeout);
@@ -90,7 +120,8 @@ impl LocalShard {
         // execute searches, scrolls and BM25 queries concurrently
         let (search_results, scroll_results, text_results) =
             tokio::try_join!(searches_f, scrolls_f, texts_f)?;
-        let prefetch_holder = PrefetchResults::new(search_results, scroll_results, text_results);
+        let prefetch_holder =
+            PrefetchResults::new(searches, search_results, scroll_results, text_results);
 
         // decrease timeout by the time spent so far
         let timeout = timeout.saturating_sub(start_time.elapsed());
@@ -218,6 +249,25 @@ impl LocalShard {
                 Vec::new()
             };
 
+            // A fusion by score needs to know which sources rank smaller scores first
+            let source_orders: Vec<Order> = match &rescore_stages {
+                Some(RescoreStages {
+                    shard_level:
+                        Some(RescoreParams {
+                            rescore: ScoringQuery::Fusion(FusionInternal::Dbsf { .. }),
+                            ..
+                        }),
+                    collection_level: _,
+                }) => {
+                    let collection_params = self.collection_config.read().await.params.clone();
+                    plan_sources
+                        .iter()
+                        .map(|source| prefetch_holder.source_order(source, &collection_params))
+                        .collect::<CollectionResult<_>>()?
+                }
+                _ => Vec::new(),
+            };
+
             // We need to preserve the order of the sources for some fusion strategies
             for source in plan_sources {
                 match source {
@@ -263,7 +313,13 @@ impl LocalShard {
                         .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
 
                     let mut rescored = self
-                        .rescore(sources, rescore_params, search_runtime_handle, timeout)
+                        .rescore(
+                            sources,
+                            source_orders,
+                            rescore_params,
+                            search_runtime_handle,
+                            timeout,
+                        )
                         .await?;
 
                     if let Some(prefetch_results) = prefetch_results {
@@ -294,6 +350,7 @@ impl LocalShard {
     async fn rescore(
         &self,
         sources: Vec<Vec<ScoredPoint>>,
+        source_orders: Vec<Order>,
         rescore_params: RescoreParams,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
@@ -308,6 +365,7 @@ impl LocalShard {
         match rescore {
             ScoringQuery::Fusion(fusion) => Self::fusion_rescore(
                 sources,
+                source_orders,
                 fusion,
                 score_threshold.map(OrderedFloat::into_inner),
                 limit,
@@ -445,6 +503,7 @@ impl LocalShard {
 
     fn fusion_rescore(
         sources: Vec<Vec<ScoredPoint>>,
+        source_orders: Vec<Order>,
         fusion: FusionInternal,
         score_threshold: Option<f32>,
         limit: usize,
@@ -462,7 +521,10 @@ impl LocalShard {
                     .flatten()
                     .map(|w| w.into_inner())
                     .collect::<Vec<_>>();
-                score_fusion(sources, ScoreFusion::dbsf_weighted(weights))
+                score_fusion(
+                    sources,
+                    ScoreFusion::dbsf_weighted(weights).with_source_orders(source_orders),
+                )
             }
         };
 

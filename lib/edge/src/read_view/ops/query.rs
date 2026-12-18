@@ -12,7 +12,7 @@ use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::entry::ReadSegmentEntry;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::{
-    Filter, HasIdCondition, PointAtOffset, PointIdType, ScoredPoint, WithPayload,
+    Filter, HasIdCondition, Order, PointAtOffset, PointIdType, ScoredPoint, WithPayload,
     WithPayloadInterface, WithVector,
 };
 use shard::query::mmr::mmr_from_points_with_vector;
@@ -84,6 +84,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             let scored_points = self.resolve_plan(
                 root_plan,
                 offset,
+                &searches,
                 &mut search_results,
                 &mut scroll_results,
                 &mut text_results,
@@ -99,6 +100,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         &self,
         root_plan: RootPlan,
         offset: usize,
+        searches: &[CoreSearchRequest],
         search_results: &mut Vec<Vec<ScoredPoint>>,
         scroll_results: &mut Vec<Vec<ScoredPoint>>,
         text_results: &mut Vec<Vec<ScoredPoint>>,
@@ -113,6 +115,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 
         let mut results = self.recurse_prefetch(
             merge_plan,
+            searches,
             search_results,
             scroll_results,
             text_results,
@@ -133,9 +136,11 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         Ok(result)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn recurse_prefetch(
         &self,
         merge_plan: MergePlan,
+        searches: &[CoreSearchRequest],
         search_results: &mut Vec<Vec<ScoredPoint>>,
         scroll_results: &mut Vec<Vec<ScoredPoint>>,
         text_results: &mut Vec<Vec<ScoredPoint>>,
@@ -160,6 +165,27 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             Vec::new()
         };
 
+        // A fusion by score needs to know which sources rank smaller scores first
+        let fuses_by_score = rescore_stages.as_ref().is_some_and(|stages| {
+            [&stages.shard_level, &stages.collection_level]
+                .into_iter()
+                .flatten()
+                .any(|params| {
+                    matches!(
+                        params.rescore,
+                        ScoringQuery::Fusion(FusionInternal::Dbsf { .. })
+                    )
+                })
+        });
+        let source_orders: Vec<Order> = if fuses_by_score {
+            merge_plan_sources
+                .iter()
+                .map(|source| self.source_order(source, searches))
+                .collect::<OperationResult<_>>()?
+        } else {
+            Vec::new()
+        };
+
         // We need to preserve the order of the sources for some fusion strategies
         for source in merge_plan_sources {
             self.check_stopped()?;
@@ -177,6 +203,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 Source::Prefetch(merge_plan) => {
                     let merged = self.recurse_prefetch(
                         *merge_plan,
+                        searches,
                         search_results,
                         scroll_results,
                         text_results,
@@ -202,18 +229,20 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 .is_enabled()
                 .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
 
-            let shard_stage_result = if let Some(rescore_params) = shard_level {
-                let mut rescored = self.rescore(sources, rescore_params)?;
+            // The orders describe the sources, so they go to the first stage that rescores them
+            let (shard_stage_result, source_orders) = if let Some(rescore_params) = shard_level {
+                let mut rescored = self.rescore(sources, source_orders, rescore_params)?;
                 if let Some(prefetch_results) = prefetch_results.take() {
                     prefetch_results.attach(&mut rescored);
                 }
-                vec![rescored]
+                (vec![rescored], Vec::new())
             } else {
-                sources
+                (sources, source_orders)
             };
 
             let collection_result = if let Some(rescore_params) = collection_level {
-                let mut rescored = self.rescore(shard_stage_result, rescore_params)?;
+                let mut rescored =
+                    self.rescore(shard_stage_result, source_orders, rescore_params)?;
                 if let Some(prefetch_results) = prefetch_results.take() {
                     prefetch_results.attach(&mut rescored);
                 }
@@ -241,9 +270,39 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         }
     }
 
+    /// The order of the scores of `source`: smaller first for a source scored by a distance.
+    fn source_order(
+        &self,
+        source: &Source,
+        searches: &[CoreSearchRequest],
+    ) -> OperationResult<Order> {
+        let order = match source {
+            Source::SearchesIdx(idx) => match searches.get(*idx) {
+                Some(search) if search.query.is_distance_scored() => self
+                    .config
+                    .get_distance(search.query.get_vector_name())?
+                    .distance_order(),
+                _ => Order::LargeBetter,
+            },
+            Source::ScrollsIdx(_) | Source::TextsIdx(_) => Order::LargeBetter,
+            Source::Prefetch(merge_plan) => match &merge_plan.rescore_stages {
+                Some(RescoreStages {
+                    shard_level: Some(params),
+                    collection_level: _,
+                }) => query_result_order(Some(&params.rescore), |vector_name| {
+                    self.config.get_distance(vector_name)
+                })?
+                .unwrap_or(Order::LargeBetter),
+                _ => Order::LargeBetter,
+            },
+        };
+        Ok(order)
+    }
+
     fn rescore(
         &self,
         sources: Vec<Vec<ScoredPoint>>,
+        source_orders: Vec<Order>,
         rescore_params: RescoreParams,
     ) -> OperationResult<Vec<ScoredPoint>> {
         self.check_stopped()?;
@@ -258,6 +317,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             ScoringQuery::Fusion(fusion) => {
                 let top_fused = Self::fusion_rescore(
                     sources,
+                    source_orders,
                     fusion,
                     score_threshold.map(OrderedFloat::into_inner),
                     limit,
@@ -335,6 +395,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 
     fn fusion_rescore(
         sources: Vec<Vec<ScoredPoint>>,
+        source_orders: Vec<Order>,
         fusion: FusionInternal,
         score_threshold: Option<f32>,
         limit: usize,
@@ -352,7 +413,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                     .flatten()
                     .map(|w| w.into_inner())
                     .collect::<Vec<_>>();
-                score_fusion(sources, ScoreFusion::dbsf_weighted(weights))
+                score_fusion(
+                    sources,
+                    ScoreFusion::dbsf_weighted(weights).with_source_orders(source_orders),
+                )
             }
         };
 
