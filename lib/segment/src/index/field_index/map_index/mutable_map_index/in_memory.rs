@@ -57,7 +57,6 @@ where
             return;
         }
 
-        self.values_count += values.len();
         if self.point_to_values.len() <= idx as usize {
             self.point_to_values.resize_with(idx as usize + 1, Vec::new)
         }
@@ -73,6 +72,7 @@ where
 
             // only insert into forward index if it is not a duplicate
             if inserted {
+                self.values_count += 1;
                 self.point_to_values[idx as usize].push(value);
             }
         }

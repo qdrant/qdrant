@@ -1237,3 +1237,15 @@ fn test_except_filter_few_matches_at_high_offsets(#[case] index_type: IndexType)
     let last = num_points as PointOffsetType - 1;
     assert_eq!(points, vec![last - 2, last]);
 }
+
+#[test]
+fn test_mutable_values_count_ignores_duplicate_values() {
+    use super::mutable_map_index::in_memory::InMemoryMapIndex;
+
+    let mut index = InMemoryMapIndex::<IntPayloadType>::empty(false);
+    index.add_many_to_map(0, vec![1, 1, 2]);
+    assert_eq!(index.get_values_count(), 2);
+
+    index.remove_point(0);
+    assert_eq!(index.get_values_count(), 0);
+}
