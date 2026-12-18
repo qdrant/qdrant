@@ -1,3 +1,4 @@
+mod float16_range_validation;
 mod test_facets;
 mod test_immutable_payload_index_files;
 // File observations are disabled on Windows, see `FileObservations::version`
