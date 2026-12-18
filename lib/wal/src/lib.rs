@@ -96,6 +96,11 @@ pub struct Wal {
     /// Set on Unix after unlinking a closed segment until `self.dir.sync_all()` succeeds.
     #[cfg(not(target_os = "windows"))]
     dir_sync_pending: bool,
+
+    /// Closed segment file on Windows whose mmap was dropped for deletion but
+    /// `remove_file` failed, retried before subsequent WAL mutations or flushes.
+    #[cfg(target_os = "windows")]
+    pending_deleted_segment: Option<PathBuf>,
 }
 
 impl Wal {
@@ -263,6 +268,8 @@ impl Wal {
             flush: None,
             #[cfg(not(target_os = "windows"))]
             dir_sync_pending: false,
+            #[cfg(target_os = "windows")]
+            pending_deleted_segment: None,
         };
         info!("{wal:?}: opened");
         Ok(wal)
@@ -270,20 +277,23 @@ impl Wal {
 
     fn retire_open_segment(&mut self) -> Result<()> {
         trace!("{self:?}: retiring open segment");
-        let mut segment = self.creator.next()?;
-        mem::swap(&mut self.open_segment, &mut segment);
-
         if let Some(flush) = self.flush.take() {
             flush
                 .join()
                 .map_err(|err| Error::other(format!("wal flush thread panicked: {err:?}")))??;
-        };
+        }
+        let flushed_truncate = self.open_segment.segment.has_pending_truncate_flush();
+        if flushed_truncate {
+            // Propagate truncation flush failures before transferring ownership of
+            // `open_segment`, rather than deferring the error through `self.flush`.
+            self.open_segment.segment.flush()?;
+        }
 
-        self.flush = Some(segment.segment.flush_async());
-
+        let mut segment = self.creator.next()?;
         let start_index = self.open_segment_start_index();
 
-        // If there is an empty closed segment, remove it before adding the new one.
+        // If there is an empty closed segment, remove it before renaming or swapping
+        // `open_segment` so a failure cannot drop the populated open segment.
         if let Some(empty_segment) = self
             .closed_segments
             .pop_if(|last_closed| last_closed.segment.is_empty())
@@ -291,8 +301,25 @@ impl Wal {
             empty_segment.segment.delete()?;
         }
 
-        self.closed_segments
-            .push(close_segment(segment, start_index)?);
+        let closed_path = self
+            .open_segment
+            .segment
+            .path()
+            .with_file_name(format!("closed-{start_index}"));
+        self.open_segment.segment.rename(closed_path)?;
+
+        // Ownership transfer is infallible from here on.
+        mem::swap(&mut self.open_segment, &mut segment);
+
+        if !flushed_truncate {
+            self.flush = Some(segment.segment.flush_async());
+        }
+
+        segment.segment.close();
+        self.closed_segments.push(ClosedSegment {
+            start_index,
+            segment: segment.segment,
+        });
         debug!("{self:?}: open segment retired. start_index: {start_index}");
         Ok(())
     }
@@ -360,6 +387,15 @@ impl Wal {
             self.dir.sync_all()?;
             self.dir_sync_pending = false;
         }
+        #[cfg(target_os = "windows")]
+        if let Some(path) = self.pending_deleted_segment.as_deref() {
+            if let Err(err) = fs::remove_file(path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err(err);
+            }
+            self.pending_deleted_segment = None;
+        }
         if let Some(last_closed) = self.closed_segments.last_mut()
             && last_closed.segment.has_pending_truncate_flush()
         {
@@ -384,7 +420,13 @@ impl Wal {
             #[cfg(target_os = "windows")]
             {
                 let segment = self.closed_segments.pop().unwrap();
-                segment.segment.delete()?;
+                let path = segment.segment.path().to_path_buf();
+                if let Err(err) = segment.segment.delete() {
+                    if err.kind() != ErrorKind::NotFound {
+                        self.pending_deleted_segment = Some(path);
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -568,6 +610,8 @@ impl fmt::Debug for Wal {
             flush: _,
             #[cfg(not(target_os = "windows"))]
                 dir_sync_pending: _,
+            #[cfg(target_os = "windows")]
+                pending_deleted_segment: _,
         } = self;
         let start_index = closed_segments
             .first()
@@ -1436,5 +1480,145 @@ mod test {
         reopened.truncate(0).unwrap();
         assert_eq!(reopened.num_entries(), 0);
         assert!(!dir.path().join("closed-0").exists());
+    }
+
+    #[test]
+    fn test_retire_open_segment_preserves_entries_on_flush_error() {
+        init_logger();
+        let dir = Builder::new().prefix("wal-retire-err").tempdir().unwrap();
+        let opts = WalOptions {
+            segment_capacity: 128,
+            segment_queue_len: 1,
+            retain_closed: NonZeroUsize::new(1).unwrap(),
+        };
+        let mut wal = Wal::with_options(dir.path(), &opts).unwrap();
+
+        // Populate `closed-0` with [0, 1] and leave [2] in `open_segment`.
+        let small = vec![11u8; 32];
+        assert_eq!(wal.append(&small).unwrap(), 0);
+        assert_eq!(wal.append(&small).unwrap(), 1);
+        let committed = vec![22u8; 32];
+        assert_eq!(wal.append(&committed).unwrap(), 2);
+        if let Some(flush) = wal.flush.take() {
+            flush.join().unwrap().unwrap();
+        }
+
+        // Inject a failed deferred flush handle and trigger rotation with an entry that does not fit.
+        wal.flush = Some(std::thread::spawn(|| {
+            Err(std::io::Error::other("injected flush failure"))
+        }));
+        let large = vec![33u8; 80];
+        assert!(wal.append(&large).is_err());
+
+        // The populated `open_segment` must be preserved rather than dropped on error.
+        assert_eq!(wal.num_entries(), 3);
+        assert_eq!(&*wal.entry(2).unwrap(), committed.as_slice());
+
+        // A subsequent append must not reuse index 2.
+        assert_eq!(wal.append(&large).unwrap(), 3);
+        wal.flush_open_segment().unwrap();
+        if let Some(flush) = wal.flush.take() {
+            flush.join().unwrap().unwrap();
+        }
+        drop(wal);
+
+        let reopened = Wal::with_options(dir.path(), &opts).unwrap();
+        assert_eq!(reopened.num_entries(), 4);
+        assert_eq!(&*reopened.entry(2).unwrap(), committed.as_slice());
+        assert_eq!(&*reopened.entry(3).unwrap(), large.as_slice());
+    }
+
+    #[test]
+    fn test_retire_open_segment_flushes_pending_truncate_synchronously() {
+        init_logger();
+        let dir = Builder::new().prefix("wal-retire-trunc").tempdir().unwrap();
+        let opts = WalOptions {
+            segment_capacity: 128,
+            segment_queue_len: 1,
+            retain_closed: NonZeroUsize::new(1).unwrap(),
+        };
+        let mut wal = Wal::with_options(dir.path(), &opts).unwrap();
+
+        let first = vec![10u8; 32];
+        let second = vec![20u8; 32];
+        assert_eq!(wal.append(&first).unwrap(), 0);
+        assert_eq!(wal.append(&second).unwrap(), 1);
+        wal.flush_open_segment().unwrap();
+
+        wal.truncate(1).unwrap();
+        assert!(wal.open_segment.segment.has_pending_truncate_flush());
+
+        // Rotating the truncated open segment must flush its zeroed tail synchronously
+        // without deferring through `self.flush`.
+        let large = vec![30u8; 80];
+        assert_eq!(wal.append(&large).unwrap(), 1);
+        assert!(wal.flush.is_none());
+        assert_eq!(wal.closed_segments.len(), 1);
+        assert_eq!(wal.closed_segments[0].segment.pending_flush_range(), None);
+
+        wal.flush_open_segment().unwrap();
+        drop(wal);
+
+        let reopened = Wal::with_options(dir.path(), &opts).unwrap();
+        assert_eq!(reopened.num_entries(), 2);
+        assert_eq!(&*reopened.entry(0).unwrap(), first.as_slice());
+        assert_eq!(&*reopened.entry(1).unwrap(), large.as_slice());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_truncate_retries_failed_closed_segment_delete_windows() {
+        use fs_err::os::windows::fs::OpenOptionsExt as _;
+
+        fn hold_without_delete(path: &std::path::Path) -> fs::File {
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(path)
+                .unwrap()
+        }
+
+        init_logger();
+        let dir = Builder::new()
+            .prefix("wal-trunc-win-del")
+            .tempdir()
+            .unwrap();
+        let opts = WalOptions {
+            segment_capacity: 128,
+            segment_queue_len: 1,
+            retain_closed: NonZeroUsize::new(1).unwrap(),
+        };
+        let entry = vec![42u8; 32];
+        let mut wal = Wal::with_options(dir.path(), &opts).unwrap();
+        for i in 0..6u64 {
+            assert_eq!(i, wal.append(&entry).unwrap());
+        }
+        wal.flush_open_segment().unwrap();
+
+        // Hold `closed-2` without FILE_SHARE_DELETE so `remove_file` fails after unmapping.
+        let closed_2 = dir.path().join("closed-2");
+        assert!(closed_2.exists());
+        let held = hold_without_delete(&closed_2);
+
+        assert!(wal.truncate(2).is_err());
+        assert!(closed_2.exists());
+
+        // Subsequent truncate/append/flush must keep failing until `closed-2` is deleted.
+        assert!(wal.truncate(2).is_err());
+        assert!(wal.append(&entry).is_err());
+        assert!(wal.flush_open_segment().is_err());
+        assert!(wal.flush_open_segment_async().join().unwrap().is_err());
+
+        drop(held);
+
+        wal.truncate(2).unwrap();
+        assert!(!closed_2.exists());
+        drop(wal);
+
+        let reopened = Wal::with_options(dir.path(), &opts).unwrap();
+        assert_eq!(reopened.num_entries(), 2);
+        assert!(reopened.entry(2).is_none());
     }
 }
