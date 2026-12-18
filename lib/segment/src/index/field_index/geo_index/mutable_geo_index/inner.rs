@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use ahash::AHashSet;
 use common::ambient::hw::HwMetric;
@@ -271,6 +272,7 @@ impl GeoIndexRead for InMemoryGeoIndex {
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        _is_stopped: &AtomicBool,
         check_fn: impl Fn(&GeoPoint) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {

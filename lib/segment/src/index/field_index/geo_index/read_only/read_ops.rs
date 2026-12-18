@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
@@ -92,18 +93,19 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&GeoPoint) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         match self {
             ReadOnlyGeoIndex::Appendable(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
             ReadOnlyGeoIndex::Immutable(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
             ReadOnlyGeoIndex::OnDisk(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
         }
     }
@@ -240,9 +242,10 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        read_ops::filter_into(self, condition, sink)
+        read_ops::filter_into(self, condition, is_stopped, sink)
     }
 
     fn estimate_cardinality(

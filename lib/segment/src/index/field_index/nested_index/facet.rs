@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 
@@ -42,6 +43,7 @@ impl<F: FacetIndex, M: ElementMapRead> FacetIndex for NestedFacetView<'_, F, M> 
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         mut f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         let mut values: Vec<FacetValue> = Vec::new();
@@ -49,6 +51,7 @@ impl<F: FacetIndex, M: ElementMapRead> FacetIndex for NestedFacetView<'_, F, M> 
             values.clear();
             self.inner.for_points_values(
                 self.element_map.point_elements(point),
+                is_stopped,
                 |_element, element_values| {
                     for value in element_values {
                         let value = value.to_owned();
@@ -128,11 +131,12 @@ impl<F: FacetIndex, M: ElementMapRead> FacetIndex for FacetView<'_, F, M> {
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         match self {
-            FacetView::Plain(index) => index.for_points_values(points, f),
-            FacetView::Nested(index) => index.for_points_values(points, f),
+            FacetView::Plain(index) => index.for_points_values(points, is_stopped, f),
+            FacetView::Nested(index) => index.for_points_values(points, is_stopped, f),
         }
     }
 

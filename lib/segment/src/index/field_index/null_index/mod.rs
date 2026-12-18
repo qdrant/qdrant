@@ -3,6 +3,8 @@ pub mod mutable_null_index;
 pub mod read_only_null_index;
 mod read_ops;
 
+use std::sync::atomic::AtomicBool;
+
 use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 pub use immutable_null_index::ImmutableNullIndex;
@@ -115,6 +117,7 @@ impl PayloadFieldIndexRead for NullIndex {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        _is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         Ok(push_filtered(self.filter(condition)?, sink))

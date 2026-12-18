@@ -13,7 +13,7 @@ use super::super::read_ops::MapIndexRead;
 use super::super::{IdIter, MapIndexKey};
 use super::OnDiskMapIndex;
 use crate::common::operation_error::OperationResult;
-use crate::index::field_index::on_disk_point_to_values::ValuesIter;
+use crate::index::field_index::on_disk_point_to_values::{NOT_STOPPABLE, ValuesIter};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 
 impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, N>
@@ -45,7 +45,9 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
-            &AtomicBool::new(false),
+            // Only condition checkers call this, one batch of candidates at a time:
+            // their callers check the stop flag between batches.
+            &NOT_STOPPABLE,
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
@@ -265,12 +267,13 @@ impl<N: MapIndexKey + Key + ?Sized, S: UniversalRead> OnDiskMapIndex<N, S> {
     pub fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(PointOffsetType, ValuesIter<'_, N>),
     ) -> OperationResult<()> {
         self.storage.point_to_values.values_iter_batch(
             points.map(|point_id| (point_id, point_id)),
             &self.storage.deleted,
-            &AtomicBool::new(false),
+            is_stopped,
             f,
         )
     }

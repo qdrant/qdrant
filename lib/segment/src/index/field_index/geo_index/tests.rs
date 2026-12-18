@@ -23,6 +23,7 @@ use super::on_disk_geo_index::OnDiskGeoIndex;
 use super::read_only::ReadOnlyGeoIndex;
 use super::read_ops::GeoIndexRead;
 use super::{GEO_QUERY_MAX_REGION, GeoIndex};
+use crate::common::operation_error::OperationError;
 use crate::fixtures::payload_fixtures::random_geo_payload;
 use crate::index::field_index::geo_hash::{
     GeoHash, circle_hashes, encode_max_precision, polygon_hashes,
@@ -128,7 +129,11 @@ fn filtered_points(index: &GeoIndex, condition: &FieldCondition) -> Vec<PointOff
     points.sort_unstable();
 
     let mut pushed = Vec::new();
-    assert!(index.filter_into(condition, &mut pushed).unwrap());
+    assert!(
+        index
+            .filter_into(condition, &AtomicBool::new(false), &mut pushed)
+            .unwrap()
+    );
     pushed.sort_unstable();
     pushed.dedup();
     let mut unique = points.clone();
@@ -1433,4 +1438,31 @@ fn test_on_disk_index_reports_unreadable_values() {
     // The failure was transient.
     fail_reads.store(false, Ordering::Relaxed);
     assert_eq!(index.values_count(0).unwrap(), 1);
+}
+
+/// A stopped request fails a cold geo primary clause instead of reading all its candidates.
+#[test]
+fn test_filter_into_stops_on_disk() {
+    let (index, _dir, _db) = build_random_index(1000, 5, IndexType::OnDisk);
+    let _scope = ambient::test_guard();
+    let condition = condition_for_geo_radius(
+        "test",
+        GeoRadius {
+            center: GeoPoint::new_unchecked(0.0, 0.0),
+            radius: OrderedFloat(5_000_000.0),
+        },
+    );
+
+    let mut pushed: Vec<PointOffsetType> = Vec::new();
+    assert!(
+        index
+            .filter_into(&condition, &AtomicBool::new(false), &mut pushed)
+            .unwrap()
+    );
+    assert!(!pushed.is_empty());
+
+    let mut pushed: Vec<PointOffsetType> = Vec::new();
+    let result = index.filter_into(&condition, &AtomicBool::new(true), &mut pushed);
+    assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+    assert!(pushed.is_empty());
 }

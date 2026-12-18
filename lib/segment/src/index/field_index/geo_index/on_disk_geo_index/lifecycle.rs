@@ -306,13 +306,14 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&GeoPoint) -> bool,
         mut on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
-            &AtomicBool::new(false),
+            is_stopped,
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
