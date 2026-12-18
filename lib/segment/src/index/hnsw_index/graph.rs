@@ -230,6 +230,7 @@ impl<S: UniversalRead> HnswGraph<S> {
                         graph,
                         top,
                         ef,
+                        algorithm,
                         *scorers,
                         &entry,
                         streaming::WINDOW,
