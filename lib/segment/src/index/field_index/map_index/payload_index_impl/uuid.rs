@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::super::MapIndex;
 use super::super::key::MapIndexKey;
 use super::super::read_only::ReadOnlyMapIndex;
-use super::super::read_ops::{MapConditionChecker, MapIndexRead, single_valued_exact_match_sum};
+use super::super::read_ops::{MapConditionChecker, MapIndexRead};
 use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
 use crate::index::UniversalReadExt;
@@ -221,15 +221,13 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                     return Ok(None);
                 };
 
-                let estimation = if uuids.is_empty() {
+                let mut estimations = Vec::with_capacity(uuids.len());
+                index.count_for_values_batch(uuids.iter(), |count| {
+                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                })?;
+                let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
-                } else if let Some(sum) = single_valued_exact_match_sum(index, uuids.iter())? {
-                    CardinalityEstimation::exact(sum.min(index.get_indexed_points()))
                 } else {
-                    let mut estimations = Vec::with_capacity(uuids.len());
-                    index.count_for_values_batch(uuids.iter(), |count| {
-                        estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
-                    })?;
                     combine_should_estimations(estimations, index.get_indexed_points())
                 };
                 Some(

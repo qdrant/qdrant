@@ -156,13 +156,45 @@ pub fn expected_should_estimation(estimations: impl Iterator<Item = usize>, tota
     (element_hit_prob * (total as f64)).round() as usize
 }
 
-fn push_unique_primary_clause(clauses: &mut Vec<PrimaryClause>, candidate: PrimaryClause) {
-    if !clauses
-        .iter()
-        .any(|existing| existing.condition == candidate.condition)
-    {
-        clauses.push(candidate);
+#[derive(Default)]
+struct PrimaryClauseDeduper<'a> {
+    conditions: AHashSet<&'a FieldCondition>,
+    has_vectors: AHashSet<&'a str>,
+    other: Vec<&'a PrimaryCondition>,
+}
+
+impl<'a> PrimaryClauseDeduper<'a> {
+    #[must_use]
+    fn is_new(&mut self, condition: &'a PrimaryCondition) -> bool {
+        match condition {
+            PrimaryCondition::Condition(field) => self.conditions.insert(field.as_ref()),
+            PrimaryCondition::HasVector(name) => self.has_vectors.insert(name.as_str()),
+            PrimaryCondition::Ids(_) | PrimaryCondition::Points(_) => {
+                if self.other.contains(&condition) {
+                    false
+                } else {
+                    self.other.push(condition);
+                    true
+                }
+            }
+        }
     }
+}
+
+fn dedup_primary_clauses_in_place(clauses: &mut Vec<PrimaryClause>) {
+    let mut keep = Vec::with_capacity(clauses.len());
+    {
+        let mut deduper = PrimaryClauseDeduper::default();
+        for clause in clauses.iter() {
+            keep.push(deduper.is_new(&clause.condition));
+        }
+    }
+    let mut idx = 0;
+    clauses.retain(|_| {
+        let kept = keep[idx];
+        idx += 1;
+        kept
+    });
 }
 
 pub fn combine_should_estimations(
@@ -181,9 +213,10 @@ pub fn combine_should_estimations(
             clauses.clear();
             break;
         }
-        for clause in estimation.primary_clauses {
-            push_unique_primary_clause(&mut clauses, clause);
-        }
+        clauses.extend(estimation.primary_clauses);
+    }
+    if clauses.len() > 1 {
+        dedup_primary_clauses_in_place(&mut clauses);
     }
 
     CardinalityEstimation {
@@ -301,6 +334,10 @@ fn min_should_primary_clauses(
 /// Maximum number of `min_should` condition combinations to enumerate exactly
 /// before falling back to an approximation (see `combine_min_should_estimations`).
 const MIN_SHOULD_MAX_COMBINATIONS: u128 = 100_000;
+
+/// Maximum number of exact-match value/set checks allowed while pruning mixed
+/// `min_should` combinations before falling back to conservative estimation.
+const MIN_SHOULD_MAX_VALUE_WORK: usize = 100_000;
 
 /// Returns `true` if `C(n, k) <= limit`, computed without overflowing.
 ///
@@ -687,15 +724,33 @@ macro_rules! match_exact_match_pair {
     };
 }
 
+#[must_use]
+fn consume_work(work_budget: &mut usize) -> bool {
+    if *work_budget == 0 {
+        return false;
+    }
+    *work_budget -= 1;
+    true
+}
+
 impl ExactMatchValues {
     #[must_use]
-    fn is_empty(&self) -> bool {
+    fn len(&self) -> usize {
         match self {
-            ExactMatchValues::Strings(set) => set.is_empty(),
-            ExactMatchValues::Integers(set) => set.is_empty(),
-            ExactMatchValues::Uuids(set) => set.is_empty(),
-            ExactMatchValues::Bools(set) => set.is_empty(),
+            ExactMatchValues::Strings(set) => set.len(),
+            ExactMatchValues::Integers(set) => set.len(),
+            ExactMatchValues::Uuids(set) => set.len(),
+            ExactMatchValues::Bools(set) => match set {
+                BoolSet::Empty => 0,
+                BoolSet::FalseOnly | BoolSet::TrueOnly => 1,
+                BoolSet::Both => 2,
+            },
         }
+    }
+
+    #[must_use]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     #[must_use]
@@ -741,27 +796,46 @@ impl ExactMatchValues {
     }
 
     #[must_use]
-    fn is_subset_of_union(&self, excluded: &[&Self]) -> bool {
-        if excluded.is_empty() {
+    fn is_subset_of_union(&self, excluded: &[&Self], work_budget: &mut usize) -> bool {
+        if excluded.is_empty() || *work_budget == 0 {
             return false;
         }
         macro_rules! check_subset {
             ($a:expr, $variant:ident, $other1:ident, $other2:ident) => {{
-                let variant_matches = |item: &ExactMatchValues| match item {
-                    ExactMatchValues::$variant(_) => true,
-                    ExactMatchValues::$other1(_)
-                    | ExactMatchValues::$other2(_)
-                    | ExactMatchValues::Bools(_) => false,
-                };
-                excluded.iter().all(|e| variant_matches(e))
-                    && $a.iter().all(|v| {
-                        excluded.iter().any(|e| match e {
-                            ExactMatchValues::$variant(b) => b.contains(v),
+                for e in excluded {
+                    if !consume_work(work_budget) {
+                        return false;
+                    }
+                    match e {
+                        ExactMatchValues::$variant(_) => {}
+                        ExactMatchValues::$other1(_)
+                        | ExactMatchValues::$other2(_)
+                        | ExactMatchValues::Bools(_) => return false,
+                    }
+                }
+                for v in $a {
+                    let mut found = false;
+                    for e in excluded {
+                        if !consume_work(work_budget) {
+                            return false;
+                        }
+                        match e {
+                            ExactMatchValues::$variant(b) => {
+                                if b.contains(v) {
+                                    found = true;
+                                    break;
+                                }
+                            }
                             ExactMatchValues::$other1(_)
                             | ExactMatchValues::$other2(_)
-                            | ExactMatchValues::Bools(_) => false,
-                        })
-                    })
+                            | ExactMatchValues::Bools(_) => return false,
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                }
+                true
             }};
         }
         match self {
@@ -771,6 +845,9 @@ impl ExactMatchValues {
             ExactMatchValues::Bools(a) => {
                 let mut union = BoolSet::Empty;
                 for e in excluded {
+                    if !consume_work(work_budget) {
+                        return false;
+                    }
                     match e {
                         ExactMatchValues::Bools(b) => union = union.union(*b),
                         ExactMatchValues::Strings(_)
@@ -784,43 +861,106 @@ impl ExactMatchValues {
     }
 
     #[must_use]
-    fn intersection_minus_union_is_empty(must: &[&Self], excluded: &[&Self]) -> bool {
-        let Some((first, rest)) = must.split_first() else {
+    fn intersection_minus_union_is_empty(
+        must: &[&Self],
+        excluded: &[&Self],
+        work_budget: &mut usize,
+    ) -> bool {
+        if *work_budget == 0 {
+            return false;
+        }
+        let Some((min_idx, &smallest)) = must.iter().enumerate().min_by_key(|(_, vals)| vals.len())
+        else {
             return false;
         };
         macro_rules! check_diff_empty {
-            ($first_set:expr, $variant:ident, $other1:ident, $other2:ident) => {{
-                let variant_matches = |item: &ExactMatchValues| match item {
-                    ExactMatchValues::$variant(_) => true,
-                    ExactMatchValues::$other1(_)
-                    | ExactMatchValues::$other2(_)
-                    | ExactMatchValues::Bools(_) => false,
-                };
-                rest.iter()
-                    .chain(excluded.iter())
-                    .all(|e| variant_matches(e))
-                    && $first_set.iter().all(|v| {
-                        !rest.iter().all(|e| match e {
-                            ExactMatchValues::$variant(s) => s.contains(v),
+            ($smallest_set:expr, $variant:ident, $other1:ident, $other2:ident) => {{
+                for (idx, item) in must.iter().enumerate() {
+                    if idx == min_idx {
+                        continue;
+                    }
+                    if !consume_work(work_budget) {
+                        return false;
+                    }
+                    match item {
+                        ExactMatchValues::$variant(_) => {}
+                        ExactMatchValues::$other1(_)
+                        | ExactMatchValues::$other2(_)
+                        | ExactMatchValues::Bools(_) => return false,
+                    }
+                }
+                for item in excluded {
+                    if !consume_work(work_budget) {
+                        return false;
+                    }
+                    match item {
+                        ExactMatchValues::$variant(_) => {}
+                        ExactMatchValues::$other1(_)
+                        | ExactMatchValues::$other2(_)
+                        | ExactMatchValues::Bools(_) => return false,
+                    }
+                }
+                for v in $smallest_set {
+                    let mut in_all_must = true;
+                    for (idx, item) in must.iter().enumerate() {
+                        if idx == min_idx {
+                            continue;
+                        }
+                        if !consume_work(work_budget) {
+                            return false;
+                        }
+                        match item {
+                            ExactMatchValues::$variant(s) => {
+                                if !s.contains(v) {
+                                    in_all_must = false;
+                                    break;
+                                }
+                            }
                             ExactMatchValues::$other1(_)
                             | ExactMatchValues::$other2(_)
-                            | ExactMatchValues::Bools(_) => false,
-                        }) || excluded.iter().any(|e| match e {
-                            ExactMatchValues::$variant(s) => s.contains(v),
+                            | ExactMatchValues::Bools(_) => return false,
+                        }
+                    }
+                    if !in_all_must {
+                        continue;
+                    }
+                    let mut in_excluded = false;
+                    for item in excluded {
+                        if !consume_work(work_budget) {
+                            return false;
+                        }
+                        match item {
+                            ExactMatchValues::$variant(s) => {
+                                if s.contains(v) {
+                                    in_excluded = true;
+                                    break;
+                                }
+                            }
                             ExactMatchValues::$other1(_)
                             | ExactMatchValues::$other2(_)
-                            | ExactMatchValues::Bools(_) => false,
-                        })
-                    })
+                            | ExactMatchValues::Bools(_) => return false,
+                        }
+                    }
+                    if !in_excluded {
+                        return false;
+                    }
+                }
+                true
             }};
         }
-        match first {
+        match smallest {
             ExactMatchValues::Strings(a) => check_diff_empty!(a, Strings, Integers, Uuids),
             ExactMatchValues::Integers(a) => check_diff_empty!(a, Integers, Strings, Uuids),
             ExactMatchValues::Uuids(a) => check_diff_empty!(a, Uuids, Strings, Integers),
             ExactMatchValues::Bools(first_set) => {
                 let mut acc = *first_set;
-                for item in rest {
+                for (idx, item) in must.iter().enumerate() {
+                    if idx == min_idx {
+                        continue;
+                    }
+                    if !consume_work(work_budget) {
+                        return false;
+                    }
                     match item {
                         ExactMatchValues::Bools(s) => acc = acc.intersection(*s),
                         ExactMatchValues::Strings(_)
@@ -829,6 +969,9 @@ impl ExactMatchValues {
                     }
                 }
                 for item in excluded {
+                    if !consume_work(work_budget) {
+                        return false;
+                    }
                     match item {
                         ExactMatchValues::Bools(s) => acc = acc.difference(*s),
                         ExactMatchValues::Strings(_)
@@ -926,6 +1069,101 @@ enum DedupDirection {
     KeepLarger,
 }
 
+#[derive(Default)]
+struct SingletonSet<'a> {
+    strings: AHashSet<&'a str>,
+    integers: AHashSet<IntPayloadType>,
+    uuids: AHashSet<u128>,
+    bools: AHashSet<BoolSet>,
+}
+
+impl<'a> SingletonSet<'a> {
+    fn insert_singleton(&mut self, values: &'a ExactMatchValues) -> bool {
+        match values {
+            ExactMatchValues::Strings(set) => {
+                if let Some(value) = set.first() {
+                    self.strings.insert(value.as_str())
+                } else {
+                    false
+                }
+            }
+            ExactMatchValues::Integers(set) => {
+                if let Some(&value) = set.first() {
+                    self.integers.insert(value)
+                } else {
+                    false
+                }
+            }
+            ExactMatchValues::Uuids(set) => {
+                if let Some(&value) = set.first() {
+                    self.uuids.insert(value)
+                } else {
+                    false
+                }
+            }
+            ExactMatchValues::Bools(set) => self.bools.insert(*set),
+        }
+    }
+
+    fn insert_all(&mut self, values: &'a ExactMatchValues) {
+        match values {
+            ExactMatchValues::Strings(set) => {
+                self.strings.extend(set.iter().map(String::as_str));
+            }
+            ExactMatchValues::Integers(set) => {
+                self.integers.extend(set.iter().copied());
+            }
+            ExactMatchValues::Uuids(set) => {
+                self.uuids.extend(set.iter().copied());
+            }
+            ExactMatchValues::Bools(set) => {
+                if set.has_false() {
+                    self.bools.insert(BoolSet::FalseOnly);
+                }
+                if set.has_true() {
+                    self.bools.insert(BoolSet::TrueOnly);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    fn contains_singleton(&self, values: &ExactMatchValues) -> bool {
+        match values {
+            ExactMatchValues::Strings(set) => set
+                .first()
+                .is_some_and(|value| self.strings.contains(value.as_str())),
+            ExactMatchValues::Integers(set) => set
+                .first()
+                .is_some_and(|value| self.integers.contains(value)),
+            ExactMatchValues::Uuids(set) => {
+                set.first().is_some_and(|value| self.uuids.contains(value))
+            }
+            ExactMatchValues::Bools(set) => self.bools.contains(set),
+        }
+    }
+
+    #[must_use]
+    fn intersects(&self, values: &ExactMatchValues) -> bool {
+        match values {
+            ExactMatchValues::Strings(set) => set
+                .iter()
+                .any(|value| self.strings.contains(value.as_str())),
+            ExactMatchValues::Integers(set) => {
+                set.iter().any(|value| self.integers.contains(value))
+            }
+            ExactMatchValues::Uuids(set) => set.iter().any(|value| self.uuids.contains(value)),
+            ExactMatchValues::Bools(set) => {
+                (set.has_false() && self.bools.contains(&BoolSet::FalseOnly))
+                    || (set.has_true() && self.bools.contains(&BoolSet::TrueOnly))
+            }
+        }
+    }
+}
+
+/// Maximum number of pairwise multi-value subsumption checks per exact-match group.
+const MAX_SUBSUMPTION_CHECKS: usize = 4_096;
+
 /// Drops redundant exact-match conditions according to `direction`.
 /// On equal sets, keeps the first occurrence.
 fn dedup_exact_match_group(
@@ -933,27 +1171,104 @@ fn dedup_exact_match_group(
     direction: DedupDirection,
 ) {
     let len = items.len();
+    if len <= 1 {
+        return;
+    }
+
     let mut keep = vec![true; len];
-    for idx in 0..len {
-        let vals = &items[idx].1;
-        let redundant = (0..len).any(|other_idx| {
-            if other_idx == idx || !keep[other_idx] {
-                return false;
+    {
+        let mut seen_singletons = SingletonSet::default();
+        let mut empty_indices = Vec::new();
+        let mut singleton_indices = Vec::new();
+        let mut multi_indices = Vec::new();
+
+        for (idx, (_, vals)) in items.iter().enumerate() {
+            match vals.len() {
+                0 => empty_indices.push(idx),
+                1 => {
+                    if seen_singletons.insert_singleton(vals) {
+                        singleton_indices.push(idx);
+                    } else {
+                        keep[idx] = false;
+                    }
+                }
+                2.. => multi_indices.push(idx),
             }
-            let other = &items[other_idx].1;
-            if vals == other {
-                other_idx < idx
-            } else {
-                match direction {
-                    DedupDirection::KeepSmaller => other.is_subset_of(vals),
-                    DedupDirection::KeepLarger => vals.is_subset_of(other),
+        }
+
+        if !empty_indices.is_empty() {
+            match direction {
+                DedupDirection::KeepSmaller => {
+                    let first_empty = empty_indices[0];
+                    keep.fill(false);
+                    keep[first_empty] = true;
+                    singleton_indices.clear();
+                    multi_indices.clear();
+                }
+                DedupDirection::KeepLarger => {
+                    let has_non_empty = !singleton_indices.is_empty() || !multi_indices.is_empty();
+                    let skip = usize::from(!has_non_empty);
+                    for &idx in &empty_indices[skip..] {
+                        keep[idx] = false;
+                    }
                 }
             }
-        });
-        if redundant {
-            keep[idx] = false;
+        }
+
+        if !multi_indices.is_empty() {
+            match direction {
+                DedupDirection::KeepLarger => {
+                    let mut multi_union = SingletonSet::default();
+                    for &idx in &multi_indices {
+                        multi_union.insert_all(&items[idx].1);
+                    }
+                    for &idx in &singleton_indices {
+                        if multi_union.contains_singleton(&items[idx].1) {
+                            keep[idx] = false;
+                        }
+                    }
+                }
+                DedupDirection::KeepSmaller => {
+                    for &idx in &multi_indices {
+                        if seen_singletons.intersects(&items[idx].1) {
+                            keep[idx] = false;
+                        }
+                    }
+                }
+            }
+
+            let mut checks_remaining = MAX_SUBSUMPTION_CHECKS;
+            'outer: for &idx in &multi_indices {
+                if !keep[idx] {
+                    continue;
+                }
+                let vals = &items[idx].1;
+                for &other_idx in &multi_indices {
+                    if other_idx == idx || !keep[other_idx] {
+                        continue;
+                    }
+                    if checks_remaining == 0 {
+                        break 'outer;
+                    }
+                    checks_remaining -= 1;
+                    let other = &items[other_idx].1;
+                    let redundant = if vals == other {
+                        other_idx < idx
+                    } else {
+                        match direction {
+                            DedupDirection::KeepSmaller => other.is_subset_of(vals),
+                            DedupDirection::KeepLarger => vals.is_subset_of(other),
+                        }
+                    };
+                    if redundant {
+                        keep[idx] = false;
+                        break;
+                    }
+                }
+            }
         }
     }
+
     let mut idx = 0;
     items.retain(|_| {
         let kept = keep[idx];
@@ -1087,10 +1402,9 @@ where
         if est.primary_clauses.is_empty() {
             return Ok(Vec::new());
         }
-        for clause in est.primary_clauses {
-            push_unique_primary_clause(&mut clauses, clause);
-        }
+        clauses.extend(est.primary_clauses);
     }
+    dedup_primary_clauses_in_place(&mut clauses);
     Ok(clauses)
 }
 
@@ -1112,8 +1426,31 @@ where
 {
     match condition {
         Condition::Filter(filter) => estimate_filter_in_context(ctx, filter, total),
-        Condition::Field(_)
-        | Condition::IsEmpty(_)
+        Condition::Field(field_condition) => {
+            if let Some(raw) = extract_exact_match(condition) {
+                let is_multi_value = match raw.values {
+                    RawExactMatchValuesRef::Strings(set) => set.len() >= 2,
+                    RawExactMatchValuesRef::Integers(set) => set.len() >= 2,
+                    RawExactMatchValuesRef::String(_)
+                    | RawExactMatchValuesRef::Integer(_)
+                    | RawExactMatchValuesRef::Bool(_) => false,
+                };
+                if is_multi_value
+                    && let Some(index) = ctx.get_exact_match_index(raw.key, raw.kind)?
+                    && index.is_single_valued()
+                    && let Some(values) = canonicalize_values(raw.values, Some(index))
+                    && let Some(sum) = ctx.sum_exact_match_values(raw.key, &values)?
+                {
+                    return Ok(CardinalityEstimation::exact(sum)
+                        .bounded_by(total)
+                        .with_primary_clause(PrimaryCondition::Condition(Box::new(
+                            field_condition.clone(),
+                        ))));
+                }
+            }
+            ctx.estimate_leaf(condition, total)
+        }
+        Condition::IsEmpty(_)
         | Condition::IsNull(_)
         | Condition::HasId(_)
         | Condition::HasVector(_)
@@ -1208,6 +1545,14 @@ where
     I: Fn(&JsonPath, ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>>,
     S: Fn(&JsonPath, &ExactMatchValues) -> OperationResult<Option<usize>>,
 {
+    let (raw_should, remaining_min_should) = match min_should {
+        Some(MinShould {
+            conditions,
+            min_count: 1,
+        }) if raw_should.is_empty() && !conditions.is_empty() => (conditions.as_slice(), None),
+        Some(_) | None => (raw_should, min_should),
+    };
+
     if has_identical_contradiction(flat_must, flat_must_not) {
         return Ok(empty_contradiction_estimation());
     }
@@ -1392,7 +1737,7 @@ where
     if let Some(MinShould {
         conditions,
         min_count,
-    }) = min_should
+    }) = remaining_min_should
     {
         filter_estimations.push(estimate_min_should_with_exact_match(
             ctx, conditions, *min_count, total,
@@ -1645,10 +1990,8 @@ where
         .map(|condition| estimate_condition_with_exact_match(ctx, condition, total))
         .collect();
     let mut estimation = CardinalityEstimation::exact(sum).bounded_by(total);
-    let mut primary_clauses = Vec::new();
-    for clause in min_should_primary_clauses(&estimations?, min_count) {
-        push_unique_primary_clause(&mut primary_clauses, clause);
-    }
+    let mut primary_clauses = min_should_primary_clauses(&estimations?, min_count);
+    dedup_primary_clauses_in_place(&mut primary_clauses);
     estimation.primary_clauses = primary_clauses;
     Ok(Some(estimation))
 }
@@ -1717,6 +2060,7 @@ fn branch_combination_is_impossible<'b, 'f>(
     key_metas: &[Option<ExactMatchIndex>],
     combo: &[usize],
     scratch: &mut ComboScratch<'b, 'f>,
+    work_budget: &mut usize,
 ) -> bool {
     let mut any_general_must = false;
     let mut any_general_must_not = false;
@@ -1746,6 +2090,10 @@ fn branch_combination_is_impossible<'b, 'f>(
         }
     }
 
+    if *work_budget == 0 {
+        return false;
+    }
+
     for &idx in combo {
         let branch = &branches[idx];
         for entry in &branch.exact_must {
@@ -1770,16 +2118,17 @@ fn branch_combination_is_impossible<'b, 'f>(
     for key_id in scratch.touched_keys.drain(..) {
         let must_vals = &scratch.must_by_key[key_id];
         let must_not_vals = &scratch.must_not_by_key[key_id];
-        if !impossible && !must_vals.is_empty() {
+        if !impossible && !must_vals.is_empty() && *work_budget > 0 {
             impossible = (!must_not_vals.is_empty()
                 && must_vals
                     .iter()
-                    .any(|vals| vals.is_subset_of_union(must_not_vals)))
+                    .any(|vals| vals.is_subset_of_union(must_not_vals, work_budget)))
                 || (must_vals.len() >= 2
                     && key_metas[key_id].is_some_and(ExactMatchIndex::is_single_valued)
                     && ExactMatchValues::intersection_minus_union_is_empty(
                         must_vals,
                         must_not_vals,
+                        work_budget,
                     ));
         }
         scratch.must_by_key[key_id].clear();
@@ -1934,8 +2283,15 @@ where
         touched_keys: Vec::new(),
     };
     let mut intersection_estimations = Vec::new();
+    let mut work_budget = MIN_SHOULD_MAX_VALUE_WORK;
     for combo in (0..conditions.len()).combinations(min_count) {
-        if branch_combination_is_impossible(&branches, &key_metas, &combo, &mut scratch) {
+        if branch_combination_is_impossible(
+            &branches,
+            &key_metas,
+            &combo,
+            &mut scratch,
+            &mut work_budget,
+        ) {
             continue;
         }
         let combo_counts = combo.into_iter().map(|idx| counts[idx].clone()).collect();
@@ -3782,5 +4138,282 @@ mod tests {
             PrimaryCondition::Condition(field) => assert_eq!(field.key.to_string(), "z_first"),
             other => panic!("expected Condition primary clause, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn min_should_min_count_one_groups_with_must_not_and_keeps_should_conjunction() {
+        let bool_idx = MockExactIndex::bool_idx(ValueMultiplicity::SingleValued, 50, 50);
+        let filter = Filter {
+            must: None,
+            should: None,
+            min_should: Some(MinShould {
+                conditions: vec![match_bool("flag", true), match_bool("flag", false)],
+                min_count: 1,
+            }),
+            must_not: Some(vec![match_bool("flag", false)]),
+        };
+        let (est, _) = run_with_mocks(&[("flag", bool_idx)], &filter, 100);
+        assert!(est.equals_min_exp_max(&CardinalityEstimation::exact(50)));
+
+        // When `should` is also present, `min_should(min_count: 1)` remains conjoined, not merged.
+        let kw = MockExactIndex::keyword(
+            ValueMultiplicity::SingleValued,
+            &[("a", 20), ("b", 30), ("c", 50)],
+        );
+        let both = Filter {
+            must: None,
+            should: Some(vec![match_str("k", "a"), match_str("k", "b")]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("k", "b"), match_str("k", "c")],
+                min_count: 1,
+            }),
+            must_not: Some(vec![match_str("k", "a")]),
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &both, 100);
+        // `should` grouped with `must_not` yields {b} = 30; `min_should` yields {b, c} = 80;
+        // conjoined independently gives 30 * 80 / 100 = 24 (not 80).
+        assert_eq!((est.min, est.exp, est.max), (10, 24, 30));
+
+        // Empty `min_should` with `min_count: 1` remains an empty contradiction.
+        let empty = Filter::new_min_should(MinShould {
+            conditions: Vec::new(),
+            min_count: 1,
+        });
+        let (est, _) = run_with_mocks(&[("k", kw)], &empty, 100);
+        assert_empty_contradiction(&est);
+    }
+
+    #[test]
+    fn min_should_mixed_value_work_budget_bounds_large_sets() {
+        let mut kw_counts = Vec::with_capacity(17 * 1_000);
+        let mut branches = Vec::with_capacity(18);
+        let owned_strings: Vec<Vec<String>> = (0..17)
+            .map(|b| (0..1_000).map(|i| format!("b{b}_v{i}")).collect())
+            .collect();
+        for values in &owned_strings {
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            branches.push(match_any_str("k", &refs));
+            for v in values {
+                kw_counts.push((v.as_str(), 1usize));
+            }
+        }
+        branches.push(match_int("other", 1));
+
+        let kw = MockExactIndex::keyword(ValueMultiplicity::SingleValued, &kw_counts);
+        let other = MockExactIndex::integer(ValueMultiplicity::SingleValued, &[(1, 5_000)]);
+        let filter = Filter::new_min_should(MinShould {
+            conditions: branches,
+            min_count: 9,
+        });
+        let (est, _) = run_with_mocks(&[("k", kw), ("other", other)], &filter, 20_000);
+        // Budget exhaustion keeps unexamined combinations conservatively instead of returning 0.
+        assert!(
+            est.exp > 0 || est.max > 0,
+            "expected conservative estimate: {est:?}"
+        );
+        assert!(!est.equals_min_exp_max(&CardinalityEstimation::exact(0)));
+
+        // `intersection_minus_union_is_empty` iterates over the smallest set in `must`.
+        let large: ExactMatchValues = ExactMatchValues::Integers((0..10_000).collect());
+        let small: ExactMatchValues = ExactMatchValues::Integers(singleton_set(9_999));
+        let excluded: ExactMatchValues = ExactMatchValues::Integers(singleton_set(9_999));
+        let mut budget = 10usize;
+        assert!(ExactMatchValues::intersection_minus_union_is_empty(
+            &[&large, &small],
+            &[&excluded],
+            &mut budget,
+        ));
+        assert!(budget > 0);
+    }
+
+    #[test]
+    fn dedup_exact_match_group_singleton_fast_path_and_subsumption() {
+        // Large distinct singletons plus duplicates preserve first-seen order in O(N).
+        let owned_conds: Vec<Condition> = (0..5_000)
+            .map(|i| match_str("k", &format!("v{i}")))
+            .collect();
+        let mut items: Vec<(&Condition, ExactMatchValues)> = Vec::with_capacity(5_500);
+        for (i, cond) in owned_conds.iter().enumerate() {
+            items.push((
+                cond,
+                ExactMatchValues::Strings(singleton_set(format!("v{i}"))),
+            ));
+            if i % 10 == 0 {
+                items.push((
+                    cond,
+                    ExactMatchValues::Strings(singleton_set(format!("v{i}"))),
+                ));
+            }
+        }
+        dedup_exact_match_group(&mut items, DedupDirection::KeepLarger);
+        assert_eq!(items.len(), 5_000);
+        for (i, (_, vals)) in items.iter().enumerate() {
+            assert_eq!(
+                vals,
+                &ExactMatchValues::Strings(singleton_set(format!("v{i}")))
+            );
+        }
+
+        // Mixed singleton and multi-value subsumption in both directions.
+        let c_a = match_str("k", "a");
+        let c_b = match_str("k", "b");
+        let c_c = match_str("k", "c");
+        let c_ab = match_any_str("k", &["a", "b"]);
+        let c_abc = match_any_str("k", &["a", "b", "c"]);
+        let c_cd = match_any_str("k", &["c", "d"]);
+
+        let vals_a = ExactMatchValues::Strings(singleton_set("a".to_string()));
+        let vals_b = ExactMatchValues::Strings(singleton_set("b".to_string()));
+        let vals_c = ExactMatchValues::Strings(singleton_set("c".to_string()));
+        let vals_ab =
+            ExactMatchValues::Strings(["a", "b"].into_iter().map(str::to_string).collect());
+        let vals_abc =
+            ExactMatchValues::Strings(["a", "b", "c"].into_iter().map(str::to_string).collect());
+        let vals_cd =
+            ExactMatchValues::Strings(["c", "d"].into_iter().map(str::to_string).collect());
+
+        let mut keep_larger = vec![
+            (&c_a, vals_a.clone()),
+            (&c_a, vals_a.clone()),
+            (&c_ab, vals_ab.clone()),
+            (&c_ab, vals_ab.clone()),
+            (&c_abc, vals_abc.clone()),
+            (&c_c, vals_c.clone()),
+        ];
+        dedup_exact_match_group(&mut keep_larger, DedupDirection::KeepLarger);
+        assert_eq!(keep_larger.len(), 1);
+        assert_eq!(keep_larger[0].1, vals_abc);
+
+        let mut keep_smaller = vec![
+            (&c_ab, vals_ab.clone()),
+            (&c_a, vals_a.clone()),
+            (&c_a, vals_a.clone()),
+            (&c_abc, vals_abc.clone()),
+            (&c_cd, vals_cd.clone()),
+            (&c_b, vals_b.clone()),
+        ];
+        dedup_exact_match_group(&mut keep_smaller, DedupDirection::KeepSmaller);
+        assert_eq!(keep_smaller.len(), 3);
+        assert_eq!(keep_smaller[0].1, vals_a);
+        assert_eq!(keep_smaller[1].1, vals_cd);
+        assert_eq!(keep_smaller[2].1, vals_b);
+
+        // BoolSet singleton <-> Both subsumption.
+        let b_true = match_bool("flag", true);
+        let b_false = match_bool("flag", false);
+        let mut bool_larger = vec![
+            (&b_true, ExactMatchValues::Bools(BoolSet::TrueOnly)),
+            (&b_false, ExactMatchValues::Bools(BoolSet::Both)),
+            (&b_false, ExactMatchValues::Bools(BoolSet::FalseOnly)),
+        ];
+        dedup_exact_match_group(&mut bool_larger, DedupDirection::KeepLarger);
+        assert_eq!(bool_larger.len(), 1);
+        assert_eq!(bool_larger[0].1, ExactMatchValues::Bools(BoolSet::Both));
+
+        let mut bool_smaller = vec![
+            (&b_false, ExactMatchValues::Bools(BoolSet::Both)),
+            (&b_true, ExactMatchValues::Bools(BoolSet::TrueOnly)),
+            (&b_true, ExactMatchValues::Bools(BoolSet::TrueOnly)),
+        ];
+        dedup_exact_match_group(&mut bool_smaller, DedupDirection::KeepSmaller);
+        assert_eq!(bool_smaller.len(), 1);
+        assert_eq!(
+            bool_smaller[0].1,
+            ExactMatchValues::Bools(BoolSet::TrueOnly)
+        );
+
+        // Empty set handling in both directions.
+        let c_empty = match_any_str("k", &[]);
+        let vals_empty =
+            ExactMatchValues::Strings(IndexSet::with_hasher(FnvBuildHasher::default()));
+        let mut empty_smaller = vec![
+            (&c_a, vals_a.clone()),
+            (&c_empty, vals_empty.clone()),
+            (&c_empty, vals_empty.clone()),
+        ];
+        dedup_exact_match_group(&mut empty_smaller, DedupDirection::KeepSmaller);
+        assert_eq!(empty_smaller.len(), 1);
+        assert_eq!(empty_smaller[0].1, vals_empty);
+
+        let mut empty_larger = vec![(&c_empty, vals_empty.clone()), (&c_a, vals_a.clone())];
+        dedup_exact_match_group(&mut empty_larger, DedupDirection::KeepLarger);
+        assert_eq!(empty_larger.len(), 1);
+        assert_eq!(empty_larger[0].1, vals_a);
+
+        // Many multi-value sets stay bounded while still deduplicating singletons.
+        let mut bounded: Vec<(&Condition, ExactMatchValues)> = Vec::new();
+        for i in 0..100i64 {
+            bounded.push((
+                &c_a,
+                ExactMatchValues::Integers([i, i + 1_000].into_iter().collect()),
+            ));
+        }
+        bounded.push((&c_a, ExactMatchValues::Integers(singleton_set(5_000))));
+        bounded.push((&c_a, ExactMatchValues::Integers(singleton_set(5_000))));
+        dedup_exact_match_group(&mut bounded, DedupDirection::KeepLarger);
+        assert_eq!(bounded.len(), 101);
+    }
+
+    #[test]
+    fn combine_should_estimations_dedup_preserves_order_and_fallback() {
+        let field_a = FieldCondition::new_match(
+            JsonPath::new("a"),
+            Match::new_value(ValueVariants::String("x".to_string())),
+        );
+        let field_b = FieldCondition::new_match(
+            JsonPath::new("b"),
+            Match::new_value(ValueVariants::String("y".to_string())),
+        );
+        let clause_a = PrimaryCondition::Condition(Box::new(field_a.clone()));
+        let clause_b = PrimaryCondition::Condition(Box::new(field_b.clone()));
+        let clause_vec = PrimaryCondition::HasVector("dense".to_string());
+        let clause_ids = PrimaryCondition::Ids(ResolvedHasId {
+            point_ids: MaybeArc::no_arc([ExtendedPointId::NumId(1)].into_iter().collect()),
+            resolved_point_offsets: vec![1],
+        });
+
+        let estimations = vec![
+            CardinalityEstimation::exact(10).with_primary_clause(clause_b.clone()),
+            CardinalityEstimation::exact(20).with_primary_clause(clause_vec.clone()),
+            CardinalityEstimation::exact(10).with_primary_clause(clause_b.clone()),
+            CardinalityEstimation::exact(30).with_primary_clause(clause_ids.clone()),
+            CardinalityEstimation::exact(20).with_primary_clause(clause_vec.clone()),
+            CardinalityEstimation::exact(40).with_primary_clause(clause_a.clone()),
+            CardinalityEstimation::exact(30).with_primary_clause(clause_ids.clone()),
+            CardinalityEstimation::exact(40).with_primary_clause(clause_a.clone()),
+        ];
+        let combined = combine_should_estimations(estimations.clone(), 1_000);
+        let conditions: Vec<&PrimaryCondition> = combined
+            .primary_clauses
+            .iter()
+            .map(|c| &c.condition)
+            .collect();
+        assert_eq!(
+            conditions,
+            vec![&clause_b, &clause_vec, &clause_ids, &clause_a]
+        );
+
+        // If any branch lacks primary clauses, fall back to full scan (empty clauses).
+        let mut with_unindexed = estimations;
+        with_unindexed.push(CardinalityEstimation::exact(50));
+        let combined = combine_should_estimations(with_unindexed, 1_000);
+        assert!(combined.primary_clauses.is_empty());
+
+        // Large distinct-field `should` deduplicates cleanly in O(N).
+        let mut many = Vec::with_capacity(5_500);
+        for i in 0..5_000 {
+            let field = FieldCondition::new_match(
+                JsonPath::new(&format!("f{i}")),
+                Match::new_value(ValueVariants::Integer(i)),
+            );
+            let est = CardinalityEstimation::exact(1)
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(field)));
+            if i % 10 == 0 {
+                many.push(est.clone());
+            }
+            many.push(est);
+        }
+        let combined = combine_should_estimations(many, 10_000);
+        assert_eq!(combined.primary_clauses.len(), 5_000);
     }
 }

@@ -25,11 +25,14 @@ use crate::common::operation_error::OperationError;
 use crate::common::utils::IndexesMap;
 use crate::data_types::index::{IntegerIndexParams, KeywordIndexParams, UuidIndexParams};
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
-use crate::entry::{NonAppendableSegmentEntry, SegmentEntry, StorageSegmentEntry};
+use crate::entry::{
+    NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry, StorageSegmentEntry,
+};
 use crate::fixtures::payload_context_fixture::{
     create_id_tracker_fixture, create_payload_storage_fixture, create_struct_payload_index,
 };
 use crate::fixtures::payload_fixtures::INT_KEY;
+use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::{
     ExactMatchKind, ExactMatchValues, FieldIndexRead as _, PayloadFieldIndexRead,
 };
@@ -1603,4 +1606,186 @@ fn nested_field_index_returns_none_for_exact_match() {
         None
     );
     assert_eq!(nested.single_valued_exact_match_sum(&values).unwrap(), None);
+}
+
+#[test]
+fn tombstone_only_delete_falls_back_for_must_not_and_match_any() {
+    let _scope = ambient::test_guard();
+
+    // Case (a): 2 "a", 2 "b", 4 "c"; tombstone all "a" and "b" without clearing postings.
+    {
+        let dir = Builder::new()
+            .prefix("tombstone_must_not")
+            .tempdir()
+            .unwrap();
+        let mut segment = build_simple_segment(&dir.path().join("src"), 2, Distance::Dot).unwrap();
+        for i in 0..8u64 {
+            let value = if i < 2 {
+                "a"
+            } else if i < 4 {
+                "b"
+            } else {
+                "c"
+            };
+            segment
+                .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            let payload: Payload = serde_json::from_value(json!({ "k": value })).unwrap();
+            segment.set_full_payload(i + 1, i.into(), &payload).unwrap();
+        }
+        segment
+            .create_field_index(
+                100,
+                &JsonPath::new("k"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+
+        segment.appendable_flag = false;
+        segment.append_only_mutations = true;
+        for id in 0..4u64 {
+            assert!(segment.delete_point(200 + id, id.into()).unwrap());
+        }
+        assert_eq!(segment.id_tracker.borrow().deleted_point_count(), 4);
+        assert_eq!(segment.available_point_count(), 4);
+
+        let must_not_ab = Filter {
+            must: None,
+            must_not: Some(vec![match_str_cond("k", "a"), match_str_cond("k", "b")]),
+            should: None,
+            min_should: None,
+        };
+        let disjoint_must = Filter {
+            must: Some(vec![match_str_cond("k", "a"), match_str_cond("k", "b")]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let must_excluded = Filter {
+            must: Some(vec![match_str_cond("k", "a")]),
+            must_not: Some(vec![match_str_cond("k", "a"), match_str_cond("k", "b")]),
+            should: None,
+            min_should: None,
+        };
+
+        segment.payload_index.borrow().with_view(|view| {
+            // Must NOT return exact (0, 0, 0) when tombstoned postings remain in the index.
+            let est = view.estimate_cardinality(&must_not_ab).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (0, 1, 2), "{est:?}");
+
+            // Multiplicity metadata stays active, so exact contradictions still yield 0.
+            let est = view.estimate_cardinality(&disjoint_must).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (0, 0, 0), "{est:?}");
+
+            let est = view.estimate_cardinality(&must_excluded).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (0, 0, 0), "{est:?}");
+        });
+    }
+
+    // Case (b): 3 "a", 3 "b", 4 "c" across keyword, integer, and UUID; tombstone 1 "a" and 1 "b".
+    {
+        let dir = Builder::new()
+            .prefix("tombstone_match_any")
+            .tempdir()
+            .unwrap();
+        let mut segment = build_simple_segment(&dir.path().join("src"), 2, Distance::Dot).unwrap();
+
+        let u1_lower = "550e8400-e29b-41d4-a716-446655440000";
+        let u1_upper = "550E8400-E29B-41D4-A716-446655440000";
+        let u2 = "660e8400-e29b-41d4-a716-446655440000";
+        let u3 = "770e8400-e29b-41d4-a716-446655440000";
+
+        for i in 0..10u64 {
+            let (kw, int_val, uuid_val) = if i < 3 {
+                ("a", 1i64, u1_lower)
+            } else if i < 6 {
+                ("b", 2i64, u2)
+            } else {
+                ("c", 3i64, u3)
+            };
+            segment
+                .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            let payload: Payload = serde_json::from_value(json!({
+                "kw": kw,
+                "num": int_val,
+                "uid": uuid_val,
+            }))
+            .unwrap();
+            segment.set_full_payload(i + 1, i.into(), &payload).unwrap();
+        }
+        segment
+            .create_field_index(
+                100,
+                &JsonPath::new("kw"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+        segment
+            .create_field_index(
+                101,
+                &JsonPath::new("num"),
+                Some(&PayloadFieldSchema::FieldParams(
+                    PayloadSchemaParams::Integer(IntegerIndexParams {
+                        lookup: Some(true),
+                        range: Some(false),
+                        ..Default::default()
+                    }),
+                )),
+            )
+            .unwrap();
+        segment
+            .create_field_index(
+                102,
+                &JsonPath::new("uid"),
+                Some(&PayloadFieldSchema::FieldParams(PayloadSchemaParams::Uuid(
+                    UuidIndexParams::default(),
+                ))),
+            )
+            .unwrap();
+
+        let kw_any = Filter::new_must(match_any_str_cond("kw", &["a", "b"]));
+        let int_any = Filter::new_must(match_any_int_cond("num", &[1, 2]));
+        let uuid_any = Filter::new_must(match_any_str_cond("uid", &[u1_lower, u2]));
+        let uuid_alias = Filter::new_must(match_any_str_cond("uid", &[u1_lower, u1_upper]));
+        let uuid_invalid = Filter::new_must(match_any_str_cond("uid", &[u1_lower, "not-a-uuid"]));
+
+        // Without tombstones, standalone Match::Any is exact and UUID aliases collapse cleanly.
+        segment.payload_index.borrow().with_view(|view| {
+            for (label, filter) in [("kw", &kw_any), ("int", &int_any), ("uuid", &uuid_any)] {
+                let est = view.estimate_cardinality(filter).unwrap();
+                assert_eq!((est.min, est.exp, est.max), (6, 6, 6), "{label}");
+                assert_eq!(est.primary_clauses.len(), 1, "{label}");
+            }
+
+            let est = view.estimate_cardinality(&uuid_alias).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (3, 3, 3), "{est:?}");
+
+            let est = view.estimate_cardinality(&uuid_invalid).unwrap();
+            assert_eq!((est.min, est.max), (0, 10), "{est:?}");
+        });
+
+        // Tombstone 1 "a" (id 0) and 1 "b" (id 3) without clearing payload indexes.
+        segment.appendable_flag = false;
+        segment.append_only_mutations = true;
+        assert!(segment.delete_point(200, 0.into()).unwrap());
+        assert!(segment.delete_point(201, 3.into()).unwrap());
+        assert_eq!(segment.id_tracker.borrow().deleted_point_count(), 2);
+        assert_eq!(segment.available_point_count(), 8);
+
+        segment.payload_index.borrow().with_view(|view| {
+            for (label, filter) in [("kw", &kw_any), ("int", &int_any), ("uuid", &uuid_any)] {
+                let est = view.estimate_cardinality(filter).unwrap();
+                assert_eq!((est.min, est.exp, est.max), (3, 5, 6), "{label}: {est:?}");
+                assert_eq!(est.primary_clauses.len(), 1, "{label}");
+            }
+
+            // `uuid.rs` collapses canonical UUID aliases into a single posting lookup.
+            let est = view.estimate_cardinality(&uuid_alias).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (3, 3, 3), "{est:?}");
+
+            let est = view.estimate_cardinality(&uuid_invalid).unwrap();
+            assert_eq!((est.min, est.max), (0, 8), "{est:?}");
+        });
+    }
 }

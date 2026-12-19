@@ -50,6 +50,7 @@ where
 
     fn estimate_cardinality(&self, query: &Filter) -> OperationResult<CardinalityEstimation> {
         let available_points = self.available_point_count();
+        let has_deleted_points = self.id_tracker.deleted_point_count() > 0;
         let estimator = |condition: &Condition| {
             self.condition_cardinality(condition, None, DeferredBehavior::VisibleOnly)
         };
@@ -63,6 +64,10 @@ where
                 .transpose()
         };
         let sum_exact_match_values = |key: &JsonPath, values: &ExactMatchValues| {
+            if has_deleted_points {
+                // Postings may still include tombstoned points outside `available_points`.
+                return Ok(None);
+            }
             let Some(indexes) = self.field_indexes.get(key) else {
                 return Ok(None);
             };
