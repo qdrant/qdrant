@@ -13,8 +13,8 @@ use memchr::memmem::Finder;
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::stat_tools::number_of_selected_points;
+use crate::index::field_index::{CardinalityEstimation, ValueMultiplicity};
 use crate::index::payload_config::{IndexMutability, StorageType};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -367,6 +367,44 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
             },
         }
     }
+}
+
+/// Determines point-level multiplicity from O(1) RAM counters without reading postings.
+///
+/// Every indexed point has at least one distinct value, so `values_count == indexed_points`
+/// holds if and only if every indexed point holds exactly one value.
+#[must_use]
+pub(crate) fn exact_match_multiplicity<'a, N, T>(index: &T) -> ValueMultiplicity
+where
+    N: MapIndexKey + ?Sized + 'a,
+    T: MapIndexRead<'a, N>,
+{
+    let indexed_points = index.get_indexed_points();
+    if indexed_points > 0 && index.get_values_count() == indexed_points {
+        ValueMultiplicity::SingleValued
+    } else {
+        ValueMultiplicity::PotentiallyMultiValued
+    }
+}
+
+/// Sums posting counts for distinct `values` when `index` is single-valued.
+pub(crate) fn single_valued_exact_match_sum<'a, 'v, N, T>(
+    index: &T,
+    values: impl Iterator<Item = &'v N>,
+) -> OperationResult<Option<usize>>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    T: MapIndexRead<'a, N>,
+{
+    match exact_match_multiplicity(index) {
+        ValueMultiplicity::SingleValued => {}
+        ValueMultiplicity::PotentiallyMultiValued => return Ok(None),
+    }
+    let mut sum = 0usize;
+    index.count_for_values_batch(values, |count| {
+        sum = sum.saturating_add(count.unwrap_or(0));
+    })?;
+    Ok(Some(sum))
 }
 
 /// Default implementation for [`MapIndexRead::count_for_values_batch`].

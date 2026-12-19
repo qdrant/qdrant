@@ -5,18 +5,25 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use serde_json::Value;
 
 use super::field_index::FieldIndex;
-use super::field_index_read::FieldIndexRead;
+use super::field_index_read::{ExactMatchIndex, ExactMatchKind, ExactMatchValues, FieldIndexRead};
 use super::payload_field_index::PayloadFieldIndexRead;
 use crate::common::operation_error::OperationResult;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::condition_checker::ConditionCheckerEnum;
-use crate::index::field_index::bool_index::BoolIndexRead;
+use crate::index::field_index::bool_index::{
+    BoolIndexRead, exact_match_multiplicity as bool_exact_match_multiplicity,
+    single_valued_exact_match_sum as bool_single_valued_exact_match_sum,
+};
 use crate::index::field_index::facet_index::{FacetIndex, FacetIndexEnum};
 use crate::index::field_index::full_text_index::full_text_index_read::{
     FullTextIndexRead, fill_text_statistics, score_bm25,
 };
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::geo_index::GeoIndexRead;
+use crate::index::field_index::map_index::read_ops::{
+    exact_match_multiplicity as map_exact_match_multiplicity,
+    single_valued_exact_match_sum as map_single_valued_exact_match_sum,
+};
 use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView, NumericView};
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
@@ -382,6 +389,89 @@ impl FieldIndexRead for FieldIndex {
             | FieldIndex::UuidIndex(_)
             | FieldIndex::UuidMapIndex(_)
             | FieldIndex::NullIndex(_) => Ok(None),
+        }
+    }
+
+    fn exact_match_index(&self, kind: ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>> {
+        match self {
+            FieldIndex::KeywordIndex(index) => match kind {
+                ExactMatchKind::Strings => Ok(Some(ExactMatchIndex::Keyword {
+                    multiplicity: map_exact_match_multiplicity(index),
+                })),
+                ExactMatchKind::Integers | ExactMatchKind::Bools => Ok(None),
+            },
+            FieldIndex::IntMapIndex(index) => match kind {
+                ExactMatchKind::Integers => Ok(Some(ExactMatchIndex::Integer {
+                    multiplicity: map_exact_match_multiplicity(index),
+                })),
+                ExactMatchKind::Strings | ExactMatchKind::Bools => Ok(None),
+            },
+            FieldIndex::UuidMapIndex(index) => match kind {
+                ExactMatchKind::Strings => Ok(Some(ExactMatchIndex::Uuid {
+                    multiplicity: map_exact_match_multiplicity(index),
+                })),
+                ExactMatchKind::Integers | ExactMatchKind::Bools => Ok(None),
+            },
+            FieldIndex::BoolIndex(index) => match kind {
+                ExactMatchKind::Bools => Ok(Some(ExactMatchIndex::Bool {
+                    multiplicity: bool_exact_match_multiplicity(index)?,
+                })),
+                ExactMatchKind::Strings | ExactMatchKind::Integers => Ok(None),
+            },
+            FieldIndex::IntIndex(_)
+            | FieldIndex::DatetimeIndex(_)
+            | FieldIndex::FloatIndex(_)
+            | FieldIndex::GeoIndex(_)
+            | FieldIndex::FullTextIndex(_)
+            | FieldIndex::UuidIndex(_)
+            | FieldIndex::NullIndex(_)
+            | FieldIndex::Nested(_) => Ok(None),
+        }
+    }
+
+    fn single_valued_exact_match_sum(
+        &self,
+        values: &ExactMatchValues,
+    ) -> OperationResult<Option<usize>> {
+        match self {
+            FieldIndex::KeywordIndex(index) => match values {
+                ExactMatchValues::Strings(strings) => {
+                    map_single_valued_exact_match_sum(index, strings.iter().map(String::as_str))
+                }
+                ExactMatchValues::Integers(_)
+                | ExactMatchValues::Uuids(_)
+                | ExactMatchValues::Bools(_) => Ok(None),
+            },
+            FieldIndex::IntMapIndex(index) => match values {
+                ExactMatchValues::Integers(integers) => {
+                    map_single_valued_exact_match_sum(index, integers.iter())
+                }
+                ExactMatchValues::Strings(_)
+                | ExactMatchValues::Uuids(_)
+                | ExactMatchValues::Bools(_) => Ok(None),
+            },
+            FieldIndex::UuidMapIndex(index) => match values {
+                ExactMatchValues::Uuids(uuids) => {
+                    map_single_valued_exact_match_sum(index, uuids.iter())
+                }
+                ExactMatchValues::Strings(_)
+                | ExactMatchValues::Integers(_)
+                | ExactMatchValues::Bools(_) => Ok(None),
+            },
+            FieldIndex::BoolIndex(index) => match values {
+                ExactMatchValues::Bools(bools) => bool_single_valued_exact_match_sum(index, *bools),
+                ExactMatchValues::Strings(_)
+                | ExactMatchValues::Integers(_)
+                | ExactMatchValues::Uuids(_) => Ok(None),
+            },
+            FieldIndex::IntIndex(_)
+            | FieldIndex::DatetimeIndex(_)
+            | FieldIndex::FloatIndex(_)
+            | FieldIndex::GeoIndex(_)
+            | FieldIndex::FullTextIndex(_)
+            | FieldIndex::UuidIndex(_)
+            | FieldIndex::NullIndex(_)
+            | FieldIndex::Nested(_) => Ok(None),
         }
     }
 }

@@ -17,9 +17,10 @@ use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::index::field_index::{
-    CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition,
+    CardinalityEstimation, ExactMatchKind, ExactMatchValues, FacetIndex, FieldIndexRead,
+    PayloadBlockCondition,
 };
-use crate::index::query_estimator::estimate_filter;
+use crate::index::query_estimator::{estimate_filter, estimate_filter_with_exact_match};
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
@@ -49,10 +50,39 @@ where
 
     fn estimate_cardinality(&self, query: &Filter) -> OperationResult<CardinalityEstimation> {
         let available_points = self.available_point_count();
+        let has_deleted_points = self.id_tracker.deleted_point_count() > 0;
         let estimator = |condition: &Condition| {
             self.condition_cardinality(condition, None, DeferredBehavior::VisibleOnly)
         };
-        estimate_filter(&estimator, query, available_points)
+        let exact_match_index = |key: &JsonPath, kind: ExactMatchKind| {
+            let Some(indexes) = self.field_indexes.get(key) else {
+                return Ok(None);
+            };
+            indexes
+                .iter()
+                .find_map(|index| index.exact_match_index(kind).transpose())
+                .transpose()
+        };
+        let sum_exact_match_values = |key: &JsonPath, values: &ExactMatchValues| {
+            if has_deleted_points {
+                // Postings may still include tombstoned points outside `available_points`.
+                return Ok(None);
+            }
+            let Some(indexes) = self.field_indexes.get(key) else {
+                return Ok(None);
+            };
+            indexes
+                .iter()
+                .find_map(|index| index.single_valued_exact_match_sum(values).transpose())
+                .transpose()
+        };
+        estimate_filter_with_exact_match(
+            &estimator,
+            &exact_match_index,
+            &sum_exact_match_values,
+            query,
+            available_points,
+        )
     }
 
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize> {
