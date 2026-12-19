@@ -1,9 +1,12 @@
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
 use common::sorted_slice::SortedSlice;
 use common::types::PointOffsetType;
 use common::universal_io::{
     CachedReadFs, OkUnchanged, PreloadFuture, TypedStorage, UniversalRead, UniversalReadFs,
 };
-use futures::FutureExt as _;
+use futures::FutureExt;
 
 use super::super::chunks::{chunk_name, chunk_open_options, list_chunk_files, read_chunks_from};
 use super::ReadOnlyChunkedVectors;
@@ -15,8 +18,8 @@ use crate::common::operation_error::{OperationError, OperationResult};
 struct ReopenedChunks<S, T> {
     /// Chunks below this index are kept as they are.
     fresh_from: usize,
-    /// Fresh handle for the chunk the previous length ends in, if it changed and was not grown
-    /// in place.
+    /// Fresh handle for the chunk the previous length ends in, if it changed and its tail was
+    /// not applied in place.
     watermark: Option<(usize, TypedStorage<S, T>)>,
     new_chunks: Vec<TypedStorage<S, T>>,
 }
@@ -33,10 +36,9 @@ struct ReopenedChunks<S, T> {
 impl<T: bytemuck::Pod + Send, S: UniversalRead> LiveReload for ReadOnlyChunkedVectors<T, S> {
     type File = S;
 
-    /// A chunk the writer grew by appends keeps its handle if the backend can stage the growth on
-    /// it ([`UniversalRead::live_preload_growth`]): the blocks a caching handle holds survive the
-    /// reload, and the appended vectors are fetched here, before any reader asks for them. Any
-    /// other change to the chunk, or a backend that cannot, opens a fresh handle.
+    /// A watermark chunk the writer appended to keeps its handle if the backend can stage its
+    /// tail on it, see [`stage_watermark_tail`](ReadOnlyChunkedVectors::stage_watermark_tail).
+    /// Otherwise the reload opens a fresh handle for it.
     fn live_preload<Fs: CachedReadFs<File = S>>(
         &self,
         fs: &Fs,
@@ -44,25 +46,14 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> LiveReload for ReadOnlyChunkedVe
         let num_files = list_chunk_files(fs, &self.directory)?.len();
         let last_chunk = self.watermark_chunk();
         let mut futs = Vec::new();
-        let mut grown_in_place = self.grown_in_place.lock();
-        *grown_in_place = None;
+        self.watermark_staged.store(false, Ordering::Relaxed);
 
         let fresh_from = if last_chunk < self.chunks.len().min(num_files) {
             let path = chunk_name(&self.directory, last_chunk);
-            let chunk = &self.chunks[last_chunk];
-            let grew = match fs.cached_file_info(&path) {
-                Some(info) => info.size > chunk.inner.len::<u8>()?,
-                None => false,
-            };
-            let staged = if grew {
-                chunk.live_preload_growth(|path| fs.cached_file_info(path))?
-            } else {
-                None
-            };
-            match staged {
+            match self.stage_watermark_tail(fs, &path)? {
                 Some(fut) => {
-                    futs.push(fut.boxed());
-                    *grown_in_place = Some(last_chunk);
+                    futs.push(fut);
+                    self.watermark_staged.store(true, Ordering::Relaxed);
                 }
                 None => fs.reschedule_open(
                     &path,
@@ -124,14 +115,16 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             return Ok(());
         }
 
-        // Only a growth staged for the chunk the next append still lands in applies.
-        let last_chunk = self.watermark_chunk();
-        let grown_in_place = self.grown_in_place.get_mut().take() == Some(last_chunk);
-        if grown_in_place {
+        // The watermark chunk takes its staged tail in place, or gets a fresh handle.
+        let watermark = if std::mem::take(self.watermark_staged.get_mut()) {
+            let last_chunk = self.watermark_chunk();
             self.chunks[last_chunk].live_reload()?;
-        }
+            None
+        } else {
+            self.reopen_watermark(fs)?
+        };
 
-        let reopened = self.reopen_chunks(fs, grown_in_place)?;
+        let reopened = self.reopen_chunks(fs, watermark)?;
         let capacity = self.capacity_with(&reopened)?;
         if capacity < new_len {
             return Err(OperationError::service_error(format!(
@@ -144,33 +137,70 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
         Ok(())
     }
 
+    /// Stage the tail of the watermark chunk on its open handle, if the listing shows that the
+    /// chunk grew and the backend can ([`UniversalRead::live_preload_tail`]).
+    ///
+    /// The tail starts at the published length, below which the vectors never change: a caching
+    /// handle keeps the blocks it holds of them, and the rest of the chunk is fetched by the
+    /// preload, before any reader asks for it. What the handle held past the published length is
+    /// fetched again, since the writer replaces the vectors of a batch that failed.
+    ///
+    /// A chunk that did not grow is not an appended one: the preallocating writer fills its
+    /// chunks in place, and a truncated chunk shrinks. Those keep getting a fresh handle.
+    fn stage_watermark_tail<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+        path: &Path,
+    ) -> OperationResult<Option<PreloadFuture>> {
+        let chunk = &self.chunks[self.watermark_chunk()];
+        let grew = match fs.cached_file_info(path) {
+            Some(info) => info.size > chunk.inner.len::<u8>()?,
+            None => false,
+        };
+        if !grew {
+            return Ok(None);
+        }
+        let published = (self.len % self.config.chunk_size_vectors) * self.config.dim;
+        let staged = chunk.live_preload_tail(published as u64, |path| fs.cached_file_info(path))?;
+        Ok(staged.map(FutureExt::boxed))
+    }
+
     /// First chunk that can have changed: the one the next append lands in.
     fn watermark_chunk(&self) -> usize {
         self.config.get_chunk_index(self.len)
     }
 
-    /// Open the chunks that can have gained vectors, without touching `self`. A watermark chunk
-    /// already grown in place is kept.
+    /// Fresh handle for the watermark chunk, if it is held and changed.
+    fn reopen_watermark<Fs: UniversalReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Option<(usize, TypedStorage<S, T>)>> {
+        let last_chunk = self.watermark_chunk();
+        if last_chunk >= self.chunks.len() {
+            return Ok(None);
+        }
+        let fresh_chunk = TypedStorage::open(
+            fs,
+            &chunk_name(&self.directory, last_chunk),
+            chunk_open_options(self.advice, self.populate, false),
+            Default::default(),
+        )
+        .ok_unchanged()?;
+        Ok(fresh_chunk.map(|chunk| (last_chunk, chunk)))
+    }
+
+    /// Open the chunks past the watermark one, which can have gained vectors, without touching
+    /// `self`.
     fn reopen_chunks<Fs: UniversalReadFs<File = S>>(
         &self,
         fs: &Fs,
-        watermark_grown_in_place: bool,
+        watermark: Option<(usize, TypedStorage<S, T>)>,
     ) -> OperationResult<ReopenedChunks<S, T>> {
         let last_chunk = self.watermark_chunk();
-
-        let (fresh_from, watermark) = if watermark_grown_in_place {
-            (last_chunk + 1, None)
-        } else if last_chunk < self.chunks.len() {
-            let fresh_chunk = TypedStorage::open(
-                fs,
-                &chunk_name(&self.directory, last_chunk),
-                chunk_open_options(self.advice, self.populate, false),
-                Default::default(),
-            )
-            .ok_unchanged()?;
-            (last_chunk + 1, fresh_chunk.map(|chunk| (last_chunk, chunk)))
+        let fresh_from = if last_chunk < self.chunks.len() {
+            last_chunk + 1
         } else {
-            (last_chunk, None)
+            last_chunk
         };
 
         let new_chunks = read_chunks_from(

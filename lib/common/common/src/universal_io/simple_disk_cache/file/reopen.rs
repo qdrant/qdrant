@@ -12,7 +12,7 @@ use std::sync::Arc;
 use aligned_vec::AVec;
 use futures::FutureExt;
 
-use super::{DiskCache, Growth, ScheduledReopen, SharedFetch, State};
+use super::{DiskCache, ScheduledReopen, SharedFetch, State};
 use crate::generic_consts::Sequential;
 use crate::universal_io::cached_fs::FileInfo;
 use crate::universal_io::simple_disk_cache::pipeline::REMOTE_READ_ALIGNMENT;
@@ -33,7 +33,7 @@ where
 
         // If not previously done, schedule and wait blockingly. A failed fetch
         // is reported by the apply, which owns its error.
-        let _ = futures::executor::block_on(self.live_preload_with_len(None, Growth::OnDemand)?);
+        let _ = futures::executor::block_on(self.live_preload_with_len(None)?);
         self.resolve_pending_reload()?;
 
         Ok(())
@@ -87,6 +87,10 @@ where
                 // resize only after the fetch succeeded
                 local.resize(&self.local_path, target_len)?;
 
+                // The fetch can start below the old length: what the mirror held from there on
+                // is replaced, not kept.
+                local.forget_blocks(blocks_range.clone());
+
                 if !fetched.is_empty() {
                     // SAFETY: `fetched` covers `blocks_range` exactly
                     // (clamped to EOF)
@@ -136,10 +140,9 @@ where
     pub(super) fn live_preload_impl<F: FnOnce(&Path) -> Option<FileInfo>>(
         &self,
         get_file_info: F,
-        growth: Growth,
     ) -> UioResult<SharedFetch> {
         let file_info = get_file_info(&self.remote_path);
-        let fut = self.live_preload_with_len(file_info.as_ref().map(|info| info.size), growth)?;
+        let fut = self.live_preload_with_len(file_info.as_ref().map(|info| info.size))?;
         if let Some(file_info) = file_info {
             self.set_etag(file_info.etag);
         }
@@ -154,14 +157,7 @@ where
     /// apply.
     ///
     /// [`UniversalRead::live_preload`]: crate::universal_io::UniversalRead::live_preload
-    ///
-    /// With [`Growth::Fetch`] an unpopulated file of known length stages its tail fetch too, as a
-    /// populated one does.
-    pub(super) fn live_preload_with_len(
-        &self,
-        known_len: Option<u64>,
-        growth: Growth,
-    ) -> UioResult<SharedFetch> {
+    pub(super) fn live_preload_with_len(&self, known_len: Option<u64>) -> UioResult<SharedFetch> {
         // Wait for scheduled prefill, if any.
         //
         // warn: this will do a length request if uninit, but when using a
@@ -186,8 +182,6 @@ where
             && !scheduled.has_failed()
         {
             let already_staged = match (scheduled, known_len) {
-                // A staged resize does not fetch the growth the caller now asks for.
-                (ScheduledReopen::Resize { .. }, Some(_)) if growth == Growth::Fetch => false,
                 (_, Some(len)) => scheduled.target_len() == Some(len),
                 (ScheduledReopen::UnboundedTail { .. }, None) => true,
                 _ => false,
@@ -195,19 +189,6 @@ where
             if already_staged {
                 return Ok(scheduled.future());
             }
-        }
-
-        let populated = match self.open_options.populate {
-            Populate::Blocking | Populate::PreferBackground => true,
-            Populate::Auto | Populate::No | Populate::Partial(_) => false,
-        };
-        if !populated
-            && growth == Growth::Fetch
-            && let Some(remote_len) = known_len
-            && remote_len != local_len
-        {
-            check_not_shrunk(local_len, remote_len)?;
-            return self.schedule_bounded_tail(scheduled_reopen, local_len, remote_len);
         }
 
         match self.open_options.populate {
@@ -247,14 +228,64 @@ where
         }
     }
 
+    /// Body of [`UniversalRead::live_preload_tail`].
+    ///
+    /// Stages the fetch of everything from `unchanged_len` to the listed end of the file,
+    /// whatever the populate mode. The apply replaces what the mirror held from there on.
+    ///
+    /// [`UniversalRead::live_preload_tail`]: crate::universal_io::UniversalRead::live_preload_tail
+    pub(super) fn live_preload_tail_impl(
+        &self,
+        unchanged_len: u64,
+        file_info: FileInfo,
+    ) -> UioResult<SharedFetch> {
+        let FileInfo {
+            size: remote_len,
+            last_modified: _,
+            etag,
+        } = file_info;
+
+        self.init_state()?;
+
+        let mut state = self.state.lock();
+        let State::Ready {
+            remote: _,
+            local,
+            scheduled_reopen,
+        } = &mut *state
+        else {
+            unreachable!("init_state drives state to Ready");
+        };
+
+        let local_len = local.mmap().len::<u8>()?;
+        check_not_shrunk(local_len, remote_len)?;
+        let from = unchanged_len.min(local_len);
+
+        let future = if from == remote_len {
+            *scheduled_reopen = Some(ScheduledReopen::Unchanged);
+            async { Ok(()) }.boxed().shared()
+        } else if let Some(staged) = scheduled_reopen.as_ref()
+            && staged.fetches_tail(from, remote_len)
+        {
+            staged.future()
+        } else {
+            self.schedule_bounded_tail(scheduled_reopen, from, remote_len)?
+        };
+        drop(state);
+
+        self.set_etag(etag);
+        Ok(future)
+    }
+
+    /// Stage the fetch of the blocks holding the bytes `from..remote_len`.
     fn schedule_bounded_tail(
         &self,
         scheduled_reopen: &mut Option<ScheduledReopen<R>>,
-        local_len: u64,
+        from: u64,
         remote_len: u64,
     ) -> UioResult<SharedFetch> {
-        let (blocks_range, byte_range) = block_aligned_fetch(local_len..remote_len, remote_len)
-            .expect("the byte range is non-empty");
+        let (blocks_range, byte_range) =
+            block_aligned_fetch(from..remote_len, remote_len).expect("the byte range is non-empty");
 
         let new_remote = self.open_remote()?;
         let (tx, rx) = futures::channel::oneshot::channel();

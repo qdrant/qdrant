@@ -164,6 +164,12 @@ impl LocalState {
         Ok(())
     }
 
+    /// Forget the blocks of `blocks_range`: they are fetched, or written, again.
+    pub(super) fn forget_blocks(&mut self, blocks_range: Range<u32>) {
+        self.fetched.get_mut().remove_range(blocks_range);
+        *self.fully_populated.get_mut() = false;
+    }
+
     /// Write `bytes` at byte `offset` of the mirror, without marking any block fetched.
     pub(super) fn write_at(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
         self.mmap.get_mut().write(offset, bytes)

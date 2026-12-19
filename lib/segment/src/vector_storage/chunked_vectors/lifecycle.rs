@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use common::mmap::AdviceSetting;
 use common::universal_io::{
@@ -68,7 +69,7 @@ where
             directory: directory.to_owned(),
             advice,
             populate,
-            grown_in_place: parking_lot::Mutex::new(None),
+            watermark_staged: AtomicBool::new(false),
         };
         Ok(Self { inner, status, fs })
     }

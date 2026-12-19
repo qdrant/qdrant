@@ -505,11 +505,11 @@ mod tests_mod {
         assert_eq!(&*bytes, &new_data[original_len as usize..]);
     }
 
-    /// `live_preload_growth` fetches the growth with the staged reopen whether or not the
-    /// file was opened with populate: after the apply, the grown blocks, and the block the old
-    /// tail ended in, are local and hold the new bytes.
+    /// `live_preload_tail` fetches the tail with the staged reopen whether or not the file was
+    /// opened with populate: after the apply, the grown blocks, and the block the old tail ended
+    /// in, are local and hold the new bytes.
     #[test]
-    fn live_preload_growth_makes_growth_resident() {
+    fn live_preload_tail_makes_growth_resident() {
         let _scope = ambient::test_guard();
         let mut scn = Scenario::new(BLOCK_SIZE * 2 + 100);
         let mut cache = scn.open::<R>(PREFILL);
@@ -522,9 +522,9 @@ mod tests_mod {
 
         let new_data = scn.grow_remote(BLOCK_SIZE * 2);
         let staged = cache
-            .live_preload_growth(scn.snapshot_file_info::<R>())
+            .live_preload_tail(original_len, scn.snapshot_file_info::<R>())
             .unwrap()
-            .expect("a disk cache stages its growth");
+            .expect("a disk cache stages its tail");
         futures::executor::block_on(staged).unwrap();
 
         // Staging stays invisible until the apply.
@@ -549,10 +549,41 @@ mod tests_mod {
         assert_eq!(&*bytes, &new_data[from..]);
     }
 
-    /// A lazy resize already staged for the same length is staged again as a fetch when the
-    /// growth is asked for; plain `live_preload` keeps the lazy resize.
+    /// Only the bytes below `unchanged_len` are kept: what the mirror held from there on is
+    /// replaced by the remote's, also below the length the mirror had.
     #[test]
-    fn live_preload_growth_replaces_a_staged_resize() {
+    fn live_preload_tail_replaces_what_follows_the_unchanged_length() {
+        let _scope = ambient::test_guard();
+        let scn = Scenario::new(BLOCK_SIZE * 3 + 100);
+        let mut cache = scn.open::<R>(PREFILL);
+        let original = cache.read_whole::<u8>().unwrap().into_owned();
+
+        // The remote keeps a prefix, ending mid-block, and differs from there on.
+        let unchanged_len = BLOCK_SIZE + 100;
+        let mut new_data = scn.data[..unchanged_len].to_vec();
+        new_data.resize(BLOCK_SIZE * 4 + 50, 0xA5);
+        fs::write(&scn.remote_path, &new_data).unwrap();
+
+        let staged = cache
+            .live_preload_tail(unchanged_len as u64, scn.snapshot_file_info::<R>())
+            .unwrap()
+            .expect("a disk cache stages its tail");
+        futures::executor::block_on(staged).unwrap();
+
+        // Staging stays invisible until the apply.
+        assert_eq!(&*cache.read_whole::<u8>().unwrap(), &original[..]);
+
+        cache.live_reload().unwrap();
+
+        let end_block = new_data.len().div_ceil(BLOCK_SIZE) as u32;
+        assert!(cache.state().unwrap().local.contains(0..end_block));
+        assert_eq!(&*cache.read_whole::<u8>().unwrap(), &new_data[..]);
+    }
+
+    /// A lazy resize already staged for the same length is staged again as a fetch when the
+    /// tail is asked for; plain `live_preload` keeps the lazy resize.
+    #[test]
+    fn live_preload_tail_replaces_a_staged_resize() {
         let _scope = ambient::test_guard();
         let mut scn = Scenario::new(BLOCK_SIZE * 2);
         let mut cache = scn.open::<R>(PREFILL);
@@ -565,9 +596,9 @@ mod tests_mod {
         let staged = cache.live_preload(scn.snapshot_file_info::<R>()).unwrap();
         futures::executor::block_on(staged).unwrap();
         let staged = cache
-            .live_preload_growth(scn.snapshot_file_info::<R>())
+            .live_preload_tail(original_len, scn.snapshot_file_info::<R>())
             .unwrap()
-            .expect("a disk cache stages its growth");
+            .expect("a disk cache stages its tail");
         futures::executor::block_on(staged).unwrap();
         cache.live_reload().unwrap();
 

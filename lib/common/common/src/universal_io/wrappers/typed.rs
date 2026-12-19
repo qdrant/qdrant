@@ -79,12 +79,14 @@ where
         self.inner.live_preload(get_file_info)
     }
 
-    /// See [`UniversalRead::live_preload_growth`].
-    pub fn live_preload_growth<F: FnOnce(&Path) -> Option<FileInfo>>(
+    /// See [`UniversalRead::live_preload_tail`], with `unchanged_len` in elements.
+    pub fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
         &self,
+        unchanged_len: u64,
         get_file_info: F,
     ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
-        self.inner.live_preload_growth(get_file_info)
+        self.inner
+            .live_preload_tail(unchanged_len * size_of::<T>() as u64, get_file_info)
     }
 
     #[inline]
