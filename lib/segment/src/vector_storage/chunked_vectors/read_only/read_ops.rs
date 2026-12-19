@@ -336,7 +336,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             directory: _,
             advice: _,
             populate: _,
-            reload: _,
+            grown_in_place: _,
         } = self;
 
         0

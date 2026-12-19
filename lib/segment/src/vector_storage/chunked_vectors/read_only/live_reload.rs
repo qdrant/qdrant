@@ -1,16 +1,12 @@
-use std::hash::{Hash as _, Hasher as _};
-
 use common::sorted_slice::SortedSlice;
 use common::types::PointOffsetType;
 use common::universal_io::{
-    CachedReadFs, FileInfo, OkUnchanged, PreloadFuture, TypedStorage, UniversalRead,
-    UniversalReadFs,
+    CachedReadFs, OkUnchanged, PreloadFuture, TypedStorage, UniversalRead, UniversalReadFs,
 };
 use futures::FutureExt as _;
 
 use super::super::chunks::{chunk_name, chunk_open_options, list_chunk_files, read_chunks_from};
-use super::super::config::{ChunkLayout, config_file, load_config};
-use super::{ReadOnlyChunkedVectors, ReloadState};
+use super::ReadOnlyChunkedVectors;
 use crate::common::live_reload::LiveReload;
 use crate::common::operation_error::{OperationError, OperationResult};
 
@@ -37,11 +33,10 @@ struct ReopenedChunks<S, T> {
 impl<T: bytemuck::Pod + Send, S: UniversalRead> LiveReload for ReadOnlyChunkedVectors<T, S> {
     type File = S;
 
-    /// In an [append-only](ChunkLayout::AppendOnly) directory, a chunk the writer grew keeps its
-    /// handle if the backend can stage the growth on it
-    /// ([`UniversalRead::live_preload_growth`]): the blocks a caching handle holds survive the
+    /// A chunk the writer grew by appends keeps its handle if the backend can stage the growth on
+    /// it ([`UniversalRead::live_preload_growth`]): the blocks a caching handle holds survive the
     /// reload, and the appended vectors are fetched here, before any reader asks for them. Any
-    /// other change to the chunk, another layout, or a backend that cannot, opens a fresh handle.
+    /// other change to the chunk, or a backend that cannot, opens a fresh handle.
     fn live_preload<Fs: CachedReadFs<File = S>>(
         &self,
         fs: &Fs,
@@ -49,10 +44,8 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> LiveReload for ReadOnlyChunkedVe
         let num_files = list_chunk_files(fs, &self.directory)?.len();
         let last_chunk = self.watermark_chunk();
         let mut futs = Vec::new();
-        let mut reload = self.reload.lock();
-        reload.grown_in_place = None;
-        reload.refresh_layout(fs, &config_file(&self.directory))?;
-        let append_only = reload.layout == ChunkLayout::AppendOnly;
+        let mut grown_in_place = self.grown_in_place.lock();
+        *grown_in_place = None;
 
         let fresh_from = if last_chunk < self.chunks.len().min(num_files) {
             let path = chunk_name(&self.directory, last_chunk);
@@ -61,7 +54,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> LiveReload for ReadOnlyChunkedVe
                 Some(info) => info.size > chunk.inner.len::<u8>()?,
                 None => false,
             };
-            let staged = if append_only && grew {
+            let staged = if grew {
                 chunk.live_preload_growth(|path| fs.cached_file_info(path))?
             } else {
                 None
@@ -69,7 +62,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> LiveReload for ReadOnlyChunkedVe
             match staged {
                 Some(fut) => {
                     futs.push(fut.boxed());
-                    reload.grown_in_place = Some(last_chunk);
+                    *grown_in_place = Some(last_chunk);
                 }
                 None => fs.reschedule_open(
                     &path,
@@ -133,7 +126,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
 
         // Only a growth staged for the chunk the next append still lands in applies.
         let last_chunk = self.watermark_chunk();
-        let grown_in_place = self.reload.get_mut().grown_in_place.take() == Some(last_chunk);
+        let grown_in_place = self.grown_in_place.get_mut().take() == Some(last_chunk);
         if grown_in_place {
             self.chunks[last_chunk].live_reload()?;
         }
@@ -259,34 +252,4 @@ pub(in crate::vector_storage::chunked_vectors) fn chunks_capacity<
         }
     }
     Ok(capacity)
-}
-
-impl ReloadState {
-    /// Re-read the directory's layout if the config file's listing changed since it was last
-    /// read: a small read, once per open and once per takeover.
-    fn refresh_layout<Fs: CachedReadFs>(
-        &mut self,
-        fs: &Fs,
-        config_path: &std::path::Path,
-    ) -> OperationResult<()> {
-        let Some(listed) = fs.cached_file_info(config_path) else {
-            return Ok(());
-        };
-        let FileInfo {
-            size,
-            last_modified,
-            etag,
-        } = listed;
-        let mut hasher = std::hash::DefaultHasher::new();
-        (size, last_modified, etag).hash(&mut hasher);
-        let fingerprint = hasher.finish();
-        if self.config_listed == Some(fingerprint) {
-            return Ok(());
-        }
-        if let Some(config) = load_config(fs, config_path)? {
-            self.layout = config.layout;
-        }
-        self.config_listed = Some(fingerprint);
-        Ok(())
-    }
 }

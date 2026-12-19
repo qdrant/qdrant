@@ -8,7 +8,7 @@ use common::universal_io::{
 
 use super::ChunkedVectors;
 use super::chunks::read_chunks;
-use super::config::{ChunkLayout, Status, ensure_config, status_file};
+use super::config::{Status, ensure_config, status_file};
 use super::read_only::ReadOnlyChunkedVectors;
 use super::read_only::live_reload::chunks_capacity;
 use crate::common::Flusher;
@@ -48,7 +48,7 @@ where
             Default::default(),
         )?;
 
-        let config = ensure_config::<T, _>(&fs, directory, dim, ChunkLayout::Preallocated)?;
+        let config = ensure_config::<T, _>(&fs, directory, dim)?;
         let chunks = read_chunks(&fs, directory, advice, populate, true)?;
 
         // Chunks are created at full size, so a status claiming more vectors than they hold is
@@ -61,7 +61,6 @@ where
             )));
         }
 
-        let layout = config.layout;
         let inner = ReadOnlyChunkedVectors {
             config,
             len: status.len,
@@ -69,7 +68,7 @@ where
             directory: directory.to_owned(),
             advice,
             populate,
-            reload: parking_lot::Mutex::new(super::read_only::ReloadState::new(layout)),
+            grown_in_place: parking_lot::Mutex::new(None),
         };
         Ok(Self { inner, status, fs })
     }
