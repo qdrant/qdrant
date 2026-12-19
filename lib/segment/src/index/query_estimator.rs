@@ -531,6 +531,7 @@ struct ExactMatchGroup<'f> {
     must: Vec<(&'f Condition, ExactMatchValues)>,
     should: Vec<(&'f Condition, ExactMatchValues)>,
     min_should_one: Vec<(&'f Condition, ExactMatchValues)>,
+    min_should_threshold: Option<(&'f [Condition], usize, ExactMatchValues)>,
     must_not: Vec<(&'f Condition, ExactMatchValues)>,
 }
 
@@ -541,6 +542,7 @@ impl ExactMatchGroup<'_> {
             must: Vec::new(),
             should: Vec::new(),
             min_should_one: Vec::new(),
+            min_should_threshold: None,
             must_not: Vec::new(),
         }
     }
@@ -1713,8 +1715,13 @@ where
 
     let pure_should_key = pure_exact_match_key(raw_should);
     let pure_min_should_one_key = paired_min_should_one.and_then(pure_exact_match_key);
-    let matching_min_should_one = paired_min_should_one
-        .filter(|_| pure_should_key.is_some() && pure_min_should_one_key == pure_should_key);
+
+    let pure_threshold_min_should = remaining_min_should.and_then(|ms| {
+        (ms.min_count > 1 && ms.min_count <= ms.conditions.len()).then(|| {
+            pure_exact_match_key(&ms.conditions)
+                .map(|key_kind| (key_kind, ms.conditions.as_slice(), ms.min_count))
+        })?
+    });
 
     let mut key_counts: IndexMap<ExactMatchKey<'f>, usize, FnvBuildHasher> =
         IndexMap::with_hasher(FnvBuildHasher::default());
@@ -1728,9 +1735,14 @@ where
     );
     if let Some((should_key, should_kind)) = pure_should_key {
         *key_counts.entry((should_key, should_kind)).or_insert(0) += raw_should.len();
-        if let Some(min_should_one_conds) = matching_min_should_one {
-            *key_counts.entry((should_key, should_kind)).or_insert(0) += min_should_one_conds.len();
-        }
+    }
+    if let Some(min_should_one_conds) = paired_min_should_one
+        && let Some((ms1_key, ms1_kind)) = pure_min_should_one_key
+    {
+        *key_counts.entry((ms1_key, ms1_kind)).or_insert(0) += min_should_one_conds.len();
+    }
+    if let Some((ms_key_kind, _, _)) = pure_threshold_min_should {
+        *key_counts.entry(ms_key_kind).or_insert(0) += 1;
     }
 
     // Only look up index metadata for keys with >= 2 interacting exact-match conditions,
@@ -1745,20 +1757,37 @@ where
     }
 
     let mut should_consumed = false;
-    let mut min_should_one_consumed = false;
     if let Some((should_key, should_kind)) = pure_should_key
         && let Some(group) = groups.get_mut(&(should_key, should_kind))
         && let Some(parsed_should) = parse_pure_exact_match_conditions(raw_should, group.index)
     {
         group.should = parsed_should;
         should_consumed = true;
-        if let Some(min_should_one_conds) = matching_min_should_one
-            && let Some(parsed_min_should_one) =
-                parse_pure_exact_match_conditions(min_should_one_conds, group.index)
-        {
-            group.min_should_one = parsed_min_should_one;
-            min_should_one_consumed = true;
+    }
+
+    let mut min_should_one_consumed = false;
+    if let Some(min_should_one_conds) = paired_min_should_one
+        && let Some((ms1_key, ms1_kind)) = pure_min_should_one_key
+        && let Some(group) = groups.get_mut(&(ms1_key, ms1_kind))
+        && let Some(parsed_min_should_one) =
+            parse_pure_exact_match_conditions(min_should_one_conds, group.index)
+    {
+        group.min_should_one = parsed_min_should_one;
+        min_should_one_consumed = true;
+    }
+
+    let mut min_should_threshold_consumed = false;
+    if let Some(((ms_key, ms_kind), ms_conditions, ms_min_count)) = pure_threshold_min_should
+        && let Some(group) = groups.get_mut(&(ms_key, ms_kind))
+        && group.index.is_some_and(ExactMatchIndex::is_single_valued)
+        && let Some(qualifying) =
+            pure_single_valued_min_should_values(ctx, ms_key, ms_kind, ms_conditions, ms_min_count)?
+    {
+        if qualifying.is_empty() {
+            return Ok(empty_contradiction_estimation());
         }
+        group.min_should_threshold = Some((ms_conditions, ms_min_count, qualifying));
+        min_should_threshold_consumed = true;
     }
 
     let mut residual_must_not: Vec<&'f Condition> = Vec::new();
@@ -1776,6 +1805,7 @@ where
     let mut filter_estimations: Vec<CardinalityEstimation> = Vec::new();
     let mut fallback_should_conditions: Vec<&'f Condition> = Vec::new();
     let mut fallback_min_should_conditions: Vec<&'f Condition> = Vec::new();
+    let mut fallback_min_should_threshold: Option<(&'f [Condition], usize)> = None;
 
     for ((key, _kind), mut group) in groups {
         group.must_not.retain(|(_, vals)| !vals.is_empty());
@@ -1831,7 +1861,12 @@ where
         }
 
         let is_single_valued = group.index.is_some_and(ExactMatchIndex::is_single_valued);
-        if is_single_valued && (!group.must.is_empty() || !group.should.is_empty()) {
+        if is_single_valued
+            && (!group.must.is_empty()
+                || !group.should.is_empty()
+                || group_owns_min_should_one
+                || group.min_should_threshold.is_some())
+        {
             let mut narrowed_by_min_should = false;
             let surviving = if !group.must.is_empty() {
                 intersect_all(group.must.iter().map(|(_, vals)| vals)).and_then(|mut acc| {
@@ -1847,9 +1882,16 @@ where
                             return None;
                         }
                     }
+                    if let Some((_, _, qualifying)) = &group.min_should_threshold {
+                        let before_len = acc.len();
+                        if !acc.intersect_with(qualifying) {
+                            return None;
+                        }
+                        narrowed_by_min_should |= acc.len() < before_len;
+                    }
                     Some(acc)
                 })
-            } else {
+            } else if group_owns_should {
                 should_union.and_then(|mut acc| {
                     if group_owns_min_should_one {
                         let union = min_should_one_union.as_ref()?;
@@ -1859,8 +1901,31 @@ where
                         }
                         narrowed_by_min_should = acc.len() < before_len;
                     }
+                    if let Some((_, _, qualifying)) = &group.min_should_threshold {
+                        let before_len = acc.len();
+                        if !acc.intersect_with(qualifying) {
+                            return None;
+                        }
+                        narrowed_by_min_should |= acc.len() < before_len;
+                    }
                     Some(acc)
                 })
+            } else if group_owns_min_should_one {
+                min_should_one_union.and_then(|mut acc| {
+                    if let Some((_, _, qualifying)) = &group.min_should_threshold {
+                        let before_len = acc.len();
+                        if !acc.intersect_with(qualifying) {
+                            return None;
+                        }
+                        narrowed_by_min_should = acc.len() < before_len;
+                    }
+                    Some(acc)
+                })
+            } else {
+                group
+                    .min_should_threshold
+                    .as_ref()
+                    .map(|(_, _, qualifying)| qualifying.clone())
             };
             let surviving = surviving.and_then(|mut acc| match &excluded_union {
                 Some(excluded) => acc.subtract(excluded).then_some(acc),
@@ -1873,16 +1938,43 @@ where
                 }
                 if let Some(sum) = ctx.sum_exact_match_values(key, &surviving)? {
                     let mut estimation = CardinalityEstimation::exact(sum).bounded_by(total);
-                    let primary_clauses = surviving_primary_clauses(
-                        ctx,
-                        key,
-                        &group.must,
-                        &group.should,
-                        excluded_union.is_some() || narrowed_by_min_should,
-                        &surviving,
-                        estimation.exp,
-                        total,
-                    )?;
+                    let primary_clauses = if !group.must.is_empty() || !group.should.is_empty() {
+                        surviving_primary_clauses(
+                            ctx,
+                            key,
+                            &group.must,
+                            &group.should,
+                            excluded_union.is_some() || narrowed_by_min_should,
+                            &surviving,
+                            estimation.exp,
+                            total,
+                        )?
+                    } else if group_owns_min_should_one {
+                        surviving_primary_clauses(
+                            ctx,
+                            key,
+                            &group.must,
+                            &group.min_should_one,
+                            excluded_union.is_some() || narrowed_by_min_should,
+                            &surviving,
+                            estimation.exp,
+                            total,
+                        )?
+                    } else if let Some((ms_conditions, ms_min_count, _)) =
+                        group.min_should_threshold
+                    {
+                        let estimations: OperationResult<Vec<_>> = ms_conditions
+                            .iter()
+                            .map(|condition| {
+                                estimate_condition_with_exact_match(ctx, condition, total)
+                            })
+                            .collect();
+                        let mut clauses = min_should_primary_clauses(&estimations?, ms_min_count);
+                        dedup_primary_clauses_in_place(&mut clauses);
+                        clauses
+                    } else {
+                        Vec::new()
+                    };
                     estimation.primary_clauses = primary_clauses;
                     filter_estimations.push(estimation);
                     continue;
@@ -1908,6 +2000,9 @@ where
         for (condition, _) in group.min_should_one {
             fallback_min_should_conditions.push(condition);
         }
+        if let Some((ms_conditions, ms_min_count, _)) = group.min_should_threshold {
+            fallback_min_should_threshold = Some((ms_conditions, ms_min_count));
+        }
         for (condition, _) in group.must_not {
             residual_must_not.push(condition);
         }
@@ -1930,6 +2025,15 @@ where
             filter_estimations.push(estimate_should_refs(
                 ctx,
                 &fallback_min_should_conditions,
+                total,
+            )?);
+        }
+    } else if min_should_threshold_consumed {
+        if let Some((ms_conditions, ms_min_count)) = fallback_min_should_threshold {
+            filter_estimations.push(estimate_min_should_with_exact_match(
+                ctx,
+                ms_conditions,
+                ms_min_count,
                 total,
             )?);
         }
@@ -2076,14 +2180,13 @@ where
     estimate_filter_parts(ctx, &flat_must, &[], None, &flat_must_not, total)
 }
 
-fn estimate_pure_single_valued_min_should<'f, F, I, S>(
+fn pure_single_valued_min_should_values<'f, F, I, S>(
     ctx: &mut EstimationContext<'_, 'f, F, I, S>,
     key: &'f JsonPath,
     kind: ExactMatchKind,
     conditions: &'f [Condition],
     min_count: usize,
-    total: usize,
-) -> OperationResult<Option<CardinalityEstimation>>
+) -> OperationResult<Option<ExactMatchValues>>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     I: Fn(&JsonPath, ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>>,
@@ -2174,6 +2277,28 @@ where
                 true_freq >= min_count,
             ))
         }
+    };
+
+    Ok(Some(qualifying))
+}
+
+fn estimate_pure_single_valued_min_should<'f, F, I, S>(
+    ctx: &mut EstimationContext<'_, 'f, F, I, S>,
+    key: &'f JsonPath,
+    kind: ExactMatchKind,
+    conditions: &'f [Condition],
+    min_count: usize,
+    total: usize,
+) -> OperationResult<Option<CardinalityEstimation>>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    I: Fn(&JsonPath, ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>>,
+    S: Fn(&JsonPath, &ExactMatchValues) -> OperationResult<Option<usize>>,
+{
+    let Some(qualifying) =
+        pure_single_valued_min_should_values(ctx, key, kind, conditions, min_count)?
+    else {
+        return Ok(None);
     };
 
     if qualifying.is_empty() {
@@ -4492,6 +4617,138 @@ mod tests {
             min_count: 1,
         });
         let (est, _) = run_with_mocks(&[("k", kw)], &empty, 100);
+        assert_empty_contradiction(&est);
+    }
+
+    #[test]
+    fn min_should_threshold_combines_with_same_field_must_and_must_not() {
+        let kw = MockExactIndex::keyword(ValueMultiplicity::SingleValued, &[("a", 50), ("b", 50)]);
+        // `must: k=a` AND `min_should: 2 of [k=a, k=a, k=b]` -> `{a} & {a} = 50`.
+        let same_must = Filter {
+            must: Some(vec![match_str("k", "a")]),
+            should: None,
+            min_should: Some(MinShould {
+                conditions: vec![
+                    match_str("k", "a"),
+                    match_str("k", "a"),
+                    match_str("k", "b"),
+                ],
+                min_count: 2,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &same_must, 100);
+        assert_eq!((est.min, est.exp, est.max), (50, 50, 50));
+        assert_eq!(est.primary_clauses.len(), 1);
+
+        // `must: k=b` AND `min_should: 2 of [k=a, k=a, k=b]` -> `{b} & {a} = 0`.
+        let disjoint_must = Filter {
+            must: Some(vec![match_str("k", "b")]),
+            should: None,
+            min_should: Some(MinShould {
+                conditions: vec![
+                    match_str("k", "a"),
+                    match_str("k", "a"),
+                    match_str("k", "b"),
+                ],
+                min_count: 2,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &disjoint_must, 100);
+        assert_empty_contradiction(&est);
+
+        // `must: k in [a, b]` narrowed to `{a}` emits `k=a`, not superset `k in [a, b]`.
+        let narrowed = Filter {
+            must: Some(vec![match_any_str("k", &["a", "b"])]),
+            should: None,
+            min_should: Some(MinShould {
+                conditions: vec![
+                    match_str("k", "a"),
+                    match_str("k", "a"),
+                    match_str("k", "b"),
+                ],
+                min_count: 2,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &narrowed, 100);
+        assert_eq!((est.min, est.exp, est.max), (50, 50, 50));
+        assert_eq!(est.primary_clauses.len(), 1);
+        let Condition::Field(expected_fc) = match_str("k", "a") else {
+            panic!("expected Field condition");
+        };
+        assert_eq!(
+            est.primary_clauses[0].condition,
+            PrimaryCondition::Condition(Box::new(expected_fc))
+        );
+
+        // `must_not: k=a` AND `min_should: 2 of [k=a, k=a, k=b, k=b]` -> `{a, b} \ {a} = 50`.
+        let with_must_not = Filter {
+            must: None,
+            should: None,
+            min_should: Some(MinShould {
+                conditions: vec![
+                    match_str("k", "a"),
+                    match_str("k", "a"),
+                    match_str("k", "b"),
+                    match_str("k", "b"),
+                ],
+                min_count: 2,
+            }),
+            must_not: Some(vec![match_str("k", "a")]),
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &with_must_not, 100);
+        assert_eq!((est.min, est.exp, est.max), (50, 50, 50));
+
+        // `sum -> Ok(None)` falls back cleanly without double-counting.
+        let mut kw_no_sum =
+            MockExactIndex::keyword(ValueMultiplicity::SingleValued, &[("a", 50), ("b", 50)]);
+        kw_no_sum.return_none_on_sum = true;
+        let (est, _) = run_with_mocks(&[("k", kw_no_sum)], &same_must, 100);
+        assert_ne!(est.exp, 50);
+
+        // Standalone threshold `min_should` with no same-field condition performs 1 lookup only.
+        let mut kw_multi = MockExactIndex::keyword(
+            ValueMultiplicity::PotentiallyMultiValued,
+            &[("a", 50), ("b", 50)],
+        );
+        kw_multi.attach_primary = true;
+        let (est, _) = run_with_mocks(&[("k", kw_multi)], &same_must, 100);
+        assert_ne!(est.exp, 50);
+
+        // `must: k=a` + `should: other=x` + `min_should(min_count: 1): [k=a, k=b]` combines `k` cleanly.
+        let other = MockExactIndex::keyword(ValueMultiplicity::SingleValued, &[("x", 50)]);
+        let cross_should_ms1 = Filter {
+            must: Some(vec![match_str("k", "a")]),
+            should: Some(vec![match_str("other", "x")]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("k", "a"), match_str("k", "b")],
+                min_count: 1,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(
+            &[("k", kw.clone()), ("other", other.clone())],
+            &cross_should_ms1,
+            100,
+        );
+        assert_eq!(est.exp, 25);
+
+        let cross_should_ms1_disjoint = Filter {
+            must: Some(vec![match_str("k", "a")]),
+            should: Some(vec![match_str("other", "x")]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("k", "b")],
+                min_count: 1,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(
+            &[("k", kw), ("other", other)],
+            &cross_should_ms1_disjoint,
+            100,
+        );
         assert_empty_contradiction(&est);
     }
 
