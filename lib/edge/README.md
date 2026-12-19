@@ -50,10 +50,9 @@ cd lib/edge/python
 python -m venv .venv
 source .venv/bin/activate
 
-pip install --user maturin
+python -m pip install maturin
 
 # Build and install the package:
-cd lib/edge/python
 maturin develop --no-default-features
 
 # Run example:
