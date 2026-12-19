@@ -8,7 +8,10 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::UniversalReadExt;
 use crate::index::condition_checker::ConditionCheckerEnum;
-use crate::index::field_index::bool_index::BoolIndexRead;
+use crate::index::field_index::bool_index::{
+    BoolIndexRead, exact_match_multiplicity as bool_exact_match_multiplicity,
+    single_valued_exact_match_sum as bool_single_valued_exact_match_sum,
+};
 use crate::index::field_index::facet_index::FacetIndexEnum;
 use crate::index::field_index::field_index_base::read_only::ReadOnlyFieldIndex;
 use crate::index::field_index::full_text_index::full_text_index_read::{
@@ -16,14 +19,18 @@ use crate::index::field_index::full_text_index::full_text_index_read::{
 };
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::geo_index::GeoIndexRead;
-use crate::index::field_index::map_index::read_ops::MapIndexRead;
+use crate::index::field_index::map_index::read_ops::{
+    MapIndexRead, exact_match_multiplicity as map_exact_match_multiplicity,
+    single_valued_exact_match_sum as map_single_valued_exact_match_sum,
+};
 use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView, NumericView};
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{
     NumericFieldIndexRead, NumericIndexRead, ReadOnlyNumericFieldIndex,
 };
 use crate::index::field_index::{
-    CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition, PayloadFieldIndexRead,
+    CardinalityEstimation, ExactMatchIndex, ExactMatchKind, ExactMatchValues, FacetIndex,
+    FieldIndexRead, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
@@ -432,6 +439,89 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
             | ReadOnlyFieldIndex::UuidIndex(_)
             | ReadOnlyFieldIndex::UuidMapIndex(_)
             | ReadOnlyFieldIndex::NullIndex(_) => Ok(None),
+        }
+    }
+
+    fn exact_match_index(&self, kind: ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>> {
+        match self {
+            ReadOnlyFieldIndex::KeywordIndex(index) => match kind {
+                ExactMatchKind::Strings => Ok(Some(ExactMatchIndex::Keyword {
+                    multiplicity: map_exact_match_multiplicity(index),
+                })),
+                ExactMatchKind::Integers | ExactMatchKind::Bools => Ok(None),
+            },
+            ReadOnlyFieldIndex::IntMapIndex(index) => match kind {
+                ExactMatchKind::Integers => Ok(Some(ExactMatchIndex::Integer {
+                    multiplicity: map_exact_match_multiplicity(index),
+                })),
+                ExactMatchKind::Strings | ExactMatchKind::Bools => Ok(None),
+            },
+            ReadOnlyFieldIndex::UuidMapIndex(index) => match kind {
+                ExactMatchKind::Strings => Ok(Some(ExactMatchIndex::Uuid {
+                    multiplicity: map_exact_match_multiplicity(index),
+                })),
+                ExactMatchKind::Integers | ExactMatchKind::Bools => Ok(None),
+            },
+            ReadOnlyFieldIndex::BoolIndex(index) => match kind {
+                ExactMatchKind::Bools => Ok(Some(ExactMatchIndex::Bool {
+                    multiplicity: bool_exact_match_multiplicity(index)?,
+                })),
+                ExactMatchKind::Strings | ExactMatchKind::Integers => Ok(None),
+            },
+            ReadOnlyFieldIndex::IntIndex(_)
+            | ReadOnlyFieldIndex::DatetimeIndex(_)
+            | ReadOnlyFieldIndex::FloatIndex(_)
+            | ReadOnlyFieldIndex::GeoIndex(_)
+            | ReadOnlyFieldIndex::FullTextIndex(_)
+            | ReadOnlyFieldIndex::UuidIndex(_)
+            | ReadOnlyFieldIndex::NullIndex(_)
+            | ReadOnlyFieldIndex::Nested(_) => Ok(None),
+        }
+    }
+
+    fn single_valued_exact_match_sum(
+        &self,
+        values: &ExactMatchValues,
+    ) -> OperationResult<Option<usize>> {
+        match self {
+            ReadOnlyFieldIndex::KeywordIndex(index) => match values {
+                ExactMatchValues::Strings(strings) => {
+                    map_single_valued_exact_match_sum(index, strings.iter().map(String::as_str))
+                }
+                ExactMatchValues::Integers(_)
+                | ExactMatchValues::Uuids(_)
+                | ExactMatchValues::Bools(_) => Ok(None),
+            },
+            ReadOnlyFieldIndex::IntMapIndex(index) => match values {
+                ExactMatchValues::Integers(integers) => {
+                    map_single_valued_exact_match_sum(index, integers.iter())
+                }
+                ExactMatchValues::Strings(_)
+                | ExactMatchValues::Uuids(_)
+                | ExactMatchValues::Bools(_) => Ok(None),
+            },
+            ReadOnlyFieldIndex::UuidMapIndex(index) => match values {
+                ExactMatchValues::Uuids(uuids) => {
+                    map_single_valued_exact_match_sum(index, uuids.iter())
+                }
+                ExactMatchValues::Strings(_)
+                | ExactMatchValues::Integers(_)
+                | ExactMatchValues::Bools(_) => Ok(None),
+            },
+            ReadOnlyFieldIndex::BoolIndex(index) => match values {
+                ExactMatchValues::Bools(bools) => bool_single_valued_exact_match_sum(index, *bools),
+                ExactMatchValues::Strings(_)
+                | ExactMatchValues::Integers(_)
+                | ExactMatchValues::Uuids(_) => Ok(None),
+            },
+            ReadOnlyFieldIndex::IntIndex(_)
+            | ReadOnlyFieldIndex::DatetimeIndex(_)
+            | ReadOnlyFieldIndex::FloatIndex(_)
+            | ReadOnlyFieldIndex::GeoIndex(_)
+            | ReadOnlyFieldIndex::FullTextIndex(_)
+            | ReadOnlyFieldIndex::UuidIndex(_)
+            | ReadOnlyFieldIndex::NullIndex(_)
+            | ReadOnlyFieldIndex::Nested(_) => Ok(None),
         }
     }
 }
