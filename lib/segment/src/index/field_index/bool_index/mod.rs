@@ -9,6 +9,7 @@ pub use immutable_bool_index::ImmutableBoolIndex;
 pub use mutable_bool_index::MutableBoolIndex;
 pub use read_only_bool_index::ReadOnlyBoolIndex;
 pub use read_ops::{BoolConditionChecker, BoolIndexRead};
+pub(crate) use read_ops::{exact_match_multiplicity, single_valued_exact_match_sum};
 use serde_json::Value as JsonValue;
 
 use super::facet_index::FacetIndex;

@@ -44,8 +44,9 @@ use super::facet_index::FacetIndexEnum;
 use super::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use super::stat_tools::estimate_multi_value_selection_cardinality;
 use super::{
-    CardinalityEstimation, FacetIndex, FieldIndex, FieldIndexRead, PayloadBlockCondition,
-    PayloadFieldIndex, PayloadFieldIndexRead, PrimaryClause,
+    CardinalityEstimation, ExactMatchIndex, ExactMatchKind, ExactMatchValues, FacetIndex,
+    FieldIndex, FieldIndexRead, PayloadBlockCondition, PayloadFieldIndex, PayloadFieldIndexRead,
+    PrimaryClause,
 };
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -736,5 +737,18 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
             &self.element_map,
             checker,
         )))
+    }
+
+    fn exact_match_index(&self, _kind: ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>> {
+        // Element-level multiplicity does not imply point-level single-valuedness.
+        Ok(None)
+    }
+
+    fn single_valued_exact_match_sum(
+        &self,
+        _values: &ExactMatchValues,
+    ) -> OperationResult<Option<usize>> {
+        // Element-level multiplicity does not imply point-level single-valuedness.
+        Ok(None)
     }
 }

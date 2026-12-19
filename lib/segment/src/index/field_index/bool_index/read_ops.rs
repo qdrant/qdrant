@@ -26,7 +26,9 @@ use serde_json::Value;
 use crate::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::MultiValue;
-use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
+use crate::index::field_index::{
+    BoolSet, CardinalityEstimation, PayloadBlockCondition, PrimaryCondition, ValueMultiplicity,
+};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -203,6 +205,42 @@ pub trait BoolIndexRead {
             index_type: self.telemetry_index_type(),
         })
     }
+}
+
+/// Determines point-level multiplicity from the bool index counts.
+///
+/// Every indexed point has at least one bool value, so `trues + falses == indexed`
+/// holds if and only if no point holds both `true` and `false`.
+pub(crate) fn exact_match_multiplicity<N: BoolIndexRead>(
+    index: &N,
+) -> OperationResult<ValueMultiplicity> {
+    let indexed = index.indexed_count()?;
+    Ok(
+        if indexed > 0 && index.trues_count()?.checked_add(index.falses_count()?) == Some(indexed) {
+            ValueMultiplicity::SingleValued
+        } else {
+            ValueMultiplicity::PotentiallyMultiValued
+        },
+    )
+}
+
+/// Sums posting counts for `bools` when `index` is single-valued.
+pub(crate) fn single_valued_exact_match_sum<N: BoolIndexRead>(
+    index: &N,
+    bools: BoolSet,
+) -> OperationResult<Option<usize>> {
+    match exact_match_multiplicity(index)? {
+        ValueMultiplicity::SingleValued => {}
+        ValueMultiplicity::PotentiallyMultiValued => return Ok(None),
+    }
+    let mut sum = 0usize;
+    if bools.has_false() {
+        sum = sum.saturating_add(index.falses_count()?);
+    }
+    if bools.has_true() {
+        sum = sum.saturating_add(index.trues_count()?);
+    }
+    Ok(Some(sum))
 }
 
 pub(super) fn filter<'a, N: BoolIndexRead>(

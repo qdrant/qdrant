@@ -2,6 +2,8 @@ use std::sync::atomic::AtomicBool;
 
 use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
+use fnv::FnvBuildHasher;
+use indexmap::IndexSet;
 
 use super::payload_field_index::PayloadFieldIndexRead;
 use crate::common::operation_error::OperationResult;
@@ -13,7 +15,143 @@ use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::FieldCondition;
+use crate::types::{FieldCondition, IntPayloadType, UuidIntType};
+
+/// Kind of exact-match value domain carried by a pure `FieldCondition`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExactMatchKind {
+    Strings,
+    Integers,
+    Bools,
+}
+
+/// Whether an exact-match field index guarantees at most one value per indexed point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueMultiplicity {
+    SingleValued,
+    PotentiallyMultiValued,
+}
+
+/// Metadata describing an index that can serve exact-match cardinality reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactMatchIndex {
+    Keyword { multiplicity: ValueMultiplicity },
+    Integer { multiplicity: ValueMultiplicity },
+    Uuid { multiplicity: ValueMultiplicity },
+    Bool { multiplicity: ValueMultiplicity },
+}
+
+impl ExactMatchIndex {
+    #[must_use]
+    pub const fn multiplicity(self) -> ValueMultiplicity {
+        match self {
+            ExactMatchIndex::Keyword { multiplicity }
+            | ExactMatchIndex::Integer { multiplicity }
+            | ExactMatchIndex::Uuid { multiplicity }
+            | ExactMatchIndex::Bool { multiplicity } => multiplicity,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_single_valued(self) -> bool {
+        match self.multiplicity() {
+            ValueMultiplicity::SingleValued => true,
+            ValueMultiplicity::PotentiallyMultiValued => false,
+        }
+    }
+}
+
+/// Set of boolean values (`{false}`, `{true}`, both, or empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoolSet {
+    Empty,
+    FalseOnly,
+    TrueOnly,
+    Both,
+}
+
+impl BoolSet {
+    #[must_use]
+    pub const fn from_value(value: bool) -> Self {
+        if value {
+            BoolSet::TrueOnly
+        } else {
+            BoolSet::FalseOnly
+        }
+    }
+
+    #[must_use]
+    pub const fn from_flags(has_false: bool, has_true: bool) -> Self {
+        match (has_false, has_true) {
+            (false, false) => BoolSet::Empty,
+            (true, false) => BoolSet::FalseOnly,
+            (false, true) => BoolSet::TrueOnly,
+            (true, true) => BoolSet::Both,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        match self {
+            BoolSet::Empty => true,
+            BoolSet::FalseOnly | BoolSet::TrueOnly | BoolSet::Both => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn has_false(self) -> bool {
+        match self {
+            BoolSet::FalseOnly | BoolSet::Both => true,
+            BoolSet::Empty | BoolSet::TrueOnly => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn has_true(self) -> bool {
+        match self {
+            BoolSet::TrueOnly | BoolSet::Both => true,
+            BoolSet::Empty | BoolSet::FalseOnly => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_flags(
+            self.has_false() || other.has_false(),
+            self.has_true() || other.has_true(),
+        )
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_flags(
+            self.has_false() && other.has_false(),
+            self.has_true() && other.has_true(),
+        )
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self::from_flags(
+            self.has_false() && !other.has_false(),
+            self.has_true() && !other.has_true(),
+        )
+    }
+
+    #[must_use]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (!self.has_false() || other.has_false()) && (!self.has_true() || other.has_true())
+    }
+}
+
+/// Canonicalized set of exact-match values matching an [`ExactMatchIndex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExactMatchValues {
+    Strings(IndexSet<String, FnvBuildHasher>),
+    Integers(IndexSet<IntPayloadType, FnvBuildHasher>),
+    Uuids(IndexSet<UuidIntType, FnvBuildHasher>),
+    Bools(BoolSet),
+}
 
 /// Read-only access surface of [`FieldIndex`](super::FieldIndex).
 ///
@@ -132,4 +270,19 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
         array_key: &JsonPath,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ElementConditionChecker<'a>>>;
+
+    /// Metadata for exact-match cardinality estimation of `kind`, if this index serves it.
+    ///
+    /// Nested element-level indexes always return `Ok(None)` because element-level
+    /// multiplicity does not match point-level multiplicity.
+    fn exact_match_index(&self, kind: ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>>;
+
+    /// Sums posting counts for `values` if this index matches `values` and is single-valued.
+    ///
+    /// Returns `Ok(None)` for mismatched value types, potentially multi-valued indexes,
+    /// empty indexes, and nested element-level indexes.
+    fn single_valued_exact_match_sum(
+        &self,
+        values: &ExactMatchValues,
+    ) -> OperationResult<Option<usize>>;
 }

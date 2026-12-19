@@ -11,6 +11,7 @@ use ahash::AHashSet;
 use atomic_refcell::AtomicRefCell;
 use common::ambient;
 use common::condition_checker::{ConditionChecker, assert_congruence};
+use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use common::types::DeferredBehavior;
 use rand::SeedableRng;
@@ -22,14 +23,16 @@ use uuid::Uuid;
 use super::{IndexLoadMode, MaterializationHint, StorageType, StructPayloadIndex};
 use crate::common::operation_error::OperationError;
 use crate::common::utils::IndexesMap;
-use crate::data_types::index::IntegerIndexParams;
-use crate::data_types::vectors::only_default_vector;
+use crate::data_types::index::{IntegerIndexParams, KeywordIndexParams, UuidIndexParams};
+use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use crate::entry::{NonAppendableSegmentEntry, SegmentEntry, StorageSegmentEntry};
 use crate::fixtures::payload_context_fixture::{
     create_id_tracker_fixture, create_payload_storage_fixture, create_struct_payload_index,
 };
 use crate::fixtures::payload_fixtures::INT_KEY;
-use crate::index::field_index::{FieldIndexRead as _, PayloadFieldIndexRead};
+use crate::index::field_index::{
+    ExactMatchKind, ExactMatchValues, FieldIndexRead as _, PayloadFieldIndexRead,
+};
 use crate::index::payload_config::{
     FullPayloadIndexType, IndexMutability, PayloadConfig, PayloadIndexType,
 };
@@ -41,13 +44,15 @@ use crate::payload_storage::payload_storage_enum::PayloadStorageEnum;
 use crate::payload_storage::query_checker::check_payload;
 use crate::segment::Segment;
 use crate::segment_constructor::load_segment;
+use crate::segment_constructor::segment_builder::SegmentBuilder;
 use crate::segment_constructor::simple_segment_constructor::{
     build_simple_segment, build_simple_segment_with_payload_storage,
 };
 use crate::types::{
-    Condition, Distance, FieldCondition, Filter, HasIdCondition, Match, OwnedPayloadRef, Payload,
-    PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType, PayloadStorageType, PointIdType,
-    ValueVariants,
+    Condition, Distance, FieldCondition, Filter, HasIdCondition, HnswGlobalConfig, Indexes, Match,
+    Memory, OwnedPayloadRef, Payload, PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType,
+    PayloadStorageType, PointIdType, SegmentConfig, ValueVariants, VectorDataConfig,
+    VectorStorageType,
 };
 
 #[test]
@@ -1073,4 +1078,529 @@ fn bulk_build_keeps_existing_indexes_and_can_be_cancelled() {
         .set_indexed_bulk(fields(), 2, &AtomicBool::new(false))
         .unwrap();
     assert!(indexed(&index, &existing) && indexed(&index, &new));
+}
+
+fn optimize_segment_for_test(segment: &Segment, dir: &std::path::Path) -> Segment {
+    let config = SegmentConfig {
+        vector_data: HashMap::from([(
+            DEFAULT_VECTOR_NAME.to_owned(),
+            VectorDataConfig {
+                size: 2,
+                distance: Distance::Dot,
+                storage_type: VectorStorageType::Mmap,
+                index: Indexes::Plain {},
+                quantization_config: None,
+                multivector_config: None,
+                datatype: None,
+            },
+        )]),
+        sparse_vector_data: Default::default(),
+        payload_storage_type: Default::default(),
+        id_tracker_memory: None,
+    };
+    fs_err::create_dir_all(dir).unwrap();
+    let temp_dir = Builder::new().prefix("temp").tempdir_in(dir).unwrap();
+    let mut builder = SegmentBuilder::new(
+        temp_dir.path(),
+        &config,
+        &HnswGlobalConfig::default(),
+        FeatureFlags::default(),
+    )
+    .unwrap();
+    builder.update(&[segment], &AtomicBool::new(false)).unwrap();
+    let optimized = builder.build_for_test(dir);
+    assert!(!optimized.appendable_flag);
+    optimized
+}
+
+fn match_str_cond(key: &str, value: &str) -> Condition {
+    Condition::Field(FieldCondition::new_match(
+        JsonPath::new(key),
+        Match::new_value(ValueVariants::String(value.to_string())),
+    ))
+}
+
+fn match_any_str_cond(key: &str, values: &[&str]) -> Condition {
+    Condition::Field(FieldCondition::new_match(
+        JsonPath::new(key),
+        Match::new_any(crate::types::AnyVariants::Strings(
+            values.iter().map(|s| (*s).to_string()).collect(),
+        )),
+    ))
+}
+
+fn match_int_cond(key: &str, value: i64) -> Condition {
+    Condition::Field(FieldCondition::new_match(
+        JsonPath::new(key),
+        Match::new_value(ValueVariants::Integer(value)),
+    ))
+}
+
+fn match_any_int_cond(key: &str, values: &[i64]) -> Condition {
+    Condition::Field(FieldCondition::new_match(
+        JsonPath::new(key),
+        Match::new_any(crate::types::AnyVariants::Integers(
+            values.iter().copied().collect(),
+        )),
+    ))
+}
+
+fn match_bool_cond(key: &str, value: bool) -> Condition {
+    Condition::Field(FieldCondition::new_match(
+        JsonPath::new(key),
+        Match::new_value(ValueVariants::Bool(value)),
+    ))
+}
+
+#[test]
+fn issue_10125_single_valued_keyword_variants() {
+    let _scope = ambient::test_guard();
+    let key = JsonPath::new("status");
+
+    for (label, memory_opt) in [
+        ("mutable", None),
+        ("immutable", Some(Memory::Cached)),
+        ("on_disk", Some(Memory::Cold)),
+    ] {
+        let dir = Builder::new().prefix("issue_10125_kw").tempdir().unwrap();
+        let mut segment = build_simple_segment(&dir.path().join("src"), 2, Distance::Dot).unwrap();
+        // 500 points: 100 active, 300 deleted, 100 archived.
+        for i in 0..500u64 {
+            let status = if i < 100 {
+                "active"
+            } else if i < 400 {
+                "deleted"
+            } else {
+                "archived"
+            };
+            segment
+                .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            let payload: Payload = serde_json::from_value(json!({ "status": status })).unwrap();
+            segment.set_full_payload(i + 1, i.into(), &payload).unwrap();
+        }
+        let schema = match memory_opt {
+            None => PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+            Some(memory) => {
+                PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+                    memory: Some(memory),
+                    ..Default::default()
+                }))
+            }
+        };
+        segment
+            .create_field_index(600, &key, Some(&schema))
+            .unwrap();
+
+        let segment = if memory_opt.is_some() {
+            optimize_segment_for_test(&segment, &dir.path().join("opt"))
+        } else {
+            segment
+        };
+
+        let must_and_must_not = Filter {
+            must: Some(vec![match_str_cond("status", "active")]),
+            must_not: Some(vec![match_str_cond("status", "deleted")]),
+            should: None,
+            min_should: None,
+        };
+        let standalone_any =
+            Filter::new_must(match_any_str_cond("status", &["active", "archived"]));
+        let should_disjoint = Filter {
+            should: Some(vec![
+                match_str_cond("status", "active"),
+                match_str_cond("status", "archived"),
+            ]),
+            must: None,
+            must_not: None,
+            min_should: None,
+        };
+        let must_disjoint = Filter {
+            must: Some(vec![
+                match_str_cond("status", "active"),
+                match_str_cond("status", "deleted"),
+            ]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let multiple_must_not = Filter {
+            must_not: Some(vec![
+                match_str_cond("status", "active"),
+                match_str_cond("status", "deleted"),
+            ]),
+            must: None,
+            should: None,
+            min_should: None,
+        };
+
+        segment.payload_index.borrow().with_view(|view| {
+            let est = view.estimate_cardinality(&must_and_must_not).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (100, 100, 100), "{label}");
+
+            let est = view.estimate_cardinality(&standalone_any).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (200, 200, 200), "{label}");
+
+            let est = view.estimate_cardinality(&should_disjoint).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (200, 200, 200), "{label}");
+            assert_eq!(est.primary_clauses.len(), 2, "{label}");
+
+            let est = view.estimate_cardinality(&must_disjoint).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (0, 0, 0), "{label}");
+
+            let est = view.estimate_cardinality(&multiple_must_not).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (100, 100, 100), "{label}");
+        });
+
+        // For OnDiskMapIndex, deleting 1 point must cause safe fallback (values_count > indexed_points).
+        if memory_opt == Some(Memory::Cold) {
+            let mut segment = segment;
+            segment.delete_point(700, 499.into()).unwrap();
+            segment.payload_index.borrow().with_view(|view| {
+                let est = view.estimate_cardinality(&must_and_must_not).unwrap();
+                assert!(est.min <= est.exp && est.exp <= est.max && est.max <= 499);
+                // Safe fallback uses independent multiplication instead of exact single-valued sum.
+                assert!(est.exp < 100, "{est:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn exact_match_int_dual_bool_uuid_indexes() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new()
+        .prefix("exact_match_types")
+        .tempdir()
+        .unwrap();
+    let mut segment = build_simple_segment(&dir.path().join("src"), 2, Distance::Dot).unwrap();
+
+    let u1_lower = "550e8400-e29b-41d4-a716-446655440000";
+    let u1_upper = "550E8400-E29B-41D4-A716-446655440000";
+    let u2 = "660e8400-e29b-41d4-a716-446655440000";
+    let u3 = "770e8400-e29b-41d4-a716-446655440000";
+
+    for i in 0..100u64 {
+        let code = (i % 4) as i64;
+        let flag = i < 30;
+        let uid = match i % 3 {
+            0 => u1_lower,
+            1 => u2,
+            _ => u3,
+        };
+        let multi_uid = if i < 20 {
+            json!([u1_lower, u2])
+        } else {
+            json!(u3)
+        };
+        let multi_flag = if i < 10 {
+            json!([true, false])
+        } else {
+            json!(i < 60)
+        };
+        segment
+            .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload: Payload = serde_json::from_value(json!({
+            "code_map": code,
+            "code_dual": code,
+            "flag_single": flag,
+            "flag_multi": multi_flag,
+            "uid_single": uid,
+            "uid_multi": multi_uid,
+        }))
+        .unwrap();
+        segment.set_full_payload(i + 1, i.into(), &payload).unwrap();
+    }
+
+    // IntMapIndex only.
+    segment
+        .create_field_index(
+            200,
+            &JsonPath::new("code_map"),
+            Some(&PayloadFieldSchema::FieldParams(
+                PayloadSchemaParams::Integer(IntegerIndexParams {
+                    lookup: Some(true),
+                    range: Some(false),
+                    ..Default::default()
+                }),
+            )),
+        )
+        .unwrap();
+    // Dual [IntIndex, IntMapIndex].
+    segment
+        .create_field_index(
+            201,
+            &JsonPath::new("code_dual"),
+            Some(&PayloadFieldSchema::FieldParams(
+                PayloadSchemaParams::Integer(IntegerIndexParams {
+                    lookup: Some(true),
+                    range: Some(true),
+                    ..Default::default()
+                }),
+            )),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            202,
+            &JsonPath::new("flag_single"),
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            203,
+            &JsonPath::new("flag_multi"),
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            204,
+            &JsonPath::new("uid_single"),
+            Some(&PayloadFieldSchema::FieldParams(PayloadSchemaParams::Uuid(
+                UuidIndexParams::default(),
+            ))),
+        )
+        .unwrap();
+    segment
+        .create_field_index(
+            205,
+            &JsonPath::new("uid_multi"),
+            Some(&PayloadFieldSchema::FieldParams(PayloadSchemaParams::Uuid(
+                UuidIndexParams::default(),
+            ))),
+        )
+        .unwrap();
+
+    segment.payload_index.borrow().with_view(|view| {
+        // Standalone Match::Any and must+must_not on IntMapIndex and dual [IntIndex, IntMapIndex].
+        for key in ["code_map", "code_dual"] {
+            let any_filter = Filter::new_must(match_any_int_cond(key, &[0, 1, 2]));
+            let est = view.estimate_cardinality(&any_filter).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (75, 75, 75), "{key}");
+
+            let sub_filter = Filter {
+                must: Some(vec![match_any_int_cond(key, &[0, 1])]),
+                must_not: Some(vec![match_int_cond(key, 1)]),
+                should: None,
+                min_should: None,
+            };
+            let est = view.estimate_cardinality(&sub_filter).unwrap();
+            assert_eq!((est.min, est.exp, est.max), (25, 25, 25), "{key}");
+        }
+
+        // Single-valued bool index.
+        let bool_sv = Filter {
+            must: Some(vec![match_bool_cond("flag_single", true)]),
+            must_not: Some(vec![match_bool_cond("flag_single", false)]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&bool_sv).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (30, 30, 30));
+
+        let bool_sv_none = Filter {
+            must_not: Some(vec![
+                match_bool_cond("flag_single", true),
+                match_bool_cond("flag_single", false),
+            ]),
+            must: None,
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&bool_sv_none).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (0, 0, 0));
+
+        // Multi-valued bool index ([true, false] points exist) stays independent.
+        let bool_mv = Filter {
+            must: Some(vec![match_bool_cond("flag_multi", true)]),
+            must_not: Some(vec![match_bool_cond("flag_multi", false)]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&bool_mv).unwrap();
+        assert!(est.exp < 60, "{est:?}");
+
+        // Single-valued UuidMapIndex: standalone Match::Any and canonical subtraction.
+        let uuid_any = Filter::new_must(match_any_str_cond("uid_single", &[u1_upper, u2]));
+        let est = view.estimate_cardinality(&uuid_any).unwrap();
+        // i % 3 == 0 -> 34 points, i % 3 == 1 -> 33 points.
+        assert_eq!((est.min, est.exp, est.max), (67, 67, 67));
+
+        let uuid_sub = Filter {
+            must: Some(vec![match_any_str_cond("uid_single", &[u1_lower, u2])]),
+            must_not: Some(vec![match_str_cond("uid_single", u1_upper)]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&uuid_sub).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (33, 33, 33));
+
+        // Multi-valued UuidMapIndex stays independent for disjoint values, zero on canonical contradiction.
+        let uuid_mv_indep = Filter {
+            must: Some(vec![match_str_cond("uid_multi", u1_lower)]),
+            must_not: Some(vec![match_str_cond("uid_multi", u3)]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&uuid_mv_indep).unwrap();
+        assert!(est.exp < 20, "{est:?}");
+
+        let uuid_mv_contra = Filter {
+            must: Some(vec![match_str_cond("uid_multi", u1_lower)]),
+            must_not: Some(vec![match_str_cond("uid_multi", u1_upper)]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&uuid_mv_contra).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (0, 0, 0));
+    });
+}
+
+#[test]
+fn multi_valued_keyword_arrays_duplicates_and_live_mutation() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("mv_and_mutation").tempdir().unwrap();
+    let mut segment = build_simple_segment(&dir.path().join("src"), 2, Distance::Dot).unwrap();
+
+    for i in 0..100u64 {
+        let ab = json!([format!("a-{}", i % 2), format!("b-{}", i % 2)]);
+        // 0-value (empty array) and 2-value points.
+        let zero_two = if i < 50 { json!([]) } else { json!(["x", "y"]) };
+        // Duplicate values within a single point are deduplicated by MapIndex.
+        let dup_single = if i % 2 == 0 {
+            json!(["red"])
+        } else {
+            json!(["red", "red"])
+        };
+        let live = json!(if i < 50 { "one" } else { "two" });
+
+        segment
+            .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload: Payload = serde_json::from_value(json!({
+            "ab": ab,
+            "zero_two": zero_two,
+            "dup_single": dup_single,
+            "live": live,
+        }))
+        .unwrap();
+        segment.set_full_payload(i + 1, i.into(), &payload).unwrap();
+    }
+
+    for key in ["ab", "zero_two", "dup_single", "live"] {
+        segment
+            .create_field_index(
+                200,
+                &JsonPath::new(key),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+    }
+
+    segment.payload_index.borrow().with_view(|view| {
+        // Multi-valued a-*/b-* stays independent.
+        let ab_filter = Filter {
+            must: Some(vec![match_str_cond("ab", "a-0")]),
+            must_not: Some(vec![match_str_cond("ab", "b-0")]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&ab_filter).unwrap();
+        assert_eq!(est.exp, 25);
+
+        // 0-value + 2-value field has values_count = 100, indexed_points = 50 -> PotentiallyMultiValued.
+        let zt_filter = Filter {
+            must: Some(vec![match_str_cond("zero_two", "x")]),
+            must_not: Some(vec![match_str_cond("zero_two", "y")]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&zt_filter).unwrap();
+        assert_eq!(est.exp, 25);
+
+        // ["red"] + ["red", "red"] is deduplicated -> SingleValued.
+        let dup_filter = Filter {
+            must: Some(vec![match_str_cond("dup_single", "red")]),
+            must_not: Some(vec![match_str_cond("dup_single", "blue")]),
+            should: None,
+            min_should: None,
+        };
+        let est = view.estimate_cardinality(&dup_filter).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (100, 100, 100));
+    });
+
+    // Live mutation: single -> multi -> single on mutable KeywordIndex.
+    let live_filter = Filter {
+        must: Some(vec![match_str_cond("live", "one")]),
+        must_not: Some(vec![match_str_cond("live", "two")]),
+        should: None,
+        min_should: None,
+    };
+    segment.payload_index.borrow().with_view(|view| {
+        let est = view.estimate_cardinality(&live_filter).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (50, 50, 50));
+    });
+
+    let multi_payload: Payload = serde_json::from_value(json!({ "live": ["one", "two"] })).unwrap();
+    segment
+        .set_payload(300, 0.into(), &multi_payload, &None)
+        .unwrap();
+    segment.payload_index.borrow().with_view(|view| {
+        let est = view.estimate_cardinality(&live_filter).unwrap();
+        assert!(
+            est.exp < 50,
+            "expected fallback after multi mutation: {est:?}"
+        );
+    });
+
+    let single_payload: Payload = serde_json::from_value(json!({ "live": "one" })).unwrap();
+    segment
+        .set_payload(301, 0.into(), &single_payload, &None)
+        .unwrap();
+    segment.payload_index.borrow().with_view(|view| {
+        let est = view.estimate_cardinality(&live_filter).unwrap();
+        assert_eq!((est.min, est.exp, est.max), (50, 50, 50));
+    });
+}
+
+#[test]
+fn nested_field_index_returns_none_for_exact_match() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("nested_exact").tempdir().unwrap();
+    let mut segment = build_simple_segment(&dir.path().join("src"), 2, Distance::Dot).unwrap();
+
+    for i in 0..10u64 {
+        segment
+            .upsert_point(i + 1, i.into(), only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload: Payload =
+            serde_json::from_value(json!({ "offers": [{ "shop": "a" }] })).unwrap();
+        segment.set_full_payload(i + 1, i.into(), &payload).unwrap();
+    }
+
+    let key = JsonPath::from_str("offers[].shop").unwrap();
+    let schema =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+            nested: Some(JsonPath::new("offers[]")),
+            ..Default::default()
+        }));
+    segment
+        .create_field_index(100, &key, Some(&schema))
+        .unwrap();
+
+    let values = ExactMatchValues::Strings(["a".to_string()].into_iter().collect());
+    let payload_index = segment.payload_index.borrow();
+    let indexes = payload_index.field_indexes.get(&key).unwrap();
+    let nested = indexes
+        .iter()
+        .find(|index| index.is_nested())
+        .expect("expected nested field index");
+    assert_eq!(
+        nested.exact_match_index(ExactMatchKind::Strings).unwrap(),
+        None
+    );
+    assert_eq!(nested.single_valued_exact_match_sum(&values).unwrap(), None);
 }

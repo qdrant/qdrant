@@ -9,7 +9,7 @@ use super::super::MapIndex;
 use super::super::key::MapIndexKey;
 use super::super::prefix_index::{PrefixIndexStats, StrMapIndexPrefixRead};
 use super::super::read_only::ReadOnlyMapIndex;
-use super::super::read_ops::{MapConditionChecker, MapIndexRead};
+use super::super::read_ops::{MapConditionChecker, MapIndexRead, single_valued_exact_match_sum};
 use crate::common::Flusher;
 use crate::common::operation_error::OperationResult;
 use crate::index::UniversalReadExt;
@@ -233,13 +233,17 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRea
         },
         Some(Match::Any(MatchAny { any: any_variant })) => match any_variant {
             AnyVariants::Strings(keywords) => {
-                let mut estimations = Vec::with_capacity(keywords.len());
-                index.count_for_values_batch(keywords.iter().map(String::as_str), |count| {
-                    estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
-                })?;
-                let estimation = if estimations.is_empty() {
+                let estimation = if keywords.is_empty() {
                     CardinalityEstimation::exact(0)
+                } else if let Some(sum) =
+                    single_valued_exact_match_sum(index, keywords.iter().map(String::as_str))?
+                {
+                    CardinalityEstimation::exact(sum.min(index.get_indexed_points()))
                 } else {
+                    let mut estimations = Vec::with_capacity(keywords.len());
+                    index.count_for_values_batch(keywords.iter().map(String::as_str), |count| {
+                        estimations.push(CardinalityEstimation::exact(count.unwrap_or(0)));
+                    })?;
                     combine_should_estimations(estimations, index.get_indexed_points())
                 };
                 Some(
