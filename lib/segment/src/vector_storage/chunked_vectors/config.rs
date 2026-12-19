@@ -23,13 +23,34 @@ pub struct Status {
     pub len: usize,
 }
 
-/// Contents of the config file, written once when the directory is created and
-/// never rewritten afterwards.
+/// How the writer of a directory lays out its chunk files, so that a reader knows which changes
+/// it can see.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ChunkLayout {
+    /// Chunks are created at full size and written in place, by [`ChunkedVectors`].
+    ///
+    /// The default, also for a config written before the layout was recorded.
+    ///
+    /// [`ChunkedVectors`]: super::ChunkedVectors
+    #[default]
+    Preallocated,
+    /// Chunks grow by appends and end at the data, by [`UpdateOnlyChunkedVectors`]: bytes once
+    /// written never change.
+    ///
+    /// [`UpdateOnlyChunkedVectors`]: super::update_only::UpdateOnlyChunkedVectors
+    AppendOnly,
+}
+
+/// Contents of the config file, written when the directory is created, and rewritten only when a
+/// writer of the other [`ChunkLayout`] takes the directory over.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChunkedVectorsConfig {
     pub(super) chunk_size_bytes: usize,
     pub(super) chunk_size_vectors: usize,
     pub(super) dim: usize,
+    #[serde(default)]
+    pub(super) layout: ChunkLayout,
 }
 
 /// One chunk's share of a run of vectors.
@@ -100,32 +121,39 @@ impl Iterator for RunParts<'_> {
 
 impl ExactSizeIterator for RunParts<'_> {}
 
-/// Load the stored config, or create it (and its file) on first open.
+/// Load the stored config, or create it (and its file) on first open, for a writer of `layout`.
+///
+/// A config of the other layout is rewritten with this one: the writer opening the directory
+/// decides how its chunks change from now on.
 pub(super) fn ensure_config<T, Fs>(
     fs: &Fs,
     directory: &Path,
     dim: usize,
+    layout: ChunkLayout,
 ) -> OperationResult<ChunkedVectorsConfig>
 where
     Fs: UniversalWriteFs,
 {
     let config_file = config_file(directory);
     match load_config(fs, &config_file) {
-        Ok(Some(config)) => {
-            if config.dim == dim {
-                Ok(config)
-            } else {
-                Err(OperationError::service_error(format!(
+        Ok(Some(mut config)) => {
+            if config.dim != dim {
+                return Err(OperationError::service_error(format!(
                     "Wrong configuration in {}: expected {}, found {dim}",
                     config_file.display(),
                     config.dim,
-                )))
+                )));
             }
+            if config.layout != layout {
+                config.layout = layout;
+                save_config(fs, &config_file, &config)?;
+            }
+            Ok(config)
         }
-        Ok(None) => create_config::<T>(fs, &config_file, dim),
+        Ok(None) => create_config::<T>(fs, &config_file, dim, layout),
         Err(e) => {
             log::error!("Failed to deserialize config file {config_file:?}: {e}");
-            create_config::<T>(fs, &config_file, dim)
+            create_config::<T>(fs, &config_file, dim, layout)
         }
     }
 }
@@ -134,6 +162,7 @@ fn create_config<T>(
     fs: &impl UniversalWriteFs,
     config_file: &Path,
     dim: usize,
+    layout: ChunkLayout,
 ) -> OperationResult<ChunkedVectorsConfig> {
     if dim == 0 {
         return Err(OperationError::service_error(
@@ -150,9 +179,19 @@ fn create_config<T>(
         chunk_size_bytes: corrected_chunk_size_bytes,
         chunk_size_vectors,
         dim,
+        layout,
     };
-    fs.atomic_save(config_file, &serde_json::to_vec(&config)?)?;
+    save_config(fs, config_file, &config)?;
     Ok(config)
+}
+
+fn save_config(
+    fs: &impl UniversalWriteFs,
+    config_file: &Path,
+    config: &ChunkedVectorsConfig,
+) -> OperationResult<()> {
+    fs.atomic_save(config_file, &serde_json::to_vec(config)?)?;
+    Ok(())
 }
 
 pub(super) fn config_file(directory: &Path) -> PathBuf {

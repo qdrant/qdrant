@@ -15,7 +15,7 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::vector_storage::VectorOffsetType;
 use crate::vector_storage::chunked_vectors::chunks::{chunk_name, list_chunk_files};
 use crate::vector_storage::chunked_vectors::config::{
-    ChunkedVectorsConfig, Status, ensure_config, read_status_len, status_file,
+    ChunkLayout, ChunkedVectorsConfig, Status, ensure_config, read_status_len, status_file,
 };
 
 /// Short-lived append-only writer for chunked vectors storage.
@@ -57,7 +57,7 @@ where
             fs.create_dir(directory)?;
             fs.atomic_save(&status_path, bytemuck::bytes_of(&Status { len: 0 }))?;
         }
-        let config = ensure_config::<T, _>(fs, directory, dim)?;
+        let config = ensure_config::<T, _>(fs, directory, dim, ChunkLayout::AppendOnly)?;
 
         Ok(Self {
             directory: directory.to_owned(),

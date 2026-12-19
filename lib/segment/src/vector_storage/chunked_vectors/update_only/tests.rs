@@ -8,7 +8,9 @@ use super::UpdateOnlyChunkedVectors;
 use crate::vector_storage::VectorOffsetType;
 use crate::vector_storage::chunked_vectors::ChunkedVectors;
 use crate::vector_storage::chunked_vectors::chunks::chunk_name;
-use crate::vector_storage::chunked_vectors::config::{config_file, status_file};
+use crate::vector_storage::chunked_vectors::config::{
+    ChunkLayout, ChunkedVectorsConfig, config_file, load_config, status_file,
+};
 use crate::vector_storage::chunked_vectors::read_only::ReadOnlyChunkedVectors;
 use crate::vector_storage::chunked_vectors::test_utils::{append_range, make_vec};
 
@@ -53,11 +55,25 @@ fn write_both() -> (TempDir, TempDir) {
 fn writes_congruent_format() {
     let (plain_dir, appended_dir) = write_both();
 
+    let load = |dir: &std::path::Path| load_config(&MmapFs, &config_file(dir)).unwrap().unwrap();
+    let (plain, appended) = (load(plain_dir.path()), load(appended_dir.path()));
+    let ChunkedVectorsConfig {
+        chunk_size_bytes,
+        chunk_size_vectors,
+        dim,
+        layout,
+    } = plain;
     assert_eq!(
-        fs_err::read(config_file(plain_dir.path())).unwrap(),
-        fs_err::read(config_file(appended_dir.path())).unwrap(),
-        "config files differ",
+        chunk_size_bytes, appended.chunk_size_bytes,
+        "chunk size differs"
     );
+    assert_eq!(
+        chunk_size_vectors, appended.chunk_size_vectors,
+        "chunk vectors differ"
+    );
+    assert_eq!(dim, appended.dim, "dim differs");
+    assert_eq!(layout, ChunkLayout::Preallocated);
+    assert_eq!(appended.layout, ChunkLayout::AppendOnly);
     assert_eq!(
         fs_err::read(status_file(plain_dir.path())).unwrap(),
         fs_err::read(status_file(appended_dir.path())).unwrap(),
@@ -275,4 +291,47 @@ fn extends_across_a_gap_with_zeroes() {
             make_vec(key, DIM).as_slice(),
         );
     }
+}
+
+fn stored_layout(dir: &std::path::Path) -> ChunkLayout {
+    load_config(&MmapFs, &config_file(dir))
+        .unwrap()
+        .expect("config is written on open")
+        .layout
+}
+
+/// Each writer records its layout when it opens a directory, taking over one the other wrote.
+#[test]
+fn writers_record_their_layout() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("chunked_layout").tempdir().unwrap();
+
+    let mut appender = UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, dir.path(), DIM).unwrap();
+    append_range(&mut appender, 0, 0..10, DIM);
+    drop(appender);
+    assert_eq!(stored_layout(dir.path()), ChunkLayout::AppendOnly);
+
+    let plain = ChunkedVectors::<f32, MmapFile>::open(
+        MmapFs,
+        dir.path(),
+        DIM,
+        AdviceSetting::Global,
+        Populate::No,
+    )
+    .unwrap();
+    drop(plain);
+    assert_eq!(stored_layout(dir.path()), ChunkLayout::Preallocated);
+
+    UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, dir.path(), DIM).unwrap();
+    assert_eq!(stored_layout(dir.path()), ChunkLayout::AppendOnly);
+}
+
+/// A config written before the layout was recorded reads as preallocated, the layout that never
+/// trusts a chunk to only grow.
+#[test]
+fn config_without_layout_reads_as_preallocated() {
+    let config: ChunkedVectorsConfig =
+        serde_json::from_str(r#"{"chunk_size_bytes":4096,"chunk_size_vectors":32,"dim":32}"#)
+            .unwrap();
+    assert_eq!(config.layout, ChunkLayout::Preallocated);
 }

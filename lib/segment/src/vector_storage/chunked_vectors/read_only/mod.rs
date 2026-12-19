@@ -24,7 +24,7 @@ use common::mmap::AdviceSetting;
 use common::universal_io::{Populate, TypedStorage, UniversalRead};
 use parking_lot::Mutex;
 
-use super::config::ChunkedVectorsConfig;
+use super::config::{ChunkLayout, ChunkedVectorsConfig};
 
 /// Read-only view over a chunked-vectors directory.
 ///
@@ -43,11 +43,36 @@ pub struct ReadOnlyChunkedVectors<T: bytemuck::Pod + Send, S: UniversalRead> {
     /// Open-time chunk settings, reused by live-reload to open new chunks.
     pub(super) advice: AdviceSetting,
     pub(super) populate: Populate,
+    /// What live reloads carry from the preload to the apply, and across reloads.
+    pub(super) reload: Mutex<ReloadState>,
+}
+
+/// State of [`ReadOnlyChunkedVectors`]' live reloads.
+#[derive(Debug)]
+pub(super) struct ReloadState {
     /// The chunk whose growth [`LiveReload::live_preload`] staged on its open handle, for the
     /// next reload to apply in place instead of reopening the chunk.
     ///
     /// [`LiveReload::live_preload`]: crate::common::live_reload::LiveReload::live_preload
-    pub(super) grown_in_place: Mutex<Option<usize>>,
+    pub(super) grown_in_place: Option<usize>,
+    /// The directory's layout as its config last read: a writer of the other layout opening the
+    /// directory rewrites it, as the update-only writer does for an appendable segment built by
+    /// the preallocating one.
+    pub(super) layout: ChunkLayout,
+    /// Fingerprint of the config file's listing (size, modification time, etag) when `layout`
+    /// was read from it, `None` until a reload read it. Kept small: this storage sits inside the
+    /// quantized storage enums.
+    pub(super) config_listed: Option<u64>,
+}
+
+impl ReloadState {
+    pub(super) fn new(layout: ChunkLayout) -> Self {
+        Self {
+            grown_in_place: None,
+            layout,
+            config_listed: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +90,7 @@ mod tests {
     use tempfile::Builder;
 
     use super::super::chunks::chunk_name;
+    use super::super::config::{ChunkLayout, ensure_config};
     use super::super::test_utils::{append_range, make_vec};
     use super::super::update_only::UpdateOnlyChunkedVectors;
     use super::*;
@@ -679,6 +705,131 @@ mod tests {
 
         assert_eq!(reader.len(), 1500);
         let all: Vec<usize> = (0..1500).collect();
+        assert_vectors(&reader, &all, DIM);
+    }
+
+    /// A disk-cached reader over a fresh update-only directory of 1000 vectors.
+    fn disk_cached_reader(
+        dim: usize,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        UpdateOnlyChunkedVectors<f32>,
+        CachedDiskCacheFs,
+    ) {
+        let tmp = Builder::new().prefix("chunked_layout").tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        let local_root = tmp.path().join("local");
+        let dir = remote_root.join("vectors");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&local_root).unwrap();
+
+        let mut writer = UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, &dir, dim).unwrap();
+        append_range(&mut writer, 0, 0..1000, dim);
+
+        let cache_fs = DiskCacheFs::<MmapFile>::from_context(DiskCacheFsContext {
+            config: Arc::new(DiskCacheConfig::new(remote_root, local_root).unwrap()),
+            remote: Default::default(),
+        })
+        .unwrap();
+        let mut cached_fs = CachedFs::new(cache_fs, &dir).unwrap();
+        cached_fs.cache_file_info().unwrap();
+        (tmp, dir, writer, cached_fs)
+    }
+
+    /// Append `seeds`, take a new listing snapshot and run one preload and reload. Returns how
+    /// many fetches the chunked vectors staged themselves.
+    fn append_and_reload(
+        writer: &mut UpdateOnlyChunkedVectors<f32>,
+        cached_fs: &mut CachedDiskCacheFs,
+        reader: &mut DiskCacheReader,
+        seeds: std::ops::Range<usize>,
+        dim: usize,
+    ) -> usize {
+        append_range(writer, seeds.start, seeds.clone(), dim);
+        cached_fs.rotate_cache_file_info();
+        cached_fs.cache_file_info().unwrap();
+        let futs = LiveReload::live_preload(&*reader, &*cached_fs).unwrap();
+        let staged = futs.len();
+        futures::executor::block_on(futures::future::join(
+            futures::future::join_all(futs),
+            cached_fs.wait_all(),
+        ));
+        let empty = SortedSlice::new(&[]).unwrap();
+        let new: Vec<PointOffsetType> = seeds.map(|seed| seed as PointOffsetType).collect();
+        let new = SortedSlice::new(&new).unwrap();
+        reader.live_reload(&*cached_fs, &empty, &new).unwrap();
+        staged
+    }
+
+    /// A directory whose config records the preallocated layout, even if its chunks only grew,
+    /// never has a chunk grown in place.
+    #[test]
+    fn live_reload_reopens_the_chunk_of_a_preallocated_layout() {
+        const DIM: usize = 32;
+        let _scope = ambient::test_guard();
+        let (_tmp, dir, mut writer, mut cached_fs) = disk_cached_reader(DIM);
+        // As a config written before the layout was recorded reads.
+        ensure_config::<f32, _>(&MmapFs, &dir, DIM, ChunkLayout::Preallocated).unwrap();
+        cached_fs.rotate_cache_file_info();
+        cached_fs.cache_file_info().unwrap();
+        let mut reader =
+            DiskCacheReader::open(&cached_fs, &dir, DIM, AdviceSetting::Global, Populate::No)
+                .unwrap();
+
+        let staged = append_and_reload(&mut writer, &mut cached_fs, &mut reader, 1000..1500, DIM);
+
+        assert_eq!(staged, 0, "a preallocated layout reopens the chunk");
+        let all: Vec<usize> = (0..1500).collect();
+        assert_vectors(&reader, &all, DIM);
+    }
+
+    /// Once a writer of the other layout takes the directory over, which rewrites its config, the
+    /// reader stops growing chunks in place.
+    #[test]
+    fn live_reload_stops_growing_in_place_after_a_layout_takeover() {
+        const DIM: usize = 32;
+        let _scope = ambient::test_guard();
+        let (_tmp, dir, mut writer, mut cached_fs) = disk_cached_reader(DIM);
+        let mut reader =
+            DiskCacheReader::open(&cached_fs, &dir, DIM, AdviceSetting::Global, Populate::No)
+                .unwrap();
+
+        let staged = append_and_reload(&mut writer, &mut cached_fs, &mut reader, 1000..1100, DIM);
+        assert_eq!(staged, 1, "an append-only chunk grows in place");
+
+        ensure_config::<f32, _>(&MmapFs, &dir, DIM, ChunkLayout::Preallocated).unwrap();
+        for seeds in [1100..1200, 1200..1300] {
+            let staged = append_and_reload(&mut writer, &mut cached_fs, &mut reader, seeds, DIM);
+            assert_eq!(staged, 0, "the chunk is reopened after the takeover");
+        }
+
+        let all: Vec<usize> = (0..1300).collect();
+        assert_vectors(&reader, &all, DIM);
+    }
+
+    /// An appendable segment is built by the preallocating writer and then opened by the
+    /// update-only one, as serverless rolls them: a reader that loaded it before picks the new
+    /// layout up at its next reload.
+    #[test]
+    fn live_reload_grows_in_place_once_the_update_only_writer_takes_over() {
+        const DIM: usize = 32;
+        let _scope = ambient::test_guard();
+        let (_tmp, dir, writer, mut cached_fs) = disk_cached_reader(DIM);
+        drop(writer);
+        ensure_config::<f32, _>(&MmapFs, &dir, DIM, ChunkLayout::Preallocated).unwrap();
+        cached_fs.rotate_cache_file_info();
+        cached_fs.cache_file_info().unwrap();
+        let mut reader =
+            DiskCacheReader::open(&cached_fs, &dir, DIM, AdviceSetting::Global, Populate::No)
+                .unwrap();
+
+        // The update-only writer records its layout when it opens the directory.
+        let mut writer = UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, &dir, DIM).unwrap();
+        let staged = append_and_reload(&mut writer, &mut cached_fs, &mut reader, 1000..1100, DIM);
+
+        assert_eq!(staged, 1, "the append-only chunk grows in place");
+        let all: Vec<usize> = (0..1100).collect();
         assert_vectors(&reader, &all, DIM);
     }
 }

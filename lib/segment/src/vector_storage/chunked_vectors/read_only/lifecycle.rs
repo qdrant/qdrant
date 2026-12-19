@@ -65,6 +65,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
         let capacity = chunks_capacity(0, config.chunk_size_vectors, config.dim, &chunks)?;
         let len = status_len.min(capacity);
 
+        let layout = config.layout;
         Ok(Self {
             config,
             len,
@@ -72,7 +73,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             directory: directory.to_owned(),
             advice,
             populate,
-            grown_in_place: parking_lot::Mutex::new(None),
+            reload: parking_lot::Mutex::new(super::ReloadState::new(layout)),
         })
     }
 
@@ -105,7 +106,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             directory: _,
             advice: _,
             populate: _,
-            grown_in_place: _,
+            reload: _,
         } = self;
         for chunk in chunks {
             chunk.clear_ram_cache()?;
