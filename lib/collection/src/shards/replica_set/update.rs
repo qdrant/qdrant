@@ -838,9 +838,20 @@ impl ShardReplicaSet {
     ) -> CollectionResult<UpdateResult> {
         // `RemoteShard::forward_update` is cancel safe, so this method is cancel safe.
 
-        let remotes_guard = self.remotes.read().await;
+        // Clone the remote and drop the read guard before awaiting, like `update_impl` does.
+        // Holding `remotes.read()` across the request deadlocks with `remove_remote`/`add_remote`,
+        // which need `remotes.write()` on the consensus apply path: if the leader already applied
+        // its own removal, it forwards the update back to us, and that update then queues for
+        // `remotes.read()` behind the waiting writer.
+        let remote_leader = self
+            .remotes
+            .read()
+            .await
+            .iter()
+            .find(|r| r.peer_id == leader_peer)
+            .cloned();
 
-        let Some(remote_leader) = remotes_guard.iter().find(|r| r.peer_id == leader_peer) else {
+        let Some(remote_leader) = remote_leader else {
             return Err(CollectionError::service_error(format!(
                 "Cannot forward update to shard {} because was removed from the replica set",
                 self.shard_id
