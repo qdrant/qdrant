@@ -95,3 +95,36 @@ def test_drop_replica_during_ordered_writes(tmp_path: pathlib.Path, ordering):
     for uri in peer_uris:
         assert shard_replicas(uri) == [1, 2]
         assert_http_ok(upsert(uri, ordering, timeout=5))
+
+
+# A forwarded write that fails after the replica was removed must not add the replica back.
+def test_failed_ordered_write_does_not_restore_dropped_replica(tmp_path: pathlib.Path):
+    peer_uris = start_cluster_with_write_leader(
+        tmp_path, extra_env={"QDRANT__CLUSTER__GRPC_TIMEOUT_MS": "10000"}
+    )
+
+    # The write leader stops responding, so the write below waits for it until the request times out
+    leader_process = processes[0].proc
+    leader_process.send_signal(signal.SIGSTOP)
+
+    failed = []
+    write = threading.Thread(
+        target=lambda: failed.append(upsert(peer_uris[1], "strong")), daemon=True
+    )
+    write.start()
+
+    try:
+        wait_for(lambda: get_leader(peer_uris[2]) in (1, 2))
+        drop_write_leader_replica(peer_uris[2])
+        assert shard_replicas(peer_uris[2]) == [1, 2]
+        assert write.is_alive(), "the replica must be removed while the write is in flight"
+
+        write.join()
+        assert failed[0].status_code == 500, failed[0].text
+    finally:
+        leader_process.send_signal(signal.SIGCONT)
+
+    wait_for_same_applied_commit(peer_uris)
+    time.sleep(2)
+    for uri in peer_uris:
+        assert shard_replicas(uri) == [1, 2]
