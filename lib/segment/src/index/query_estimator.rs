@@ -3,8 +3,8 @@
 //! Filter query is used e.g. for determining how would be faster to process the query:
 //! - use vector index or payload index first
 
-use std::cmp::{max, min};
-use std::hash::Hash;
+use std::cmp::{Ordering, max, min};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::slice::from_ref;
 
 use ahash::{AHashMap, AHashSet};
@@ -20,8 +20,8 @@ use crate::index::field_index::{
 };
 use crate::json_path::JsonPath;
 use crate::types::{
-    AnyVariants, Condition, FieldCondition, Filter, IntPayloadType, Match, MatchAny, MatchValue,
-    MinShould, ValueVariants,
+    AnyVariants, Condition, FieldCondition, Filter, IntPayloadType, Match, MatchAny, MatchExcept,
+    MatchValue, MinShould, ValueVariants,
 };
 use crate::utils::maybe_arc::MaybeArc;
 
@@ -156,9 +156,81 @@ pub fn expected_should_estimation(estimations: impl Iterator<Item = usize>, tota
     (element_hit_prob * (total as f64)).round() as usize
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FieldConditionKey<'a>(&'a FieldCondition);
+
+fn hash_unordered_set<T: Hash, H: Hasher>(set: &IndexSet<T, FnvBuildHasher>, state: &mut H) {
+    set.len().hash(state);
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    for item in set {
+        let mut item_hasher = DefaultHasher::new();
+        item.hash(&mut item_hasher);
+        let item_hash = item_hasher.finish();
+        xor ^= item_hash;
+        sum = sum.wrapping_add(item_hash);
+    }
+    xor.hash(state);
+    sum.hash(state);
+}
+
+fn hash_any_variants_order_independent<H: Hasher>(variants: &AnyVariants, state: &mut H) {
+    std::mem::discriminant(variants).hash(state);
+    match variants {
+        AnyVariants::Strings(set) => hash_unordered_set(set, state),
+        AnyVariants::Integers(set) => hash_unordered_set(set, state),
+    }
+}
+
+fn hash_match_order_independent<H: Hasher>(cond_match: &Match, state: &mut H) {
+    std::mem::discriminant(cond_match).hash(state);
+    match cond_match {
+        Match::Value(value) => value.hash(state),
+        Match::Text(text) => text.hash(state),
+        Match::TextAny(text_any) => text_any.hash(state),
+        Match::Phrase(phrase) => phrase.hash(state),
+        Match::Prefix(prefix) => prefix.hash(state),
+        Match::Substring(substring) => substring.hash(state),
+        Match::Any(MatchAny { any }) => hash_any_variants_order_independent(any, state),
+        Match::Except(MatchExcept { except }) => hash_any_variants_order_independent(except, state),
+    }
+}
+
+impl Hash for FieldConditionKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Destructure explicitly (no `..`) so new fields on `FieldCondition` are hashed too.
+        let FieldCondition {
+            key,
+            r#match,
+            range,
+            geo_bounding_box,
+            geo_radius,
+            geo_polygon,
+            values_count,
+            is_empty,
+            is_null,
+        } = self.0;
+        key.hash(state);
+        match r#match {
+            Some(cond_match) => {
+                1u8.hash(state);
+                hash_match_order_independent(cond_match, state);
+            }
+            None => 0u8.hash(state),
+        }
+        range.hash(state);
+        geo_bounding_box.hash(state);
+        geo_radius.hash(state);
+        geo_polygon.hash(state);
+        values_count.hash(state);
+        is_empty.hash(state);
+        is_null.hash(state);
+    }
+}
+
 #[derive(Default)]
 struct PrimaryClauseDeduper<'a> {
-    conditions: AHashSet<&'a FieldCondition>,
+    conditions: AHashSet<FieldConditionKey<'a>>,
     has_vectors: AHashSet<&'a str>,
     other: Vec<&'a PrimaryCondition>,
 }
@@ -167,7 +239,9 @@ impl<'a> PrimaryClauseDeduper<'a> {
     #[must_use]
     fn is_new(&mut self, condition: &'a PrimaryCondition) -> bool {
         match condition {
-            PrimaryCondition::Condition(field) => self.conditions.insert(field.as_ref()),
+            PrimaryCondition::Condition(field) => {
+                self.conditions.insert(FieldConditionKey(field.as_ref()))
+            }
             PrimaryCondition::HasVector(name) => self.has_vectors.insert(name.as_str()),
             PrimaryCondition::Ids(_) | PrimaryCondition::Points(_) => {
                 if self.other.contains(&condition) {
@@ -456,6 +530,7 @@ struct ExactMatchGroup<'f> {
     index: Option<ExactMatchIndex>,
     must: Vec<(&'f Condition, ExactMatchValues)>,
     should: Vec<(&'f Condition, ExactMatchValues)>,
+    min_should_one: Vec<(&'f Condition, ExactMatchValues)>,
     must_not: Vec<(&'f Condition, ExactMatchValues)>,
 }
 
@@ -465,6 +540,7 @@ impl ExactMatchGroup<'_> {
             index,
             must: Vec::new(),
             should: Vec::new(),
+            min_should_one: Vec::new(),
             must_not: Vec::new(),
         }
     }
@@ -1237,33 +1313,63 @@ fn dedup_exact_match_group(
                 }
             }
 
+            multi_indices.retain(|&idx| keep[idx]);
+
+            let mut active_multi: Vec<usize> = Vec::new();
             let mut checks_remaining = MAX_SUBSUMPTION_CHECKS;
-            'outer: for &idx in &multi_indices {
-                if !keep[idx] {
-                    continue;
-                }
+            'outer: for idx in multi_indices {
                 let vals = &items[idx].1;
-                for &other_idx in &multi_indices {
-                    if other_idx == idx || !keep[other_idx] {
-                        continue;
-                    }
+                let mut pos = 0;
+                while pos < active_multi.len() {
                     if checks_remaining == 0 {
                         break 'outer;
                     }
                     checks_remaining -= 1;
+                    let other_idx = active_multi[pos];
                     let other = &items[other_idx].1;
-                    let redundant = if vals == other {
-                        other_idx < idx
-                    } else {
-                        match direction {
-                            DedupDirection::KeepSmaller => other.is_subset_of(vals),
-                            DedupDirection::KeepLarger => vals.is_subset_of(other),
+                    match vals.len().cmp(&other.len()) {
+                        Ordering::Equal => {
+                            if vals == other {
+                                // `active_multi` only holds earlier indices (`other_idx < idx`).
+                                keep[idx] = false;
+                                break;
+                            }
                         }
-                    };
-                    if redundant {
-                        keep[idx] = false;
-                        break;
+                        Ordering::Less => {
+                            if vals.is_subset_of(other) {
+                                match direction {
+                                    DedupDirection::KeepLarger => {
+                                        keep[idx] = false;
+                                        break;
+                                    }
+                                    DedupDirection::KeepSmaller => {
+                                        keep[other_idx] = false;
+                                        active_multi.swap_remove(pos);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Ordering::Greater => {
+                            if other.is_subset_of(vals) {
+                                match direction {
+                                    DedupDirection::KeepSmaller => {
+                                        keep[idx] = false;
+                                        break;
+                                    }
+                                    DedupDirection::KeepLarger => {
+                                        keep[other_idx] = false;
+                                        active_multi.swap_remove(pos);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
+                    pos += 1;
+                }
+                if keep[idx] {
+                    active_multi.push(idx);
                 }
             }
         }
@@ -1532,6 +1638,37 @@ where
     )
 }
 
+#[must_use]
+fn parse_pure_exact_match_conditions(
+    conditions: &[Condition],
+    index: Option<ExactMatchIndex>,
+) -> Option<Vec<(&Condition, ExactMatchValues)>> {
+    let mut parsed = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        let raw = extract_exact_match(condition)?;
+        let values = canonicalize_values(raw.values, index)?;
+        parsed.push((condition, values));
+    }
+    Some(parsed)
+}
+
+fn estimate_should_refs<'f, F, I, S>(
+    ctx: &mut EstimationContext<'_, 'f, F, I, S>,
+    conditions: &[&'f Condition],
+    total: usize,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    I: Fn(&JsonPath, ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>>,
+    S: Fn(&JsonPath, &ExactMatchValues) -> OperationResult<Option<usize>>,
+{
+    let should_estimations: OperationResult<Vec<_>> = conditions
+        .iter()
+        .map(|&condition| estimate_condition_with_exact_match(ctx, condition, total))
+        .collect();
+    Ok(combine_should_estimations(should_estimations?, total))
+}
+
 fn estimate_filter_parts<'f, F, I, S>(
     ctx: &mut EstimationContext<'_, 'f, F, I, S>,
     flat_must: &[&'f Condition],
@@ -1545,12 +1682,20 @@ where
     I: Fn(&JsonPath, ExactMatchKind) -> OperationResult<Option<ExactMatchIndex>>,
     S: Fn(&JsonPath, &ExactMatchValues) -> OperationResult<Option<usize>>,
 {
-    let (raw_should, remaining_min_should) = match min_should {
+    let (raw_should, paired_min_should_one, remaining_min_should) = match min_should {
         Some(MinShould {
             conditions,
             min_count: 1,
-        }) if raw_should.is_empty() && !conditions.is_empty() => (conditions.as_slice(), None),
-        Some(_) | None => (raw_should, min_should),
+        }) if raw_should.is_empty() && !conditions.is_empty() => {
+            (conditions.as_slice(), None, None)
+        }
+        Some(MinShould {
+            conditions,
+            min_count: 1,
+        }) if !raw_should.is_empty() && !conditions.is_empty() => {
+            (raw_should, Some(conditions.as_slice()), min_should)
+        }
+        Some(_) | None => (raw_should, None, min_should),
     };
 
     if has_identical_contradiction(flat_must, flat_must_not) {
@@ -1562,8 +1707,15 @@ where
     if !raw_should.is_empty() && raw_should.iter().all(is_empty_exact_match) {
         return Ok(empty_contradiction_estimation());
     }
+    if paired_min_should_one.is_some_and(|conds| conds.iter().all(is_empty_exact_match)) {
+        return Ok(empty_contradiction_estimation());
+    }
 
     let pure_should_key = pure_exact_match_key(raw_should);
+    let pure_min_should_one_key = paired_min_should_one.and_then(pure_exact_match_key);
+    let matching_min_should_one = paired_min_should_one
+        .filter(|_| pure_should_key.is_some() && pure_min_should_one_key == pure_should_key);
+
     let mut key_counts: IndexMap<ExactMatchKey<'f>, usize, FnvBuildHasher> =
         IndexMap::with_hasher(FnvBuildHasher::default());
     count_exact_match_keys(&mut key_counts, flat_must.iter().copied());
@@ -1576,6 +1728,9 @@ where
     );
     if let Some((should_key, should_kind)) = pure_should_key {
         *key_counts.entry((should_key, should_kind)).or_insert(0) += raw_should.len();
+        if let Some(min_should_one_conds) = matching_min_should_one {
+            *key_counts.entry((should_key, should_kind)).or_insert(0) += min_should_one_conds.len();
+        }
     }
 
     // Only look up index metadata for keys with >= 2 interacting exact-match conditions,
@@ -1590,25 +1745,19 @@ where
     }
 
     let mut should_consumed = false;
+    let mut min_should_one_consumed = false;
     if let Some((should_key, should_kind)) = pure_should_key
         && let Some(group) = groups.get_mut(&(should_key, should_kind))
+        && let Some(parsed_should) = parse_pure_exact_match_conditions(raw_should, group.index)
     {
-        let mut parsed_should = Vec::with_capacity(raw_should.len());
-        let mut all_valid = true;
-        for condition in raw_should {
-            let Some(raw) = extract_exact_match(condition) else {
-                all_valid = false;
-                break;
-            };
-            let Some(values) = canonicalize_values(raw.values, group.index) else {
-                all_valid = false;
-                break;
-            };
-            parsed_should.push((condition, values));
-        }
-        if all_valid {
-            group.should = parsed_should;
-            should_consumed = true;
+        group.should = parsed_should;
+        should_consumed = true;
+        if let Some(min_should_one_conds) = matching_min_should_one
+            && let Some(parsed_min_should_one) =
+                parse_pure_exact_match_conditions(min_should_one_conds, group.index)
+        {
+            group.min_should_one = parsed_min_should_one;
+            min_should_one_consumed = true;
         }
     }
 
@@ -1626,21 +1775,37 @@ where
 
     let mut filter_estimations: Vec<CardinalityEstimation> = Vec::new();
     let mut fallback_should_conditions: Vec<&'f Condition> = Vec::new();
+    let mut fallback_min_should_conditions: Vec<&'f Condition> = Vec::new();
 
     for ((key, _kind), mut group) in groups {
         group.must_not.retain(|(_, vals)| !vals.is_empty());
         let group_owns_should = !group.should.is_empty();
         group.should.retain(|(_, vals)| !vals.is_empty());
+        let group_owns_min_should_one = !group.min_should_one.is_empty();
+        group.min_should_one.retain(|(_, vals)| !vals.is_empty());
 
         dedup_exact_match_group(&mut group.must, DedupDirection::KeepSmaller);
         dedup_exact_match_group(&mut group.should, DedupDirection::KeepLarger);
+        dedup_exact_match_group(&mut group.min_should_one, DedupDirection::KeepLarger);
         dedup_exact_match_group(&mut group.must_not, DedupDirection::KeepLarger);
 
-        if group_owns_should && group.should.is_empty() {
+        if (group_owns_should && group.should.is_empty())
+            || (group_owns_min_should_one && group.min_should_one.is_empty())
+        {
             return Ok(empty_contradiction_estimation());
         }
 
         let excluded_union = union_all(group.must_not.iter().map(|(_, vals)| vals));
+        let should_union = if group_owns_should {
+            union_all(group.should.iter().map(|(_, vals)| vals))
+        } else {
+            None
+        };
+        let min_should_one_union = if group_owns_min_should_one {
+            union_all(group.min_should_one.iter().map(|(_, vals)| vals))
+        } else {
+            None
+        };
         if let Some(excluded) = &excluded_union {
             // Universal contradiction: `must` requires a value in `M`, while `must_not` excludes
             // every value in `E` with `M <= E`. Valid for multi-valued and unindexed fields too.
@@ -1651,9 +1816,15 @@ where
             {
                 return Ok(empty_contradiction_estimation());
             }
-            if group_owns_should
-                && let Some(should_union) = union_all(group.should.iter().map(|(_, vals)| vals))
-                && should_union.is_subset_of(excluded)
+            if should_union
+                .as_ref()
+                .is_some_and(|union| union.is_subset_of(excluded))
+            {
+                return Ok(empty_contradiction_estimation());
+            }
+            if min_should_one_union
+                .as_ref()
+                .is_some_and(|union| union.is_subset_of(excluded))
             {
                 return Ok(empty_contradiction_estimation());
             }
@@ -1661,18 +1832,35 @@ where
 
         let is_single_valued = group.index.is_some_and(ExactMatchIndex::is_single_valued);
         if is_single_valued && (!group.must.is_empty() || !group.should.is_empty()) {
+            let mut narrowed_by_min_should = false;
             let surviving = if !group.must.is_empty() {
                 intersect_all(group.must.iter().map(|(_, vals)| vals)).and_then(|mut acc| {
-                    if !group.should.is_empty() {
-                        let should_union = union_all(group.should.iter().map(|(_, vals)| vals))?;
-                        if !acc.intersect_with(&should_union) {
+                    if group_owns_should {
+                        let union = should_union.as_ref()?;
+                        if !acc.intersect_with(union) {
+                            return None;
+                        }
+                    }
+                    if group_owns_min_should_one {
+                        let union = min_should_one_union.as_ref()?;
+                        if !acc.intersect_with(union) {
                             return None;
                         }
                     }
                     Some(acc)
                 })
             } else {
-                union_all(group.should.iter().map(|(_, vals)| vals))
+                should_union.and_then(|mut acc| {
+                    if group_owns_min_should_one {
+                        let union = min_should_one_union.as_ref()?;
+                        let before_len = acc.len();
+                        if !acc.intersect_with(union) {
+                            return None;
+                        }
+                        narrowed_by_min_should = acc.len() < before_len;
+                    }
+                    Some(acc)
+                })
             };
             let surviving = surviving.and_then(|mut acc| match &excluded_union {
                 Some(excluded) => acc.subtract(excluded).then_some(acc),
@@ -1690,7 +1878,7 @@ where
                         key,
                         &group.must,
                         &group.should,
-                        excluded_union.is_some(),
+                        excluded_union.is_some() || narrowed_by_min_should,
                         &surviving,
                         estimation.exp,
                         total,
@@ -1710,12 +1898,15 @@ where
             continue;
         }
 
-        // Multi-valued, unindexed, single `must_not`, or `sum -> Ok(None)` fallback.
+        // Multi-valued, unindexed, single `must_not`, variant mismatch, or `sum -> Ok(None)` fallback.
         for (condition, _) in group.must {
             residual_must.push(condition);
         }
         for (condition, _) in group.should {
             fallback_should_conditions.push(condition);
+        }
+        for (condition, _) in group.min_should_one {
+            fallback_min_should_conditions.push(condition);
         }
         for (condition, _) in group.must_not {
             residual_must_not.push(condition);
@@ -1728,13 +1919,21 @@ where
     if !raw_should.is_empty() && !should_consumed {
         filter_estimations.push(estimate_should_with_exact_match(ctx, raw_should, total)?);
     } else if !fallback_should_conditions.is_empty() {
-        let should_estimations: OperationResult<Vec<_>> = fallback_should_conditions
-            .into_iter()
-            .map(|condition| estimate_condition_with_exact_match(ctx, condition, total))
-            .collect();
-        filter_estimations.push(combine_should_estimations(should_estimations?, total));
+        filter_estimations.push(estimate_should_refs(
+            ctx,
+            &fallback_should_conditions,
+            total,
+        )?);
     }
-    if let Some(MinShould {
+    if min_should_one_consumed {
+        if !fallback_min_should_conditions.is_empty() {
+            filter_estimations.push(estimate_should_refs(
+                ctx,
+                &fallback_min_should_conditions,
+                total,
+            )?);
+        }
+    } else if let Some(MinShould {
         conditions,
         min_count,
     }) = remaining_min_should
@@ -2073,26 +2272,44 @@ fn branch_combination_is_impossible<'b, 'f>(
         any_general_must_not |= !branch.general_must_not.is_empty();
     }
 
-    if any_general_must && any_general_must_not {
-        scratch.general_must_set.clear();
-        for &idx in combo {
-            scratch
-                .general_must_set
-                .extend(branches[idx].general_must.iter().copied());
-        }
-        if combo.iter().any(|&idx| {
-            branches[idx]
-                .general_must_not
-                .iter()
-                .any(|&cond| scratch.general_must_set.contains(cond))
-        }) {
-            return true;
-        }
-    }
-
     if *work_budget == 0 {
         return false;
     }
+
+    if any_general_must && any_general_must_not {
+        scratch.general_must_set.clear();
+        for &idx in combo {
+            for &cond in &branches[idx].general_must {
+                if !consume_work(work_budget) {
+                    return false;
+                }
+                scratch.general_must_set.insert(cond);
+            }
+        }
+        for &idx in combo {
+            for &cond in &branches[idx].general_must_not {
+                if !consume_work(work_budget) {
+                    return false;
+                }
+                if scratch.general_must_set.contains(cond) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let mut exact_entries = 0usize;
+    for &idx in combo {
+        let branch = &branches[idx];
+        exact_entries = exact_entries
+            .saturating_add(branch.exact_must.len())
+            .saturating_add(branch.exact_must_not.len());
+    }
+    if exact_entries >= *work_budget {
+        *work_budget = 0;
+        return false;
+    }
+    *work_budget -= exact_entries;
 
     for &idx in combo {
         let branch = &branches[idx];
@@ -4155,7 +4372,7 @@ mod tests {
         let (est, _) = run_with_mocks(&[("flag", bool_idx)], &filter, 100);
         assert!(est.equals_min_exp_max(&CardinalityEstimation::exact(50)));
 
-        // When `should` is also present, `min_should(min_count: 1)` remains conjoined, not merged.
+        // Same-field single-valued `should` and `min_should(min_count: 1)` intersect exactly.
         let kw = MockExactIndex::keyword(
             ValueMultiplicity::SingleValued,
             &[("a", 20), ("b", 30), ("c", 50)],
@@ -4170,9 +4387,104 @@ mod tests {
             must_not: Some(vec![match_str("k", "a")]),
         };
         let (est, _) = run_with_mocks(&[("k", kw.clone())], &both, 100);
-        // `should` grouped with `must_not` yields {b} = 30; `min_should` yields {b, c} = 80;
-        // conjoined independently gives 30 * 80 / 100 = 24 (not 80).
-        assert_eq!((est.min, est.exp, est.max), (10, 24, 30));
+        // ({a, b} & {b, c}) \ {a} = {b} = 30.
+        assert!(est.equals_min_exp_max(&CardinalityEstimation::exact(30)));
+        assert_eq!(est.primary_clauses.len(), 1);
+        assert_eq!(est.primary_clauses[0].exp, 30);
+
+        // Identical sets on `should` and `min_should(min_count: 1)` yield exact union, not product.
+        let identical = Filter {
+            must: None,
+            should: Some(vec![match_str("k", "a"), match_str("k", "b")]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("k", "a"), match_str("k", "b")],
+                min_count: 1,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &identical, 100);
+        assert!(est.equals_min_exp_max(&CardinalityEstimation::exact(50)));
+        assert_eq!(est.primary_clauses.len(), 2);
+
+        // Narrowing `should` without `must_not` emits the surviving intersection primary clause.
+        let narrowed = Filter {
+            must: None,
+            should: Some(vec![
+                match_str("k", "a"),
+                match_str("k", "b"),
+                match_str("k", "c"),
+            ]),
+            min_should: Some(MinShould {
+                conditions: vec![
+                    match_str("k", "b"),
+                    match_str("k", "c"),
+                    match_str("k", "d"),
+                ],
+                min_count: 1,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &narrowed, 100);
+        assert!(est.equals_min_exp_max(&CardinalityEstimation::exact(80)));
+        assert_eq!(est.primary_clauses.len(), 1);
+        match &est.primary_clauses[0].condition {
+            PrimaryCondition::Condition(field) => match &field.r#match {
+                Some(Match::Any(MatchAny {
+                    any: AnyVariants::Strings(set),
+                })) => {
+                    let vals: Vec<&str> = set.iter().map(String::as_str).collect();
+                    assert_eq!(vals, vec!["b", "c"]);
+                }
+                other => panic!("expected Match::Any([b, c]), got {other:?}"),
+            },
+            other => panic!("expected Condition primary clause, got {other:?}"),
+        }
+
+        // Disjoint single-valued `should` and `min_should(min_count: 1)` contradict.
+        let disjoint = Filter {
+            must: None,
+            should: Some(vec![match_str("k", "a")]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("k", "b")],
+                min_count: 1,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone())], &disjoint, 100);
+        assert_empty_contradiction(&est);
+
+        // Multi-valued fields fall back to independent combination instead of intersecting.
+        let kw_multi = MockExactIndex::keyword(
+            ValueMultiplicity::PotentiallyMultiValued,
+            &[("a", 20), ("b", 30), ("c", 50)],
+        );
+        let (est, _) = run_with_mocks(&[("k", kw_multi)], &both, 100);
+        assert_ne!(est.exp, 30);
+
+        // Mixed fields fall back to independent combination.
+        let other = MockExactIndex::keyword(ValueMultiplicity::SingleValued, &[("x", 50)]);
+        let mixed = Filter {
+            must: None,
+            should: Some(vec![match_str("k", "a"), match_str("k", "b")]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("other", "x")],
+                min_count: 1,
+            }),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", kw.clone()), ("other", other)], &mixed, 100);
+        // `should` yields {a, b} = 50; `min_should` yields {x} = 50; product = 25.
+        assert_eq!(est.exp, 25);
+
+        // `sum -> Ok(None)` falls back to independent combination (not exact 50).
+        let mut kw_no_sum = MockExactIndex::keyword(
+            ValueMultiplicity::SingleValued,
+            &[("a", 20), ("b", 30), ("c", 50)],
+        );
+        kw_no_sum.return_none_on_sum = true;
+        let (est, _) = run_with_mocks(&[("k", kw_no_sum)], &identical, 100);
+        // Both fall back to independent OR: 1 - (0.8 * 0.7) = 0.44; 44 * 44 / 100 = 19.
+        assert_eq!(est.exp, 19);
 
         // Empty `min_should` with `min_count: 1` remains an empty contradiction.
         let empty = Filter::new_min_should(MinShould {
@@ -4224,6 +4536,123 @@ mod tests {
             &mut budget,
         ));
         assert!(budget > 0);
+    }
+
+    #[test]
+    fn min_should_general_condition_work_budget_bounds_large_branches() {
+        let large_must: Vec<Condition> = (0..1_000)
+            .map(|i| {
+                Condition::IsNull(crate::types::IsNullCondition {
+                    is_null: crate::types::PayloadField {
+                        key: JsonPath::new(&format!("k{i}")),
+                    },
+                })
+            })
+            .collect();
+        let mut branches = Vec::with_capacity(18);
+        branches.push(Condition::Filter(Filter {
+            must: Some(large_must),
+            should: None,
+            min_should: None,
+            must_not: None,
+        }));
+        branches.push(Condition::Filter(Filter::new_must_not(Condition::IsNull(
+            crate::types::IsNullCondition {
+                is_null: crate::types::PayloadField {
+                    key: JsonPath::new("other"),
+                },
+            },
+        ))));
+        for i in 2..18 {
+            branches.push(Condition::IsNull(crate::types::IsNullCondition {
+                is_null: crate::types::PayloadField {
+                    key: JsonPath::new(&format!("b{i}")),
+                },
+            }));
+        }
+
+        let filter = Filter::new_min_should(MinShould {
+            conditions: branches,
+            min_count: 9,
+        });
+        let est = estimate_filter(
+            &|_| Ok(CardinalityEstimation::exact(5_000)),
+            &filter,
+            10_000,
+        )
+        .unwrap();
+        assert!(
+            est.exp > 0 || est.max > 0,
+            "expected conservative estimate: {est:?}"
+        );
+        assert!(!est.equals_min_exp_max(&CardinalityEstimation::exact(0)));
+
+        // Direct check: exhausting the budget on general conditions returns false conservatively
+        // and leaves `touched_keys` untouched; exhausting on exact entries also leaves it clean.
+        let general_conds: Vec<Condition> = (0..10)
+            .map(|i| {
+                Condition::IsNull(crate::types::IsNullCondition {
+                    is_null: crate::types::PayloadField {
+                        key: JsonPath::new(&format!("g{i}")),
+                    },
+                })
+            })
+            .collect();
+        let exact_entry = PrecomputedExactEntry {
+            key_id: 0,
+            values: ExactMatchValues::Integers(singleton_set(1)),
+        };
+        let test_branches = vec![
+            PrecomputedBranch {
+                has_empty_must: false,
+                general_must: general_conds.iter().collect(),
+                general_must_not: Vec::new(),
+                exact_must: Vec::new(),
+                exact_must_not: Vec::new(),
+            },
+            PrecomputedBranch {
+                has_empty_must: false,
+                general_must: Vec::new(),
+                general_must_not: vec![&general_conds[0]],
+                exact_must: Vec::new(),
+                exact_must_not: Vec::new(),
+            },
+            PrecomputedBranch {
+                has_empty_must: false,
+                general_must: Vec::new(),
+                general_must_not: Vec::new(),
+                exact_must: vec![exact_entry],
+                exact_must_not: Vec::new(),
+            },
+        ];
+        let mut scratch = ComboScratch {
+            general_must_set: AHashSet::new(),
+            must_by_key: vec![Vec::new()],
+            must_not_by_key: vec![Vec::new()],
+            touched_keys: Vec::new(),
+        };
+        let mut budget = 5;
+        assert!(!branch_combination_is_impossible(
+            &test_branches,
+            &[None],
+            &[0, 1],
+            &mut scratch,
+            &mut budget,
+        ));
+        assert_eq!(budget, 0);
+        assert!(scratch.touched_keys.is_empty());
+
+        let mut exact_budget = 1;
+        assert!(!branch_combination_is_impossible(
+            &test_branches,
+            &[None],
+            &[2],
+            &mut scratch,
+            &mut exact_budget,
+        ));
+        assert_eq!(exact_budget, 0);
+        assert!(scratch.touched_keys.is_empty());
+        assert!(scratch.must_by_key[0].is_empty());
     }
 
     #[test]
@@ -4352,6 +4781,34 @@ mod tests {
         bounded.push((&c_a, ExactMatchValues::Integers(singleton_set(5_000))));
         dedup_exact_match_group(&mut bounded, DedupDirection::KeepLarger);
         assert_eq!(bounded.len(), 101);
+
+        // Dropped singleton-subsumed multi-value sets are compacted before pairwise dedup,
+        // and equal surviving sets keep their first-seen condition without burning the budget.
+        let c_x = match_str("k", "x");
+        let vals_x = ExactMatchValues::Strings(singleton_set("x".to_string()));
+        let dropped_conds: Vec<Condition> = (0..1_000)
+            .map(|i| match_any_str("k", &["x", &format!("d{i}")]))
+            .collect();
+        let yz_conds: Vec<Condition> = (0..4_000)
+            .map(|_| match_any_str("k", &["y", "z"]))
+            .collect();
+        let vals_yz =
+            ExactMatchValues::Strings(["y", "z"].into_iter().map(str::to_string).collect());
+        let mut compacted: Vec<(&Condition, ExactMatchValues)> = Vec::with_capacity(5_001);
+        compacted.push((&c_x, vals_x.clone()));
+        for (i, cond) in dropped_conds.iter().enumerate() {
+            let vals =
+                ExactMatchValues::Strings(["x".to_string(), format!("d{i}")].into_iter().collect());
+            compacted.push((cond, vals));
+        }
+        for cond in &yz_conds {
+            compacted.push((cond, vals_yz.clone()));
+        }
+        dedup_exact_match_group(&mut compacted, DedupDirection::KeepSmaller);
+        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted[0].1, vals_x);
+        assert_eq!(compacted[1].1, vals_yz);
+        assert!(std::ptr::eq(compacted[1].0, &yz_conds[0]));
     }
 
     #[test]
@@ -4415,5 +4872,64 @@ mod tests {
         }
         let combined = combine_should_estimations(many, 10_000);
         assert_eq!(combined.primary_clauses.len(), 5_000);
+
+        // Set-valued `Match::Any` and `Match::Except` deduplicate regardless of insertion order,
+        // keeping the first clause's order and preserving the full-scan fallback.
+        let any_12 = FieldCondition::new_match(
+            JsonPath::new("k"),
+            Match::new_any(AnyVariants::Integers([1, 2].into_iter().collect())),
+        );
+        let any_21 = FieldCondition::new_match(
+            JsonPath::new("k"),
+            Match::new_any(AnyVariants::Integers([2, 1].into_iter().collect())),
+        );
+        let except_34 = FieldCondition::new_match(
+            JsonPath::new("m"),
+            Match::new_except(AnyVariants::Integers([3, 4].into_iter().collect())),
+        );
+        let except_43 = FieldCondition::new_match(
+            JsonPath::new("m"),
+            Match::new_except(AnyVariants::Integers([4, 3].into_iter().collect())),
+        );
+        let reordered = vec![
+            CardinalityEstimation::exact(10)
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(any_12))),
+            CardinalityEstimation::exact(10)
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(any_21))),
+            CardinalityEstimation::exact(20)
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(except_34))),
+            CardinalityEstimation::exact(20)
+                .with_primary_clause(PrimaryCondition::Condition(Box::new(except_43))),
+        ];
+        let combined = combine_should_estimations(reordered.clone(), 1_000);
+        assert_eq!(combined.primary_clauses.len(), 2);
+        match &combined.primary_clauses[0].condition {
+            PrimaryCondition::Condition(field) => match &field.r#match {
+                Some(Match::Any(MatchAny {
+                    any: AnyVariants::Integers(set),
+                })) => {
+                    let vals: Vec<IntPayloadType> = set.iter().copied().collect();
+                    assert_eq!(vals, vec![1, 2]);
+                }
+                other => panic!("expected Match::Any([1, 2]), got {other:?}"),
+            },
+            other => panic!("expected Condition primary clause, got {other:?}"),
+        }
+        match &combined.primary_clauses[1].condition {
+            PrimaryCondition::Condition(field) => match &field.r#match {
+                Some(Match::Except(MatchExcept {
+                    except: AnyVariants::Integers(set),
+                })) => {
+                    let vals: Vec<IntPayloadType> = set.iter().copied().collect();
+                    assert_eq!(vals, vec![3, 4]);
+                }
+                other => panic!("expected Match::Except([3, 4]), got {other:?}"),
+            },
+            other => panic!("expected Condition primary clause, got {other:?}"),
+        }
+        let mut reordered_with_unindexed = reordered;
+        reordered_with_unindexed.push(CardinalityEstimation::exact(5));
+        let combined = combine_should_estimations(reordered_with_unindexed, 1_000);
+        assert!(combined.primary_clauses.is_empty());
     }
 }
