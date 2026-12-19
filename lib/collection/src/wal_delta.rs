@@ -339,7 +339,6 @@ fn resolve_wal_delta(
     }
 
     // Remove clocks that are equal to this node, we don't have to transfer records for them
-    // TODO: do we want to remove higher clocks too, as the recovery node already has all data?
     recovery_point.remove_clocks_equal_to(&newest_clocks);
 
     // If there are no points left, WALs match op so we do not recover anything
