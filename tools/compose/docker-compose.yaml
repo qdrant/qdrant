@@ -11,11 +11,7 @@ services:
       - "6333:6333"
       - "6334:6334"
     command: ./qdrant --uri 'http://qdrant_node_1:6335'
-    healthcheck:
-      test: bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1
-      interval: 5s
-      timeout: 5s
-      retries: 3
+    # No healthcheck: the image has no shell or network tools to run one.
 
   qdrant_node_2:
     image: qdrant/qdrant:latest
