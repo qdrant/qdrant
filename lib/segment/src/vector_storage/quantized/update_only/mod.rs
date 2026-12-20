@@ -256,7 +256,9 @@ impl UpdateOnlyQuantizedVectors {
             VectorStorageDatatype::Float32 => self.dim() * size_of::<VectorElementType>(),
             VectorStorageDatatype::Uint8 => self.dim() * size_of::<VectorElementTypeByte>(),
             VectorStorageDatatype::Float16 => self.dim() * size_of::<VectorElementTypeHalf>(),
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => self.raw_quantizer()?.quantized_size(),
         };
@@ -280,7 +282,9 @@ impl UpdateOnlyQuantizedVectors {
             VectorStorageDatatype::Float32 => self.decode_raw_as::<VectorElementType>(bytes),
             VectorStorageDatatype::Uint8 => self.decode_raw_as::<VectorElementTypeByte>(bytes),
             VectorStorageDatatype::Float16 => self.decode_raw_as::<VectorElementTypeHalf>(bytes),
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => {
                 let quantizer = self.raw_quantizer()?;

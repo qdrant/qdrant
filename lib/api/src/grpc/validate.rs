@@ -572,16 +572,15 @@ pub fn validate_geo_polygon_interiors(
 /// Reject the TurboQuant datatypes on sparse vector configs.
 /// `validator` unwraps `Option<i32>` before calling, so we receive `&i32`.
 pub fn validate_sparse_datatype(datatype: &i32) -> Result<(), ValidationError> {
-    if *datatype == grpc::Datatype::Turbo4 as i32 {
-        return Err(common::validation::sparse_turbo4_unsupported_error());
-    }
-    if *datatype == grpc::Datatype::Turbo8 as i32 {
-        return Err(common::validation::sparse_turbo8_unsupported_error());
-    }
-    if *datatype == grpc::Datatype::Turbo16 as i32 {
-        return Err(common::validation::sparse_turbo16_unsupported_error());
-    }
-    Ok(())
+    let name = match grpc::Datatype::try_from(*datatype) {
+        Ok(grpc::Datatype::Turbo1) => "turbo1",
+        Ok(grpc::Datatype::Turbo2) => "turbo2",
+        Ok(grpc::Datatype::Turbo4) => "turbo4",
+        Ok(grpc::Datatype::Turbo8) => "turbo8",
+        Ok(grpc::Datatype::Turbo16) => "turbo16",
+        _ => return Ok(()),
+    };
+    Err(common::validation::sparse_turbo_unsupported_error(name))
 }
 
 /// Validate that the timestamp is within the range specified in the protobuf docs.

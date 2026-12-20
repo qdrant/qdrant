@@ -81,6 +81,10 @@ pub enum VectorStorageDatatype {
     Float16,
     /// Unsigned 8-bit integers. Requires pre-quantized embeddings.
     Uint8,
+    /// TurboQuant 1-bit storage.
+    Turbo1,
+    /// TurboQuant 2-bit storage.
+    Turbo2,
     /// 4-bit TurboQuant storage datatype. This is the *storage* datatype the
     /// engine reports for a Turbo-quantized field; configure TurboQuant itself
     /// via [`QuantizationConfig::Turbo`], not by setting this datatype directly.
@@ -96,6 +100,8 @@ impl From<VectorStorageDatatype> for SegmentVectorStorageDatatype {
             VectorStorageDatatype::Float32 => SegmentVectorStorageDatatype::Float32,
             VectorStorageDatatype::Float16 => SegmentVectorStorageDatatype::Float16,
             VectorStorageDatatype::Uint8 => SegmentVectorStorageDatatype::Uint8,
+            VectorStorageDatatype::Turbo1 => SegmentVectorStorageDatatype::Turbo1,
+            VectorStorageDatatype::Turbo2 => SegmentVectorStorageDatatype::Turbo2,
             VectorStorageDatatype::Turbo4 => SegmentVectorStorageDatatype::Turbo4,
             VectorStorageDatatype::Turbo8 => SegmentVectorStorageDatatype::Turbo8,
             VectorStorageDatatype::Turbo16 => SegmentVectorStorageDatatype::Turbo16,
@@ -109,6 +115,8 @@ impl From<SegmentVectorStorageDatatype> for VectorStorageDatatype {
             SegmentVectorStorageDatatype::Float32 => VectorStorageDatatype::Float32,
             SegmentVectorStorageDatatype::Float16 => VectorStorageDatatype::Float16,
             SegmentVectorStorageDatatype::Uint8 => VectorStorageDatatype::Uint8,
+            SegmentVectorStorageDatatype::Turbo1 => VectorStorageDatatype::Turbo1,
+            SegmentVectorStorageDatatype::Turbo2 => VectorStorageDatatype::Turbo2,
             SegmentVectorStorageDatatype::Turbo4 => VectorStorageDatatype::Turbo4,
             SegmentVectorStorageDatatype::Turbo8 => VectorStorageDatatype::Turbo8,
             SegmentVectorStorageDatatype::Turbo16 => VectorStorageDatatype::Turbo16,

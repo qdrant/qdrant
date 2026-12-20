@@ -423,6 +423,8 @@ fn random_dense_vec(rng: &mut impl Rng, dim: u64, datatype: Option<Datatype>) ->
         | Some(
             Datatype::Float32
             | Datatype::Float16
+            | Datatype::Turbo1
+            | Datatype::Turbo2
             | Datatype::Turbo4
             | Datatype::Turbo8
             | Datatype::Turbo16,

@@ -78,7 +78,9 @@ fn validate_sparse_vector_index(
         VectorStorageDatatype::Float16 => validate_compressed_index::<f16>(config, path),
         VectorStorageDatatype::Uint8 => validate_compressed_index::<QuantizedU8>(config, path),
         // Never loaded, rebuilding doesn't help
-        VectorStorageDatatype::Turbo4
+        VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
+        | VectorStorageDatatype::Turbo4
         | VectorStorageDatatype::Turbo8
         | VectorStorageDatatype::Turbo16 => {
             return Err(OperationError::validation_error(format!(

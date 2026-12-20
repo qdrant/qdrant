@@ -47,9 +47,13 @@ pub fn deferred_point_offset(
     let element_bytes = match datatype {
         Some(VectorStorageDatatype::Float16) => 2,
         Some(VectorStorageDatatype::Uint8) => 1,
-        // Placeholder: Turbo4 is ~0.5 byte/dim + per-row scale.
-        // Mirroring Uint8 (1 byte) until accurate accounting is implemented.
-        Some(VectorStorageDatatype::Turbo4) => 1,
+        // Placeholder: Turbo4 is ~0.5 byte/dim + per-row scale, and the smaller turbo datatypes
+        // less. Mirroring Uint8 (1 byte) until accurate accounting is implemented.
+        Some(
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4,
+        ) => 1,
         Some(VectorStorageDatatype::Turbo8) => 1,
         Some(VectorStorageDatatype::Turbo16) => 2,
         Some(VectorStorageDatatype::Float32) | None => 4,

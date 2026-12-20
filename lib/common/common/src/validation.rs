@@ -66,31 +66,13 @@ where
     Err(err)
 }
 
-/// Build the `ValidationError` for a sparse vector configured with the
-/// `Turbo4` datatype. Shared between REST and gRPC validators.
-pub fn sparse_turbo4_unsupported_error() -> ValidationError {
+/// Build the `ValidationError` for a sparse vector configured with a TurboQuant datatype, such as
+/// `turbo4`. Shared between REST and gRPC validators.
+pub fn sparse_turbo_unsupported_error(datatype: &str) -> ValidationError {
     let mut err = ValidationError::new("unsupported_sparse_datatype");
-    err.message = Some(Cow::Borrowed(
-        "sparse vectors do not support the `turbo4` datatype",
-    ));
-    err
-}
-
-/// [`sparse_turbo4_unsupported_error`] for the `Turbo8` datatype.
-pub fn sparse_turbo8_unsupported_error() -> ValidationError {
-    let mut err = ValidationError::new("unsupported_sparse_datatype");
-    err.message = Some(Cow::Borrowed(
-        "sparse vectors do not support the `turbo8` datatype",
-    ));
-    err
-}
-
-/// [`sparse_turbo4_unsupported_error`] for the `Turbo16` datatype.
-pub fn sparse_turbo16_unsupported_error() -> ValidationError {
-    let mut err = ValidationError::new("unsupported_sparse_datatype");
-    err.message = Some(Cow::Borrowed(
-        "sparse vectors do not support the `turbo16` datatype",
-    ));
+    err.message = Some(Cow::Owned(format!(
+        "sparse vectors do not support the `{datatype}` datatype"
+    )));
     err
 }
 
