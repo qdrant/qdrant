@@ -31,7 +31,9 @@ do
 	then
 		declare COMMAND="./qdrant --uri 'http://$SERVICE_NAME:6335'"
 	else
-		declare COMMAND="bash -c \"sleep $((10 + node / 10 + RANDOM % 10)) && ./qdrant --bootstrap 'http://qdrant_node_0:6335' --uri 'http://$SERVICE_NAME:6335'\""
+		# No `sleep` here: the image has no shell, and `restart: always` below retries
+		# until the bootstrap succeeds (a failed bootstrap exits non-zero).
+		declare COMMAND="./qdrant --bootstrap 'http://qdrant_node_0:6335' --uri 'http://$SERVICE_NAME:6335'"
 	fi
 
 	cat <<-EOF

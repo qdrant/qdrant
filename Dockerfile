@@ -362,6 +362,17 @@ RUN apt-get update \
 
 FROM qdrant-${GPU:+gpu-}${GPU:-cpu} AS qdrant
 
+ARG APP=/qdrant
+
+ARG USER_ID=0
+
+# Create the app directory and the empty data directories first. The base images have no shell,
+# so `mkdir`/`chown` in the final image is impossible; `COPY` creates missing destination
+# directories with the given `--chown` (verified). This must run before the SOURCES copies
+# below, which would otherwise create `$APP` root-owned and break non-root (`USER_ID != 0`)
+# runs that need to write into the working directory.
+COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant-dirs/ "$APP"/
+
 # Copy Qdrant source files into the container. Useful for debugging.
 #
 # To enable, set `SOURCES` to *any* non-empty string. E.g., 1/true/enable/whatever.
@@ -386,11 +397,6 @@ COPY --from=builder ${DIR:-/null?} $DIR/
 
 ENV DIR=""
 
-ARG APP=/qdrant
-
-ARG USER_ID=0
-
-COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant-dirs/ "$APP"/
 COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/qdrant "$APP"/qdrant
 COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/qdrant.spdx.json "$APP"/qdrant.spdx.json
 COPY --from=builder --chown=$USER_ID:$USER_ID /qdrant/config "$APP"/config
