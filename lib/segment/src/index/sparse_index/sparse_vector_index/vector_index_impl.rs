@@ -198,6 +198,24 @@ impl<TInvertedIndex: InvertedIndex> VectorIndex for SparseVectorIndex<TInvertedI
         Ok(())
     }
 
+    fn delete_vector(&mut self, id: PointOffsetType) -> OperationResult<bool> {
+        match self.config.index_type {
+            // `update_vector` reads the old vector to remove its postings. Once storage
+            // deletes it, a later upsert at this offset can't clean them up.
+            SparseIndexType::MutableRam => {
+                let was_present = !self.vector_storage.borrow().is_deleted_vector(id);
+                if was_present {
+                    self.update_vector(id, None)?;
+                }
+                Ok(was_present)
+            }
+            // Immutable postings stay; search skips vectors deleted in storage.
+            SparseIndexType::ImmutableRam | SparseIndexType::Mmap => {
+                self.vector_storage.borrow_mut().delete_vector(id)
+            }
+        }
+    }
+
     fn update_vector_raw(
         &mut self,
         id: PointOffsetType,

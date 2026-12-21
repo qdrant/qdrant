@@ -14,7 +14,7 @@ use crate::index::query_optimization::filter_checks::FilterChecks;
 use crate::index::{VectorIndex, VectorIndexRead};
 use crate::telemetry::VectorIndexSearchesTelemetry;
 use crate::types::{Filter, SearchParams};
-use crate::vector_storage::VectorStorageRead;
+use crate::vector_storage::{VectorStorage, VectorStorageRead};
 
 impl VectorIndexRead for HNSWIndex {
     fn search(
@@ -106,6 +106,11 @@ impl VectorIndex for HNSWIndex {
         _vector: Option<VectorRef>,
     ) -> OperationResult<()> {
         Err(OperationError::service_error("Cannot update HNSW index"))
+    }
+
+    fn delete_vector(&mut self, id: PointOffsetType) -> OperationResult<bool> {
+        // The graph is immutable; search skips vectors deleted in storage.
+        self.vector_storage.borrow_mut().delete_vector(id)
     }
 
     fn update_vector_raw(
