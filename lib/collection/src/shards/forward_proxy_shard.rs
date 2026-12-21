@@ -862,20 +862,6 @@ impl ShardOperation for ForwardProxyShard {
             .update(operation.clone(), WaitUntil::Segment, timeout)
             .await?;
 
-        let points_stopped_matching_filter: Vec<_> = match &self.filter {
-            Some(filter) if !points_matched_filter.is_empty() => {
-                let filter = filter.clone().with_point_ids(points_matched_filter.clone());
-                let points_still_matching = self
-                    .points_matching_filter(&filter, points_matched_filter.len())
-                    .await?;
-                points_matched_filter
-                    .into_iter()
-                    .filter(|point_id| !points_still_matching.contains(point_id))
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-
         let points_matching_filter_before = {
             if let Some(filter) = &self.filter
                 && let Some(point_ids) = operation.operation.upsert_point_ids()
@@ -961,6 +947,22 @@ impl ShardOperation for ForwardProxyShard {
             .update(operation, WaitUntil::Wal, None)
             .await
             .map_err(|err| CollectionError::forward_proxy_error(self.remote_shard.peer_id, err))?;
+
+        // Look for points that stopped matching only after forwarding, so a failed lookup never
+        // keeps the original operation from reaching the remote shard
+        let points_stopped_matching_filter: Vec<_> = match &self.filter {
+            Some(filter) if !points_matched_filter.is_empty() => {
+                let filter = filter.clone().with_point_ids(points_matched_filter.clone());
+                let points_still_matching = self
+                    .points_matching_filter(&filter, points_matched_filter.len())
+                    .await?;
+                points_matched_filter
+                    .into_iter()
+                    .filter(|point_id| !points_still_matching.contains(point_id))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
 
         if !points_stopped_matching_filter.is_empty() {
             self.remote_shard
