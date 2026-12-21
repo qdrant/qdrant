@@ -150,6 +150,26 @@ impl<T: Copy + Eq + StableHash + Hash> HashRingRouter<T> {
         }
     }
 
+    /// Whether [`Self::get`] returns `shard` for `key`, without collecting the shard IDs
+    ///
+    /// In case of resharding, either hashring may route to the shard.
+    pub fn routes_to<U: StableHash>(&self, key: &U, shard: T) -> bool {
+        match self {
+            Self::Single(ring) => ring.get(key) == Some(&shard),
+            Self::Resharding { old, new } => {
+                old.get(key) == Some(&shard) || new.get(key) == Some(&shard)
+            }
+        }
+    }
+
+    /// Whether either hashring has the shard
+    pub fn contains(&self, shard: &T) -> bool {
+        match self {
+            Self::Single(ring) => ring.contains(shard),
+            Self::Resharding { old, new } => old.contains(shard) || new.contains(shard),
+        }
+    }
+
     /// Check whether the given point is in the given shard
     ///
     /// In case of resharding, the new hashring is checked.
@@ -350,6 +370,31 @@ mod tests {
                 Some(x) => assert!([5, 7, 8, 20].contains(x)),
             }
         }
+    }
+
+    #[test]
+    fn test_routes_to_matches_get() {
+        let mut router = HashRingRouter::single();
+        for shard in 0..3 {
+            router.add(shard);
+        }
+
+        for resharding in [false, true] {
+            if resharding {
+                router.start_resharding(2, ReshardingDirection::Down);
+            }
+
+            for point in 0..1000 {
+                let point = PointIdType::NumId(point);
+                let shards = router.get(&point);
+                for shard in 0..4 {
+                    assert_eq!(router.routes_to(&point, shard), shards.contains(&shard));
+                }
+            }
+        }
+
+        assert!(router.contains(&2));
+        assert!(!router.contains(&3));
     }
 
     #[test]
