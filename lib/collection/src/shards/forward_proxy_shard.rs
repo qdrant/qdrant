@@ -796,7 +796,9 @@ fn affected_points_filter(
 
     let filter = filter
         .clone()
-        .merge_owned(Filter::new_must(Condition::Filter(operation_filter.clone())));
+        .merge_owned(Filter::new_must(Condition::Filter(
+            operation_filter.clone(),
+        )));
     Some((filter, usize::MAX))
 }
 
