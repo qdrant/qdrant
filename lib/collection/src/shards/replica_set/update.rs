@@ -1111,7 +1111,9 @@ mod tests {
 
         // This update skips peer 2
         let operation = CollectionUpdateOperations::PointOperation(
-            crate::operations::point_ops::PointOperations::DeletePoints { ids: vec![1.into()] },
+            crate::operations::point_ops::PointOperations::DeletePoints {
+                ids: vec![1.into()],
+            },
         );
         let _ = rs.update(operation, WaitUntil::Wal, None, false).await;
 
@@ -1155,11 +1157,7 @@ mod tests {
         assert!(rs.is_locally_disabled(2));
 
         rs.sync_local_state(|_, _| Vec::new()).unwrap();
-        assert!(
-            notified
-                .lock()
-                .contains(&(2, Some(ReplicaState::Active))),
-        );
+        assert!(notified.lock().contains(&(2, Some(ReplicaState::Active))),);
     }
 
     const TEST_OPTIMIZERS_CONFIG: OptimizersConfig = OptimizersConfig {
