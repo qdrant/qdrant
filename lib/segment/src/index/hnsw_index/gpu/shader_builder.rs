@@ -56,6 +56,11 @@ impl ShaderBuilder {
         self
     }
 
+    pub fn with_define(&mut self, name: &str) -> &mut Self {
+        self.defines.insert(name.to_owned(), None);
+        self
+    }
+
     pub fn with_shader_code(&mut self, shader_code: &str) -> &mut Self {
         self.shader_code.push_str(shader_code);
         self.shader_code.push('\n');

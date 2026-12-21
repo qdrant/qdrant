@@ -34,10 +34,11 @@ layout(set = 0, binding = 2) buffer Atomics {
 } atomics;
 
 void main() {
-    search_context_init();
     uint subgroup_index = SUBGROUP_ID;
     Request request = requests.data[subgroup_index];
 
+#ifndef UPDATE_BACKLINKS
+    search_context_init();
     set_target(request.id);
     float entry_score = similarity(request.entry);
     uint search_count = search(request.id, ScoredPoint(request.entry, entry_score));
@@ -52,9 +53,6 @@ void main() {
 
     uint count = run_heuristic();
 
-    // sync all threads to make sure that we don't do search while updating links
-    barrier();
-
     // update request.id links
     for (uint i = gl_SubgroupInvocationID; i < count; i += SUBGROUP_SIZE) {
         GET_LINK(request.id, i) = shared_buffer[NEAREST_HEAP_OFFSET + i].id;
@@ -63,8 +61,8 @@ void main() {
         LINKS_SET_SIZE(request.id, count);
     }
 
-    subgroupMemoryBarrier();
-
+#else
+    uint count = LINKS_COUNT(request.id);
     for (uint i = 0; i < count; i++) {
         uint other_id = GET_LINK(request.id, i);
 
@@ -122,4 +120,5 @@ void main() {
             atomicExchange(atomics.data[other_id], 0);
         }
     }
+#endif
 }

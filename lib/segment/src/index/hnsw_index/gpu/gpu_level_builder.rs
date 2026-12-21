@@ -178,6 +178,23 @@ mod tests {
             gpu_search_context
                 .download_links(level, &graph_layers_builder, &false.into())
                 .unwrap();
+
+            for batch in batched_points
+                .iter_batches(0)
+                .filter(|batch| batch.level >= level)
+            {
+                for point in batch.points {
+                    let links = graph_layers_builder.links(point.point_id, level);
+                    for other in batch.points {
+                        assert!(
+                            !links.links().contains(&other.point_id),
+                            "point {} links to point {} from the same batch on level {level}",
+                            point.point_id,
+                            other.point_id,
+                        );
+                    }
+                }
+            }
         }
 
         graph_layers_builder
