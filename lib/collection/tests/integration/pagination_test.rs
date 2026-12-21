@@ -6,7 +6,11 @@ use collection::operations::point_ops::{
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use common::ambient::{AmbientContext, AmbientFutureExt};
+use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::WithPayloadInterface;
+use shard::query::query_enum::QueryEnum;
+use shard::query::{ScoringQuery, ShardQueryRequest};
 use tempfile::Builder;
 
 use crate::common::{N_SHARDS, simple_collection_fixture};
@@ -134,4 +138,76 @@ async fn test_collection_paginated_search_with_shards(shard_number: u32) {
     for i in 0..10 {
         assert_eq!(page_9_result[i], reference_result[page_size * 9 + i]);
     }
+}
+
+/// A huge `limit` with a non-zero `offset` must not overflow `limit + offset`.
+/// Several shards also take the query undersampling path.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_huge_limit_with_offset() {
+    let collection_dir = Builder::new()
+        .prefix("test_huge_limit_with_offset")
+        .tempdir()
+        .unwrap();
+    let collection = simple_collection_fixture(collection_dir.path(), N_SHARDS).await;
+
+    let points = (0..3)
+        .map(|i| PointStructPersisted {
+            id: i.into(),
+            vector: VectorStructPersisted::Single(vec![i as f32, 0.0, 0.0, 0.0]),
+            payload: None,
+        })
+        .collect();
+    let insert_points = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::PointsList(points),
+    ));
+    collection
+        .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    let search_request = SearchRequestInternal {
+        vector: vec![1.0, 0.0, 0.0, 0.0].into(),
+        filter: None,
+        limit: usize::MAX,
+        offset: Some(1),
+        with_payload: None,
+        with_vector: None,
+        params: None,
+        score_threshold: None,
+    };
+    let result = collection
+        .search(
+            search_request.into(),
+            None,
+            None,
+            &ShardSelectorInternal::All,
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 2, "search");
+
+    let query_request = ShardQueryRequest {
+        prefetches: vec![],
+        query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery::new(
+            VectorInternal::from(vec![1.0, 0.0, 0.0, 0.0]),
+            DEFAULT_VECTOR_NAME,
+        )))),
+        filter: None,
+        score_threshold: None,
+        limit: usize::MAX,
+        offset: 1,
+        params: None,
+        with_vector: false.into(),
+        with_payload: false.into(),
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
+    };
+    let result = collection
+        .query(query_request, None, None, ShardSelectorInternal::All, None)
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 2, "query");
 }

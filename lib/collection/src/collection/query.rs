@@ -104,7 +104,7 @@ impl Collection {
 
         let max_limit = batch_request
             .iter()
-            .map(|req| req.limit + req.offset)
+            .map(|req| req.limit_with_offset())
             .max()
             .unwrap_or(0);
 
@@ -116,7 +116,7 @@ impl Collection {
 
         for request in batch_request.iter() {
             let mut new_request = request.clone();
-            let request_limit = new_request.limit + new_request.offset;
+            let request_limit = new_request.limit_with_offset();
 
             let is_exact = request.params.as_ref().is_some_and(|p| p.exact);
 
@@ -402,7 +402,7 @@ impl Collection {
                 }
                 if let Some(prefetch_results) = prefetch_results {
                     // Only the returned page needs the results
-                    fused.truncate(limit.saturating_add(*offset));
+                    fused.truncate(request.limit_with_offset());
                     prefetch_results.attach(&mut fused);
                 }
                 fused
@@ -414,7 +414,7 @@ impl Collection {
                 let search_runtime_handle = &self.search_runtime;
                 let timeout = timeout.unwrap_or(self.shared_storage_config.search_timeout);
                 // MMR runs before the offset is applied below, so it must select the whole page.
-                let mmr_limit = limit.saturating_add(*offset);
+                let mmr_limit = request.limit_with_offset();
 
                 let mut mmr_result = mmr_from_points_with_vector(
                     &collection_params,
@@ -887,7 +887,7 @@ fn intermediate_query_infos(request: &ShardQueryRequest) -> Vec<IntermediateQuer
             // Otherwise, we expect the root result
             vec![IntermediateQueryInfo {
                 scoring_query: request.query.as_ref(),
-                take: request.offset + request.limit,
+                take: request.limit_with_offset(),
             }]
         }
     }
