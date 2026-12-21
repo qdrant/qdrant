@@ -12,20 +12,23 @@ use common::ambient::{AmbientContext, Handoff};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::data_types::query_context::QueryContext;
-use segment::data_types::vectors::only_default_vector;
+use segment::data_types::vectors::{VectorStructInternal, only_default_vector};
+use segment::entry::NonAppendableSegmentEntry as _;
 use segment::entry::entry_point::SegmentEntry;
 use segment::payload_json;
 use segment::segment::Segment;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::types::{
-    BinaryQuantization, BinaryQuantizationConfig, Distance, PointIdType, QuantizationConfig,
-    QuantizationSearchParams, ScalarQuantization, ScalarQuantizationConfig, ScalarType,
-    ScoredPoint, SearchParams, WithPayloadInterface, WithVector,
+    BinaryQuantization, BinaryQuantizationConfig, Distance, PointAtOffset, PointIdType,
+    QuantizationConfig, QuantizationSearchParams, ScalarQuantization, ScalarQuantizationConfig,
+    ScalarType, ScoredPoint, SearchParams, WithPayloadInterface, WithVector,
 };
 use segment::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
 };
+use shard::locked_segment::DropDataOutcome;
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
+use shard::proxy_segment::ProxySegment;
 use shard::search::CoreSearchRequestBatch;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use shard::segment_holder::quantization::ShardQuantization;
@@ -34,6 +37,7 @@ use tempfile::Builder;
 use super::SegmentsSearcher;
 use super::search_plan::Sampling;
 use super::segment_search::{SegmentResultKind, search_in_segment};
+use super::shard_rescore::{RescoreJob, rescore_in_segment};
 use crate::collection_manager::fixtures::TEST_TIMEOUT;
 use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -500,5 +504,160 @@ async fn by_shard_orders_equal_scores_the_same_way_every_time() {
     for _ in 0..50 {
         let (result, _) = search(&holder, points, searches(), RescoringStrategy::ByShard).await;
         assert_eq!(ids(&result[0]), ids(&first[0]));
+    }
+}
+
+/// Located candidates `points`, as the shard sends them back to their segment.
+fn rescore_job(points: &[ScoredPoint]) -> RescoreJob {
+    RescoreJob {
+        batch_id: 0,
+        points: points
+            .iter()
+            .map(|point| PointAtOffset {
+                id: point.id,
+                offset: point.location.expect("candidates are located").offset,
+                version: point.version,
+            })
+            .collect(),
+    }
+}
+
+/// An optimizer may finish between the two stages of a by-shard search: the segments that
+/// returned candidates leave the shard before the shard rescores them. The search rescores
+/// them in the segments it started with, which the optimizer can't drop meanwhile. One of
+/// them is a proxy, as when the search starts during the optimization: a point deleted through
+/// it between the stages is left out.
+#[test]
+fn by_shard_rescores_in_segments_swapped_out_between_stages() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let wrapped = LockedSegment::new(segment(dir.path(), &mut rng, 0, true));
+    let proxy = LockedSegment::from(ProxySegment::new(wrapped.clone()));
+    let plain = LockedSegment::new(segment(dir.path(), &mut rng, SEGMENT_POINTS, true));
+    let other = LockedSegment::new(segment(dir.path(), &mut rng, 2 * SEGMENT_POINTS, true));
+    let holder = {
+        let mut holder = SegmentHolder::default();
+        let proxy_id = holder.add_new_locked(proxy.clone());
+        let plain_id = holder.add_new_locked(plain.clone());
+        holder.add_new_locked(other);
+        (LockedSegmentHolder::new(holder), [proxy_id, plain_id])
+    };
+    let (holder, optimized_ids) = holder;
+
+    let limit = 10;
+    let searches = vec![request(0, limit, rescoring(Some(3.0)))];
+    let batch = Arc::new(CoreSearchRequestBatch { searches });
+    let mut query_context = QueryContext::default();
+    query_context.add_available_point_count(3 * SEGMENT_POINTS as usize);
+    let segment_query_context = query_context.get_segment_query_context();
+
+    // First stage, on the segments the search lists at its start, as `SegmentsSearcher::search`
+    let (segments, quantization) = {
+        let holder = holder.read();
+        let segments: Vec<_> = holder.non_appendable_then_appendable_segments().collect();
+        (segments, holder.quantization())
+    };
+    let candidates: Vec<_> = segments
+        .iter()
+        .map(|segment| {
+            let mut results = search_in_segment(
+                segment.clone(),
+                batch.clone(),
+                Sampling::Disabled,
+                RescoringStrategy::ByShard,
+                &quantization,
+                &segment_query_context,
+                TEST_TIMEOUT,
+            )
+            .unwrap();
+            let result = results.remove(0);
+            assert_eq!(result.kind, SegmentResultKind::Candidates);
+            assert_eq!(result.points.len(), 3 * limit);
+            result
+        })
+        .collect();
+    let rescore = |segment: &LockedSegment, points: &[ScoredPoint]| {
+        let jobs = vec![rescore_job(points)];
+        let mut rescored = rescore_in_segment(
+            segment.clone(),
+            &batch,
+            jobs,
+            &segment_query_context,
+            TEST_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(rescored.len(), 1);
+        rescored.remove(0).1
+    };
+    let position = |target: &LockedSegment| {
+        let same = |segment: &&LockedSegment| match (segment, target) {
+            (LockedSegment::Original(a), LockedSegment::Original(b)) => Arc::ptr_eq(a, b),
+            (LockedSegment::Proxy(a), LockedSegment::Proxy(b)) => Arc::ptr_eq(a, b),
+            (LockedSegment::Original(_), LockedSegment::Proxy(_))
+            | (LockedSegment::Proxy(_), LockedSegment::Original(_)) => false,
+        };
+        segments.iter().position(|segment| same(&segment)).unwrap()
+    };
+    let (proxy_pos, plain_pos) = (position(&proxy), position(&plain));
+    let plain_before = rescore(&plain, &candidates[plain_pos].points);
+    assert_eq!(plain_before.len(), limit);
+
+    // Between the stages: a candidate is deleted through the proxy, then the optimizer swaps
+    // the proxy and the plain segment out for its result
+    let deleted = candidates[proxy_pos].points[0].id;
+    let LockedSegment::Proxy(proxy_segment) = &proxy else {
+        unreachable!("built as a proxy");
+    };
+    assert!(proxy_segment.write().delete_point(1000, deleted).unwrap());
+    let optimized = build_simple_segment(dir.path(), DIM, Distance::Dot).unwrap();
+    let (_, removed) = holder.write().swap_new(optimized, &optimized_ids);
+    assert_eq!(removed.len(), 2);
+    // The search still holds them: the optimizer can't drop their data yet
+    let removed: Vec<_> = removed
+        .into_iter()
+        .map(|segment| match segment.try_drop_data() {
+            Err(DropDataOutcome::StillInUse(segment, _)) => segment,
+            Err(DropDataOutcome::Failed(err)) => panic!("{err}"),
+            Ok(()) => panic!("dropped a segment the search holds"),
+        })
+        .collect();
+
+    // Second stage, in the segments that found the candidates
+    let plain_after = rescore(&plain, &candidates[plain_pos].points);
+    assert_eq!(plain_after, plain_before);
+
+    let through_proxy = rescore(&proxy, &candidates[proxy_pos].points);
+    assert_eq!(through_proxy.len(), limit);
+    assert!(through_proxy.iter().all(|point| point.id != deleted));
+    // The others as the wrapped segment rescores them, which still holds the deleted point
+    let mut without_deleted = candidates[proxy_pos].points.clone();
+    without_deleted.retain(|point| point.id != deleted);
+    assert_eq!(rescore(&wrapped, &without_deleted), through_proxy);
+    assert!(
+        rescore(&wrapped, &candidates[proxy_pos].points)
+            .iter()
+            .any(|point| point.id == deleted)
+    );
+
+    // Original scores, with payload and vectors
+    let query = query(0);
+    for point in through_proxy.iter().chain(&plain_after) {
+        let Some(VectorStructInternal::Single(vector)) = &point.vector else {
+            panic!("the vector is read: {:?}", point.vector);
+        };
+        let exact: f32 = vector.iter().zip(&query).map(|(a, b)| a * b).sum();
+        assert!(
+            (point.score - exact).abs() < 1e-4,
+            "{} vs {exact}",
+            point.score
+        );
+        assert!(point.payload.is_some());
+    }
+
+    // Once the search is done, the optimizer drops them
+    drop((segments, candidates, proxy, plain, wrapped));
+    for segment in removed {
+        segment.drop_data().unwrap();
     }
 }
