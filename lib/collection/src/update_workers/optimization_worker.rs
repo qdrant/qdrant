@@ -31,6 +31,7 @@ use crate::common::stoppable_task::{StoppableTaskHandle, spawn_stoppable};
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::update_tracker::UpdateTracker;
 use crate::update_handler::{Optimizer, OptimizerSignal};
+use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::UpdateWorkers;
 use crate::wal_delta::LockedWal;
 
@@ -54,7 +55,7 @@ impl UpdateWorkers {
         max_handles: Option<usize>,
         has_triggered_optimizers: Arc<AtomicBool>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         optimization_finished_sender: watch::Sender<()>,
     ) {
@@ -530,7 +531,7 @@ impl UpdateWorkers {
     async fn try_recover(
         segments: LockedSegmentHolder,
         wal: LockedWal,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<std::num::NonZeroUsize>,
     ) -> CollectionResult<usize> {

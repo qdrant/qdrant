@@ -1,5 +1,4 @@
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 
 use segment::types::SeqNumberType;
 use shard::segment_holder::locked::LockedSegmentHolder;
@@ -8,6 +7,7 @@ use shard::update::*;
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::update_tracker::UpdateTracker;
+use crate::update_operation_lock::UpdateOperationLock;
 
 /// Implementation of the update operation
 #[derive(Default)]
@@ -46,7 +46,7 @@ impl CollectionUpdater {
         segments: &LockedSegmentHolder,
         op_num: SeqNumberType,
         operation: CollectionUpdateOperations,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
     ) -> CollectionResult<usize> {
@@ -70,7 +70,7 @@ impl CollectionUpdater {
         segments: &LockedSegmentHolder,
         op_num: SeqNumberType,
         operation: CollectionUpdateOperations,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
     ) -> CollectionResult<usize> {
@@ -89,7 +89,7 @@ impl CollectionUpdater {
         segments: &LockedSegmentHolder,
         op_num: SeqNumberType,
         operation: CollectionUpdateOperations,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
         replay: bool,

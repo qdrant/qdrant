@@ -20,6 +20,7 @@ use crate::profiling::interface::log_request_to_collector;
 use crate::shards::CollectionId;
 use crate::shards::update_tracker::UpdateTracker;
 use crate::update_handler::{OperationData, Optimizer, OptimizerSignal, UpdateSignal};
+use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::UpdateWorkers;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 use crate::update_workers::internal_update_result::InternalUpdateResult;
@@ -50,7 +51,7 @@ impl UpdateWorkers {
         optimize_sender: Sender<OptimizerSignal>,
         wal: LockedWal,
         segments: LockedSegmentHolder,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         prevent_unoptimized: bool,
         optimizers: Arc<Vec<Arc<Optimizer>>>,
@@ -350,7 +351,7 @@ impl UpdateWorkers {
         wait: bool,
         wal: LockedWal,
         segments: LockedSegmentHolder,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
         handoff: Handoff,
@@ -514,7 +515,7 @@ mod tests {
             optimize_sender,
             wal,
             segments.clone(),
-            Arc::new(TokioRwLock::new(())),
+            UpdateOperationLock::new(),
             UpdateTracker::default(),
             false,
             optimizers,
