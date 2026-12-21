@@ -859,7 +859,7 @@ fn test_cond<T: NumericIndexValue + PartialOrd + Clone + 'static>(
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_numeric_index_combined_range_bounds(#[case] index_type: IndexType) {
-    let (_temp_dir, mut index_builder) = get_index_builder(index_type);
+    let (temp_dir, mut index_builder) = get_index_builder(index_type);
 
     let values = [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.5, 2.6, 3.0];
 
@@ -871,7 +871,11 @@ fn test_numeric_index_combined_range_bounds(#[case] index_type: IndexType) {
             .add_point(idx as PointOffsetType + 1, &[&value])
             .unwrap();
     }
+    // Reopen from disk so `Mmap` and `RamMmap` run against their own memory
+    // modes instead of the builder's.
     let index = index_builder.finalize().unwrap();
+    drop(index);
+    let index = open_index_from_disk(temp_dir.path(), index_type, &empty_deleted());
 
     // v > 1.0 AND v >= 2.5  ==  v >= 2.5. The looser `gt` bound must not
     // re-admit 2.0 (point 6).
