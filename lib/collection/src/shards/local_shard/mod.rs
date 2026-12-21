@@ -100,8 +100,8 @@ use crate::shards::shard_config::ShardConfig;
 use crate::update_handler::{OperationData, Optimizer, UpdateHandler, UpdateSignal};
 use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
-use crate::wal_delta::RecoverableWal;
 use crate::wal_delta::tagged_from::TaggedFrom;
+use crate::wal_delta::{LockedWal, RecoverableWal};
 
 /// If rendering WAL load progression in basic text form, report progression every 60 seconds.
 const WAL_LOAD_REPORT_EVERY: Duration = Duration::from_secs(60);
@@ -290,7 +290,7 @@ impl LocalShard {
     ) -> Self {
         let segment_holder = LockedSegmentHolder::new(segment_holder);
         let config = collection_config.read().await;
-        let locked_wal = Arc::new(Mutex::new(wal));
+        let locked_wal = LockedWal::new(wal);
         let optimizers_log = Arc::new(ParkingMutex::new(Default::default()));
         let total_optimized_points = Arc::new(AtomicUsize::new(0));
 

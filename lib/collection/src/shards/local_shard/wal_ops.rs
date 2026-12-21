@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 use crate::operations::types::CollectionResult;
 use crate::shards::local_shard::LocalShard;
@@ -46,7 +46,7 @@ impl LocalShard {
         });
 
         // Lock WAL and perform truncation
-        let mut wal_lock = Mutex::lock_owned(self.wal.wal.clone()).await;
+        let mut wal_lock = self.wal.wal.lock_owned().await;
         let last_wal_op_num = wal_lock.last_index();
 
         let truncation_result: CollectionResult<usize> =
