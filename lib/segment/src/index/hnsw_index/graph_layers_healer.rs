@@ -160,7 +160,9 @@ impl<'a> GraphLayersHealer<'a> {
             for (&idx, &score) in neighbours.iter().zip(&scores_buffer) {
                 if !self.point_deleted(idx) {
                     // This point is on the "border", as it is reachable from the deleted
-                    // And is not deleted itself
+                    // And is not deleted itself. Mark it visited: it can be reachable
+                    // from several deleted points, and must become a candidate only once.
+                    visited_list.check_and_update_visited(idx);
                     nearest.push(ScoredPointOffset { idx, score });
                 } else {
                     // This is just another deleted point
@@ -196,8 +198,13 @@ impl<'a> GraphLayersHealer<'a> {
         // Second: process list of candidates with heuristic
         let mut container = LinksContainer::with_capacity(level_m);
         let scorer_fn = |a, b| scorer.score_internal(a, b);
+        // Points are healed in parallel, and healing another point can insert a backlink into
+        // this point's links after `valid_links` were read. A shortcut search started after
+        // that does not see it as a neighbor, so the shortcuts can repeat a valid link.
         container.fill_from_sorted_with_heuristic(
-            shortcuts.into_iter_sorted(),
+            shortcuts
+                .into_iter_sorted()
+                .filter(|shortcut| !valid_links.contains(&shortcut.idx)),
             level_m - valid_links.len(),
             scorer_fn,
         );
@@ -280,5 +287,82 @@ impl<'a> GraphLayersHealer<'a> {
 
             builder.add_new_point(new_offset, links_by_level);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_types::vectors::{QueryVector, VectorRef};
+    use crate::types::Distance;
+    use crate::vector_storage::VectorStorage as _;
+    use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
+
+    /// A live point reachable from the healed point through several deleted points must become
+    /// a single link. With `Dot`, the link heuristic does not drop a repeated candidate `x`
+    /// when `x·x < x·p`, so a repeat would end up in the graph, and a graph search would then
+    /// return that point once per copy.
+    #[test]
+    fn border_point_reachable_through_several_deleted_points_is_linked_once() {
+        let _scope = common::ambient::test_guard();
+
+        const HEALED: PointOffsetType = 0;
+        const DELETED_A: PointOffsetType = 1;
+        const DELETED_B: PointOffsetType = 2;
+        const BORDER: PointOffsetType = 3;
+
+        // `border·healed` (10) is larger than `border·border` (1).
+        let vectors: [[f32; 2]; 4] = [[10.0, 0.0], [0.5, 0.5], [0.6, 0.4], [1.0, 0.0]];
+        let mut storage = new_volatile_dense_vector_storage(2, Distance::Dot);
+        for (offset, vector) in vectors.iter().enumerate() {
+            storage
+                .insert_vector(offset as PointOffsetType, VectorRef::from(&vector[..]))
+                .unwrap();
+        }
+
+        // Level 0 only: the healed point reaches the border point through both deleted points.
+        let links: [&[PointOffsetType]; 4] = [
+            &[DELETED_A, DELETED_B],
+            &[HEALED, BORDER],
+            &[HEALED, BORDER],
+            &[DELETED_A, DELETED_B],
+        ];
+        let links_layers = links
+            .iter()
+            .map(|point_links| {
+                let mut container = LinksContainer::with_capacity(4);
+                container.fill_from(point_links.iter().copied());
+                vec![RwLock::new(container)]
+            })
+            .collect();
+        let old_to_new = [Some(0), None, None, Some(1)];
+        let healer = GraphLayersHealer {
+            links_layers,
+            to_heal: vec![(HEALED, 0)],
+            old_to_new: &old_to_new,
+            hnsw_m: HnswM::new(4, 4),
+            ef_construct: 16,
+            visited_pool: VisitedPool::new(),
+        };
+
+        let query = QueryVector::from(vectors[HEALED as usize].to_vec());
+        let scorer = new_raw_scorer(query, &storage).unwrap();
+
+        let shortcuts = healer
+            .search_shortcuts_on_level(HEALED, 0, scorer.as_ref())
+            .unwrap()
+            .into_iter_sorted()
+            .map(|scored| scored.idx)
+            .collect::<Vec<_>>();
+        assert_eq!(shortcuts, vec![BORDER]);
+
+        healer
+            .heal_point_on_level(HEALED, 0, scorer.as_ref())
+            .unwrap();
+        let healed_links = healer.links_layers[HEALED as usize][0]
+            .read()
+            .links()
+            .to_vec();
+        assert_eq!(healed_links, vec![BORDER]);
     }
 }
