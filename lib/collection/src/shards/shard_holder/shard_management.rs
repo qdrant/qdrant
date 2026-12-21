@@ -250,6 +250,12 @@ impl ShardHolder {
     }
 
     fn rebuild_rings(&mut self) {
+        let shard_ids: Vec<ShardId> = self.shards.keys().copied().collect();
+        self.rebuild_rings_for(shard_ids);
+    }
+
+    /// Rebuild the hash rings for the given shards, the shard key mapping and the resharding state
+    fn rebuild_rings_for(&mut self, shard_ids: impl IntoIterator<Item = ShardId>) {
         let mut rings = match self.sharding_method {
             // With auto sharding, we have a single hash ring
             ShardingMethod::Auto => HashMap::from([(None, HashRingRouter::single())]),
@@ -259,8 +265,8 @@ impl ShardHolder {
 
         // Add shards and shard keys
         let ids_to_key = self.get_shard_id_to_key_mapping();
-        for shard_id in self.shards.keys() {
-            let shard_key = ids_to_key.get(shard_id).cloned();
+        for shard_id in shard_ids {
+            let shard_key = ids_to_key.get(&shard_id).cloned();
             debug_assert_matches!(
                 (self.sharding_method, &shard_key),
                 (ShardingMethod::Auto, None) | (ShardingMethod::Custom, Some(_)),
@@ -270,7 +276,7 @@ impl ShardHolder {
             rings
                 .entry(shard_key)
                 .or_insert_with(HashRingRouter::single)
-                .add(*shard_id);
+                .add(shard_id);
         }
 
         // Restore resharding hash ring if resharding is active and haven't reached
@@ -355,6 +361,11 @@ impl ShardHolder {
                 (ids_list, shard_id_to_key_mapping.clone())
             }
         };
+
+        // Build the hash rings of all shards before loading them. Each shard replays its WAL while
+        // it loads, and drops the inserted points that its ring doesn't route to it. Adding shards
+        // to the rings one by one as they load would leave the resharding ring out until the end.
+        self.rebuild_rings_for(shard_ids_list.iter().copied());
 
         // Concurrently load all shards.
         let shard_id_to_key_mapping_clone = shard_id_to_key_mapping.clone();
