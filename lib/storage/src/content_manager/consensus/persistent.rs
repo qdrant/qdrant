@@ -2,16 +2,15 @@ use std::cmp;
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use collection::operations::types::PeerMetadata;
+use collection::shards::channel_service::{SharedPeerAddresses, SharedPeerMetadata};
 use collection::shards::shard::PeerId;
 use fs_err as fs;
 use fs_err::File;
 use http::Uri;
-use parking_lot::RwLock;
 use raft::RaftState;
 use raft::eraftpb::{ConfState, HardState, SnapshotMetadata};
 use serde::{Deserialize, Serialize};
@@ -43,9 +42,9 @@ pub struct Persistent {
     pub first_voter: Option<PeerId>,
     /// Last known cluster topology
     #[serde(with = "serialize_peer_addresses")]
-    pub peer_address_by_id: Arc<RwLock<PeerAddressById>>,
+    pub peer_address_by_id: SharedPeerAddresses,
     #[serde(default)]
-    pub peer_metadata_by_id: Arc<RwLock<PeerMetadataById>>,
+    pub peer_metadata_by_id: SharedPeerMetadata,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub cluster_metadata: HashMap<String, serde_json::Value>,
     pub this_peer_id: PeerId,
@@ -453,31 +452,26 @@ impl From<&SnapshotMetadata> for SnapshotMetadataSer {
 
 mod serialize_peer_addresses {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
+    use collection::shards::channel_service::SharedPeerAddresses;
     use http::Uri;
-    use parking_lot::RwLock;
     use serde::{self, Deserializer, Serializer};
 
     use crate::serialize_peer_addresses;
-    use crate::types::PeerAddressById;
 
-    pub fn serialize<S>(
-        addresses: &Arc<RwLock<PeerAddressById>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(addresses: &SharedPeerAddresses, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serialize_peer_addresses::serialize(&addresses.read(), serializer)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<RwLock<PeerAddressById>>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<SharedPeerAddresses, D::Error>
     where
         D: Deserializer<'de>,
     {
         let addresses: HashMap<u64, Uri> = serialize_peer_addresses::deserialize(deserializer)?;
-        Ok(Arc::new(RwLock::new(addresses)))
+        Ok(SharedPeerAddresses::new(addresses))
     }
 }
 
