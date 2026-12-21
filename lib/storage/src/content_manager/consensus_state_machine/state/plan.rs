@@ -217,6 +217,8 @@ impl ClusterState {
         let state = self.collection(collection).expect("collection exists");
         let fixed_cancellation =
             self.all_peers_at_version(&ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION);
+        let resume_dropped_shard =
+            self.all_peers_at_version(&RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION);
         let mut validated = Vec::with_capacity(changes.len());
 
         // Replicas left after earlier removals in the same batch.
@@ -224,12 +226,36 @@ impl ClusterState {
         // the same replica twice, or remove the last source of truth.
         let mut remaining_replicas = BTreeMap::new();
 
+        let replica_transfers = |shard_id, peer_id| {
+            let mut transfers: Vec<_> = state
+                .transfers
+                .iter()
+                .filter(|transfer| {
+                    if fixed_cancellation {
+                        transfer.is_source_or_target(peer_id, shard_id)
+                    } else {
+                        transfer.from == peer_id || transfer.to == peer_id
+                    }
+                })
+                .map(ShardTransfer::key)
+                .collect();
+            transfers.sort_by_key(|&key| transfer_sort_key(key));
+            transfers
+        };
+
         for change in changes {
             let &collection::shards::replica_set::Change::Remove(shard_id, peer_id) = change;
             let Some(shard) = state.shards.get(&shard_id) else {
-                return Err(StorageError::bad_request(format!(
-                    "Shard {shard_id} of {collection} not found"
-                )));
+                // Aborting a resharding transfer of this replica aborts a scale-up, which drops
+                // this shard. If a crash interrupted that, finish aborting the transfers left.
+                let transfers = replica_transfers(shard_id, peer_id);
+                if !resume_dropped_shard || transfers.is_empty() {
+                    return Err(StorageError::bad_request(format!(
+                        "Shard {shard_id} of {collection} not found"
+                    )));
+                }
+                validated.push((shard_id, peer_id, transfers));
+                continue;
             };
 
             let replicas = remaining_replicas
@@ -250,21 +276,7 @@ impl ClusterState {
             }
 
             replicas.remove(&peer_id);
-
-            let mut transfers: Vec<_> = state
-                .transfers
-                .iter()
-                .filter(|transfer| {
-                    if fixed_cancellation {
-                        transfer.is_source_or_target(peer_id, shard_id)
-                    } else {
-                        transfer.from == peer_id || transfer.to == peer_id
-                    }
-                })
-                .map(ShardTransfer::key)
-                .collect();
-            transfers.sort_by_key(|&key| transfer_sort_key(key));
-            validated.push((shard_id, peer_id, transfers));
+            validated.push((shard_id, peer_id, replica_transfers(shard_id, peer_id)));
         }
 
         let mut planned = self.clone();
@@ -291,6 +303,17 @@ impl ClusterState {
                 )?;
                 apply_actions(&mut planned, &abort);
                 actions.extend(abort);
+            }
+
+            // The aborts above dropped the shard if they aborted a scale-up that creates it
+            let shard_exists = planned
+                .collection(collection)
+                .expect("collection exists")
+                .shards
+                .contains_key(&shard_id);
+
+            if !shard_exists {
+                continue;
             }
 
             let remove = Action::RemoveReplica {
