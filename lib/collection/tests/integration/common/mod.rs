@@ -1,6 +1,5 @@
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use collection::collection::{Collection, RequestShardTransfer};
@@ -186,7 +185,7 @@ pub fn dummy_on_replica_failure() -> ChangePeerFromState {
 }
 
 pub fn dummy_request_shard_transfer() -> RequestShardTransfer {
-    Arc::new(move |_transfer| {})
+    RequestShardTransfer::new(|_transfer| {})
 }
 
 pub fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {

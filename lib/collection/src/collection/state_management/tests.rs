@@ -9,7 +9,7 @@ use common::budget::ResourceBudget;
 use segment::types::Distance;
 use tempfile::TempDir;
 
-use crate::collection::Collection;
+use crate::collection::{Collection, RequestShardTransfer};
 use crate::config::CollectionConfigInternal;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::VectorsConfig;
@@ -44,7 +44,7 @@ async fn collection_fixture(path: &Path, mut config: CollectionConfigInternal) -
         None,
         ChannelService::default(),
         ChangePeerFromState::new(|_, _, _| {}),
-        Arc::new(|_| {}),
+        RequestShardTransfer::new(|_| {}),
         AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,

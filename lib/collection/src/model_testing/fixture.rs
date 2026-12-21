@@ -398,7 +398,7 @@ fn dummy_on_replica_failure() -> ChangePeerFromState {
 }
 
 fn dummy_request_shard_transfer() -> RequestShardTransfer {
-    Arc::new(move |_transfer| {})
+    RequestShardTransfer::new(|_transfer| {})
 }
 
 fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {

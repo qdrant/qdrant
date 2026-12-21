@@ -861,7 +861,7 @@ impl TableOfContent {
         proposal_sender: Option<OperationSender>,
         collection_name: String,
     ) -> RequestShardTransfer {
-        Arc::new(move |shard_transfer| {
+        RequestShardTransfer::new(move |shard_transfer| {
             if let Some(proposal_sender) = &proposal_sender {
                 let collection_name = collection_name.clone();
                 let to_peer = shard_transfer.to;

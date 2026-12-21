@@ -61,7 +61,7 @@ async fn force_flush_all_local(collection: &Collection) {
 }
 
 fn dummy_request_shard_transfer() -> RequestShardTransfer {
-    Arc::new(|_| {})
+    RequestShardTransfer::new(|_| {})
 }
 fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
     AbortShardTransferCallback::new(|_, _| {})
