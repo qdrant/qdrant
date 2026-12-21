@@ -15,13 +15,12 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use segment::types::ShardKey;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use super::ShardHolder;
 use super::shard_mapping::ShardKeyMapping;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::{CollectionConfigInternal, ShardingMethod};
+use crate::config::{ShardingMethod, SharedCollectionConfig};
 use crate::hash_ring::HashRingRouter;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -319,7 +318,7 @@ impl ShardHolder {
         &mut self,
         collection_path: &Path,
         collection_id: &CollectionId,
-        collection_config: Arc<RwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,

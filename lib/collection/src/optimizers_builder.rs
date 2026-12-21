@@ -22,14 +22,13 @@ use shard::optimizers::config::{
     get_max_segment_size_kb, get_number_segments,
 };
 use shard::optimizers::segment_optimizer::max_num_indexing_threads;
-use tokio::sync::RwLock as TokioRwLock;
 use validator::Validate;
 
 use crate::collection_manager::optimizers::config_mismatch_optimizer::ConfigMismatchOptimizer;
 use crate::collection_manager::optimizers::indexing_optimizer::IndexingOptimizer;
 use crate::collection_manager::optimizers::merge_optimizer::MergeOptimizer;
 use crate::collection_manager::optimizers::vacuum_optimizer::VacuumOptimizer;
-use crate::config::{CollectionConfigInternal, CollectionParams};
+use crate::config::{CollectionParams, SharedCollectionConfig};
 use crate::operations::config_diff::DiffConfig;
 use crate::operations::types::{SparseVectorParams, VectorParams};
 use crate::update_handler::Optimizer;
@@ -272,7 +271,7 @@ pub fn build_segment_optimizer_config(
 /// synchronous `blocking_read` is safe there. Optimizers use it to tell a deleted vector (to prune)
 /// from the CreateVectorName race (to cancel); see [`SegmentBuilder::set_live_vector_names`].
 fn live_vector_names_provider(
-    collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+    collection_config: SharedCollectionConfig,
 ) -> LiveVectorNamesProvider {
     LiveVectorNamesProvider::new(move || collection_config.blocking_read().params.vector_names())
 }
@@ -280,7 +279,7 @@ fn live_vector_names_provider(
 #[expect(clippy::too_many_arguments)]
 pub fn build_optimizers(
     shard_path: &Path,
-    collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+    collection_config: SharedCollectionConfig,
     collection_params: &CollectionParams,
     optimizers_config: &OptimizersConfig,
     hnsw_config: &HnswConfig,

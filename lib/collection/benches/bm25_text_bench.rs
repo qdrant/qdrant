@@ -30,7 +30,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use collection::common::adaptive_handle::AdaptiveSearchHandle;
-use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use collection::config::{
+    CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
+};
 use collection::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted,
 };
@@ -62,7 +64,6 @@ use shard::payload_index_schema::PayloadIndexSchema;
 use shard::query::text::TextScoringQuery;
 use tempfile::Builder;
 use tokio::runtime::Runtime;
-use tokio::sync::RwLock;
 
 const TEXT_FIELD: &str = "text";
 const BUCKET_FIELD: &str = "bucket";
@@ -220,7 +221,7 @@ fn shard_with(
             0,
             "bm25_text".to_string(),
             storage_dir.path(),
-            Arc::new(RwLock::new(collection_config)),
+            SharedCollectionConfig::new(collection_config),
             Default::default(),
             payload_index_schema,
             handle.clone(),

@@ -8,9 +8,9 @@ use common::types::{DetailsLevel, TelemetryDetail};
 use strum::IntoEnumIterator;
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::operations::types::CollectionError;
 use crate::shards::local_shard::LocalShard;
 use crate::tests::fixtures::*;
@@ -36,7 +36,7 @@ async fn test_shard_telemetry() {
         0,
         collection_name.clone(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         update_runtime.clone(),

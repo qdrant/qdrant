@@ -44,7 +44,7 @@ use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::collection_size_stats::CollectionSizeStats;
 use crate::common::snapshots_manager::SnapshotStorageManager;
-use crate::config::CollectionConfigInternal;
+use crate::config::SharedCollectionConfig;
 use crate::operations::OperationWithClockTag;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -120,7 +120,7 @@ pub struct ShardReplicaSet {
     abort_shard_transfer_cb: AbortShardTransfer,
     channel_service: ChannelService,
     collection_id: CollectionId,
-    collection_config: Arc<RwLock<CollectionConfigInternal>>,
+    collection_config: SharedCollectionConfig,
     optimizers_config: OptimizersConfig,
     pub(crate) shared_storage_config: Arc<SharedStorageConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
@@ -159,7 +159,7 @@ impl ShardReplicaSet {
         on_peer_failure: ChangePeerFromState,
         abort_shard_transfer: AbortShardTransfer,
         collection_path: &Path,
-        collection_config: Arc<RwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
@@ -254,7 +254,7 @@ impl ShardReplicaSet {
         collection_id: CollectionId,
         shard_path: &Path,
         is_dirty_shard: bool,
-        collection_config: Arc<RwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,

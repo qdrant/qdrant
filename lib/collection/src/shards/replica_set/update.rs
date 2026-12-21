@@ -1131,7 +1131,6 @@ mod tests {
     use segment::types::Distance;
     use tempfile::{Builder, TempDir};
     use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
 
     use super::*;
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -1369,7 +1368,7 @@ mod tests {
         let payload_index_schema =
             Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
 
-        let shared_config = Arc::new(RwLock::new(config.clone()));
+        let shared_config = SharedCollectionConfig::new(config.clone());
         let remotes = HashSet::from([2, 3, 4, 5]);
         ShardReplicaSet::build(
             1,

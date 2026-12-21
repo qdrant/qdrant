@@ -7,9 +7,9 @@ use shard::files::segment_manifest_path;
 use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::shards::local_shard::LocalShard;
 use crate::tests::fixtures::{create_collection_config, init_test_feature_flags};
 
@@ -32,7 +32,7 @@ async fn writes_segment_manifest_when_flag_enabled() {
         0,
         "segment_manifest_test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         Handle::current(),

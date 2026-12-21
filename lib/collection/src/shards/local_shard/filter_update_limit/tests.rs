@@ -18,10 +18,10 @@ use shard::operations::point_ops::{
 use shard::operations::vector_ops::VectorOperations;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use super::FilterUpdateLimitCheck;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::operations::OperationWithClockTag;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::LocalShard;
@@ -52,7 +52,7 @@ async fn fixture(enabled: bool, limit: Option<usize>) -> (LocalShard, TempDir) {
         0,
         "test".to_string(),
         &shard_dir,
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         schema,
         Handle::current(),

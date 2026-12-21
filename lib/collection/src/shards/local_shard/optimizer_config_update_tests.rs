@@ -87,12 +87,13 @@ mod tests {
     use futures::future;
     use tempfile::Builder;
     use tokio::runtime::Handle;
-    use tokio::sync::{RwLock, oneshot};
+    use tokio::sync::oneshot;
 
     use super::worker_restart_hooks::{
         clear_worker_restart_hook, install_worker_restart_hook, update_handler_is_stopped,
     };
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
+    use crate::config::SharedCollectionConfig;
     use crate::shards::local_shard::LocalShard;
     use crate::shards::shard_trait::ShardOperation;
     use crate::tests::fixtures::create_collection_config;
@@ -114,7 +115,7 @@ mod tests {
             0,
             "test".to_string(),
             collection_dir.path(),
-            Arc::new(RwLock::new(config.clone())),
+            SharedCollectionConfig::new(config.clone()),
             Arc::new(Default::default()),
             payload_index_schema,
             update_runtime.clone(),
@@ -164,7 +165,7 @@ mod tests {
             0,
             "test".to_string(),
             collection_dir.path(),
-            Arc::new(RwLock::new(config.clone())),
+            SharedCollectionConfig::new(config.clone()),
             Arc::new(Default::default()),
             payload_index_schema,
             update_runtime.clone(),
@@ -216,7 +217,7 @@ mod tests {
             0,
             pause_collection.clone(),
             pause_collection_dir.path(),
-            Arc::new(RwLock::new(config.clone())),
+            SharedCollectionConfig::new(config.clone()),
             Arc::new(Default::default()),
             payload_index_schema.clone(),
             update_runtime.clone(),
@@ -230,7 +231,7 @@ mod tests {
             1,
             fail_collection.clone(),
             fail_collection_dir.path(),
-            Arc::new(RwLock::new(config.clone())),
+            SharedCollectionConfig::new(config.clone()),
             Arc::new(Default::default()),
             payload_index_schema,
             update_runtime.clone(),

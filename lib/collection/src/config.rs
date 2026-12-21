@@ -32,6 +32,10 @@ mod rescoring_strategy;
 
 pub use rescoring_strategy::RescoringStrategy;
 
+mod shared_collection_config;
+
+pub use shared_collection_config::SharedCollectionConfig;
+
 use crate::operations::config_diff::{DiffConfig, QuantizationConfigDiff};
 use crate::operations::types::{
     CollectionError, CollectionResult, CollectionWarning, Datatype, SparseVectorParams,

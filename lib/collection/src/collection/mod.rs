@@ -35,7 +35,7 @@ use segment::types::{SeqNumberType, ShardKey};
 use semver::Version;
 use shard::operations::optimization::{OptimizationsRequestOptions, OptimizationsResponse};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 pub use self::resharding::AbortReshardingScope;
 pub use crate::collection::collection_ops::ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION;
@@ -47,7 +47,7 @@ use crate::common::collection_size_stats::{
     CollectionSizeAtomicStats, CollectionSizeStats, CollectionSizeStatsCache,
 };
 use crate::common::is_ready::IsReady;
-use crate::config::{CollectionConfigInternal, ShardingMethod};
+use crate::config::{CollectionConfigInternal, ShardingMethod, SharedCollectionConfig};
 use crate::operations::OperationWithClockTag;
 use crate::operations::config_diff::{DiffConfig, OptimizersConfigDiff};
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
@@ -76,7 +76,7 @@ use crate::telemetry::CollectionsAggregatedTelemetry;
 pub struct Collection {
     pub(crate) id: CollectionId,
     pub(crate) shards_holder: SharedShardHolder,
-    pub(crate) collection_config: Arc<RwLock<CollectionConfigInternal>>,
+    pub(crate) collection_config: SharedCollectionConfig,
     pub(crate) shared_storage_config: Arc<SharedStorageConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     optimizers_overwrite: Option<OptimizersConfigDiff>,
@@ -141,7 +141,7 @@ impl Collection {
 
         let payload_index_schema = Arc::new(Self::load_payload_index_schema(path)?);
 
-        let shared_collection_config = Arc::new(RwLock::new(collection_config.clone()));
+        let shared_collection_config = SharedCollectionConfig::new(collection_config.clone());
         for (shard_id, mut peers) in shard_distribution.shards {
             let is_local = peers.remove(&this_peer_id);
 
@@ -279,7 +279,7 @@ impl Collection {
             effective_optimizers_config = effective_optimizers_config.update(&optimizers_overwrite);
         }
 
-        let shared_collection_config = Arc::new(RwLock::new(collection_config.clone()));
+        let shared_collection_config = SharedCollectionConfig::new(collection_config.clone());
 
         let payload_index_schema = Arc::new(
             Self::load_payload_index_schema(path)
