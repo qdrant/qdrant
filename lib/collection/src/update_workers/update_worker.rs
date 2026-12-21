@@ -420,11 +420,11 @@ mod tests {
     use shard::segment_holder::SegmentHolder;
     use shard::wal::SerdeWal;
     use tempfile::Builder;
-    use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc, oneshot, watch};
+    use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot, watch};
     use wal::WalOptions;
 
     use super::*;
-    use crate::config::CollectionConfigInternal;
+    use crate::config::{CollectionConfigInternal, SharedCollectionConfig};
     use crate::operations::types::VectorsConfig;
     use crate::operations::vector_params_builder::VectorParamsBuilder;
     use crate::optimizers_builder::build_optimizers;
@@ -482,7 +482,7 @@ mod tests {
         config.params.vectors =
             VectorsConfig::Single(VectorParamsBuilder::new(DIM as u64, Distance::Dot).build());
         config.optimizer_config.max_segment_size = Some(1);
-        let config = Arc::new(TokioRwLock::new(config));
+        let config = SharedCollectionConfig::new(config);
 
         let optimizers = {
             let read = config.read().await;

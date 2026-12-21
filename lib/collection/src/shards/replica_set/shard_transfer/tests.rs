@@ -15,7 +15,6 @@ use rstest::rstest;
 use segment::types::Distance;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
@@ -23,7 +22,9 @@ use tonic::{Request, Response, Status};
 use super::*;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{
+    CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
+};
 use crate::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
 };
@@ -599,7 +600,7 @@ async fn new_shard_replica_set(collection_dir: &TempDir) -> ShardReplicaSet {
     let payload_index_schema_file = collection_dir.path().join("payload-schema.json");
     let payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>> =
         Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
-    let shared_config = Arc::new(RwLock::new(config));
+    let shared_config = SharedCollectionConfig::new(config);
 
     ShardReplicaSet::build(
         TEST_SHARD_ID,

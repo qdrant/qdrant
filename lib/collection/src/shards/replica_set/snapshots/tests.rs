@@ -15,13 +15,15 @@ use shard::generations::{Generation, ShardGenerations, ShardHistory, SyncKind};
 use shard::snapshots::snapshot_manifest::max_version;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 use crate::collection::Collection;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{
+    CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
+};
 use crate::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
 };
@@ -952,7 +954,7 @@ async fn new_shard_replica_set_with_optimizers(
     let payload_index_schema_file = collection_dir.path().join("payload-schema.json");
     let payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>> =
         Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
-    let shared_config = Arc::new(RwLock::new(config));
+    let shared_config = SharedCollectionConfig::new(config);
 
     ShardReplicaSet::build(
         shard_id,

@@ -11,9 +11,9 @@ use segment::types::{PointIdType, WithPayloadInterface, WithVector};
 use shard::query::query_enum::QueryEnum;
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::operations::types::CollectionError;
 use crate::operations::universal_query::shard_query::{
     FusionInternal, ScoringQuery, ShardPrefetch, ShardQueryRequest,
@@ -42,7 +42,7 @@ async fn test_shard_query_rrf_rescoring() {
         0,
         collection_name.clone(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         update_runtime.clone(),
@@ -257,7 +257,7 @@ async fn test_shard_query_vector_rescoring() {
         0,
         collection_name.clone(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         update_runtime.clone(),
@@ -403,7 +403,7 @@ async fn test_shard_query_payload_vector() {
         0,
         collection_name.clone(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         update_runtime.clone(),
