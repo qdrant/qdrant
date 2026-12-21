@@ -384,6 +384,30 @@ impl ShardReplicaSet {
                 .disable_peer(this_peer_id);
         }
 
+        // Peers disabled before a restart may not be deactivated in consensus yet,
+        // `sync_local_state` reports them to consensus again
+        {
+            let state = replica_set.replica_state.read();
+            let mut locally_disabled_peers = replica_set.locally_disabled_peers.write();
+            for (&peer_id, &from_state) in state.pending_deactivations() {
+                let Some(from_state) = from_state else {
+                    continue;
+                };
+                if state.get_peer_state(peer_id) != Some(from_state) {
+                    continue;
+                }
+                let other_peers = state
+                    .active_or_resharding_peers()
+                    .filter(|id| id != &peer_id);
+                if !locally_disabled_peers.is_disabled(peer_id)
+                    && locally_disabled_peers.is_all_disabled(other_peers)
+                {
+                    continue;
+                }
+                locally_disabled_peers.disable_peer_with_from_state(peer_id, from_state);
+            }
+        }
+
         replica_set
     }
 
@@ -1186,6 +1210,14 @@ impl ShardReplicaSet {
             }
         }
 
+        if let Err(err) = self.save_locally_disabled() {
+            log::error!(
+                "Failed to save locally disabled peers of shard {}:{}: {err}",
+                self.collection_id,
+                self.shard_id,
+            );
+        }
+
         Ok(())
     }
 
@@ -1373,6 +1405,41 @@ impl ShardReplicaSet {
         } else {
             locally_disabled_peers.enable_peer(peer_id_to_remove);
         }
+    }
+
+    /// Persist locally disabled peers, so they are reported to consensus again after a restart
+    fn save_locally_disabled(&self) -> CollectionResult<()> {
+        if self.locally_disabled_peers.read().is_empty()
+            && self.replica_state.read().pending_deactivations().is_empty()
+        {
+            return Ok(());
+        }
+
+        self.replica_state.write_optional(|rs| {
+            // Read the registry while holding the state write lock, so concurrent saves
+            // are serialized and a stale copy can't overwrite a newer one
+            let disabled_peers: HashMap<_, _> = self
+                .locally_disabled_peers
+                .read()
+                .disabled_peers()
+                .into_iter()
+                .filter(|&(peer_id, from_state)| {
+                    from_state.is_some_and(|from_state| {
+                        from_state != ReplicaState::Dead
+                            && rs.get_peer_state(peer_id) == Some(from_state)
+                    })
+                })
+                .collect();
+
+            if rs.pending_deactivations() == &disabled_peers {
+                return None;
+            }
+
+            let mut rs = rs.clone();
+            rs.set_pending_deactivations(disabled_peers);
+            Some(rs)
+        })?;
+        Ok(())
     }
 
     fn notify_peer_failure(&self, peer_id: PeerId, from_state: Option<ReplicaState>) {

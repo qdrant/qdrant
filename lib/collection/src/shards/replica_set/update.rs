@@ -359,6 +359,18 @@ impl ShardReplicaSet {
             (updatable, remotes.len())
         };
 
+        // Locally disabled peers miss this update, persist them before sending it
+        if let Err(err) = self.save_locally_disabled() {
+            if !self.locally_disabled_peers.read().is_empty() {
+                return Err(err);
+            }
+            log::error!(
+                "Failed to save locally disabled peers of shard {}:{}: {err}",
+                self.collection_id,
+                self.shard_id,
+            );
+        }
+
         let local = self.local.read().await;
         let replica_count = usize::from(local.is_some()) + total_remotes;
 
@@ -604,6 +616,14 @@ impl ShardReplicaSet {
                     &self.replica_state.read(),
                     update_only_existing,
                 );
+
+                if let Err(err) = self.save_locally_disabled() {
+                    log::error!(
+                        "Failed to save locally disabled peers of shard {}:{}: {err}",
+                        self.collection_id,
+                        self.shard_id,
+                    );
+                }
 
                 // Wait for replica failures to be accepted, otherwise return consistency error
                 if wait.needs_callback() && wait_for_deactivation {
@@ -1075,6 +1095,71 @@ mod tests {
 
         assert_eq!(rs.highest_replica_peer_id(), Some(5));
         assert_eq!(rs.highest_alive_replica_peer_id(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn test_locally_disabled_peer_is_reported_after_restart() {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let rs = new_shard_replica_set(&collection_dir).await;
+
+        rs.set_replica_state(2, ReplicaState::Active).await.unwrap();
+        rs.set_replica_state(3, ReplicaState::Active).await.unwrap();
+
+        // Peer 2 failed an earlier update, its deactivation is not committed in consensus
+        rs.add_locally_disabled(None, 2, Some(ReplicaState::Active));
+        assert!(rs.is_locally_disabled(2));
+
+        // This update skips peer 2
+        let operation = CollectionUpdateOperations::PointOperation(
+            crate::operations::point_ops::PointOperations::DeletePoints { ids: vec![1.into()] },
+        );
+        let _ = rs.update(operation, WaitUntil::Wal, None, false).await;
+
+        // Restart before consensus deactivated peer 2
+        let shard_path = rs.shard_path.clone();
+        let collection_config = rs.collection_config.clone();
+        let optimizers_config = rs.optimizers_config.clone();
+        let shared_storage_config = rs.shared_storage_config.clone();
+        let payload_index_schema = rs.payload_index_schema.clone();
+        drop(rs);
+
+        let notified = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let on_peer_failure: ChangePeerFromState = {
+            let notified = notified.clone();
+            Arc::new(move |peer_id, _shard_id, from_state| {
+                notified.lock().push((peer_id, from_state));
+            })
+        };
+
+        let rs = ShardReplicaSet::load(
+            1,
+            None,
+            "test_collection".to_string(),
+            &shard_path,
+            false,
+            collection_config,
+            optimizers_config,
+            shared_storage_config,
+            payload_index_schema,
+            Default::default(),
+            on_peer_failure,
+            dummy_abort_shard_transfer(),
+            1,
+            Handle::current(),
+            AdaptiveSearchHandle::current_for_tests(),
+            ResourceBudget::default(),
+        )
+        .await;
+
+        assert_eq!(rs.peer_state(2), Some(ReplicaState::Active));
+        assert!(rs.is_locally_disabled(2));
+
+        rs.sync_local_state(|_, _| Vec::new()).unwrap();
+        assert!(
+            notified
+                .lock()
+                .contains(&(2, Some(ReplicaState::Active))),
+        );
     }
 
     const TEST_OPTIMIZERS_CONFIG: OptimizersConfig = OptimizersConfig {
