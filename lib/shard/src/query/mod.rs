@@ -57,6 +57,13 @@ pub struct ShardQueryRequest {
 }
 
 impl ShardQueryRequest {
+    /// Results to fetch before the offset is skipped. Saturates: `limit` and `offset` come
+    /// from the client unbounded.
+    #[must_use]
+    pub fn limit_with_offset(&self) -> usize {
+        self.limit.saturating_add(self.offset)
+    }
+
     pub fn prefetches_depth(&self) -> usize {
         self.prefetches
             .iter()

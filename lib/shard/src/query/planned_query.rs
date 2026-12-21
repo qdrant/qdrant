@@ -147,23 +147,21 @@ impl PlannedQuery {
             )));
         }
 
+        // Fetch enough results to cut off the offset at a higher level
+        let limit = request.limit_with_offset();
+
         let ShardQueryRequest {
             prefetches,
             query,
             filter,
             score_threshold,
-            limit,
-            offset,
+            limit: _,
+            offset: _,
             with_vector,
             with_payload,
             params,
             with_prefetch_scores,
         } = request;
-
-        // Adjust limit so that we have enough results when we cut off the offset at a higher level.
-        // Use saturating_add so an unbounded user-supplied limit/offset cannot overflow
-        // (debug panic / release wraparound to a tiny limit) — it clamps to usize::MAX instead.
-        let limit = limit.saturating_add(offset);
 
         // Adjust with_vector based on the root query variant
         let with_vector = match &query {

@@ -123,7 +123,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         })?;
 
         let mut aggregator =
-            BatchResultAggregator::new(searches.iter().map(|search| search.offset + search.limit));
+            BatchResultAggregator::new(searches.iter().map(|search| search.limit_with_offset()));
         aggregator.update_point_versions(points_by_segment.iter().flatten().flatten());
 
         for points_by_request in points_by_segment {

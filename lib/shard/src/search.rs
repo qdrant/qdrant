@@ -45,6 +45,13 @@ pub fn search_load_profile(query: &QueryEnum, filter: Option<&Filter>) -> LoadPr
 }
 
 impl CoreSearchRequest {
+    /// Results to fetch before the offset is skipped. Saturates: `limit` and `offset` come
+    /// from the client unbounded.
+    #[must_use]
+    pub fn limit_with_offset(&self) -> usize {
+        self.limit.saturating_add(self.offset)
+    }
+
     pub fn search_rate_cost(&self) -> usize {
         let mut cost = self.query.search_cost();
 
@@ -286,8 +293,8 @@ impl<'a> From<&'a CoreSearchRequest> for BatchSearchParams<'a> {
             query,
             filter,
             params,
-            limit,
-            offset,
+            limit: _,
+            offset: _,
             with_payload,
             with_vector,
             score_threshold: _, // applied to the merged result, not by the segment
@@ -303,7 +310,7 @@ impl<'a> From<&'a CoreSearchRequest> for BatchSearchParams<'a> {
                     .unwrap_or(&WithPayloadInterface::Bool(false)),
             ),
             with_vector: with_vector.clone().unwrap_or_default(),
-            top: limit + offset,
+            top: request.limit_with_offset(),
             params: params.as_ref(),
         }
     }
