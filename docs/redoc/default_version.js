@@ -1,1 +1,1 @@
-const defaultApiVersion = 'v1.20.x';
+const defaultApiVersion = 'v1.21.x';
