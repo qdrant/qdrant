@@ -93,7 +93,7 @@ def test_delete_vector_advances_partial_snapshot_manifest(collection_name):
 
 
 def get_history(collection_name, shard_id=0):
-    """History of a local shard, checking that cluster info, telemetry and the snapshot manifest agree"""
+    """History of a local shard, checking that telemetry and the snapshot manifest agree"""
     response = request_with_validation(
         api='/collections/{collection_name}/cluster',
         method="GET",
@@ -101,9 +101,8 @@ def get_history(collection_name, shard_id=0):
     )
     assert response.ok
     local_shard = next(s for s in response.json()['result']['local_shards'] if s['shard_id'] == shard_id)
-    history = local_shard['history']
-    assert isinstance(history['version'], int)
-    assert len(history['generations']) >= 1
+    # Reported in telemetry only
+    assert 'history' not in local_shard
 
     response = request_with_validation(
         api='/telemetry',
@@ -114,7 +113,9 @@ def get_history(collection_name, shard_id=0):
     collections = response.json()['result']['collections']['collections']
     collection = next(c for c in collections if c['id'] == collection_name)
     replica_set = next(s for s in collection['shards'] if s['id'] == shard_id)
-    assert replica_set['local']['history'] == history
+    history = replica_set['local']['history']
+    assert isinstance(history['version'], int)
+    assert len(history['generations']) >= 1
 
     response = requests.get(
         f"{QDRANT_HOST}/collections/{collection_name}/shards/{shard_id}/snapshot/partial/manifest",

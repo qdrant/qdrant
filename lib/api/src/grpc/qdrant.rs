@@ -2107,7 +2107,7 @@ pub mod shard_key {
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LocalShardInfo {
     /// Local shard id
     #[prost(uint32, tag = "1")]
@@ -2121,32 +2121,6 @@ pub struct LocalShardInfo {
     /// User-defined shard key
     #[prost(message, optional, tag = "4")]
     pub shard_key: ::core::option::Option<ShardKey>,
-    /// History of the replica's data, as generations of updates. Replicas that share a generation
-    /// have the same data up to where it ends on either of them.
-    #[prost(message, optional, tag = "5")]
-    pub history: ::core::option::Option<ShardHistory>,
-}
-#[allow(clippy::all)]
-#[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ShardGeneration {
-    /// Random id of the generation (UUID)
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// Version the generation starts at. It covers the versions above it.
-    #[prost(uint64, tag = "2")]
-    pub start: u64,
-}
-#[allow(clippy::all)]
-#[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ShardHistory {
-    /// Highest segment version of the shard
-    #[prost(uint64, tag = "1")]
-    pub version: u64,
-    /// Generations of the shard, oldest first, without an empty last generation
-    #[prost(message, repeated, tag = "2")]
-    pub generations: ::prost::alloc::vec::Vec<ShardGeneration>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -16675,6 +16649,28 @@ pub struct LocalShardTelemetry {
     /// History of the shard's data, as generations of updates
     #[prost(message, optional, tag = "13")]
     pub history: ::core::option::Option<ShardHistory>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ShardGeneration {
+    /// Random id of the generation (UUID)
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Version the generation starts at. It covers the versions above it.
+    #[prost(uint64, tag = "2")]
+    pub start: u64,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ShardHistory {
+    /// Highest segment version of the shard
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    /// Generations of the shard, oldest first, without an empty last generation
+    #[prost(message, repeated, tag = "2")]
+    pub generations: ::prost::alloc::vec::Vec<ShardGeneration>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]

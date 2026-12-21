@@ -773,12 +773,13 @@ async fn local_generations(replica_set: &ShardReplicaSet) -> ShardGenerations {
     }
 }
 
-/// Generations of the local shard of `replica_set`, checking that cluster info and telemetry agree.
+/// Generations of the local shard of `replica_set`, checking that the shard and telemetry agree.
 async fn reported_history(replica_set: &ShardReplicaSet) -> ShardHistory {
-    let info = replica_set
-        .local_history(Duration::from_secs(10))
-        .await
-        .unwrap();
+    let info = match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.history(Duration::from_secs(10)).await.unwrap(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    };
 
     let telemetry = replica_set
         .get_telemetry_data(
