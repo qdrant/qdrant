@@ -112,7 +112,9 @@ impl<S: UniversalAppend + 'static> UpdateOnlyVectorStorage<S> {
             }
             (
                 false,
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16,
             ) => Self::Turbo(Box::new(UpdateOnlyTurboVectorStorage::open(
@@ -133,7 +135,9 @@ impl<S: UniversalAppend + 'static> UpdateOnlyVectorStorage<S> {
             )),
             (
                 true,
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16,
             ) => Self::MultiTurbo(Box::new(UpdateOnlyMultiTurboVectorStorage::open(

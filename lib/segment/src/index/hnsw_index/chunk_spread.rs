@@ -63,7 +63,9 @@ impl ChunkSpread {
             VectorStorageDatatype::Float32 => size_of::<VectorElementType>(),
             VectorStorageDatatype::Float16 => size_of::<VectorElementTypeHalf>(),
             VectorStorageDatatype::Uint8 => size_of::<VectorElementTypeByte>(),
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => return ChunkSpread::Sequential,
         };

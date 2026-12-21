@@ -850,6 +850,8 @@ fn test_sparse_search_top_zero() {
 #[test]
 fn sparse_vector_index_turbo_datatype_is_error() {
     for datatype in [
+        VectorStorageDatatype::Turbo1,
+        VectorStorageDatatype::Turbo2,
         VectorStorageDatatype::Turbo4,
         VectorStorageDatatype::Turbo8,
         VectorStorageDatatype::Turbo16,

@@ -7396,6 +7396,8 @@
           "float32",
           "uint8",
           "float16",
+          "turbo1",
+          "turbo2",
           "turbo4",
           "turbo8",
           "turbo16"
@@ -13294,6 +13296,8 @@
           "float32",
           "float16",
           "uint8",
+          "turbo1",
+          "turbo2",
           "turbo4",
           "turbo8",
           "turbo16"
@@ -17805,7 +17809,7 @@
             ]
           },
           "datatype": {
-            "description": "Element storage type (Float32, Float16, Uint8, Turbo4, Turbo8, Turbo16)",
+            "description": "Element storage type (Float32, Float16, Uint8, Turbo1, Turbo2, Turbo4, Turbo8, Turbo16)",
             "anyOf": [
               {
                 "$ref": "#/components/schemas/VectorStorageDatatype"

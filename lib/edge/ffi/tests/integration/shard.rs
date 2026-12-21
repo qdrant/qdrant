@@ -4812,6 +4812,8 @@ fn turbo_sparse_datatype_rejected() {
     use qdrant_edge_ffi::config::{SparseVectorDataConfig, VectorStorageDatatype};
 
     for datatype in [
+        VectorStorageDatatype::Turbo1,
+        VectorStorageDatatype::Turbo2,
         VectorStorageDatatype::Turbo4,
         VectorStorageDatatype::Turbo8,
         VectorStorageDatatype::Turbo16,

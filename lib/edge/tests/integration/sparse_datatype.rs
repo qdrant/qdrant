@@ -3,7 +3,13 @@ use edge::{
     VectorNameOperations, VectorStorageDatatype as Datatype,
 };
 
-const TURBO: [Datatype; 3] = [Datatype::Turbo4, Datatype::Turbo8, Datatype::Turbo16];
+const TURBO: [Datatype; 5] = [
+    Datatype::Turbo1,
+    Datatype::Turbo2,
+    Datatype::Turbo4,
+    Datatype::Turbo8,
+    Datatype::Turbo16,
+];
 
 fn sparse_config(datatype: Datatype) -> EdgeConfig {
     let params = EdgeSparseVectorParams {
@@ -40,7 +46,7 @@ fn create_vector_name_rejects_turbo_sparse_datatype() {
     let dir = tempfile::tempdir().unwrap();
     let shard = EdgeShard::new(dir.path(), sparse_config(Datatype::Float32)).unwrap();
 
-    for datatype in ["turbo4", "turbo8", "turbo16"] {
+    for datatype in ["turbo1", "turbo2", "turbo4", "turbo8", "turbo16"] {
         let config = serde_json::json!({ "sparse": { "datatype": datatype } });
         let operation = UpdateOperation::VectorNameOperation(
             VectorNameOperations::CreateVectorName(CreateVectorName {

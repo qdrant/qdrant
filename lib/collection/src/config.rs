@@ -502,8 +502,8 @@ impl CollectionConfigInternal {
 }
 
 impl CollectionParams {
-    /// Returns `true` if any named dense vector uses a TurboQuant (`Turbo4`,
-    /// `Turbo8`, `Turbo16`) storage datatype.
+    /// Returns `true` if any named dense vector uses a TurboQuant (`Turbo1`,
+    /// `Turbo2`, `Turbo4`, `Turbo8`, `Turbo16`) storage datatype.
     ///
     /// Its primary vector storage keeps TurboQuant-encoded codes in-place, so
     /// reading storage-native bytes yields those codes. Relocating them verbatim
@@ -513,7 +513,13 @@ impl CollectionParams {
         self.vectors.params_iter().any(|(_, params)| {
             matches!(
                 params.datatype,
-                Some(Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16)
+                Some(
+                    Datatype::Turbo1
+                        | Datatype::Turbo2
+                        | Datatype::Turbo4
+                        | Datatype::Turbo8
+                        | Datatype::Turbo16
+                )
             )
         })
     }

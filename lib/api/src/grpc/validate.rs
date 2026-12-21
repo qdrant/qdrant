@@ -587,6 +587,8 @@ pub fn validate_sparse_datatype(datatype: &i32) -> Result<(), ValidationError> {
         return Ok(());
     };
     match datatype {
+        grpc::Datatype::Turbo1 => Err(common::validation::sparse_turbo1_unsupported_error()),
+        grpc::Datatype::Turbo2 => Err(common::validation::sparse_turbo2_unsupported_error()),
         grpc::Datatype::Turbo4 => Err(common::validation::sparse_turbo4_unsupported_error()),
         grpc::Datatype::Turbo8 => Err(common::validation::sparse_turbo8_unsupported_error()),
         grpc::Datatype::Turbo16 => Err(common::validation::sparse_turbo16_unsupported_error()),

@@ -319,7 +319,9 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
             }
             (
                 SparseIndexType::ImmutableRam | SparseIndexType::Mmap,
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16,
             ) => {

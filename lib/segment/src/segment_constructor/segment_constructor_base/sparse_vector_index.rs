@@ -71,7 +71,9 @@ pub(crate) fn open_or_create_sparse_vector_index(
         }
         (
             SparseIndexType::ImmutableRam | SparseIndexType::Mmap,
-            datatype @ (VectorStorageDatatype::Turbo4
+            datatype @ (VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16),
         ) => {

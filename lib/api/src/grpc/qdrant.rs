@@ -2454,6 +2454,8 @@ pub enum Datatype {
     Turbo4 = 4,
     Turbo8 = 5,
     Turbo16 = 6,
+    Turbo1 = 7,
+    Turbo2 = 8,
 }
 impl Datatype {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2469,6 +2471,8 @@ impl Datatype {
             Self::Turbo4 => "Turbo4",
             Self::Turbo8 => "Turbo8",
             Self::Turbo16 => "Turbo16",
+            Self::Turbo1 => "Turbo1",
+            Self::Turbo2 => "Turbo2",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2481,6 +2485,8 @@ impl Datatype {
             "Turbo4" => Some(Self::Turbo4),
             "Turbo8" => Some(Self::Turbo8),
             "Turbo16" => Some(Self::Turbo16),
+            "Turbo1" => Some(Self::Turbo1),
+            "Turbo2" => Some(Self::Turbo2),
             _ => None,
         }
     }
@@ -6557,6 +6563,8 @@ pub enum IndexingVectorDatatype {
     IndexingTurbo4 = 4,
     IndexingTurbo8 = 5,
     IndexingTurbo16 = 6,
+    IndexingTurbo1 = 7,
+    IndexingTurbo2 = 8,
 }
 impl IndexingVectorDatatype {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -6572,6 +6580,8 @@ impl IndexingVectorDatatype {
             Self::IndexingTurbo4 => "IndexingTurbo4",
             Self::IndexingTurbo8 => "IndexingTurbo8",
             Self::IndexingTurbo16 => "IndexingTurbo16",
+            Self::IndexingTurbo1 => "IndexingTurbo1",
+            Self::IndexingTurbo2 => "IndexingTurbo2",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -6584,6 +6594,8 @@ impl IndexingVectorDatatype {
             "IndexingTurbo4" => Some(Self::IndexingTurbo4),
             "IndexingTurbo8" => Some(Self::IndexingTurbo8),
             "IndexingTurbo16" => Some(Self::IndexingTurbo16),
+            "IndexingTurbo1" => Some(Self::IndexingTurbo1),
+            "IndexingTurbo2" => Some(Self::IndexingTurbo2),
             _ => None,
         }
     }
@@ -8205,7 +8217,7 @@ pub struct DenseVectorCreationConfig {
     /// Configuration for multi-vector search (e.g., ColBERT)
     #[prost(message, optional, tag = "3")]
     pub multivector_config: ::core::option::Option<MultiVectorConfig>,
-    /// Data type of the vectors (Float32, Float16, Uint8, Turbo4, Turbo8, Turbo16)
+    /// Data type of the vectors (Float32, Float16, Uint8, Turbo1, Turbo2, Turbo4, Turbo8, Turbo16)
     #[prost(enumeration = "Datatype", optional, tag = "4")]
     pub datatype: ::core::option::Option<i32>,
 }

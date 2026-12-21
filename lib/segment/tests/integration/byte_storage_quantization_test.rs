@@ -55,6 +55,8 @@ where
     match data_type {
         VectorStorageDatatype::Float32 => unreachable!(),
         VectorStorageDatatype::Float16
+        | VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
         | VectorStorageDatatype::Turbo4
         | VectorStorageDatatype::Turbo8
         | VectorStorageDatatype::Turbo16 => {

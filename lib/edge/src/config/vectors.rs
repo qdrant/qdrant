@@ -167,7 +167,9 @@ impl EdgeSparseVectorParams {
             VectorStorageDatatype::Float32
             | VectorStorageDatatype::Float16
             | VectorStorageDatatype::Uint8 => Ok(()),
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => Err(OperationError::validation_error(format!(
                 "sparse vector {vector_name:?}: datatype {datatype:?} is not supported"

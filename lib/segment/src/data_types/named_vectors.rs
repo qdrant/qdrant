@@ -362,7 +362,9 @@ impl<'a> NamedVectors<'a> {
                 .distance
                 .preprocess_vector::<VectorElementTypeHalf>(dense_vector),
             Some(
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16,
             ) => config
