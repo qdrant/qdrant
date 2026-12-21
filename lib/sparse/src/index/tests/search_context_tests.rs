@@ -572,15 +572,16 @@ mod test_mod {
         assert_eq!(checked.get(), 6);
     }
 
-    /// A zero score must not be returned, also while the top is not full
-    /// (negative threshold) and with negative scores in it.
+    /// A zero score is a valid result: cancellation or zero weights still mean
+    /// the point overlaps the query, and must be returned like in plain search.
+    /// Absent point ids inside a batch must not be reported as zero scores.
     #[test]
-    fn search_skips_zero_score_test() {
+    fn search_keeps_zero_score_test() {
         let index = TestIndex::from_ram({
             let mut builder = InvertedIndexBuilder::new();
             builder.add(1, [(1, 1.0), (2, 1.0)].into()); // score 1 - 1 = 0
             builder.add(2, [(1, 2.0)].into()); // score 2
-            builder.add(3, [(2, 1.0)].into()); // score -1
+            builder.add(4, [(2, 1.0)].into()); // score -1; id 3 is absent
             builder.build()
         });
 
@@ -604,9 +605,10 @@ mod test_mod {
             round_scores(search_context.search(&match_all)),
             vec![
                 ScoredPointOffset { score: 2.0, idx: 2 },
+                ScoredPointOffset { score: 0.0, idx: 1 },
                 ScoredPointOffset {
                     score: -1.0,
-                    idx: 3
+                    idx: 4
                 },
             ]
         );
