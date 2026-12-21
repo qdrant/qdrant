@@ -349,14 +349,20 @@ impl ShardReplicaSet {
         // would deadlock with `add_remote`'s `remotes.write()` on the consensus
         // apply path (e.g. when starting a shard transfer concurrently with a
         // wait=true update that's parked on a deferred-points wait).
-        let (updatable_remote_shards, total_remotes) = {
+        let (updatable_remote_shards, total_remotes, mut skips_disabled_peer) = {
             let remotes = self.remotes.read().await;
+            let mut skips_disabled_peer = false;
             let updatable: Vec<RemoteShard> = remotes
                 .iter()
-                .filter(|rs| self.is_peer_updatable(rs.peer_id))
+                .filter(|rs| {
+                    let (is_updatable, is_skipped_as_disabled) =
+                        self.peer_update_selection(rs.peer_id);
+                    skips_disabled_peer |= is_skipped_as_disabled;
+                    is_updatable
+                })
                 .cloned()
                 .collect();
-            (updatable, remotes.len())
+            (updatable, remotes.len(), skips_disabled_peer)
         };
 
         let local = self.local.read().await;
@@ -365,7 +371,11 @@ impl ShardReplicaSet {
         let this_peer_id = self.this_peer_id();
 
         // Local is defined and can receive updates
-        let local_is_updatable = local.is_some() && self.is_peer_updatable(this_peer_id);
+        let local_is_updatable = local.is_some() && {
+            let (is_updatable, is_skipped_as_disabled) = self.peer_update_selection(this_peer_id);
+            skips_disabled_peer |= is_skipped_as_disabled;
+            is_updatable
+        };
 
         // A resource quota describes this node, not the operation, so it only
         // disqualifies the local replica from taking the write. The other
@@ -390,8 +400,9 @@ impl ShardReplicaSet {
 
         // Locally disabled peers miss this update, persist them before sending it.
         // Done after the remote and local replicas were picked, to cover every skipped peer.
+        // Only refuse the update when it skips a peer because that peer is locally disabled.
         if let Err(err) = self.save_locally_disabled() {
-            if !self.locally_disabled_peers.read().is_empty() {
+            if skips_disabled_peer {
                 return Err(err);
             }
             log::error!(
@@ -751,12 +762,20 @@ impl ShardReplicaSet {
     /// Whether to send updates to the given peer
     ///
     /// A peer in dead state, or a locally disabled peer, will not accept updates.
-    fn is_peer_updatable(&self, peer_id: PeerId) -> bool {
+    ///
+    /// Returns whether the peer can receive updates, and whether it is skipped
+    /// only because it is locally disabled.
+    fn peer_update_selection(&self, peer_id: PeerId) -> (bool, bool) {
         let Some(state) = self.peer_state(peer_id) else {
-            return false;
+            return (false, false);
         };
 
-        state.is_updatable() && !self.is_locally_disabled(peer_id)
+        let is_updatable_state = state.is_updatable();
+        let is_disabled = self.is_locally_disabled(peer_id);
+        (
+            is_updatable_state && !is_disabled,
+            is_updatable_state && is_disabled,
+        )
     }
 
     fn peer_is_resharding(&self, peer_id: PeerId) -> bool {
