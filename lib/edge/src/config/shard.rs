@@ -98,6 +98,14 @@ pub struct EdgeConfig {
 }
 
 impl EdgeConfig {
+    /// Reject config the engine can't build. Call on config for a new shard or a new vector.
+    pub(crate) fn validate(&self) -> OperationResult<()> {
+        for (name, params) in &self.sparse_vectors {
+            params.validate(name)?;
+        }
+        Ok(())
+    }
+
     /// Start building an [`EdgeConfig`] with a fluent API.
     pub fn builder() -> crate::builders::EdgeConfigBuilder {
         crate::builders::EdgeConfigBuilder::new()

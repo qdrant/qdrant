@@ -75,9 +75,9 @@ pub(crate) fn open_or_create_sparse_vector_index(
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16),
         ) => {
-            return Err(OperationError::ValidationError {
-                description: format!("sparse vectors do not support the {datatype:?} datatype"),
-            });
+            return Err(OperationError::service_error(format!(
+                "sparse vectors do not support the {datatype:?} datatype"
+            )));
         }
     };
 
