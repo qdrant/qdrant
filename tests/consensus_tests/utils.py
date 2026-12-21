@@ -27,10 +27,80 @@ processes: List['PeerProcess'] = []
 busy_ports = {}
 peer_proxies: Dict[int, PeerProxy] = {}
 
+# A consensus entry applied for longer than this fails the test; normal applies on CI stay under ~6 s
+CONSENSUS_STALL_LIMIT_SEC = 20
+_CONSENSUS_STALL_RE = re.compile(r"Consensus thread blocked for ([0-9.]+)(ns|µs|ms|s) ")
+_DURATION_UNIT_SEC = {"ns": 1e-9, "µs": 1e-6, "ms": 1e-3, "s": 1.0}
+_STAGING_DELAY_RE = re.compile(r"^QDRANT_+STAGING_+\w*DELAY")
+
+
+class PeerLog:
+    """A peer log scanned for stall signals at test teardown."""
+
+    def __init__(self, path: str, stalls_on_purpose: bool):
+        self.path = path
+        self.stalls_on_purpose = stalls_on_purpose
+        self.offset = 0
+
+    def scan(self) -> List[str]:
+        """Return the stall signals logged since the last scan."""
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                lines = f.read().decode("utf-8", errors="replace").splitlines()
+                self.offset = f.tell()
+        except FileNotFoundError:
+            return []
+
+        signals = []
+        for line in lines:
+            if "deadlocks detected" in line:
+                signals.append(line)
+                continue
+            stall = _CONSENSUS_STALL_RE.search(line)
+            if stall is None or self.stalls_on_purpose:
+                continue
+            if float(stall.group(1)) * _DURATION_UNIT_SEC[stall.group(2)] >= CONSENSUS_STALL_LIMIT_SEC:
+                signals.append(line)
+        return [f"{self.path}: {line.strip()}" for line in signals]
+
+
+# Logs of peers started since the last scan, or still running
+peer_logs: Dict[str, PeerLog] = {}
+# Stall signals from logs a restarted peer truncated before teardown
+pending_stall_signals: List[str] = []
+
+
+def _track_peer_log(path: str, env: Dict[str, str]):
+    previous = peer_logs.get(path)
+    if previous is not None:
+        # Opening the log again truncates it, so scan what the previous run wrote
+        pending_stall_signals.extend(previous.scan())
+    stalls_on_purpose = any(_STAGING_DELAY_RE.match(name) for name in env)
+    peer_logs[path] = PeerLog(path, stalls_on_purpose)
+
+
+def take_stall_signals(allow_consensus_stall: bool) -> List[str]:
+    """Return the stall signals logged since the last call, and forget the logs of dead peers."""
+    signals = pending_stall_signals.copy()
+    pending_stall_signals.clear()
+    for log in peer_logs.values():
+        signals.extend(log.scan())
+
+    # A dead peer writes nothing more
+    live_logs = {p.log_path for p in processes}
+    for path in [path for path in peer_logs if path not in live_logs]:
+        del peer_logs[path]
+
+    if allow_consensus_stall:
+        signals = [line for line in signals if "deadlocks detected" in line]
+    return signals
+
 
 class PeerProcess:
-    def __init__(self, proc: Popen, http_port, grpc_port, p2p_port):
+    def __init__(self, proc: Popen, http_port, grpc_port, p2p_port, log_path: Optional[str] = None):
         self.proc = proc
+        self.log_path = log_path
         self.http_port = http_port
         self.grpc_port = grpc_port
         self.p2p_port = p2p_port
@@ -269,7 +339,9 @@ def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, ext
     _occupy_port(http_port)
 
     test_log_folder = init_pytest_log_folder()
-    log_file = open(f"{test_log_folder}/{log_file}", "w")
+    log_path = f"{test_log_folder}/{log_file}"
+    _track_peer_log(log_path, extra_env)
+    log_file = open(log_path, "w")
     this_peer_consensus_uri = get_peer_consensus_uri(p2p_port, use_peer_proxy)
     print(f"Starting follower peer with bootstrap uri {bootstrap_uri},"
           f" http: http://localhost:{http_port}/cluster, p2p: {p2p_port}")
@@ -295,7 +367,7 @@ def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, ext
     # wrapped_cmd = ["systemd-run", "--user", "--scope", "-p", "CPUQuota=20%", "--"] + args
     # proc = Popen(wrapped_cmd, env=env, cwd=peer_dir, stdout=log_file)
     proc = Popen(args, env=env, cwd=peer_dir, stdout=log_file)
-    processes.append(PeerProcess(proc, http_port, grpc_port, p2p_port))
+    processes.append(PeerProcess(proc, http_port, grpc_port, p2p_port, log_path))
     if processes[-1].proxy is not None:
         processes[-1].proxy.wait_for_peer_connection()
     return get_uri(http_port)
@@ -315,7 +387,9 @@ def start_first_peer(peer_dir: Path, log_file: str, port=None, extra_env=None, r
     _occupy_port(http_port)
 
     test_log_folder = init_pytest_log_folder()
-    log_file = open(f"{test_log_folder}/{log_file}", "w")
+    log_path = f"{test_log_folder}/{log_file}"
+    _track_peer_log(log_path, extra_env)
+    log_file = open(log_path, "w")
     bootstrap_uri = get_peer_consensus_uri(p2p_port, use_peer_proxy)
     print(f"\nStarting first peer with uri {bootstrap_uri},"
           f" http: http://localhost:{http_port}/cluster, p2p: {p2p_port}")
@@ -340,7 +414,7 @@ def start_first_peer(peer_dir: Path, log_file: str, port=None, extra_env=None, r
     # wrapped_cmd = ["systemd-run", "--user", "--scope", "-p", "CPUQuota=20%", "--"] + args
     # proc = Popen(wrapped_cmd, env=env, cwd=peer_dir, stdout=log_file)
     proc = Popen(args, env=env, cwd=peer_dir, stdout=log_file)
-    processes.append(PeerProcess(proc, http_port, grpc_port, p2p_port))
+    processes.append(PeerProcess(proc, http_port, grpc_port, p2p_port, log_path))
     if processes[-1].proxy is not None:
         processes[-1].proxy.wait_for_peer_connection()
     return get_uri(http_port), bootstrap_uri
