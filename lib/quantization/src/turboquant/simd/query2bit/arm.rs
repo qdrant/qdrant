@@ -422,61 +422,81 @@ pub(super) unsafe fn fold_2bit_blocked_neon(
     }
 }
 
-/// [`super::score_2bit_blocked`] on NEON.
+/// [`super::score_2bit_blocked`] on NEON. With `NORM`, also `Σ q(codes)²`.
 ///
 /// # Safety
 ///
 /// The CPU must support NEON; `codes`, `query` and the factors must cover the factors' blocks.
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn score_2bit_blocked_neon(
+pub(super) unsafe fn score_2bit_blocked_neon<const NORM: bool>(
     query: &[i16],
     factors: &BlockedFactors,
     codes: &[u8],
-) -> i64 {
+) -> [i64; 2] {
     use core::arch::aarch64::*;
     unsafe {
         let codebook = vld1q_s8(CODEBOOK_TABLE.as_ptr());
         let mut acc = zero_accumulators();
+        let mut norm = zero_accumulators();
         for block in 0..factors.layout.blocks() {
             let codes = unpack_blocked_neon(codebook, codes, block);
             for (part, code) in codes.into_iter().enumerate() {
                 let position = (8 * block + part) * PART;
                 let folded = fold_part(code, load_i16_part(&factors.factors, position));
                 multiply_add(&mut acc[part % 2], load_i16_part(query, position), folded);
+                if NORM {
+                    multiply_add(&mut norm[part % 2], folded, folded);
+                }
             }
         }
-        reduce_accumulators(&acc)
+        [
+            reduce_accumulators(&acc),
+            if NORM { reduce_accumulators(&norm) } else { 0 },
+        ]
     }
 }
 
-/// [`super::score_2bit_internal_blocked`] on NEON.
+/// [`super::score_2bit_internal_blocked`] on NEON. With `NORMS`, also `Σ q(a)²` and
+/// `Σ q(b)²`.
 ///
 /// # Safety
 ///
 /// The CPU must support NEON; `a`, `b` and the factors must cover the factors' blocks.
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn score_2bit_internal_blocked_neon(
+pub(super) unsafe fn score_2bit_internal_blocked_neon<const NORMS: bool>(
     factors: &BlockedFactors,
     a: &[u8],
     b: &[u8],
-) -> i64 {
+) -> [i64; 3] {
     use core::arch::aarch64::*;
     unsafe {
         let codebook = vld1q_s8(CODEBOOK_TABLE.as_ptr());
         let mut acc = zero_accumulators();
+        let mut norm_a = zero_accumulators();
+        let mut norm_b = zero_accumulators();
         for block in 0..factors.layout.blocks() {
             let codes_a = unpack_blocked_neon(codebook, a, block);
             let codes_b = unpack_blocked_neon(codebook, b, block);
             for part in 0..8 {
                 let factor = load_i16_part(&factors.factors, (8 * block + part) * PART);
-                multiply_add(
-                    &mut acc[part % 2],
-                    fold_part(codes_a[part], factor),
-                    fold_part(codes_b[part], factor),
-                );
+                let folded_a = fold_part(codes_a[part], factor);
+                let folded_b = fold_part(codes_b[part], factor);
+                multiply_add(&mut acc[part % 2], folded_a, folded_b);
+                if NORMS {
+                    multiply_add(&mut norm_a[part % 2], folded_a, folded_a);
+                    multiply_add(&mut norm_b[part % 2], folded_b, folded_b);
+                }
             }
         }
-        reduce_accumulators(&acc)
+        if NORMS {
+            [
+                reduce_accumulators(&acc),
+                reduce_accumulators(&norm_a),
+                reduce_accumulators(&norm_b),
+            ]
+        } else {
+            [reduce_accumulators(&acc), 0, 0]
+        }
     }
 }
 
