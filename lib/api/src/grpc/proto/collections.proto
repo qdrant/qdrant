@@ -1149,8 +1149,6 @@ message LocalShardInfo {
   ReplicaState state = 3;
   // User-defined shard key
   optional ShardKey shard_key = 4;
-  // 5 was `history`, reported in telemetry only
-  reserved 5;
 }
 
 message RemoteShardInfo {
