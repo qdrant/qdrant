@@ -936,6 +936,7 @@ mod stop_shard_transfer_tests {
     use crate::common::stoppable_task_async::spawn_async_cancellable;
     use crate::shards::channel_service::ChannelService;
     use crate::shards::collection_shard_distribution::CollectionShardDistribution;
+    use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
     use crate::tests::fixtures::create_collection_config;
 
     #[tokio::test]
@@ -954,9 +955,9 @@ mod stop_shard_transfer_tests {
             },
             None,
             ChannelService::default(),
-            Arc::new(|_, _, _| {}),
+            ChangePeerFromState::new(|_, _, _| {}),
             Arc::new(|_| {}),
-            Arc::new(|_, _| {}),
+            AbortShardTransferCallback::new(|_, _| {}),
             None,
             None,
             Default::default(),

@@ -28,6 +28,7 @@ use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 
 const PEER_ID: PeerId = 1;
@@ -93,9 +94,9 @@ async fn load_creates_vector_missing_from_segment() {
         CollectionShardDistribution { shards },
         None,
         ChannelService::default(),
-        Arc::new(|_, _, _| {}),
+        ChangePeerFromState::new(|_, _, _| {}),
         Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
+        AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
         ResourceBudget::default(),
@@ -154,9 +155,9 @@ async fn load_creates_vector_missing_from_segment() {
         snapshots_dir.path(),
         Arc::new(SharedStorageConfig::default()),
         ChannelService::default(),
-        Arc::new(|_, _, _| {}),
+        ChangePeerFromState::new(|_, _, _| {}),
         Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
+        AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
         ResourceBudget::default(),

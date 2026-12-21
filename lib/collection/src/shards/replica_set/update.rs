@@ -988,7 +988,7 @@ mod tests {
     use crate::operations::types::VectorsConfig;
     use crate::operations::vector_params_builder::VectorParamsBuilder;
     use crate::optimizers_builder::OptimizersConfig;
-    use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+    use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 
     #[test]
     fn test_merge_successful_update_results_wait_timeout_dominates() {
@@ -1152,10 +1152,10 @@ mod tests {
     }
 
     fn dummy_on_replica_failure() -> ChangePeerFromState {
-        Arc::new(move |_peer_id, _shard_id, _from_state| {})
+        ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
     }
 
-    fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-        Arc::new(|_shard_transfer, _reason| {})
+    fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+        AbortShardTransferCallback::new(|_shard_transfer, _reason| {})
     }
 }

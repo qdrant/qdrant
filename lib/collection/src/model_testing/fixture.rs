@@ -34,7 +34,7 @@ use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 
 /// Shared builder plumbing for dense and multi-dense fixture params. Only override when
@@ -394,13 +394,13 @@ pub(super) async fn reopen_collection(collection_dir: &Path, snapshots_dir: &Pat
 }
 
 fn dummy_on_replica_failure() -> ChangePeerFromState {
-    Arc::new(move |_peer_id, _shard_id, _from_state| {})
+    ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
 }
 
 fn dummy_request_shard_transfer() -> RequestShardTransfer {
     Arc::new(move |_transfer| {})
 }
 
-fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-    Arc::new(|_transfer, _reason| {})
+fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+    AbortShardTransferCallback::new(|_transfer, _reason| {})
 }
