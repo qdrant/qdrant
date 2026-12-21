@@ -40,14 +40,14 @@ use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 
 const PEER_ID: PeerId = 1;
 const COLLECTION_NAME: &str = "test";
 
 fn dummy_on_replica_failure() -> ChangePeerFromState {
-    Arc::new(|_, _, _| {})
+    ChangePeerFromState::new(|_, _, _| {})
 }
 
 /// Synchronously flush every local shard's segments so subsequent `stop_gracefully` +
@@ -63,8 +63,8 @@ async fn force_flush_all_local(collection: &Collection) {
 fn dummy_request_shard_transfer() -> RequestShardTransfer {
     Arc::new(|_| {})
 }
-fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-    Arc::new(|_, _| {})
+fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+    AbortShardTransferCallback::new(|_, _| {})
 }
 
 #[tokio::test(flavor = "multi_thread")]

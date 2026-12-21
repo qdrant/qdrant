@@ -1,3 +1,4 @@
+mod callbacks;
 pub mod clock_set;
 mod execute_read_operation;
 mod locally_disabled_peers;
@@ -13,12 +14,12 @@ mod telemetry;
 mod update;
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Deref as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
+pub use callbacks::{AbortShardTransferCallback, ChangePeerFromState, ChangePeerState};
 use common::budget::ResourceBudget;
 use common::fs::sync_parent_dir_async;
 use common::save_on_disk::SaveOnDisk;
@@ -117,7 +118,7 @@ pub struct ShardReplicaSet {
     /// that was already mounted).
     shard_key: parking_lot::RwLock<Option<ShardKey>>,
     notify_peer_failure_cb: ChangePeerFromState,
-    abort_shard_transfer_cb: AbortShardTransfer,
+    abort_shard_transfer_cb: AbortShardTransferCallback,
     channel_service: ChannelService,
     collection_id: CollectionId,
     collection_config: SharedCollectionConfig,
@@ -140,10 +141,6 @@ pub struct ShardReplicaSet {
     pub(crate) cleanup_marks: Arc<AtomicU64>,
 }
 
-pub type AbortShardTransfer = Arc<dyn Fn(ShardTransfer, &str) + Send + Sync>;
-pub type ChangePeerState = Arc<dyn Fn(PeerId, ShardId) + Send + Sync>;
-pub type ChangePeerFromState = Arc<dyn Fn(PeerId, ShardId, Option<ReplicaState>) + Send + Sync>;
-
 const REPLICA_STATE_FILE: &str = "replica_state.json";
 
 impl ShardReplicaSet {
@@ -157,7 +154,7 @@ impl ShardReplicaSet {
         local: bool,
         remotes: HashSet<PeerId>,
         on_peer_failure: ChangePeerFromState,
-        abort_shard_transfer: AbortShardTransfer,
+        abort_shard_transfer: AbortShardTransferCallback,
         collection_path: &Path,
         collection_config: SharedCollectionConfig,
         effective_optimizers_config: OptimizersConfig,
@@ -260,7 +257,7 @@ impl ShardReplicaSet {
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         channel_service: ChannelService,
         on_peer_failure: ChangePeerFromState,
-        abort_shard_transfer: AbortShardTransfer,
+        abort_shard_transfer: AbortShardTransferCallback,
         this_peer_id: PeerId,
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
@@ -1352,7 +1349,8 @@ impl ShardReplicaSet {
 
     fn notify_peer_failure(&self, peer_id: PeerId, from_state: Option<ReplicaState>) {
         log::debug!("Notify peer failure: {peer_id}");
-        self.notify_peer_failure_cb.deref()(peer_id, self.shard_id, from_state)
+        self.notify_peer_failure_cb
+            .call(peer_id, self.shard_id, from_state)
     }
 
     fn abort_shard_transfer(&self, transfer: ShardTransfer, reason: &str) {
@@ -1364,7 +1362,7 @@ impl ShardReplicaSet {
             transfer.to,
         );
 
-        self.abort_shard_transfer_cb.deref()(transfer, reason)
+        self.abort_shard_transfer_cb.call(transfer, reason)
     }
 
     /// Get shard recovery point for WAL.

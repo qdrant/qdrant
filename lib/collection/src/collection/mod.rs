@@ -87,7 +87,7 @@ pub struct Collection {
     transfer_tasks: Mutex<TransferTasksPool>,
     request_shard_transfer_cb: RequestShardTransfer,
     notify_peer_failure_cb: ChangePeerFromState,
-    abort_shard_transfer_cb: replica_set::AbortShardTransfer,
+    abort_shard_transfer_cb: replica_set::AbortShardTransferCallback,
     init_time: Duration,
     // One-way boolean flag that is set to true when the collection is fully initialized
     // i.e. all shards are activated for the first time.
@@ -127,7 +127,7 @@ impl Collection {
         channel_service: ChannelService,
         on_replica_failure: ChangePeerFromState,
         request_shard_transfer: RequestShardTransfer,
-        abort_shard_transfer: replica_set::AbortShardTransfer,
+        abort_shard_transfer: replica_set::AbortShardTransferCallback,
         search_runtime: Option<AdaptiveSearchHandle>,
         update_runtime: Option<Handle>,
         optimizer_resource_budget: ResourceBudget,
@@ -230,7 +230,7 @@ impl Collection {
         channel_service: ChannelService,
         on_replica_failure: replica_set::ChangePeerFromState,
         request_shard_transfer: RequestShardTransfer,
-        abort_shard_transfer: replica_set::AbortShardTransfer,
+        abort_shard_transfer: replica_set::AbortShardTransferCallback,
         search_runtime: Option<AdaptiveSearchHandle>,
         update_runtime: Option<Handle>,
         optimizer_resource_budget: ResourceBudget,
@@ -928,7 +928,7 @@ impl Collection {
             if this_peer_state == Some(Initializing) {
                 // It is possible, that collection creation didn't report
                 // Try to activate shard, as the collection clearly exists
-                on_finish_init(this_peer_id, shard_id);
+                on_finish_init.call(this_peer_id, shard_id);
                 continue;
             }
 
@@ -939,12 +939,12 @@ impl Collection {
 
                 if this_peer_state == Some(Active) && !is_last_active {
                     // Convert active node from active to listener
-                    on_convert_to_listener(this_peer_id, shard_id);
+                    on_convert_to_listener.call(this_peer_id, shard_id);
                     continue;
                 }
             } else if this_peer_state == Some(Listener) {
                 // Convert listener node to active
-                on_convert_from_listener(this_peer_id, shard_id);
+                on_convert_from_listener.call(this_peer_id, shard_id);
                 continue;
             }
 

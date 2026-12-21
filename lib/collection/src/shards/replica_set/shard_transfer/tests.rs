@@ -35,7 +35,7 @@ use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_trait::WaitUntil;
 use crate::wal_delta::LockedWal;
@@ -627,9 +627,9 @@ async fn new_shard_replica_set(collection_dir: &TempDir) -> ShardReplicaSet {
 }
 
 fn dummy_on_replica_failure() -> ChangePeerFromState {
-    Arc::new(move |_peer_id, _shard_id, _from_state| {})
+    ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
 }
 
-fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-    Arc::new(|_shard_transfer, _reason| {})
+fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+    AbortShardTransferCallback::new(|_shard_transfer, _reason| {})
 }

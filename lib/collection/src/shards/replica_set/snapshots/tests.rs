@@ -35,7 +35,7 @@ use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard::ShardId;
 use crate::shards::shard_trait::WaitUntil;
 use crate::tests::fixtures::create_collection_config;
@@ -70,9 +70,9 @@ async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] 
         distribution,
         None,
         ChannelService::default(),
-        Arc::new(|_, _, _| {}),
+        ChangePeerFromState::new(|_, _, _| {}),
         Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
+        AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
         ResourceBudget::default(),
@@ -175,9 +175,9 @@ async fn test_create_snapshot_triggers_optimizers_after_unproxying() {
         distribution,
         None,
         ChannelService::default(),
-        Arc::new(|_, _, _| {}),
+        ChangePeerFromState::new(|_, _, _| {}),
         Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
+        AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
         ResourceBudget::default(),
@@ -249,9 +249,9 @@ async fn test_snapshot_triggers_optimizers_through_replaced_sender() {
         distribution,
         None,
         ChannelService::default(),
-        Arc::new(|_, _, _| {}),
+        ChangePeerFromState::new(|_, _, _| {}),
         Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
+        AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
         ResourceBudget::default(),
@@ -1147,9 +1147,9 @@ async fn new_shard_replica_set_with_optimizers(
 }
 
 fn dummy_on_replica_failure() -> ChangePeerFromState {
-    Arc::new(move |_peer_id, _shard_id, _from_state| {})
+    ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
 }
 
-fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-    Arc::new(|_shard_transfer, _reason| {})
+fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+    AbortShardTransferCallback::new(|_shard_transfer, _reason| {})
 }
