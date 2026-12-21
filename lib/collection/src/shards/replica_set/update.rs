@@ -371,10 +371,10 @@ impl ShardReplicaSet {
         let this_peer_id = self.this_peer_id();
 
         // Local is defined and can receive updates
-        let local_is_updatable = local.is_some() && {
-            let (is_updatable, is_skipped_as_disabled) = self.peer_update_selection(this_peer_id);
-            skips_disabled_peer |= is_skipped_as_disabled;
-            is_updatable
+        let (local_is_updatable, local_is_skipped_as_disabled) = if local.is_some() {
+            self.peer_update_selection(this_peer_id)
+        } else {
+            (false, false)
         };
 
         // A resource quota describes this node, not the operation, so it only
@@ -384,6 +384,10 @@ impl ShardReplicaSet {
             .then(|| shard::quota::global().check_update().err())
             .flatten();
         let local_is_updatable = local_is_updatable && local_quota_failure.is_none();
+
+        // A locally disabled local replica that is over quota would miss this update anyway
+        skips_disabled_peer |= local_is_skipped_as_disabled
+            && !(operation.consumes_quota() && shard::quota::global().check_update().is_err());
 
         if updatable_remote_shards.is_empty() && !local_is_updatable {
             // With nowhere else for the write to land, the quota is the answer
