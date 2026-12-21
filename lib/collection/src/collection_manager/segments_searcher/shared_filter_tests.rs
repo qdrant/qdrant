@@ -460,7 +460,7 @@ async fn test_batch_with_shared_filter_equals_single_searches() {
             Arc::new(CoreSearchRequestBatch { searches }),
             &handle,
             false,
-            crate::config::RescoringStrategy::new_collection_default().effective(),
+            crate::config::RescoringStrategy::new_collection_default(),
             QueryContext::new(
                 DEFAULT_INDEXING_THRESHOLD_KB,
                 Handoff::Measured(AmbientContext::new()),

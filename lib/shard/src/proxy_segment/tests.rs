@@ -12,7 +12,9 @@ use segment::data_types::index::{TextIndexParams, TokenizerType};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::query_context::QueryContext;
 use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_vector};
+use segment::data_types::vectors::{
+    DEFAULT_VECTOR_NAME, QueryVector, VectorStructInternal, only_default_vector,
+};
 use segment::entry::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry, SegmentEntry as _, SnapshotEntry as _,
     StorageSegmentEntry as _,
@@ -1526,6 +1528,100 @@ fn test_retrieve_at_skips_pending_deletes() {
     by_id.sort();
     assert!(!by_offset.contains(&2.into()));
     assert_eq!(by_offset, by_id);
+}
+
+/// Rescoring located points through a proxy gives the wrapped segment's scores, without the
+/// points the proxy has marked for deletion, and with nothing of a vector it queued for deletion.
+#[test]
+fn test_rescore_at_skips_pending_deletes_and_stale_vectors() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let original_segment = LockedSegment::new(two_vector_segment(dir.path()));
+
+    let query_context = QueryContext::default();
+    let segment_query_context = query_context.get_segment_query_context();
+    let query = QueryVector::from(vec![1.0, 0.5, 0.25, 0.1]);
+    let top = 20;
+    let found = original_segment
+        .get()
+        .read()
+        .search_batch(
+            VECTOR1_NAME,
+            &[&query],
+            &WithPayload::from(false),
+            &false.into(),
+            None,
+            top,
+            None,
+            &segment_query_context,
+        )
+        .unwrap()
+        .remove(0);
+    let points: Vec<_> = found
+        .iter()
+        .map(|point| PointAtOffset {
+            id: point.id,
+            offset: point.location.expect("search results are located").offset,
+            version: point.version,
+        })
+        .collect();
+    let rescore = |segment: &dyn ReadSegmentEntry, vector_name, with_vector: &WithVector| {
+        segment
+            .rescore_at(
+                vector_name,
+                &query,
+                &points,
+                top,
+                &WithPayload::from(true),
+                with_vector,
+                &segment_query_context,
+            )
+            .unwrap()
+    };
+    let ids = |points: &[ScoredPoint]| points.iter().map(|point| point.id).collect::<Vec<_>>();
+    let all_vectors = WithVector::Bool(true);
+
+    // Nothing pending: the wrapped segment's scores, which are the search's
+    let mut proxy_segment = wrap_proxy(original_segment.clone());
+    let wrapped = rescore(&*original_segment.get().read(), VECTOR1_NAME, &all_vectors);
+    let proxied = rescore(&proxy_segment, VECTOR1_NAME, &all_vectors);
+    assert_eq!(wrapped.len(), top);
+    assert_eq!(proxied, wrapped);
+    assert_eq!(ids(&proxied), ids(&found));
+    for (rescored, found) in proxied.iter().zip(&found) {
+        assert_eq!(rescored.score, found.score);
+        assert!(rescored.payload.is_some());
+    }
+
+    // A point deleted through the proxy is left out, the others keep their scores
+    let deleted = found[3].id;
+    proxy_segment.delete_point(1000, deleted).unwrap();
+    let proxied = rescore(&proxy_segment, VECTOR1_NAME, &all_vectors);
+    let expected: Vec<_> = wrapped
+        .iter()
+        .filter(|point| point.id != deleted)
+        .cloned()
+        .collect();
+    assert_eq!(proxied, expected);
+    // The wrapped segment itself still holds it: the proxy only queued the deletion
+    let wrapped = rescore(&*original_segment.get().read(), VECTOR1_NAME, &all_vectors);
+    assert!(ids(&wrapped).contains(&deleted));
+
+    // A vector queued for deletion: its points are gone, and it is not read along another one
+    proxy_segment
+        .delete_vector_name(1001, VECTOR2_NAME)
+        .unwrap();
+    assert!(rescore(&proxy_segment, VECTOR2_NAME, &all_vectors).is_empty());
+    let proxied = rescore(&proxy_segment, VECTOR1_NAME, &all_vectors);
+    assert_eq!(proxied.len(), expected.len());
+    for point in &proxied {
+        let vectors = point.vector.as_ref().expect("vectors are read");
+        let VectorStructInternal::Named(vectors) = vectors else {
+            panic!("two named vectors: {vectors:?}");
+        };
+        assert!(vectors.contains_key(VECTOR1_NAME));
+        assert!(!vectors.contains_key(VECTOR2_NAME));
+    }
 }
 
 /// Two named vectors with plain indexes, and an indexed `tenth` in `0..10`.
