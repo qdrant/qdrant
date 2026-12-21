@@ -493,7 +493,9 @@ impl SegmentsSearcher {
 
     /// Rescores the selected candidates of each request in the segments that found them.
     ///
-    /// Returns the rescored points of each request and segment, best first.
+    /// Returns the rescored points of each request and segment, best first, in the order of the
+    /// segments: the final queue keeps the first of equally scored points, so the merge must not
+    /// depend on which rescoring finishes first.
     async fn rescore_candidates(
         context: &SearchContext<'_>,
         selected: Vec<Vec<ScoredPoint>>,
@@ -552,14 +554,19 @@ impl SegmentsSearcher {
                 });
                 // Same as for searches: skip the rescoring if the request is dropped
                 AbortOnDropHandle::new(handle)
+                    .map(move |result| result.map(|rescored| (segment_id, rescored)))
             })
             .collect();
 
-        let mut rescored = Vec::new();
-        while let Some(result) = rescorings.try_next().await? {
-            rescored.extend(result?);
+        let mut rescored_per_segment: Vec<_> = context.segments.iter().map(|_| None).collect();
+        while let Some((segment_id, result)) = rescorings.try_next().await? {
+            rescored_per_segment[segment_id] = Some(result?);
         }
-        Ok(rescored)
+        Ok(rescored_per_segment
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect())
     }
 }
 

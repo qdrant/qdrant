@@ -465,3 +465,40 @@ async fn by_shard_with_mixed_quantization_rescores_by_segment() {
         );
     }
 }
+
+/// Points of equal score come back the same way every time: the rescored candidates of the
+/// segments are merged in the order of the segments, not in the order their rescoring
+/// finishes. Here every point has the same vector, so every score is equal, and the
+/// candidates come from several segments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_shard_orders_equal_scores_the_same_way_every_time() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segments = 8;
+    let holder = {
+        let _scope = ambient::test_guard();
+        let mut holder = SegmentHolder::default();
+        for i in 0..segments {
+            let same = || vec![0.5; DIM];
+            holder.add_new(segment_of(dir.path(), i * SEGMENT_POINTS, true, same));
+        }
+        LockedSegmentHolder::new(holder)
+    };
+    let points = (segments * SEGMENT_POINTS) as usize;
+
+    // `hnsw_ef` makes a search of these segments, which have no graph, sampled: each segment
+    // returns its share of the candidates, so the shard's cut holds candidates of several
+    // segments
+    let limit = 10;
+    let sampled = SearchParams {
+        hnsw_ef: Some(1),
+        ..rescoring(Some(8.0))
+    };
+    let searches = || vec![request(0, limit, sampled.clone())];
+
+    let (first, _) = search(&holder, points, searches(), RescoringStrategy::ByShard).await;
+    assert_eq!(first[0].len(), limit);
+    for _ in 0..50 {
+        let (result, _) = search(&holder, points, searches(), RescoringStrategy::ByShard).await;
+        assert_eq!(ids(&result[0]), ids(&first[0]));
+    }
+}
