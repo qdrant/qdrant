@@ -1391,12 +1391,12 @@ impl ShardReplicaSet {
 
     /// Make sure that locally disabled peers do not contradict the consensus
     fn update_locally_disabled(&self, peer_id_to_remove: PeerId) {
+        // Take the state lock before the registry lock, same order as the other users of both
+        let state = self.replica_state.read();
         let mut locally_disabled_peers = self.locally_disabled_peers.write();
 
         // Check that we are not trying to disable the last active peer
-        if locally_disabled_peers
-            .is_all_disabled(self.replica_state.read().active_or_resharding_peers())
-        {
+        if locally_disabled_peers.is_all_disabled(state.active_or_resharding_peers()) {
             log::warn!("Resolving consensus/local state inconsistency");
             locally_disabled_peers.clear();
         } else {
