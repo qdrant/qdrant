@@ -240,9 +240,9 @@ impl PointInsertOperationsInternal {
         }
     }
 
-    pub fn retain_point_ids<F>(&mut self, filter: F)
+    pub fn retain_point_ids<F>(&mut self, mut filter: F)
     where
-        F: Fn(&PointIdType) -> bool,
+        F: FnMut(&PointIdType) -> bool,
     {
         match self {
             Self::PointsBatch(batch) => {
