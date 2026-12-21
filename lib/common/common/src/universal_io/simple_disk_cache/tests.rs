@@ -562,7 +562,15 @@ mod tests_mod {
         let unchanged_len = BLOCK_SIZE + 100;
         let mut new_data = scn.data[..unchanged_len].to_vec();
         new_data.resize(BLOCK_SIZE * 4 + 50, 0xA5);
-        fs::write(&scn.remote_path, &new_data).unwrap();
+        // Overwrite in place: the remote may be mapped, and Windows refuses to truncate a mapped
+        // file. The new contents are longer, so nothing past them is left over.
+        assert!(new_data.len() >= scn.data.len());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&scn.remote_path)
+            .unwrap()
+            .write_all(&new_data)
+            .unwrap();
 
         let staged = cache
             .live_preload_tail(unchanged_len as u64, scn.snapshot_file_info::<R>())
