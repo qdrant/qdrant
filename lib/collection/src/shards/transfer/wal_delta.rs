@@ -304,3 +304,6 @@ async fn resolve_wal_delta(
         orphan_point_ids,
     })
 }
+
+#[cfg(test)]
+mod tests;
