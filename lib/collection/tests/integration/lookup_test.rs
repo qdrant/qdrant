@@ -148,11 +148,12 @@ async fn happy_lookup_ids() {
         .map(VectorStructInternal::from);
 
     for (id_value, vector) in values.into_iter().zip(expected_vectors) {
+        let point_id = PointIdType::try_from(id_value.clone()).unwrap();
         let record = result
-            .get(&id_value)
+            .get(&point_id)
             .unwrap_or_else(|| panic!("Expected to find record for id {id_value}"));
 
-        assert_eq!(record.id, PointIdType::try_from(id_value.clone()).unwrap());
+        assert_eq!(record.id, point_id);
         assert_eq!(
             record.payload,
             Some(payload_json! { "foo": format!("bar {}", id_value) })

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use futures::Future;
 use itertools::Itertools;
+use segment::types::PointIdType;
 
 use super::group_by::{GroupRequest, group_by};
 use crate::collection::Collection;
@@ -134,9 +135,10 @@ where
 
             // Put the lookups in their respective groups
             groups.iter_mut().for_each(|group| {
-                group.lookup = lookups
-                    .remove(&PseudoId::from(group.id.clone()))
-                    .map(api::rest::Record::from);
+                let lookup = PointIdType::try_from(PseudoId::from(group.id.clone()))
+                    .ok()
+                    .and_then(|point_id| lookups.remove(&point_id));
+                group.lookup = lookup.map(api::rest::Record::from);
             });
         }
 

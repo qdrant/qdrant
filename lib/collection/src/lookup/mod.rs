@@ -38,7 +38,7 @@ pub async fn lookup_ids<F, Fut>(
     routing_token: Option<RoutingToken>,
     shard_selection: &ShardSelectorInternal,
     timeout: Option<Duration>,
-) -> CollectionResult<HashMap<PseudoId, RecordInternal>>
+) -> CollectionResult<HashMap<PointIdType, RecordInternal>>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Option<Arc<Collection>>>,
@@ -74,7 +74,7 @@ where
         )
         .await?
         .into_iter()
-        .map(|point| (PseudoId::from(point.id), point))
+        .map(|point| (point.id, point))
         .collect();
 
     Ok(result)

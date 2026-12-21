@@ -449,8 +449,11 @@ mod group_by_builder {
         BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal, PointOperations,
     };
     use common::ambient::AmbientContext;
+    use segment::data_types::groups::GroupId;
     use segment::json_path::JsonPath;
     use segment::payload_json;
+    use segment::types::PointIdType;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -578,6 +581,132 @@ mod group_by_builder {
         for group in result {
             assert_eq!(group.hits.len(), request.group_size);
             assert!(group.lookup.is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_by_with_lookup_accepts_noncanonical_uuid_group_keys() {
+        let uuid_a = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let uuid_b = Uuid::parse_str("6fa459ea-ee8a-3ca4-894e-db77e160355e").unwrap();
+        let uuid_c = Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let uuid_d = Uuid::parse_str("16fd2706-8baf-433b-82eb-8c7fada847da").unwrap();
+        let uuid_e = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+
+        let cases = vec![
+            (uuid_a, uuid_a.to_string().to_uppercase(), "Doc A"),
+            (uuid_b, format!("urn:uuid:{uuid_b}"), "Doc B"),
+            (uuid_c, uuid_c.simple().to_string(), "Doc C"),
+            (uuid_d, format!("{{{uuid_d}}}"), "Doc D"),
+            (uuid_e, uuid_e.to_string(), "Doc E"),
+        ];
+
+        let source_request = SourceRequest::Search(SearchRequestInternal {
+            vector: vec![1.0, 0.0, 0.0, 0.0].into(),
+            filter: None,
+            params: None,
+            limit: cases.len(),
+            offset: None,
+            with_payload: None,
+            with_vector: None,
+            score_threshold: None,
+        });
+        let mut request =
+            GroupRequest::with_limit_from_request(source_request, JsonPath::new("docId"), 1);
+        request.with_lookup = Some(WithLookup {
+            collection_name: "test".to_string(),
+            with_payload: Some(true.into()),
+            with_vectors: Some(false.into()),
+        });
+
+        let collection_dir = tempfile::Builder::new().prefix("chunks").tempdir().unwrap();
+        let collection = simple_collection_fixture(collection_dir.path(), 1).await;
+        let ctx = AmbientContext::new();
+
+        let chunk_batch = BatchPersisted {
+            ids: (0..cases.len() as u64).map_into().collect_vec(),
+            vectors: BatchVectorStructPersisted::Single(
+                cases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| vec![1.0 - i as f32 * 0.1, 0.0, 0.0, 0.0])
+                    .collect_vec(),
+            ),
+            payloads: Some(
+                cases
+                    .iter()
+                    .map(|(_, key, _)| Some(payload_json! { "docId": key }))
+                    .collect_vec(),
+            ),
+        };
+
+        let insert_points = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPoints(PointInsertOperationsInternal::from(chunk_batch)),
+        );
+        let insert_result = collection
+            .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+            .measured(AmbientContext::clone(&ctx))
+            .await
+            .expect("insert failed");
+        assert_eq!(insert_result.status, UpdateStatus::Completed);
+
+        let lookup_dir = tempfile::Builder::new().prefix("lookup").tempdir().unwrap();
+        let lookup_collection = simple_collection_fixture(lookup_dir.path(), 1).await;
+
+        let doc_batch = BatchPersisted {
+            ids: cases
+                .iter()
+                .map(|(uuid, _, _)| PointIdType::Uuid(*uuid))
+                .collect_vec(),
+            vectors: BatchVectorStructPersisted::Single(
+                cases.iter().map(|_| vec![0.0, 0.0, 0.0, 0.0]).collect_vec(),
+            ),
+            payloads: Some(
+                cases
+                    .iter()
+                    .map(|(_, _, title)| Some(payload_json! { "title": title }))
+                    .collect_vec(),
+            ),
+        };
+
+        let insert_points = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPoints(PointInsertOperationsInternal::from(doc_batch)),
+        );
+        let insert_result = lookup_collection
+            .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+            .measured(AmbientContext::clone(&ctx))
+            .await
+            .expect("insert failed");
+        assert_eq!(insert_result.status, UpdateStatus::Completed);
+
+        let lookup_collection = Arc::new(lookup_collection);
+        let collection_by_name = |_: String| async { Some(lookup_collection.clone()) };
+
+        let result = GroupBy::new(request, &collection, collection_by_name)
+            .execute()
+            .measured(ctx)
+            .await
+            .expect("group by failed");
+
+        assert_eq!(result.len(), cases.len());
+
+        for (uuid, key, title) in cases {
+            let group = result
+                .iter()
+                .find(|group| group.id == GroupId::String(key.clone()))
+                .unwrap_or_else(|| panic!("group {key} missing"));
+            assert_eq!(group.hits.len(), 1);
+
+            let lookup = group
+                .lookup
+                .as_ref()
+                .unwrap_or_else(|| panic!("lookup missing for group {key}"));
+            assert_eq!(lookup.id, PointIdType::Uuid(uuid));
+
+            let payload = lookup.payload.as_ref().expect("lookup payload missing");
+            assert_eq!(
+                payload.0.get("title").and_then(|value| value.as_str()),
+                Some(title)
+            );
         }
     }
 
