@@ -32,7 +32,6 @@ package = false
 markers = [
     "longrunning: marks tests as long-running (deselect with '-m \"not longrunning\"')",
     "xdist_group: group tests to run on the same worker (for pytest-xdist)",
-    "allow_consensus_stall: the test slows consensus on purpose without a staging delay variable",
 ]
 # Surface hangs at 32 min with a traceback instead of the 60 min job kill.
 timeout = 1920

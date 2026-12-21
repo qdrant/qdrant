@@ -15,8 +15,7 @@ def pytest_runtest_makereport(item, call):
             item.stash[_TEST_FAILED] = True
         return
 
-    allow_consensus_stall = item.get_closest_marker("allow_consensus_stall") is not None
-    signals = take_stall_signals(allow_consensus_stall)
+    signals = take_stall_signals()
     if not signals:
         return
 
