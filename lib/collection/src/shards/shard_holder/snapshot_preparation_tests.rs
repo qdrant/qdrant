@@ -14,7 +14,7 @@ use shard::snapshots::snapshot_manifest::RecoveryType;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::collection::Collection;
+use crate::collection::{Collection, RequestShardTransfer};
 use crate::operations::types::CollectionError;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
@@ -76,7 +76,7 @@ async fn snapshot_preparation_releases_shard_holder(
         None,
         ChannelService::default(),
         ChangePeerFromState::new(|_, _, _| {}),
-        Arc::new(|_| {}),
+        RequestShardTransfer::new(|_| {}),
         AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,

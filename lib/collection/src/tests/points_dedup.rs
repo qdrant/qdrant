@@ -303,7 +303,7 @@ pub fn dummy_on_replica_failure() -> ChangePeerFromState {
 }
 
 pub fn dummy_request_shard_transfer() -> RequestShardTransfer {
-    Arc::new(move |_transfer| {})
+    RequestShardTransfer::new(|_transfer| {})
 }
 
 pub fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {

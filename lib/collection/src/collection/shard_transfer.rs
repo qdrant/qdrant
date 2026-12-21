@@ -933,6 +933,7 @@ mod stop_shard_transfer_tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::collection::RequestShardTransfer;
     use crate::common::stoppable_task_async::spawn_async_cancellable;
     use crate::shards::channel_service::ChannelService;
     use crate::shards::collection_shard_distribution::CollectionShardDistribution;
@@ -956,7 +957,7 @@ mod stop_shard_transfer_tests {
             None,
             ChannelService::default(),
             ChangePeerFromState::new(|_, _, _| {}),
-            Arc::new(|_| {}),
+            RequestShardTransfer::new(|_| {}),
             AbortShardTransferCallback::new(|_, _| {}),
             None,
             None,

@@ -1,3 +1,4 @@
+mod callbacks;
 mod clean;
 mod collection_ops;
 pub mod distance_matrix;
@@ -16,10 +17,11 @@ mod snapshots;
 mod state_management;
 mod telemetry;
 mod transfer_source;
+
+pub use callbacks::{OnTransferFailure, OnTransferSuccess, RequestShardTransfer};
 pub mod vector_name_schema;
 
 use std::collections::HashMap;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -107,11 +109,6 @@ pub struct Collection {
     // arrive while one is running are coalesced into a single re-run.
     recreate_optimizers_state: Arc<RecreateOptimizersState>,
 }
-
-pub type RequestShardTransfer = Arc<dyn Fn(ShardTransfer) + Send + Sync>;
-
-pub type OnTransferFailure = Arc<dyn Fn(ShardTransfer, CollectionId, &str) + Send + Sync>;
-pub type OnTransferSuccess = Arc<dyn Fn(ShardTransfer, CollectionId) + Send + Sync>;
 
 impl Collection {
     #[allow(clippy::too_many_arguments)]
@@ -883,7 +880,7 @@ impl Collection {
                         "Transfer {:?} does not exist, but not reported as cancelled. Reporting now.",
                         transfer.key(),
                     );
-                    on_transfer_failure(
+                    on_transfer_failure.call(
                         transfer,
                         self.name().to_string(),
                         "transfer task does not exist",
@@ -895,14 +892,14 @@ impl Collection {
                         "Transfer {:?} is finished successfully, but not reported. Reporting now.",
                         transfer.key(),
                     );
-                    on_transfer_success(transfer, self.name().to_string());
+                    on_transfer_success.call(transfer, self.name().to_string());
                 }
                 Some(TaskResult::Failed) => {
                     log::debug!(
                         "Transfer {:?} is failed, but not reported as failed. Reporting now.",
                         transfer.key(),
                     );
-                    on_transfer_failure(transfer, self.name().to_string(), "transfer failed");
+                    on_transfer_failure.call(transfer, self.name().to_string(), "transfer failed");
                 }
             }
         }
@@ -1157,7 +1154,7 @@ impl Collection {
     }
 
     pub fn request_shard_transfer(&self, shard_transfer: ShardTransfer) {
-        self.request_shard_transfer_cb.deref()(shard_transfer)
+        self.request_shard_transfer_cb.call(shard_transfer)
     }
 
     pub fn snapshots_path(&self) -> &Path {

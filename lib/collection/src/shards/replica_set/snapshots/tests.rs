@@ -18,8 +18,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
-use crate::collection::Collection;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
+use crate::collection::{Collection, RequestShardTransfer};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::config::{
     CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
@@ -71,7 +71,7 @@ async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] 
         None,
         ChannelService::default(),
         ChangePeerFromState::new(|_, _, _| {}),
-        Arc::new(|_| {}),
+        RequestShardTransfer::new(|_| {}),
         AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,

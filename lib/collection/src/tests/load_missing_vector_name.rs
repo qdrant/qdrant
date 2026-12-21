@@ -13,7 +13,7 @@ use common::budget::ResourceBudget;
 use segment::types::{Distance, WithPayloadInterface, WithVector};
 use tempfile::Builder;
 
-use crate::collection::Collection;
+use crate::collection::{Collection, RequestShardTransfer};
 use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::point_ops::{
@@ -95,7 +95,7 @@ async fn load_creates_vector_missing_from_segment() {
         None,
         ChannelService::default(),
         ChangePeerFromState::new(|_, _, _| {}),
-        Arc::new(|_| {}),
+        RequestShardTransfer::new(|_| {}),
         AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
@@ -156,7 +156,7 @@ async fn load_creates_vector_missing_from_segment() {
         Arc::new(SharedStorageConfig::default()),
         ChannelService::default(),
         ChangePeerFromState::new(|_, _, _| {}),
-        Arc::new(|_| {}),
+        RequestShardTransfer::new(|_| {}),
         AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
