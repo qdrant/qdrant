@@ -13,7 +13,7 @@ use super::file::{DiskCache, State};
 use super::fs::{DiskCacheFs, PreparedMirror};
 use super::local_state::LocalState;
 use super::pipeline::{REMOTE_READ_ALIGNMENT, Source, pick_source, read_local};
-use super::{DiskCacheRemote, missing_fetch};
+use super::{BlockSize, DiskCacheRemote};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::traits::read_from_via_read_bytes;
@@ -43,6 +43,7 @@ where
             kept,
             reused,
         } = self.prepare_mirror(&path, &extra, options)?;
+        let block_size = BlockSize::from(extra.block_size);
 
         let remote_extra = extra.remote_extra.clone().with_prevent_caching(true);
 
@@ -52,7 +53,7 @@ where
                     self.open_remote(&path, remote_extra.clone())?,
                     match reused {
                         Some(local) => local,
-                        None => LocalState::new(&local_path, len, options)?,
+                        None => LocalState::new(&local_path, len, options, block_size)?,
                     },
                 ),
                 None => State::Uninit,
@@ -82,7 +83,7 @@ where
                         None => local,
                     }
                 } else if extra.known_len == Some(0) {
-                    LocalState::new(&local_path, 0, options)?
+                    LocalState::new(&local_path, 0, options, block_size)?
                 } else {
                     // The mirror is created at the length of the file as read, which differs
                     // from `known_len` when the file was replaced since it was observed.
@@ -92,7 +93,8 @@ where
                             0,
                             move |len| {
                                 let file = TempPath::try_from_path(mirror_path)?;
-                                Ok(MirrorWriter(LocalState::new(&file, len, options)?, file))
+                                let local = LocalState::new(&file, len, options, block_size)?;
+                                Ok(MirrorWriter(local, file))
                             },
                             |mirror, offset, bytes| mirror.0.write_at(offset, bytes),
                         )
@@ -111,7 +113,8 @@ where
                     None => remote.len::<u8>()?,
                 };
                 let byte_range = read_range.into_byte_range::<u8>();
-                let fetched = match missing_fetch(reused.as_ref(), byte_range, file_len) {
+                let fetched = match block_size.missing_fetch(reused.as_ref(), byte_range, file_len)
+                {
                     Some((block_range, fetch_range)) => {
                         let content = remote
                             .read_bytes_async(fetch_range, Sequential, REMOTE_READ_ALIGNMENT)
@@ -123,7 +126,7 @@ where
                 // Created only once the fetch succeeded, so a failed open leaves no mirror.
                 let local = match reused {
                     Some(local) => local,
-                    None => LocalState::new(&local_path, file_len, options)?,
+                    None => LocalState::new(&local_path, file_len, options, block_size)?,
                 };
                 if let Some((block_range, content)) = fetched {
                     unsafe { local.write_mmap_bytes(&content, block_range) };
@@ -141,6 +144,7 @@ where
             state,
             extra.known_etag,
             kept,
+            block_size,
         ))
     }
 

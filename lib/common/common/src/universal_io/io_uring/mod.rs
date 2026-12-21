@@ -21,7 +21,7 @@ use self::error::*;
 use self::pipeline::IoUringPipeline;
 use self::pool::*;
 use self::runtime::*;
-use super::traits::{OpenExtra, UniversalReadFs, UniversalWriteFs};
+use super::traits::{CacheBlockSize, OpenExtra, UniversalReadFs, UniversalWriteFs};
 use super::*;
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::AccessPattern;
@@ -167,6 +167,10 @@ impl OpenExtra for IoUringOpenExtra {
     }
 
     fn with_known_etag(self, _known_etag: Option<String>) -> Self {
+        self
+    }
+
+    fn with_cache_block_size(self, _block_size: CacheBlockSize) -> Self {
         self
     }
 }

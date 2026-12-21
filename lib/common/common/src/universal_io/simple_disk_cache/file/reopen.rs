@@ -15,10 +15,8 @@ use futures::FutureExt;
 use super::{DiskCache, ScheduledReopen, SharedFetch, State};
 use crate::generic_consts::Sequential;
 use crate::universal_io::cached_fs::FileInfo;
+use crate::universal_io::simple_disk_cache::DiskCacheRemote;
 use crate::universal_io::simple_disk_cache::pipeline::REMOTE_READ_ALIGNMENT;
-use crate::universal_io::simple_disk_cache::{
-    BLOCK_SIZE, DiskCacheRemote, block_aligned_fetch, to_block_range,
-};
 use crate::universal_io::{Populate, UioResult, UniversalIoError, UniversalRead};
 
 impl<R> DiskCache<R>
@@ -123,7 +121,7 @@ where
                 local.resize(&self.local_path, total_len)?;
 
                 if !fetched.is_empty() {
-                    let blocks_range = to_block_range(from..total_len);
+                    let blocks_range = local.block_size.to_block_range(from..total_len);
                     // SAFETY: `fetched` covers `blocks_range` exactly
                     // (clamped to EOF)
                     unsafe { local.write_mmap_bytes(&fetched, blocks_range) }
@@ -282,8 +280,10 @@ where
         from: u64,
         remote_len: u64,
     ) -> UioResult<SharedFetch> {
-        let (blocks_range, byte_range) =
-            block_aligned_fetch(from..remote_len, remote_len).expect("the byte range is non-empty");
+        let (blocks_range, byte_range) = self
+            .block_size
+            .block_aligned_fetch(from..remote_len, remote_len)
+            .expect("the byte range is non-empty");
 
         let new_remote = self.open_remote()?;
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -319,7 +319,8 @@ where
         scheduled_reopen: &mut Option<ScheduledReopen<R>>,
         local_len: u64,
     ) -> UioResult<SharedFetch> {
-        let from = (local_len / BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
+        let block_size = self.block_size.bytes();
+        let from = (local_len / block_size) * block_size;
 
         let new_remote = self.open_remote()?;
         let (tx, rx) = futures::channel::oneshot::channel();

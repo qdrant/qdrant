@@ -8,7 +8,8 @@ use common::generic_consts::{Random, Sequential};
 use common::mmap::{Advice, AdviceSetting};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    OpenOptions, Populate, ReadBytesItem, ReadRange, UioResult, UniversalRead, UniversalReadAsync,
+    CacheBlockSize, OpenExtra, OpenOptions, Populate, ReadBytesItem, ReadRange, UioResult,
+    UniversalRead, UniversalReadAsync,
 };
 use itertools::Itertools;
 
@@ -89,6 +90,16 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             },
             advice: AdviceSetting::Advice(Advice::Random),
         }
+    }
+
+    /// Extras to open the links file with: inline records are read at random,
+    /// a few KiB each, so a block cache fetches them in small blocks.
+    pub fn open_extra<E: OpenExtra>(format: GraphLinksFormat) -> E {
+        let block_size = match format {
+            GraphLinksFormat::CompressedWithVectors => CacheBlockSize::Small,
+            GraphLinksFormat::Plain | GraphLinksFormat::Compressed => CacheBlockSize::Default,
+        };
+        E::default().with_cache_block_size(block_size)
     }
 
     /// Header + level_offsets, rounded up.

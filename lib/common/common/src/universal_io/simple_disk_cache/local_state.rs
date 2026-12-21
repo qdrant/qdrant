@@ -12,7 +12,7 @@ use roaring::RoaringBitmap;
 use super::placeholder::PlaceholderRegistry;
 use crate::ambient::hw::HwMetric;
 use crate::generic_consts::AccessPattern;
-use crate::universal_io::simple_disk_cache::BLOCK_SIZE;
+use crate::universal_io::simple_disk_cache::BlockSize;
 use crate::universal_io::{
     MmapFile, MmapFs, OpenOptions, Populate, UioResult, UniversalIoError, UniversalRead,
     UniversalReadFs, UniversalWrite, mmap as mmap_file,
@@ -30,6 +30,8 @@ pub(crate) struct LocalState {
     pub fully_populated: AtomicBool,
     /// In-flight fetches across pipelines for this local mirror.
     pub placeholders: Arc<PlaceholderRegistry>,
+    /// Size of the blocks `fetched` counts.
+    pub(super) block_size: BlockSize,
 }
 
 unsafe impl Sync for LocalState {}
@@ -39,6 +41,7 @@ impl LocalState {
         local_path: impl AsRef<Path>,
         len: u64,
         options: OpenOptions,
+        block_size: BlockSize,
     ) -> UioResult<Self> {
         if let Some(parent) = local_path.as_ref().parent() {
             fs::create_dir_all(parent)?;
@@ -75,6 +78,7 @@ impl LocalState {
             fetched: Mutex::new(RoaringBitmap::new()),
             fully_populated: AtomicBool::new(false),
             placeholders: Arc::new(PlaceholderRegistry::new()),
+            block_size,
         })
     }
 
@@ -85,6 +89,7 @@ impl LocalState {
         len: u64,
         fetched: RoaringBitmap,
         options: OpenOptions,
+        block_size: BlockSize,
     ) -> UioResult<Option<Self>> {
         let OpenOptions {
             writeable: _,
@@ -111,13 +116,14 @@ impl LocalState {
             (),
         )?;
 
-        let total_blocks = len.div_ceil(BLOCK_SIZE as u64);
+        let total_blocks = len.div_ceil(block_size.bytes());
         let fully_populated = fetched.len() == total_blocks;
         Ok(Some(LocalState {
             mmap: UnsafeCell::new(mmap),
             fetched: Mutex::new(fetched),
             fully_populated: AtomicBool::new(fully_populated),
             placeholders: Arc::new(PlaceholderRegistry::new()),
+            block_size,
         }))
     }
 
@@ -156,8 +162,9 @@ impl LocalState {
         // between the old EOF and the next block boundary, so the block is no
         // longer accurate. Drop it from `fetched` to force a re-fetch on the
         // next read.
-        if current_len % BLOCK_SIZE as u64 != 0 {
-            let partial_tail_block = (current_len / BLOCK_SIZE as u64) as u32;
+        let block_size = self.block_size.bytes();
+        if current_len % block_size != 0 {
+            let partial_tail_block = (current_len / block_size) as u32;
             self.fetched.lock().remove(partial_tail_block);
         }
 
@@ -177,7 +184,7 @@ impl LocalState {
 
     pub(super) fn write_unfetched_at(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
         let fetched = self.fetched.get_mut();
-        write_unfetched(self.mmap.get_mut(), fetched, offset, bytes)
+        write_unfetched(self.mmap.get_mut(), fetched, self.block_size, offset, bytes)
     }
 
     pub(super) fn first_unfetched_byte(&self) -> Option<u64> {
@@ -191,7 +198,7 @@ impl LocalState {
             .zip(0u32..)
             .find_map(|(block, index)| (block != index).then_some(index))
             .unwrap_or(fetched.len() as u32);
-        let offset = u64::from(first) * BLOCK_SIZE as u64;
+        let offset = self.block_size.block_start(first);
         (offset < len).then_some(offset)
     }
 
@@ -201,7 +208,7 @@ impl LocalState {
             .mmap()
             .len::<u8>()
             .expect("MmapFile::len is infallible");
-        let blocks = u32::try_from(len.div_ceil(BLOCK_SIZE as u64))
+        let blocks = u32::try_from(len.div_ceil(self.block_size.bytes()))
             .expect("file too large for block cache (>70 TiB)");
         self.fetched.lock().insert_range(0..blocks);
         self.fully_populated.store(true, Ordering::Release);
@@ -263,7 +270,7 @@ impl LocalState {
             return;
         }
 
-        let byte_offset = (blocks_range.start as usize * BLOCK_SIZE) as u64;
+        let byte_offset = self.block_size.block_start(blocks_range.start);
 
         let max_len = mmap
             .len::<u8>()
@@ -271,10 +278,11 @@ impl LocalState {
             .saturating_sub(byte_offset);
         assert_eq!(
             bytes.len() as u64,
-            max_len.min((blocks_range.len() * BLOCK_SIZE) as u64)
+            max_len.min(blocks_range.len() as u64 * self.block_size.bytes())
         );
 
-        write_unfetched(mmap, &fetched, byte_offset, bytes).expect("MmapFile::write is infallible");
+        write_unfetched(mmap, &fetched, self.block_size, byte_offset, bytes)
+            .expect("MmapFile::write is infallible");
 
         fetched.insert_range(blocks_range);
 
@@ -282,7 +290,7 @@ impl LocalState {
         let total_blocks = mmap
             .len::<u8>()
             .expect("MmapFile::len is infallible")
-            .div_ceil(BLOCK_SIZE as u64);
+            .div_ceil(self.block_size.bytes());
         if fetched.len() == total_blocks {
             self.fully_populated.store(true, Ordering::Release);
         }
@@ -292,10 +300,11 @@ impl LocalState {
 fn write_unfetched(
     mmap: &mut MmapFile,
     fetched: &RoaringBitmap,
+    block_size: BlockSize,
     offset: u64,
     bytes: &[u8],
 ) -> UioResult<()> {
-    let block_size = BLOCK_SIZE as u64;
+    let block_size = block_size.bytes();
     let end = offset + bytes.len() as u64;
     let mut pos = offset;
     while pos < end {

@@ -9,13 +9,13 @@ use super::config::{DiskCacheConfig, MirrorMode};
 use super::file::{DiskCache, KeptMirror, State};
 use super::meta::MirrorMeta;
 use super::pipeline::REMOTE_READ_ALIGNMENT;
-use super::{DiskCacheRemote, meta, missing_fetch};
+use super::{BlockSize, DiskCacheRemote, meta};
 use crate::generic_consts::Sequential;
 use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
 use crate::universal_io::{
-    ListedFile, OpenExtra, OpenOptions, OwnedPipeline, Populate, UioResult, UniversalIoError,
-    UniversalRead, UniversalReadFs,
+    CacheBlockSize, ListedFile, OpenExtra, OpenOptions, OwnedPipeline, Populate, UioResult,
+    UniversalIoError, UniversalRead, UniversalReadFs,
 };
 
 /// Construction context for [`DiskCacheFs`]: carries the
@@ -35,6 +35,8 @@ pub struct DiskCacheFsOpenExtra<RemoteExtra: OpenExtra> {
     pub(super) known_len: Option<u64>,
     /// Entity tag of the remote object, if known
     pub(super) known_etag: Option<String>,
+    /// Block size of the local mirror
+    pub(super) block_size: CacheBlockSize,
 }
 
 impl<RemoteExtra: OpenExtra> OpenExtra for DiskCacheFsOpenExtra<RemoteExtra> {
@@ -47,6 +49,7 @@ impl<RemoteExtra: OpenExtra> OpenExtra for DiskCacheFsOpenExtra<RemoteExtra> {
             remote_extra: self.remote_extra,
             known_len: Some(known_len),
             known_etag: self.known_etag,
+            block_size: self.block_size,
         }
     }
 
@@ -55,6 +58,16 @@ impl<RemoteExtra: OpenExtra> OpenExtra for DiskCacheFsOpenExtra<RemoteExtra> {
             remote_extra: self.remote_extra,
             known_len: self.known_len,
             known_etag,
+            block_size: self.block_size,
+        }
+    }
+
+    fn with_cache_block_size(self, block_size: CacheBlockSize) -> Self {
+        Self {
+            remote_extra: self.remote_extra,
+            known_len: self.known_len,
+            known_etag: self.known_etag,
+            block_size,
         }
     }
 }
@@ -167,12 +180,18 @@ impl<R: UniversalRead> DiskCacheFs<R> {
             mirror,
             etag: meta_etag,
             len: meta_len,
+            block_size: meta_block_size,
             fetched,
         } = meta;
 
+        let block_size = BlockSize::from(extra.block_size);
         let reused = match (extra.known_len, &extra.known_etag) {
-            (Some(len), Some(etag)) if meta_len == len && meta_etag == *etag => {
-                LocalState::reuse(&mirror, len, fetched, options)?
+            (Some(len), Some(etag))
+                if meta_len == len
+                    && meta_etag == *etag
+                    && meta_block_size == block_size.bytes() =>
+            {
+                LocalState::reuse(&mirror, len, fetched, options, block_size)?
             }
             (Some(_) | None, Some(_) | None) => None,
         };
@@ -199,8 +218,12 @@ fn prefill_missing<R: DiskCacheRemote>(
     file_len: u64,
     local_path: &Path,
     options: OpenOptions,
+    block_size: BlockSize,
 ) -> UioResult<State<R>> {
-    match (missing_fetch(reused.as_ref(), byte_range, file_len), reused) {
+    match (
+        block_size.missing_fetch(reused.as_ref(), byte_range, file_len),
+        reused,
+    ) {
         (Some((blocks_range, byte_range)), local) => {
             let mut pipeline = OwnedPipeline::new(remote)?;
 
@@ -216,7 +239,7 @@ fn prefill_missing<R: DiskCacheRemote>(
         (None, Some(local)) => Ok(State::ready(remote, local)),
         // empty byte range, just initialize with length.
         (None, None) => {
-            let local = LocalState::new(local_path, file_len, options)?;
+            let local = LocalState::new(local_path, file_len, options, block_size)?;
             Ok(State::ready(remote, local))
         }
     }
@@ -314,6 +337,7 @@ where
             kept,
             reused,
         } = self.prepare_mirror(path.as_ref(), &extra, options)?;
+        let block_size = BlockSize::from(extra.block_size);
         let remote_extra = extra.remote_extra.with_prevent_caching(true);
 
         let populate = if crate::low_memory::low_memory_mode().skip_populate() {
@@ -330,14 +354,22 @@ where
 
                 let local = match reused {
                     Some(local) => local,
-                    None => LocalState::new(&local_path, len, options)?,
+                    None => LocalState::new(&local_path, len, options, block_size)?,
                 };
 
                 State::ready(remote, local)
             }
             (Some(len), Populate::Blocking | Populate::PreferBackground) if reused.is_some() => {
                 let remote = self.open_remote(path.as_ref(), remote_extra.clone())?;
-                prefill_missing(remote, reused, 0..len, len, &local_path, options)?
+                prefill_missing(
+                    remote,
+                    reused,
+                    0..len,
+                    len,
+                    &local_path,
+                    options,
+                    block_size,
+                )?
             }
             // Even if we know length, we don't need it to do `schedule_whole`.
             (None | Some(_), Populate::Blocking | Populate::PreferBackground) => {
@@ -371,6 +403,7 @@ where
                     file_len,
                     &local_path,
                     options,
+                    block_size,
                 )?
             }
         };
@@ -384,6 +417,7 @@ where
             state,
             extra.known_etag,
             kept,
+            block_size,
         );
 
         if matches!(populate, Populate::Blocking) {

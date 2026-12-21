@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use super::{DiskCache, State};
+use crate::universal_io::simple_disk_cache::DiskCacheRemote;
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
-use crate::universal_io::simple_disk_cache::{DiskCacheRemote, to_block_range};
 use crate::universal_io::{OwnedPipeline, UioResult};
 
 /// A borrowed view of a materialized [`State::Ready`]: the live `remote` handle
@@ -98,7 +98,7 @@ where
     /// in on demand. The lazy cold-start path ([`State::Uninit`]).
     fn init_from_scratch(&self, remote: R) -> UioResult<(R, LocalState)> {
         let len = remote.len::<u8>()?;
-        let local = LocalState::new(&self.local_path, len, self.open_options)?;
+        let local = LocalState::new(&self.local_path, len, self.open_options, self.block_size)?;
         Ok((remote, local))
     }
 
@@ -111,9 +111,13 @@ where
         match pipeline.wait()? {
             Some((_, bytes)) => {
                 // `bytes` covers the whole file, so its length is the remote length.
-                let local =
-                    LocalState::new(&self.local_path, bytes.len() as u64, self.open_options)?;
-                let blocks_range = to_block_range(0..bytes.len() as u64);
+                let local = LocalState::new(
+                    &self.local_path,
+                    bytes.len() as u64,
+                    self.open_options,
+                    self.block_size,
+                )?;
+                let blocks_range = self.block_size.to_block_range(0..bytes.len() as u64);
                 // SAFETY: `bytes` covers `blocks_range` exactly, and the remote
                 // is immutable, so the mmap is filled once with correct data.
                 unsafe { local.write_mmap_bytes(&bytes, blocks_range) };
@@ -139,7 +143,7 @@ where
     ) -> UioResult<(R, LocalState)> {
         let local = match local {
             Some(local) => local,
-            None => LocalState::new(&self.local_path, len, self.open_options)?,
+            None => LocalState::new(&self.local_path, len, self.open_options, self.block_size)?,
         };
 
         match pipeline.wait()? {
@@ -171,8 +175,9 @@ where
         if state.is_uninit() {
             let remote = self.open_remote()?;
             let (local_path, options) = (self.local_path.clone(), self.open_options);
+            let block_size = self.block_size;
             let local = remote.read_whole_into(
-                move |len| LocalState::new(&local_path, len, options),
+                move |len| LocalState::new(&local_path, len, options, block_size),
                 |local, offset, bytes| local.write_at(offset, bytes),
             )?;
             local.mark_fully_fetched();

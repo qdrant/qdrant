@@ -35,9 +35,9 @@ pub use self::simple_disk_cache::{
 };
 pub use self::sorted_block_index::{BLOCK_SIZE_BYTES, SortedBlockIndex};
 pub use self::traits::{
-    CachedReadFs, Item, OpenExtra, OwnedPipeline, ReadPipeline, UniversalAppend, UniversalAppendFs,
-    UniversalFlush, UniversalRead, UniversalReadAsync, UniversalReadFs, UniversalReadFsAsync,
-    UniversalWrite, UniversalWriteFs, UniversalWriteFsAsync, UserData,
+    CacheBlockSize, CachedReadFs, Item, OpenExtra, OwnedPipeline, ReadPipeline, UniversalAppend,
+    UniversalAppendFs, UniversalFlush, UniversalRead, UniversalReadAsync, UniversalReadFs,
+    UniversalReadFsAsync, UniversalWrite, UniversalWriteFs, UniversalWriteFsAsync, UserData,
 };
 pub use self::types::{
     ByteOffset, FileIndex, Flusher, ListedFile, OpenOptions, Populate, PreloadFuture,
