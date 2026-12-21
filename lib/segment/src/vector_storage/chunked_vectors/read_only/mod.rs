@@ -645,6 +645,7 @@ mod tests {
     /// Take a new listing snapshot, then run one preload and a reload that publishes `new`.
     /// Returns how many fetches the chunked vectors staged themselves: one if the watermark
     /// chunk keeps its handle, none if it gets a fresh one.
+    #[cfg(unix)]
     fn preload_and_reload(
         reader: &mut DiskCacheReader,
         cached_fs: &mut CachedDiskCacheFs,
@@ -713,6 +714,7 @@ mod tests {
     /// The listing can be ahead of the published points, so the mirror takes in vectors that are
     /// not published yet. If their batch fails, the writer truncates the chunk and appends other
     /// vectors in their place: the next reload must not serve the ones it mirrored.
+    #[cfg(unix)] // the writer replaces a chunk file the reader holds mapped
     #[test]
     fn live_reload_refreshes_what_the_writer_replaced_past_the_published_length() {
         const DIM: usize = 32;
@@ -747,6 +749,7 @@ mod tests {
     /// An appendable segment is built by the preallocating writer and then appended to by the
     /// update-only one, as serverless rolls them. The preallocated chunk does not grow, so it
     /// gets a fresh handle; once the update-only writer cut it to its data, it grows in place.
+    #[cfg(unix)] // the writer replaces a chunk file the reader holds mapped
     #[test]
     fn live_reload_follows_the_update_only_writer_taking_over_a_preallocated_chunk() {
         const DIM: usize = 32;
