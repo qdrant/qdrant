@@ -87,7 +87,7 @@ impl Collection {
         // Adding shards to an existing key starts resharding. Keep its current routing
         // until SetReshardingState persists the state and installs the dual ring.
         if let Some(previous_ring) = previous_ring {
-            holder.rings.insert(shard_key, previous_ring);
+            holder.set_ring(shard_key, previous_ring);
         }
 
         Ok(())
