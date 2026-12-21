@@ -7,25 +7,25 @@ use serde::{Deserialize, Serialize};
 ///
 /// Transitional setting: it lets existing collections keep their search results while new
 /// collections use `by_shard`. It is expected to be deprecated in a future release.
+///
+/// * `auto` - Not chosen by the user: the strategy recommended by this Qdrant version,
+///   `by_shard`. Default for new collections. Not shown in collection info.
+///
+/// * `by_segment` - Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores
+///   `oversampling` times that many candidates. A shard with many segments reads many more
+///   original vectors than `oversampling * limit`. Collections created before this setting
+///   existed use it.
+///
+/// * `by_shard` - `oversampling` applies to the shard: each segment returns its probabilistic
+///   share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates.
+///   A segment whose share turns out too small is searched again without sampling.
 #[derive(
     Debug, Deserialize, Serialize, JsonSchema, Anonymize, PartialEq, Eq, Hash, Clone, Copy,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum RescoringStrategy {
-    /// Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`.
-    ///
-    /// Default for new collections. Not shown in collection info.
     Auto,
-    /// Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores
-    /// `oversampling` times that many candidates.
-    /// A shard with many segments reads many more original vectors than
-    /// `oversampling * limit`.
-    ///
-    /// Collections created before this setting existed use it.
     BySegment,
-    /// `oversampling` applies to the shard: each segment returns its probabilistic share of
-    /// `limit` and rescores its probabilistic share of `oversampling * limit` candidates.
-    /// A segment whose share turns out too small is searched again without sampling.
     ByShard,
 }
 
