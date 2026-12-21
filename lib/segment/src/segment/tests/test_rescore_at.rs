@@ -1,6 +1,9 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
+use common::ambient::hw::HwMetric;
+use common::ambient::{AmbientContext, Handoff};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use tempfile::Builder;
@@ -10,6 +13,7 @@ use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_
 use crate::entry::entry_point::{NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry};
 use crate::payload_json;
 use crate::segment::Segment;
+use crate::segment::read_view::rescore_at::RESCORE_CHUNK_SIZE;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{
     BinaryQuantization, BinaryQuantizationConfig, Distance, PointAtOffset, PointIdType,
@@ -177,4 +181,96 @@ fn test_rescore_at_scores_located_points_with_original_vectors() {
             .iter()
             .all(|point| point.id != deleted && point.id != rewritten)
     );
+}
+
+/// A cancelled rescoring scores no vector, so a timed-out search stops before its reads.
+#[test]
+fn test_rescore_at_cancelled_scores_nothing() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let segment = quantized_segment(dir.path());
+    let query = QueryVector::from(vec![0.5; DIM]);
+    let exact = SearchParams {
+        exact: true,
+        ..SearchParams::default()
+    };
+    let points = located(&search(&segment, &query, &exact));
+
+    let rescore = |stopped: bool| {
+        let ctx = AmbientContext::new();
+        let query_context = QueryContext::new(usize::MAX, Handoff::Measured(ctx.clone()))
+            .with_is_stopped(Arc::new(AtomicBool::new(stopped)));
+        let result = segment.rescore_at(
+            DEFAULT_VECTOR_NAME,
+            &query,
+            &points,
+            POINTS as usize,
+            &WithPayload::from(true),
+            &WithVector::Bool(false),
+            &query_context.get_segment_query_context(),
+        );
+        // Scoring counts every vector it scores; test storages count no IO
+        (result, ctx.hw_data()[HwMetric::Cpu])
+    };
+
+    let (result, scored) = rescore(false);
+    assert_eq!(result.unwrap().len(), POINTS as usize);
+    assert!(scored > 0);
+
+    let (result, scored) = rescore(true);
+    assert!(result.is_err());
+    assert_eq!(scored, 0);
+}
+
+/// Candidates scored in several chunks give the same result as one exact search.
+#[test]
+fn test_rescore_at_in_several_chunks() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let count = (2 * RESCORE_CHUNK_SIZE + 5) as u64;
+    let mut segment = build_simple_segment(dir.path(), DIM, Distance::Dot).unwrap();
+    let mut rng = StdRng::seed_from_u64(42);
+    for id in 0..count {
+        let vector: Vec<f32> = (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+        segment
+            .upsert_point(id, id.into(), only_default_vector(&vector))
+            .unwrap();
+    }
+    let query = QueryVector::from(vec![0.5; DIM]);
+    let exact = SearchParams {
+        exact: true,
+        ..SearchParams::default()
+    };
+    let query_context = QueryContext::default();
+    let all = segment
+        .search_batch(
+            DEFAULT_VECTOR_NAME,
+            &[&query],
+            &WithPayload::from(false),
+            &WithVector::Bool(false),
+            None,
+            count as usize,
+            Some(&exact),
+            &query_context.get_segment_query_context(),
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(all.len(), count as usize);
+
+    // In reverse order, so that the chunks are not sorted
+    let mut points = located(&all);
+    points.reverse();
+    let top = 20;
+    let rescored = segment
+        .rescore_at(
+            DEFAULT_VECTOR_NAME,
+            &query,
+            &points,
+            top,
+            &WithPayload::from(false),
+            &WithVector::Bool(false),
+            &query_context.get_segment_query_context(),
+        )
+        .unwrap();
+    assert_eq!(id_scores(&rescored), id_scores(&all[..top]));
 }

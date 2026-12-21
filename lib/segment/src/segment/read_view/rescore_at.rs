@@ -11,7 +11,14 @@ use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{PointAtOffset, ScoredPoint, VectorName, WithPayload, WithVector};
+use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
+
+/// Original vectors `rescore_at` reads between two checks for cancellation. A storage reads a
+/// batch it is given in one round (one prefetch for an mmap, one submission for io_uring), so
+/// the usual rescoring of up to a few hundred candidates per segment stays a single round, and
+/// only a large one, slow on cold storage, can stop part way.
+pub(crate) const RESCORE_CHUNK_SIZE: usize = 16 * VECTOR_READ_BATCH_SIZE;
 
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
 where
@@ -39,13 +46,16 @@ where
         query_context: &SegmentQueryContext,
     ) -> OperationResult<Vec<ScoredPoint>> {
         let _scope = query_context.handoff().enter_guard();
+        // Cancelled before it started, e.g. while it waited for the segment's lock: read nothing
+        let is_stopped = query_context.is_stopped_flag();
+        check_stopped(is_stopped)?;
         check_query_vectors(vector_name, &[query_vector], self.segment_config)?;
         let vector_data = self
             .vector_data
             .get(vector_name)
             .ok_or_else(|| OperationError::vector_name_not_exists(vector_name))?;
 
-        let mut offsets: Vec<_> = self
+        let offsets: Vec<_> = self
             .points_held_at(points, DeferredBehavior::VisibleOnly)?
             .map(|point| point.offset)
             .collect();
@@ -58,11 +68,18 @@ where
             None,
             self.id_tracker.deleted_point_bitslice(),
         )?;
-        let mut scored: Vec<ScoredPointOffset> = scorer.rescore_points(&mut offsets)?.collect();
+        let mut scored: Vec<ScoredPointOffset> = Vec::with_capacity(offsets.len());
+        let mut chunk = Vec::with_capacity(offsets.len().min(RESCORE_CHUNK_SIZE));
+        for offsets in offsets.chunks(RESCORE_CHUNK_SIZE) {
+            check_stopped(is_stopped)?;
+            // `rescore_points` reorders and shortens its input
+            chunk.clear();
+            chunk.extend_from_slice(offsets);
+            scored.extend(scorer.rescore_points(&mut chunk)?);
+        }
         drop(scorer);
         drop(vector_storage);
 
-        let is_stopped = query_context.is_stopped_flag();
         check_stopped(is_stopped)?;
 
         scored.sort_unstable_by(|a, b| b.cmp(a));
