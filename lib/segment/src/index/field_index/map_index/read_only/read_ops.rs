@@ -1,4 +1,5 @@
 use std::borrow::{Borrow, Cow};
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::persisted_hashmap::Key;
@@ -36,18 +37,19 @@ where
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&N) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         match self {
             ReadOnlyMapIndex::Appendable(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
             ReadOnlyMapIndex::Immutable(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
             ReadOnlyMapIndex::OnDisk(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
         }
     }
