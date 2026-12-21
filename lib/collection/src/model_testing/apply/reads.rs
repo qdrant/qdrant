@@ -893,14 +893,11 @@ pub(super) async fn apply_facet(
         .await
         .expect("facet failed");
 
-    // Drop zero-count buckets: with the optimizer off (no vacuum), facet still emits a value
-    // whose points have all been deleted, with count 0 — the model can't predict those. Keeping
-    // only count > 0 still catches a real count error (a value the engine wrongly drops to 0
-    // would then be absent here but present in the model).
+    // Compare every hit, zero counts included: a value whose points were all deleted or changed
+    // must not be reported, even with count 0.
     let actual: HashMap<FacetValue, usize> = response
         .hits
         .into_iter()
-        .filter(|hit| hit.count > 0)
         .map(|hit| (hit.value, hit.count))
         .collect();
 
