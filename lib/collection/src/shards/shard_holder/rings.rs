@@ -24,11 +24,26 @@ type RingMap = HashMap<Option<ShardKey>, Arc<HashRingRouter>>;
 #[derive(Debug, Default)]
 pub struct Rings {
     rings: RingMap,
-    /// Ring cell of each shard that asked for one
+    cells: Arc<RingCells>,
+}
+
+/// Ring cell of each shard that asked for one
+///
+/// Shared with the collection, so it can hand a cell to a new replica set without taking the
+/// shard holder lock. Cells are kept after their shard is removed, so a new shard with the same
+/// ID, like the target of a scale-up after an aborted one, gets the same cell.
+#[derive(Debug, Default)]
+pub struct RingCells(parking_lot::Mutex<HashMap<ShardId, ShardRingCell>>);
+
+impl RingCells {
+    /// Ring cell of a shard
     ///
-    /// Cells are kept after their shard is removed, so a new shard with the same ID, like the
-    /// target of a scale-up after an aborted one, gets the same cell.
-    cells: parking_lot::Mutex<HashMap<ShardId, ShardRingCell>>,
+    /// A new cell is empty until the shard holder changes its rings or its shard key mapping, so
+    /// the shard doesn't filter until then. Use [`super::ShardHolder::ring_cell`] to get a cell
+    /// that holds the current ring.
+    pub fn get(&self, shard_id: ShardId) -> ShardRingCell {
+        self.0.lock().entry(shard_id).or_default().clone()
+    }
 }
 
 impl Rings {
@@ -76,7 +91,7 @@ impl Rings {
     ///
     /// [`Self::update`] does this. Call it directly after changing the shard key mapping alone.
     pub fn publish(&self, shard_keys: &AHashMap<ShardId, ShardKey>) {
-        for (&shard_id, cell) in self.cells.lock().iter() {
+        for (&shard_id, cell) in self.cells.0.lock().iter() {
             cell.store(self.ring_of(shard_id, shard_keys));
         }
     }
@@ -88,10 +103,13 @@ impl Rings {
         shard_keys: &AHashMap<ShardId, ShardKey>,
     ) -> ShardRingCell {
         let ring = self.ring_of(shard_id, shard_keys);
-        let mut cells = self.cells.lock();
-        let cell = cells.entry(shard_id).or_default();
+        let cell = self.cells.get(shard_id);
         cell.store(ring);
-        cell.clone()
+        cell
+    }
+
+    pub fn cells(&self) -> Arc<RingCells> {
+        self.cells.clone()
     }
 
     fn ring_of(

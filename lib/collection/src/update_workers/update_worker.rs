@@ -18,6 +18,7 @@ use crate::operations::generalizer::Generalizer;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateStatus};
 use crate::profiling::interface::log_request_to_collector;
 use crate::shards::CollectionId;
+use crate::shards::stray_point_filter::StrayPointFilter;
 use crate::shards::update_tracker::UpdateTracker;
 use crate::update_handler::{OperationData, Optimizer, OptimizerSignal, UpdateSignal};
 use crate::update_workers::UpdateWorkers;
@@ -57,6 +58,7 @@ impl UpdateWorkers {
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         optimization_finished_receiver: watch::Receiver<()>,
         applied_seq_handler: Arc<AppliedSeqHandler>,
+        stray_filter: Option<StrayPointFilter>,
         cancel: CancellationToken,
     ) -> Receiver<UpdateSignal> {
         // Take thresholds from the first optimizer, like the optimization worker does.
@@ -134,6 +136,7 @@ impl UpdateWorkers {
                     let segments_clone = segments.clone();
                     let capacity_optimizer_clone = capacity_optimizer.clone();
                     let payload_index_schema_clone = payload_index_schema.clone();
+                    let stray_filter_clone = stray_filter.clone();
                     let operation_result = tokio::task::spawn_blocking(move || {
                         // Make sure a destination below the size cap exists before applying.
                         // Best effort, a failure here must not fail the write itself.
@@ -161,6 +164,7 @@ impl UpdateWorkers {
                             update_operation_lock_clone,
                             update_tracker_clone,
                             max_segment_size_bytes,
+                            stray_filter_clone.as_ref(),
                             handoff,
                         )
                     })
@@ -353,6 +357,7 @@ impl UpdateWorkers {
         update_operation_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
+        stray_filter: Option<&StrayPointFilter>,
         handoff: Handoff,
     ) -> CollectionResult<usize> {
         // If wait flag is set, explicitly flush WAL first
@@ -381,6 +386,7 @@ impl UpdateWorkers {
                 update_operation_lock.clone(),
                 update_tracker.clone(),
                 max_segment_size_bytes,
+                stray_filter,
             )
         });
 
@@ -521,6 +527,7 @@ mod tests {
             payload_index_schema,
             finished_receiver,
             Arc::new(AppliedSeqHandler::load_or_init(dir.path(), 0)),
+            None,
             cancel.clone(),
         ));
 

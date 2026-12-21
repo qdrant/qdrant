@@ -80,6 +80,7 @@ async fn test_delete_from_indexed_payload() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -140,6 +141,7 @@ async fn test_delete_from_indexed_payload() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -169,6 +171,7 @@ async fn test_delete_from_indexed_payload() {
         update_runtime.clone(),
         current_runtime,
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -216,6 +219,7 @@ async fn test_partial_flush_recovery() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -276,6 +280,7 @@ async fn test_partial_flush_recovery() {
         update_runtime.clone(),
         current_runtime,
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -323,6 +328,7 @@ async fn test_truncate_unapplied_wal() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -494,6 +500,7 @@ async fn test_wal_replay_loads_pending_to_queue() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -567,6 +574,7 @@ async fn test_wal_replay_loads_pending_to_queue() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -672,6 +680,7 @@ async fn test_wal_replay_is_synchronous_without_prevent_unoptimized() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -723,6 +732,7 @@ async fn test_wal_replay_is_synchronous_without_prevent_unoptimized() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -792,6 +802,7 @@ async fn test_wal_replay_tolerates_corrupt_tail_entry() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -855,6 +866,7 @@ async fn test_wal_replay_tolerates_corrupt_tail_entry() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .expect("shard load must tolerate a corrupt WAL entry in the deferred tail");
@@ -933,6 +945,7 @@ async fn test_wal_replay_truncated_past_applied_seq() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1003,6 +1016,7 @@ async fn test_wal_replay_truncated_past_applied_seq() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .expect("shard load must tolerate a WAL truncated past the applied_seq upper bound");
@@ -1073,6 +1087,7 @@ async fn test_wal_replay_with_smaller_queue_size() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1149,6 +1164,7 @@ async fn test_wal_replay_with_smaller_queue_size() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1216,6 +1232,7 @@ async fn test_filter_ops_resolved_to_ids_in_wal() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1328,6 +1345,7 @@ async fn test_filter_ops_resolved_to_ids_in_wal() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1392,6 +1410,7 @@ async fn test_old_wal_filter_op_replays_with_apply_semantics() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1444,6 +1463,7 @@ async fn test_old_wal_filter_op_replays_with_apply_semantics() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1523,6 +1543,7 @@ async fn assert_bad_op_skipped_on_wal_replay(
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1556,6 +1577,7 @@ async fn assert_bad_op_skipped_on_wal_replay(
         update_runtime,
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .expect("shard must recover: the bad op is skipped, not crash-looped");
@@ -1800,6 +1822,7 @@ async fn test_proxy_pending_changes_crash_recovery() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1923,6 +1946,7 @@ async fn test_proxy_pending_changes_crash_recovery() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1953,6 +1977,7 @@ async fn test_proxy_pending_changes_crash_recovery() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();

@@ -65,7 +65,9 @@ use crate::shards::replica_set::replica_set_state::ReplicaState::{
 use crate::shards::replica_set::{ChangePeerFromState, ChangePeerState, ShardReplicaSet};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
-use crate::shards::shard_holder::{ShardHolder, SharedShardHolder, shard_not_found_error};
+use crate::shards::shard_holder::{
+    RingCells, ShardHolder, SharedShardHolder, shard_not_found_error,
+};
 use crate::shards::transfer::helpers::check_transfer_conflicts_strict;
 use crate::shards::transfer::transfer_tasks_pool::{TaskResult, TransferTasksPool};
 use crate::shards::transfer::{ShardTransfer, ShardTransferMethod};
@@ -76,6 +78,8 @@ use crate::telemetry::CollectionsAggregatedTelemetry;
 pub struct Collection {
     pub(crate) id: CollectionId,
     pub(crate) shards_holder: SharedShardHolder,
+    /// Ring cells of the shards in `shards_holder`, readable without its lock
+    ring_cells: Arc<RingCells>,
     pub(crate) collection_config: Arc<RwLock<CollectionConfigInternal>>,
     pub(crate) shared_storage_config: Arc<SharedStorageConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
@@ -138,6 +142,7 @@ impl Collection {
         let sharding_method = collection_config.params.sharding_method.unwrap_or_default();
         let mut shard_holder = ShardHolder::new(path, sharding_method)?;
         shard_holder.set_shard_key_mappings(shard_key_mapping.clone().unwrap_or_default())?;
+        let ring_cells = shard_holder.ring_cells();
 
         let payload_index_schema = Arc::new(Self::load_payload_index_schema(path)?);
 
@@ -175,6 +180,7 @@ impl Collection {
                     .unwrap_or_else(AdaptiveSearchHandle::current),
                 optimizer_resource_budget.clone(),
                 None,
+                ring_cells.get(shard_id),
             )
             .await?;
 
@@ -196,6 +202,7 @@ impl Collection {
         Ok(Self {
             id: name.clone(),
             shards_holder: shared_shard_holder,
+            ring_cells,
             collection_config: shared_collection_config,
             optimizers_overwrite,
             payload_index_schema,
@@ -272,6 +279,7 @@ impl Collection {
         let sharding_method = collection_config.params.sharding_method.unwrap_or_default();
         let mut shard_holder =
             ShardHolder::new(path, sharding_method).expect("Can not create shard holder");
+        let ring_cells = shard_holder.ring_cells();
 
         let mut effective_optimizers_config = collection_config.optimizer_config.clone();
 
@@ -317,6 +325,7 @@ impl Collection {
         Self {
             id: collection_id.clone(),
             shards_holder: shared_shard_holder,
+            ring_cells,
             collection_config: shared_collection_config,
             optimizers_overwrite,
             payload_index_schema,
@@ -1308,6 +1317,7 @@ mod recreate_optimizers_state_tests {
 common::impl_send_sync_checked!(Collection {
     id,
     shards_holder,
+    ring_cells,
     collection_config,
     shared_storage_config,
     payload_index_schema,

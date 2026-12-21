@@ -121,6 +121,7 @@ mod tests {
             search_runtime.clone(),
             ResourceBudget::default(),
             config.optimizer_config.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -171,6 +172,7 @@ mod tests {
             search_runtime.clone(),
             ResourceBudget::default(),
             config.optimizer_config.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -223,6 +225,7 @@ mod tests {
             search_runtime.clone(),
             ResourceBudget::default(),
             config.optimizer_config.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -237,6 +240,7 @@ mod tests {
             search_runtime.clone(),
             ResourceBudget::default(),
             config.optimizer_config.clone(),
+            None,
         )
         .await
         .unwrap();
