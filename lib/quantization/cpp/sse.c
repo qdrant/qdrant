@@ -17,14 +17,6 @@
     R = _mm_cvtss_f32(x32); \
     }
 
-#define HSUM128_EPI16(X, R) \
-    int R = 0; \
-    { \
-    __m128i x64 = _mm_add_epi16(X, _mm_srli_si128(X, 8)); \
-    __m128i x32 = _mm_add_epi16(x64, _mm_srli_si128(x64, 4)); \
-    R = _mm_extract_epi16(x32, 0) + _mm_extract_epi16(x32, 1); \
-    }
-
 EXPORT float impl_score_dot_sse(
     const uint8_t* query_ptr,
     const uint8_t* vector_ptr,
@@ -478,7 +470,7 @@ EXPORT float impl_score_l1_sse(
     const __m128i* q_ptr = (const __m128i*)query_ptr;
 
     uint32_t m = dim - (dim % 16);
-    __m128i sum128 = _mm_setzero_si128();
+    __m128i sum64 = _mm_setzero_si128();
 
     // the vector sizes are assumed to be multiples of 16, no remaining part here
     for (uint32_t i = 0; i < m; i += 16) {
@@ -494,20 +486,12 @@ EXPORT float impl_score_l1_sse(
         // Take the maximum
         __m128i abs_diff = _mm_max_epu8(diff1, diff2);
 
-        __m128i abs_diff16_low = _mm_unpacklo_epi8(abs_diff, _mm_setzero_si128());
-        __m128i abs_diff16_high = _mm_unpackhi_epi8(abs_diff, _mm_setzero_si128());
-
-        sum128 = _mm_add_epi16(sum128, abs_diff16_low);
-        sum128 = _mm_add_epi16(sum128, abs_diff16_high);
+        // Sum each 8-byte half into a 64-bit lane, so the total cannot wrap
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(abs_diff, _mm_setzero_si128()));
     }
 
-    // Convert 16-bit sums to 32-bit and sum them up
-    __m128i sum_epi32 = _mm_add_epi32(
-        _mm_unpacklo_epi16(sum128, _mm_setzero_si128()),
-        _mm_unpackhi_epi16(sum128, _mm_setzero_si128()));
-
-    // Horizontal sum using the macro
-    HSUM128_EPI16(sum_epi32, sum);
+    uint64_t sum = (uint64_t)_mm_cvtsi128_si64(sum64)
+        + (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(sum64, 8));
 
     return (float) sum;
 }
