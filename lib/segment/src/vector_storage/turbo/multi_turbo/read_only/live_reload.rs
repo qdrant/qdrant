@@ -41,9 +41,8 @@ impl<S: UniversalRead> LiveReload for ReadOnlyChunkedMultiTurboVectorStorage<S> 
         // Offsets first: they say how many inner records the new points use.
         self.offsets.live_reload(fs, deleted_points, new_points)?;
         // The records must cover the furthest range any new point uses. The last
-        // point's range is not enough: an empty slot (a point without this
-        // vector) owns no records and is stored at offset 0, and a point grown
-        // past its capacity is relocated past later points.
+        // point's range is not enough: an empty slot (a point without this vector)
+        // owns no records and is stored at offset 0.
         let mut records_end = 0usize;
         self.offsets
             .for_each_in_batch(new_points, |_, offsets| {

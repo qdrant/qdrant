@@ -44,9 +44,8 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> LiveReload
         // Offsets first: they say how many inner vectors the new points use.
         self.offsets.live_reload(fs, deleted_points, new_points)?;
         // The vectors must cover the furthest range any new point uses. The last
-        // point's range is not enough: an empty slot (a point without this
-        // vector) owns no vectors and is stored at offset 0, and a point grown
-        // past its capacity is relocated past later points.
+        // point's range is not enough: an empty slot (a point without this vector)
+        // owns no vectors and is stored at offset 0.
         let mut vectors_end = 0usize;
         self.offsets
             .for_each_in_batch(new_points, |_, offsets| {
