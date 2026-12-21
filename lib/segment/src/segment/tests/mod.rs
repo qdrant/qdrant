@@ -3082,12 +3082,28 @@ fn assert_deferred_points_excluded<F, R, T>(
     let deferred_counts: &[usize] = &[0, 1, 10, 300];
 
     for &n_deferred in deferred_counts {
+        // The operation only reads the segments, so every filter set shares them.
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let segment = create_deferred_segment(&dir, 5, N_POINTS, n_deferred);
+
+        // Deferred state is owned by the id tracker and only set at segment
+        // construction time, so we build a fresh non-deferred segment with the
+        // same total point count to compare against.
+        // On Windows segment creation is extremely IO-heavy; skip the rebuild path
+        // for tests where it noticeably slows the suite down.
+        let no_deferred = (!(need_rebuilt_segment && cfg!(target_os = "windows"))).then(|| {
+            let no_deferred_dir = Builder::new()
+                .prefix("segment_dir_no_deferred")
+                .tempdir()
+                .unwrap();
+            let no_deferred_segment =
+                create_deferred_segment(&no_deferred_dir, 5, N_POINTS + n_deferred, 0);
+            (no_deferred_dir, no_deferred_segment)
+        });
+
         // Test with different types of filters.
         for (filter_set_id, filter_set) in set_of_filters.iter().enumerate() {
             log::debug!("  => deferred points = {n_deferred}; filter-set ID = {filter_set_id}",);
-
-            let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-            let segment = create_deferred_segment(&dir, 5, N_POINTS, n_deferred);
 
             // Search with deferred mode
             let search_res_deferred = operation(&segment, filter_set.filter.as_ref());
@@ -3101,33 +3117,20 @@ fn assert_deferred_points_excluded<F, R, T>(
             }
 
             // Disable deferred points and search again.
-            // On Windows segment creation is extremely IO-heavy; skip the rebuild path
-            // for tests where it noticeably slows the suite down.
-            if need_rebuilt_segment && cfg!(target_os = "windows") {
-                drop(segment);
-                dir.close().unwrap();
+            let Some((_, no_deferred_segment)) = &no_deferred else {
                 continue;
-            }
-
-            // Deferred state is owned by the id tracker and only set at segment
-            // construction time, so we rebuild a fresh non-deferred segment with the
-            // same total point count to compare against.
-            let no_deferred_dir = Builder::new()
-                .prefix("segment_dir_no_deferred")
-                .tempdir()
-                .unwrap();
-            let no_deferred_segment =
-                create_deferred_segment(&no_deferred_dir, 5, N_POINTS + n_deferred, 0);
-
-            let search_res_normal = operation(&no_deferred_segment, filter_set.filter.as_ref());
+            };
+            let search_res_normal = operation(no_deferred_segment, filter_set.filter.as_ref());
             assert_eq!(
                 search_res_normal.len(),
                 filter_set.expected_visible + (filter_set.expected_deferred)(n_deferred)
             );
+        }
 
-            drop(segment);
+        drop(segment);
+        dir.close().unwrap();
+        if let Some((no_deferred_dir, no_deferred_segment)) = no_deferred {
             drop(no_deferred_segment);
-            dir.close().unwrap();
             no_deferred_dir.close().unwrap();
         }
     }
