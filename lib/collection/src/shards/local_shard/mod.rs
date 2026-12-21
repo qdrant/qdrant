@@ -98,6 +98,7 @@ use crate::shards::CollectionId;
 use crate::shards::shard::ShardId;
 use crate::shards::shard_config::ShardConfig;
 use crate::update_handler::{OperationData, Optimizer, UpdateHandler, UpdateSignal};
+use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 use crate::wal_delta::RecoverableWal;
 use crate::wal_delta::tagged_from::TaggedFrom;
@@ -136,22 +137,8 @@ pub struct LocalShard {
 
     is_gracefully_stopped: bool,
 
-    /// Update operation lock
-    /// The lock, which must prevent updates critical sections of other operations, which
-    /// are not compatible with updates.
-    ///
-    /// Currently used for:
-    ///
-    /// * Blocking updates during scroll + retrieve operations
-    ///   Consistency of scroll operations is especially important for internal processes like
-    ///   re-sharding and shard transfer, so explicit lock for those operations is required.
-    ///
-    /// * Blocking updates during some parts of snapshot creation
-    ///   Snapshotting process wraps and unwraps proxy segments, which might
-    ///   create inconsistencies if updates are applied concurrently.
-    ///
-    /// Write lock must be held for updates, while read lock must be held for critical sections
-    pub(super) update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Shared with [`UpdateHandler`], which takes it for every update operation.
+    pub(super) update_operation_lock: UpdateOperationLock,
 
     /// Persist the applied op_num sequence number
     applied_seq_handler: Arc<AppliedSeqHandler>,
@@ -317,7 +304,7 @@ impl LocalShard {
         )
         .await;
 
-        let scroll_read_lock = Arc::new(tokio::sync::RwLock::new(()));
+        let update_operation_lock = UpdateOperationLock::new();
         let update_tracker = UpdateTracker::default();
 
         let wal_last_index = locked_wal.lock().await.last_index();
@@ -342,7 +329,7 @@ impl LocalShard {
                 .unwrap_or_default(),
             clocks.clone(),
             shard_path.into(),
-            scroll_read_lock.clone(),
+            update_operation_lock.clone(),
             update_tracker.clone(),
             applied_seq_handler.clone(),
         );
@@ -391,7 +378,7 @@ impl LocalShard {
             read_rate_limiter,
             write_rate_limiter,
             is_gracefully_stopped: false,
-            update_operation_lock: scroll_read_lock,
+            update_operation_lock,
             applied_seq_handler,
             effective_optimizers_config,
             generations,
