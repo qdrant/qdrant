@@ -196,6 +196,58 @@ def test_payload_strict_mode_upsert_no_local_shard(tmp_path: pathlib.Path):
 
 
 
+@pytest.mark.parametrize("enabled", [None, False, True], ids=["omitted", "disabled", "enabled"])
+def test_rate_limits_require_strict_mode_enabled(tmp_path: pathlib.Path, enabled):
+    peer_dir = make_peer_folder(tmp_path, 0)
+    standalone = {"QDRANT__CLUSTER__ENABLED": "false"}
+    peer_url, _ = start_first_peer(peer_dir, "standalone.log", extra_env=standalone)
+    wait_for_peer_online(peer_url)
+
+    limits = {"write_rate_limit": 1, "read_rate_limit": 1}
+    strict_mode = dict(limits)
+    if enabled is not None:
+        strict_mode["enabled"] = enabled
+    create_collection(peer_url, collection=COLLECTION_NAME, strict_mode=strict_mode)
+
+    def check_rate_limits(url, expected_enabled):
+        config = get_collection_info(url, COLLECTION_NAME)["config"]["strict_mode_config"]
+        assert config.get("enabled") is expected_enabled
+        for name, limit in limits.items():
+            assert config[name] == limit
+
+        writes = [
+            upsert_points(url, [{"id": i, "vector": [1.0, 0.0, 0.0, 0.0]}], COLLECTION_NAME)
+            for i in range(8)
+        ]
+        reads = [
+            requests.post(
+                f"{url}/collections/{COLLECTION_NAME}/points/query",
+                json={"query": [1.0, 0.0, 0.0, 0.0], "limit": 1},
+            )
+            for _ in range(8)
+        ]
+        for kind, responses in [("Write", writes), ("Read", reads)]:
+            statuses = [response.status_code for response in responses]
+            if expected_enabled:
+                assert set(statuses) <= {200, 429}, [response.text for response in responses]
+                assert 429 in statuses, f"{kind} rate limit did not apply: {statuses}"
+                for response in responses:
+                    if response.status_code == 429:
+                        assert f"{kind} rate limit exceeded" in response.json()["status"]["error"]
+            else:
+                assert statuses == [200] * 8, f"{kind} status codes: {statuses}"
+
+    check_rate_limits(peer_url, enabled)
+    if enabled:
+        set_strict_mode(peer_url, COLLECTION_NAME, {"enabled": False})
+        check_rate_limits(peer_url, False)
+
+    processes.pop().interrupt()
+    peer_url, _ = start_first_peer(peer_dir, "restarted.log", extra_env=standalone)
+    wait_for_peer_online(peer_url)
+    check_rate_limits(peer_url, False if enabled else enabled)
+
+
 def test_write_rate_limiting_across_node(tmp_path: pathlib.Path):
     # 2 peers with a single shard without replica to make sure that one of the node is empty
     n_peers = 2
