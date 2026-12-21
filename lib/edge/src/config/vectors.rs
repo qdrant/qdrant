@@ -5,6 +5,7 @@
 //! `EdgeVectorParams::quantization_config`; when set it overrides the global
 //! `EdgeShardConfig::quantization_config` for that vector.
 
+use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::modifier::Modifier;
 use segment::index::sparse_index::sparse_index_config::SparseIndexConfig;
 use segment::types::{
@@ -154,6 +155,24 @@ impl EdgeSparseVectorParams {
     #[allow(deprecated)]
     pub fn memory_placement(&self) -> Option<Memory> {
         Memory::resolve(self.memory, self.on_disk.map(Memory::from_on_disk_heap))
+    }
+
+    /// Reject a datatype the sparse index can't store. The server validates this in its API;
+    /// Edge skips that layer, so without this check `optimize` fails on every run.
+    pub(crate) fn validate(&self, vector_name: &str) -> OperationResult<()> {
+        let Some(datatype) = self.datatype else {
+            return Ok(());
+        };
+        match datatype {
+            VectorStorageDatatype::Float32
+            | VectorStorageDatatype::Float16
+            | VectorStorageDatatype::Uint8 => Ok(()),
+            VectorStorageDatatype::Turbo4
+            | VectorStorageDatatype::Turbo8
+            | VectorStorageDatatype::Turbo16 => Err(OperationError::validation_error(format!(
+                "sparse vector {vector_name:?}: datatype {datatype:?} is not supported"
+            ))),
+        }
     }
 
     #[allow(deprecated)]
