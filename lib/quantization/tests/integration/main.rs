@@ -13,6 +13,8 @@ pub mod stop_condition;
 #[cfg(test)]
 pub mod test_avx2;
 #[cfg(test)]
+pub mod test_l1_large_dim;
+#[cfg(test)]
 pub mod test_binary;
 #[cfg(test)]
 pub mod test_binary_encodings;
