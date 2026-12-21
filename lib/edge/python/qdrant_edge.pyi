@@ -502,7 +502,8 @@ class EdgeSparseVectorParams:
             on_disk: Deprecated, use memory instead. If True, sparse index on disk;
                      otherwise in RAM.
             modifier: Optional modifier (e.g., IDF).
-            datatype: Storage datatype.
+            datatype: Storage datatype. Turbo1, Turbo2, Turbo4, Turbo8 and Turbo16
+                      are not supported; creating a shard with them fails.
             memory: Memory placement of the sparse index. Overrides the deprecated
                     on_disk flag if both are set. Defaults to Pinned.
         """

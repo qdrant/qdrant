@@ -4804,3 +4804,47 @@ fn nested_field_index_through_ffi() {
     let shard: Arc<EdgeShard> = EdgeShard::load(path, None).expect("reload failed");
     assert_nested(&shard);
 }
+
+/// Sparse vectors can't store TurboQuant datatypes: create and load must
+/// reject them up front instead of failing later in `optimize`.
+#[test]
+fn turbo_sparse_datatype_rejected() {
+    use qdrant_edge_ffi::config::{SparseVectorDataConfig, VectorStorageDatatype};
+
+    for datatype in [
+        VectorStorageDatatype::Turbo1,
+        VectorStorageDatatype::Turbo2,
+        VectorStorageDatatype::Turbo4,
+        VectorStorageDatatype::Turbo8,
+        VectorStorageDatatype::Turbo16,
+    ] {
+        let mut config = make_config();
+        config.sparse_vector_data.insert(
+            "sparse".to_string(),
+            SparseVectorDataConfig {
+                full_scan_threshold: None,
+                datatype: Some(datatype),
+                modifier: None,
+                memory: None,
+            },
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let path = dir.path().to_string_lossy().into_owned();
+        let err = EdgeShard::create(path.clone(), config.clone())
+            .err()
+            .expect("create with a turbo sparse datatype should be rejected");
+        assert!(
+            matches!(err, EdgeError::InvalidArgument { .. }),
+            "expected InvalidArgument for create with {datatype:?}, got {err:?}"
+        );
+
+        let err = EdgeShard::load(path, Some(config))
+            .err()
+            .expect("load with a turbo sparse datatype should be rejected");
+        assert!(
+            matches!(err, EdgeError::InvalidArgument { .. }),
+            "expected InvalidArgument for load with {datatype:?}, got {err:?}"
+        );
+    }
+}

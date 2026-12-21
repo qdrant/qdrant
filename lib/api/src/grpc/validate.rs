@@ -581,23 +581,22 @@ pub fn validate_geo_polygon_interiors(
 
 /// Reject the TurboQuant datatypes on sparse vector configs.
 /// `validator` unwraps `Option<i32>` before calling, so we receive `&i32`.
+/// Unknown values pass here; the datatype conversion rejects them.
 pub fn validate_sparse_datatype(datatype: &i32) -> Result<(), ValidationError> {
-    if *datatype == grpc::Datatype::Turbo1 as i32 {
-        return Err(common::validation::sparse_turbo1_unsupported_error());
+    let Ok(datatype) = grpc::Datatype::try_from(*datatype) else {
+        return Ok(());
+    };
+    match datatype {
+        grpc::Datatype::Turbo1 => Err(common::validation::sparse_turbo1_unsupported_error()),
+        grpc::Datatype::Turbo2 => Err(common::validation::sparse_turbo2_unsupported_error()),
+        grpc::Datatype::Turbo4 => Err(common::validation::sparse_turbo4_unsupported_error()),
+        grpc::Datatype::Turbo8 => Err(common::validation::sparse_turbo8_unsupported_error()),
+        grpc::Datatype::Turbo16 => Err(common::validation::sparse_turbo16_unsupported_error()),
+        grpc::Datatype::Default
+        | grpc::Datatype::Float32
+        | grpc::Datatype::Uint8
+        | grpc::Datatype::Float16 => Ok(()),
     }
-    if *datatype == grpc::Datatype::Turbo2 as i32 {
-        return Err(common::validation::sparse_turbo2_unsupported_error());
-    }
-    if *datatype == grpc::Datatype::Turbo4 as i32 {
-        return Err(common::validation::sparse_turbo4_unsupported_error());
-    }
-    if *datatype == grpc::Datatype::Turbo8 as i32 {
-        return Err(common::validation::sparse_turbo8_unsupported_error());
-    }
-    if *datatype == grpc::Datatype::Turbo16 as i32 {
-        return Err(common::validation::sparse_turbo16_unsupported_error());
-    }
-    Ok(())
 }
 
 /// Validate that the timestamp is within the range specified in the protobuf docs.

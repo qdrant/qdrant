@@ -1177,6 +1177,29 @@ pub(crate) fn validate_hnsw(scope: &str, hnsw: &HnswIndexConfig) -> crate::error
     Ok(())
 }
 
+/// Sparse vectors can't store TurboQuant datatypes; the engine would fail in
+/// `optimize`. Called from [`EdgeConfig::validate`].
+fn validate_sparse_datatype(
+    name: &str,
+    datatype: Option<VectorStorageDatatype>,
+) -> crate::error::Result<()> {
+    let Some(datatype) = datatype else {
+        return Ok(());
+    };
+    match datatype {
+        VectorStorageDatatype::Float32
+        | VectorStorageDatatype::Float16
+        | VectorStorageDatatype::Uint8 => Ok(()),
+        VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
+        | VectorStorageDatatype::Turbo4
+        | VectorStorageDatatype::Turbo8
+        | VectorStorageDatatype::Turbo16 => Err(crate::error::EdgeError::invalid_argument(
+            format!("sparse vector field {name:?}: datatype {datatype:?} is not supported"),
+        )),
+    }
+}
+
 impl EdgeConfig {
     /// Hydrate into the engine's `edge::EdgeConfig`: the vector and memory
     /// settings go through `SegmentConfig`, which has no notion of a WAL.
@@ -1220,6 +1243,9 @@ impl EdgeConfig {
             if let Some(hnsw) = &vd.hnsw_config {
                 validate_hnsw(&format!("vector field {name:?}"), hnsw)?;
             }
+        }
+        for (name, sparse) in &self.sparse_vector_data {
+            validate_sparse_datatype(name, sparse.datatype)?;
         }
         Ok(())
     }

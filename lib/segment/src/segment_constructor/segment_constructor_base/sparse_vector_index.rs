@@ -1,6 +1,6 @@
 use common::universal_io::MmapFs;
 
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::VectorIndexEnum;
 use crate::index::sparse_index::sparse_index_config::SparseIndexType;
 use crate::index::sparse_index::sparse_vector_index::{
@@ -70,14 +70,16 @@ pub(crate) fn open_or_create_sparse_vector_index(
             VectorIndexEnum::SparseCompressedMmapU8(SparseVectorIndex::open(args)?)
         }
         (
-            _,
-            VectorStorageDatatype::Turbo1
+            SparseIndexType::ImmutableRam | SparseIndexType::Mmap,
+            datatype @ (VectorStorageDatatype::Turbo1
             | VectorStorageDatatype::Turbo2
             | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
-            | VectorStorageDatatype::Turbo16,
+            | VectorStorageDatatype::Turbo16),
         ) => {
-            unreachable!("Sparse index incompatible with turbo. Validated at API level.")
+            return Err(OperationError::service_error(format!(
+                "sparse vectors do not support the {datatype:?} datatype"
+            )));
         }
     };
 

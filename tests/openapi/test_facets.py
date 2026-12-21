@@ -230,3 +230,39 @@ def test_boolean_facet(collection_name):
             {"value": False, "count": 3},
         ]
     }
+
+
+def test_last_facet_value_replaced(collection_name):
+    params = {"collection_name": collection_name}
+
+    def set_tag(tag):
+        response = request_with_validation(
+            api="/collections/{collection_name}/points/payload",
+            method="POST",
+            path_params=params,
+            query_params={"wait": "true"},
+            body={"points": [100], "payload": {"tag": tag}},
+        )
+        assert response.ok, response.json()
+
+    set_tag("red")
+    response = request_with_validation(
+        api="/collections/{collection_name}/index",
+        method="PUT",
+        path_params=params,
+        query_params={"wait": "true"},
+        body={"field_name": "tag", "field_schema": "keyword"},
+    )
+    assert response.ok, response.json()
+
+    for tag in ["red", "rose", "red"]:
+        set_tag(tag)
+        for exact in [False, True]:
+            response = request_with_validation(
+                api="/collections/{collection_name}/facet",
+                method="POST",
+                path_params=params,
+                body={"key": "tag", "limit": 2, "exact": exact},
+            )
+            assert response.ok, response.json()
+            assert response.json()["result"]["hits"] == [{"value": tag, "count": 1}]

@@ -902,6 +902,22 @@ fn test_retrieve_raw_multivec_bytes() {
     assert_eq!(bytes.as_slice(), expected);
 }
 
+fn sparse_segment_config(sparse_name: &str) -> SegmentConfig {
+    SegmentConfig {
+        vector_data: HashMap::new(),
+        sparse_vector_data: HashMap::from_iter([(
+            sparse_name.to_string(),
+            SparseVectorDataConfig {
+                index: SparseIndexConfig::new(Some(1), SparseIndexType::MutableRam, None, None),
+                storage_type: SparseVectorStorageType::Mmap,
+                modifier: None,
+            },
+        )]),
+        payload_storage_type: Default::default(),
+        id_tracker_memory: None,
+    }
+}
+
 /// `retrieve_raw` over a sparse storage must return the on-disk
 /// `StoredSparseVector` bincode form, which decodes back to the original vector.
 #[test]
@@ -910,25 +926,8 @@ fn test_retrieve_raw_sparse_bytes() {
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let sparse_name = "sparse";
-    let (mut segment, _) = build_segment(
-        dir.path(),
-        &SegmentConfig {
-            vector_data: HashMap::new(),
-            sparse_vector_data: HashMap::from_iter([(
-                sparse_name.to_string(),
-                SparseVectorDataConfig {
-                    index: SparseIndexConfig::new(Some(1), SparseIndexType::MutableRam, None, None),
-                    storage_type: SparseVectorStorageType::Mmap,
-                    modifier: None,
-                },
-            )]),
-            payload_storage_type: Default::default(),
-            id_tracker_memory: None,
-        },
-        None,
-        true,
-    )
-    .unwrap();
+    let config = sparse_segment_config(sparse_name);
+    let (mut segment, _) = build_segment(dir.path(), &config, None, true).unwrap();
 
     let _scope = ambient::test_guard();
     let sparse = SparseVector::new(vec![1, 5, 42], vec![0.5, 1.5, 2.5]).unwrap();
@@ -1339,19 +1338,7 @@ fn test_upsert_raw_multivec_roundtrip() {
 fn test_upsert_raw_sparse_roundtrip() {
     init_logger();
     let sparse_name = "sparse";
-    let config = SegmentConfig {
-        vector_data: HashMap::new(),
-        sparse_vector_data: HashMap::from_iter([(
-            sparse_name.to_string(),
-            SparseVectorDataConfig {
-                index: SparseIndexConfig::new(Some(1), SparseIndexType::MutableRam, None, None),
-                storage_type: SparseVectorStorageType::Mmap,
-                modifier: None,
-            },
-        )]),
-        payload_storage_type: Default::default(),
-        id_tracker_memory: None,
-    };
+    let config = sparse_segment_config(sparse_name);
     let src_dir = Builder::new().prefix("segment_src").tempdir().unwrap();
     let dst_dir = Builder::new().prefix("segment_dst").tempdir().unwrap();
     let (mut src, _) = build_segment(src_dir.path(), &config, None, true).unwrap();
@@ -1375,6 +1362,49 @@ fn test_upsert_raw_sparse_roundtrip() {
         Some(VectorInternal::Sparse(sparse)),
     );
     assert_eq!(retrieve_raw_vector(&dst, 7.into(), sparse_name), bytes);
+}
+
+#[rstest]
+#[case::stale_score(vec![0, 102], vec![-2.0, 1.0], vec![-2.0])]
+#[case::phantom_hit(vec![0, 101], vec![1.0, 1.0], vec![])]
+fn test_sparse_vector_replacement_after_delete(
+    #[case] indices: Vec<u32>,
+    #[case] values: Vec<f32>,
+    #[case] expected_scores: Vec<f32>,
+) {
+    let _scope = ambient::test_guard();
+    let dir = TempDir::new().unwrap();
+    let name = "sparse";
+    let config = sparse_segment_config(name);
+    let (mut segment, _) = build_segment(dir.path(), &config, None, true).unwrap();
+    let id = 15.into();
+    let old = SparseVector::new(vec![0, 101], vec![1.0, 1.0]).unwrap();
+    let new = SparseVector::new(vec![3, 102], vec![1.0, -2.0]).unwrap();
+    segment
+        .upsert_point(1, id, NamedVectors::from_ref(name, VectorRef::Sparse(&old)))
+        .unwrap();
+    assert!(segment.delete_vector(2, id, name).unwrap());
+    assert!(!segment.delete_vector(3, id, name).unwrap());
+    segment
+        .upsert_point(4, id, NamedVectors::from_ref(name, VectorRef::Sparse(&new)))
+        .unwrap();
+
+    let query = SparseVector::new(indices, values).unwrap();
+    let hits = segment
+        .search(
+            name,
+            &QueryVector::Nearest(VectorInternal::Sparse(query)),
+            &WithPayload::default(),
+            &WithVector::Bool(false),
+            None,
+            10,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|hit| hit.score).collect::<Vec<_>>(),
+        expected_scores
+    );
 }
 
 /// Byte/half dense raw round-trip: the packed `[T]` blob must survive
@@ -3052,12 +3082,28 @@ fn assert_deferred_points_excluded<F, R, T>(
     let deferred_counts: &[usize] = &[0, 1, 10, 300];
 
     for &n_deferred in deferred_counts {
+        // The operation only reads the segments, so every filter set shares them.
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let segment = create_deferred_segment(&dir, 5, N_POINTS, n_deferred);
+
+        // Deferred state is owned by the id tracker and only set at segment
+        // construction time, so we build a fresh non-deferred segment with the
+        // same total point count to compare against.
+        // On Windows segment creation is extremely IO-heavy; skip the rebuild path
+        // for tests where it noticeably slows the suite down.
+        let no_deferred = (!(need_rebuilt_segment && cfg!(target_os = "windows"))).then(|| {
+            let no_deferred_dir = Builder::new()
+                .prefix("segment_dir_no_deferred")
+                .tempdir()
+                .unwrap();
+            let no_deferred_segment =
+                create_deferred_segment(&no_deferred_dir, 5, N_POINTS + n_deferred, 0);
+            (no_deferred_dir, no_deferred_segment)
+        });
+
         // Test with different types of filters.
         for (filter_set_id, filter_set) in set_of_filters.iter().enumerate() {
             log::debug!("  => deferred points = {n_deferred}; filter-set ID = {filter_set_id}",);
-
-            let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-            let segment = create_deferred_segment(&dir, 5, N_POINTS, n_deferred);
 
             // Search with deferred mode
             let search_res_deferred = operation(&segment, filter_set.filter.as_ref());
@@ -3071,33 +3117,20 @@ fn assert_deferred_points_excluded<F, R, T>(
             }
 
             // Disable deferred points and search again.
-            // On Windows segment creation is extremely IO-heavy; skip the rebuild path
-            // for tests where it noticeably slows the suite down.
-            if need_rebuilt_segment && cfg!(target_os = "windows") {
-                drop(segment);
-                dir.close().unwrap();
+            let Some((_, no_deferred_segment)) = &no_deferred else {
                 continue;
-            }
-
-            // Deferred state is owned by the id tracker and only set at segment
-            // construction time, so we rebuild a fresh non-deferred segment with the
-            // same total point count to compare against.
-            let no_deferred_dir = Builder::new()
-                .prefix("segment_dir_no_deferred")
-                .tempdir()
-                .unwrap();
-            let no_deferred_segment =
-                create_deferred_segment(&no_deferred_dir, 5, N_POINTS + n_deferred, 0);
-
-            let search_res_normal = operation(&no_deferred_segment, filter_set.filter.as_ref());
+            };
+            let search_res_normal = operation(no_deferred_segment, filter_set.filter.as_ref());
             assert_eq!(
                 search_res_normal.len(),
                 filter_set.expected_visible + (filter_set.expected_deferred)(n_deferred)
             );
+        }
 
-            drop(segment);
+        drop(segment);
+        dir.close().unwrap();
+        if let Some((no_deferred_dir, no_deferred_segment)) = no_deferred {
             drop(no_deferred_segment);
-            dir.close().unwrap();
             no_deferred_dir.close().unwrap();
         }
     }

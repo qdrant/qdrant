@@ -29,6 +29,10 @@ impl EdgeShard {
             VectorNameOperations::CreateVectorName(create),
         ) = &operation
         {
+            match requested_vector_params(&create.config) {
+                RequestedVectorParams::Sparse(params) => params.validate(&create.vector_name)?,
+                RequestedVectorParams::Dense(_) => {}
+            }
             self.check_vector_name_create_compatible(&create.vector_name, &create.config)?;
         }
 

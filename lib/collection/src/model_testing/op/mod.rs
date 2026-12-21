@@ -93,7 +93,8 @@ pub(super) enum Op {
     CountByNum(i64),
     /// Verification op: nearest-neighbor search. `exact=true` does a brute-force scan;
     /// `exact=false` goes through the HNSW (dense) or sparse-index path.
-    /// We don't compare scores (float-flaky), only result size and id membership in the model.
+    /// Dense scores are float-flaky, so for dense we check only result size and id membership in
+    /// the model. Sparse scores are exact, so each one must equal the model's dot product.
     Search {
         vector_name: VectorNameBuf,
         query: VectorValue,
@@ -104,8 +105,8 @@ pub(super) enum Op {
     },
     /// Verification op: nearest-neighbor search via the Query API (`ScoringQuery::Vector(Nearest)`),
     /// the unified entrypoint that also backs prefetch/fusion. We exercise only the plain Nearest
-    /// shape here for basic coverage. Like `Search`, scores are float-flaky so we check only result
-    /// size bounds and id membership in the model.
+    /// shape here for basic coverage. Checked like `Search`: size bounds and id membership, plus
+    /// exact scores for sparse.
     Query {
         vector_name: VectorNameBuf,
         query: VectorValue,
