@@ -359,18 +359,6 @@ impl ShardReplicaSet {
             (updatable, remotes.len())
         };
 
-        // Locally disabled peers miss this update, persist them before sending it
-        if let Err(err) = self.save_locally_disabled() {
-            if !self.locally_disabled_peers.read().is_empty() {
-                return Err(err);
-            }
-            log::error!(
-                "Failed to save locally disabled peers of shard {}:{}: {err}",
-                self.collection_id,
-                self.shard_id,
-            );
-        }
-
         let local = self.local.read().await;
         let replica_count = usize::from(local.is_some()) + total_remotes;
 
@@ -398,6 +386,19 @@ impl ShardReplicaSet {
                 "The replica set for shard {} on peer {this_peer_id} has no active replica",
                 self.shard_id,
             )));
+        }
+
+        // Locally disabled peers miss this update, persist them before sending it.
+        // Done after the remote and local replicas were picked, to cover every skipped peer.
+        if let Err(err) = self.save_locally_disabled() {
+            if !self.locally_disabled_peers.read().is_empty() {
+                return Err(err);
+            }
+            log::error!(
+                "Failed to save locally disabled peers of shard {}:{}: {err}",
+                self.collection_id,
+                self.shard_id,
+            );
         }
 
         let current_clock_tick = clock.tick_once();
@@ -1099,14 +1100,35 @@ mod tests {
 
     #[tokio::test]
     async fn test_locally_disabled_peer_is_reported_after_restart() {
+        check_locally_disabled_peer_is_reported_after_restart(
+            ReplicaState::Active,
+            Some(ReplicaState::Active),
+        )
+        .await;
+    }
+
+    /// `ReshardingScaleDown` peers are deactivated without `from_state`
+    #[tokio::test]
+    async fn test_locally_disabled_scale_down_peer_is_reported_after_restart() {
+        check_locally_disabled_peer_is_reported_after_restart(
+            ReplicaState::ReshardingScaleDown,
+            None,
+        )
+        .await;
+    }
+
+    async fn check_locally_disabled_peer_is_reported_after_restart(
+        peer_state: ReplicaState,
+        from_state: Option<ReplicaState>,
+    ) {
         let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
         let rs = new_shard_replica_set(&collection_dir).await;
 
-        rs.set_replica_state(2, ReplicaState::Active).await.unwrap();
+        rs.set_replica_state(2, peer_state).await.unwrap();
         rs.set_replica_state(3, ReplicaState::Active).await.unwrap();
 
         // Peer 2 failed an earlier update, its deactivation is not committed in consensus
-        rs.add_locally_disabled(None, 2, Some(ReplicaState::Active));
+        rs.add_locally_disabled(None, 2, from_state);
         assert!(rs.is_locally_disabled(2));
 
         // This update skips peer 2
@@ -1153,11 +1175,11 @@ mod tests {
         )
         .await;
 
-        assert_eq!(rs.peer_state(2), Some(ReplicaState::Active));
+        assert_eq!(rs.peer_state(2), Some(peer_state));
         assert!(rs.is_locally_disabled(2));
 
         rs.sync_local_state(|_, _| Vec::new()).unwrap();
-        assert!(notified.lock().contains(&(2, Some(ReplicaState::Active))),);
+        assert!(notified.lock().contains(&(2, from_state)));
     }
 
     const TEST_OPTIMIZERS_CONFIG: OptimizersConfig = OptimizersConfig {

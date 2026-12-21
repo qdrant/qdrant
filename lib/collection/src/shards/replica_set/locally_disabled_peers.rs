@@ -31,10 +31,14 @@ impl Registry {
         self.locally_disabled_peers.entry(peer_id).or_default();
     }
 
-    pub fn disable_peer_with_from_state(&mut self, peer_id: PeerId, from_state: ReplicaState) {
+    pub fn disable_peer_with_from_state(
+        &mut self,
+        peer_id: PeerId,
+        from_state: Option<ReplicaState>,
+    ) {
         self.locally_disabled_peers
             .entry(peer_id)
-            .or_insert_with(|| (Backoff::default(), Some(from_state)));
+            .or_insert_with(|| (Backoff::default(), from_state));
     }
 
     pub fn disable_peer_and_notify_if_elapsed(

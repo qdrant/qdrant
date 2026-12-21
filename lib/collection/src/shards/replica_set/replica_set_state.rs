@@ -21,17 +21,26 @@ pub struct ReplicaSetState {
     /// Locally disabled peers, which may not be deactivated in consensus yet.
     /// Kept on disk, so they are reported to consensus again after a restart.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pending_deactivations: HashMap<PeerId, Option<ReplicaState>>,
+    pending_deactivations: HashMap<PeerId, PendingDeactivation>,
+}
+
+/// A locally disabled peer, which may not be deactivated in consensus yet
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+pub struct PendingDeactivation {
+    /// Consensus state of the peer when it was disabled
+    pub state: ReplicaState,
+    /// State expected by the deactivation proposal, if any
+    pub from_state: Option<ReplicaState>,
 }
 
 impl ReplicaSetState {
-    pub fn pending_deactivations(&self) -> &HashMap<PeerId, Option<ReplicaState>> {
+    pub fn pending_deactivations(&self) -> &HashMap<PeerId, PendingDeactivation> {
         &self.pending_deactivations
     }
 
     pub fn set_pending_deactivations(
         &mut self,
-        pending_deactivations: HashMap<PeerId, Option<ReplicaState>>,
+        pending_deactivations: HashMap<PeerId, PendingDeactivation>,
     ) {
         self.pending_deactivations = pending_deactivations;
     }

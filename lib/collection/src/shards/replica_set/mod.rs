@@ -22,7 +22,7 @@ use std::time::Duration;
 use common::budget::ResourceBudget;
 use common::fs::sync_parent_dir_async;
 use common::save_on_disk::SaveOnDisk;
-use replica_set_state::{ReplicaSetState, ReplicaState};
+use replica_set_state::{PendingDeactivation, ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
 use segment::types::{SeqNumberType, ShardKey, StrictModeConfig};
 use serde::{Deserialize, Serialize};
@@ -389,11 +389,8 @@ impl ShardReplicaSet {
         {
             let state = replica_set.replica_state.read();
             let mut locally_disabled_peers = replica_set.locally_disabled_peers.write();
-            for (&peer_id, &from_state) in state.pending_deactivations() {
-                let Some(from_state) = from_state else {
-                    continue;
-                };
-                if state.get_peer_state(peer_id) != Some(from_state) {
+            for (&peer_id, pending) in state.pending_deactivations() {
+                if state.get_peer_state(peer_id) != Some(pending.state) {
                     continue;
                 }
                 let other_peers = state
@@ -404,7 +401,7 @@ impl ShardReplicaSet {
                 {
                     continue;
                 }
-                locally_disabled_peers.disable_peer_with_from_state(peer_id, from_state);
+                locally_disabled_peers.disable_peer_with_from_state(peer_id, pending.from_state);
             }
         }
 
@@ -1423,11 +1420,14 @@ impl ShardReplicaSet {
                 .read()
                 .disabled_peers()
                 .into_iter()
-                .filter(|&(peer_id, from_state)| {
-                    from_state.is_some_and(|from_state| {
-                        from_state != ReplicaState::Dead
-                            && rs.get_peer_state(peer_id) == Some(from_state)
-                    })
+                .filter_map(|(peer_id, from_state)| {
+                    // Keep the observed state apart from the proposal precondition, which is
+                    // `None` for some states, so every disabled peer is restored after a restart
+                    let state = rs.get_peer_state(peer_id)?;
+                    if state == ReplicaState::Dead || from_state.is_some_and(|from| from != state) {
+                        return None;
+                    }
+                    Some((peer_id, PendingDeactivation { state, from_state }))
                 })
                 .collect();
 
