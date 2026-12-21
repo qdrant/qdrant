@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::max;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use shard::segment_holder::quantization::ShardQuantization;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
+use super::auto_oversampling::with_auto_oversampling;
 use super::search_plan::{Sampling, candidate_limit};
 use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment};
 use super::shard_rescore::{RescoreJob, rescore_in_segment};
@@ -397,6 +399,17 @@ impl SegmentsSearcher {
             // Quantization configs of these same segments, kept by the holder: candidates of
             // segments with different configs can't be compared (see `search_plan`)
             (locked_segments, segments_lock.quantization())
+        };
+
+        // `auto` sizes the rescoring of requests that leave `oversampling` unset
+        let batch_request = match rescoring_strategy {
+            RescoringStrategy::Auto => {
+                match with_auto_oversampling(&batch_request, &shard_quantization) {
+                    Cow::Borrowed(_) => batch_request,
+                    Cow::Owned(batch) => Arc::new(batch),
+                }
+            }
+            RescoringStrategy::BySegment | RescoringStrategy::ByShard => batch_request,
         };
 
         let context = SearchContext {

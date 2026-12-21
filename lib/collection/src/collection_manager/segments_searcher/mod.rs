@@ -1,5 +1,7 @@
 //! Search and read operations over all segments of a local shard.
 
+/// How much `auto` rescores a request that leaves `oversampling` unset
+mod auto_oversampling;
 /// BM25 ranking over a text index: [`SegmentsSearcher::score_bm25`]
 mod bm25;
 /// Shard-wide statistics gathered before a search: [`SegmentsSearcher::prepare_query_context`]
