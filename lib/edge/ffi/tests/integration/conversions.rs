@@ -1,17 +1,33 @@
 use std::collections::HashMap;
+use std::str::FromStr as _;
 use std::sync::Arc;
 
-use qdrant_edge_ffi::config::{Distance, EdgeConfig, VectorDataConfig};
+use qdrant_edge_ffi::config::{
+    Distance, EdgeConfig, Memory, VectorDataConfig, VectorStorageDatatype,
+};
 use qdrant_edge_ffi::error::EdgeError;
 use qdrant_edge_ffi::filter::{
     AnyVariants, Condition, FieldCondition, Filter, GeoLineString, GeoPoint, GeoPolygon, GeoRadius,
-    Match,
+    Match, MinShould, RangeDatetime, RangeFloat, ValuesCount,
 };
 use qdrant_edge_ffi::types::{PointId, WithPayload};
-use qdrant_edge_ffi::{CountRequest, EdgeShard};
+use qdrant_edge_ffi::update::UpdateOperation;
+use qdrant_edge_ffi::{
+    Bm25Params, BoolIndexParams, CountRequest, DatetimeIndexParams, EdgeShard, FloatIndexParams,
+    GeoIndexParams, IntegerIndexParams, KeywordIndexParams, Language, OrderBy, PayloadIndexParams,
+    ScoringQuery, SnowballLanguage, StartFrom, Stemmer, Stopwords, TextIndexParams,
+    TextQueryScoring, TextScoringParams, TextScoringType, TokenizerType, UuidIndexParams,
+};
+use segment::data_types::index as segment_index;
+use segment::data_types::order_by::OrderBy as SegmentOrderBy;
+use segment::index::field_index::full_text_index::Bm25Params as SegmentBm25Params;
+use segment::json_path::JsonPath;
 use segment::types::{
-    AnyVariants as SegmentAnyVariants, Condition as SegmentCondition, Filter as SegmentFilter,
-    Match as SegmentMatch, MatchAny, MatchExcept, PointIdType, WithPayloadInterface,
+    AnyVariants as SegmentAnyVariants, Condition as SegmentCondition,
+    FieldCondition as SegmentFieldCondition, Filter as SegmentFilter, GeoPoint as SegmentGeoPoint,
+    Match as SegmentMatch, MatchAny, MatchExcept, Memory as SegmentMemory, PayloadSchemaParams,
+    PayloadSchemaType as SegmentPayloadSchemaType, PayloadSelector, PointIdType,
+    VectorStorageDatatype as SegmentVectorStorageDatatype, WithPayloadInterface,
 };
 
 // ── PointId / UUID ────────────────────────────────────────────────────────────
@@ -44,9 +60,6 @@ fn num_point_id_converts() {
 
 #[test]
 fn out_of_range_geo_point_returns_error() {
-    use qdrant_edge_ffi::filter::GeoPoint;
-    use segment::types::GeoPoint as SegmentGeoPoint;
-
     let bad = GeoPoint {
         lon: 10.0,
         lat: 999.0,
@@ -57,9 +70,6 @@ fn out_of_range_geo_point_returns_error() {
 
 #[test]
 fn valid_geo_point_converts() {
-    use qdrant_edge_ffi::filter::GeoPoint;
-    use segment::types::GeoPoint as SegmentGeoPoint;
-
     let good = GeoPoint {
         lon: 13.4,
         lat: 52.5,
@@ -674,7 +684,6 @@ fn field_condition_no_predicate_returns_error() {
 /// from a Qdrant server.
 #[test]
 fn field_condition_multiple_predicates_rejected() {
-    use qdrant_edge_ffi::filter::{RangeFloat, ValuesCount};
     let cond = Condition::Field {
         condition: FieldCondition {
             key: "tags".to_string(),
@@ -712,9 +721,6 @@ fn field_condition_multiple_predicates_rejected() {
 /// without loss.
 #[test]
 fn turbo4_datatype_round_trips() {
-    use qdrant_edge_ffi::config::VectorStorageDatatype;
-    use segment::types::VectorStorageDatatype as SegmentVectorStorageDatatype;
-
     let ffi_turbo = VectorStorageDatatype::Turbo4;
     let seg = SegmentVectorStorageDatatype::from(ffi_turbo);
     assert!(
@@ -777,8 +783,6 @@ fn nested_condition_converts() {
 
 #[test]
 fn text_match_variants_convert() {
-    use segment::types::Match as SegmentMatch;
-
     let cases = vec![
         Match::TextAny {
             text_any: "a b".to_string(),
@@ -805,9 +809,6 @@ fn text_match_variants_convert() {
 
 #[test]
 fn datetime_range_converts_and_rejects_garbage() {
-    use qdrant_edge_ffi::filter::RangeDatetime;
-    use segment::types::FieldCondition as SegmentFieldCondition;
-
     let base = |datetime_range: Option<RangeDatetime>| FieldCondition {
         key: "ts".to_string(),
         r#match: None,
@@ -856,8 +857,6 @@ fn datetime_range_converts_and_rejects_garbage() {
 
 #[test]
 fn min_should_converts() {
-    use qdrant_edge_ffi::filter::MinShould;
-
     let filter = Filter {
         must: None,
         should: None,
@@ -883,8 +882,6 @@ fn min_should_converts() {
 
 #[test]
 fn with_payload_exclude_converts_to_selector() {
-    use segment::types::PayloadSelector;
-
     let w = WithPayload::Exclude {
         fields: vec!["secret".to_string()],
     };
@@ -903,9 +900,6 @@ fn with_payload_exclude_converts_to_selector() {
 
 #[test]
 fn order_by_start_from_converts() {
-    use qdrant_edge_ffi::{OrderBy, StartFrom};
-    use segment::data_types::order_by::OrderBy as SegmentOrderBy;
-
     let ok = OrderBy {
         key: "ts".to_string(),
         direction: None,
@@ -931,12 +925,6 @@ fn order_by_start_from_converts() {
 
 #[test]
 fn payload_index_params_all_variants_convert_to_matching_engine_type() {
-    use qdrant_edge_ffi::{
-        BoolIndexParams, DatetimeIndexParams, FloatIndexParams, GeoIndexParams, IntegerIndexParams,
-        KeywordIndexParams, PayloadIndexParams, TextIndexParams, UuidIndexParams,
-    };
-    use segment::types::{PayloadSchemaParams, PayloadSchemaType as SegmentPayloadSchemaType};
-
     let cases = vec![
         (
             PayloadIndexParams::Keyword {
@@ -1046,9 +1034,6 @@ fn payload_index_params_all_variants_convert_to_matching_engine_type() {
 
 #[test]
 fn integer_index_params_both_capabilities_disabled_rejected() {
-    use qdrant_edge_ffi::update::UpdateOperation;
-    use qdrant_edge_ffi::{IntegerIndexParams, PayloadIndexParams};
-
     let r = UpdateOperation::create_field_index_with_params(
         "rank".to_string(),
         PayloadIndexParams::Integer {
@@ -1083,9 +1068,6 @@ fn integer_index_params_both_capabilities_disabled_rejected() {
 
 #[test]
 fn payload_index_params_bad_field_name_rejected() {
-    use qdrant_edge_ffi::update::UpdateOperation;
-    use qdrant_edge_ffi::{KeywordIndexParams, PayloadIndexParams};
-
     let r = UpdateOperation::create_field_index_with_params(
         "bad[".to_string(),
         PayloadIndexParams::Keyword {
@@ -1103,14 +1085,6 @@ fn payload_index_params_bad_field_name_rejected() {
 
 #[test]
 fn text_index_params_full_fidelity_round_trip() {
-    use qdrant_edge_ffi::config::Memory;
-    use qdrant_edge_ffi::{
-        Language, PayloadIndexParams, SnowballLanguage, Stemmer, Stopwords, TextIndexParams,
-        TextScoringParams, TextScoringType, TokenizerType,
-    };
-    use segment::data_types::index as segment_index;
-    use segment::types::PayloadSchemaParams;
-
     let params = PayloadIndexParams::Text {
         config: TextIndexParams {
             tokenizer: Some(TokenizerType::Multilingual),
@@ -1221,9 +1195,6 @@ fn text_index_params_full_fidelity_round_trip() {
 
 #[test]
 fn stemmer_disabled_round_trips_as_explicit_opt_out() {
-    use qdrant_edge_ffi::Stemmer;
-    use segment::data_types::index as segment_index;
-
     let engine = segment_index::StemmingAlgorithm::from(Stemmer::Disabled);
     assert!(matches!(
         engine,
@@ -1234,9 +1205,6 @@ fn stemmer_disabled_round_trips_as_explicit_opt_out() {
 
 #[test]
 fn stopwords_duplicates_collapse_on_write() {
-    use qdrant_edge_ffi::{Language, Stopwords};
-    use segment::data_types::index as segment_index;
-
     let engine = segment_index::StopwordsInterface::from(Stopwords::Set {
         languages: Some(vec![Language::English, Language::English]),
         custom: Some(vec!["a".to_string(), "a".to_string(), "b".to_string()]),
@@ -1256,11 +1224,6 @@ fn stopwords_duplicates_collapse_on_write() {
 #[test]
 #[allow(deprecated)]
 fn legacy_on_disk_flag_resolves_to_memory_on_read() {
-    use qdrant_edge_ffi::PayloadIndexParams;
-    use qdrant_edge_ffi::config::Memory;
-    use segment::data_types::index as segment_index;
-    use segment::types::{Memory as SegmentMemory, PayloadSchemaParams};
-
     let keyword = |on_disk: Option<bool>, memory: Option<SegmentMemory>| {
         PayloadSchemaParams::Keyword(segment_index::KeywordIndexParams {
             r#type: segment_index::KeywordIndexType::Keyword,
@@ -1298,9 +1261,6 @@ fn legacy_on_disk_flag_resolves_to_memory_on_read() {
 /// unset, and refuses a field that is not a valid JSON path.
 #[test]
 fn text_query_converts() {
-    use qdrant_edge_ffi::{Bm25Params, ScoringQuery, TextQueryScoring};
-    use segment::index::field_index::full_text_index::Bm25Params as SegmentBm25Params;
-
     let text = |field: &str, scoring| ScoringQuery::Text {
         field: field.to_string(),
         query: "quick fox".to_string(),
@@ -1345,13 +1305,6 @@ fn text_query_converts() {
 /// a path that doesn't parse is rejected.
 #[test]
 fn payload_index_params_nested_round_trips() {
-    use std::str::FromStr as _;
-
-    use qdrant_edge_ffi::update::UpdateOperation;
-    use qdrant_edge_ffi::{KeywordIndexParams, PayloadIndexParams};
-    use segment::json_path::JsonPath;
-    use segment::types::PayloadSchemaParams;
-
     let keyword = |nested: &str| PayloadIndexParams::Keyword {
         config: KeywordIndexParams {
             is_tenant: None,

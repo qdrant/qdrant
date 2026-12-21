@@ -36,9 +36,25 @@ impl SearchResultAggregator {
         }
     }
 
+    /// Whether the aggregator would not keep `point`, nor any point that is not better: it is
+    /// full of points that are not worse.
+    pub fn rejects(&self, point: &ScoredPoint) -> bool {
+        match &self.queue {
+            Some(queue) => queue.is_full() && queue.top().is_some_and(|lowest| lowest >= point),
+            None => true,
+        }
+    }
+
     pub fn into_vec(self) -> Vec<ScoredPoint> {
         self.queue
             .map(|queue| queue.into_sorted_vec())
+            .unwrap_or_default()
+    }
+
+    /// The points in arbitrary order, without the cost of sorting them.
+    pub fn into_unsorted_vec(self) -> Vec<ScoredPoint> {
+        self.queue
+            .map(|queue| queue.into_unsorted_vec())
             .unwrap_or_default()
     }
 

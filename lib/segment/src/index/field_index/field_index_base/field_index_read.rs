@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
 
 use super::payload_field_index::PayloadFieldIndexRead;
@@ -67,7 +68,20 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     /// Used by rescore-formula value lookup; mirrors the shape of
     /// [`PayloadFieldIndexRead::condition_checker`] (build a closure
     /// once, invoke per point).
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    ///
+    /// `queried_points` is not a filter: it is the complete set of points the
+    /// returned closure will be called with. An index on cold storage (currently
+    /// only a cold on-disk map index) reads the values of all `queried_points`
+    /// here, in one batched read, so that each call is an in-memory lookup
+    /// instead of a storage round trip. Other indexes ignore `queried_points`
+    /// and read each point when it is asked for.
+    ///
+    /// Calling the closure with a point outside `queried_points` is a bug: a
+    /// cold map index panics on it.
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        queried_points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q;
 
@@ -97,7 +111,7 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Option<Vec<ScoredPointOffset>>>;
 

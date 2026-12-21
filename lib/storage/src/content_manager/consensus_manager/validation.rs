@@ -37,9 +37,9 @@ pub(super) fn compare(
     }
 
     if report.is_empty() {
-        log::debug!("Consensus state machine matches applied state");
         None
     } else {
+        let report: Vec<_> = report.iter().map(ToString::to_string).collect();
         Some(report.join(", "))
     }
 }
@@ -53,6 +53,7 @@ pub fn read_shallow_state(toc: &impl CollectionContainer, persistent: &Persisten
         peer_metadata_by_id: persistent.peer_metadata_by_id.read().clone(),
         cluster_metadata: persistent.cluster_metadata.clone(),
         quota_config: toc.quota_config(),
+        shared_indexing: toc.shared_indexing_config(),
     }
 }
 
@@ -69,6 +70,7 @@ fn target_collections(operation: &ConsensusOperations, state: &ClusterState) -> 
         | ConsensusOperations::UpdatePeerMetadata { .. }
         | ConsensusOperations::UpdateClusterMetadata { .. }
         | ConsensusOperations::SetQuotaConfig(_)
+        | ConsensusOperations::SetSharedIndexing(_)
         | ConsensusOperations::RequestSnapshot
         | ConsensusOperations::ReportSnapshot { .. } => return Vec::new(),
     };

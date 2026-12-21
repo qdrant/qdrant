@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use common::types::{DeferredBehavior, PointOffsetType};
+use common::types::DeferredBehavior;
 use itertools::Itertools;
 
 use super::StructPayloadIndexReadView;
@@ -16,10 +16,9 @@ use crate::index::query_estimator::{
     combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
     invert_estimation,
 };
-use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
-use crate::index::query_optimization::point_set::{PointSet, PointSetContext};
+use crate::index::query_optimization::point_set::{PointSet, PointSetBuilder, PointSetContext};
 use crate::payload_storage::PayloadStorageRead;
 use crate::types::{Condition, FieldCondition, Filter, MinShould};
 use crate::vector_storage::VectorStorageRead;
@@ -63,7 +62,6 @@ where
         deferred_behavior: DeferredBehavior,
         materialization: Option<MaterializationHint<'_>>,
     ) -> OperationResult<(OptimizedFilter<'b>, CardinalityEstimation)> {
-        let mut filter_estimations: Vec<CardinalityEstimation> = vec![];
         let Filter {
             should,
             min_should,
@@ -71,14 +69,13 @@ where
             must_not,
         } = filter;
 
-        let (should, estimation) = self.optimize_should(
+        let (should, should_estimation) = self.optimize_should(
             should.as_deref().unwrap_or(&[]),
             payload_provider.clone(),
             total,
             deferred_behavior,
             materialization,
         )?;
-        filter_estimations.push(estimation);
 
         let (min_should, min_should_count) = match min_should.as_ref() {
             Some(MinShould {
@@ -87,7 +84,7 @@ where
             }) => (conditions.as_slice(), *min_count),
             None => (&[][..], 0),
         };
-        let (min_should, estimation) = self.optimize_min_should(
+        let (min_should, min_should_estimation) = self.optimize_min_should(
             min_should,
             min_should_count,
             payload_provider.clone(),
@@ -95,28 +92,38 @@ where
             deferred_behavior,
             materialization,
         )?;
-        filter_estimations.push(estimation);
 
-        let (must, estimation) = self.optimize_must(
+        let (must, must_estimation) = self.optimize_must(
             must.as_deref().unwrap_or(&[]),
             payload_provider.clone(),
             total,
             deferred_behavior,
             materialization,
         )?;
-        filter_estimations.push(estimation);
 
-        let (must_not, estimation) = self.optimize_must_not(
+        let (must_not, must_not_estimation) = self.optimize_must_not(
             must_not.as_deref().unwrap_or(&[]),
             payload_provider,
             total,
             deferred_behavior,
             materialization,
         )?;
-        filter_estimations.push(estimation);
 
         let optimized_filter =
-            OptimizedFilter::new(should, min_should, min_should_count, must, must_not);
+            OptimizedFilter::new(should, min_should, min_should_count, must, must_not)
+                .ordered_by_estimations(
+                    &should_estimation,
+                    &min_should_estimation,
+                    &must_estimation,
+                    &must_not_estimation,
+                    total,
+                );
+        let filter_estimations = [
+            should_estimation,
+            min_should_estimation,
+            must_estimation,
+            must_not_estimation,
+        ];
 
         Ok((
             optimized_filter,
@@ -151,7 +158,7 @@ where
                     ConvertedCondition::Posting(posting) => {
                         // A posting is only read when there is a hint, so a context too.
                         let context = context.expect("posting read without a hint");
-                        ConditionCheckerEnum::Points(Arc::new(PointSet::union(
+                        ConditionCheckerEnum::Points(Arc::new(PointSet::union_sets(
                             vec![posting],
                             context,
                         )))
@@ -201,9 +208,12 @@ where
                         self.condition_cardinality(condition, None, deferred_behavior)?;
                     if let Some(hint) = materialization
                         && let Condition::Field(field_condition) = condition
-                        && !hint.is_primary(condition)
-                        && let Some(posting) =
-                            self.read_posting(field_condition, &estimation, hint.expected_checks)?
+                        && let Some(posting) = self.read_posting(
+                            field_condition,
+                            hint.is_primary(condition),
+                            &estimation,
+                            hint,
+                        )?
                     {
                         return Ok((ConvertedCondition::Posting(posting), estimation));
                     }
@@ -325,8 +335,8 @@ where
             deferred_behavior,
             materialization,
         )?;
-        // More probable conditions first, as it will be reverted
-        converted.sort_by_key(|(_, estimation)| estimation.exp);
+        // More probable conditions first: a point is rejected by the first one it matches
+        converted.sort_by_key(|(_, estimation)| Reverse(estimation.exp));
         let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
         // None of the conditions may match: one set of the points matching any of them.
         let conditions = merge_postings(
@@ -357,12 +367,16 @@ where
     /// Read the posting list of `condition`, if that is cheaper than checking the
     /// expected points through the index one by one
     /// (see [`ExpectedChecks::reads_posting`]).
+    ///
+    /// [`ExpectedChecks::reads_posting`]: crate::index::query_optimization::expected_checks::ExpectedChecks::reads_posting
     fn read_posting(
         &self,
         condition: &FieldCondition,
+        is_primary: bool,
         estimation: &CardinalityEstimation,
-        expected_checks: ExpectedChecks,
-    ) -> OperationResult<Option<Vec<PointOffsetType>>> {
+        hint: MaterializationHint<'_>,
+    ) -> OperationResult<Option<PointSet>> {
+        let expected_checks = hint.expected_checks;
         if !reads_posting_list(condition) {
             return Ok(None);
         }
@@ -370,11 +384,19 @@ where
             return Ok(None);
         };
         for index in indexes {
+            // In RAM, checking a primary's own candidates costs less than reading its posting again
+            if is_primary && !index.is_cold() {
+                continue;
+            }
             if !expected_checks.reads_posting(estimation.exp, index.is_cold()) {
                 continue;
             }
-            if let Some(points) = index.filter(condition)? {
-                return Ok(Some(points.collect()));
+            let context = hint.point_set_context(self.id_tracker.total_point_count());
+            // Pushed straight into the set: an index that reads its postings in a callback
+            // doesn't collect them for an iterator first.
+            let mut builder = PointSetBuilder::for_posting(estimation.exp, context);
+            if index.filter_into(condition, &mut builder)? {
+                return Ok(Some(builder.build()));
             }
         }
         Ok(None)

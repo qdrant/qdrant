@@ -16,6 +16,9 @@ use crate::content_manager::consensus_state_machine::{
 use crate::content_manager::errors::{StorageError, StorageResult};
 
 impl TableOfContent {
+    /// Apply one planned action, returning runtime failures as service errors for replay.
+    ///
+    /// The consensus manager adds the action to the error description.
     pub(super) fn apply_action_sync(&self, action: Action) -> StorageResult<()> {
         self.general_runtime
             .block_on(self.apply_action(&action))
@@ -23,7 +26,7 @@ impl TableOfContent {
                 if let StorageError::ServiceError { .. } = error {
                     error
                 } else {
-                    StorageError::service_error(format!("Failed to apply {action:?}: {error}"))
+                    StorageError::service_error(error.to_string())
                 }
             })
     }
@@ -71,6 +74,9 @@ impl TableOfContent {
                     }
                     CollectionConfigDiff::Metadata(metadata) => {
                         collection.update_metadata(metadata.clone()).await?;
+                    }
+                    CollectionConfigDiff::RescoringStrategy(strategy) => {
+                        collection.update_rescoring_strategy(*strategy).await?;
                     }
                 }
 
@@ -232,10 +238,13 @@ impl TableOfContent {
                 peer_id,
                 state,
             } => {
-                self.get_collection_unchecked(collection)
-                    .await?
+                let collection = self.get_collection_unchecked(collection).await?;
+                collection
                     .apply_replica_state(*shard_id, *peer_id, *state)
                     .await?;
+
+                // A replica that rejected the deletes of its cleanup may accept them now
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -265,6 +274,9 @@ impl TableOfContent {
                 })?;
 
                 replica_set.remove_peer(*peer_id).await?;
+
+                // A removed local replica drops its marker
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -403,6 +415,9 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
+                // Clearing the resharding unblocks the shards marked during it
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -414,14 +429,17 @@ impl TableOfContent {
                 Ok(())
             }
 
-            Action::DeleteMigratedPoints { collection, key } => {
+            Action::MarkScaleDownReceivers { collection, key } => {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder
                     .read()
                     .await
-                    .scale_down_cleanup_points(key)
+                    .mark_scale_down_receivers(key)
                     .await?;
+
+                // Usually still blocked by the resharding, clearing it triggers again
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -431,6 +449,8 @@ impl TableOfContent {
                 let shard_holder = collection.shards_holder();
                 shard_holder.write().await.revert_resharding_hashring(key);
 
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -438,6 +458,9 @@ impl TableOfContent {
                 collection,
                 transfer,
             } => {
+                #[cfg(feature = "staging")]
+                crate::content_manager::staging::crash_before_transfer_register();
+
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder
@@ -482,6 +505,9 @@ impl TableOfContent {
                     TransferOutcome::Abort => shard_holder.register_abort_transfer(key)?,
                 };
 
+                // The last action of a transfer end, the source and target are no proxies anymore
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -505,7 +531,8 @@ impl TableOfContent {
             | Action::RemovePeer { .. }
             | Action::SetPeerMetadata { .. }
             | Action::SetClusterMetadataKey { .. }
-            | Action::SetQuotaConfig { .. } => Err(StorageError::service_error(format!(
+            | Action::SetQuotaConfig { .. }
+            | Action::SetSharedIndexing { .. } => Err(StorageError::service_error(format!(
                 "Action applier does not support {action:?}"
             ))),
 
@@ -591,10 +618,11 @@ impl TableOfContent {
             .await?;
             collection.print_warnings().await;
             let collection = Arc::new(collection);
-            self.collections
-                .write()
-                .await
-                .insert(name.to_string(), collection.clone());
+            let mut collections = self.collections.write().await;
+            // Under the lock, so `enable_marker_cleanup` either finds it or has set the flag already
+            self.enable_marker_cleanup_if_enabled(&collection);
+            collections.insert(name.to_string(), collection.clone());
+            drop(collections);
             self.telemetry.init_snapshot_telemetry(name);
             collection
         };

@@ -2185,6 +2185,41 @@ def test_strict_mode_group_by_unindexed(collection_name):
     assert response.ok
 
 
+def test_strict_mode_group_by_integer_index_default_lookup(collection_name):
+    # integer index with `lookup` left unset, which defaults to true
+    request_with_validation(
+        api='/collections/{collection_name}/index',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "field_name": "count",
+            "field_schema": {
+                "type": "integer",
+                "range": True,
+            }
+        }
+    ).raise_for_status()
+
+    set_strict_mode(collection_name, {
+        "enabled": True,
+        "unindexed_filtering_retrieve": False,
+    })
+
+    response = request_with_validation(
+        api="/collections/{collection_name}/points/query/groups",
+        method="POST",
+        path_params={"collection_name": collection_name},
+        body={
+            "query": [1.0, 0.0, 0.0, 0.0],
+            "limit": 10,
+            "group_by": "count",
+            "group_size": 3,
+        },
+    )
+    assert response.ok, response.json()
+
+
 def test_strict_mode_full_scan(full_collection_name):
     collection_name = full_collection_name
 

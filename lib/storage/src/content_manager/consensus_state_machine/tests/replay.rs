@@ -9,7 +9,8 @@ use proptest::prelude::*;
 use super::prop::*;
 use super::*;
 use crate::content_manager::collection_meta_ops::{
-    AliasOperations, ChangeAliasesOperation, RenameAlias,
+    AliasOperations, ChangeAliasesOperation, RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION,
+    RenameAlias,
 };
 use crate::content_manager::errors::StorageError;
 
@@ -105,7 +106,7 @@ proptest! {
                         &operation,
                         &actions[..crash_after],
                         &err,
-                    );
+                    ) || dropped_shard_resume_needs_upgrade(&state, &operation, &err);
                     prop_assert!(
                         reached_goal || known_guard_failure,
                         "replay after {} of {} actions was rejected before reaching the goal: {}",
@@ -186,6 +187,35 @@ pub(super) fn replica_removal_guard_may_reject(
     })
 }
 
+/// Peers before `RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION` reject a replica removal
+/// replayed after its scale-up abort dropped the shard
+fn dropped_shard_resume_needs_upgrade(
+    state: &ClusterState,
+    operation: &ConsensusOperations,
+    error: &StorageError,
+) -> bool {
+    let ConsensusOperations::CollectionMeta(operation) = operation else {
+        return false;
+    };
+    let CollectionMetaOperations::UpdateCollection(operation) = operation.as_ref() else {
+        return false;
+    };
+    let Some(changes) = &operation.shard_replica_changes else {
+        return false;
+    };
+    let StorageError::BadRequest { description } = error else {
+        return false;
+    };
+    let Ok(collection) = state.resolve_collection(&operation.collection_name) else {
+        return false;
+    };
+
+    !state.all_peers_at_version(&RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION)
+        && changes.iter().any(|&Change::Remove(shard_id, _)| {
+            *description == format!("Shard {shard_id} of {collection} not found")
+        })
+}
+
 /// Plan `operation` against a copy of `state`
 fn plan(state: &ClusterState, operation: &ConsensusOperations) -> StorageResult<Plan> {
     state_machine(state.clone()).plan(operation)
@@ -197,7 +227,7 @@ fn replay_may_diverge(operation: &ConsensusOperations) -> bool {
         return false;
     };
 
-    rename_alias_may_diverge(operation) || collection_metadata_may_diverge(operation)
+    rename_alias_may_diverge(operation)
 }
 
 /// `RenameAlias` is not idempotent: it moves whatever the alias points at,
@@ -260,19 +290,4 @@ fn rename_alias_may_diverge(operation: &CollectionMetaOperations) -> bool {
     }
 
     renames_pre_existing && renamed.is_subset(&created)
-}
-
-/// Metadata is merged into the config, where a null value removes the key it names. A collection
-/// with no metadata yet takes the whole payload instead, nulls included, and a replay merges that
-/// payload into itself and drops those keys.
-fn collection_metadata_may_diverge(operation: &CollectionMetaOperations) -> bool {
-    let CollectionMetaOperations::UpdateCollection(operation) = operation else {
-        return false;
-    };
-
-    operation
-        .update_collection
-        .metadata
-        .as_ref()
-        .is_some_and(|metadata| metadata.0.values().any(serde_json::Value::is_null))
 }

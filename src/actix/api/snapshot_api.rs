@@ -8,7 +8,6 @@ use actix_multipart::form::MultipartForm;
 use actix_multipart::form::tempfile::TempFile;
 use actix_web::{Responder, Result, delete, get, post, put, web};
 use actix_web_validator as valid;
-use collection::common::file_utils::move_file;
 use collection::common::sha_256;
 use collection::common::snapshot_stream::SnapshotStream;
 use collection::operations::snapshot_ops::{
@@ -28,6 +27,7 @@ use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::{StorageError, StorageResult};
 use storage::content_manager::snapshots::recover::do_recover_from_snapshot;
+use storage::content_manager::snapshots::upload::do_recover_from_uploaded_snapshot;
 use storage::content_manager::snapshots::{
     do_create_full_snapshot, do_delete_collection_snapshot, do_delete_full_snapshot,
     do_list_full_snapshots,
@@ -89,13 +89,9 @@ pub async fn do_get_full_snapshot(
     Ok(snapshot_stream)
 }
 
-pub async fn do_save_uploaded_snapshot(
-    toc: &TableOfContent,
-    collection_name: &str,
-    snapshot: TempFile,
-) -> Result<Url, StorageError> {
-    let filename = snapshot
-        .file_name
+/// Name to store an uploaded snapshot under, taken from the client's file name.
+fn uploaded_snapshot_name(file_name: Option<String>) -> String {
+    file_name
         // Sanitize the file name:
         // - only take the top level path (no directories such as ../)
         // - require the file name to be valid UTF-8
@@ -105,27 +101,7 @@ pub async fn do_save_uploaded_snapshot(
                 .map(|filename| filename.to_owned())
         })
         .and_then(|x| x.to_str().map(|x| x.to_owned()))
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let collection_snapshot_path = toc.snapshots_path_for_collection(collection_name);
-    if !collection_snapshot_path.exists() {
-        log::debug!("Creating missing collection snapshots directory for {collection_name}");
-        toc.create_snapshots_path(collection_name).await?;
-    }
-
-    let path = collection_snapshot_path.join(filename);
-
-    move_file(snapshot.file.path(), &path).await?;
-
-    let absolute_path = fs::canonicalize(&path)?;
-
-    let snapshot_location = Url::from_file_path(&absolute_path).map_err(|_| {
-        StorageError::service_error(format!(
-            "Failed to convert path to URL: {}",
-            absolute_path.display()
-        ))
-    })?;
-
-    Ok(snapshot_location)
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
 }
 
 // Actix specific code
@@ -199,16 +175,12 @@ async fn upload_snapshot(
     // (GHSA-3v92-w72v-j994).
     early_auth: ActixAccessManage,
     dispatcher: web::Data<Dispatcher>,
-    http_client: web::Data<HttpClient>,
     collection: valid::Path<StrictCollectionPath>,
     MultipartForm(form): MultipartForm<SnapshottingForm>,
     params: valid::Query<SnapshotUploadingParam>,
 ) -> impl Responder {
     let auth = early_auth.auth;
     let wait = params.wait;
-
-    // Nothing to verify.
-    let pass = new_unchecked_verification_pass();
 
     let future = async move {
         let snapshot = form.snapshot;
@@ -220,29 +192,14 @@ async fn upload_snapshot(
             }
         }
 
-        let snapshot_location = do_save_uploaded_snapshot(
-            dispatcher.toc(&auth, &pass),
-            &collection.collection_name,
-            snapshot,
-        )
-        .await?;
-
-        // Snapshot is a local file, we do not need an API key for that
-        let http_client = http_client.client(None)?;
-
-        let snapshot_recover = SnapshotRecover {
-            location: snapshot_location,
-            priority: params.priority,
-            checksum: None,
-            api_key: None,
-        };
-
-        do_recover_from_snapshot(
+        // Recover from the upload where it was received, it is only stored on success
+        do_recover_from_uploaded_snapshot(
             dispatcher.get_ref(),
             &collection.collection_name,
-            snapshot_recover,
+            snapshot.file.into_temp_path(),
+            uploaded_snapshot_name(snapshot.file_name),
+            params.priority,
             auth,
-            http_client,
         )
         .await
     };
@@ -263,12 +220,8 @@ async fn recover_from_snapshot(
     let future = async move {
         let snapshot_recover = request.into_inner();
 
-        if !service_config.enable_snapshot_url_recovery
-            && matches!(snapshot_recover.location.scheme(), "http" | "https")
-        {
-            return Err(StorageError::forbidden(
-                "Snapshot recovery from remote URLs is disabled in the configuration",
-            ));
+        if matches!(snapshot_recover.location.scheme(), "http" | "https") {
+            service_config.check_snapshot_url_recovery(&snapshot_recover.location)?;
         }
 
         let http_client = http_client.client(snapshot_recover.api_key.as_deref())?;
@@ -467,13 +420,10 @@ async fn recover_shard_snapshot(
     let pass = new_unchecked_verification_pass();
 
     let future = async move {
-        if !service_config.enable_snapshot_url_recovery
-            && let ShardSnapshotLocation::Url(url) = &request.location
+        if let ShardSnapshotLocation::Url(url) = &request.location
             && matches!(url.scheme(), "http" | "https")
         {
-            return Err(StorageError::forbidden(
-                "Snapshot recovery from remote URLs is disabled in the configuration",
-            ));
+            service_config.check_snapshot_url_recovery(url)?;
         }
 
         let CollectionShardPath {
@@ -785,15 +735,11 @@ async fn recover_partial_snapshot_from(
     let PartialSnapshotRecoverFrom { peer_url, api_key } = request;
     let SnapshottingParam { wait } = query.into_inner();
 
-    if !service_config.enable_snapshot_url_recovery && matches!(peer_url.scheme(), "http" | "https")
+    // The partial snapshot is requested from a path below the peer URL
+    if matches!(peer_url.scheme(), "http" | "https")
+        && let Err(err) = service_config.check_snapshot_url_recovery(&peer_url)
     {
-        return helpers::process_response_error(
-            StorageError::forbidden(
-                "Snapshot recovery from remote URLs is disabled in the configuration",
-            ),
-            tokio::time::Instant::now(),
-            None,
-        );
+        return helpers::process_response_error(err, tokio::time::Instant::now(), None);
     }
 
     // nothing to verify

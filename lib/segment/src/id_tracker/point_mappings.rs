@@ -310,6 +310,27 @@ impl PointMappings {
         true
     }
 
+    /// Grow the slot range to cover `internal_id` without linking it. New slots start deleted,
+    /// and are counted as such. A no-op for slots already in range.
+    ///
+    /// Keeps `internal_id` allocated, so that it is never handed out again: its storages may
+    /// already hold data written for it.
+    pub(crate) fn reserve_slot(&mut self, internal_id: PointOffsetType) {
+        let internal_id_usize = internal_id as usize;
+        if internal_id_usize >= self.internal_to_external.len() {
+            self.internal_to_external
+                .resize(internal_id_usize + 1, PointIdType::NumId(u64::MAX));
+        }
+        if internal_id_usize >= self.deleted.len() {
+            let new_from = self.deleted.len();
+            self.deleted.resize(internal_id_usize + 1, true);
+            if let Some(deferred_from) = self.deferred_internal_id {
+                self.deferred_deleted_count +=
+                    (internal_id_usize + 1).saturating_sub(new_from.max(deferred_from as usize));
+            }
+        }
+    }
+
     /// Mark `internal_id` as soft-deleted. Idempotent on the deleted bit, and
     /// keeps `deferred_deleted_count` in sync — increments only on the
     /// live → tombstoned transition for slots at or above the cutoff. Also
@@ -613,19 +634,7 @@ impl PointMappings {
             .is_some_and(|cutoff| internal_id >= cutoff);
 
         let internal_id_usize = internal_id as usize;
-        if internal_id_usize >= self.internal_to_external.len() {
-            self.internal_to_external
-                .resize(internal_id_usize + 1, PointIdType::NumId(u64::MAX));
-        }
-        if internal_id_usize >= self.deleted.len() {
-            // New slots start deleted, and are counted as such.
-            let new_from = self.deleted.len();
-            self.deleted.resize(internal_id_usize + 1, true);
-            if let Some(deferred_from) = self.deferred_internal_id {
-                self.deferred_deleted_count +=
-                    (internal_id_usize + 1).saturating_sub(new_from.max(deferred_from as usize));
-            }
-        }
+        self.reserve_slot(internal_id);
 
         // Same-track insert; capture the prior head for tombstoning.
         let same_track_prior = match (external_id, is_deferred) {
@@ -892,7 +901,10 @@ fn remove_if_at<K: Ord>(
 
 #[cfg(test)]
 mod set_link_shadow_tests {
+    use common::types::DeferredBehavior;
+
     use super::*;
+    use crate::id_tracker::PointMappingsRefEnum;
 
     fn fresh_mapping(cutoff: Option<PointOffsetType>) -> PointMappings {
         PointMappings::new(
@@ -1029,8 +1041,6 @@ mod set_link_shadow_tests {
 
     #[test]
     fn internal_id_with_behavior_prefers_deferred_on_include_all() {
-        use common::types::DeferredBehavior;
-
         let mut m = fresh_mapping(Some(5));
         m.set_link(ext(7), 2);
         m.set_link(ext(7), 7);
@@ -1049,8 +1059,6 @@ mod set_link_shadow_tests {
 
     #[test]
     fn internal_id_with_behavior_excludes_deferred_only_in_exclude() {
-        use common::types::DeferredBehavior;
-
         // Fresh insert above the cutoff — no active head.
         let mut m = fresh_mapping(Some(5));
         m.set_link(ext(7), 7);
@@ -1069,10 +1077,6 @@ mod set_link_shadow_tests {
 
     #[test]
     fn filter_deferred_and_deleted_skips_shadowed_on_include_all() {
-        use common::types::DeferredBehavior;
-
-        use crate::id_tracker::PointMappingsRefEnum;
-
         // Cutoff = 5. Three points:
         // - ext 7: active at 2, deferred at 7 (active shadowed)
         // - ext 8: active at 3 only (never crossed cutoff)
@@ -1110,10 +1114,6 @@ mod set_link_shadow_tests {
     /// through both forms.
     #[test]
     fn internal_scan_masks_match_iter_internal() {
-        use common::bitvec::BitSliceExt as _;
-
-        use crate::id_tracker::PointMappingsRefEnum;
-
         // Cutoff = 5: ext 7 has a shadowed active (2) plus a deferred head
         // (7), ext 9 is deferred-only (8), ext 10 is dropped (tombstoned 4),
         // and slots 0, 1, 5, 6 are never-linked holes.
@@ -1171,8 +1171,6 @@ mod set_link_shadow_tests {
     /// pre-mutation version.
     #[test]
     fn iter_from_with_behavior_with_deferred_yields_latest_head() {
-        use common::types::DeferredBehavior;
-
         // Cutoff = 5. ext 7: active@2, deferred@9 (active shadowed).
         let mut m = fresh_mapping(Some(5));
         m.set_link(ext(7), 2);

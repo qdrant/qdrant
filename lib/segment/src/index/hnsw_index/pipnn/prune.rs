@@ -3,7 +3,7 @@
 //! Uses the HNSW heuristic (RobustPrune with alpha 1) as HNSW insertion runs it
 //! (`link_with_heuristic`): the candidates best first, then
 //! [`LinksContainer::fill_from_sorted_with_heuristic`], which drops a candidate that scores higher
-//! against a link already selected than against the point. The pair scores come from
+//! against a link already selected than against the point. The pair scores are those of
 //! `score_internal` of the scorer HNSW insertion uses, so quantized vectors are used where
 //! configured.
 //!
@@ -32,29 +32,41 @@
 //! ids per point.
 //!
 //! Points are pruned in jobs of [`POINTS_PER_JOB`] consecutive points on the current rayon pool,
-//! one scorer per job, each writing to its own range of the result. A point's links only depend on
-//! its reservoir and on `score_internal`, so the result doesn't depend on the number of threads.
+//! each writing to its own range of the result. A point's links only depend on its reservoir and
+//! on `score_internal`, so the result doesn't depend on the number of threads.
 //!
-//! Progress: each job adds its points to the counter of the final prune once it's done, see
+//! # Backends
+//!
+//! A [`PruneBackend`] can prune a level in batches instead, see [`prune`]. Each batch is exported
+//! as a [`PruneBatch`] on the current rayon pool while the backend prunes the batch before it,
+//! and the backend's links are taken as they come. Progress is added per batch. The CPU prunes
+//! whatever the backend declines, and the rest of the level after an error of the backend. Host
+//! memory while a batch is built: about 16 B per candidate (its entry in the point's list, then
+//! its id and score in the batch) plus 24 B per point, next to the batch the backend holds (8 B
+//! per candidate). The backend's batch size bounds both.
+//!
+//! # Progress
+//!
+//! Each job adds its points to the counter of the final prune once it's done, see
 //! [`progress`](super::progress).
 
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
-use common::bitvec::BitSlice;
+use common::condition_checker::ConditionChecker as _;
 use common::reason::reason;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use rayon::prelude::*;
 
 use super::hash_prune::Reservoirs;
 use super::progress::Counter;
+use super::prune_backend::{PruneBackend, PruneBatch};
+use super::vectors::IndexBuildVectors;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::links_container::LinksContainer;
-use crate::index::hnsw_index::point_scorer::FilteredScorer;
-use crate::vector_storage::VectorStorageEnum;
-use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
+use crate::vector_storage::NotDeletedChecker;
 
-/// Points pruned per job, with one scorer, and between checks of the stop flag.
+/// Points pruned per job, and between checks of the stop flag.
 ///
 /// The same number HNSW insertion runs per job (`HNSW_BUILD_MAX_PAR_LEN`): about 8 ms of work on
 /// GIST (1M x 960 at level 0, 10.3 s on 12 threads, so about 124 µs per point and
@@ -65,24 +77,109 @@ const POINTS_PER_JOB: usize = 64;
 /// Links of `points` (the points of one level, sorted, distinct, non-deleted), at most `level_m`
 /// each, chosen from their reservoirs by the HNSW heuristic. In the order of `points`.
 ///
-/// Scores with [`FilteredScorer::new_internal`] over `vector_storage` and `quantized_vectors`, as
-/// HNSW insertion does, and skips candidates that `point_deleted` or the storage mark as deleted.
-/// As for HNSW, `point_deleted` must have a flag for every point: missing flags count as deleted.
+/// If `backend` takes the level, it prunes it in batches of its own size, in the order of
+/// `points`, and the CPU prunes the rest if it fails (or declines). Each point is counted once.
+///
+/// Scores pairs as `score_internal` of HNSW insertion's scorer does, with a
+/// [`IndexBuildVectors::pair_scorer`] of `source`, which reads no original vector when it is
+/// quantized. Skips candidates that `not_deleted` rejects.
 ///
 /// Runs in parallel on the current rayon pool, and checks `stopped` before every
 /// [`POINTS_PER_JOB`] points. Adds all of `points` to `progress` by the time it returns, each job
-/// its own once it's done. Fails if a scorer can't be created.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the level and the inputs of HNSW's scorers"
-)]
+/// its own once it's done. Fails if a scorer over the original vectors can't be created.
+#[expect(clippy::too_many_arguments, reason = "the inputs of the final prune")]
 pub(super) fn prune(
     reservoirs: &Reservoirs,
     points: &[PointOffsetType],
     level_m: usize,
-    vector_storage: &VectorStorageEnum,
-    quantized_vectors: Option<&QuantizedVectors>,
-    point_deleted: &BitSlice,
+    source: IndexBuildVectors<'_>,
+    not_deleted: &NotDeletedChecker<'_>,
+    backend: Option<&dyn PruneBackend>,
+    stopped: &AtomicBool,
+    progress: Counter<'_>,
+) -> OperationResult<Vec<Vec<PointOffsetType>>> {
+    check_process_stopped(stopped)?;
+    let pruner = backend
+        .filter(|_| level_m > 0)
+        .and_then(|backend| backend.level(points.len(), reservoirs.capacity(), level_m));
+    let Some(mut pruner) = pruner else {
+        return prune_on_cpu(
+            reservoirs,
+            points,
+            level_m,
+            source,
+            not_deleted,
+            stopped,
+            progress,
+        );
+    };
+    let mut links = Vec::with_capacity(points.len());
+    let export = |chunk: &[PointOffsetType]| {
+        PruneBatch::from_lists(
+            chunk
+                .par_iter()
+                .map(|&point| {
+                    let _scope = ambient::unmeasured_guard(reason("Internal operation"));
+                    candidates(reservoirs, point, not_deleted)
+                })
+                .collect(),
+            level_m,
+        )
+    };
+    let mut chunks = points.chunks(pruner.batch_points().max(1));
+    let mut exported = chunks.next().map(|chunk| (chunk, export(chunk)));
+    while let Some((chunk, batch)) = exported.take() {
+        check_process_stopped(stopped)?;
+        // The next batch is exported while the backend prunes this one, which stays on this
+        // thread: its ambient scope is the caller's
+        let mut next = None;
+        let pruned = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| next = chunks.next().map(|chunk| (chunk, export(chunk))));
+            pruner.prune(&batch)
+        });
+        // The backend logs its own errors; a wrong count is one too
+        let failure = match pruned {
+            Ok(batch_links) if batch_links.len() == chunk.len() => {
+                links.extend(batch_links);
+                progress.add(chunk.len() as u64);
+                exported = next;
+                continue;
+            }
+            Ok(batch_links) => {
+                format!("{} lists for {} points", batch_links.len(), chunk.len())
+            }
+            Err(error) => error.to_string(),
+        };
+        log::debug!(
+            "PiPNN prune backend failed after {} of {} points, the rest of the level on the \
+                 CPU: {failure}",
+            links.len(),
+            points.len(),
+        );
+        break;
+    }
+    // Releases the backend's level before the CPU prunes the rest
+    drop(pruner);
+    let rest = prune_on_cpu(
+        reservoirs,
+        &points[links.len()..],
+        level_m,
+        source,
+        not_deleted,
+        stopped,
+        progress,
+    )?;
+    links.extend(rest);
+    Ok(links)
+}
+
+/// The CPU's prune of `points`, see [`prune`].
+fn prune_on_cpu(
+    reservoirs: &Reservoirs,
+    points: &[PointOffsetType],
+    level_m: usize,
+    source: IndexBuildVectors<'_>,
+    not_deleted: &NotDeletedChecker<'_>,
     stopped: &AtomicBool,
     progress: Counter<'_>,
 ) -> OperationResult<Vec<Vec<PointOffsetType>>> {
@@ -109,25 +206,15 @@ pub(super) fn prune(
                 return Ok(());
             };
             let _scope = ambient::unmeasured_guard(reason("Internal operation"));
-            // One scorer serves every point of the job: `score_internal(a, b)` scores the stored
-            // vectors of `a` and `b`, whatever point the scorer was made for, as HNSW's heuristic
-            // relies on for its pairs too. Without quantization, making a scorer copies the
-            // point's vector into a query, so this is one copy per job instead of per point.
-            // Scorers aren't `Send`, so threads can't share them through a pool.
-            let scorer = FilteredScorer::new_internal(
-                first,
-                vector_storage,
-                quantized_vectors,
-                None,
-                point_deleted,
-            )?;
+            // One scorer per job: over the originals, making one copies a point's vector
+            let scorer = source.pair_scorer(first)?;
             // Reused, so each point's links are allocated once, at their size
             let mut container = LinksContainer::with_capacity(level_m);
             for (&point, links) in points.iter().zip(links) {
                 container.fill_from_sorted_with_heuristic(
-                    candidates(reservoirs, point, &scorer).into_iter(),
+                    candidates(reservoirs, point, not_deleted).into_iter(),
                     level_m,
-                    |a, b| scorer.score_internal(a, b),
+                    |a, b| scorer.score(a, b),
                 );
                 *links = container.links().to_vec();
             }
@@ -142,17 +229,18 @@ pub(super) fn prune(
 fn candidates(
     reservoirs: &Reservoirs,
     point: PointOffsetType,
-    scorer: &FilteredScorer<'_>,
+    not_deleted: &NotDeletedChecker<'_>,
 ) -> Vec<ScoredPointOffset> {
-    let filters = scorer.filters();
     let mut candidates = reservoirs.candidates(point);
-    candidates.retain(|candidate| candidate.idx != point && filters.check_vector(candidate.idx));
+    candidates
+        .retain(|candidate| candidate.idx != point && not_deleted.check_infallible(candidate.idx));
     candidates
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use common::bitvec::BitVec;
     use rand::rngs::StdRng;
@@ -165,13 +253,18 @@ mod tests {
     use crate::common::operation_error::OperationError;
     use crate::data_types::vectors::{VectorElementType, VectorRef};
     use crate::index::hnsw_index::pipnn::progress::TestCounter;
+    use crate::index::hnsw_index::pipnn::prune_backend::{LevelPruner, heuristic_links};
+    use crate::index::hnsw_index::point_scorer::FilteredScorer;
     use crate::types::{
         BinaryQuantization, BinaryQuantizationConfig, BinaryQuantizationEncoding, Distance,
-        QuantizationConfig, ScalarQuantizationConfig,
+        QuantizationConfig, ScalarQuantizationConfig, TurboQuantBitSize,
+        TurboQuantQuantizationConfig, TurboQuantization,
     };
     use crate::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
-    use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsStorageType;
-    use crate::vector_storage::{VectorStorage as _, VectorStorageRead as _};
+    use crate::vector_storage::quantized::quantized_vectors::{
+        QuantizedVectors, QuantizedVectorsStorageType,
+    };
+    use crate::vector_storage::{VectorStorage as _, VectorStorageEnum, VectorStorageRead as _};
 
     /// Points in the storage.
     const POINTS: usize = 400;
@@ -241,6 +334,14 @@ mod tests {
             }
         }
 
+        fn source(&self) -> IndexBuildVectors<'_> {
+            IndexBuildVectors::new(&self.storage, self.quantized.as_ref())
+        }
+
+        fn not_deleted(&self) -> NotDeletedChecker<'_> {
+            self.storage.not_deleted_checker(&self.deleted)
+        }
+
         /// The scorer of HNSW insertion for `point`, which picks quantized or original vectors.
         fn scorer(&self, point: PointOffsetType) -> FilteredScorer<'_> {
             FilteredScorer::new_internal(
@@ -248,7 +349,7 @@ mod tests {
                 &self.storage,
                 self.quantized.as_ref(),
                 None,
-                &self.deleted,
+                self.storage.not_deleted_checker(&self.deleted),
             )
             .unwrap()
         }
@@ -260,7 +361,7 @@ mod tests {
                 &self.storage,
                 None::<&QuantizedVectors>,
                 None,
-                &self.deleted,
+                self.storage.not_deleted_checker(&self.deleted),
             )
             .unwrap()
         }
@@ -273,9 +374,13 @@ mod tests {
         /// scores them:
         /// - none for every 10th point, one random other point for every 10th after it,
         /// - otherwise its [`NEAREST`] nearest points and [`RANDOM`] random others.
+        ///
+        /// Checks that the prune scores every pair bit for bit as `score_internal`, in argument
+        /// order.
         fn candidates(&self, seed: u64) -> Vec<Vec<ScoredPointOffset>> {
             let mut rng = StdRng::seed_from_u64(seed);
             let scorer = self.scorer(0);
+            let pairs = self.source().pair_scorer(0).unwrap();
             self.points
                 .iter()
                 .enumerate()
@@ -284,9 +389,10 @@ mod tests {
                         .points
                         .iter()
                         .filter(|&&other| other != point)
-                        .map(|&idx| ScoredPointOffset {
-                            idx,
-                            score: scorer.score_internal(point, idx),
+                        .map(|&idx| {
+                            let score = scorer.score_internal(point, idx);
+                            assert_eq!(pairs.score(point, idx).to_bits(), score.to_bits());
+                            ScoredPointOffset { idx, score }
                         })
                         .collect();
                     match i % 10 {
@@ -330,9 +436,9 @@ mod tests {
                 reservoirs,
                 &self.points,
                 level_m,
-                &self.storage,
-                self.quantized.as_ref(),
-                &self.deleted,
+                self.source(),
+                &self.not_deleted(),
+                None,
                 stopped,
                 counter.counter(),
             );
@@ -460,6 +566,17 @@ mod tests {
         })
     }
 
+    #[expect(deprecated, reason = "always_ram")]
+    fn turbo(bits: TurboQuantBitSize) -> QuantizationConfig {
+        QuantizationConfig::Turbo(TurboQuantization {
+            turbo: TurboQuantQuantizationConfig {
+                always_ram: None,
+                memory: None,
+                bits: Some(bits),
+            },
+        })
+    }
+
     /// Equal links, reporting the first point that differs instead of all of them.
     #[track_caller]
     fn assert_same_links(
@@ -547,6 +664,20 @@ mod tests {
         let original = fixture.expected(&candidates, LEVEL_M, |p| fixture.original_scorer(p));
         let changed = differing(&original, &expected);
         assert!(changed > 0, "the originals give the same links");
+    }
+
+    /// With quantized vectors, the prune reads no original vector: it gives the same links over
+    /// a storage without any, where reading one panics.
+    #[test]
+    fn no_original_vectors() {
+        let _scope = ambient::test_guard();
+        let quantization = Some(turbo(TurboQuantBitSize::Bits4));
+        let mut fixture = Fixture::new(Data::Random, Distance::Euclid, quantization);
+        let candidates = fixture.candidates(1);
+        let expected = fixture.expected(&candidates, LEVEL_M, |p| fixture.scorer(p));
+        fixture.storage = new_volatile_dense_vector_storage(DIM, Distance::Euclid);
+        let links = fixture.pruned(&candidates, LEVEL_M);
+        assert_same_links(&fixture.points, &links, &expected);
     }
 
     /// The candidates keep their reservoir scores, even where they are unrelated to the real
@@ -709,6 +840,130 @@ mod tests {
         assert!(matches!(result, Err(OperationError::Cancelled { .. })));
     }
 
+    /// Points per batch of the test backend: several batches, the last one partial.
+    const BATCH_POINTS: usize = 37;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Takes,
+        FailsAtBatch(usize),
+        StopsAfterBatch(usize),
+        Declines,
+    }
+
+    /// A backend that prunes with the CPU's heuristic, and misbehaves as `kind` says.
+    struct TestBackend<'a> {
+        kind: Kind,
+        source: IndexBuildVectors<'a>,
+        stopped: &'a AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl TestBackend<'_> {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl PruneBackend for TestBackend<'_> {
+        fn level(
+            &self,
+            _points: usize,
+            _max_candidates: usize,
+            _level_m: usize,
+        ) -> Option<Box<dyn LevelPruner + '_>> {
+            match self.kind {
+                Kind::Declines => None,
+                Kind::Takes | Kind::FailsAtBatch(_) | Kind::StopsAfterBatch(_) => {
+                    Some(Box::new(TestPruner { backend: self }))
+                }
+            }
+        }
+    }
+
+    struct TestPruner<'a, 'b> {
+        backend: &'a TestBackend<'b>,
+    }
+
+    impl LevelPruner for TestPruner<'_, '_> {
+        fn batch_points(&self) -> usize {
+            BATCH_POINTS
+        }
+
+        fn prune(&mut self, batch: &PruneBatch) -> OperationResult<Vec<Vec<PointOffsetType>>> {
+            assert_eq!(batch.firsts().len(), batch.points() + 1);
+            assert_eq!(batch.ids().len(), *batch.firsts().last().unwrap());
+            assert_eq!(batch.scores().len(), batch.ids().len());
+            assert_eq!(batch.level_m(), LEVEL_M);
+            let call = self.backend.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            match self.backend.kind {
+                Kind::FailsAtBatch(n) if call == n => {
+                    return Err(OperationError::service_error("test backend failure"));
+                }
+                Kind::StopsAfterBatch(n) if call == n => {
+                    self.backend.stopped.store(true, Ordering::Relaxed);
+                }
+                Kind::Takes | Kind::FailsAtBatch(_) | Kind::StopsAfterBatch(_) | Kind::Declines => {
+                }
+            }
+            let pairs = self.backend.source.pair_scorer(0)?;
+            Ok(heuristic_links(batch, |a, b| pairs.score(a, b)))
+        }
+    }
+
+    /// Whatever the backend does, every point is pruned once, with the CPU's links, and counted
+    /// once; a stop ends the prune.
+    #[rstest]
+    fn backend_batches_and_fallback(
+        #[values(
+            Kind::Takes,
+            Kind::FailsAtBatch(3),
+            Kind::StopsAfterBatch(1),
+            Kind::Declines
+        )]
+        kind: Kind,
+    ) {
+        let _scope = ambient::test_guard();
+        let fixture = Fixture::new(Data::Integer, Distance::Euclid, None);
+        let candidates = fixture.candidates(1);
+        let reservoirs = fixture.reservoirs(&candidates);
+        let stopped = AtomicBool::new(false);
+        let backend = TestBackend {
+            kind,
+            source: fixture.source(),
+            stopped: &stopped,
+            calls: AtomicUsize::new(0),
+        };
+        let counter = TestCounter::default();
+        let result = prune(
+            &reservoirs,
+            &fixture.points,
+            LEVEL_M,
+            fixture.source(),
+            &fixture.not_deleted(),
+            Some(&backend),
+            &stopped,
+            counter.counter(),
+        );
+        match kind {
+            Kind::StopsAfterBatch(_) => {
+                assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+                assert_eq!(backend.calls(), 1);
+                return;
+            }
+            Kind::Takes => assert_eq!(backend.calls(), fixture.points.len().div_ceil(BATCH_POINTS)),
+            Kind::FailsAtBatch(n) => assert_eq!(backend.calls(), n),
+            Kind::Declines => assert_eq!(backend.calls(), 0),
+        }
+        let expected = fixture.expected(&candidates, LEVEL_M, |p| fixture.scorer(p));
+        assert_same_links(&fixture.points, &result.unwrap(), &expected);
+        assert_eq!(
+            counter.load(),
+            fixture.points.len() as u64,
+            "each point counted once",
+        );
+    }
+
     #[test]
     fn no_points() {
         let _scope = ambient::test_guard();
@@ -719,9 +974,9 @@ mod tests {
             &reservoirs,
             &[],
             LEVEL_M,
-            &fixture.storage,
+            fixture.source(),
+            &fixture.not_deleted(),
             None,
-            &fixture.deleted,
             &AtomicBool::new(false),
             counter.counter(),
         )
@@ -740,9 +995,9 @@ mod tests {
             &reservoirs,
             &[7],
             LEVEL_M,
-            &fixture.storage,
+            fixture.source(),
+            &fixture.not_deleted(),
             None,
-            &fixture.deleted,
             &AtomicBool::new(false),
             counter.counter(),
         )

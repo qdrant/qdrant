@@ -27,6 +27,7 @@ use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndex, PayloadFieldIndexRead,
 };
+use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{FieldCondition, PayloadKeyType, RangeInterface};
 
 impl<T: NumericIndexValue> PayloadFieldIndex for NumericIndexInner<T>
@@ -69,6 +70,14 @@ where
         query::filter(self, condition)
     }
 
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        Ok(push_filtered(self.filter(condition)?, sink))
+    }
+
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
@@ -101,7 +110,8 @@ where
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         query::stream_range(self, range)
     }
 }

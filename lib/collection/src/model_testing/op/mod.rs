@@ -1,4 +1,6 @@
+mod expr;
 mod generators;
+mod nested;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -6,6 +8,7 @@ use std::num::NonZeroU32;
 
 use ahash::AHashSet;
 use api::rest::RecommendStrategy;
+pub(super) use expr::FilterExpr;
 use generators::{
     random_bm25_params, random_direction, random_distinct_ids, random_distinct_points,
     random_existing_ids, random_flush_interval_sec, random_num, random_partial_named_vectors,
@@ -15,6 +18,7 @@ use generators::{
     random_url_substring_probe, random_vector_name, random_vector_name_subset, random_with_payload,
     random_with_vector, upsert_fallback,
 };
+pub(super) use nested::{NestedFilter, nested_indexes};
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::Distribution;
 use rand::seq::{IndexedRandom, IteratorRandom};
@@ -30,18 +34,23 @@ use segment::data_types::vectors::{
 };
 use segment::json_path::JsonPath;
 use segment::types::{
-    Condition, FieldCondition, Filter, HasIdCondition, HasVectorCondition, Match,
-    MultiVectorConfig, Payload, PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType,
-    PointIdType, Slice, SliceCondition, VectorNameBuf, VectorStorageDatatype, WithPayloadInterface,
-    WithVector,
+    Condition, FieldCondition, Filter, HasIdCondition, HasVectorCondition, IsEmptyCondition,
+    IsNullCondition, Match, MultiVectorConfig, Payload, PayloadField, PayloadFieldSchema,
+    PayloadSchemaParams, PayloadSchemaType, PointIdType, QuantizationSearchParams, Slice,
+    SliceCondition, VectorNameBuf, VectorStorageDatatype, WithPayloadInterface, WithVector,
 };
 use segment::vector_storage::turbo::{tq_bits, turbo_storage_roundtrip};
+use serde_json::Value;
 use sparse::common::sparse_vector::SparseVector;
 
-use super::{
-    ALL_CANDIDATES, IdSpace, Model, ModelEntry, VectorCandidate, VectorKind, VectorValue,
-    candidate_of,
+use super::rescore::{
+    QUANTIZATION_CHOICES, RESCORING_STRATEGIES, is_quantization_target, score_checkable_names,
 };
+use super::{
+    ALL_CANDIDATES, IdSpace, Model, ModelEntry, QuantizationKind, VectorCandidate, VectorKind,
+    VectorValue, candidate_of,
+};
+use crate::config::RescoringStrategy;
 use crate::operations::point_ops::UpdateMode;
 use crate::operations::types::Datatype;
 
@@ -84,7 +93,8 @@ pub(super) enum Op {
     CountByNum(i64),
     /// Verification op: nearest-neighbor search. `exact=true` does a brute-force scan;
     /// `exact=false` goes through the HNSW (dense) or sparse-index path.
-    /// We don't compare scores (float-flaky), only result size and id membership in the model.
+    /// Dense scores are float-flaky, so for dense we check only result size and id membership in
+    /// the model. Sparse scores are exact, so each one must equal the model's dot product.
     Search {
         vector_name: VectorNameBuf,
         query: VectorValue,
@@ -95,8 +105,8 @@ pub(super) enum Op {
     },
     /// Verification op: nearest-neighbor search via the Query API (`ScoringQuery::Vector(Nearest)`),
     /// the unified entrypoint that also backs prefetch/fusion. We exercise only the plain Nearest
-    /// shape here for basic coverage. Like `Search`, scores are float-flaky so we check only result
-    /// size bounds and id membership in the model.
+    /// shape here for basic coverage. Checked like `Search`: size bounds and id membership, plus
+    /// exact scores for sparse.
     Query {
         vector_name: VectorNameBuf,
         query: VectorValue,
@@ -253,6 +263,19 @@ pub(super) enum Op {
     /// when a restart hits, plus the worker stop/start race in `on_optimizer_config_update`.
     /// The new value is persisted to `config.json`, so it survives the run's restarts.
     SetFlushInterval(u64),
+    /// Turn the segment optimizer on or off mid-run, through the same path a user's
+    /// `update_collection` with `optimizers_config.max_optimization_threads` takes: persist the
+    /// optimizer-config diff (`Some(1)` / `Some(0)`), then recreate the optimizers in the background.
+    ///
+    /// Not a data op: the model is untouched and every verification op must keep passing. It
+    /// exercises stopping the optimizer while it may be mid-optimization, the worker stop/start
+    /// race in `on_optimizer_config_update`, and waking the optimizer up again after it was
+    /// parked. The value is persisted to `config.json`, so it survives the run's restarts.
+    ///
+    /// Only drawn when the run starts with the optimizer on (masked off under
+    /// `--disable-optimizer`, see `Swarm::OPTIMIZER_OPS`): turning it on would end the
+    /// never-optimized state those runs check exactly.
+    SetOptimizer(OptimizerState),
     /// Verification op: BM25 over the text index of `t` via `ScoringQuery::Text`, the path a
     /// text query takes through the planner, the shards and the per-source merge. Scores come
     /// from shard-wide statistics the model does not reproduce (deleted documents stay in the
@@ -278,6 +301,74 @@ pub(super) enum Op {
     CountByUrlSubstring(String),
     /// Verification op: scroll all points whose `url` contains the given substring.
     ScrollFilteredByUrlSubstring(String),
+    /// Verification op: count points matching a `nested` filter over `offers`, see [`nested`].
+    CountByNested(NestedFilter),
+    /// Verification op: scroll all points matching a `nested` filter over `offers`.
+    ScrollFilteredByNested(NestedFilter),
+    /// Verification op: count points matching a generated boolean filter, see [`expr`].
+    CountByExpr(FilterExpr),
+    /// Verification op: scroll all points matching a generated boolean filter.
+    ScrollByExpr(FilterExpr),
+    /// Verification op: nearest search restricted by a generated boolean filter, so the filter
+    /// goes through the cardinality estimate and the filtered-search planner, not only through
+    /// scroll and count.
+    SearchByExpr {
+        vector_name: VectorNameBuf,
+        query: VectorValue,
+        limit: usize,
+        exact: bool,
+        expr: FilterExpr,
+    },
+    /// Delete every point matching a generated boolean filter. The engine resolves the filter to
+    /// ids when the op is submitted, like `DeleteByFilter`.
+    DeleteByExpr(FilterExpr),
+    /// Verification op: nearest searches that set quantization search params (`rescore`,
+    /// `oversampling`, `ignore`), sent as one batch through `core_search_batch`, or one by one
+    /// through the Query API. Unlike `Search`, scores are checked: when every segment returns
+    /// original-vector scores for a request ([`QuantizationHistory::returns_exact_scores`]), each
+    /// returned score must be the model's exact score, and results must be ordered by it. The
+    /// payload and vectors read back with a result must be the model's.
+    ///
+    /// [`QuantizationHistory::returns_exact_scores`]: super::rescore::QuantizationHistory::returns_exact_scores
+    SearchRescore {
+        requests: Vec<RescoreRequest>,
+        api: RescoreApi,
+    },
+    /// Change the quantization config of one dense vector name (`None` disables it), through the
+    /// path a user's `update_collection` with `vectors.<name>.quantization_config` takes: persist
+    /// the vector params diff, then recreate the optimizers, which rebuild the segments in the
+    /// background. Until they are rebuilt (never, while the optimizer is off), segments of the old
+    /// and new config serve searches side by side. The model's points are untouched.
+    SetQuantization {
+        name: VectorNameBuf,
+        kind: Option<QuantizationKind>,
+    },
+    /// Change the collection's `rescoring_strategy`, as a user's `update_collection` does. Read on
+    /// every search: nothing is rebuilt. The model is untouched.
+    SetRescoringStrategy(RescoringStrategy),
+}
+
+/// One request of a `SearchRescore` op.
+#[derive(Debug, Clone)]
+pub(super) struct RescoreRequest {
+    pub(super) vector_name: VectorNameBuf,
+    pub(super) query: VectorValue,
+    pub(super) limit: usize,
+    pub(super) offset: usize,
+    pub(super) filter_num: Option<i64>,
+    pub(super) quantization: QuantizationSearchParams,
+    pub(super) with_payload: bool,
+    pub(super) with_vector: bool,
+}
+
+/// API a `SearchRescore` op goes through.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RescoreApi {
+    /// All requests in one `core_search_batch`: the requests of a batch share each segment's
+    /// search, and may split it into candidates and final results differently.
+    SearchBatch,
+    /// Each request through `Collection::query`.
+    Query,
 }
 
 /// `QueryText` limit meaning "every match": above any id pool the tester is normally run with.
@@ -292,6 +383,24 @@ pub(super) struct Prefetch {
     pub(super) query: VectorValue,
     pub(super) limit: usize,
     pub(super) filter_num: Option<i64>,
+}
+
+/// Target state of a `SetOptimizer` op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OptimizerState {
+    Enabled,
+    Disabled,
+}
+
+impl OptimizerState {
+    /// `max_optimization_threads` value that puts the optimizer in this state (`Some(0)` disables
+    /// the optimizer worker entirely; the fixture starts with `Some(1)`).
+    pub(super) fn max_optimization_threads(self) -> usize {
+        match self {
+            OptimizerState::Enabled => 1,
+            OptimizerState::Disabled => 0,
+        }
+    }
 }
 
 /// Fusion method for `QueryFusion` (the engine's `api::rest::Fusion` isn't `Clone`, which `Op`
@@ -333,6 +442,13 @@ pub(super) enum ScrollFilter {
         total: NonZeroU32,
         index: u32,
     },
+    /// `is_empty` on a top-level key: the key is missing, `null` or `[]`. The key is the
+    /// never-indexed `e` (payload fallback), `tag` (keyword index toggled on and off) or `num`
+    /// (always indexed, missing only after payload mutations).
+    IsEmpty(String),
+    /// `is_null` on a top-level key: the value is `null` or an array holding a `null`. Same keys
+    /// as [`ScrollFilter::IsEmpty`].
+    IsNull(String),
 }
 
 /// Per-point named-vector payload — used by Upsert/UpsertBatch/UpdateVectors/UpsertConditional.
@@ -351,7 +467,7 @@ pub(super) struct Swarm {
 }
 
 impl Swarm {
-    const N: usize = 43;
+    const N: usize = 53;
 
     /// Op names, aligned 1:1 with `BASE` and the `match` arms in `Op::random`.
     const NAMES: [&'static str; Self::N] = [
@@ -398,6 +514,16 @@ impl Swarm {
         "QueryText",
         "CountByUrlSubstring",
         "ScrollFilteredByUrlSubstring",
+        "CountByNested",
+        "ScrollFilteredByNested",
+        "SetOptimizer",
+        "CountByExpr",
+        "ScrollByExpr",
+        "SearchByExpr",
+        "DeleteByExpr",
+        "SearchRescore",
+        "SetQuantization",
+        "SetRescoringStrategy",
     ];
 
     /// Each op's *natural* relative weight — the default distribution before swarm masking.
@@ -459,6 +585,21 @@ impl Swarm {
         4, // QueryText
         3, // CountByUrlSubstring
         3, // ScrollFilteredByUrlSubstring
+        3, // CountByNested
+        3, // ScrollFilteredByNested
+        // Config change, like `SetFlushInterval`: restarts every shard's update workers, so keep
+        // it rare. Half the draws disable the optimizer, so a run spends long stretches with it off.
+        1, // SetOptimizer
+        5, // CountByExpr
+        5, // ScrollByExpr
+        5, // SearchByExpr
+        2, // DeleteByExpr
+        6, // SearchRescore
+        // Config change that rebuilds every segment of the vector in the background: rare, so
+        // that segments of several configs coexist for a while rather than churn constantly.
+        1, // SetQuantization
+        // Read on every search, nothing to rebuild: cheap.
+        2, // SetRescoringStrategy
     ];
 
     /// Indices kept enabled in every swarm config: without a way to insert points the run can't
@@ -474,6 +615,10 @@ impl Swarm {
     /// Must stay aligned with `NAMES`/`BASE`.
     const SNAPSHOT_OPS: [usize; 1] = [37];
 
+    /// Index of the optimizer toggle (`SetOptimizer`), masked off when the run starts with the
+    /// optimizer disabled. Must stay aligned with `NAMES`/`BASE`.
+    const OPTIMIZER_OPS: [usize; 1] = [45];
+
     /// Draw a per-run config: each non-forced op is included with probability 0.5 (keeping its
     /// base weight); omitted ops get weight 0.
     ///
@@ -486,10 +631,14 @@ impl Swarm {
     /// With `disable_snapshots`, the snapshot ops are forced to weight 0. The masking is applied
     /// *after* the draw loop so each op (snapshots included) still draws its `random_bool` — the
     /// rng-draw count is unchanged, so toggling the flag doesn't shift the other ops' swarm draws.
+    ///
+    /// With `disable_optimizer`, the optimizer toggle is forced to weight 0 the same way, so a run
+    /// that starts with the optimizer off keeps it off.
     pub(super) fn random(
         rng: &mut impl Rng,
         enable_force_off: bool,
         disable_snapshots: bool,
+        disable_optimizer: bool,
     ) -> Self {
         let mut weights = Self::BASE;
         for (i, w) in weights.iter_mut().enumerate() {
@@ -506,6 +655,11 @@ impl Swarm {
         }
         if disable_snapshots {
             for i in Self::SNAPSHOT_OPS {
+                weights[i] = 0;
+            }
+        }
+        if disable_optimizer {
+            for i in Self::OPTIMIZER_OPS {
                 weights[i] = 0;
             }
         }
@@ -583,26 +737,33 @@ impl Op {
                 Op::ClearPayload(ids)
             }
             8 => {
-                // Randomly toggle one of two keyword indices, preserving coverage of both the
-                // plain keyword-equality path (`tag`) and the prefix path (`url`):
+                // Randomly toggle one of the optional indices, preserving coverage of:
                 // - `tag`: plain keyword index, exercised by exact match ops;
                 // - `url`: prefix-enabled keyword index, exercised by prefix and substring match
-                //   ops.
+                //   ops;
+                // - `offers[].price` / `offers[].shop`: per-element indexes, exercised by nested
+                //   ops, which take the per-element path when every field they use is indexed.
                 // When the index is absent, the corresponding filters fall back to full-scan;
                 // when present, the index path is exercised across segment variants.
-                let (field, schema) = if rng.random_bool(0.5) {
-                    (
+                let (field, schema) = match rng.random_range(0..3) {
+                    0 => (
                         "tag".parse().unwrap(),
                         PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
-                    )
-                } else {
-                    ("url".parse().unwrap(), url_prefix_index_schema())
+                    ),
+                    1 => ("url".parse().unwrap(), url_prefix_index_schema()),
+                    2 => nested::random_nested_index(rng),
+                    _ => unreachable!(),
                 };
                 Op::CreateIndex(field, schema)
             }
             9 => {
-                let field = if rng.random_bool(0.5) { "tag" } else { "url" };
-                Op::DropIndex(field.parse().unwrap())
+                let field = match rng.random_range(0..3) {
+                    0 => "tag".parse().unwrap(),
+                    1 => "url".parse().unwrap(),
+                    2 => nested::random_nested_index_field(rng),
+                    _ => unreachable!(),
+                };
+                Op::DropIndex(field)
             }
             10 => Op::RetrieveRandom(random_distinct_ids(rng, 3..=10, id_space)),
             11 => Op::CountByNum(random_num(rng)),
@@ -844,6 +1005,60 @@ impl Op {
             }
             41 => Op::CountByUrlSubstring(random_url_substring_probe(rng).to_string()),
             42 => Op::ScrollFilteredByUrlSubstring(random_url_substring_probe(rng).to_string()),
+            43 => Op::CountByNested(NestedFilter::random(rng)),
+            44 => Op::ScrollFilteredByNested(NestedFilter::random(rng)),
+            45 => Op::SetOptimizer(if rng.random_bool(0.5) {
+                OptimizerState::Enabled
+            } else {
+                OptimizerState::Disabled
+            }),
+            46 => Op::CountByExpr(FilterExpr::random(rng)),
+            47 => Op::ScrollByExpr(FilterExpr::random(rng)),
+            48 => {
+                let vector_name = random_vector_name(rng, active);
+                let query = random_query_for_name(rng, &vector_name);
+                Op::SearchByExpr {
+                    vector_name,
+                    query,
+                    limit: rng.random_range(1..=10),
+                    exact: rng.random_bool(0.5),
+                    expr: FilterExpr::random(rng),
+                }
+            }
+            49 => Op::DeleteByExpr(FilterExpr::random(rng)),
+            50 => {
+                let names = score_checkable_names(active);
+                if names.is_empty() {
+                    return upsert_fallback(rng, active, id_space);
+                }
+                let count = rng.random_range(1..=3);
+                let requests = (0..count)
+                    .map(|_| {
+                        let vector_name = (*names.choose(rng).unwrap()).clone();
+                        random_rescore_request(rng, vector_name)
+                    })
+                    .collect();
+                let api = if rng.random_bool(0.5) {
+                    RescoreApi::SearchBatch
+                } else {
+                    RescoreApi::Query
+                };
+                Op::SearchRescore { requests, api }
+            }
+            51 => {
+                let targets: Vec<_> = active
+                    .iter()
+                    .filter(|name| is_quantization_target(name))
+                    .collect();
+                let Some(name) = targets.choose(rng) else {
+                    return upsert_fallback(rng, active, id_space);
+                };
+                Op::SetQuantization {
+                    name: (*name).clone(),
+                    kind: *QUANTIZATION_CHOICES.choose(rng).unwrap(),
+                }
+            }
+            52 => Op::SetRescoringStrategy(*RESCORING_STRATEGIES.choose(rng).unwrap()),
             n => panic!("unexpected op index {n}"),
         }
     }
@@ -895,7 +1110,52 @@ impl Op {
             Op::QueryText { .. } => "QueryText",
             Op::CountByUrlSubstring(_) => "CountByUrlSubstring",
             Op::ScrollFilteredByUrlSubstring(_) => "ScrollFilteredByUrlSubstring",
+            Op::CountByNested(_) => "CountByNested",
+            Op::ScrollFilteredByNested(_) => "ScrollFilteredByNested",
+            Op::SetOptimizer(_) => "SetOptimizer",
+            Op::CountByExpr(_) => "CountByExpr",
+            Op::ScrollByExpr(_) => "ScrollByExpr",
+            Op::SearchByExpr { .. } => "SearchByExpr",
+            Op::DeleteByExpr(_) => "DeleteByExpr",
+            Op::SearchRescore { .. } => "SearchRescore",
+            Op::SetQuantization { .. } => "SetQuantization",
+            Op::SetRescoringStrategy(_) => "SetRescoringStrategy",
         }
+    }
+}
+
+/// A nearest request over `vector_name` with random quantization search params: rescoring left
+/// to the config, forced or turned off; `oversampling` unset, 1 or above; quantization
+/// sometimes ignored. An offset sometimes, so the shard rescores `limit + offset`.
+fn random_rescore_request(rng: &mut impl Rng, vector_name: VectorNameBuf) -> RescoreRequest {
+    let query = random_query_for_name(rng, &vector_name);
+    let rescore = match rng.random_range(0..3) {
+        0 => None,
+        1 => Some(true),
+        _ => Some(false),
+    };
+    let oversampling = match rng.random_range(0..3) {
+        0 => None,
+        1 => Some(1.0),
+        _ => Some(rng.random_range(1.5..=4.0)),
+    };
+    RescoreRequest {
+        vector_name,
+        query,
+        limit: rng.random_range(1..=10),
+        offset: if rng.random_bool(0.3) {
+            rng.random_range(1..=3)
+        } else {
+            0
+        },
+        filter_num: rng.random_bool(0.3).then(|| random_num(rng)),
+        quantization: QuantizationSearchParams {
+            ignore: rng.random_bool(0.1),
+            rescore,
+            oversampling,
+        },
+        with_payload: rng.random_bool(0.5),
+        with_vector: rng.random_bool(0.5),
     }
 }
 
@@ -964,6 +1224,44 @@ pub(super) fn match_num_and_slice_filter(num: i64, total: NonZeroU32, index: u32
     match_num_filter(num).merge(&match_slice_filter(total, index))
 }
 
+pub(super) fn is_empty_filter(key: &str) -> Filter {
+    Filter::new_must(Condition::IsEmpty(IsEmptyCondition {
+        is_empty: PayloadField {
+            key: key.parse().unwrap(),
+        },
+    }))
+}
+
+pub(super) fn is_null_filter(key: &str) -> Filter {
+    Filter::new_must(Condition::IsNull(IsNullCondition {
+        is_null: PayloadField {
+            key: key.parse().unwrap(),
+        },
+    }))
+}
+
+/// Model of `is_empty` on a top-level key: missing, `null` and `[]` are empty. Any other value is
+/// not, including `[null]` and `{}`.
+pub(super) fn is_empty_matches(payload: &Payload, key: &str) -> bool {
+    match payload.0.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(values)) => values.is_empty(),
+        Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => false,
+    }
+}
+
+/// Model of `is_null` on a top-level key: `null`, or an array holding a `null`. A missing key is
+/// not null.
+pub(super) fn is_null_matches(payload: &Payload, key: &str) -> bool {
+    match payload.0.get(key) {
+        Some(Value::Null) => true,
+        Some(Value::Array(values)) => values.iter().any(Value::is_null),
+        None | Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
+            false
+        }
+    }
+}
+
 pub(super) fn num_matches(payload: &Payload, target: i64) -> bool {
     payload
         .0
@@ -988,17 +1286,23 @@ pub(super) fn url_prefix_matches(payload: &Payload, prefix: &str) -> bool {
         .is_some_and(|url| url.starts_with(prefix))
 }
 
-/// A string match on `url`, for the count and scroll verifiers: the engine filter and the
-/// model predicate it must agree with.
+/// A filter for the count and scroll verifiers: the engine filter and the model predicate it must
+/// agree with.
+pub(super) trait ModelFilter: std::fmt::Debug {
+    fn filter(&self) -> Filter;
+    fn matches(&self, payload: &Payload) -> bool;
+}
+
+/// A string match on `url`.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum UrlMatch<'a> {
     Prefix(&'a str),
     Substring(&'a str),
 }
 
-impl UrlMatch<'_> {
-    pub(super) fn filter(self) -> Filter {
-        match self {
+impl ModelFilter for UrlMatch<'_> {
+    fn filter(&self) -> Filter {
+        match *self {
             UrlMatch::Prefix(prefix) => match_url_prefix_filter(prefix),
             UrlMatch::Substring(substring) => Filter::new_must(Condition::Field(
                 FieldCondition::new_match("url".parse().unwrap(), Match::new_substring(substring)),
@@ -1006,8 +1310,8 @@ impl UrlMatch<'_> {
         }
     }
 
-    pub(super) fn matches(self, payload: &Payload) -> bool {
-        match self {
+    fn matches(&self, payload: &Payload) -> bool {
+        match *self {
             UrlMatch::Prefix(prefix) => url_prefix_matches(payload, prefix),
             UrlMatch::Substring(substring) => payload
                 .0
@@ -1066,13 +1370,17 @@ pub(super) fn model_vector(name: &str, value: &VectorValue) -> VectorValue {
         (VectorKind::Dense(_), VectorValue::Dense(v)) => {
             let stored = metric_preprocess(candidate, v);
             match candidate.datatype {
-                Some(datatype @ (Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16)) => {
-                    VectorValue::Dense(turbo_storage_roundtrip(
-                        &stored,
-                        candidate.distance,
-                        tq_bits(datatype.into()),
-                    ))
-                }
+                Some(
+                    datatype @ (Datatype::Turbo1
+                    | Datatype::Turbo2
+                    | Datatype::Turbo4
+                    | Datatype::Turbo8
+                    | Datatype::Turbo16),
+                ) => VectorValue::Dense(turbo_storage_roundtrip(
+                    &stored,
+                    candidate.distance,
+                    tq_bits(datatype.into()),
+                )),
                 datatype => match scalar_storage_roundtrip(datatype) {
                     Some(roundtrip) => VectorValue::Dense(roundtrip(&stored)),
                     None => VectorValue::Dense(stored),
@@ -1115,9 +1423,14 @@ fn metric_preprocess(candidate: &VectorCandidate, v: &[f32]) -> Vec<f32> {
     let v = v.to_vec();
     match candidate.datatype {
         None
-        | Some(Datatype::Float32 | Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16) => {
-            candidate.distance.preprocess_vector::<VectorElementType>(v)
-        }
+        | Some(
+            Datatype::Float32
+            | Datatype::Turbo1
+            | Datatype::Turbo2
+            | Datatype::Turbo4
+            | Datatype::Turbo8
+            | Datatype::Turbo16,
+        ) => candidate.distance.preprocess_vector::<VectorElementType>(v),
         Some(Datatype::Float16) => candidate
             .distance
             .preprocess_vector::<VectorElementTypeHalf>(v),
@@ -1138,7 +1451,13 @@ fn scalar_storage_roundtrip(datatype: Option<Datatype>) -> Option<SliceRoundtrip
         Some(Datatype::Float16) => Some(primitive_storage_roundtrip::<VectorElementTypeHalf>),
         Some(Datatype::Uint8) => Some(primitive_storage_roundtrip::<VectorElementTypeByte>),
         Some(Datatype::Float32) | None => None,
-        Some(Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16) => {
+        Some(
+            Datatype::Turbo1
+            | Datatype::Turbo2
+            | Datatype::Turbo4
+            | Datatype::Turbo8
+            | Datatype::Turbo16,
+        ) => {
             panic!("TurboQuant datatypes have no per-component scalar round-trip")
         }
     }
@@ -1167,12 +1486,16 @@ pub(super) fn dense_matches(name: &str, actual: &[f32], expected: &[f32]) -> boo
         return false;
     }
     match candidate_of(name).datatype {
-        Some(Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16) => {
-            actual.iter().zip(expected).all(|(&a, &e)| {
-                let tol = 16.0 * f32::EPSILON * f32::max(a.abs(), e.abs());
-                (a - e).abs() <= tol
-            })
-        }
+        Some(
+            Datatype::Turbo1
+            | Datatype::Turbo2
+            | Datatype::Turbo4
+            | Datatype::Turbo8
+            | Datatype::Turbo16,
+        ) => actual.iter().zip(expected).all(|(&a, &e)| {
+            let tol = 16.0 * f32::EPSILON * f32::max(a.abs(), e.abs());
+            (a - e).abs() <= tol
+        }),
         // Float16 / Uint8 read-backs are exact: `model_vector` records the storage
         // round-trip, and re-storing a read-back reproduces it bit-for-bit.
         Some(Datatype::Float16 | Datatype::Uint8 | Datatype::Float32) | None => actual == expected,

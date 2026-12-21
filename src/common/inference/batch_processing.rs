@@ -4,6 +4,7 @@ use api::rest::{
     ContextInput, ContextPair, DiscoverInput, Prefetch, Query, QueryGroupsRequestInternal,
     QueryInterface, QueryRequestInternal, RecommendInput, RelevanceFeedbackInput, VectorInput,
 };
+use storage::content_manager::errors::{StorageError, StorageResult};
 
 use super::service::{InferenceData, InferenceInput, InferenceRequest};
 
@@ -111,6 +112,7 @@ fn collect_query(query: &Query, batch: &mut BatchAccum) {
         Query::OrderBy(_)
         | Query::Fusion(_)
         | Query::Rrf(_)
+        | Query::Dbsf(_)
         | Query::Formula(_)
         | Query::Sample(_)
         | Query::Text(_) => {}
@@ -124,7 +126,31 @@ fn collect_query_interface(query: &QueryInterface, batch: &mut BatchAccum) {
     }
 }
 
-fn collect_prefetch(prefetch: &Prefetch, batch: &mut BatchAccum) {
+/// Reject a REST prefetch at nesting `depth` beyond
+/// [`MAX_PREFETCH_NESTING`](api::grpc::conversions::MAX_PREFETCH_NESTING).
+///
+/// Same limit as the gRPC conversion, so a request accepted here is also
+/// accepted by a peer when it is forwarded to a remote shard over gRPC.
+pub(crate) fn check_prefetch_nesting(depth: usize) -> StorageResult<()> {
+    use api::grpc::conversions::MAX_PREFETCH_NESTING;
+
+    if depth > MAX_PREFETCH_NESTING {
+        return Err(StorageError::bad_input(format!(
+            "Prefetch is nested too deep, the maximum nesting depth is {MAX_PREFETCH_NESTING}",
+        )));
+    }
+    Ok(())
+}
+
+/// Collect inference inputs from a prefetch tree. `depth` is the nesting depth
+/// of `prefetch`, 0 for the top-level prefetches of a request.
+fn collect_prefetch(
+    prefetch: &Prefetch,
+    batch: &mut BatchAccum,
+    depth: usize,
+) -> StorageResult<()> {
+    check_prefetch_nesting(depth)?;
+
     let Prefetch {
         prefetch,
         query,
@@ -142,12 +168,16 @@ fn collect_prefetch(prefetch: &Prefetch, batch: &mut BatchAccum) {
 
     if let Some(prefetches) = prefetch {
         for p in prefetches {
-            collect_prefetch(p, batch);
+            collect_prefetch(p, batch, depth + 1)?;
         }
     }
+
+    Ok(())
 }
 
-pub fn collect_query_groups_request(request: &QueryGroupsRequestInternal) -> BatchAccum {
+pub fn collect_query_groups_request(
+    request: &QueryGroupsRequestInternal,
+) -> StorageResult<BatchAccum> {
     let mut batch = BatchAccum::new();
 
     let QueryGroupsRequestInternal {
@@ -169,14 +199,14 @@ pub fn collect_query_groups_request(request: &QueryGroupsRequestInternal) -> Bat
 
     if let Some(prefetches) = prefetch {
         for prefetch in prefetches {
-            collect_prefetch(prefetch, &mut batch);
+            collect_prefetch(prefetch, &mut batch, 0)?;
         }
     }
 
-    batch
+    Ok(batch)
 }
 
-pub fn collect_query_request(request: &QueryRequestInternal) -> BatchAccum {
+pub fn collect_query_request(request: &QueryRequestInternal) -> StorageResult<BatchAccum> {
     let mut batch = BatchAccum::new();
 
     let QueryRequestInternal {
@@ -191,6 +221,7 @@ pub fn collect_query_request(request: &QueryRequestInternal) -> BatchAccum {
         with_vector: _,
         with_payload: _,
         lookup_from: _,
+        with_prefetch_scores: _,
     } = request;
 
     if let Some(query) = query {
@@ -199,11 +230,11 @@ pub fn collect_query_request(request: &QueryRequestInternal) -> BatchAccum {
 
     if let Some(prefetches) = prefetch {
         for prefetch in prefetches {
-            collect_prefetch(prefetch, &mut batch);
+            collect_prefetch(prefetch, &mut batch, 0)?;
         }
     }
 
-    batch
+    Ok(batch)
 }
 
 #[cfg(test)]
@@ -321,7 +352,7 @@ mod tests {
         };
 
         let mut batch = BatchAccum::new();
-        collect_prefetch(&prefetch, &mut batch);
+        collect_prefetch(&prefetch, &mut batch, 0).unwrap();
         assert_eq!(batch.objects.len(), 2);
     }
 
@@ -365,7 +396,7 @@ mod tests {
             },
         };
 
-        let batch = collect_query_groups_request(&request);
+        let batch = collect_query_groups_request(&request).unwrap();
         assert_eq!(batch.objects.len(), 4);
     }
 

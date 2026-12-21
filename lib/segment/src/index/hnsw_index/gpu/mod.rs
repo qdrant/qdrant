@@ -6,6 +6,7 @@ pub mod gpu_level_builder;
 pub mod gpu_links;
 pub mod gpu_vector_storage;
 pub mod gpu_visited_flags;
+pub(crate) mod pipnn;
 pub mod shader_builder;
 
 #[cfg(test)]
@@ -48,6 +49,17 @@ pub fn set_gpu_groups_count(groups_count: Option<usize>) {
     if let Some(groups_count) = groups_count {
         GPU_GROUPS_COUNT.store(groups_count, Ordering::Relaxed);
     }
+}
+
+/// How many builds may share one device, so a build takes its share of VRAM.
+static GPU_BUILDS_PER_DEVICE: AtomicUsize = AtomicUsize::new(1);
+
+pub(crate) fn set_gpu_builds_per_device(builds: usize) {
+    GPU_BUILDS_PER_DEVICE.store(builds, Ordering::Relaxed);
+}
+
+pub(crate) fn get_gpu_builds_per_device() -> usize {
+    GPU_BUILDS_PER_DEVICE.load(Ordering::Relaxed)
 }
 
 pub fn get_gpu_groups_count() -> usize {

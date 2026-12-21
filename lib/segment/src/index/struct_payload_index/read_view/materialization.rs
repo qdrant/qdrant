@@ -7,8 +7,6 @@
 
 use std::sync::Arc;
 
-use common::types::PointOffsetType;
-
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
@@ -20,9 +18,7 @@ use crate::types::{Condition, FieldCondition};
 pub struct MaterializationHint<'h> {
     /// How many points the caller will check against the filter, and how.
     pub expected_checks: ExpectedChecks,
-    /// Estimation whose primary clauses produce the checked points, if any. Its primary
-    /// conditions are never read up front: that would read their posting lists a second
-    /// time just to confirm what the primary iterator already yielded.
+    /// Estimation whose primary clauses produce the checked points, if any.
     pub primary: Option<&'h CardinalityEstimation>,
 }
 
@@ -41,10 +37,10 @@ impl MaterializationHint<'_> {
 }
 
 /// A condition converted for one clause: either a per-point checker or a posting list
-/// read up front, which the clause merges with its other posting lists.
+/// read up front into a set, which the clause merges with its other posting lists.
 pub(super) enum ConvertedCondition<'b> {
     Checker(ConditionCheckerEnum<'b>),
-    Posting(Vec<PointOffsetType>),
+    Posting(PointSet),
 }
 
 /// How a clause combines its posting lists.
@@ -76,8 +72,8 @@ pub(super) fn merge_postings<'b>(
         && !postings.is_empty()
     {
         let set = match merge {
-            PostingMerge::Intersection => PointSet::intersection(postings, context),
-            PostingMerge::Union => PointSet::union(postings, context),
+            PostingMerge::Intersection => PointSet::intersection_sets(postings, context),
+            PostingMerge::Union => PointSet::union_sets(postings, context),
         };
         checkers[0] = Some(ConditionCheckerEnum::Points(Arc::new(set)));
     }

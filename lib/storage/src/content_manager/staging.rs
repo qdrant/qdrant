@@ -98,6 +98,18 @@ pub(crate) fn crash_after_scale_down_state_clear() {
     }
 }
 
+/// Leave the registration of a started transfer for restart to replay
+///
+/// Crashes once: the marker file is removed, so the replay does not crash again.
+pub(crate) fn crash_before_transfer_register() {
+    if std::env::var("QDRANT_STAGING_CRASH_BEFORE_TRANSFER_REGISTER").is_ok()
+        && fs_err::remove_file("crash_before_transfer_register").is_ok()
+    {
+        log::debug!("Staging: crashing before registering shard transfer");
+        std::process::exit(1);
+    }
+}
+
 async fn pause_from_env(variable: &str, operation: &str) {
     let Ok(seconds) = std::env::var(variable) else {
         return;

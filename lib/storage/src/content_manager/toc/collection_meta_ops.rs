@@ -11,6 +11,7 @@ use collection::shards::{CollectionId, transfer};
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::fs::safe_delete_in_tmp;
 
+use super::temp_directories::DELETED_SUBDIR_NAME;
 use super::{COLLECTION_DELETE_SPIN_INTERVAL, COLLECTION_DELETE_WAIT_TIMEOUT, TableOfContent};
 use crate::common::utils::try_unwrap_with_timeout_async;
 use crate::content_manager::alias_mapping::AliasMapping;
@@ -185,6 +186,7 @@ impl TableOfContent {
             sparse_vectors,
             strict_mode_config: strict_mode,
             metadata,
+            rescoring_strategy,
         } = operation.update_collection;
         if let Some(diff) = optimizers_config {
             collection.update_optimizer_params_from_diff(diff).await?;
@@ -215,6 +217,10 @@ impl TableOfContent {
 
         if let Some(metadata) = metadata {
             collection.update_metadata(metadata).await?;
+        }
+
+        if let Some(strategy) = rescoring_strategy {
+            collection.update_rescoring_strategy(strategy).await?;
         }
 
         collection.print_warnings().await;
@@ -248,7 +254,7 @@ impl TableOfContent {
         let to_delete;
         let result;
         let collection_path = self.get_collection_path(collection_name);
-        let safe_delete_path = self.storage_config.storage_path.join(".deleted");
+        let safe_delete_path = self.storage_config.storage_path.join(DELETED_SUBDIR_NAME);
 
         let removed_opt = self.collections.write().await.remove(collection_name);
         if let Some(removed) = removed_opt {
@@ -443,6 +449,7 @@ impl TableOfContent {
                     shards,
                     transfers,
                     shards_key_mapping,
+                    resharding,
                     ..
                 } = collection.state().await;
                 let all_peers: HashSet<_> = self
@@ -477,6 +484,7 @@ impl TableOfContent {
                     destination_replicas,
                     &transfers,
                     &shards_key_mapping,
+                    resharding.as_ref().map(|resharding| resharding.direction),
                 )?;
 
                 let on_finish = {

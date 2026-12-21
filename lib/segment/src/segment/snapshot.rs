@@ -18,6 +18,7 @@ use crate::entry::snapshot_entry::SnapshotEntry;
 use crate::id_tracker::IdTracker;
 use crate::index::{PayloadIndex, VectorIndex};
 use crate::payload_storage::PayloadStorage;
+use crate::segment::file_observations::Observe;
 use crate::segment::{SEGMENT_STATE_FILE, SNAPSHOT_FILES_PATH, SNAPSHOT_PATH, Segment};
 use crate::types::SnapshotFormat;
 use crate::utils::path::strip_prefix;
@@ -64,7 +65,10 @@ impl SnapshotEntry for Segment {
             None => None,
 
             Some(manifest) => {
-                let updated_manifest = self._get_segment_manifest(pending_changes_logs)?;
+                // A partial snapshot runs right after flushing its segments, so this is where file
+                // observations are recorded, see `Observe::Record`
+                let updated_manifest =
+                    self._get_segment_manifest(pending_changes_logs, Observe::Record)?;
 
                 let updated_manifest_json =
                     serde_json::to_vec(&updated_manifest).map_err(|err| {
@@ -115,7 +119,8 @@ impl SnapshotEntry for Segment {
     }
 
     fn get_segment_manifest(&self) -> OperationResult<SegmentManifest> {
-        self._get_segment_manifest(&self.visible_pending_changes_log_files())
+        // The segment may have unflushed changes, so only use what partial snapshots recorded
+        self._get_segment_manifest(&self.visible_pending_changes_log_files(), Observe::Lookup)
     }
 
     fn visible_pending_changes_log_files(&self) -> Vec<PathBuf> {
@@ -128,9 +133,10 @@ impl SnapshotEntry for Segment {
 }
 
 impl Segment {
-    fn _get_segment_manifest(
+    pub(crate) fn _get_segment_manifest(
         &self,
         pending_changes_logs: &[PathBuf],
+        observe: Observe,
     ) -> OperationResult<SegmentManifest> {
         let segment_id = self.segment_id()?;
         let segment_version = self.version();
@@ -211,8 +217,30 @@ impl Segment {
                 self.segment_path.display(),
             );
 
-            let path = strip_prefix(&path, &self.segment_path)?;
-            let _ = file_versions.insert(path.to_path_buf(), version);
+            let relative_path = strip_prefix(&path, &self.segment_path)?;
+
+            // The versions above cover a whole storage. If this file kept its size and
+            // modification time since it was last seen changing, the version it was seen at
+            // bounds its last change too, and may be lower.
+            let observed_version =
+                self.file_observations
+                    .version(relative_path, &path, segment_version, observe);
+            let version = match observed_version {
+                Some(observed) if observed < version.or_segment_version(segment_version) => {
+                    FileVersion::from(observed)
+                }
+                Some(_) | None => version,
+            };
+
+            let _ = file_versions.insert(relative_path.to_path_buf(), version);
+        }
+
+        // Forget the files the segment no longer has
+        match observe {
+            Observe::Record => self
+                .file_observations
+                .retain(|path| file_versions.contains_key(path)),
+            Observe::Lookup => {}
         }
 
         Ok(SegmentManifest {

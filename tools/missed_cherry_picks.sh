@@ -8,7 +8,7 @@
 set -euo pipefail
 
 # Ignore all commits upto and including this commit hash on dev
-IGNORE_UPTO=1d035501a4de27065e6fefe7bcff7cfa4d754713
+IGNORE_UPTO=d43cd230b719cfa1decbb3b0dd238eece374bce0
 
 # Fetch latest branch info from remote
 git fetch -q origin master

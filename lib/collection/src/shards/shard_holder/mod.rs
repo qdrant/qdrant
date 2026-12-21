@@ -1,10 +1,11 @@
+pub mod cleanup_marker;
 pub mod recovery_guard;
 mod resharding;
 mod routing;
 mod shard_management;
 mod snapshots;
 mod transfers;
-pub(crate) use resharding::ReshardingCheck;
+pub(crate) use resharding::{OperationsByMode, ReshardingCheck};
 pub mod shard_mapping;
 pub mod shared_shard_holder;
 
@@ -13,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ahash::AHashMap;
+use cleanup_marker::CleanupMarkers;
 use common::save_on_disk::SaveOnDisk;
 use futures::{StreamExt, stream};
 use segment::json_path::JsonPath;
@@ -49,6 +51,8 @@ pub struct ShardHolder {
     pub(crate) shard_transfers: Arc<SaveOnDisk<HashSet<ShardTransfer>>>,
     pub(crate) shard_transfer_changes: broadcast::Sender<ShardTransferChange>,
     pub(crate) resharding_state: SaveOnDisk<Option<ReshardState>>,
+    /// Marker files of local shards that must be cleaned
+    pub(crate) cleanup_markers: CleanupMarkers,
     /// Hash rings per shard key
     ///
     /// In case of auto sharding, this only hash a `None` hash ring. In case of custom sharding,
@@ -101,6 +105,7 @@ impl ShardHolder {
             shard_transfers,
             shard_transfer_changes,
             resharding_state,
+            cleanup_markers: CleanupMarkers::default(),
             rings,
             key_mapping,
             shard_id_to_key_mapping,
@@ -114,16 +119,6 @@ impl ShardHolder {
             .into_values()
             .map(|shard| async move { shard.stop_gracefully().await });
         futures::future::join_all(futures).await;
-    }
-
-    pub async fn save_key_mapping_to_tar(
-        &self,
-        tar: &common::tar_ext::BuilderExt,
-    ) -> CollectionResult<()> {
-        self.key_mapping
-            .save_to_tar(tar, Path::new(SHARD_KEY_MAPPING_FILE))
-            .await?;
-        Ok(())
     }
 
     pub fn get_shard_id_to_key_mapping(&self) -> &AHashMap<ShardId, ShardKey> {
@@ -258,8 +253,15 @@ impl ShardHolder {
         &self,
     ) -> CollectionResult<HashMap<JsonPath, PayloadFieldSchema>> {
         let mut schema = HashMap::new();
+        let mut is_first_local_shard = true;
 
-        for (shard_idx, shard) in self.all_shards().enumerate() {
+        for shard in self.all_shards() {
+            // `info(true)` below only reads the local replica,
+            // so skip shards that have no copy on this peer.
+            if !shard.has_local_shard().await {
+                continue;
+            }
+
             let shard_schema: HashMap<_, _> = shard
                 .info(true)
                 .await?
@@ -282,8 +284,9 @@ impl ShardHolder {
                 })
                 .collect();
 
-            if shard_idx == 0 {
+            if is_first_local_shard {
                 schema = shard_schema;
+                is_first_local_shard = false;
             } else {
                 schema.retain(|field, schema| {
                     let Some(shard_schema) = shard_schema.get(field) else {
@@ -359,3 +362,17 @@ pub fn shard_not_found_error(shard_id: ShardId) -> CollectionError {
 
 #[cfg(test)]
 mod snapshot_preparation_tests;
+
+// Speeds up compilation of the `qdrant` binary, see `common::impl_send_sync_checked`.
+common::impl_send_sync_checked!(ShardHolder {
+    shards,
+    shard_transfers,
+    shard_transfer_changes,
+    resharding_state,
+    cleanup_markers,
+    rings,
+    key_mapping,
+    shard_id_to_key_mapping,
+    sharding_method,
+    active_recoveries,
+});

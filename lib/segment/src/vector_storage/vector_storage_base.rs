@@ -315,6 +315,15 @@ pub trait DenseVectorStorageRead<T: PrimitiveVectorElement>: VectorStorageRead {
         keys: &[PointOffsetType],
         f: F,
     ) -> OperationResult<()>;
+
+    /// Like [`Self::for_each_in_dense_batch`], but hands over consecutive vectors of the batch
+    /// together, with the index of the first, so a scorer can score them together. Storages
+    /// that hand over one vector at a time use [`default_for_each_dense_chunk`].
+    fn for_each_dense_chunk<F: FnMut(usize, &[Cow<'_, [T]>])>(
+        &self,
+        keys: &[PointOffsetType],
+        f: F,
+    ) -> OperationResult<()>;
 }
 
 pub fn default_for_each_in_dense_batch<T, F, D>(
@@ -331,6 +340,23 @@ where
         callback(idx, &this.get_dense::<Random>(key));
     }
     Ok(())
+}
+
+/// [`DenseVectorStorageRead::for_each_dense_chunk`] one vector at a time, through
+/// [`DenseVectorStorageRead::for_each_in_dense_batch`].
+pub fn default_for_each_dense_chunk<T, F, D>(
+    this: &D,
+    keys: &[PointOffsetType],
+    mut f: F,
+) -> OperationResult<()>
+where
+    T: PrimitiveVectorElement,
+    F: FnMut(usize, &[Cow<'_, [T]>]),
+    D: DenseVectorStorageRead<T> + ?Sized,
+{
+    this.for_each_in_dense_batch(keys, |idx, vector| {
+        f(idx, std::slice::from_ref(&Cow::Borrowed(vector)));
+    })
 }
 
 pub trait DenseVectorStorage<T: PrimitiveVectorElement>: DenseVectorStorageRead<T> {
@@ -582,6 +608,13 @@ pub trait TurboScoring: DenseTQVectorStorageRead {
 
     /// The quantizer the vectors are encoded with.
     fn quantizer(&self) -> &TurboQuantizer;
+
+    /// The stored vector of `key` as a query that scores the others as
+    /// [`Self::score_internal_encoded`] does, so that an index is built from the codes alone.
+    fn stored_query(&self, key: PointOffsetType) -> EncodedQueryTQ {
+        self.quantizer()
+            .stored_query(&self.get_quantized_vector(key))
+    }
 }
 
 /// Scoring surface the Turbo multivector query scorers need from a multivector
@@ -591,6 +624,11 @@ pub trait TurboScoring: DenseTQVectorStorageRead {
 pub trait TurboMultiScoring: MultiTQVectorStorageRead {
     /// Preprocess and precompute each inner query vector of a multi-query once.
     fn preprocess_query(&self, query: &MultiDenseVectorInternal) -> Vec<EncodedQueryTQ>;
+
+    /// The stored inner vectors of `key` as a multi-query that scores the others as
+    /// [`Self::score_internal_max_similarity`] does, so that an index is built from the codes
+    /// alone.
+    fn stored_query(&self, key: PointOffsetType) -> Vec<EncodedQueryTQ>;
 
     /// Symmetric MaxSim score between two stored points.
     fn score_internal_max_similarity(
@@ -843,6 +881,54 @@ impl VectorStorageEnum {
             }
             VectorStorageEnum::EmptySparse(_) => VectorInternal::from(SparseVector::default()),
         }
+    }
+
+    /// Append the slot of a point that has no vector here, flagged deleted.
+    ///
+    /// Multi-dense storages give it an offset entry only. The others keep slots
+    /// in step with points, so they store [`Self::default_vector`].
+    pub(crate) fn insert_missing(&mut self, key: PointOffsetType) -> OperationResult<()> {
+        match self {
+            VectorStorageEnum::MultiDenseAppendableMemmap(v) => v.insert_empty(key),
+            VectorStorageEnum::MultiDenseAppendableMemmapByte(v) => v.insert_empty(key),
+            VectorStorageEnum::MultiDenseAppendableMemmapHalf(v) => v.insert_empty(key),
+            VectorStorageEnum::MultiDenseTurbo(v) => v.insert_empty(key),
+            VectorStorageEnum::DenseVolatile(_)
+            | VectorStorageEnum::DenseMemmap(_)
+            | VectorStorageEnum::DenseMemmapByte(_)
+            | VectorStorageEnum::DenseMemmapHalf(_)
+            | VectorStorageEnum::DenseGraphInline(_)
+            | VectorStorageEnum::DenseGraphInlineByte(_)
+            | VectorStorageEnum::DenseGraphInlineHalf(_)
+            | VectorStorageEnum::DenseAppendableMemmap(_)
+            | VectorStorageEnum::DenseAppendableMemmapByte(_)
+            | VectorStorageEnum::DenseAppendableMemmapHalf(_)
+            | VectorStorageEnum::DenseTurboMemmap(_)
+            | VectorStorageEnum::DenseTurboGraphInline(_)
+            | VectorStorageEnum::DenseTurboAppendableMemmap(_)
+            | VectorStorageEnum::SparseVolatile(_)
+            | VectorStorageEnum::SparseMmap(_)
+            | VectorStorageEnum::MultiDenseVolatile(_)
+            | VectorStorageEnum::EmptyDense(_)
+            | VectorStorageEnum::EmptySparse(_) => self.insert_deleted_default(key),
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileByte(_)
+            | VectorStorageEnum::DenseVolatileHalf(_)
+            | VectorStorageEnum::MultiDenseVolatileByte(_)
+            | VectorStorageEnum::MultiDenseVolatileHalf(_) => self.insert_deleted_default(key),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUring(_)
+            | VectorStorageEnum::DenseUringByte(_)
+            | VectorStorageEnum::DenseUringHalf(_)
+            | VectorStorageEnum::DenseTurboUring(_) => self.insert_deleted_default(key),
+        }
+    }
+
+    fn insert_deleted_default(&mut self, key: PointOffsetType) -> OperationResult<()> {
+        let default_vector = self.default_vector();
+        self.insert_vector(key, VectorRef::from(&default_vector))?;
+        self.delete_vector(key)?;
+        Ok(())
     }
 
     pub fn populate(&self) -> OperationResult<()> {

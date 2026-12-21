@@ -28,7 +28,7 @@ use crate::entry::entry_point::{
 use crate::id_tracker::{IdTracker, IdTrackerRead, PointMappingsGuard};
 use crate::index::field_index::full_text_index::Bm25Params;
 use crate::index::field_index::{CardinalityEstimation, FieldIndex};
-use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
+use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead, VectorIndex};
 use crate::json_path::JsonPath;
 use crate::telemetry::SegmentTelemetry;
 use crate::types::{
@@ -181,6 +181,29 @@ impl ReadSegmentEntry for Segment {
                 with_vector,
                 is_stopped,
                 deferred_behavior,
+            )
+        })
+    }
+
+    fn rescore_at(
+        &self,
+        vector_name: &VectorName,
+        query_vector: &QueryVector,
+        points: &[PointAtOffset],
+        top: usize,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>> {
+        self.with_view(|view| {
+            view.rescore_at(
+                vector_name,
+                query_vector,
+                points,
+                top,
+                with_payload,
+                with_vector,
+                query_context,
             )
         })
     }
@@ -478,6 +501,10 @@ impl StorageSegmentEntry for Segment {
         // 1. Flush id mapping. So during recovery the point will be recovered in proper segment.
         // 2. Flush vectors and payloads.
         // 3. Flush id versions last. So presence of version indicates that all other data is up-to-date.
+        //
+        // Loading the ID tracker relies on this order too: a point relocated within this segment
+        // whose version never reached disk is kept on its previous copy, see
+        // <https://github.com/qdrant/qdrant/pull/11633>.
         //
         // Example of recovery from WAL in case of partial flush:
         //
@@ -989,8 +1016,10 @@ impl SegmentEntry for Segment {
                     .vector_data
                     .get(vector_name)
                     .ok_or_else(|| OperationError::vector_name_not_exists(vector_name))?;
-                let mut vector_storage = vector_data.vector_storage.borrow_mut();
-                vector_storage.delete_vector(internal_id)
+                vector_data
+                    .vector_index
+                    .borrow_mut()
+                    .delete_vector(internal_id)
             },
             |raw_vectors, _updated_vectors, _payload| {
                 raw_vectors.remove(vector_name);

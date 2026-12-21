@@ -8,6 +8,7 @@ use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::{OnDiskPointToValues, StoredValue};
 
+mod lazy_range;
 mod lifecycle;
 mod live_reload;
 mod read_ops;

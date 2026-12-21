@@ -19,6 +19,7 @@ use segment::data_types::index::{
 };
 use segment::data_types::modifier::Modifier;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedMultiDenseVector, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::data_types::{facets as segment_facets, vectors as segment_vectors};
 use segment::index::query_optimization::rescore_formula::parsed_formula::{
     DatetimeExpression, DecayKind, ParsedExpression, ParsedFormula,
@@ -32,6 +33,12 @@ use sparse::common::sparse_vector::validate_sparse_vector_impl;
 use tonic::Status;
 use uuid::Uuid;
 
+mod graph_indexing;
+
+pub use self::graph_indexing::{
+    convert_indexing_algorithm_from_proto_lossy, convert_indexing_algorithm_to_proto,
+    convert_indexing_effort_from_proto_lossy, convert_indexing_effort_to_proto,
+};
 use super::qdrant::{
     BinaryQuantization, BoolIndexParams, CompressionRatio, DatetimeIndexParams, DatetimeRange,
     Direction, FacetHit, FacetHitInternal, FacetValue, FacetValueInternal, FieldType,
@@ -60,12 +67,14 @@ use crate::grpc::qdrant::{
     IsNullCondition, ListCollectionsResponse, ListShardKeysResponse, Match, MinShould,
     NamedVectors, NestedCondition, PayloadExcludeSelector, PayloadIncludeSelector,
     PayloadIndexParams, PayloadSchemaInfo, PayloadSchemaType, PointId, PointStruct,
-    PointsOperationResponse, PointsOperationResponseInternal, ProductQuantization,
-    QuantizationConfig, QuantizationSearchParams, QuantizationType, RepeatedIntegers,
-    RepeatedStrings, ScalarQuantization, ScoredPoint, SearchParams, ShardKey, ShardKeyDescription,
-    StopwordsSet, StrictModeConfig, TextIndexParams, TextScoringParams, TextScoringType,
-    TokenizerType, UpdateResult, UpdateResultInternal, ValuesCount, VectorsSelector,
-    WithPayloadSelector, WithVectorsSelector, shard_key, with_vectors_selector,
+    PointsOperationResponse, PointsOperationResponseInternal, PrefetchResult,
+    PrefetchResultUnscored, ProductQuantization, QuantizationConfig, QuantizationSearchParams,
+    QuantizationType, RepeatedIntegers, RepeatedStrings, ScalarQuantization, ScoredPoint,
+    SearchParams, ShardKey, ShardKeyDescription, StopwordsSet, StrictModeConfig, TextIndexParams,
+    TextScoringParams, TextScoringType, TokenizerType, UpdateResult, UpdateResultInternal,
+    ValuesCount, VectorsSelector, WithPayloadSelector, WithPrefetchScoresSelector,
+    WithVectorsSelector, prefetch_result, shard_key, with_prefetch_scores_selector,
+    with_vectors_selector,
 };
 use crate::grpc::{
     self, BinaryQuantizationEncoding, BinaryQuantizationQueryEncoding, DecayParamsExpression,
@@ -1107,6 +1116,7 @@ impl TryFrom<SearchParams> for segment::types::SearchParams {
             indexed_only,
             acorn,
             idf,
+            max_sparse_dims,
         } = params;
         Ok(Self {
             hnsw_ef: hnsw_ef.map(|x| x as usize),
@@ -1115,6 +1125,7 @@ impl TryFrom<SearchParams> for segment::types::SearchParams {
             indexed_only: indexed_only.unwrap_or(false),
             acorn: acorn.map(segment::types::AcornSearchParams::from),
             idf: idf.map(segment::types::IdfParams::try_from).transpose()?,
+            max_sparse_dims: max_sparse_dims.map(|a| a as usize),
         })
     }
 }
@@ -1128,6 +1139,7 @@ impl From<segment::types::SearchParams> for SearchParams {
             indexed_only,
             acorn,
             idf,
+            max_sparse_dims,
         } = params;
         Self {
             hnsw_ef: hnsw_ef.map(|x| x as u64),
@@ -1136,6 +1148,7 @@ impl From<segment::types::SearchParams> for SearchParams {
             indexed_only: Some(indexed_only),
             acorn: acorn.map(AcornSearchParams::from),
             idf: idf.map(IdfParams::from),
+            max_sparse_dims: max_sparse_dims.map(|a| a as u64),
         }
     }
 }
@@ -1281,6 +1294,7 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             shard_key,
             order_value,
             location: _,
+            prefetch,
         } = point;
         Self {
             id: Some(PointId::from(id)),
@@ -1290,8 +1304,88 @@ impl From<segment::types::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::from),
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
+            prefetch: prefetch_results_to_grpc(prefetch),
         }
     }
+}
+
+/// Converts the results of a point in each prefetch to gRPC.
+///
+/// A list element can't be null in gRPC, so a missing result becomes a [`PrefetchResult`]
+/// without a `kind`.
+pub fn prefetch_results_to_grpc(
+    results: Option<segment::types::PrefetchResults>,
+) -> Vec<PrefetchResult> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|result| result.map(PrefetchResult::from).unwrap_or_default())
+        .collect()
+}
+
+/// Converts the results of a point in each prefetch from gRPC.
+///
+/// An empty list means that there are no results. A [`PrefetchResult`] without a `kind` means
+/// that the point did not come out of that prefetch.
+pub fn prefetch_results_from_grpc(
+    results: Vec<PrefetchResult>,
+) -> Option<segment::types::PrefetchResults> {
+    if results.is_empty() {
+        return None;
+    }
+    let results = results
+        .into_iter()
+        .map(|result| {
+            let PrefetchResult { kind, prefetch } = result;
+            let score = match kind? {
+                prefetch_result::Kind::Score(score) => Some(score),
+                prefetch_result::Kind::Unscored(PrefetchResultUnscored {}) => None,
+            };
+            Some(segment::types::PrefetchResult {
+                score,
+                prefetch: prefetch_results_from_grpc(prefetch),
+            })
+        })
+        .collect();
+    Some(results)
+}
+
+/// Kind of a [`PrefetchResult`] of a point that came out of the prefetch.
+fn prefetch_result_kind(score: Option<f32>) -> prefetch_result::Kind {
+    match score {
+        Some(score) => prefetch_result::Kind::Score(score),
+        None => prefetch_result::Kind::Unscored(PrefetchResultUnscored {}),
+    }
+}
+
+impl From<segment::types::PrefetchResult> for PrefetchResult {
+    fn from(result: segment::types::PrefetchResult) -> Self {
+        let segment::types::PrefetchResult { score, prefetch } = result;
+        Self {
+            kind: Some(prefetch_result_kind(score)),
+            prefetch: prefetch_results_to_grpc(prefetch),
+        }
+    }
+}
+
+impl From<rest::PrefetchResult> for PrefetchResult {
+    fn from(result: rest::PrefetchResult) -> Self {
+        let rest::PrefetchResult { score, prefetch } = result;
+        Self {
+            kind: Some(prefetch_result_kind(score)),
+            prefetch: rest_prefetch_results_to_grpc(prefetch),
+        }
+    }
+}
+
+fn rest_prefetch_results_to_grpc(
+    results: Option<Vec<Option<rest::PrefetchResult>>>,
+) -> Vec<PrefetchResult> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|result| result.map(PrefetchResult::from).unwrap_or_default())
+        .collect()
 }
 
 impl TryFrom<rest::ScoredPoint> for ScoredPoint {
@@ -1305,6 +1399,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vector,
             shard_key,
             order_value,
+            prefetch,
         } = point;
         Ok(Self {
             id: Some(PointId::from(id)),
@@ -1314,6 +1409,7 @@ impl TryFrom<rest::ScoredPoint> for ScoredPoint {
             vectors: vector.map(VectorsOutput::try_from).transpose()?,
             shard_key: shard_key.map(convert_shard_key_to_grpc),
             order_value: order_value.map(OrderValue::from),
+            prefetch: rest_prefetch_results_to_grpc(prefetch),
         })
     }
 }
@@ -1375,6 +1471,31 @@ impl From<WithVectorsSelector> for segment::types::WithVector {
             Some(with_vectors_selector::SelectorOptions::Enable(enabled)) => Self::Bool(enabled),
             Some(with_vectors_selector::SelectorOptions::Include(include)) => {
                 Self::Selector(include.names)
+            }
+        }
+    }
+}
+
+impl From<WithPrefetchScores> for WithPrefetchScoresSelector {
+    fn from(with_prefetch_scores: WithPrefetchScores) -> Self {
+        let selector_options = match with_prefetch_scores {
+            WithPrefetchScores::Bool(enabled) => {
+                with_prefetch_scores_selector::SelectorOptions::Enable(enabled)
+            }
+        };
+        Self {
+            selector_options: Some(selector_options),
+        }
+    }
+}
+
+impl From<WithPrefetchScoresSelector> for WithPrefetchScores {
+    fn from(selector: WithPrefetchScoresSelector) -> Self {
+        let WithPrefetchScoresSelector { selector_options } = selector;
+        match selector_options {
+            None => WithPrefetchScores::DISABLED,
+            Some(with_prefetch_scores_selector::SelectorOptions::Enable(enabled)) => {
+                WithPrefetchScores::Bool(enabled)
             }
         }
     }
@@ -1783,14 +1904,76 @@ impl From<MultiVectorComparator> for segment::types::MultiVectorComparator {
     }
 }
 
+/// Maximum nesting depth accepted when converting a gRPC [`Filter`] into the
+/// internal representation.
+///
+/// A `Filter` can hold `Condition`s that hold further `Filter`s, and the
+/// conversion recurses once per level. Without a bound, a deeply nested filter
+/// exhausts the (comparatively small) worker-thread stack and aborts the whole
+/// process. Reject over-deep filters instead, mirroring the recursion limit
+/// `serde_json` already enforces on the REST API. See GHSA-h4mh-v26f-h4x8.
+///
+/// This is defense in depth. prost's `RECURSION_LIMIT` of 100 nested messages
+/// already bounds a filter decoded from a gRPC request to about this many
+/// levels, as each level nests a `Filter` inside a `Condition`.
+const MAX_FILTER_NESTING: usize = 50;
+
+/// Maximum nesting depth accepted when converting a gRPC formula `Expression`
+/// into the internal representation.
+///
+/// Expressions nest (`neg`, `abs`, `sum`, `div`, ...), and the conversion
+/// recurses once per level. Reject over-deep expressions instead of overflowing
+/// the worker-thread stack. See [`MAX_FILTER_NESTING`].
+///
+/// prost's `RECURSION_LIMIT` of 100 nested messages lets a chain of unary
+/// expressions (`neg`, `abs`, ...) through at almost 100 levels. That is too
+/// deep for a debug build, where one level of this conversion takes about
+/// 24 KiB of stack, so this limit is lower. It matches the limit of the Edge
+/// FFI (`MAX_QUERY_NESTING_DEPTH`). A filter inside an expression
+/// (`Expression::Condition`) is bounded separately by [`MAX_FILTER_NESTING`].
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
+pub const MAX_EXPRESSION_NESTING: usize = 64;
+
+/// Maximum nesting depth accepted when converting gRPC prefetch trees
+/// (`PrefetchQuery` and the internal `QueryShardPoints.Prefetch`).
+///
+/// A prefetch holds further prefetches, and the conversion recurses once per
+/// level. Reject over-deep trees instead of overflowing the worker-thread
+/// stack. See [`MAX_FILTER_NESTING`].
+///
+/// prost's `RECURSION_LIMIT` of 100 nested messages lets a prefetch tree through
+/// at almost 100 levels. This limit is lower, matching
+/// [`MAX_EXPRESSION_NESTING`] and the limit of the Edge FFI
+/// (`MAX_QUERY_NESTING_DEPTH`).
+///
+/// The REST conversion uses the same limit: a REST request is forwarded to
+/// remote shards over gRPC, so both must accept the same depth.
+pub const MAX_PREFETCH_NESTING: usize = 64;
+
+/// Reject a prefetch at nesting `depth` beyond [`MAX_PREFETCH_NESTING`].
+///
+/// Call this at each level of a recursive prefetch conversion, starting at 0
+/// for the top-level prefetches of a request.
+pub fn check_prefetch_nesting(depth: usize) -> Result<(), Status> {
+    if depth > MAX_PREFETCH_NESTING {
+        return Err(Status::invalid_argument(format!(
+            "Prefetch is nested too deep, the maximum nesting depth is {MAX_PREFETCH_NESTING}",
+        )));
+    }
+    Ok(())
+}
+
 fn conditions_helper_from_grpc(
     conditions: Vec<Condition>,
+    depth: usize,
 ) -> Result<Option<Vec<segment::types::Condition>>, tonic::Status> {
     // Convert gRPC into internal conditions, filter out empty conditions
     // See: <https://github.com/qdrant/qdrant/pull/5690>
     let mut converted = Vec::with_capacity(conditions.len());
     for condition in conditions {
-        if let Some(condition) = grpc_condition_into_condition(condition)? {
+        if let Some(condition) = condition_from_grpc(condition, depth)? {
             converted.push(condition);
         }
     }
@@ -1823,31 +2006,44 @@ impl TryFrom<Filter> for segment::types::Filter {
     type Error = Status;
 
     fn try_from(value: Filter) -> Result<Self, Self::Error> {
-        let Filter {
-            should,
-            min_should,
-            must,
-            must_not,
-        } = value;
-        Ok(Self {
-            should: conditions_helper_from_grpc(should)?,
-            min_should: {
-                match min_should {
-                    Some(MinShould {
-                        conditions,
-                        min_count,
-                    }) => Some(segment::types::MinShould {
-                        conditions: conditions_helper_from_grpc(conditions)
-                            .map(|conds| conds.unwrap_or_default())?,
-                        min_count: min_count as usize,
-                    }),
-                    None => None,
-                }
-            },
-            must: conditions_helper_from_grpc(must)?,
-            must_not: conditions_helper_from_grpc(must_not)?,
-        })
+        filter_from_grpc(value, 0)
     }
+}
+
+/// Convert a gRPC filter into an internal filter, tracking the current nesting
+/// `depth` so over-deep filters are rejected before the recursion overflows the
+/// stack. See [`MAX_FILTER_NESTING`].
+fn filter_from_grpc(value: Filter, depth: usize) -> Result<segment::types::Filter, Status> {
+    if depth > MAX_FILTER_NESTING {
+        return Err(Status::invalid_argument(format!(
+            "Filter is nested too deep, the maximum nesting depth is {MAX_FILTER_NESTING}",
+        )));
+    }
+
+    let Filter {
+        should,
+        min_should,
+        must,
+        must_not,
+    } = value;
+    Ok(segment::types::Filter {
+        should: conditions_helper_from_grpc(should, depth)?,
+        min_should: {
+            match min_should {
+                Some(MinShould {
+                    conditions,
+                    min_count,
+                }) => Some(segment::types::MinShould {
+                    conditions: conditions_helper_from_grpc(conditions, depth)
+                        .map(|conds| conds.unwrap_or_default())?,
+                    min_count: min_count as usize,
+                }),
+                None => None,
+            }
+        },
+        must: conditions_helper_from_grpc(must, depth)?,
+        must_not: conditions_helper_from_grpc(must_not, depth)?,
+    })
 }
 
 impl From<segment::types::Filter> for Filter {
@@ -1886,6 +2082,15 @@ impl From<segment::types::Filter> for Filter {
 pub fn grpc_condition_into_condition(
     value: Condition,
 ) -> Result<Option<segment::types::Condition>, Status> {
+    condition_from_grpc(value, 0)
+}
+
+/// Like [`grpc_condition_into_condition`], but carries the current filter
+/// nesting `depth` so nested filters stay bounded. See [`MAX_FILTER_NESTING`].
+fn condition_from_grpc(
+    value: Condition,
+    depth: usize,
+) -> Result<Option<segment::types::Condition>, Status> {
     let Some(condition) = value.condition_one_of else {
         return Ok(None);
     };
@@ -1893,9 +2098,9 @@ pub fn grpc_condition_into_condition(
     let condition = match condition {
         ConditionOneOf::Field(field) => Some(segment::types::Condition::Field(field.try_into()?)),
         ConditionOneOf::HasId(has_id) => Some(segment::types::Condition::HasId(has_id.try_into()?)),
-        ConditionOneOf::Filter(filter) => {
-            Some(segment::types::Condition::Filter(filter.try_into()?))
-        }
+        ConditionOneOf::Filter(filter) => Some(segment::types::Condition::Filter(
+            filter_from_grpc(filter, depth + 1)?,
+        )),
         ConditionOneOf::IsEmpty(is_empty) => {
             Some(segment::types::Condition::IsEmpty(is_empty.try_into()?))
         }
@@ -1903,7 +2108,7 @@ pub fn grpc_condition_into_condition(
             Some(segment::types::Condition::IsNull(is_null.try_into()?))
         }
         ConditionOneOf::Nested(nested) => Some(segment::types::Condition::Nested(
-            segment::types::NestedCondition::new(nested.try_into()?),
+            segment::types::NestedCondition::new(nested_from_grpc(nested, depth + 1)?),
         )),
         ConditionOneOf::HasVector(has_vector) => Some(segment::types::Condition::HasVector(
             segment::types::HasVectorCondition {
@@ -1990,16 +2195,25 @@ impl TryFrom<NestedCondition> for segment::types::Nested {
     type Error = Status;
 
     fn try_from(value: NestedCondition) -> Result<Self, Self::Error> {
-        let NestedCondition { key, filter } = value;
-        match filter {
-            None => Err(Status::invalid_argument(
-                "Nested condition must have a filter",
-            )),
-            Some(filter) => Ok(Self {
-                key: json::json_path_from_proto(&key)?,
-                filter: filter.try_into()?,
-            }),
-        }
+        nested_from_grpc(value, 0)
+    }
+}
+
+/// Convert a gRPC nested condition into an internal one, carrying the nesting
+/// `depth` of its inner filter. See [`MAX_FILTER_NESTING`].
+fn nested_from_grpc(
+    value: NestedCondition,
+    depth: usize,
+) -> Result<segment::types::Nested, Status> {
+    let NestedCondition { key, filter } = value;
+    match filter {
+        None => Err(Status::invalid_argument(
+            "Nested condition must have a filter",
+        )),
+        Some(filter) => Ok(segment::types::Nested {
+            key: json::json_path_from_proto(&key)?,
+            filter: filter_from_grpc(filter, depth)?,
+        }),
     }
 }
 
@@ -2619,16 +2833,20 @@ impl From<HnswConfigDiff> for segment::types::HnswConfig {
             memory,
             payload_m,
             inline_storage,
+            indexing_algorithm,
+            indexing_effort,
         } = hnsw_config;
         Self {
             m: m.unwrap_or_default() as usize,
-            ef_construct: ef_construct.unwrap_or_default() as usize,
+            ef_construct: ef_construct.map(|v| v as usize),
             full_scan_threshold: full_scan_threshold.unwrap_or_default() as usize,
             max_indexing_threads: max_indexing_threads.unwrap_or_default() as usize,
             on_disk,
             memory: convert_memory_from_proto_lossy(memory),
             payload_m: payload_m.map(|x| x as usize),
             inline_storage,
+            indexing_algorithm: convert_indexing_algorithm_from_proto_lossy(indexing_algorithm),
+            indexing_effort: convert_indexing_effort_from_proto_lossy(indexing_effort),
         }
     }
 }
@@ -3650,6 +3868,7 @@ impl From<HardwareUsage> for HardwareData {
             HwMetric::VectorIoWrite => m(vector_io_write),
             HwMetric::RemoteIoCachedRead => m(remote_io_cached_read),
             HwMetric::RemoteIoNonCachedRead => m(remote_io_non_cached_read),
+            HwMetric::RemoteIoRounds => 0,
         })
     }
 }
@@ -3927,6 +4146,8 @@ fn convert_datatype_from_proto(
         grpc::Datatype::Float32 => Ok(Some(VectorStorageDatatype::Float32)),
         grpc::Datatype::Float16 => Ok(Some(VectorStorageDatatype::Float16)),
         grpc::Datatype::Uint8 => Ok(Some(VectorStorageDatatype::Uint8)),
+        grpc::Datatype::Turbo1 => Ok(Some(VectorStorageDatatype::Turbo1)),
+        grpc::Datatype::Turbo2 => Ok(Some(VectorStorageDatatype::Turbo2)),
         grpc::Datatype::Turbo4 => Ok(Some(VectorStorageDatatype::Turbo4)),
         grpc::Datatype::Turbo8 => Ok(Some(VectorStorageDatatype::Turbo8)),
         grpc::Datatype::Turbo16 => Ok(Some(VectorStorageDatatype::Turbo16)),
@@ -3985,9 +4206,67 @@ fn datatype_to_grpc(dt: VectorStorageDatatype) -> grpc::Datatype {
         VectorStorageDatatype::Float32 => grpc::Datatype::Float32,
         VectorStorageDatatype::Float16 => grpc::Datatype::Float16,
         VectorStorageDatatype::Uint8 => grpc::Datatype::Uint8,
+        VectorStorageDatatype::Turbo1 => grpc::Datatype::Turbo1,
+        VectorStorageDatatype::Turbo2 => grpc::Datatype::Turbo2,
         VectorStorageDatatype::Turbo4 => grpc::Datatype::Turbo4,
         VectorStorageDatatype::Turbo8 => grpc::Datatype::Turbo8,
         VectorStorageDatatype::Turbo16 => grpc::Datatype::Turbo16,
+    }
+}
+
+impl From<rest::BatchErrorMode> for crate::grpc::BatchErrorMode {
+    fn from(value: rest::BatchErrorMode) -> Self {
+        match value {
+            rest::BatchErrorMode::FailBatch => crate::grpc::BatchErrorMode::FailBatch,
+            rest::BatchErrorMode::FailQuery => crate::grpc::BatchErrorMode::FailQuery,
+        }
+    }
+}
+
+impl From<crate::grpc::BatchErrorMode> for rest::BatchErrorMode {
+    fn from(value: crate::grpc::BatchErrorMode) -> Self {
+        match value {
+            crate::grpc::BatchErrorMode::FailBatch => rest::BatchErrorMode::FailBatch,
+            crate::grpc::BatchErrorMode::FailQuery => rest::BatchErrorMode::FailQuery,
+        }
+    }
+}
+
+impl TryFrom<i32> for rest::BatchErrorMode {
+    type Error = Status;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        let mode = crate::grpc::BatchErrorMode::try_from(value)
+            .map_err(|_| Status::invalid_argument(format!("Unknown BatchErrorMode: {value}")))?;
+        Ok(Self::from(mode))
+    }
+}
+
+impl From<rest::QueryBatchErrorCode> for crate::grpc::QueryBatchErrorCode {
+    fn from(value: rest::QueryBatchErrorCode) -> Self {
+        match value {
+            rest::QueryBatchErrorCode::PointNotFound => {
+                crate::grpc::QueryBatchErrorCode::PointNotFound
+            }
+            rest::QueryBatchErrorCode::NotFound => crate::grpc::QueryBatchErrorCode::NotFound,
+            rest::QueryBatchErrorCode::BadRequest => crate::grpc::QueryBatchErrorCode::BadRequest,
+            rest::QueryBatchErrorCode::Other => crate::grpc::QueryBatchErrorCode::Other,
+        }
+    }
+}
+
+impl From<rest::QueryBatchError> for crate::grpc::QueryBatchError {
+    fn from(value: rest::QueryBatchError) -> Self {
+        let rest::QueryBatchError {
+            code,
+            message,
+            point_id,
+        } = value;
+        crate::grpc::QueryBatchError {
+            code: i32::from(crate::grpc::QueryBatchErrorCode::from(code)),
+            message,
+            point_id: point_id.map(PointId::from),
+        }
     }
 }
 
@@ -4024,5 +4303,106 @@ mod text_scoring_tests {
     fn unknown_text_scoring_type_is_refused() {
         let unknown = TextScoringParams { r#type: 42 };
         assert!(SegmentTextScoringParams::try_from(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prefetch_results_tests {
+    use segment::types::PrefetchResult as SegmentPrefetchResult;
+
+    use super::*;
+
+    fn result(
+        score: Option<f32>,
+        prefetch: Option<segment::types::PrefetchResults>,
+    ) -> SegmentPrefetchResult {
+        SegmentPrefetchResult { score, prefetch }
+    }
+
+    #[test]
+    fn with_prefetch_scores_selector_round_trip() {
+        for enabled in [true, false] {
+            let options = WithPrefetchScores::Bool(enabled);
+            let grpc = WithPrefetchScoresSelector::from(options.clone());
+            assert_eq!(WithPrefetchScores::from(grpc), options);
+        }
+
+        // A selector without options disables prefetch scores
+        let empty = WithPrefetchScoresSelector {
+            selector_options: None,
+        };
+        assert_eq!(
+            WithPrefetchScores::from(empty),
+            WithPrefetchScores::DISABLED
+        );
+    }
+
+    /// Prefetch results cross gRPC between nodes, so they must survive a round trip.
+    #[test]
+    fn prefetch_results_survive_grpc_round_trip() {
+        let results = Some(vec![
+            Some(result(
+                Some(0.55),
+                Some(vec![Some(result(Some(0.88), None))]),
+            )),
+            None,
+            Some(result(Some(11.3), None)),
+            // Unscored prefetch with inner results
+            Some(result(
+                None,
+                Some(vec![None, Some(result(Some(0.1), None))]),
+            )),
+            // Unscored leaf prefetch (order by, sample) must stay distinct from a missing one
+            Some(result(None, None)),
+            // Zero is a valid score
+            Some(result(Some(0.0), None)),
+        ]);
+
+        let grpc = prefetch_results_to_grpc(results.clone());
+        assert_eq!(grpc.len(), 6);
+        // A missing prefetch keeps its position as an empty result
+        assert_eq!(grpc[1], PrefetchResult::default());
+
+        assert_eq!(prefetch_results_from_grpc(grpc), results);
+
+        // No results
+        assert!(prefetch_results_to_grpc(None).is_empty());
+        assert_eq!(prefetch_results_from_grpc(vec![]), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a gRPC filter nested `depth` levels deep, each level wrapping the
+    /// previous one in `must -> Condition::Filter`.
+    fn nested_filter(depth: usize) -> Filter {
+        let mut filter = Filter::default();
+        for _ in 0..depth {
+            filter = Filter {
+                must: vec![Condition {
+                    condition_one_of: Some(ConditionOneOf::Filter(filter)),
+                }],
+                ..Default::default()
+            };
+        }
+        filter
+    }
+
+    #[test]
+    fn filter_at_max_nesting_is_accepted() {
+        let filter = nested_filter(MAX_FILTER_NESTING);
+        assert!(segment::types::Filter::try_from(filter).is_ok());
+    }
+
+    #[test]
+    fn filter_beyond_max_nesting_is_rejected_not_crashed() {
+        // One level past the limit must return an error rather than recurse
+        // until the worker-thread stack overflows and aborts the process.
+        // See GHSA-h4mh-v26f-h4x8.
+        let filter = nested_filter(MAX_FILTER_NESTING + 1);
+        let err = segment::types::Filter::try_from(filter).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

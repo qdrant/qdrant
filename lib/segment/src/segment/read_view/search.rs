@@ -17,7 +17,7 @@ use crate::data_types::vectors::{QueryVector, VectorStructInternal};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::query_optimization::resolved_points::check_resolved_points;
-use crate::index::{PayloadIndexRead, VectorIndexRead};
+use crate::index::{FilterCandidates, PayloadIndexRead, VectorIndexRead};
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -74,26 +74,8 @@ where
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecord>> {
-        let cutoff = deferred_behavior.apply(self.deferred_internal_id());
-        let mut versions = AHashMap::with_capacity(points.len());
-        self.id_tracker.internal_versions_batch(
-            points.iter().map(|point| point.offset),
-            |offset, version| {
-                versions.insert(offset, version);
-            },
-        )?;
-        let (resolved_ids, resolved_offsets): (Vec<_>, Vec<_>) = points
-            .iter()
-            .filter(|point| {
-                let PointAtOffset {
-                    id: _,
-                    offset,
-                    version,
-                } = **point;
-                !cutoff.is_some_and(|cutoff| offset >= cutoff)
-                    && !self.id_tracker.is_deleted_point(offset)
-                    && versions.get(&offset) == Some(&version)
-            })
+        let (resolved_ids, resolved_offsets): (Vec<_>, Vec<_>) = self
+            .points_held_at(points, deferred_behavior)?
             .map(|point| (point.id, point.offset))
             .unzip();
         self.retrieve_resolved(
@@ -103,6 +85,33 @@ where
             with_vector,
             is_stopped,
         )
+    }
+
+    /// The `points` this segment still holds at their offset and version: not deleted, not
+    /// rewritten, and not deferred where `deferred_behavior` hides it.
+    pub(super) fn points_held_at<'a>(
+        &self,
+        points: &'a [PointAtOffset],
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<impl Iterator<Item = &'a PointAtOffset>> {
+        let cutoff = deferred_behavior.apply(self.deferred_internal_id());
+        let mut versions = AHashMap::with_capacity(points.len());
+        self.id_tracker.internal_versions_batch(
+            points.iter().map(|point| point.offset),
+            |offset, version| {
+                versions.insert(offset, version);
+            },
+        )?;
+        Ok(points.iter().filter(move |point| {
+            let PointAtOffset {
+                id: _,
+                offset,
+                version,
+            } = **point;
+            !cutoff.is_some_and(|cutoff| offset >= cutoff)
+                && !self.id_tracker.is_deleted_point(offset)
+                && versions.get(&offset) == Some(&version)
+        }))
     }
 
     /// Builds the records for points whose internal offsets the caller already
@@ -403,6 +412,7 @@ where
                     segment: self.segment_uuid,
                     offset: idx,
                 }),
+                prefetch: None,
             });
         }
 
@@ -433,7 +443,9 @@ where
         let idf_corpus = params
             .and_then(|params| params.idf.as_ref())
             .and_then(|idf| idf.corpus());
-        let vector_query_context = query_context.get_vector_context(vector_name, idf_corpus);
+        let vector_query_context = query_context
+            .get_vector_context(vector_name, idf_corpus)
+            .with_max_sparse_dims(params.and_then(|params| params.max_sparse_dims));
         let internal_results = vector_data.vector_index().search(
             query_vectors,
             filter,
@@ -485,9 +497,6 @@ where
                 "no text statistics were gathered for field {field}",
             ))
         })?;
-        let filter_context = filter
-            .map(|filter| self.payload_index.filter_context(filter))
-            .transpose()?;
         let (cutoff, deleted, shadowed) = self.id_tracker.point_mappings().visible_scan_masks();
         let deleted = context.deleted_points().unwrap_or(deleted);
         let visible = |point_id: PointOffsetType| {
@@ -496,7 +505,34 @@ where
                 && !deleted.get_bit(bit).unwrap_or(false)
                 && !shadowed.get_bit(bit).unwrap_or(false)
         };
-        let accept = Bm25Accept::new(&visible, filter_context.as_ref());
+        let filter_builder = filter
+            .map(|filter| move || self.payload_index.filter_context_for_serial_checks(filter));
+        let mut accept = Bm25Accept::new(&visible, None);
+        if let Some(filter_builder) = &filter_builder {
+            accept = accept.with_filter_builder(filter_builder);
+        }
+
+        let list;
+        if let Some(filter) = filter {
+            // The candidates of the filter's indexed clauses, unchecked: when the filter has
+            // more conditions, BM25 checks them only on the candidates that contain a query
+            // term, as its walk would, since a check can read the payload.
+            list = |budget: usize| -> OperationResult<Option<FilterCandidates>> {
+                let cardinality = self.payload_index.estimate_cardinality(filter)?;
+                let cost = self.payload_index.materialization_cost(&cardinality)?;
+                if cardinality.max.max(cost) > budget {
+                    return Ok(None);
+                }
+                self.payload_index.filter_candidates(
+                    filter,
+                    &cardinality,
+                    budget,
+                    context.is_stopped(),
+                    DeferredBehavior::VisibleOnly,
+                )
+            };
+            accept = accept.with_filtered_points(&list);
+        }
 
         let internal_result = self
             .payload_index

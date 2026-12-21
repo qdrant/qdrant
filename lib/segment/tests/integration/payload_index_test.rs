@@ -22,8 +22,8 @@ use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
 use segment::data_types::facets::{FacetParams, FacetValue};
 use segment::data_types::index::{
-    FloatIndexParams, FloatIndexType, IntegerIndexParams, IntegerIndexType, KeywordIndexParams,
-    KeywordIndexType, TextIndexParams, TextIndexType,
+    FloatIndexParams, FloatIndexType, GeoIndexParams, GeoIndexType, IntegerIndexParams,
+    IntegerIndexType, KeywordIndexParams, KeywordIndexType, TextIndexParams, TextIndexType,
 };
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use segment::entry::entry_point::{
@@ -36,7 +36,9 @@ use segment::fixtures::payload_fixtures::{
     generate_diverse_payload, random_filter, random_nested_filter, random_vector,
 };
 use segment::id_tracker::IdTrackerRead;
-use segment::index::field_index::{FieldIndex, PayloadFieldIndexRead, PrimaryCondition};
+use segment::index::field_index::{
+    FieldIndex, FieldIndexRead, PayloadFieldIndexRead, PrimaryCondition,
+};
 use segment::index::struct_payload_index::{IndexLoadMode, StorageType, StructPayloadIndex};
 use segment::index::{PayloadIndex, PayloadIndexRead};
 use segment::json_path::JsonPath;
@@ -52,7 +54,7 @@ use segment::types::PayloadSchemaType::{Integer, Keyword};
 use segment::types::{
     AnyVariants, Condition, Distance, FieldCondition, Filter, GeoBoundingBox, GeoLineString,
     GeoPoint, GeoPolygon, GeoRadius, HnswConfig, HnswGlobalConfig, Indexes, IsEmptyCondition,
-    Match, MinShould, Payload, PayloadField, PayloadFieldSchema, PayloadSchemaParams,
+    Match, Memory, MinShould, Payload, PayloadField, PayloadFieldSchema, PayloadSchemaParams,
     PayloadSchemaType, Range, SegmentConfig, ValueVariants, VectorDataConfig, VectorStorageType,
     WithPayload,
 };
@@ -388,6 +390,17 @@ impl TestSegments {
         segment
             .create_field_index(
                 opnum,
+                &JsonPath::new(GEO_KEY),
+                Some(&FieldParams(PayloadSchemaParams::Geo(GeoIndexParams {
+                    r#type: GeoIndexType::Geo,
+                    memory: Some(Memory::Cold),
+                    ..Default::default()
+                }))),
+            )
+            .unwrap();
+        segment
+            .create_field_index(
+                opnum,
                 &JsonPath::new(TEXT_KEY),
                 Some(&FieldParams(PayloadSchemaParams::Text(TextIndexParams {
                     r#type: TextIndexType::Text,
@@ -569,6 +582,31 @@ fn validate_geo_filter(test_segments: &TestSegments, query_filter: Filter) -> Re
         }
     }
 
+    // Cold geo primary clause of a draining read, served by `filter_into`.
+    let _scope = ambient::test_guard();
+    let mmap_payload_index = test_segments.mmap_segment.payload_index.borrow();
+    ensure!(
+        mmap_payload_index.field_indexes[&JsonPath::new(GEO_KEY)]
+            .iter()
+            .any(|index| index.is_cold())
+    );
+    let is_stopped = AtomicBool::new(false);
+    let matched_ids = |segment: &Segment| {
+        let offsets = segment
+            .payload_index
+            .borrow()
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))
+            .unwrap();
+        let id_tracker = segment.id_tracker.borrow();
+        let mut ids = offsets
+            .into_iter()
+            .map(|offset| id_tracker.external_id(offset).unwrap())
+            .collect_vec();
+        ids.sort_unstable();
+        ids
+    };
+    ensure!(matched_ids(&test_segments.mmap_segment) == matched_ids(&test_segments.plain_segment));
+
     Ok(())
 }
 
@@ -586,6 +624,7 @@ fn test_read_operations() -> Result<()> {
         test_cardinality_estimation,
         test_struct_payload_index,
         test_struct_payload_geo_boundingbox_index,
+        test_struct_payload_geo_boundingbox_antimeridian,
         test_struct_payload_geo_radius_index,
         test_struct_payload_geo_polygon_index,
         test_any_matcher_cardinality_estimation,
@@ -792,12 +831,7 @@ fn test_integer_index_types(test_segments: &TestSegments) -> Result<()> {
 fn test_cardinality_estimation(test_segments: &TestSegments) -> Result<()> {
     let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new(INT_KEY),
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(OrderedFloat(50.)),
-            lte: Some(OrderedFloat(100.)),
-        },
+        Range::from_bounds_float(50.0..=100.0),
     )));
 
     let estimation = test_segments
@@ -864,7 +898,7 @@ fn test_root_nested_array_filter_cardinality_estimation() {
         "some value".to_owned().into(),
     );
 
-    match primary_clause {
+    match &primary_clause.condition {
         PrimaryCondition::Condition(field_condition) => {
             assert_eq!(**field_condition, expected_primary_clause);
         }
@@ -933,7 +967,7 @@ fn test_nesting_nested_array_filter_cardinality_estimation() {
         "some value".to_owned().into(),
     );
 
-    match primary_clause {
+    match &primary_clause.condition {
         PrimaryCondition::Condition(field_condition) => {
             assert_eq!(**field_condition, expected_primary_clause);
         }
@@ -1094,11 +1128,34 @@ fn test_struct_payload_geo_boundingbox_index(test_segments: &TestSegments) -> Re
     };
 
     let condition = Condition::Field(FieldCondition::new_geo_bounding_box(
-        JsonPath::new("geo_key"),
+        JsonPath::new(GEO_KEY),
         geo_bbox,
     ));
 
     let query_filter = Filter::new_must(condition);
+
+    validate_geo_filter(test_segments, query_filter).context(here!())
+}
+
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11925>.
+fn test_struct_payload_geo_boundingbox_antimeridian(test_segments: &TestSegments) -> Result<()> {
+    let geo_bbox = GeoBoundingBox {
+        top_left: GeoPoint::new_unchecked(-0.1585271095280234, -72.68231617923877),
+        bottom_right: GeoPoint::new_unchecked(-33.90022915278294, -78.55463156518043),
+    };
+    let query_filter = Filter::new_must(Condition::Field(FieldCondition::new_geo_bounding_box(
+        JsonPath::new(GEO_KEY),
+        geo_bbox,
+    )));
+
+    let _scope = ambient::test_guard();
+    let is_stopped = AtomicBool::new(false);
+    let plain_index = test_segments.plain_segment.payload_index.borrow();
+    ensure!(
+        !plain_index
+            .with_view(|v| v.query_points(&query_filter, &is_stopped))?
+            .is_empty()
+    );
 
     validate_geo_filter(test_segments, query_filter).context(here!())
 }
@@ -1113,7 +1170,7 @@ fn test_struct_payload_geo_radius_index(test_segments: &TestSegments) -> Result<
     };
 
     let condition = Condition::Field(FieldCondition::new_geo_radius(
-        JsonPath::new("geo_key"),
+        JsonPath::new(GEO_KEY),
         geo_radius,
     ));
 
@@ -1155,7 +1212,7 @@ fn test_struct_payload_geo_polygon_index(test_segments: &TestSegments) -> Result
     };
 
     let condition = Condition::Field(FieldCondition::new_geo_polygon(
-        JsonPath::new("geo_key"),
+        JsonPath::new(GEO_KEY),
         geo_polygon,
     ));
 
@@ -1245,20 +1302,14 @@ fn test_update_payload_index_type() {
     let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
     let mut payload_storage = InMemoryPayloadStorage::default();
 
-    let point_num = 10;
-    let mut points = HashMap::new();
-
-    let mut payloads: Vec<Payload> = vec![];
-    for i in 0..point_num {
-        payloads.push(payload_json! {"field": i});
-    }
-
+    let payloads: Vec<_> = (0..10).map(|i| payload_json! {"field": 100 + i}).collect();
+    let point_num = payloads.len();
     let _scope = ambient::test_guard();
+    let is_stopped = AtomicBool::new(false);
 
-    for (idx, payload) in payloads.into_iter().enumerate() {
-        points.insert(idx, payload.clone());
+    for (idx, payload) in payloads.iter().enumerate() {
         payload_storage
-            .set(idx as PointOffsetType, &payload)
+            .set(idx as PointOffsetType, payload)
             .unwrap();
     }
 
@@ -1277,34 +1328,36 @@ fn test_update_payload_index_type() {
 
     let field = JsonPath::new("field");
 
-    // set field to Integer type
-    index.set_indexed(&field, Integer).unwrap();
-    assert_eq!(
-        *index.with_view(|v| v.indexed_fields()).get(&field).unwrap(),
-        FieldType(Integer)
-    );
-    let field_index = index.field_indexes.get(&field).unwrap();
-    assert_eq!(field_index[0].count_indexed_points().unwrap(), point_num);
-    assert_eq!(field_index[1].count_indexed_points().unwrap(), point_num);
+    for schema in [Integer, Keyword, Integer] {
+        index.set_indexed(&field, schema).unwrap();
+        let field_index = index.field_indexes.get(&field).unwrap();
+        if schema == Integer {
+            assert_eq!(field_index[0].count_indexed_points().unwrap(), point_num);
+            assert_eq!(field_index[1].count_indexed_points().unwrap(), point_num);
+        } else {
+            assert_eq!(field_index[0].count_indexed_points().unwrap(), 0);
+        }
 
-    // update field to Keyword type
-    index.set_indexed(&field, Keyword).unwrap();
-    assert_eq!(
-        *index.with_view(|v| v.indexed_fields()).get(&field).unwrap(),
-        FieldType(Keyword)
-    );
-    let field_index = index.field_indexes.get(&field).unwrap();
-    assert_eq!(field_index[0].count_indexed_points().unwrap(), 0); // only one field index for Keyword
-
-    // set field to Integer type (again)
-    index.set_indexed(&field, Integer).unwrap();
-    assert_eq!(
-        *index.with_view(|v| v.indexed_fields()).get(&field).unwrap(),
-        FieldType(Integer)
-    );
-    let field_index = index.field_indexes.get(&field).unwrap();
-    assert_eq!(field_index[0].count_indexed_points().unwrap(), point_num);
-    assert_eq!(field_index[1].count_indexed_points().unwrap(), point_num);
+        index.with_view(|v| {
+            assert_eq!(v.indexed_fields().get(&field), Some(&FieldType(schema)));
+            for (idx, payload) in payloads.iter().enumerate() {
+                let id = idx as PointOffsetType;
+                assert_eq!(
+                    &v.get_payload(id).unwrap(),
+                    payload,
+                    "{schema:?}, point {id}"
+                );
+                if schema == Integer {
+                    let value = payload.0["field"].as_i64().unwrap();
+                    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+                        field.clone(),
+                        value.into(),
+                    )));
+                    assert_eq!(v.query_points(&filter, &is_stopped).unwrap(), [id]);
+                }
+            }
+        });
+    }
 }
 
 /// An appendable segment with a bool payload index must still accept updates
@@ -1469,7 +1522,7 @@ fn test_any_matcher_cardinality_estimation(test_segments: &TestSegments) -> Resu
     for clause in estimation.primary_clauses.iter() {
         let expected_primary_clause = any_match.clone();
 
-        match clause {
+        match &clause.condition {
             PrimaryCondition::Condition(field_condition) => {
                 ensure!(**field_condition == expected_primary_clause);
             }

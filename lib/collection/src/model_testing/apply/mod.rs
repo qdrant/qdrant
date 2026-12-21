@@ -1,4 +1,5 @@
 mod reads;
+mod rescore;
 mod writes;
 
 use std::collections::{BTreeSet, HashMap};
@@ -8,6 +9,7 @@ use segment::index::field_index::full_text_index::Bm25Params;
 use segment::types::VectorNameBuf;
 
 use super::op::{NamedVectors, Op, UrlMatch};
+use super::rescore::RescoreState;
 use super::{Model, VectorValue};
 use crate::collection::Collection;
 use crate::operations::CollectionUpdateOperations;
@@ -17,6 +19,7 @@ pub(super) async fn apply(
     collection: &Collection,
     model: &mut Model,
     active: &mut BTreeSet<VectorNameBuf>,
+    rescore_state: &mut RescoreState,
     op: &Op,
     no_proxies: bool,
 ) {
@@ -112,7 +115,7 @@ pub(super) async fn apply(
         }
         Op::CountByTag(tag) => reads::apply_count_by_tag(collection, model, tag).await,
         Op::CountByUrlPrefix(prefix) => {
-            reads::apply_count_by_url(collection, model, UrlMatch::Prefix(prefix)).await
+            reads::apply_count_matching(collection, model, &UrlMatch::Prefix(prefix)).await
         }
         Op::CountBySlice { total, index } => {
             reads::apply_count_by_slice(collection, model, *total, *index).await
@@ -121,14 +124,17 @@ pub(super) async fn apply(
             reads::apply_scroll_filtered_by_tag(collection, model, tag).await
         }
         Op::ScrollFilteredByUrlPrefix(prefix) => {
-            reads::apply_scroll_filtered_by_url(collection, model, UrlMatch::Prefix(prefix)).await
+            reads::apply_scroll_matching(collection, model, &UrlMatch::Prefix(prefix)).await
         }
         Op::CountByUrlSubstring(substring) => {
-            reads::apply_count_by_url(collection, model, UrlMatch::Substring(substring)).await
+            reads::apply_count_matching(collection, model, &UrlMatch::Substring(substring)).await
         }
         Op::ScrollFilteredByUrlSubstring(substring) => {
-            reads::apply_scroll_filtered_by_url(collection, model, UrlMatch::Substring(substring))
-                .await
+            reads::apply_scroll_matching(collection, model, &UrlMatch::Substring(substring)).await
+        }
+        Op::CountByNested(filter) => reads::apply_count_matching(collection, model, filter).await,
+        Op::ScrollFilteredByNested(filter) => {
+            reads::apply_scroll_matching(collection, model, filter).await
         }
         Op::ScrollOrdered(direction) => {
             reads::apply_scroll_ordered(collection, model, *direction).await
@@ -214,12 +220,35 @@ pub(super) async fn apply(
             )
             .await
         }
+        Op::CountByExpr(expr) => reads::apply_count_matching(collection, model, expr).await,
+        Op::ScrollByExpr(expr) => reads::apply_scroll_matching(collection, model, expr).await,
+        Op::SearchByExpr {
+            vector_name,
+            query,
+            limit,
+            exact,
+            expr,
+        } => {
+            reads::apply_search_by_expr(collection, model, vector_name, query, *limit, *exact, expr)
+                .await
+        }
+        Op::DeleteByExpr(expr) => writes::apply_delete_by_expr(collection, model, expr).await,
+        Op::SearchRescore { requests, api } => {
+            rescore::apply_search_rescore(collection, model, rescore_state, requests, *api).await
+        }
+        Op::SetQuantization { name, kind } => {
+            rescore::apply_set_quantization(collection, rescore_state, name, *kind).await
+        }
+        Op::SetRescoringStrategy(strategy) => {
+            rescore::apply_set_rescoring_strategy(collection, rescore_state, *strategy).await
+        }
         // CreateSnapshot needs run-loop context (it spawns a background task against shared
         // collection state), so the loop intercepts it before dispatching here.
         Op::CreateSnapshot => {
             unreachable!("CreateSnapshot is handled in the run loop, not apply()")
         }
         Op::SetFlushInterval(sec) => writes::apply_set_flush_interval(collection, *sec).await,
+        Op::SetOptimizer(state) => writes::apply_set_optimizer(collection, *state).await,
         Op::QueryText {
             text,
             limit,

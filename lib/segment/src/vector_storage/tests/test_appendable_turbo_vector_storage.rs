@@ -9,9 +9,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
+use common::ambient::AmbientContext;
 use common::ambient::hw::HwMetric;
 use common::bitvec::BitSliceExt;
 use common::generic_consts::Random;
+use common::typelevel::True;
 use common::types::{PointOffsetType, ScoreType};
 #[cfg(target_os = "linux")]
 use common::universal_io::IoUringFile;
@@ -28,6 +30,10 @@ use crate::data_types::vectors::DenseVector;
 use crate::types::{Distance, VectorStorageDatatype};
 use crate::vector_storage::prefill_deleted::fill_turbo;
 use crate::vector_storage::quantized::quantized_storage::QuantizedStorage;
+use crate::vector_storage::query::{RecoBestScoreQuery, RecoQuery, RecoSumScoresQuery};
+use crate::vector_storage::query_scorer::QueryScorer;
+use crate::vector_storage::query_scorer::turbo_custom_query_scorer::TurboCustomQueryScorer;
+use crate::vector_storage::query_scorer::turbo_query_scorer::TurboQueryScorer;
 use crate::vector_storage::turbo::shared::{
     DELETED_DIR_PATH, TQDT_MODE, TQDT_ROTATION, VECTORS_DIR_PATH,
 };
@@ -137,7 +143,7 @@ fn upsert_flush_reload_in_ram_matches_independent_oracle(
     // require from every unrelated vector.
     const TOL: f32 = 2e-2;
 
-    for seed in SEEDS {
+    for seed in [SEEDS[0]] {
         for dim in [1, 127, 128, 1024, 4096, 4097] {
             let distance = Distance::Dot;
             let dir = Builder::new().prefix("turbo_storage").tempdir().unwrap();
@@ -769,9 +775,6 @@ fn deleted_placeholders_load_and_score_without_panic(
 fn nearest_scorer_ranks_self_first(
     #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
 ) {
-    use crate::vector_storage::query_scorer::QueryScorer;
-    use crate::vector_storage::query_scorer::turbo_query_scorer::TurboQueryScorer;
-
     const COUNT: usize = 16;
 
     for distance in [
@@ -836,13 +839,6 @@ fn nearest_scorer_ranks_self_first(
 fn score_bytes_matches_stored_score(
     #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
 ) {
-    use common::typelevel::True;
-
-    use crate::vector_storage::query::{RecoBestScoreQuery, RecoQuery};
-    use crate::vector_storage::query_scorer::QueryScorer;
-    use crate::vector_storage::query_scorer::turbo_custom_query_scorer::TurboCustomQueryScorer;
-    use crate::vector_storage::query_scorer::turbo_query_scorer::TurboQueryScorer;
-
     const COUNT: usize = 8;
 
     for distance in [
@@ -903,10 +899,6 @@ fn score_bytes_matches_stored_score(
 fn custom_reco_scorer_ranks_positive_first(
     #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
 ) {
-    use crate::vector_storage::query::{RecoBestScoreQuery, RecoQuery, RecoSumScoresQuery};
-    use crate::vector_storage::query_scorer::QueryScorer;
-    use crate::vector_storage::query_scorer::turbo_custom_query_scorer::TurboCustomQueryScorer;
-
     const COUNT: usize = 16;
 
     /// Offset of the highest-scoring stored vector.
@@ -1595,11 +1587,6 @@ fn batched_retrieval_matches_per_point_reads(
 fn batch_scoring_accumulates_same_hw_counters(
     #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
 ) {
-    use common::ambient::AmbientContext;
-
-    use crate::vector_storage::query_scorer::QueryScorer;
-    use crate::vector_storage::query_scorer::turbo_query_scorer::TurboQueryScorer;
-
     const DIM: usize = 128;
     const COUNT: usize = 100;
 

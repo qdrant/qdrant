@@ -78,9 +78,11 @@ where
         let (remote, local) = match std::mem::replace(&mut *state, State::Uninit) {
             State::Uninit => self.init_from_scratch(self.open_remote()?)?,
             State::OpenPrefill { pipeline } => self.init_from_open_prefill(pipeline)?,
-            State::PartialPrefill { pipeline, len } => {
-                self.init_from_partial_prefill(pipeline, len)?
-            }
+            State::PartialPrefill {
+                pipeline,
+                len,
+                local,
+            } => self.init_from_partial_prefill(pipeline, len, local)?,
             State::Ready { .. } => {
                 unreachable!("We just observed `!ready` while holding the mutex lock")
             }
@@ -133,8 +135,12 @@ where
         &self,
         mut pipeline: OwnedPipeline<R, Range<u32>>,
         len: u64,
+        local: Option<LocalState>,
     ) -> UioResult<(R, LocalState)> {
-        let local = LocalState::new(&self.local_path, len, self.open_options)?;
+        let local = match local {
+            Some(local) => local,
+            None => LocalState::new(&self.local_path, len, self.open_options)?,
+        };
 
         match pipeline.wait()? {
             Some((blocks_range, bytes)) if !bytes.is_empty() => {
@@ -151,22 +157,27 @@ where
         Ok((pipeline.into_inner(), local))
     }
 
-    /// Stage a [`State::OpenPrefill`] when the cache is still cold ([`State::Uninit`]),
-    /// so that a subsequent [`read_whole`] reads the whole object in one access
-    /// instead of a separate `len` call followed by lazy faulting.
+    /// Populate the whole mirror when the cache is still cold ([`State::Uninit`]),
+    /// streaming one whole-object read into it, so that a subsequent [`read_whole`]
+    /// neither makes a separate `len` call nor faults blocks lazily.
     ///
     /// [`read_whole`]: crate::universal_io::UniversalRead::read_whole
-    pub(super) fn prefill_if_uninit(&self) -> UioResult<()> {
+    pub(super) fn populate_if_uninit(&self) -> UioResult<()> {
         if self.is_ready() {
             return Ok(());
         }
 
         let mut state = self.state.lock();
         if state.is_uninit() {
-            // Use the remote's `schedule_whole` to avoid an extra `len` call.
-            let mut pipeline = OwnedPipeline::new(self.open_remote()?)?;
-            pipeline.schedule_whole((), 0)?;
-            *state = State::OpenPrefill { pipeline };
+            let remote = self.open_remote()?;
+            let (local_path, options) = (self.local_path.clone(), self.open_options);
+            let local = remote.read_whole_into(
+                move |len| LocalState::new(&local_path, len, options),
+                |local, offset, bytes| local.write_at(offset, bytes),
+            )?;
+            local.mark_fully_fetched();
+            *state = State::ready(remote, local);
+            self.is_ready.store(true, Ordering::Release);
         }
 
         Ok(())

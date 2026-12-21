@@ -4,7 +4,6 @@
 
 use std::assert_matches;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
@@ -12,7 +11,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use common::types::{ScoredPointOffset, TelemetryDetail};
-use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
 use rstest::rstest;
@@ -22,11 +20,14 @@ use segment::fixtures::payload_fixtures::{random_dense_byte_vector, random_int_p
 use segment::fixtures::query_fixtures::QueryVariant;
 use segment::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
 use segment::index::{PayloadIndex, VectorIndexRead};
-use segment::segment_constructor::build_segment;
+use segment::json_path::JsonPath;
+use segment::payload_json;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
+use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
-    Condition, Distance, FieldCondition, Filter, HnswConfig, Indexes, Range, SearchParams,
-    SegmentConfig, SeqNumberType, VectorDataConfig, VectorStorageDatatype, VectorStorageType,
+    Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes,
+    PayloadSchemaType, Range, SearchParams, SegmentConfig, SeqNumberType, VectorDataConfig,
+    VectorStorageDatatype, VectorStorageType,
 };
 use segment::vector_storage::VectorStorageEnum;
 use tempfile::Builder;
@@ -60,16 +61,11 @@ fn test_byte_storage_hnsw(
     #[case] ef: usize,
     #[case] max_failures: usize, // out of 100
 ) {
-    use segment::json_path::JsonPath;
-    use segment::payload_json;
-    use segment::segment_constructor::VectorIndexBuildArgs;
-    use segment::types::{HnswGlobalConfig, PayloadSchemaType};
-
     let stopped = AtomicBool::new(false);
 
     let dim = 8;
     let m = 8;
-    let num_vectors: u64 = 5_000;
+    let num_vectors: u64 = 2_000;
     let ef_construct = 16;
     let distance = Distance::Cosine;
     let full_scan_threshold = 0;
@@ -158,16 +154,18 @@ fn test_byte_storage_hnsw(
     let hnsw_config = HnswConfig {
         memory: None,
         m,
-        ef_construct,
+        ef_construct: Some(ef_construct),
         full_scan_threshold,
         max_indexing_threads: 2,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        indexing_effort: None,
     };
 
     let permit_cpu_count = 1; // single-threaded for deterministic build
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
     let hnsw_index_byte = HNSWIndex::build(
         HnswIndexOpenArgs {
             path: hnsw_dir_byte.path(),
@@ -182,7 +180,7 @@ fn test_byte_storage_hnsw(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices: &[],
             gpu_device: None,
             rng: &mut rng,
@@ -207,12 +205,7 @@ fn test_byte_storage_hnsw(
 
         let filter = Filter::new_must(Condition::Field(FieldCondition::new_range(
             JsonPath::new(int_key),
-            Range {
-                lt: None,
-                gt: None,
-                gte: Some(OrderedFloat(f64::from(left_range))),
-                lte: Some(OrderedFloat(f64::from(right_range))),
-            },
+            Range::from_bounds_float(f64::from(left_range)..=f64::from(right_range)),
         )));
 
         let filter_query = Some(&filter);

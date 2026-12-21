@@ -156,6 +156,8 @@ impl Permutation {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -265,8 +267,6 @@ mod tests {
     /// The fix uses the upper 32 bits (`>> 32`) which have much longer periods.
     #[test]
     fn all_small_permutations_reachable() {
-        use std::collections::HashSet;
-
         let count = 4;
         let mut seen = HashSet::new();
         for seed in 0..10_000u64 {

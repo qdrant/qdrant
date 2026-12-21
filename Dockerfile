@@ -16,7 +16,7 @@ FROM --platform=${BUILDPLATFORM:-linux/amd64} tonistiigi/xx AS xx
 # Note: builder's Debian release must not be newer than the runtime images' (`debian:13-slim`),
 # otherwise the binary may require a newer glibc than the runtime images provide.
 # See: <https://github.com/qdrant/qdrant/pull/7334>
-FROM --platform=${BUILDPLATFORM:-linux/amd64} lukemathwalker/cargo-chef:latest-rust-1.99.1-bookworm  AS chef
+FROM --platform=${BUILDPLATFORM:-linux/amd64} lukemathwalker/cargo-chef:latest-rust-1.100.1-bookworm  AS chef
 
 
 FROM chef AS planner
@@ -183,6 +183,7 @@ FROM qdrant-${GPU:+gpu-}${GPU:-cpu} AS qdrant
 ARG PACKAGES
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates tzdata libunwind8 $PACKAGES \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/lib/dpkg/status-old

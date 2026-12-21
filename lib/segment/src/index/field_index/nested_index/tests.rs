@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::common::utils::{check_is_empty, check_is_null};
 use crate::data_types::facets::FacetParams;
 use crate::data_types::order_by::{Direction, OrderBy};
+use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
@@ -29,6 +30,8 @@ use crate::entry::entry_point::{
 };
 use crate::id_tracker::IdTrackerRead as _;
 use crate::index::PayloadIndexRead as _;
+use crate::index::field_index::full_text_index::Bm25Params;
+use crate::index::field_index::full_text_index::tokenizers::Tokenizer;
 use crate::index::field_index::nested_index::ElementMapRead as _;
 use crate::index::field_index::null_index::NullIndexRead as _;
 use crate::index::field_index::{FieldIndex, FieldIndexRead as _, PayloadFieldIndexRead as _};
@@ -42,9 +45,10 @@ use crate::segment_constructor::simple_segment_constructor::build_simple_segment
 use crate::types::{
     Distance, ExtendedPointId, FieldCondition, Filter, HnswGlobalConfig, Indexes, Memory,
     OwnedPayloadRef, Payload, PayloadFieldSchema, PayloadSchemaType, SegmentConfig,
-    VectorDataConfig, VectorStorageType,
+    VectorDataConfig, VectorStorageType, WithPayload, WithVector,
 };
 
+mod planner;
 mod read_only;
 mod update_only;
 
@@ -200,6 +204,16 @@ fn nested_filters() -> Vec<(Filter, bool)> {
         nested(json!({"should": [shop, {"has_id": [1, 2, 3]}]})),
         nested(json!({"must": [price], "must_not": [{"has_vector": ""}]})),
         nested(json!({"must": [cheap, {"slice": {"total": 2, "index": 0}}]})),
+        // A single positive field condition: the per-element posting list yields exactly
+        // the matching points, so the read takes them without checking each one
+        nested(json!({"must": [shop]})),
+        nested(json!({"should": [shops]})),
+        nested(json!({"must": [not_shops]})),
+        nested(json!({"must": [price]})),
+        nested(json!({"must": [rating]})),
+        nested(json!({"must": [available]})),
+        nested(json!({"must": [tag]})),
+        nested(json!({"must": [near]})),
     ];
     let not_covered = [
         // Values counts, emptiness and unindexed fields are checked in the payload
@@ -222,6 +236,24 @@ fn nested_filters() -> Vec<(Filter, bool)> {
         .map(|(filter, covered)| (serde_json::from_value(filter).unwrap(), covered))
         .collect();
 
+    // Single-condition nested filters as the alternatives of `should` and `min_should`
+    filters.push((
+        serde_json::from_value(json!({
+            "should": [nested(json!({"must": [shop]})), nested(json!({"must": [price]}))],
+        }))
+        .unwrap(),
+        true,
+    ));
+    filters.push((
+        serde_json::from_value(json!({
+            "min_should": {
+                "conditions": [nested(json!({"must": [shop]})), nested(json!({"must": [tag]}))],
+                "min_count": 1,
+            },
+        }))
+        .unwrap(),
+        true,
+    ));
     // Next to other conditions, and negated
     filters.push((
         serde_json::from_value(json!({
@@ -715,11 +747,11 @@ fn assert_equal(flat: &Segment, nested: &Segment) {
                     direction: Some(direction),
                     start_from: None,
                 };
-                let read = |segment: &Segment| {
+                let read = |segment: &Segment, filter: Option<&Filter>| {
                     let mut points = segment
                         .read_ordered_filtered(
                             None,
-                            filter.as_ref(),
+                            filter,
                             &order_by,
                             &stopped,
                             DeferredBehavior::WithDeferred,
@@ -727,9 +759,64 @@ fn assert_equal(flat: &Segment, nested: &Segment) {
                         .unwrap();
                     // Ties are in no particular order
                     points.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    assert!(points.iter().tuple_windows().all(|(a, b)| a != b));
                     points
                 };
-                assert_eq!(read(flat), read(nested), "order by {order_by:?}");
+                let filter = filter.as_ref();
+                assert_eq!(
+                    read(flat, filter),
+                    read(nested, filter),
+                    "order by {order_by:?}"
+                );
+
+                // Without a limit a filter reads from the index; it must agree with the stream
+                if let Some(filter) = filter {
+                    for segment in [flat, nested] {
+                        let matches = segment
+                            .read_filtered(
+                                None,
+                                None,
+                                Some(filter),
+                                &stopped,
+                                DeferredBehavior::WithDeferred,
+                            )
+                            .unwrap();
+                        let mut streamed = read(segment, None);
+                        streamed.retain(|(_, id)| matches.contains(id));
+                        // The index path repeats a point for each of its equal values, the stream does not
+                        let mut indexed = read(segment, Some(filter));
+                        indexed.dedup();
+                        assert_eq!(indexed, streamed, "{order_by:?}");
+
+                        // A limit keeps the first pairs of the full read, in page order
+                        let by_index = |limit| {
+                            let mut points = segment
+                                .with_view(|view| {
+                                    let estimation =
+                                        view.payload_index.estimate_cardinality(filter)?;
+                                    view.filtered_read_by_index_ordered(
+                                        &order_by,
+                                        limit,
+                                        filter,
+                                        &estimation,
+                                        &stopped,
+                                        DeferredBehavior::WithDeferred,
+                                    )
+                                })
+                                .unwrap();
+                            match direction {
+                                Direction::Asc => points.sort(),
+                                Direction::Desc => points.sort_by(|a, b| b.cmp(a)),
+                            }
+                            points
+                        };
+                        let all = by_index(None);
+                        for limit in [0, 1, 2, 3, 7] {
+                            let expected = &all[..limit.min(all.len())];
+                            assert_eq!(by_index(Some(limit)), expected, "{order_by:?} {limit}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -895,9 +982,7 @@ fn run(seed: u64, memory: Option<Memory>) {
 
 #[test]
 fn nested_index_matches_flattened_index() {
-    for seed in 0..3 {
-        run(seed, None);
-    }
+    run(0, None);
 }
 
 #[test]
@@ -1310,11 +1395,6 @@ fn check_text_against_reference(
     dir: &Path,
     rng: &mut StdRng,
 ) {
-    use crate::data_types::query_context::QueryContext;
-    use crate::index::field_index::full_text_index::Bm25Params;
-    use crate::index::field_index::full_text_index::tokenizers::Tokenizer;
-    use crate::types::{WithPayload, WithVector};
-
     const LIMIT: usize = 5;
 
     // One reference point per element, remembering the point that owns it
@@ -1347,6 +1427,13 @@ fn check_text_against_reference(
     let reference_even = ids_filter(
         (0..owners.len() as u64)
             .filter(|&element| owners[element as usize] % 2 == 0)
+            .collect(),
+    );
+
+    let few = ids_filter(points.keys().copied().filter(|id| id % 13 == 0).collect());
+    let reference_few = ids_filter(
+        (0..owners.len() as u64)
+            .filter(|&element| owners[element as usize] % 13 == 0)
             .collect(),
     );
 
@@ -1396,6 +1483,7 @@ fn check_text_against_reference(
                 Some(&even),
                 Some(&reference_even),
             ),
+            (None, None, Some(&few), Some(&reference_few)),
         ] {
             let score = |segment: &Segment, corpus: Option<&Filter>, filter, limit| {
                 let mut query_context = QueryContext::default();

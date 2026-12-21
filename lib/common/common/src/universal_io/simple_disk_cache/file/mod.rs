@@ -13,10 +13,12 @@ use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 
 use super::local_state::LocalState;
+use super::meta::{self, MirrorMeta};
 use super::{DiskCacheFs, DiskCacheRemote};
 use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::{
-    OpenOptions, OwnedPipeline, UioResult, UniversalIoError, UniversalRead, UniversalReadFs,
+    OpenOptions, OwnedPipeline, UioResult, UniversalFlush, UniversalIoError, UniversalRead,
+    UniversalReadFs,
 };
 
 mod init;
@@ -48,7 +50,9 @@ type SharedFetch = Shared<BoxFuture<'static, Result<(), Arc<UniversalIoError>>>>
 /// are safe — e.g. a live-reload can open a fresh handle while the old one is
 /// still alive. Each instance fetches from the remote independently though,
 /// so per-path handles should not be multiplied without reason. The mirror
-/// file is removed on drop.
+/// file is removed on drop, unless the instance is
+/// [`MirrorMode::Persistent`](super::MirrorMode::Persistent) and leaves a meta
+/// naming it.
 #[derive(Debug)]
 pub struct DiskCache<R>
 where
@@ -73,6 +77,23 @@ where
     ///
     /// [`live_preload`]: UniversalRead::live_preload
     etag: Mutex<Option<String>>,
+    /// Set when this instance's mirror may outlive it.
+    kept: Option<KeptMirror>,
+}
+
+/// A [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror, kept on
+/// drop if its remote's etag never moved while it was open.
+#[derive(Debug)]
+pub(crate) struct KeptMirror {
+    /// Mirror base path of the remote file, where the meta goes.
+    base: PathBuf,
+    opened_etag: Option<String>,
+}
+
+impl KeptMirror {
+    pub(super) fn new(base: PathBuf, opened_etag: Option<String>) -> Self {
+        Self { base, opened_etag }
+    }
 }
 
 /// The lifecycle of a [`DiskCache`]'s local mirror, from "not yet materialized"
@@ -102,6 +123,8 @@ pub(crate) enum State<R: UniversalRead + 'static> {
     PartialPrefill {
         pipeline: OwnedPipeline<R, Range<u32>>,
         len: u64,
+        /// A reused mirror the prefill completes, instead of a fresh one.
+        local: Option<LocalState>,
     },
 }
 
@@ -204,6 +227,7 @@ impl<R> DiskCache<R>
 where
     R: DiskCacheRemote,
 {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         fs: &DiskCacheFs<R>,
         remote_extra: <R::Fs as UniversalReadFs>::OpenExtra,
@@ -212,6 +236,7 @@ where
         options: OpenOptions,
         state: State<R>,
         etag: Option<String>,
+        kept: Option<KeptMirror>,
     ) -> Self {
         let is_ready = state.is_ready();
         Self {
@@ -223,6 +248,7 @@ where
             state: Mutex::new(state),
             is_ready: AtomicBool::new(is_ready),
             etag: Mutex::new(etag),
+            kept,
         }
     }
 
@@ -251,9 +277,53 @@ where
     R: UniversalRead + 'static,
 {
     fn drop(&mut self) {
-        // Best-effort mirror cleanup: mirror names are unique per open, so a
-        // file left behind would never be reused. Absent (`Err`) when the
-        // state never materialized a local mirror.
-        let _ = fs_err::remove_file(&self.local_path);
+        let kept = self.kept.take();
+        let stored = kept.is_some_and(|kept| self.store_meta(kept));
+        if !stored {
+            // Absent (`Err`) when the state never materialized a local mirror.
+            let _ = fs_err::remove_file(&self.local_path);
+        }
+    }
+}
+
+impl<R> DiskCache<R>
+where
+    R: UniversalRead + 'static,
+{
+    fn store_meta(&mut self, kept: KeptMirror) -> bool {
+        let KeptMirror { base, opened_etag } = kept;
+        let Some(opened_etag) = opened_etag else {
+            return false;
+        };
+        // A moved etag means the remote changed under this instance, so its
+        // blocks may match neither version.
+        if self.etag.get_mut().as_ref() != Some(&opened_etag) {
+            return false;
+        }
+        let local = match self.state.get_mut() {
+            State::Ready {
+                remote: _,
+                local,
+                scheduled_reopen: _,
+            } => local,
+            State::Uninit | State::OpenPrefill { .. } | State::PartialPrefill { .. } => {
+                return false;
+            }
+        };
+        let Ok(len) = local.mmap().len::<u8>() else {
+            return false;
+        };
+        // The blocks reach the disk before the meta listing them, so a machine crash
+        // cannot leave a meta that vouches for unwritten blocks.
+        if local.mmap().flusher()().is_err() {
+            return false;
+        }
+        let meta = MirrorMeta {
+            mirror: self.local_path.clone(),
+            etag: opened_etag,
+            len,
+            fetched: local.fetched_blocks(),
+        };
+        meta::store(&base, &meta).is_ok()
     }
 }

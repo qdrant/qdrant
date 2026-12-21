@@ -7,6 +7,7 @@ use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use rand::{RngExt, rng};
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Distance, ExtendedPointId, WithPayloadInterface, WithVector};
 use shard::query::query_enum::QueryEnum;
 use tempfile::Builder;
@@ -64,6 +65,7 @@ async fn fixture() -> Collection {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
 
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
@@ -166,6 +168,7 @@ async fn test_limit_offset_with_prefetch() {
                     with_payload: WithPayloadInterface::Bool(false),
                     with_vector: WithVector::Bool(false),
                     score_threshold: None,
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
                 },
                 None,
                 None,
@@ -224,6 +227,7 @@ async fn test_limit_offset_with_prefetch() {
                     with_payload: WithPayloadInterface::Bool(false),
                     with_vector: WithVector::Bool(false),
                     score_threshold: None,
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
                 },
                 None,
                 None,

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 
+use collection::config::RescoringStrategy;
 use collection::operations::config_diff::{
     CollectionParamsDiff, HnswConfigDiff, QuantizationConfigDiff,
 };
@@ -53,6 +54,7 @@ fn update_collection_diff_order() {
         sparse_vectors: Some(sparse_vectors_diff("sparse")),
         strict_mode_config: Some(strict_mode_diff(true)),
         metadata: Some(metadata(json!({ "region": "eu" }))),
+        rescoring_strategy: Some(RescoringStrategy::BySegment),
     };
 
     let mut machine = state_machine(cluster_state(vec![
@@ -80,6 +82,7 @@ fn update_collection_diff_order() {
             "sparse vectors",
             "strict mode",
             "metadata",
+            "rescoring strategy",
         ],
     );
 }
@@ -171,11 +174,11 @@ fn update_collection_metadata_null_without_metadata() {
     let mut machine = state_machine(cluster_state(Vec::new()));
     machine.apply(&update_collection_op(update)).unwrap();
 
-    // A collection with no metadata takes the payload as it is, so the null is stored.
-    // A replay merges the payload into itself and drops the key.
+    // A collection with no metadata merges the payload into empty metadata,
+    // so the null is not stored and a replay reaches the same state
     assert_eq!(
         collection_config(&machine).metadata,
-        Some(metadata(json!({ "region": null }))),
+        Some(metadata(json!({}))),
     );
 }
 
@@ -405,6 +408,47 @@ fn update_collection_replica_change_replay_rejects_complete() {
     assert_eq!(machine.state(), &goal);
 }
 
+#[test]
+fn update_collection_replica_changes_reject_removing_all_replicas() {
+    update_collection_replica_changes_reject_batch(vec![
+        replica_set::Change::Remove(0, OTHER_PEER_ID),
+        replica_set::Change::Remove(0, PEER_ID),
+    ]);
+}
+
+#[test]
+fn update_collection_replica_changes_reject_duplicate_removal() {
+    update_collection_replica_changes_reject_batch(vec![
+        replica_set::Change::Remove(0, OTHER_PEER_ID),
+        replica_set::Change::Remove(0, OTHER_PEER_ID),
+    ]);
+}
+
+/// Each removal is valid on its own, but not after the earlier removals in the batch
+fn update_collection_replica_changes_reject_batch(changes: Vec<replica_set::Change>) {
+    let mut operation = UpdateCollectionOperation::new_empty(COLLECTION.into());
+    operation.set_shard_replica_changes(changes);
+
+    let mut state = auto_resharding_state(1);
+    state
+        .collections
+        .get_mut(COLLECTION)
+        .expect("collection")
+        .shards
+        .get_mut(&0)
+        .expect("shard")
+        .replicas
+        .insert(OTHER_PEER_ID, ReplicaState::Active);
+
+    let mut machine = state_machine(state.clone());
+    let outcome = machine.apply(&collection_meta_op(
+        CollectionMetaOperations::UpdateCollection(operation),
+    ));
+
+    assert!(matches!(outcome, Err(StorageError::BadRequest { .. })));
+    assert_eq!(machine.state(), &state);
+}
+
 fn update_collection_op(update: UpdateCollection) -> ConsensusOperations {
     let operation =
         UpdateCollectionOperation::new(COLLECTION.into(), update).expect("valid operation");
@@ -439,6 +483,7 @@ fn config_diff_kind(action: &Action) -> &'static str {
         CollectionConfigDiff::SparseVectors(_) => "sparse vectors",
         CollectionConfigDiff::StrictMode(_) => "strict mode",
         CollectionConfigDiff::Metadata(_) => "metadata",
+        CollectionConfigDiff::RescoringStrategy(_) => "rescoring strategy",
     }
 }
 
@@ -487,5 +532,85 @@ fn strict_mode_diff(enabled: bool) -> StrictModeConfig {
     StrictModeConfig {
         enabled: Some(enabled),
         ..Default::default()
+    }
+}
+
+/// Removing a replica of the shard a scale-up creates aborts the scale-up through the replica's
+/// resharding transfer, which drops the shard. Replay after a crash past the drop must finish the
+/// abort instead of rejecting the missing shard. See #11696.
+#[test]
+fn update_collection_replica_change_dropping_scale_up_target_is_replay_safe() {
+    let mut state = auto_resharding_state(2);
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+    let collection = state.collections.get_mut(COLLECTION).expect("collection");
+    collection.shards.get_mut(&1).expect("shard").replicas = HashMap::from([
+        (PEER_ID, ReplicaState::Resharding),
+        (OTHER_PEER_ID, ReplicaState::Resharding),
+    ]);
+    collection.resharding = Some(ReshardState::new(
+        Uuid::nil(),
+        ReshardingDirection::Up,
+        PEER_ID,
+        1,
+        None,
+    ));
+    collection.transfers.insert(ShardTransfer {
+        shard_id: 0,
+        to_shard_id: Some(1),
+        from: PEER_ID,
+        to: OTHER_PEER_ID,
+        sync: true,
+        method: Some(ShardTransferMethod::ReshardingStreamRecords),
+        filter: None,
+    });
+
+    let mut operation = UpdateCollectionOperation::new_empty(COLLECTION.into());
+    operation.set_shard_replica_changes(vec![replica_set::Change::Remove(1, OTHER_PEER_ID)]);
+    let operation = collection_meta_op(CollectionMetaOperations::UpdateCollection(operation));
+
+    let mut machine = state_machine(state.clone());
+    let outcome = machine.apply(&operation);
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("removing a replica of the scale-up target should be accepted, got {outcome:?}");
+    };
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::DropShard { shard_id: 1, .. })),
+        "the scale-up abort must drop the new shard: {actions:?}",
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::RemoveReplica { .. })),
+        "the replica must not be removed from the dropped shard: {actions:?}",
+    );
+
+    let goal = machine.state().clone();
+    let collection = goal.collection(COLLECTION).expect("collection");
+    assert!(!collection.shards.contains_key(&1));
+    assert!(collection.resharding.is_none());
+    assert!(collection.transfers.is_empty());
+
+    for crash_after in 0..=actions.len() {
+        let mut crashed = state.clone();
+        for action in &actions[..crash_after] {
+            crashed.apply_action(action);
+        }
+        let reached_goal = crashed == goal;
+
+        let mut replay = state_machine(crashed);
+        match replay.apply(&operation) {
+            Ok(_) => assert_eq!(
+                replay.state(),
+                &goal,
+                "replay after {crash_after} actions reached a different state",
+            ),
+            Err(error) => assert!(
+                reached_goal,
+                "replay after {crash_after} actions was rejected before the goal: {error}",
+            ),
+        }
     }
 }

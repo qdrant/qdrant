@@ -1,26 +1,44 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use common::ambient;
+use common::types::DeferredBehavior;
 use parking_lot::RwLock;
+use segment::common::operation_error::OperationError;
+use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
-use segment::entry::ReadSegmentEntry as _;
-use segment::entry::entry_point::SegmentEntry as _;
+use segment::entry::entry_point::SegmentEntry;
+use segment::entry::{
+    NonAppendableSegmentEntry as _, ReadSegmentEntry as _, StorageSegmentEntry as _,
+};
+use segment::json_path::{JsonPath, MAX_PAYLOAD_NESTING_DEPTH};
 use segment::payload_json;
+use segment::segment_constructor::load_segment;
+use segment::segment_constructor::simple_segment_constructor::{
+    VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
+};
 use segment::types::{
-    Condition, FieldCondition, Filter, Match, MatchValue, PayloadKeyType, PointIdType,
-    ValueVariants,
+    Condition, Distance, FieldCondition, Filter, Match, MatchValue, PayloadContainer as _,
+    PayloadFieldSchema, PayloadKeyType, PayloadSchemaType, PointIdType, ValueVariants,
 };
 use tempfile::Builder;
+use uuid::Uuid;
 
 use crate::fixtures::{
     build_segment_1, build_segment_2, empty_segment, empty_segment_with_deferred,
 };
-use crate::operations::point_ops::{PointStructRawPersisted, RawVectorsPersisted};
+use crate::operations::payload_ops::{PayloadOps, SetPayloadOp};
+use crate::operations::point_ops::{
+    PointStructPersisted, PointStructRawPersisted, RawVectorsPersisted, VectorPersisted,
+    VectorStructPersisted,
+};
 use crate::segment_holder::{FlushMode, SegmentHolder};
+use crate::update::payload::PAYLOAD_OP_BATCH_SIZE;
 use crate::update::{
     clear_payload_by_filter, create_field_index, delete_payload_by_filter, delete_points_by_filter,
-    delete_vectors_by_filter, overwrite_payload_by_filter, set_payload_by_filter, sync_points_raw,
-    upsert_points_raw,
+    delete_vectors_by_filter, overwrite_payload_by_filter, process_payload_operation, set_payload,
+    set_payload_by_filter, sync_points_raw, upsert_points, upsert_points_raw,
 };
 
 #[test]
@@ -757,21 +775,6 @@ fn test_delete_vectors_by_filter_deferred_filter_matches_old_copy() {
 /// carried over from the old record.
 #[test]
 fn test_upsert_cow_move_replaces_whole_point() {
-    use std::collections::HashMap;
-
-    use common::types::DeferredBehavior;
-    use segment::data_types::named_vectors::NamedVectors;
-    use segment::entry::entry_point::SegmentEntry;
-    use segment::segment_constructor::simple_segment_constructor::{
-        VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
-    };
-    use segment::types::{Distance, PointIdType};
-
-    use crate::operations::point_ops::{
-        PointStructPersisted, VectorPersisted, VectorStructPersisted,
-    };
-    use crate::update::upsert_points;
-
     const DIM: usize = 4;
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
@@ -860,14 +863,6 @@ fn test_upsert_cow_move_replaces_whole_point() {
 /// invisible to filtered reads forever.
 #[test]
 fn create_field_index_pins_pending_payload_state() {
-    use std::sync::atomic::AtomicBool;
-
-    use common::types::DeferredBehavior;
-    use segment::entry::{NonAppendableSegmentEntry as _, StorageSegmentEntry as _};
-    use segment::segment_constructor::load_segment;
-    use segment::types::{PayloadFieldSchema, PayloadSchemaType};
-    use uuid::Uuid;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let key: PayloadKeyType = "city".parse().unwrap();
@@ -941,11 +936,6 @@ fn create_field_index_pins_pending_payload_state() {
 /// model-testing reload divergence (#10095).
 #[test]
 fn create_field_index_flushes_cow_destinations_before_source() {
-    use segment::entry::NonAppendableSegmentEntry as _;
-    use segment::types::{PayloadFieldSchema, PayloadSchemaType};
-
-    use crate::update::set_payload;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
     let key: PayloadKeyType = "color".parse().unwrap();
@@ -1015,15 +1005,6 @@ fn create_field_index_flushes_cow_destinations_before_source() {
 /// restart. That is #10402.
 #[test]
 fn flush_between_batches_of_one_operation_keeps_the_rest_replayable() {
-    use std::sync::atomic::AtomicBool;
-
-    use common::types::DeferredBehavior;
-    use segment::segment_constructor::load_segment;
-    use uuid::Uuid;
-
-    use crate::update::payload::PAYLOAD_OP_BATCH_SIZE;
-    use crate::update::set_payload;
-
     /// More than one batch, so the operation cannot be applied in a single locked step
     const POINT_COUNT: u64 = PAYLOAD_OP_BATCH_SIZE as u64 + 8;
 
@@ -1114,4 +1095,66 @@ fn flush_between_batches_of_one_operation_keeps_the_rest_replayable() {
         POINT_COUNT as usize,
         "every point of operation 10 must survive a restart, not just its first batch",
     );
+}
+
+/// A `set_payload` that would nest the payload too deep to read back is refused as invalid
+/// input, before it changes anything. Not a service error, so the segment stays healthy and WAL
+/// replay skips it.
+#[test]
+fn test_set_payload_refuses_too_deep_payload() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut non_appendable = build_segment_1(dir.path()); // points 1-5
+    non_appendable.appendable_flag = false;
+    let mut holder = SegmentHolder::default();
+    let sid_app = holder.add_new(build_segment_2(dir.path())); // points 4-5, 11-15
+    let sid_non_app = holder.add_new(non_appendable);
+
+    let key_path = |len: usize| -> JsonPath { vec!["a"; len].join(".").parse().unwrap() };
+    let set_payload = |op_num, point: u64, key| {
+        let operation = PayloadOps::SetPayload(SetPayloadOp {
+            payload: payload_json! {"x": 1},
+            points: Some(vec![point.into()]),
+            filter: None,
+            key: Some(key),
+        });
+        process_payload_operation(&holder, op_num, operation, None)
+    };
+
+    // Point 1 lives in the non-appendable segment, point 11 in the appendable one
+    for point in [1, 11] {
+        for len in [MAX_PAYLOAD_NESTING_DEPTH, 1_000_000] {
+            let err = set_payload(100, point, key_path(len)).unwrap_err();
+            assert!(
+                matches!(err, OperationError::ValidationError { .. }),
+                "point {point}, key length {len}: {err}",
+            );
+        }
+    }
+
+    let non_app = holder.get(sid_non_app).unwrap().get();
+    assert!(
+        non_app
+            .read()
+            .has_point(1.into(), common::types::DeferredBehavior::WithDeferred)
+    );
+    assert_eq!(
+        stored_payload(&retrieve_raw_record(&holder, sid_non_app, 1).unwrap()),
+        Some(payload_json! {"color": ["red"]}),
+        "a refused operation must not change the payload",
+    );
+
+    // The deepest supported key still works, and the payload reads back
+    let key = key_path(MAX_PAYLOAD_NESTING_DEPTH - 1);
+    for (op_num, point) in [(101, 1), (102, 11)] {
+        set_payload(op_num, point, key.clone()).unwrap();
+        let payload = stored_payload(&retrieve_raw_record(&holder, sid_app, point).unwrap())
+            .unwrap_or_else(|| panic!("point {point} must have a payload"));
+        let path = key.extend(&"x".parse().unwrap());
+        assert_eq!(
+            payload.get_value(&path).to_vec(),
+            vec![&serde_json::json!(1)]
+        );
+    }
 }

@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -103,6 +104,21 @@ fn test_list_log_files_ordered_and_gap_tolerant() {
 
     let files = list_pending_changes_log_files(dir.path());
     assert_eq!(files, vec![level_0, level_2]);
+    assert_eq!(
+        try_list_pending_changes_log_files(dir.path()).unwrap(),
+        files
+    );
+}
+
+/// A directory that can't be read has no log files for the lenient listing, but the fallible one
+/// reports the error, so a caller can't mistake an unreadable directory for one without logs.
+#[test]
+fn test_try_list_log_files_fails_on_unreadable_dir() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let missing = dir.path().join("missing");
+
+    assert!(list_pending_changes_log_files(&missing).is_empty());
+    assert!(try_list_pending_changes_log_files(&missing).is_err());
 }
 
 #[test]
@@ -872,8 +888,6 @@ fn test_recover_superseding_vector_name_change() {
 /// truncate them rather than append behind them, which would corrupt the log.
 #[test]
 fn test_partial_append_is_truncated_on_next_flush() {
-    use std::io::Write as _;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
     let mut pending_changes = PendingChanges::new(dir.path(), 0).unwrap();

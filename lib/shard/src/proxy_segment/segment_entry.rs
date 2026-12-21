@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ahash::{AHashMap, AHashSet};
-use common::flags::feature_flags;
 use common::types::{DeferredBehavior, TelemetryDetail};
 use segment::common::Flusher;
 use segment::common::operation_error::{OperationError, OperationResult, SegmentFailedState};
@@ -129,6 +128,16 @@ impl ProxySegment {
             payload_storage_io_backend: wrapped_info.payload_storage_io_backend,
             deferred_internal_id: wrapped_info.deferred_internal_id,
         }
+    }
+
+    /// The `points` not marked for deletion in this proxy.
+    fn without_deleted_here(&self, points: &[PointAtOffset]) -> Vec<PointAtOffset> {
+        let deleted_points = self.pending_changes.deleted_points();
+        points
+            .iter()
+            .filter(|point| !deleted_points.contains_key(&point.id))
+            .copied()
+            .collect()
     }
 }
 
@@ -501,22 +510,49 @@ impl ReadSegmentEntry for ProxySegment {
             .pending_changes
             .vector_name_changes()
             .redact_with_vector(with_vector, &self.wrapped_config);
-        let points: Vec<_> = points
-            .iter()
-            .filter(|point| {
-                !self
-                    .pending_changes
-                    .deleted_points()
-                    .contains_key(&point.id)
-            })
-            .copied()
-            .collect();
+        let points = self.without_deleted_here(points);
         self.wrapped_segment.get().read().retrieve_at(
             &points,
             with_payload,
             with_vector.as_ref(),
             is_stopped,
             deferred_behavior,
+        )
+    }
+
+    /// The wrapped segment's scores, without the points marked for deletion here.
+    fn rescore_at(
+        &self,
+        vector_name: &VectorName,
+        query_vector: &QueryVector,
+        points: &[PointAtOffset],
+        top: usize,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>> {
+        // Same as `search_batch`: the wrapped vector is being deleted or replaced, so it holds
+        // no point of the new vector
+        if self
+            .pending_changes
+            .vector_name_changes()
+            .is_wrapped_data_stale(vector_name)
+        {
+            return Ok(Vec::new());
+        }
+        let with_vector = self
+            .pending_changes
+            .vector_name_changes()
+            .redact_with_vector(with_vector, &self.wrapped_config);
+        let points = self.without_deleted_here(points);
+        self.wrapped_segment.get().read().rescore_at(
+            vector_name,
+            query_vector,
+            &points,
+            top,
+            with_payload,
+            with_vector.as_ref(),
+            query_context,
         )
     }
 
@@ -1002,10 +1038,6 @@ impl StorageSegmentEntry for ProxySegment {
     }
 
     fn persistent_version(&self) -> SeqNumberType {
-        if !feature_flags().persist_proxy_segments {
-            return self.wrapped_segment.get().read().persistent_version();
-        }
-
         // Everything this proxy buffers at or below the persisted pending changes version is
         // durable in the pending changes log, on top of whatever the wrapped segment persisted
         // itself. Reporting it here is what allows the WAL to be acknowledged past operations
@@ -1027,9 +1059,7 @@ impl StorageSegmentEntry for ProxySegment {
                 if let Some(wrapped_flusher) = wrapped_flusher {
                     wrapped_flusher()?;
                 }
-                if let Some(pending_changes_flusher) = pending_changes_flusher
-                    && feature_flags().persist_proxy_segments
-                {
+                if let Some(pending_changes_flusher) = pending_changes_flusher {
                     pending_changes_flusher()?;
                 }
                 Ok(())

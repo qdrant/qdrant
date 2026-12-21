@@ -12,6 +12,7 @@ use crate::data_types::index::TextIndexParams;
 use crate::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::{PointSink, push_all};
 use crate::types::{FieldCondition, PayloadKeyType};
 
 /// In-memory state shared by [`MutableFullTextIndex`] and
@@ -48,11 +49,11 @@ impl FullTextIndexRead for MutableFullTextIndexInner {
         self.inverted_index.document_count()
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         self.inverted_index.values_count(point_id)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         self.inverted_index.values_is_empty(point_id)
     }
 
@@ -71,7 +72,7 @@ impl FullTextIndexRead for MutableFullTextIndexInner {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -100,6 +101,15 @@ impl FullTextIndexRead for MutableFullTextIndexInner {
         query: ParsedQuery,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>> {
         self.inverted_index.filter(query)
+    }
+
+    fn filter_query_into(
+        &self,
+        query: ParsedQuery,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        push_all(self.filter_query(query)?, sink);
+        Ok(())
     }
 
     fn estimate_query_cardinality(

@@ -13,14 +13,15 @@ use crate::common::telemetry_ops::requests_telemetry::{
 ///
 /// This array *must* be sorted.
 const REST_ENDPOINT_WHITELIST: &[&str] = &[
+    "/collections/{collection_name}/facet",
     "/collections/{collection_name}/index",
+    "/collections/{collection_name}/index/{field_name}",
     "/collections/{collection_name}/points",
     "/collections/{collection_name}/points/batch",
     "/collections/{collection_name}/points/count",
     "/collections/{collection_name}/points/delete",
     "/collections/{collection_name}/points/discover",
     "/collections/{collection_name}/points/discover/batch",
-    "/collections/{collection_name}/points/facet",
     "/collections/{collection_name}/points/payload",
     "/collections/{collection_name}/points/payload/clear",
     "/collections/{collection_name}/points/payload/delete",
@@ -49,10 +50,13 @@ const REST_ENDPOINT_WHITELIST: &[&str] = &[
 const GRPC_ENDPOINT_WHITELIST: &[&str] = &[
     "/qdrant.Points/ClearPayload",
     "/qdrant.Points/Count",
+    "/qdrant.Points/CreateFieldIndex",
     "/qdrant.Points/CreateVectorName",
     "/qdrant.Points/Delete",
+    "/qdrant.Points/DeleteFieldIndex",
     "/qdrant.Points/DeletePayload",
     "/qdrant.Points/DeleteVectorName",
+    "/qdrant.Points/DeleteVectors",
     "/qdrant.Points/Discover",
     "/qdrant.Points/DiscoverBatch",
     "/qdrant.Points/Facet",
@@ -68,6 +72,8 @@ const GRPC_ENDPOINT_WHITELIST: &[&str] = &[
     "/qdrant.Points/Search",
     "/qdrant.Points/SearchBatch",
     "/qdrant.Points/SearchGroups",
+    "/qdrant.Points/SearchMatrixOffsets",
+    "/qdrant.Points/SearchMatrixPairs",
     "/qdrant.Points/SetPayload",
     "/qdrant.Points/UpdateBatch",
     "/qdrant.Points/UpdateVectors",
@@ -298,10 +304,17 @@ impl OperationDurationMetricsBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use segment::common::operation_time_statistics::OperationDurationStatistics;
+
+    use super::{
+        GRPC_ENDPOINT_WHITELIST, GrpcTelemetry, MetricsData, MetricsProvider,
+        REST_ENDPOINT_WHITELIST, WebApiTelemetry,
+    };
+
     #[test]
     fn test_endpoint_whitelists_sorted() {
-        use super::{GRPC_ENDPOINT_WHITELIST, REST_ENDPOINT_WHITELIST};
-
         assert!(
             REST_ENDPOINT_WHITELIST.array_windows().all(|[a, b]| a <= b),
             "REST_ENDPOINT_WHITELIST must be sorted in code to allow binary search",
@@ -314,8 +327,6 @@ mod tests {
 
     #[test]
     fn test_rest_whitelist_uses_collection_name_param() {
-        use super::REST_ENDPOINT_WHITELIST;
-
         for endpoint in REST_ENDPOINT_WHITELIST {
             assert!(
                 endpoint.contains("{collection_name}"),
@@ -327,12 +338,6 @@ mod tests {
 
     #[test]
     fn test_rest_metrics_global_mode() {
-        use std::collections::HashMap;
-
-        use segment::common::operation_time_statistics::OperationDurationStatistics;
-
-        use super::{MetricsData, MetricsProvider, WebApiTelemetry};
-
         let mut responses = HashMap::new();
         let mut status_map = HashMap::new();
         status_map.insert(
@@ -363,12 +368,6 @@ mod tests {
 
     #[test]
     fn test_rest_metrics_per_collection_mode() {
-        use std::collections::HashMap;
-
-        use segment::common::operation_time_statistics::OperationDurationStatistics;
-
-        use super::{MetricsData, MetricsProvider, WebApiTelemetry};
-
         // Global responses present but per_collection too
         let mut responses = HashMap::new();
         let mut status_map = HashMap::new();
@@ -420,12 +419,6 @@ mod tests {
 
     #[test]
     fn test_grpc_metrics_per_collection_mode() {
-        use std::collections::HashMap;
-
-        use segment::common::operation_time_statistics::OperationDurationStatistics;
-
-        use super::{GrpcTelemetry, MetricsData, MetricsProvider};
-
         let mut per_collection = HashMap::new();
         let mut methods = HashMap::new();
         let mut status_map = HashMap::new();
@@ -457,12 +450,6 @@ mod tests {
 
     #[test]
     fn test_per_collection_skips_non_whitelisted() {
-        use std::collections::HashMap;
-
-        use segment::common::operation_time_statistics::OperationDurationStatistics;
-
-        use super::{MetricsData, MetricsProvider, WebApiTelemetry};
-
         let mut per_collection = HashMap::new();
         let mut methods = HashMap::new();
         let mut status_map = HashMap::new();

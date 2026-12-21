@@ -6,6 +6,7 @@
 //! from the trait's default impls.
 
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -57,7 +58,10 @@ where
         }
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
         match self {
             ReadOnlyNumericIndexInner::Appendable(index) => index.get_values(idx),
             ReadOnlyNumericIndexInner::Immutable(index) => index.get_values(idx),
@@ -65,7 +69,24 @@ where
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyNumericIndexInner::Appendable(index) => {
+                index.for_each_value(items, is_stopped, f)
+            }
+            ReadOnlyNumericIndexInner::Immutable(index) => {
+                index.for_each_value(items, is_stopped, f)
+            }
+            ReadOnlyNumericIndexInner::OnDisk(index) => index.for_each_value(items, is_stopped, f),
+        }
+    }
+
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             ReadOnlyNumericIndexInner::Appendable(index) => index.values_count(idx),
             ReadOnlyNumericIndexInner::Immutable(index) => index.values_count(idx),
@@ -104,18 +125,20 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
-        let boxed: Box<dyn DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> = match self {
-            ReadOnlyNumericIndexInner::Appendable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            ReadOnlyNumericIndexInner::Immutable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            ReadOnlyNumericIndexInner::OnDisk(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-        };
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
+        let boxed: Box<dyn DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_> =
+            match self {
+                ReadOnlyNumericIndexInner::Appendable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                ReadOnlyNumericIndexInner::Immutable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                ReadOnlyNumericIndexInner::OnDisk(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+            };
         Ok(boxed)
     }
 
@@ -176,7 +199,8 @@ where
     fn stream_range(
         &self,
         range: &RangeInterface,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         query::stream_range(self, range)
     }
 }

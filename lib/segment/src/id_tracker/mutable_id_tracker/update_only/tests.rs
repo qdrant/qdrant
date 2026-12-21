@@ -9,8 +9,12 @@ use uuid::Uuid;
 
 use super::MappingOperation::{Delete, Insert};
 use super::{PendingInsert, UpdateOnlyAppendableIdTracker};
+use crate::id_tracker::delete_versions::DeleteVersioning;
 use crate::id_tracker::mutable_id_tracker::MutableIdTracker;
-use crate::id_tracker::mutable_id_tracker::mappings_storage::{load_mappings, mappings_path};
+use crate::id_tracker::mutable_id_tracker::change::MappingChange;
+use crate::id_tracker::mutable_id_tracker::mappings_storage::{
+    LoadedMappings, load_mappings, mappings_path, read_mappings_iter,
+};
 use crate::id_tracker::mutable_id_tracker::read_only::ReadOnlyAppendableIdTracker;
 use crate::id_tracker::mutable_id_tracker::versions_storage::{
     load_versions, store_version_changes, versions_path,
@@ -120,7 +124,11 @@ fn heals_a_torn_mappings_tail() {
     let healed = fs_err::read(&path).unwrap();
     assert_eq!(healed[..committed.len()], committed);
 
-    let (mappings, read_to) = load_mappings(&path, None).unwrap();
+    let LoadedMappings {
+        mappings,
+        abandoned_relocations: _,
+        read_to,
+    } = load_mappings(&path, None, |_| true).unwrap();
     assert_eq!(read_to, healed.len() as u64, "log must parse to its end");
     assert_eq!(
         mappings.internal_id_with_behavior(&num(10), DeferredBehavior::VisibleOnly),
@@ -750,10 +758,6 @@ fn matches_the_mutable_tracker() {
 /// reader that does not gate deletes applies both at once, the regular tracker included.
 #[test]
 fn versioned_deletes_read_as_deletes() {
-    use crate::id_tracker::delete_versions::DeleteVersioning;
-    use crate::id_tracker::mutable_id_tracker::change::MappingChange;
-    use crate::id_tracker::mutable_id_tracker::mappings_storage::read_mappings_iter;
-
     let dir = Builder::new().prefix("update_only").tempdir().unwrap();
     let mut tracker = Tracker::new(&MmapFs, dir.path(), None, [], 0).unwrap();
     let inserted = tracker

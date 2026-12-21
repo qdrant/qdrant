@@ -16,18 +16,23 @@ mod mutable_cursors;
 mod tests;
 mod top_k;
 
+use std::sync::atomic::AtomicBool;
+
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
-use common::types::{PointOffsetType, ScoreType};
+use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
 pub use frequency_cursors::FrequencyCursors;
 pub use mutable_cursors::MutableCursors;
+use top_k::score_points;
 #[cfg(test)]
 use top_k::{HEAP_MIN_ESSENTIAL, Strategy, score_top_k_with};
 pub use top_k::{ON_DISK_BLOCK, score_top_k};
 
 use super::TokenId;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::FilterCandidates;
 use crate::index::field_index::nested_index::ElementOffsetType;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
+use crate::types::DEFAULT_SPARSE_FULL_SCAN_THRESHOLD;
 
 /// Saturation and length normalization. Request-time parameters: they are not
 /// part of the index, so changing them never rebuilds anything.
@@ -45,25 +50,86 @@ impl Default for Bm25Params {
 
 /// Which documents a BM25 query may score: the points a query sees, and of
 /// those the ones an outer filter allows.
-pub struct Bm25Accept<'a> {
+pub struct Bm25Accept<'a, 'f> {
     /// In-memory masks: deletions, deferred and shadowed points.
     visible: &'a dyn Fn(PointOffsetType) -> bool,
     /// May read storage, and fail.
-    filter: Option<&'a OptimizedFilter<'a>>,
+    filter: Option<&'a OptimizedFilter<'f>>,
+    /// Builds `filter` once there are documents to score.
+    filter_builder: Option<&'a Bm25FilterBuilder<'f>>,
     /// The point that owns a scored document, when the index scores the elements
     /// of a nested array instead of points. `filter` is checked on that point.
     element_point: Option<&'a dyn Fn(ElementOffsetType) -> Option<PointOffsetType>>,
+    filtered_points: Option<ListFilteredPoints<'a>>,
 }
 
-impl<'a> Bm25Accept<'a> {
+/// Builds the outer filter of a [`Bm25Accept`].
+/// Building may read storage, so an index calls it only once it has documents to score.
+pub type Bm25FilterBuilder<'f> = dyn Fn() -> OperationResult<OptimizedFilter<'f>> + 'f;
+
+/// Lists the candidates of `filter`'s indexed clauses if both their count and the cost of
+/// finding them fit `budget`. They are not checked against the rest of the filter.
+pub type ListFilteredPoints<'a> = &'a dyn Fn(usize) -> OperationResult<Option<FilterCandidates>>;
+
+impl<'a, 'f> Bm25Accept<'a, 'f> {
     pub fn new(
         visible: &'a dyn Fn(PointOffsetType) -> bool,
-        filter: Option<&'a OptimizedFilter<'a>>,
+        filter: Option<&'a OptimizedFilter<'f>>,
     ) -> Self {
         Self {
             visible,
             filter,
+            filter_builder: None,
             element_point: None,
+            filtered_points: None,
+        }
+    }
+
+    pub fn with_filtered_points(self, filtered_points: ListFilteredPoints<'a>) -> Self {
+        debug_assert!(self.filter.is_some() || self.filter_builder.is_some());
+        Self {
+            visible: self.visible,
+            filter: self.filter,
+            filter_builder: self.filter_builder,
+            element_point: self.element_point,
+            filtered_points: Some(filtered_points),
+        }
+    }
+
+    /// Only the mask, for points already known to pass the filter.
+    fn without_filter(&self) -> Bm25Accept<'_, 'f> {
+        Bm25Accept {
+            visible: self.visible,
+            filter: None,
+            filter_builder: None,
+            element_point: self.element_point,
+            filtered_points: None,
+        }
+    }
+
+    /// The same masks with an outer filter that the scorer builds.
+    pub fn with_filter_builder(self, filter_builder: &'a Bm25FilterBuilder<'f>) -> Self {
+        Self {
+            visible: self.visible,
+            filter: self.filter,
+            filter_builder: Some(filter_builder),
+            element_point: self.element_point,
+            filtered_points: self.filtered_points,
+        }
+    }
+
+    /// The outer filter, built if there is a builder.
+    pub fn build_filter(&self) -> OperationResult<Option<OptimizedFilter<'f>>> {
+        self.filter_builder.map(|build| build()).transpose()
+    }
+
+    fn without_listing(&self) -> Bm25Accept<'_, 'f> {
+        Bm25Accept {
+            visible: self.visible,
+            filter: self.filter,
+            filter_builder: self.filter_builder,
+            element_point: self.element_point,
+            filtered_points: None,
         }
     }
 
@@ -74,13 +140,20 @@ impl<'a> Bm25Accept<'a> {
         &'b self,
         visible: &'b dyn Fn(ElementOffsetType) -> bool,
         element_point: &'b dyn Fn(ElementOffsetType) -> Option<PointOffsetType>,
-    ) -> Bm25Accept<'b> {
+        filtered_elements: Option<ListFilteredPoints<'b>>,
+    ) -> Bm25Accept<'b, 'f> {
         debug_assert!(self.element_point.is_none());
         Bm25Accept {
             visible,
             filter: self.filter,
+            filter_builder: self.filter_builder,
             element_point: Some(element_point),
+            filtered_points: filtered_elements,
         }
+    }
+
+    pub fn filtered_points(&self) -> Option<ListFilteredPoints<'a>> {
+        self.filtered_points
     }
 
     /// Whether a query sees `point_id`.
@@ -93,11 +166,27 @@ impl<'a> Bm25Accept<'a> {
     pub fn with_visible<'b>(
         &'b self,
         visible: &'b dyn Fn(PointOffsetType) -> bool,
-    ) -> Bm25Accept<'b> {
+    ) -> Bm25Accept<'b, 'f> {
         Bm25Accept {
             visible,
             filter: self.filter,
+            filter_builder: self.filter_builder,
             element_point: self.element_point,
+            filtered_points: self.filtered_points,
+        }
+    }
+
+    /// The same masks with `filter` as the outer filter, if there is one.
+    pub fn with_filter<'b>(
+        &'b self,
+        filter: Option<&'b OptimizedFilter<'f>>,
+    ) -> Bm25Accept<'b, 'f> {
+        Bm25Accept {
+            visible: self.visible,
+            filter: filter.or(self.filter),
+            filter_builder: None,
+            element_point: self.element_point,
+            filtered_points: self.filtered_points,
         }
     }
 
@@ -116,7 +205,7 @@ impl<'a> Bm25Accept<'a> {
 /// A batch is masked in memory first, and the outer filter then reads storage
 /// once for what is left. A filter that fails to read reports the error rather
 /// than leaving the points out.
-impl ConditionChecker for Bm25Accept<'_> {
+impl ConditionChecker for Bm25Accept<'_, '_> {
     type Error = OperationError;
 
     fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
@@ -296,6 +385,10 @@ impl Bm25Query {
 /// One cursor per query term, in the query's term order. The driver only ever
 /// moves cursors forward.
 pub trait TermCursors {
+    /// Most filtered points scored directly, as the sparse index's plain search: a wider
+    /// filter fills the walk's top-k early, and the walk then skips most postings.
+    const MAX_LISTED_POINTS: usize = DEFAULT_MAX_LISTED_POINTS;
+
     /// The document the cursor for `term` stands on, `None` once exhausted.
     fn current(&self, term: usize) -> Option<PointOffsetType>;
 
@@ -343,4 +436,61 @@ pub trait TermCursors {
     /// frequency on the first call for a document and answers the rest from
     /// that count.
     fn tf(&mut self, term: usize, doc: PointOffsetType) -> u32;
+}
+
+/// [`TermCursors::MAX_LISTED_POINTS`] unless the cursors seek at a higher cost.
+const DEFAULT_MAX_LISTED_POINTS: usize = DEFAULT_SPARSE_FULL_SCAN_THRESHOLD - 1;
+
+/// [`score_top_k`], or [`score_points`] when the filter's indexed candidates are few, and cost
+/// fewer seeks than the postings. Candidates that are only a superset of the filter's matches
+/// are checked against it after their seeks, and only those that contain a query term, as the
+/// walk checks the documents of the postings: a check can read the payload.
+#[allow(clippy::too_many_arguments)]
+pub fn score<C: TermCursors, const BLOCK: usize>(
+    query: &Bm25Query,
+    cursors: &mut C,
+    doc_count: usize,
+    doc_lens: impl FnMut(&[PointOffsetType], &mut [Option<u32>]) -> OperationResult<()>,
+    accept: &Bm25Accept<'_, '_>,
+    limit: usize,
+    is_stopped: &AtomicBool,
+) -> OperationResult<Vec<ScoredPointOffset>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let terms = query.terms().len();
+    let postings: usize = (0..terms).map(|term| cursors.posting_len(term)).sum();
+    if let Some(list) = accept.filtered_points
+        && postings > 0
+        && let Some(candidates) = list(((postings - 1) / terms).min(C::MAX_LISTED_POINTS))?
+    {
+        let (mut points, accept) = match candidates {
+            FilterCandidates::Matches(points) => (points, accept.without_filter()),
+            FilterCandidates::Superset(mut points) => {
+                let filter = accept.build_filter()?;
+                let accept = accept.with_filter(filter.as_ref());
+                points.sort_unstable();
+                points.dedup();
+                return score_points::<C, BLOCK>(
+                    query,
+                    cursors,
+                    &points,
+                    doc_lens,
+                    &accept.without_listing(),
+                    limit,
+                    is_stopped,
+                );
+            }
+        };
+        points.sort_unstable();
+        points.dedup();
+        return score_points::<C, BLOCK>(
+            query, cursors, &points, doc_lens, &accept, limit, is_stopped,
+        );
+    }
+    let filter = accept.build_filter()?;
+    let accept = accept.with_filter(filter.as_ref());
+    score_top_k::<C, BLOCK>(
+        query, cursors, doc_count, doc_lens, &accept, limit, is_stopped,
+    )
 }

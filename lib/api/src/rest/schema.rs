@@ -10,6 +10,7 @@ use segment::common::utils::MaybeOneOrMany;
 use segment::data_types::index::{StemmingAlgorithm, StopwordsInterface, TokenizerType};
 use segment::data_types::order_by::OrderByInterface;
 use segment::data_types::vectors::{DenseVector, MultiDenseVector};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::json_path::JsonPath;
 use segment::types::{
     Condition, Filter, GeoPoint, IntPayloadType, Payload, PointIdType, SearchParams, ShardKey,
@@ -38,6 +39,25 @@ pub(crate) fn validate_non_empty_dense(vector: &[f32]) -> Result<(), ValidationE
     Ok(())
 }
 
+/// Reject NaN and infinite values in a vector given for storage.
+///
+/// Every score with such a vector is meaningless. Over REST, a number too large for an f32, such
+/// as `1e39`, is parsed as an infinity.
+pub(crate) fn validate_finite_vector<'a>(
+    values: impl IntoIterator<Item = &'a f32>,
+) -> Result<(), ValidationErrors> {
+    if values.into_iter().all(|value| value.is_finite()) {
+        return Ok(());
+    }
+    let mut err = ValidationError::new("non_finite_vector");
+    err.message = Some(Cow::Borrowed(
+        "vector values must be finite numbers within the f32 range",
+    ));
+    let mut errors = ValidationErrors::new();
+    errors.add("vector", err);
+    Err(errors)
+}
+
 /// Vector Data
 /// Vectors can be described directly with values
 /// Or specified with source "objects" for inference
@@ -64,9 +84,18 @@ pub enum VectorOutput {
 impl Validate for Vector {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
         match self {
-            Vector::Dense(v) => validate_non_empty_dense(v),
-            Vector::Sparse(v) => v.validate(),
-            Vector::MultiDense(m) => validate_multi_vector(m),
+            Vector::Dense(v) => {
+                validate_non_empty_dense(v)?;
+                validate_finite_vector(v)
+            }
+            Vector::Sparse(v) => {
+                v.validate()?;
+                validate_finite_vector(&v.values)
+            }
+            Vector::MultiDense(m) => {
+                validate_multi_vector(m)?;
+                validate_finite_vector(m.iter().flatten())
+            }
             Vector::Document(_) => Ok(()),
             Vector::Image(_) => Ok(()),
             Vector::Object(_) => Ok(()),
@@ -146,8 +175,14 @@ impl VectorStruct {
 impl Validate for VectorStruct {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
         match self {
-            VectorStruct::Single(v) => validate_non_empty_dense(v),
-            VectorStruct::MultiDense(v) => validate_multi_vector(v),
+            VectorStruct::Single(v) => {
+                validate_non_empty_dense(v)?;
+                validate_finite_vector(v)
+            }
+            VectorStruct::MultiDense(v) => {
+                validate_multi_vector(v)?;
+                validate_finite_vector(v.iter().flatten())
+            }
             VectorStruct::Named(v) => common::validation::validate_iter(v.values()),
             VectorStruct::Document(_) => Ok(()),
             VectorStruct::Image(_) => Ok(()),
@@ -338,9 +373,10 @@ impl Hash for DocumentOptions {
     }
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Text document to be embedded into a vector by the specified model.
 ///
-/// Text document for embedding. Requires inference infrastructure, unimplemented.
+/// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
+/// Other models require Qdrant Cloud Inference.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, Hash, Validate)]
 pub struct Document {
     /// Text of the document.
@@ -352,15 +388,16 @@ pub struct Document {
     #[validate(length(min = 1))]
     #[schemars(length(min = 1), example = "model_example")]
     pub model: String,
-    /// Additional options for the model, will be passed to the inference service as-is.
-    /// See model cards for available options.
+    /// Additional options for the model.
+    /// For the `qdrant/bm25` model, these are the BM25 parameters.
+    /// For other models, they are passed to the inference service as-is; see model cards for available options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<DocumentOptions>,
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Image to be embedded into a vector by the specified model.
 ///
-/// Image object for embedding. Requires inference infrastructure, unimplemented.
+/// Requires Qdrant Cloud Inference.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Validate, Hash)]
 pub struct Image {
     /// Image data: base64 encoded image or an URL
@@ -377,9 +414,9 @@ pub struct Image {
     pub options: Options,
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Custom object to be embedded into a vector by the specified model.
 ///
-/// Custom object for embedding. Requires inference infrastructure, unimplemented.
+/// Requires Qdrant Cloud Inference.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Hash, Validate)]
 pub struct InferenceObject {
     /// Arbitrary data, used as input for the embedding model.
@@ -479,6 +516,45 @@ pub struct ScoredPoint {
     /// Order-by value
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<segment::data_types::order_by::OrderValue>,
+    /// Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is enabled.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    /// `null` if the point did not come out of that prefetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+/// Result of a point in a single prefetch of a query
+#[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct PrefetchResult {
+    /// Score the point had in this prefetch, before it was rescored by the parent query.
+    /// `null` if this prefetch does not produce a score (order by, sample, no query).
+    pub score: Option<ScoreType>,
+    /// Results of the inner prefetches of this prefetch, in request order.
+    /// Absent if this prefetch has no inner prefetches.
+    /// `null` if the point did not come out of that inner prefetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+impl From<segment::types::PrefetchResult> for PrefetchResult {
+    fn from(result: segment::types::PrefetchResult) -> Self {
+        let segment::types::PrefetchResult { score, prefetch } = result;
+        Self {
+            score,
+            prefetch: prefetch_results_from_internal(prefetch),
+        }
+    }
+}
+
+pub fn prefetch_results_from_internal(
+    results: Option<segment::types::PrefetchResults>,
+) -> Option<Vec<Option<PrefetchResult>>> {
+    results.map(|results| {
+        results
+            .into_iter()
+            .map(|result| result.map(PrefetchResult::from))
+            .collect()
+    })
 }
 
 /// Point data
@@ -554,6 +630,18 @@ pub struct Rrf {
     pub weights: Option<Vec<f32>>,
 }
 
+/// Parameters for Distribution-Based Score Fusion
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct Dbsf {
+    /// Weights for each prefetch source. Normalized scores of each prefetch are multiplied by its weight
+    /// before being summed. Higher weight gives more influence on the final ranking.
+    /// If not specified, all prefetches are weighted equally.
+    /// The number of weights should match the number of prefetches. Weights must be non-negative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<f32>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum VectorInput {
@@ -611,6 +699,10 @@ pub struct QueryRequestInternal {
     /// Note: the other collection vectors should have the same vector size as the 'using' vector in the current collection
     #[serde(default)]
     pub lookup_from: Option<LookupLocation>,
+
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
+    /// The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.
+    pub with_prefetch_scores: Option<WithPrefetchScores>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
@@ -625,11 +717,62 @@ pub struct QueryRequest {
 pub struct QueryRequestBatch {
     #[validate(nested)]
     pub searches: Vec<QueryRequest>,
+    /// What to do if one of the queries in the batch fails.
+    /// Default: `fail_batch`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<BatchErrorMode>,
+}
+
+/// Defines how an error in one of the queries of a batch affects the whole batch
+///
+/// * `fail_batch` - default, an error in any query fails the whole batch request
+/// * `fail_query` - an error caused by a query itself (e.g. a referenced point is not found)
+///   fails only that query. Its result is returned with empty `points` and the `error` field set,
+///   other queries are executed normally.
+///   Errors not related to a specific query (e.g. timeout, unavailable shards, strict mode)
+///   still fail the whole batch.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchErrorMode {
+    #[default]
+    FailBatch,
+    FailQuery,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct QueryResponse {
     pub points: Vec<ScoredPoint>,
+    /// Error of this query, if it failed.
+    /// Only set in batch responses requested with `on_error: fail_query`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<QueryBatchError>,
+}
+
+/// Error of a single query in a batch
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct QueryBatchError {
+    /// Category of the error
+    pub code: QueryBatchErrorCode,
+    /// Human-readable description of the error
+    pub message: String,
+    /// ID of the point which was not found, if `code` is `point_not_found`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_id: Option<PointIdType>,
+}
+
+/// Category of an error of a single query in a batch
+///
+/// * `point_not_found` - a point referenced by the query (e.g. as a recommend example) does not exist
+/// * `not_found` - some other object referenced by the query does not exist
+/// * `bad_request` - the query is invalid
+/// * `other` - any other error
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryBatchErrorCode {
+    PointNotFound,
+    NotFound,
+    BadRequest,
+    Other,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -663,6 +806,9 @@ pub enum Query {
 
     /// Apply reciprocal rank fusion to multiple prefetches
     Rrf(RrfQuery),
+
+    /// Apply distribution-based score fusion to multiple prefetches
+    Dbsf(DbsfQuery),
 
     /// Score boosting via an arbitrary formula
     Formula(FormulaQuery),
@@ -804,6 +950,13 @@ pub struct FusionQuery {
 pub struct RrfQuery {
     #[validate(nested)]
     pub rrf: Rrf,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "snake_case")]
+pub struct DbsfQuery {
+    #[validate(nested)]
+    pub dbsf: Dbsf,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

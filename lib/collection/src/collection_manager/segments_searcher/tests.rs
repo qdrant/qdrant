@@ -12,24 +12,37 @@ use common::ambient::hw::HwMetric;
 use common::ambient::{AmbientContext, AmbientFutureExt, Handoff};
 use common::types::{DeferredBehavior, ScoreType};
 use segment::common::operation_error::OperationError;
+use segment::data_types::index::TextIndexParams;
 use segment::data_types::query_context::QueryContext;
-use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
+use segment::data_types::vectors::{
+    DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal, only_default_vector,
+};
+use segment::entry::{NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _};
 use segment::fixtures::index_fixtures::random_vector;
 use segment::index::VectorIndexEnum;
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::json_path::JsonPath;
+use segment::payload_json;
+use segment::segment_constructor::simple_segment_constructor::{
+    VECTOR1_NAME, VECTOR2_NAME, build_simple_segment,
+};
 use segment::types::{
-    Condition, Filter, HasIdCondition, PointIdType, ScoredPoint, WithPayload, WithVector,
+    Condition, Distance, FieldCondition, Filter, HasIdCondition, PayloadFieldSchema,
+    PayloadSchemaParams, PointIdType, ScoredPoint, WithPayload, WithVector,
 };
 use shard::common::stopping_guard::StoppingGuard;
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
+use shard::query::query_enum::QueryEnum;
+use shard::query::text::init_text_query_context;
 use shard::retrieve::retrieve_blocking::retrieve_blocking;
 use shard::search::CoreSearchRequestBatch;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tempfile::Builder;
 
 use super::SegmentsSearcher;
-use crate::collection_manager::fixtures::{TEST_TIMEOUT, build_test_holder, random_segment};
+use crate::collection_manager::fixtures::{
+    TEST_TIMEOUT, build_test_holder, random_multi_vec_segment, random_segment,
+};
 use crate::collection_manager::holders::segment_holder::SegmentHolder;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::operations::types::CoreSearchRequest;
@@ -105,6 +118,7 @@ async fn test_segments_search() {
         Arc::new(batch_request),
         &AdaptiveSearchHandle::current_for_tests(),
         true,
+        crate::config::RescoringStrategy::new_collection_default(),
         QueryContext::new(DEFAULT_INDEXING_THRESHOLD_KB, Handoff::Measured(ctx)),
         TEST_TIMEOUT,
     )
@@ -126,14 +140,6 @@ async fn test_segments_search() {
 /// results must match searching each request on its own.
 #[tokio::test]
 async fn test_segments_search_shared_filter() {
-    use segment::data_types::vectors::{NamedQuery, VectorInternal};
-    use segment::json_path::JsonPath;
-    use segment::segment_constructor::simple_segment_constructor::{VECTOR1_NAME, VECTOR2_NAME};
-    use segment::types::FieldCondition;
-    use shard::query::query_enum::QueryEnum;
-
-    use crate::collection_manager::fixtures::random_multi_vec_segment;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let mut holder = SegmentHolder::default();
     holder.add_new(random_multi_vec_segment(dir.path(), 10, 300, 4, 6));
@@ -170,6 +176,7 @@ async fn test_segments_search_shared_filter() {
             Arc::new(CoreSearchRequestBatch { searches }),
             &handle,
             false,
+            crate::config::RescoringStrategy::new_collection_default(),
             QueryContext::new(
                 DEFAULT_INDEXING_THRESHOLD_KB,
                 Handoff::Measured(AmbientContext::new()),
@@ -242,6 +249,7 @@ async fn test_segments_search_sampling() {
             batch_request.clone(),
             &AdaptiveSearchHandle::current_for_tests(),
             false,
+            crate::config::RescoringStrategy::new_collection_default(),
             query_context,
             TEST_TIMEOUT,
         )
@@ -263,6 +271,7 @@ async fn test_segments_search_sampling() {
             batch_request,
             &AdaptiveSearchHandle::current_for_tests(),
             true,
+            crate::config::RescoringStrategy::new_collection_default(),
             query_context,
             TEST_TIMEOUT,
         )
@@ -324,13 +333,6 @@ fn text_segment(
     path: &std::path::Path,
     docs: impl IntoIterator<Item = (u64, u64, String)>,
 ) -> segment::segment::Segment {
-    use segment::data_types::index::TextIndexParams;
-    use segment::data_types::vectors::only_default_vector;
-    use segment::entry::{NonAppendableSegmentEntry as _, SegmentEntry as _};
-    use segment::payload_json;
-    use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
-    use segment::types::{Distance, PayloadFieldSchema, PayloadSchemaParams};
-
     let _scope = ambient::test_guard();
     let mut segment = build_simple_segment(path, 4, Distance::Dot).unwrap();
     let params = TextIndexParams {
@@ -377,10 +379,6 @@ fn text_of(i: u64) -> String {
 /// the proxy hides it.
 #[tokio::test]
 async fn test_score_bm25_across_segments() {
-    use segment::data_types::index::TextIndexParams;
-    use segment::entry::ReadSegmentEntry as _;
-    use shard::query::text::init_text_query_context;
-
     let _scoring = TextIndexParams::override_scoring(true);
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let moved = 5;

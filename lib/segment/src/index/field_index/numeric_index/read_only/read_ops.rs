@@ -2,6 +2,7 @@
 //! [`ReadOnlyNumericIndex`], forwarding to the inner storage-variant enum.
 
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -20,6 +21,7 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::types::{FieldCondition, PayloadKeyType};
 
 impl<T: Encodable + Numericable + StoredValue + Send + Sync + Default, P, S: UniversalRead>
@@ -45,11 +47,23 @@ where
             .for_each_matching_value(items, check_fn, on_match)
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
         self.inner.get_values(idx)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        self.inner.for_each_value(items, is_stopped, f)
+    }
+
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         self.inner.values_count(idx)
     }
 
@@ -69,7 +83,8 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         self.inner.orderable_values_range(start_bound, end_bound)
     }
 
@@ -112,6 +127,14 @@ where
         condition: &'a FieldCondition,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
         self.inner.filter(condition)
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        Ok(push_filtered(self.filter(condition)?, sink))
     }
 
     fn estimate_cardinality(

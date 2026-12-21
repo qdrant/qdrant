@@ -98,7 +98,7 @@ impl Key for str {
     }
 
     fn from_bytes(buf: &[u8]) -> ReadResult<&Self> {
-        let Some(len) = buf.iter().position(|&b| b == 0xFF) else {
+        let Some(len) = memchr::memchr(0xFF, buf) else {
             return ReadResult::Incomplete;
         };
         match str::from_utf8(&buf[..len]) {

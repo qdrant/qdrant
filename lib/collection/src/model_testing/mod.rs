@@ -2,6 +2,8 @@ mod apply;
 mod edge_verify;
 mod fixture;
 mod op;
+mod rescore;
+mod temp_dir;
 mod trace;
 mod verify;
 
@@ -365,7 +367,13 @@ fn assert_candidates_predictable() {
     for c in ALL_CANDIDATES {
         let turbo4 = matches!(
             c.datatype,
-            Some(Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16)
+            Some(
+                Datatype::Turbo1
+                    | Datatype::Turbo2
+                    | Datatype::Turbo4
+                    | Datatype::Turbo8
+                    | Datatype::Turbo16
+            )
         );
         let supported = match c.kind {
             VectorKind::Dense(_) => {
@@ -430,7 +438,7 @@ pub(super) struct VectorCandidate {
 /// Which `QuantizationConfig` variant the fixture attaches to a dense candidate; the
 /// concrete config (all engine-default fields) is materialized in
 /// `fixture::quantization_config`.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum QuantizationKind {
     /// Int8 scalar quantization.
     Scalar,
@@ -591,6 +599,12 @@ pub async fn run(
         text_params.stemmer,
         text_params.ascii_folding,
     );
+    let nested_index_setup = fixture::nested_index_setup(seed);
+    println!("model_testing: offers per-element indexes {nested_index_setup:?}");
+    // Also keyed off the seed, so every strategy runs the same op stream;
+    // `SetRescoringStrategy` ops change it during the run.
+    let rescoring_strategy = rescore::initial_rescoring_strategy(seed);
+    println!("model_testing: initial rescoring strategy {rescoring_strategy:?}");
     let (collection_dir, snapshots_dir, collection) = fixture::fixture(
         shard_count,
         storage_path,
@@ -599,6 +613,8 @@ pub async fn run(
         indexing_threshold_kb,
         on_disk,
         text_params,
+        nested_index_setup,
+        rescoring_strategy,
     )
     .await;
     // `Arc` so a background `CreateSnapshot` task can hold the collection alive while the main loop
@@ -644,6 +660,9 @@ pub async fn run(
     // spawns it; the loop reaps it on completion each iteration and drains it before any
     // close+reopen. `None` when no snapshot is running. See [`drain_snapshot`].
     let mut pending_snapshot: Option<JoinHandle<CollectionResult<SnapshotDescription>>> = None;
+    // Every quantization config each vector name had so far, for the score checks of
+    // `SearchRescore` (`SetQuantization` ops add to it), and what those checks covered.
+    let mut rescore_state = rescore::RescoreState::new();
     let rng = &mut SmallRng::seed_from_u64(seed);
     // Drawn from the seeded rng BEFORE the first swarm config so the pool is fixed for the
     // whole run. A nonzero `uuid_id_fraction` consumes rng draws here and thus shifts the
@@ -656,7 +675,7 @@ pub async fn run(
     // reproducible; each redraw is logged with its op tick so a failure is attributable to the
     // config that was live. (This consumes rng draws, so the op stream differs from a non-swarm
     // build for the same seed.)
-    let mut swarm = op::Swarm::random(rng, enable_force_off, disable_snapshots);
+    let mut swarm = op::Swarm::random(rng, enable_force_off, disable_snapshots, disable_optimizer);
     let initial_enabled = swarm.enabled_ops();
     trace.swarm(0, &initial_enabled);
     println!("model_testing: op:0 swarm -> {initial_enabled:?}");
@@ -701,11 +720,19 @@ pub async fn run(
 
     let mut applied = 0usize;
     let mut i = 0usize;
-    // `total_optimized_points` lives on the local shard and resets to 0 on every
+    // The optimizer telemetry lives on the local shard and resets to 0 on every
     // close+reopen. Track whether we ever saw optimization during this run so a
     // restart on the last iteration doesn't send us back to `wait_for_optimizer`
     // with a zero counter even though the optimizer already ran earlier.
     let mut optimizer_ran_during_run = false;
+    // Current optimizer state: starts from `disable_optimizer` and follows `SetOptimizer` ops
+    // (persisted in `config.json`, so restarts keep it). Never `Enabled` under
+    // `disable_optimizer`: the swarm masks the toggle off there.
+    let mut optimizer_state = if disable_optimizer {
+        op::OptimizerState::Disabled
+    } else {
+        op::OptimizerState::Enabled
+    };
     loop {
         if shutdown.load(Ordering::Relaxed) {
             log::info!("shutdown received at op:{i}, exiting loop");
@@ -728,7 +755,7 @@ pub async fn run(
         // Recompute the swarm config at each interval boundary (op 0 was drawn before the loop).
         if i > 0 && i.is_multiple_of(swarm_interval) {
             let prev = swarm.enabled_ops();
-            swarm = op::Swarm::random(rng, enable_force_off, disable_snapshots);
+            swarm = op::Swarm::random(rng, enable_force_off, disable_snapshots, disable_optimizer);
             let next = swarm.enabled_ops();
             // Trace keeps the full enabled set (for reproducibility); the console shows only the
             // delta vs. the previous config — that's what changed.
@@ -757,10 +784,8 @@ pub async fn run(
             // dumps captured stdout on failure/timeout — these breadcrumbs are how a hung restart
             // tells us which stage it never left.
             stage_breadcrumb(&bar, &format!("op:{i} Restart"));
-            let (pre_segments, pre_optimized) = verify::run_summary(&collection).await;
-            if pre_optimized > 0 {
-                optimizer_ran_during_run = true;
-            }
+            let (pre_segments, _) = verify::run_summary(&collection).await;
+            optimizer_ran_during_run |= verify::optimizer_ran(&collection).await;
             trace.restart(i, model.len(), pre_segments);
             // Verify the LIVE collection against the model *before* closing. This splits a
             // restart failure into its two possible causes: if this assert fires, the engine
@@ -873,7 +898,8 @@ pub async fn run(
                 // flight; a CreateSnapshot drawn while one is running is a no-op. The op draws no
                 // rng, so the op stream stays reproducible even with snapshots enabled.
                 if pending_snapshot.is_none() {
-                    let temp_dir = tempfile::tempdir().expect("failed to create snapshot temp dir");
+                    let temp_dir = temp_dir::model_testing_temp_dir()
+                        .expect("failed to create snapshot temp dir");
                     let snapshot_collection = Arc::clone(&collection);
                     pending_snapshot = Some(tokio::spawn(async move {
                         let res = snapshot_collection
@@ -893,7 +919,18 @@ pub async fn run(
                     && pending_snapshot
                         .as_ref()
                         .is_none_or(JoinHandle::is_finished);
-                apply::apply(&collection, &mut model, &mut active_names, &op, no_proxies).await;
+                apply::apply(
+                    &collection,
+                    &mut model,
+                    &mut active_names,
+                    &mut rescore_state,
+                    &op,
+                    no_proxies,
+                )
+                .await;
+                if let op::Op::SetOptimizer(state) = op {
+                    optimizer_state = state;
+                }
             }
         }
         // Reap a finished background snapshot (non-blocking check); panics if it errored.
@@ -927,9 +964,7 @@ pub async fn run(
     let live = verify::collect_model_from_collection(&collection).await;
     let (live_extra, live_missing) = verify::id_diff(&live, &model);
     let (mut segments, mut optimized) = verify::run_summary(&collection).await;
-    if optimized > 0 {
-        optimizer_ran_during_run = true;
-    }
+    optimizer_ran_during_run |= verify::optimizer_ran(&collection).await;
     trace.live_verify(
         applied,
         model.len(),
@@ -940,6 +975,23 @@ pub async fn run(
         &live_missing,
     );
     verify::assert_matches_model(&live, &model, "live");
+
+    // A `SetOptimizer` op may have left the optimizer off. Turn it back on, so the check below can
+    // wait for it and a run that never optimized before still proves the optimizer wakes up
+    // after being parked; the final reload then also opens with the optimizer on.
+    if !disable_optimizer && optimizer_state == op::OptimizerState::Disabled {
+        stage_breadcrumb(&bar, "live: re-enable optimizer");
+        let op = op::Op::SetOptimizer(op::OptimizerState::Enabled);
+        apply::apply(
+            &collection,
+            &mut model,
+            &mut active_names,
+            &mut rescore_state,
+            &op,
+            false,
+        )
+        .await;
+    }
 
     // Confirm the segment optimizer actually fired — but skip on shutdown (short run may
     // not have triggered), when the optimizer is intentionally disabled, or when we
@@ -954,6 +1006,16 @@ pub async fn run(
         "model_testing: {applied} ops applied, {} live points, {segments} segments, {optimized} \
          optimized points",
         model.len(),
+    );
+    let rescore::RescoreStats {
+        requests,
+        exact_requests,
+        exact_points,
+        config_changes,
+    } = rescore_state.stats;
+    println!(
+        "model_testing: SearchRescore {requests} requests, {exact_requests} checked by exact \
+         score ({exact_points} points); {config_changes} quantization/strategy changes",
     );
 
     if interrupted {
@@ -1094,7 +1156,11 @@ async fn edge_checkpoint(
 }
 
 /// Shared wall-clock budget for proxy wait + flush/observe retries at one checkpoint.
-const EDGE_CHECKPOINT_BUDGET: Duration = Duration::from_secs(30);
+///
+/// Sized for the worst case of a `SetOptimizer` op turning the optimizer back on just before a
+/// restart, after a long stretch with it off: the backlog of small segments it then works
+/// through can take more than 30s. Quiet checkpoints still finish in a few seconds.
+const EDGE_CHECKPOINT_BUDGET: Duration = Duration::from_secs(120);
 const EDGE_CHECKPOINT_RETRY_SLEEP: Duration = Duration::from_millis(100);
 
 /// Poll until no local shard holds proxy segments, or `deadline` is reached.
@@ -1174,8 +1240,9 @@ const HARNESS_UUID_ID_FRACTION: f64 = 0.5;
 const HARNESS_MAX_SEGMENT_SIZE_KB: usize = 10;
 #[cfg(test)]
 const HARNESS_INDEXING_THRESHOLD_KB: usize = 5;
+/// Gives a 4,000-op run 4 swarm configs, so few runs disable an op in all of them.
 #[cfg(test)]
-const HARNESS_SWARM_INTERVAL: usize = 2500;
+const HARNESS_SWARM_INTERVAL: usize = 1250;
 
 /// Resolve the seed override from the process environment, distinguishing "not set" from
 /// "set but unusable".
@@ -1216,9 +1283,8 @@ fn resolve_seed(env_value: Option<&str>, mut draw_fresh: impl FnMut() -> u64) ->
 /// instead of being something a reader has to infer.
 ///
 /// `--exact` is required: libtest matches filters as substrings, so a bare
-/// `model_testing::tests::harness` would also run `harness_no_optimizer`,
-/// `harness_no_optimizer_no_restarts`, `harness_no_optimizer_snapshots` and `harness_no_restarts`
-/// — several long runs in parallel, all consuming the same `MODEL_TESTING_SEED`.
+/// `model_testing::tests::harness` would also run `harness_no_optimizer_snapshots` and
+/// `harness_no_restarts`: several long runs in parallel, all consuming the same `MODEL_TESTING_SEED`.
 #[cfg(test)]
 fn test_replay_command(name: &str, seed: u64) -> String {
     format!(
@@ -1362,7 +1428,7 @@ mod tests {
         op_num: usize,
         edge_verify: bool,
     ) {
-        let storage_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let storage_dir = temp_dir::model_testing_temp_dir().expect("failed to create temp dir");
         let seed = resolve_seed(seed_override(std::env::var(SEED_ENV)).as_deref(), || {
             rand::rng().random()
         });
@@ -1426,47 +1492,22 @@ mod tests {
         .await;
     }
 
-    /// End-to-end smoke run: [`OP_NUM`] seeded ops against a single-shard collection, including
-    /// the per-op verification ops, the end-of-run live check, and the final close+reopen
-    /// reload check. Catches harness rot (op/model drift, fixture breakage) on every
-    /// `cargo test` run.
+    /// End-to-end smoke run with the optimizer enabled, single shard, no mid-run restarts:
+    /// background segment churn (merges, indexing) runs concurrently with the op stream and
+    /// feeds into the final close+reopen reload check.
     ///
-    /// Single shard, optimizer disabled, no mid-run restarts: keeps the run fast and
-    /// steers clear of the known-unfixed multi-shard reload bug class, so this stays green as a
-    /// regression gate for the harness itself rather than a bug-finder (that's the binary's job).
-    /// Snapshot ops are disabled here (`SNAPSHOTS_OFF`); the snapshot path has its own test
-    /// ([`harness_no_optimizer_snapshots`]).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn harness_no_optimizer_no_restarts() {
-        let _scope = ambient::async_test_guard();
-        smoke(
-            "harness_no_optimizer_no_restarts",
-            true,
-            0.0,
-            SNAPSHOTS_OFF,
-            OP_NUM,
-            false,
-        )
-        .await;
-    }
-
-    /// Same configuration as [`harness_no_optimizer_no_restarts`], but with the optimizer
-    /// enabled: background segment churn (merges, indexing) runs concurrently with the op
-    /// stream and feeds into the final close+reopen reload check, with no mid-run restarts.
-    ///
-    /// This is the fourth cell of the {optimizer on/off} × {restarts on/off} matrix. Holding
-    /// restarts off isolates the optimizer/reload interaction from the WAL-replay-during-restart
+    /// Holding restarts off isolates the optimizer/reload interaction from the WAL-replay-during-restart
     /// path that [`harness`] also exercises: a failure here points at the optimizer or the final
     /// reload, not at mid-run restart recovery.
     ///
-    /// Runs half the op count of the optimizer-off variants: optimizer churn without restarts
-    /// makes this the slowest no-restart cell, so it's trimmed to stay under the CI slow-test
+    /// Runs half of `OP_NUM`: optimizer churn makes it slow, so it's trimmed to stay under the
+    /// CI slow-test
     /// threshold. The fresh seed each run plus many CI runs recover the per-run coverage lost
     /// to the shorter run.
     #[tokio::test(flavor = "multi_thread")]
     async fn harness_no_restarts() {
         let _scope = ambient::async_test_guard();
-        // op_num halved: optimizer churn makes this the slowest no-restart variant; trim it so
+        // op_num halved: optimizer churn makes this variant slow; trim it so
         // it isn't marked SLOW by nextest (coverage is recovered across many seeded CI runs).
         smoke(
             "harness_no_restarts",
@@ -1479,36 +1520,15 @@ mod tests {
         .await;
     }
 
-    /// Same configuration as [`harness_no_optimizer_no_restarts`], plus seeded mid-run
-    /// restarts (~20 expected at p=0.002 over 10k ops): each one is a cold close+reopen+full
-    /// model verification, so the WAL-replay path is exercised throughout the run
-    /// instead of only at the final reload check.
-    ///
-    /// Note: the restart roll consumes one rng draw per iteration, so even for the same
-    /// seed the op stream differs from a no-restart run.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn harness_no_optimizer() {
-        let _scope = ambient::async_test_guard();
-        smoke(
-            "harness_no_optimizer",
-            true,
-            0.002,
-            SNAPSHOTS_OFF,
-            OP_NUM,
-            false,
-        )
-        .await;
-    }
-
-    /// Same configuration as [`harness_no_optimizer`], but with the optimizer enabled:
-    /// background segment churn (merges, indexing) runs concurrently with the op stream
+    /// Same configuration as [`harness_no_optimizer_snapshots`], but with the optimizer enabled
+    /// and snapshots disabled: background segment churn (merges, indexing) runs concurrently with the op stream
     /// and the seeded mid-run restarts, so the WAL-replay path is exercised against an
     /// optimized on-disk layout rather than a static one.
     ///
     /// Single shard keeps this clear of the known-unfixed multi-shard reload bug class, so
     /// it stays green as a regression gate for the optimizer-on restart path.
     ///
-    /// Runs a quarter of the op count of the other variants: optimizer churn plus mid-run
+    /// Runs a quarter of `OP_NUM`: optimizer churn plus mid-run
     /// restarts make this the slowest combination, so it's trimmed to keep its wall-clock under
     /// the others rather than dominate the suite. The fresh seed each run plus many CI runs
     /// recover the per-run coverage lost to the shorter run.
@@ -1533,13 +1553,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn harness_no_optimizer_snapshots() {
         let _scope = ambient::async_test_guard();
-        // restart_probability 0.001: exercise drain-before-restart
+        // restart_probability 0.001: exercise drain-before-restart, and the WAL replay of the
+        // optimizer-off restart path, which has no other gate. 0.002 made the run 30-70% slower
         smoke(
             "harness_no_optimizer_snapshots",
             true,
             0.001,
             SNAPSHOTS_ON,
-            OP_NUM,
+            // Halved like `harness_no_restarts`: background snapshots make this variant slow
+            OP_NUM / 2,
             false,
         )
         .await;
@@ -1650,9 +1672,9 @@ mod seed_support_tests {
     #[test]
     fn test_replay_command_points_at_the_same_test() {
         assert_eq!(
-            test_replay_command("harness_no_optimizer_no_restarts", 424242),
+            test_replay_command("harness_no_restarts", 424242),
             "MODEL_TESTING_SEED=424242 cargo test -p collection --lib \
-             model_testing::tests::harness_no_optimizer_no_restarts -- --exact --nocapture"
+             model_testing::tests::harness_no_restarts -- --exact --nocapture"
         );
     }
 
@@ -1693,7 +1715,7 @@ mod seed_support_tests {
                 "--restart-probability",
                 "0.002",
                 "--swarm-interval",
-                "2500",
+                "1250",
                 "--storage-path",
                 "./storage-model",
                 "--disable-snapshots",

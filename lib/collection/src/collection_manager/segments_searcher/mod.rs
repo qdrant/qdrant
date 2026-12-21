@@ -12,25 +12,26 @@ mod retrieve;
 mod sampling;
 /// Batch search across segments and merging of their results: [`SegmentsSearcher::search`]
 mod search;
+/// How each segment is searched for a request: every execution strategy and its rules
+mod search_plan;
 /// Batch search within one segment
 mod segment_search;
+/// Rescoring of the best candidates of the shard (`SegmentSearch::Candidates`)
+mod shard_rescore;
+#[cfg(test)]
+mod shard_rescore_tests;
+#[cfg(test)]
+mod shared_filter_tests;
 #[cfg(test)]
 mod tests;
-
-use segment::types::ScoredPoint;
 
 use crate::operations::types::CollectionResult;
 
 type BatchOffset = usize;
 type SegmentOffset = usize;
 
-// batch -> point for one segment
-type SegmentBatchSearchResult = Vec<Vec<ScoredPoint>>;
-// Segment -> batch -> point
-type BatchSearchResult = Vec<SegmentBatchSearchResult>;
-
-// Result of batch search in one segment
-type SegmentSearchExecutedResult = CollectionResult<(SegmentBatchSearchResult, Vec<bool>)>;
+// Results of a batch search in one segment, one entry per request
+type SegmentSearchExecutedResult = CollectionResult<Vec<segment_search::SegmentResult>>;
 
 /// Simple implementation of segment manager
 ///  - rebuild segment for memory optimization purposes

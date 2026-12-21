@@ -9,9 +9,9 @@ use tempfile::TempDir;
 use super::UpdateOnlyTurboVectorStorage;
 use crate::data_types::vectors::{VectorElementType, VectorRef};
 use crate::types::Distance;
-use crate::vector_storage::VectorStorageRead;
 use crate::vector_storage::turbo::appendable_turbo_vector_storage::open_appendable_turbo_vector_storage;
 use crate::vector_storage::update_only::VectorToStore;
+use crate::vector_storage::{VectorStorage as _, VectorStorageRead};
 
 type Writer = UpdateOnlyTurboVectorStorage;
 
@@ -50,7 +50,6 @@ fn encoded_vectors_match_the_writable_side() {
     )
     .unwrap();
     {
-        use crate::vector_storage::VectorStorage as _;
         reference
             .insert_vector(0, VectorRef::from(vector.as_slice()))
             .unwrap();

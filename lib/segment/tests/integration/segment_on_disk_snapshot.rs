@@ -24,9 +24,9 @@ use segment::segment_constructor::load_segment;
 use segment::segment_constructor::segment_builder::SegmentBuilder;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::types::{
-    Distance, HnswConfig, Indexes, PayloadFieldSchema, PayloadSchemaParams, PayloadStorageType,
-    QuantizationConfig, ScalarQuantizationConfig, ScalarType, SegmentConfig, SnapshotFormat,
-    VectorDataConfig, VectorStorageType,
+    Distance, HnswConfig, HnswGlobalConfig, Indexes, PayloadFieldSchema, PayloadSchemaParams,
+    PayloadStorageType, QuantizationConfig, ScalarQuantizationConfig, ScalarType, SegmentConfig,
+    SnapshotFormat, VectorDataConfig, VectorStorageType,
 };
 use segment::vector_storage::VectorStorageRead;
 use tempfile::Builder;
@@ -40,8 +40,6 @@ fn test_on_disk_segment_snapshot(
     #[case] format: SnapshotFormat,
     #[values(false, true)] inline_storage: bool,
 ) {
-    use segment::types::HnswGlobalConfig;
-
     let _ = env_logger::builder().is_test(true).try_init();
 
     let data = r#"
@@ -120,12 +118,14 @@ fn test_on_disk_segment_snapshot(
                 index: Indexes::Hnsw(HnswConfig {
                     memory: None,
                     m: 4,
-                    ef_construct: 16,
+                    ef_construct: Some(16),
                     full_scan_threshold: 8,
                     max_indexing_threads: 2,
                     on_disk: Some(true), // mmap index
                     payload_m: None,
                     inline_storage: inline_storage.then_some(true),
+                    indexing_algorithm: None,
+                    indexing_effort: None,
                 }),
                 quantization_config: inline_storage.then(|| {
                     QuantizationConfig::from(ScalarQuantizationConfig {

@@ -90,7 +90,7 @@ pub async fn build_cached_fs_async<Fs: UniversalReadFsAsync>(
 }
 
 /// How the payload storage of a segment with `config` is brought into memory.
-fn payload_populate(config: &SegmentConfig) -> Populate {
+pub(super) fn payload_populate(config: &SegmentConfig) -> Populate {
     match config.payload_storage_type {
         PayloadStorageType::InRamMmap => Populate::PreferBackground,
         PayloadStorageType::Mmap => Populate::No,
@@ -516,6 +516,7 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             payload_storage,
             pending_reload: AtomicRefCell::new(Default::default()),
             reload_fs: AtomicRefCell::new(fs),
+            load_profile: load_profile.cloned(),
             segment_type,
             segment_config: config,
         })
@@ -598,9 +599,14 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
         let vector_index_path = get_vector_index_path(segment_path, vector_name);
 
         let quantized_vectors = if segment_config.quantization_config(vector_name).is_some() {
-            let (distance, datatype, on_disk) = {
+            let (distance, datatype, on_disk, points_count) = {
                 let storage = vector_storage.borrow();
-                (storage.distance(), storage.datatype(), storage.is_cold())
+                (
+                    storage.distance(),
+                    storage.datatype(),
+                    storage.is_cold(),
+                    storage.total_vector_count(),
+                )
             };
             let quantized_populate =
                 load_profile.and_then(|profile| profile.quantized_vectors_placement(vector_name));
@@ -609,8 +615,10 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlyVectorData
                 &vector_storage_path,
                 distance,
                 datatype,
+                vector_config.size,
                 vector_config.multivector_config.as_ref(),
                 on_disk,
+                points_count,
                 quantized_populate,
             )?
         } else {

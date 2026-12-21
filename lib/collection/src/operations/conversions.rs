@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use api::conversions::json::json_path_from_proto;
 use api::grpc::conversions::{
+    convert_indexing_algorithm_from_proto_lossy, convert_indexing_algorithm_to_proto,
+    convert_indexing_effort_from_proto_lossy, convert_indexing_effort_to_proto,
     convert_memory_from_proto, convert_memory_from_proto_lossy, convert_memory_to_proto,
     convert_shard_key_from_grpc, convert_shard_key_from_grpc_opt, convert_shard_key_to_grpc,
     from_grpc_dist,
@@ -41,8 +43,9 @@ use super::types::{
     VectorsConfigDiff,
 };
 use crate::config::{
-    CollectionParams, IdTrackerParams, PayloadStorageParams, ShardingMethod, WalConfig,
-    default_on_disk_payload, default_replication_factor, default_write_consistency_factor,
+    CollectionParams, IdTrackerParams, PayloadStorageParams, RescoringStrategy, ShardingMethod,
+    WalConfig, default_on_disk_payload, default_replication_factor,
+    default_write_consistency_factor,
 };
 use crate::lookup::WithLookup;
 use crate::lookup::types::WithLookupInterface;
@@ -85,6 +88,28 @@ pub fn sharding_method_from_proto(sharding_method: i32) -> Result<ShardingMethod
         Ok(api::grpc::qdrant::ShardingMethod::Custom) => Ok(ShardingMethod::Custom),
         Err(err) => Err(Status::invalid_argument(format!(
             "Cannot convert ShardingMethod: {sharding_method}, error: {err}"
+        ))),
+    }
+}
+
+pub fn rescoring_strategy_to_proto(rescoring_strategy: RescoringStrategy) -> i32 {
+    use api::grpc::qdrant::RescoringStrategy as Proto;
+    let proto = match rescoring_strategy {
+        RescoringStrategy::Auto => Proto::RescoringAuto,
+        RescoringStrategy::BySegment => Proto::RescoringBySegment,
+        RescoringStrategy::ByShard => Proto::RescoringByShard,
+    };
+    proto as i32
+}
+
+pub fn rescoring_strategy_from_proto(rescoring_strategy: i32) -> Result<RescoringStrategy, Status> {
+    use api::grpc::qdrant::RescoringStrategy as Proto;
+    match Proto::try_from(rescoring_strategy) {
+        Ok(Proto::RescoringAuto) => Ok(RescoringStrategy::Auto),
+        Ok(Proto::RescoringBySegment) => Ok(RescoringStrategy::BySegment),
+        Ok(Proto::RescoringByShard) => Ok(RescoringStrategy::ByShard),
+        Err(err) => Err(Status::invalid_argument(format!(
+            "Cannot convert RescoringStrategy: {rescoring_strategy}, error: {err}"
         ))),
     }
 }
@@ -249,6 +274,8 @@ impl From<api::grpc::qdrant::HnswConfigDiff> for HnswConfigDiff {
             memory,
             payload_m,
             inline_storage,
+            indexing_algorithm,
+            indexing_effort,
         } = value;
         Self {
             m: m.map(|v| v as usize),
@@ -259,6 +286,8 @@ impl From<api::grpc::qdrant::HnswConfigDiff> for HnswConfigDiff {
             memory: convert_memory_from_proto_lossy(memory),
             payload_m: payload_m.map(|v| v as usize),
             inline_storage,
+            indexing_algorithm: convert_indexing_algorithm_from_proto_lossy(indexing_algorithm),
+            indexing_effort: convert_indexing_effort_from_proto_lossy(indexing_effort),
         }
     }
 }
@@ -274,6 +303,8 @@ impl From<HnswConfigDiff> for api::grpc::qdrant::HnswConfigDiff {
             memory,
             payload_m,
             inline_storage,
+            indexing_algorithm,
+            indexing_effort,
         } = value;
         Self {
             m: m.map(|v| v as u64),
@@ -284,6 +315,8 @@ impl From<HnswConfigDiff> for api::grpc::qdrant::HnswConfigDiff {
             memory: convert_memory_to_proto(memory),
             payload_m: payload_m.map(|v| v as u64),
             inline_storage,
+            indexing_algorithm: convert_indexing_algorithm_to_proto(indexing_algorithm),
+            indexing_effort: convert_indexing_effort_to_proto(indexing_effort),
         }
     }
 }
@@ -458,6 +491,7 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
             quantization_config,
             strict_mode_config,
             metadata,
+            rescoring_strategy,
         } = config;
 
         let OptimizersConfig {
@@ -482,6 +516,8 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
             memory,
             payload_m,
             inline_storage,
+            indexing_algorithm,
+            indexing_effort,
         } = hnsw_config;
 
         let CollectionParams {
@@ -566,13 +602,15 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
                 }),
                 hnsw_config: Some(api::grpc::qdrant::HnswConfigDiff {
                     m: Some(m as u64),
-                    ef_construct: Some(ef_construct as u64),
+                    ef_construct: ef_construct.map(|v| v as u64),
                     full_scan_threshold: Some(full_scan_threshold as u64),
                     max_indexing_threads: Some(max_indexing_threads as u64),
                     on_disk,
                     memory: convert_memory_to_proto(memory),
                     payload_m: payload_m.map(|v| v as u64),
                     inline_storage,
+                    indexing_algorithm: convert_indexing_algorithm_to_proto(indexing_algorithm),
+                    indexing_effort: convert_indexing_effort_to_proto(indexing_effort),
                 }),
                 optimizer_config: Some(api::grpc::qdrant::OptimizersConfigDiff {
                     deleted_threshold: Some(deleted_threshold),
@@ -605,6 +643,8 @@ impl From<CollectionInfo> for api::grpc::qdrant::CollectionInfo {
                 metadata: metadata
                     .map(api::conversions::json::payload_to_proto)
                     .unwrap_or_default(),
+                // Already left out if `auto`
+                rescoring_strategy: rescoring_strategy.map(rescoring_strategy_to_proto),
             }),
             payload_schema: payload_schema
                 .into_iter()
@@ -822,6 +862,8 @@ pub fn convert_datatype_from_proto(datatype: Option<i32>) -> Result<Option<Datat
                 api::grpc::qdrant::Datatype::Uint8 => Ok(Some(Datatype::Uint8)),
                 api::grpc::qdrant::Datatype::Float32 => Ok(Some(Datatype::Float32)),
                 api::grpc::qdrant::Datatype::Float16 => Ok(Some(Datatype::Float16)),
+                api::grpc::qdrant::Datatype::Turbo1 => Ok(Some(Datatype::Turbo1)),
+                api::grpc::qdrant::Datatype::Turbo2 => Ok(Some(Datatype::Turbo2)),
                 api::grpc::qdrant::Datatype::Turbo4 => Ok(Some(Datatype::Turbo4)),
                 api::grpc::qdrant::Datatype::Turbo8 => Ok(Some(Datatype::Turbo8)),
                 api::grpc::qdrant::Datatype::Turbo16 => Ok(Some(Datatype::Turbo16)),
@@ -1513,6 +1555,8 @@ impl From<Datatype> for api::grpc::qdrant::Datatype {
             Datatype::Float32 => api::grpc::qdrant::Datatype::Float32,
             Datatype::Uint8 => api::grpc::qdrant::Datatype::Uint8,
             Datatype::Float16 => api::grpc::qdrant::Datatype::Float16,
+            Datatype::Turbo1 => api::grpc::qdrant::Datatype::Turbo1,
+            Datatype::Turbo2 => api::grpc::qdrant::Datatype::Turbo2,
             Datatype::Turbo4 => api::grpc::qdrant::Datatype::Turbo4,
             Datatype::Turbo8 => api::grpc::qdrant::Datatype::Turbo8,
             Datatype::Turbo16 => api::grpc::qdrant::Datatype::Turbo16,
@@ -1957,6 +2001,7 @@ impl TryFrom<api::grpc::qdrant::CollectionConfig> for CollectionConfig {
             quantization_config,
             strict_mode_config,
             metadata,
+            rescoring_strategy,
         } = config;
         Ok(Self {
             params: match params {
@@ -2061,6 +2106,11 @@ impl TryFrom<api::grpc::qdrant::CollectionConfig> for CollectionConfig {
             } else {
                 Some(api::conversions::json::proto_to_payloads(metadata)?)
             },
+            // Not set if `auto`, or by a server that predates the setting
+            rescoring_strategy: rescoring_strategy
+                .map(rescoring_strategy_from_proto)
+                .transpose()?
+                .and_then(RescoringStrategy::shown_in_info),
         })
     }
 }

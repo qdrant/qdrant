@@ -98,6 +98,14 @@ pub struct EdgeConfig {
 }
 
 impl EdgeConfig {
+    /// Reject config the engine can't build. Call on config for a new shard or a new vector.
+    pub(crate) fn validate(&self) -> OperationResult<()> {
+        for (name, params) in &self.sparse_vectors {
+            params.validate(name)?;
+        }
+        Ok(())
+    }
+
     /// Start building an [`EdgeConfig`] with a fluent API.
     pub fn builder() -> crate::builders::EdgeConfigBuilder {
         crate::builders::EdgeConfigBuilder::new()
@@ -328,6 +336,7 @@ impl EdgeConfig {
             dense_vectors,
             sparse_vectors,
             live_vector_names: None,
+            payload_schema: None,
             // The serverless indexer reads the built segment to meter and upload it, then deletes
             // it. Evicting its cache would only make both reads go to disk.
             cache_after_build: if cfg!(feature = "serverless") {
@@ -335,10 +344,11 @@ impl EdgeConfig {
             } else {
                 CacheAfterBuild::Drop
             },
+            temp_segment_absorb_max_points: 0,
         }
     }
 
-    fn dense_vector_optimizer_config(
+    pub(super) fn dense_vector_optimizer_config(
         &self,
         params: &EdgeVectorParams,
     ) -> DenseVectorOptimizerConfig {

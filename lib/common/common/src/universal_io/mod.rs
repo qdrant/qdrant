@@ -31,13 +31,13 @@ pub use self::mmap::{MmapFile, MmapFs};
 pub use self::oneshot::OneshotFile;
 pub use self::op_stats::{LATENCY_BOUNDS, LATENCY_BUCKETS, OpGuard, OpStats, OpStatsSnapshot};
 pub use self::simple_disk_cache::{
-    DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, DiskCacheRemote,
+    DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, DiskCacheRemote, MirrorMode,
 };
-pub use self::sorted_block_index::SortedBlockIndex;
+pub use self::sorted_block_index::{BLOCK_SIZE_BYTES, SortedBlockIndex};
 pub use self::traits::{
-    CachedReadFs, ChunkSink, Item, OpenExtra, OwnedPipeline, ReadPipeline, UniversalAppend,
-    UniversalAppendFs, UniversalFlush, UniversalRead, UniversalReadAsync, UniversalReadFs,
-    UniversalReadFsAsync, UniversalWrite, UniversalWriteFs, UniversalWriteFsAsync, UserData,
+    CachedReadFs, Item, OpenExtra, OwnedPipeline, ReadPipeline, UniversalAppend, UniversalAppendFs,
+    UniversalFlush, UniversalRead, UniversalReadAsync, UniversalReadFs, UniversalReadFsAsync,
+    UniversalWrite, UniversalWriteFs, UniversalWriteFsAsync, UserData,
 };
 pub use self::types::{
     ByteOffset, FileIndex, Flusher, ListedFile, OpenOptions, Populate, PreloadFuture,

@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use serde_json::Value;
 
@@ -20,6 +21,7 @@ use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -60,6 +62,27 @@ impl PayloadFieldIndexRead for FieldIndex {
             FieldIndex::UuidMapIndex(idx) => idx.filter(condition),
             FieldIndex::NullIndex(idx) => idx.filter(condition),
             FieldIndex::Nested(idx) => idx.filter(condition),
+        }
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        match self {
+            FieldIndex::IntIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::DatetimeIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::IntMapIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::KeywordIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::FloatIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::GeoIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::BoolIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::FullTextIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::UuidIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::UuidMapIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::NullIndex(idx) => idx.filter_into(condition, sink),
+            FieldIndex::Nested(idx) => idx.filter_into(condition, sink),
         }
     }
 
@@ -184,16 +207,16 @@ impl FieldIndexRead for FieldIndex {
 
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         Ok(match self {
-            FieldIndex::IntIndex(index) => index.values_count(point_id),
-            FieldIndex::DatetimeIndex(index) => index.values_count(point_id),
-            FieldIndex::IntMapIndex(index) => index.values_count(point_id),
-            FieldIndex::KeywordIndex(index) => index.values_count(point_id),
-            FieldIndex::FloatIndex(index) => index.values_count(point_id),
-            FieldIndex::GeoIndex(index) => index.values_count(point_id),
+            FieldIndex::IntIndex(index) => index.values_count(point_id)?,
+            FieldIndex::DatetimeIndex(index) => index.values_count(point_id)?,
+            FieldIndex::IntMapIndex(index) => index.values_count(point_id)?,
+            FieldIndex::KeywordIndex(index) => index.values_count(point_id)?,
+            FieldIndex::FloatIndex(index) => index.values_count(point_id)?,
+            FieldIndex::GeoIndex(index) => index.values_count(point_id)?,
             FieldIndex::BoolIndex(index) => index.values_count(point_id)?,
-            FieldIndex::FullTextIndex(index) => index.values_count(point_id),
-            FieldIndex::UuidIndex(index) => index.values_count(point_id),
-            FieldIndex::UuidMapIndex(index) => index.values_count(point_id),
+            FieldIndex::FullTextIndex(index) => index.values_count(point_id)?,
+            FieldIndex::UuidIndex(index) => index.values_count(point_id)?,
+            FieldIndex::UuidMapIndex(index) => index.values_count(point_id)?,
             FieldIndex::NullIndex(index) => index.values_count(point_id)?,
             FieldIndex::Nested(index) => index.values_count(point_id)?,
         })
@@ -201,22 +224,25 @@ impl FieldIndexRead for FieldIndex {
 
     fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         Ok(match self {
-            FieldIndex::IntIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::DatetimeIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::IntMapIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::KeywordIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::FloatIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::GeoIndex(index) => index.values_is_empty(point_id),
+            FieldIndex::IntIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::DatetimeIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::IntMapIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::KeywordIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::FloatIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::GeoIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::BoolIndex(index) => index.values_is_empty(point_id)?,
-            FieldIndex::FullTextIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::UuidIndex(index) => index.values_is_empty(point_id),
-            FieldIndex::UuidMapIndex(index) => index.values_is_empty(point_id),
+            FieldIndex::FullTextIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::UuidIndex(index) => index.values_is_empty(point_id)?,
+            FieldIndex::UuidMapIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::NullIndex(index) => index.values_is_empty(point_id)?,
             FieldIndex::Nested(index) => index.values_is_empty(point_id)?,
         })
     }
 
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        queried_points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q,
     {
@@ -228,13 +254,13 @@ impl FieldIndexRead for FieldIndex {
         Ok(match self {
             FieldIndex::IntIndex(index) => Some(index.value_retriever()),
             FieldIndex::DatetimeIndex(index) => Some(index.value_retriever()),
-            FieldIndex::IntMapIndex(index) => Some(index.value_retriever()),
-            FieldIndex::KeywordIndex(index) => Some(index.value_retriever()),
+            FieldIndex::IntMapIndex(index) => Some(index.value_retriever(queried_points)?),
+            FieldIndex::KeywordIndex(index) => Some(index.value_retriever(queried_points)?),
             FieldIndex::FloatIndex(index) => Some(index.value_retriever()),
             FieldIndex::GeoIndex(index) => Some(index.value_retriever()),
             FieldIndex::BoolIndex(index) => Some(index.value_retriever()?),
             FieldIndex::UuidIndex(index) => Some(index.value_retriever()),
-            FieldIndex::UuidMapIndex(index) => Some(index.value_retriever()),
+            FieldIndex::UuidMapIndex(index) => Some(index.value_retriever(queried_points)?),
             // FullTextIndex: caller falls back to payload — text values
             // are easier to read directly than reconstruct from the
             // inverted index.
@@ -242,7 +268,7 @@ impl FieldIndexRead for FieldIndex {
             // NullIndex: no underlying values to return; another index
             // on the same field is expected to provide them.
             FieldIndex::NullIndex(_) => None,
-            FieldIndex::Nested(index) => index.value_retriever()?,
+            FieldIndex::Nested(index) => index.value_retriever(queried_points)?,
         })
     }
 
@@ -293,7 +319,7 @@ impl FieldIndexRead for FieldIndex {
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Option<Vec<ScoredPointOffset>>> {
         match self {

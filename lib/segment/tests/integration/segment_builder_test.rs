@@ -26,7 +26,7 @@ use segment::index::hnsw_index::hnsw::with_pipnn_min_points;
 use segment::json_path::JsonPath;
 use segment::segment::Segment;
 use segment::segment_constructor::normalize_segment_dir;
-use segment::segment_constructor::segment_builder::SegmentBuilder;
+use segment::segment_constructor::segment_builder::{INDEX_BUILD_SEED, SegmentBuilder};
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment_with_payload_storage;
 use segment::types::{
     Distance, HnswGlobalConfig, Indexes, PayloadContainer, PayloadFieldSchema, PayloadKeyType,
@@ -324,7 +324,7 @@ fn test_build_not_ready_defers_version_file() {
     builder.update(&[&segment1], &stopped).unwrap();
 
     let permit = ResourcePermit::dummy(get_num_indexing_threads(0) as u32);
-    let mut rng = rand::rng();
+    let mut rng = StdRng::seed_from_u64(INDEX_BUILD_SEED);
 
     let built_segment = builder
         .build(
@@ -479,7 +479,7 @@ fn build_segment(
         true,
         permit,
         stopped,
-        &mut rand::rng(),
+        &mut StdRng::seed_from_u64(INDEX_BUILD_SEED),
         progress,
     )
 }
@@ -783,8 +783,6 @@ fn test_segment_builder_rejects_target_with_extra_vector_name() {
 fn build_source_with_extra_vector(
     extra_vector_name: &str,
 ) -> (Segment, SegmentConfig, Vec<TempDir>) {
-    use segment::segment_constructor::build_segment;
-
     let source_dir = Builder::new().prefix("segment_source").tempdir().unwrap();
 
     let template = build_segment_1(source_dir.path());
@@ -804,7 +802,9 @@ fn build_source_with_extra_vector(
     drop(template);
 
     let source_dir2 = Builder::new().prefix("segment_source2").tempdir().unwrap();
-    let (mut source, _) = build_segment(source_dir2.path(), &source_config, None, true).unwrap();
+    let (mut source, _) =
+        segment::segment_constructor::build_segment(source_dir2.path(), &source_config, None, true)
+            .unwrap();
     for i in 0..3u64 {
         let vectors = NamedVectors::from_pairs([
             (DEFAULT_VECTOR_NAME.to_owned(), vec![0.5, 0.5, 0.5, 0.5]),

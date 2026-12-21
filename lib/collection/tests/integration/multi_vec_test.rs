@@ -68,6 +68,7 @@ pub async fn multi_vec_collection_fixture(collection_path: &Path, shard_number: 
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let snapshot_path = collection_path.join("snapshots");

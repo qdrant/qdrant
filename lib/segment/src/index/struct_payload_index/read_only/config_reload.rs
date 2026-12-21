@@ -5,6 +5,7 @@ use common::universal_io::UniversalReadFs;
 
 use super::{ReadOnlyIndexesMap, ReadOnlyStructPayloadIndex};
 use crate::common::operation_error::OperationResult;
+use crate::data_types::load_profile::ProfileChange;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::UniversalReadExt;
 use crate::index::field_index::ReadOnlyFieldIndex;
@@ -21,8 +22,8 @@ use crate::vector_storage::read_only::VectorStorageReadEnum;
 pub struct PayloadIndexReloadDiff<S: UniversalReadExt> {
     /// Full on-disk payload config to install on apply.
     new_config: PayloadConfig,
-    /// Field indexes that are new, or whose config changed — loaded, ready to
-    /// install. Installing overwrites any existing entry for the same field; an
+    /// Field indexes that are new, whose config changed, or that the new profile places
+    /// differently — loaded, ready to install. Installing overwrites any existing entry for the same field; an
     /// empty entry means the field is no longer indexed and is dropped instead.
     added: ReadOnlyIndexesMap<S>,
     /// Fields that disappeared from the config entirely — to drop.
@@ -43,7 +44,8 @@ impl<S: UniversalReadExt> PayloadIndexReloadDiff<S> {
 
 impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
     /// Compute the difference between the loaded field indexes and `new_config`,
-    /// eagerly loading every new or changed field index through `fs`.
+    /// eagerly loading through `fs`, placed by the target of `change`, every field index that is
+    /// new, changed, or placed differently under `change`.
     ///
     /// Uses shared `&self`, so the index keeps serving reads while the (heavy)
     /// loading happens. A field present in both configs but with a different
@@ -53,6 +55,7 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
         &self,
         fs: &impl UniversalReadFs<File = S>,
         new_config: PayloadConfig,
+        change: ProfileChange,
     ) -> OperationResult<PayloadIndexReloadDiff<S>> {
         let mut added: ReadOnlyIndexesMap<S> = Default::default();
         {
@@ -61,16 +64,17 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
             let deleted_points = id_tracker.deleted_point_bitslice();
 
             for (field, indexed) in new_config.indices.iter() {
-                // Unchanged fields keep their already-loaded indexes untouched.
-                if self.config.indices.get(field) == Some(indexed) {
+                if self.config.indices.get(field) == Some(indexed)
+                    && !change.places_payload_index_differently(field)
+                {
                     continue;
                 }
 
+                let populate_override = change
+                    .target
+                    .and_then(|profile| profile.payload_index_placement(field));
                 let mut indexes = Vec::with_capacity(indexed.types.len());
                 for index_type in &indexed.types {
-                    // A config reload follows the new config alone: the
-                    // request-specific load profile of the original open (if
-                    // any) does not outlive it.
                     if let Some(index) = ReadOnlyFieldIndex::open(
                         fs,
                         &self.path,
@@ -79,7 +83,7 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
                         index_type,
                         total_point_count,
                         deleted_points,
-                        None,
+                        populate_override,
                     )? {
                         indexes.push(index);
                     }

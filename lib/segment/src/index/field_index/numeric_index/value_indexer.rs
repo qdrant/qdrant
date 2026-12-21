@@ -171,48 +171,62 @@ impl NumericIndexIntoInnerValue<UuidIntType, UuidPayloadType>
 
 impl NumericIndex<IntPayloadType, IntPayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            self.get_values(point_id)
-                .into_iter()
-                .flatten()
-                .map(|v| Value::Number(Number::from(v)))
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(self
+                    .get_values(point_id)?
+                    .into_iter()
+                    .flatten()
+                    .map(|v| Value::Number(Number::from(v)))
+                    .collect())
+            },
+        )
     }
 }
 
 impl NumericIndex<IntPayloadType, DateTimePayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            self.get_values(point_id)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| serde_json::to_value(DateTimePayloadType::from_timestamp(v)?).ok())
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(self
+                    .get_values(point_id)?
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| {
+                        serde_json::to_value(DateTimePayloadType::from_timestamp(v)?).ok()
+                    })
+                    .collect())
+            },
+        )
     }
 }
 
 impl NumericIndex<FloatPayloadType, FloatPayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            self.get_values(point_id)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| Some(Value::Number(Number::from_f64(v)?)))
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(self
+                    .get_values(point_id)?
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| Some(Value::Number(Number::from_f64(v)?)))
+                    .collect())
+            },
+        )
     }
 }
 
 impl NumericIndex<UuidIntType, UuidPayloadType> {
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            self.get_values(point_id)
-                .into_iter()
-                .flatten()
-                .map(|value| Value::String(UuidPayloadType::from_u128(value).to_string()))
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(self
+                    .get_values(point_id)?
+                    .into_iter()
+                    .flatten()
+                    .map(|value| Value::String(UuidPayloadType::from_u128(value).to_string()))
+                    .collect())
+            },
+        )
     }
 }

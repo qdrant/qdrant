@@ -1,7 +1,10 @@
+mod absorb;
+pub use absorb::TmpSegmentAbsorbLimits;
 mod flush;
 pub mod locked;
 pub use flush::FlushMode;
 mod proxy;
+pub mod quantization;
 pub mod read_points;
 mod snapshot;
 #[cfg(test)]
@@ -41,6 +44,7 @@ use segment::types::{
 };
 use smallvec::SmallVec;
 
+use self::quantization::{QuantizationCache, ShardQuantization};
 use crate::locked_segment::{DropDataOutcome, LockedSegment};
 use crate::payload_index_schema::PayloadIndexSchema;
 use crate::segment_manifest::{NewSegmentToken, SegmentsManifest};
@@ -139,6 +143,12 @@ pub struct SegmentHolder {
     /// funnels through [`add_existing_locked`](Self::add_existing_locked) and
     /// [`remove`](Self::remove), which reconcile it.
     segment_manifest: Option<Arc<SaveOnDisk<SegmentsManifest>>>,
+
+    /// Quantization configs of the segments, kept up to date by
+    /// [`add_existing_locked`](Self::add_existing_locked), [`remove`](Self::remove) and
+    /// [`refresh_quantization`](Self::refresh_quantization), so that a search reads them
+    /// without locking every segment
+    quantization: QuantizationCache,
 }
 
 impl Drop for SegmentHolder {
@@ -271,6 +281,14 @@ impl SegmentHolder {
         self.appendable_segments.len() + self.non_appendable_segments.len()
     }
 
+    /// Highest version among the segments, or 0 without segments.
+    pub fn max_segment_version(&self) -> SeqNumberType {
+        self.iter()
+            .map(|(_, segment)| segment.get().read().version())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.appendable_segments.is_empty() && self.non_appendable_segments.is_empty()
     }
@@ -325,7 +343,12 @@ impl SegmentHolder {
             self.get(segment_id).is_none(),
             "cannot add segment with ID {segment_id}, it already exists",
         );
-        if segment.get().read().is_appendable() {
+        let is_appendable = {
+            let read_segment = segment.get().read();
+            self.quantization.set(segment_id, read_segment.config());
+            read_segment.is_appendable()
+        };
+        if is_appendable {
             self.appendable_segments.insert(segment_id, segment);
         } else {
             self.non_appendable_segments.insert(segment_id, segment);
@@ -335,6 +358,7 @@ impl SegmentHolder {
     pub fn remove(&mut self, remove_ids: &[SegmentId]) -> Vec<LockedSegment> {
         let mut removed_segments = vec![];
         for remove_id in remove_ids {
+            self.quantization.remove(*remove_id);
             let removed_segment = self.appendable_segments.remove(remove_id);
             if let Some(segment) = removed_segment {
                 removed_segments.push(segment);
@@ -392,15 +416,65 @@ impl SegmentHolder {
         // Remove existing segment, check precondition
         let mut removed = self.remove(&[segment_id]);
         if removed.is_empty() {
-            return Err(OperationError::service_error(
-                "cannot replace segment with ID {segment_id}, it does not exists",
-            ));
+            return Err(OperationError::service_error(format!(
+                "cannot replace segment with ID {segment_id}, it does not exist",
+            )));
         }
         debug_assert_eq!(removed.len(), 1);
 
         self.add_existing(segment_id, segment);
 
         Ok(removed.pop().unwrap())
+    }
+
+    /// Quantization configs of the segments.
+    pub fn quantization(&self) -> Arc<ShardQuantization> {
+        #[cfg(debug_assertions)]
+        self.check_quantization_cache();
+        self.quantization.get()
+    }
+
+    /// Debug builds: checks that the quantization cache matches the segments and their configs.
+    /// Fails if some code changed a segment config in place without
+    /// [`refresh_quantization`](Self::refresh_quantization).
+    ///
+    /// A segment that is locked for writing is skipped. For the others, the config and its cache
+    /// entry are compared under the segment's read lock: the cache of a segment changes under
+    /// its write lock, or under the holder's write lock, which the caller excludes by holding
+    /// the holder.
+    #[cfg(debug_assertions)]
+    fn check_quantization_cache(&self) {
+        let mut cached_ids = self.quantization.segment_ids();
+        cached_ids.sort_unstable();
+        let mut segment_ids: Vec<_> = self.iter().map(|(segment_id, _)| segment_id).collect();
+        segment_ids.sort_unstable();
+        assert_eq!(
+            cached_ids, segment_ids,
+            "the quantization cache is not of the segments of the holder",
+        );
+
+        for (segment_id, segment) in self.iter() {
+            let Some(read_segment) = segment.get().try_read() else {
+                continue;
+            };
+            let mut actual = ShardQuantization::default();
+            actual.add(read_segment.config());
+            let cached = self.quantization.segment(segment_id);
+            assert_eq!(
+                cached.as_ref(),
+                Some(&actual),
+                "quantization cache of segment {segment_id} is stale: a segment config changed in \
+                 place needs `SegmentHolder::refresh_quantization`",
+            );
+        }
+    }
+
+    /// Updates the quantization configs of a segment after its config changed in place, as
+    /// when a vector is created or deleted.
+    pub fn refresh_quantization(&self, segment_id: SegmentId, segment_config: &SegmentConfig) {
+        if self.get(segment_id).is_some() {
+            self.quantization.set(segment_id, segment_config);
+        }
     }
 
     pub fn get(&self, id: SegmentId) -> Option<&LockedSegment> {
@@ -1122,9 +1196,74 @@ impl SegmentHolder {
         &self,
         op_num: SeqNumberType,
         ids: &[PointIdType],
+        point_operation: F,
+        point_cow_operation: G,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> OperationResult<AHashSet<PointIdType>>
+    where
+        F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
+        G: FnMut(
+            PointIdType,
+            &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
+            &mut NamedVectors<'op>,
+            &mut Payload,
+        ),
+    {
+        self.apply_points_with_conditional_move_impl(
+            op_num,
+            ids,
+            point_operation,
+            point_cow_operation,
+            max_segment_size_bytes,
+            true,
+        )
+    }
+
+    /// Same as [`Self::apply_points_with_conditional_move`], for operations that
+    /// replace the whole point (upsert).
+    ///
+    /// A moved point's existing vectors and payload are not read from the source
+    /// segment: `point_cow_operation` receives empty buffers and must fill in the
+    /// complete new point. This avoids reading data that would be discarded anyway,
+    /// which on cold (evicted) storages means random disk reads per moved point.
+    pub fn apply_points_with_conditional_replace<'op, F, G>(
+        &self,
+        op_num: SeqNumberType,
+        ids: &[PointIdType],
+        point_operation: F,
+        point_cow_operation: G,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> OperationResult<AHashSet<PointIdType>>
+    where
+        F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
+        G: FnMut(
+            PointIdType,
+            &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
+            &mut NamedVectors<'op>,
+            &mut Payload,
+        ),
+    {
+        self.apply_points_with_conditional_move_impl(
+            op_num,
+            ids,
+            point_operation,
+            point_cow_operation,
+            max_segment_size_bytes,
+            false,
+        )
+    }
+
+    /// `read_source_point`: whether the CoW move reads the point's existing
+    /// vectors and payload from the source segment and hands them to
+    /// `point_cow_operation`. If `false`, the callback gets empty buffers.
+    fn apply_points_with_conditional_move_impl<'op, F, G>(
+        &self,
+        op_num: SeqNumberType,
+        ids: &[PointIdType],
         mut point_operation: F,
         mut point_cow_operation: G,
         max_segment_size_bytes: Option<NonZeroUsize>,
+        read_source_point: bool,
     ) -> OperationResult<AHashSet<PointIdType>>
     where
         F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
@@ -1177,28 +1316,41 @@ impl SegmentHolder {
                         // operation does not touch travel verbatim, avoiding
                         // the lossy dequantize→requantize round-trip of
                         // TurboQuant-as-datatype storages.
-                        let mut record = write_segment
-                            .retrieve_raw(
-                                &[point_id],
-                                &WithVector::Bool(true),
+                        let (mut raw_vectors, mut payload) = if read_source_point {
+                            let mut record = write_segment
+                                .retrieve_raw(
+                                    &[point_id],
+                                    &WithVector::Bool(true),
 
-                                &stopped,
-                                DeferredBehavior::WithDeferred,
-                            )?
-                            .remove(&point_id)
-                            .ok_or(OperationError::PointIdError {
-                                missed_point_id: point_id,
-                            })?;
+                                    &stopped,
+                                    DeferredBehavior::WithDeferred,
+                                )?
+                                .remove(&point_id)
+                                .ok_or(OperationError::PointIdError {
+                                    missed_point_id: point_id,
+                                })?;
 
-                        let mut raw_vectors = record.vectors.take().unwrap_or_default();
-                        // The `SetPayload` callback below merges into the parsed
-                        // payload, so a stored blob is decoded here.
-                        let mut payload = record
-                            .payload
-                            .as_ref()
-                            .map(RawPayload::decode)
-                            .transpose()?
-                            .unwrap_or_default();
+                            let raw_vectors = record.vectors.take().unwrap_or_default();
+                            // The `SetPayload` callback below merges into the parsed
+                            // payload, so a stored blob is decoded here.
+                            let payload = record
+                                .payload
+                                .as_ref()
+                                .map(RawPayload::decode)
+                                .transpose()?
+                                .unwrap_or_default();
+                            (raw_vectors, payload)
+                        } else {
+                            // The whole point is replaced: nothing of the source
+                            // survives, so only check that the point exists here
+                            // (including a deferred head, like the read branch).
+                            if !write_segment.has_point(point_id, DeferredBehavior::WithDeferred) {
+                                return Err(OperationError::PointIdError {
+                                    missed_point_id: point_id,
+                                });
+                            }
+                            (SmallVec::new(), Payload::default())
+                        };
                         let mut updated_vectors = NamedVectors::default();
 
                         point_cow_operation(
@@ -1391,13 +1543,16 @@ impl SegmentHolder {
     /// - The segment is empty.
     /// - We are not removing the last appendable segment.
     ///
+    /// A removed segment leaves the segment manifest now, and its files are deleted after the next
+    /// flush, see [`Self::register_segment_drop`].
+    ///
     /// Returns `true` if the segment was removed, `false` otherwise.
-    pub fn remove_segment_if_not_needed(&mut self, segment_id: SegmentId) -> OperationResult<bool> {
+    pub fn remove_segment_if_not_needed(&mut self, segment_id: SegmentId) -> bool {
         let tmp_segment = {
             let mut segments = self.remove(&[segment_id]);
             if segments.is_empty() {
                 // Seems like segment is already removed, ignore
-                return Ok(false);
+                return false;
             }
             assert_eq!(segments.len(), 1, "expected exactly one segment");
             segments.pop().unwrap()
@@ -1413,11 +1568,25 @@ impl SegmentHolder {
                 tmp_segment.get().read().available_point_count(),
             );
             self.add_existing_locked(segment_id, tmp_segment);
-            Ok(false)
+            false
         } else {
             log::trace!("Dropping temporary segment with no changes");
-            tmp_segment.drop_data()?;
-            Ok(true)
+
+            // This runs while updates are blocked. Deleting the files waits for readers that
+            // still use the segment, so do it after the next flush, outside the holder lock.
+            let ack_pin = tmp_segment.get().read().persistent_version();
+            self.register_segment_drop(0, ack_pin, tmp_segment);
+
+            // A temp segment is listed in the segment manifest. Remove it there before its files
+            // are deleted, so a reader that reloads never finds a listed segment without files.
+            if let Err(err) = self.sync_segment_manifest(None) {
+                log::warn!(
+                    "Failed to update segment manifest after removing temporary segment \
+                     {segment_id}: {err}",
+                );
+            }
+
+            true
         }
     }
 

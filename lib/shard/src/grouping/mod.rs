@@ -81,7 +81,7 @@ fn shape_candidates_query(
 }
 
 fn increase_limit_for_group(shard_prefetch: &mut ShardPrefetch, group_size: usize) {
-    shard_prefetch.limit *= group_size;
+    shard_prefetch.limit = shard_prefetch.limit.saturating_mul(group_size);
     shard_prefetch.prefetches.iter_mut().for_each(|prefetch| {
         increase_limit_for_group(prefetch, group_size);
     });
@@ -134,4 +134,27 @@ fn values_to_any_variants(values: &[Value]) -> Vec<AnyVariants> {
     }
 
     any_variants
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_increase_limit_for_group_saturates() {
+        let prefetch = |limit, prefetches| ShardPrefetch {
+            prefetches,
+            query: None,
+            limit,
+            params: None,
+            filter: None,
+            score_threshold: None,
+        };
+        let mut root = prefetch(usize::MAX / 2, vec![prefetch(10, vec![])]);
+
+        increase_limit_for_group(&mut root, 3);
+
+        assert_eq!(root.limit, usize::MAX);
+        assert_eq!(root.prefetches[0].limit, 30);
+    }
 }

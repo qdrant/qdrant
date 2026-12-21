@@ -1,3 +1,4 @@
+use common::types::PointOffsetType;
 use common::universal_io::UniversalRead;
 
 use crate::common::operation_error::OperationResult;
@@ -12,14 +13,17 @@ use crate::vector_storage::dense::read_only::{
 use crate::vector_storage::graph_vectors::GraphVectors;
 use crate::vector_storage::multi_dense::read_only::ReadOnlyChunkedMultiDenseVectorStorage;
 use crate::vector_storage::quantized::quantized_storage::QuantizedStorage;
+use crate::vector_storage::raw_scorer::{
+    raw_copy_internal_scorer, raw_turbo_internal_scorer, raw_turbo_multi_internal_scorer,
+};
 use crate::vector_storage::sparse::read_only::ReadOnlySparseVectorStorage;
 use crate::vector_storage::turbo::multi_turbo::read_only::ReadOnlyChunkedMultiTurboVectorStorage;
 use crate::vector_storage::turbo::read_only::{
     ReadOnlyChunkedTurboVectorStorage, ReadOnlyImmutableTurboVectorStorage,
 };
 use crate::vector_storage::{
-    RawScorer, RawScorerBuilder, raw_multi_scorer_impl, raw_scorer_impl, raw_sparse_scorer_impl,
-    raw_turbo_multi_scorer_impl, raw_turbo_scorer_impl,
+    DenseChunkReads, RawScorer, RawScorerBuilder, raw_multi_scorer_impl, raw_scorer_impl,
+    raw_sparse_scorer_impl, raw_turbo_multi_scorer_impl, raw_turbo_scorer_impl,
 };
 
 mod lifecycle;
@@ -80,6 +84,28 @@ impl<S: UniversalRead> VectorStorageReadEnum<S> {
 }
 
 impl<S: UniversalRead> RawScorerBuilder for VectorStorageReadEnum<S> {
+    fn dense_chunk_reads(&self) -> DenseChunkReads {
+        match self {
+            VectorStorageReadEnum::Dense(s) => s.chunk_reads(),
+            VectorStorageReadEnum::DenseByte(s) => s.chunk_reads(),
+            VectorStorageReadEnum::DenseHalf(s) => s.chunk_reads(),
+            VectorStorageReadEnum::DenseGraphInline(s) => s.chunk_reads(),
+            VectorStorageReadEnum::DenseGraphInlineByte(s) => s.chunk_reads(),
+            VectorStorageReadEnum::DenseGraphInlineHalf(s) => s.chunk_reads(),
+            VectorStorageReadEnum::DenseChunked(_)
+            | VectorStorageReadEnum::DenseChunkedByte(_)
+            | VectorStorageReadEnum::DenseChunkedHalf(_)
+            | VectorStorageReadEnum::MultiDenseChunked(_)
+            | VectorStorageReadEnum::MultiDenseChunkedByte(_)
+            | VectorStorageReadEnum::MultiDenseChunkedHalf(_)
+            | VectorStorageReadEnum::DenseTurbo(_)
+            | VectorStorageReadEnum::DenseTurboGraphInline(_)
+            | VectorStorageReadEnum::DenseTurboChunked(_)
+            | VectorStorageReadEnum::MultiDenseTurbo(_)
+            | VectorStorageReadEnum::Sparse(_) => DenseChunkReads::OneAtATime,
+        }
+    }
+
     fn build_raw_scorer<'a>(
         &'a self,
         query: QueryVector,
@@ -112,11 +138,44 @@ impl<S: UniversalRead> RawScorerBuilder for VectorStorageReadEnum<S> {
             VectorStorageReadEnum::Sparse(s) => raw_sparse_scorer_impl(query, s.as_ref()),
         }
     }
+
+    fn build_raw_internal_scorer<'a>(
+        &'a self,
+        point_id: PointOffsetType,
+    ) -> OperationResult<Box<dyn RawScorer + 'a>> {
+        match self {
+            VectorStorageReadEnum::DenseTurbo(s) => raw_turbo_internal_scorer(point_id, s.as_ref()),
+            VectorStorageReadEnum::DenseTurboGraphInline(s) => {
+                raw_turbo_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::DenseTurboChunked(s) => {
+                raw_turbo_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::MultiDenseTurbo(s) => {
+                raw_turbo_multi_internal_scorer(point_id, s.as_ref())
+            }
+            VectorStorageReadEnum::Dense(_)
+            | VectorStorageReadEnum::DenseByte(_)
+            | VectorStorageReadEnum::DenseHalf(_)
+            | VectorStorageReadEnum::DenseGraphInline(_)
+            | VectorStorageReadEnum::DenseGraphInlineByte(_)
+            | VectorStorageReadEnum::DenseGraphInlineHalf(_)
+            | VectorStorageReadEnum::DenseChunked(_)
+            | VectorStorageReadEnum::DenseChunkedByte(_)
+            | VectorStorageReadEnum::DenseChunkedHalf(_)
+            | VectorStorageReadEnum::MultiDenseChunked(_)
+            | VectorStorageReadEnum::MultiDenseChunkedByte(_)
+            | VectorStorageReadEnum::MultiDenseChunkedHalf(_)
+            | VectorStorageReadEnum::Sparse(_) => raw_copy_internal_scorer(point_id, self),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
 
     use common::ambient;
     use common::generic_consts::Random;
@@ -149,7 +208,14 @@ mod tests {
         self, open_appendable_memmap_multi_vector_storage_impl,
     };
     use crate::vector_storage::query::RecoQuery;
-    use crate::vector_storage::{RawScorerBuilder, VectorStorage, VectorStorageRead};
+    use crate::vector_storage::turbo::multi_turbo::open_appendable_turbo_multi_vector_storage;
+    use crate::vector_storage::turbo::{
+        TurboVectorStorageImpl, open_appendable_turbo_vector_storage,
+    };
+    use crate::vector_storage::{
+        DenseTQVectorStorage, MultiTQVectorStorageRead, RawScorerBuilder, VectorStorage,
+        VectorStorageRead, raw_turbo_multi_scorer_impl, raw_turbo_scorer_impl,
+    };
 
     const DIM: usize = 16;
 
@@ -650,15 +716,6 @@ mod tests {
 
     #[test]
     fn read_only_turbo_dense_round_trip() {
-        use std::borrow::Cow;
-        use std::sync::atomic::AtomicBool;
-
-        use crate::data_types::vectors::QueryVector;
-        use crate::vector_storage::turbo::{
-            TurboVectorStorageImpl, open_appendable_turbo_vector_storage,
-        };
-        use crate::vector_storage::{DenseTQVectorStorage, VectorStorage, raw_turbo_scorer_impl};
-
         /// Bulk-load `encoded` into a freshly-opened writable target and flush it,
         /// so the read-only reopen below must round-trip through disk.
         fn build_target(
@@ -819,10 +876,6 @@ mod tests {
 
     #[test]
     fn read_only_turbo_multi_round_trip() {
-        use crate::data_types::vectors::QueryVector;
-        use crate::vector_storage::turbo::multi_turbo::open_appendable_turbo_multi_vector_storage;
-        use crate::vector_storage::{MultiTQVectorStorageRead, raw_turbo_multi_scorer_impl};
-
         const COUNT: PointOffsetType = 128;
         let multivector_config = MultiVectorConfig::default();
         let dir = Builder::new().prefix("ro_turbo_multi").tempdir().unwrap();

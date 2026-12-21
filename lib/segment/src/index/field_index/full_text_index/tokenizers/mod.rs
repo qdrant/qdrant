@@ -72,9 +72,10 @@ impl PrefixTokenizer {
                 return;
             };
 
-            for n in min_ngram..=max_ngram {
-                let ngram = word_cow.as_ref().char_indices().map(|(i, _)| i).nth(n);
-                match ngram {
+            // Byte offsets where the ngrams of `min_ngram`, `min_ngram + 1`, ... chars end
+            let mut ngram_ends = word_cow.char_indices().map(|(i, _)| i).skip(min_ngram);
+            for _ in min_ngram..=max_ngram {
+                match ngram_ends.next() {
                     Some(end) => callback(truncate_cow_ref(&word_cow, end)),
                     None => {
                         callback(word_cow);
@@ -324,10 +325,11 @@ mod tests {
 
     use itertools::Itertools;
 
+    use super::tokens_processor::MAX_TOKEN_CHARS;
     use super::*;
     use crate::data_types::index::{
         Language, Snowball, SnowballLanguage, SnowballParams, StemmingAlgorithm,
-        StopwordsInterface, TextIndexType,
+        StopwordsInterface, TextIndexType, TokenizerType,
     };
 
     fn make_stemmer(language: SnowballLanguage) -> Stemmer {
@@ -390,6 +392,35 @@ mod tests {
         assert_eq!(tokens.get(4), Some(&Cow::Borrowed("м")));
         assert_eq!(tokens.get(5), Some(&Cow::Borrowed("ми")));
         assert_eq!(tokens.get(6), Some(&Cow::Borrowed("мир")));
+    }
+
+    #[test]
+    fn test_prefix_tokenizer_short_words() {
+        // Words shorter than `min_token_len` are dropped, words of `min_token_len` to
+        // `max_token_len` chars end with the whole word, longer words are cut at `max_token_len`.
+        // Uppercase words get lowercased into owned strings, `мир` and `ми` take 2 bytes per char.
+        let text = "a an The four Hello planets мир ми";
+        let mut tokens_processor =
+            TokensProcessor::new(true, false, Default::default(), None, Some(3), Some(5));
+
+        let mut tokens = Vec::new();
+        PrefixTokenizer::tokenize(text, &tokens_processor, |t| tokens.push(t.into_owned()));
+        assert_eq!(
+            tokens,
+            [
+                "the", // exactly `min_token_len`
+                "fou", "four", // shorter than `max_token_len`
+                "hel", "hell", "hello", // exactly `max_token_len`
+                "pla", "plan", "plane", // longer than `max_token_len`
+                "мир",   // exactly `min_token_len`, multi-byte
+            ],
+        );
+
+        // `min_token_len` above every word length: no tokens at all
+        tokens_processor.min_token_len = Some(8);
+        tokens.clear();
+        PrefixTokenizer::tokenize(text, &tokens_processor, |t| tokens.push(t.into_owned()));
+        assert!(tokens.is_empty(), "unexpected tokens: {tokens:?}");
     }
 
     #[test]
@@ -526,7 +557,6 @@ mod tests {
 
     #[test]
     fn test_tokenizer_with_language_stopwords() {
-        use crate::data_types::index::Language;
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
         let params = TextIndexParams {
@@ -566,7 +596,6 @@ mod tests {
 
     #[test]
     fn test_tokenizer_can_handle_apostrophes_parametrized() {
-        use crate::data_types::index::TokenizerType;
         let text = "you'll be in town";
         let tokenizer_types = [
             TokenizerType::Word,
@@ -611,8 +640,6 @@ mod tests {
     fn test_tokenizer_with_mixed_stopwords() {
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
-
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -698,7 +725,6 @@ mod tests {
     fn test_tokenizer_with_english_stopwords_string() {
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -738,7 +764,6 @@ mod tests {
     fn test_tokenizer_with_languages_english_spanish_custom_aaa() {
         let text = "The quick brown fox jumps over the lazy dog I'd y de";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -950,10 +975,47 @@ mod tests {
         assert_eq!(out, vec!["int", "inte", "pro", "proc", "liv", "live"]);
     }
 
+    /// Greek words that qdrant-rust-stemmers before 1.3.0 stemmed wrong, without panicking.
+    /// Expected stems match the upstream Snowball Greek stemmer.
+    #[test]
+    fn test_stemming_snowball_greek() {
+        let cases = [
+            // `or` tails in steps 4, 5b and 5c used to run after the first alternative matched
+            ("πιάνε", "πιαν"),   // was "πιαανν"
+            ("αλαικα", "αλαικ"), // was "αλαιικκ"
+            // Used to stem to the empty string
+            ("ίσα", "ισ"),
+            // step5a used to replace a stale slice
+            ("αγαμεισεσ", "αγαμ"), // was "αγαμεαγαμ"
+        ];
+
+        let stemmer = make_stemmer(SnowballLanguage::Greek);
+        for (word, expected) in cases {
+            assert_eq!(
+                stemmer.stem(Cow::Borrowed(word)),
+                expected,
+                "stem of {word:?}"
+            );
+        }
+
+        // The same stems come out of the tokenizer, which lowercases before stemming
+        let tokens_processor = TokensProcessor::new(
+            true,
+            false,
+            Default::default(),
+            Some(make_stemmer(SnowballLanguage::Greek)),
+            None,
+            None,
+        );
+        let input = cases.iter().map(|(word, _)| word.to_uppercase()).join(" ");
+        let mut out = Vec::new();
+        WordTokenizer::tokenize(&input, &tokens_processor, |t| out.push(t.into_owned()));
+        let expected = cases.iter().map(|(_, stem)| *stem).collect_vec();
+        assert_eq!(out, expected);
+    }
+
     #[test]
     fn test_prefix_tokenizer_max_token_chars() {
-        use tokens_processor::MAX_TOKEN_CHARS;
-
         // Counted in characters, not bytes: `β` takes two
         let cut = "β".repeat(MAX_TOKEN_CHARS);
         let text = format!("{cut}βββ");

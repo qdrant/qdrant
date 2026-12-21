@@ -57,7 +57,9 @@ fn open_mmap_vector_storage(
                 vector_config.distance,
                 memory,
             ),
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => open_turbo_vector_storage(
                 vector_storage_path,
@@ -154,4 +156,14 @@ pub(crate) fn create_sparse_vector_storage(
             Ok(VectorStorageEnum::SparseMmap(mmap_storage))
         }
     }
+}
+
+/// Open (create) the vector storage an indexing service builds a remote graph from.
+/// See `RemoteVectorLayout::create_storage`.
+#[cfg(feature = "remote-indexing")]
+pub fn open_vector_storage_for_remote_build(
+    vector_config: &VectorDataConfig,
+    dir: &Path,
+) -> OperationResult<VectorStorageEnum> {
+    open_vector_storage(vector_config, &dir.join("vectors"), &dir.join("index"))
 }

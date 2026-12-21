@@ -44,21 +44,30 @@ impl<Fs: UniversalReadFsAsync> UniversalReadFsAsync for CachedFs<Fs> {
         }
 
         // The path was never scheduled for prefetch. If a snapshot was taken it
-        // still carries the file's size, so thread it into the open as a known
-        // length — this lets the backend skip a remote `len`/HEAD round-trip
+        // still carries the file's size and etag, so thread them into the open as a known
+        // length and etag — this lets the backend skip a remote `len`/HEAD round-trip
         // (e.g. `DiskCacheFs` opens straight into `State::Ready`). Without a
         // snapshot this is a plain cache-bypass open.
         let extra = match self.file_info(&path) {
-            Some(info) => extra.with_known_len(info.size),
+            Some(info) => extra
+                .with_known_len(info.size)
+                .with_known_etag(info.etag.clone()),
             None => extra,
         };
         self.fs.open_async(path, options, extra).await
     }
 
-    async fn list_files_async(&self, prefix_path: &Path) -> UioResult<Vec<ListedFile>> {
+    async fn list_files_async(&self, dir: &Path) -> UioResult<Vec<ListedFile>> {
         match &self.files_info {
-            Some(_) => Ok(self.cached_list_files(prefix_path)),
-            None => self.fs.list_files_async(prefix_path).await,
+            Some(_) => Ok(self.cached_list_files(dir)),
+            None => self.fs.list_files_async(dir).await,
+        }
+    }
+
+    async fn prefix_list_files_async(&self, prefix_path: &Path) -> UioResult<Vec<ListedFile>> {
+        match &self.files_info {
+            Some(_) => Ok(self.cached_prefix_list_files(prefix_path)),
+            None => self.fs.prefix_list_files_async(prefix_path).await,
         }
     }
 

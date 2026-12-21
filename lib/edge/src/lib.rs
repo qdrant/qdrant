@@ -34,8 +34,9 @@ pub use delete_only::DeleteOnlyEdgeShard;
 pub use edge_shard::EdgeShard;
 #[cfg(feature = "serverless")]
 pub use read_only::{
-    ListedSegment, LiveReloadOutcome, LocalSegmentEnumerator, ManifestSegmentEnumerator,
-    ReadOnlyEdgeShard, ReadOnlyEdgeShardPools, ReadOnlyOpenOptions, SegmentEnumerator,
+    ListedSegment, LiveReloadOptions, LiveReloadOutcome, LocalSegmentEnumerator,
+    ManifestSegmentEnumerator, ReadOnlyEdgeShard, ReadOnlyEdgeShardPools, ReadOnlyOpenOptions,
+    SegmentEnumerator,
 };
 pub use read_view::{EdgeShardRead, Group, ReadSegmentHandle, SearchMatrixResponse, ShardInfo};
 pub use reexports::*;
@@ -48,7 +49,8 @@ pub use shard::files::WAL_PATH;
 pub use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 #[cfg(feature = "serverless")]
 pub use update_only::{
-    PointAction, PointApplyKind, PointApplyRecord, PointCopy, PointPreview, PointUpdates,
-    SegmentConfigInfo, UpdateBatchOutcome, UpdateBatchPlan, UpdateBatchPreview, UpdateBytes,
-    UpdateMetering, UpdateOnlyEdgeShard,
+    CheckedApplyError, PayloadIndexOutcome, PointAction, PointApplyKind, PointApplyRecord,
+    PointCopy, PointPreview, PointUpdates, PointUsage, SegmentConfigInfo, UnlistedFiles,
+    UnpublishFor, UnpublishOutcome, UpdateBatchOutcome, UpdateBatchPlan, UpdateBatchPreview,
+    UpdateBytes, UpdateMetering, UpdateOnlyEdgeShard,
 };

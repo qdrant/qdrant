@@ -1,5 +1,6 @@
 pub mod collections_api;
 pub mod collections_internal_api;
+pub mod indexing_task_api;
 pub mod points_api;
 pub mod points_internal_api;
 pub mod qdrant_internal_api;
@@ -34,6 +35,7 @@ fn validate_and_log(request: &impl Validate) {
 
 #[cfg(test)]
 mod tests {
+    use tonic::Code;
     use validator::Validate;
 
     use super::*;
@@ -52,8 +54,6 @@ mod tests {
 
     #[test]
     fn test_validation() {
-        use tonic::Code;
-
         let bad_config = OtherThing {
             things: vec![SomeThing { idx: 0 }],
         };

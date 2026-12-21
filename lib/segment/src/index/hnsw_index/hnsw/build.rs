@@ -27,7 +27,10 @@ use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 mod block;
+mod block_budget;
 mod block_filter;
+mod block_seeder;
+mod build_pool;
 mod context;
 #[cfg(feature = "gpu")]
 mod gpu_builder;
@@ -37,13 +40,29 @@ mod hnsw_builder;
 mod local_builder;
 mod payload_blocks;
 mod pipnn_builder;
+#[cfg(feature = "remote-indexing")]
+mod remote_builder;
+#[cfg(feature = "remote-indexing")]
+pub(crate) mod remote_executor;
+// Without the feature, the remote steps do nothing, so that `build` needs no `cfg`
+#[cfg(feature = "remote-indexing")]
+mod remote_steps;
+#[cfg(not(feature = "remote-indexing"))]
+#[path = "build/no_remote_steps.rs"]
+mod remote_steps;
 
 use self::block_filter::BlockSkip;
+use self::build_pool::{BuildPool, CpuLending};
 use self::context::{GraphBuildContext, GraphParams, MainGraphProgress};
 use self::graph_builder::{GraphBuildOptions, GraphBuilder, GraphBuilderMethod};
-use self::payload_blocks::{BlockLoader, FieldBlocks, field_payload_blocks, payload_block_fields};
+use self::payload_blocks::{
+    BlockLoader, FieldBlocks, field_over_budget_without_main_graph, field_payload_blocks,
+    payload_block_fields,
+};
 #[cfg(feature = "testing")]
 pub use self::pipnn_builder::with_pipnn_min_points;
+#[cfg(all(feature = "gpu", feature = "testing"))]
+pub use self::pipnn_builder::{gpu_pipnn_builds, with_gpu_pipnn_share_bytes};
 
 impl HNSWIndex {
     pub fn build<R: Rng + ?Sized>(
@@ -92,6 +111,33 @@ impl HNSWIndex {
         let mut config = derive_config(&hnsw_config, &*vector_storage_ref, total_vector_count);
 
         let payload_m = payload_hnsw_m(&config);
+        let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
+        let effort = hnsw_config.indexing_effort();
+
+        // No main graph was asked for, but the payload blocks of a field are too many to build
+        // without one: build it, with the `m` of the payload links.
+        //
+        // Decided before anything else: the method to build with, the remote task and the old
+        // graph to reuse all follow the `m` of the graph that is built. It is saved with the
+        // graph, so the next build compares against it.
+        if config.m == 0
+            && let Some(field) = field_over_budget_without_main_graph(
+                &payload_block_fields,
+                &payload_index_ref,
+                &config,
+                total_vector_count,
+                effort,
+                stopped,
+            )?
+        {
+            let HnswM { m, m0 } = payload_m;
+            log::info!(
+                "building a main HNSW graph with m = {m} at {path:?}, though m = 0 is set: the payload blocks of field {field} hold more points than their budget"
+            );
+            config.m = m;
+            config.m0 = m0;
+        }
+
         let num_entries = std::cmp::max(
             1,
             total_vector_count
@@ -102,6 +148,7 @@ impl HNSWIndex {
         let mut ctx = GraphBuildContext {
             id_tracker: &id_tracker_ref,
             vector_storage: &vector_storage_ref,
+            vector_deleted: vector_storage_ref.deleted_vector_bitslice(),
             quantized_vectors: quantized_vectors_ref.as_ref(),
             progress: None,
             main_params: GraphParams {
@@ -121,12 +168,25 @@ impl HNSWIndex {
             debug!("skip building main HNSW graph");
         }
 
+        // Of one field. The same for a local and a remote build, which link the same blocks.
+        let block_budget =
+            block_budget::block_budget(total_vector_count, ctx.has_main_graph(), effort);
+
         // Progress subtasks, created before any work so that every phase is listed from the start
         ctx.progress = ctx.has_main_graph().then(|| MainGraphProgress {
             migrate: progress.subtask("migrate"),
             main_graph: progress.subtask("main_graph"),
         });
-        let payload_block_fields = payload_block_fields(&payload_index_ref, payload_m);
+
+        // Remote indexing, if configured and the vector data is large enough (§4.2)
+        let remote = remote_steps::build_args(
+            path,
+            &vector_storage,
+            &vector_storage_ref,
+            &quantized_vectors,
+            quantized_vectors_ref.as_ref(),
+            &progress,
+        );
         let progress_payload_blocks = (!payload_block_fields.is_empty()).then(|| {
             let progress_additional_links = progress.subtask("additional_links");
             let fields = payload_block_fields
@@ -158,10 +218,16 @@ impl HNSWIndex {
 
         debug!(
             "building HNSW for {total_vector_count} vectors with {} CPUs",
-            permit.num_cpus,
+            permit.full_cpus(),
         );
 
-        let pool = build_thread_pool(permit.num_cpus as usize)?;
+        // The segment holds its GPU for all of its vector indices, whichever method builds
+        // this one
+        let lending = match gpu_device {
+            Some(_) => CpuLending::Never,
+            None => CpuLending::Allowed,
+        };
+        let pool = BuildPool::for_permit(permit, stopped, lending);
 
         // `R` may be unsized, while `&mut R` is not
         let mut rng = rng;
@@ -172,12 +238,39 @@ impl HNSWIndex {
             GraphBuildOptions {
                 old_index: old_index.as_ref(),
                 gpu_device,
-                has_payload_blocks: progress_payload_blocks.is_some(),
+                payload_indexes: progress_payload_blocks
+                    .as_ref()
+                    .map_or(0, |(_, fields)| fields.len()),
+                remote,
+                main_graph: pipnn_builder::main_graph_algorithm(
+                    hnsw_config.indexing_algorithm(),
+                    effort,
+                ),
             },
+        )?;
+
+        // A remote builder submits first: the indexer builds the main graph while the payload
+        // blocks are prepared here and streamed to it
+        remote_steps::start(
+            &mut builder,
+            progress_payload_blocks
+                .iter()
+                .flat_map(|(_, fields)| fields.iter().map(|(_, field, schema)| (field, schema))),
+            &payload_index_ref,
+            &vector_storage_ref,
+            &config,
+            block_budget,
+            stopped,
         )?;
 
         // Links nothing when `m == 0`
         builder.build_main()?;
+
+        // Linked by the remote indexer already
+        let progress_payload_blocks =
+            progress_payload_blocks.filter(|_| !remote_steps::blocks_linked(&mut builder));
+        // A remote build that fell back prepared the blocks already
+        let fallback_blocks = remote_steps::fallback_blocks(&mut builder);
 
         check_process_stopped(stopped)?;
 
@@ -195,6 +288,19 @@ impl HNSWIndex {
 
                 debug!("building additional index for field {field}");
 
+                let skip = BlockSkip::for_field(index_pos, payload_index_ref.is_tenant(&field));
+
+                if let Some(plan) = &fallback_blocks {
+                    remote_steps::build_fallback_field_blocks(
+                        &mut builder,
+                        plan,
+                        &field,
+                        &field_progress,
+                        skip,
+                    )?;
+                    continue;
+                }
+
                 let blocks = field_payload_blocks(
                     &field,
                     &payload_schema,
@@ -204,16 +310,11 @@ impl HNSWIndex {
                     stopped,
                 )?;
 
-                // Tenant blocks are always built
-                let skip = if index_pos > 0 && !payload_index_ref.is_tenant(&field) {
-                    BlockSkip::IfConnected
-                } else {
-                    BlockSkip::Never
-                };
-
                 builder.build_field_blocks(FieldBlocks {
+                    field: &field,
                     progress: field_progress,
                     skip,
+                    budget: block_budget,
                     blocks,
                     loader: BlockLoader {
                         payload_index: &payload_index_ref,

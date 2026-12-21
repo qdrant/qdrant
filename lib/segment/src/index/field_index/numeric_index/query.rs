@@ -203,8 +203,7 @@ where
         .map(|range| {
             let mut cardinality = range_cardinality(index, range)?;
             cardinality
-                .primary_clauses
-                .push(PrimaryCondition::Condition(Box::new(condition.clone())));
+                .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
             Ok(cardinality)
         })
         .transpose()
@@ -434,7 +433,7 @@ impl NumericIndexValue for UuidIntType {
 pub(super) fn stream_range<'a, T, I>(
     index: &'a I,
     range: &RangeInterface,
-) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + 'a>
+) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + 'a>
 where
     T: Encodable + Numericable + StoredValue + Send + Sync + Default,
     I: NumericIndexRead<T>,

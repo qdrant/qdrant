@@ -5,19 +5,31 @@
 mod test_congruence;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::ambient;
 use common::bitvec::BitVec;
 use common::types::PointOffsetType;
+use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 use tempfile::Builder;
 
-use crate::data_types::index::{TextIndexParams, TextIndexType, TokenizerType};
+use crate::data_types::index::{TextIndexParams, TextIndexType, TextScoringParams, TokenizerType};
+use crate::data_types::query_context::TextFieldStats;
+use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::index::field_index::full_text_index::FullTextIndex;
-use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead;
-use crate::index::field_index::{
-    FieldIndex, FieldIndexBuilderTrait as _, PayloadFieldIndexRead, ValueIndexer,
+use crate::index::field_index::full_text_index::full_text_index_read::{
+    FullTextIndexRead, PayloadMatchQueryType, fill_text_statistics,
 };
-use crate::types::Memory;
+use crate::index::field_index::full_text_index::inverted_index::immutable_inverted_index::ImmutableInvertedIndex;
+use crate::index::field_index::full_text_index::read_only::ReadOnlyFullTextIndex;
+use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
+use crate::index::field_index::{
+    FieldIndex, FieldIndexBuilderTrait as _, PayloadFieldIndexRead, PrimaryClause,
+    PrimaryCondition, ValueIndexer,
+};
+use crate::json_path::JsonPath;
+use crate::types::{FieldCondition, Match, MatchPhrase, MatchTextAny, Memory};
 
 fn movie_titles() -> Vec<String> {
     vec![
@@ -429,9 +441,6 @@ fn test_ascii_folding_in_full_text_index_word() {
 /// which uses `String::contains`, making "good" match "goodness".
 #[test]
 fn test_special_check_condition_match_text_any() {
-    use crate::json_path::JsonPath;
-    use crate::types::{FieldCondition, Match, MatchTextAny};
-
     let _scope = ambient::test_guard();
 
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
@@ -557,8 +566,6 @@ fn two_document_mmap_index(path: PathBuf, scoring: bool) -> FullTextIndex {
 /// carries them.
 #[test]
 fn mmap_builder_records_doc_len() {
-    use crate::index::field_index::full_text_index::inverted_index::immutable_inverted_index::ImmutableInvertedIndex;
-
     let temp_dir = Builder::new().prefix("mmap_doc_len").tempdir().unwrap();
     let index = two_document_mmap_index(temp_dir.path().to_path_buf(), true);
     let FullTextIndex::OnDisk(on_disk) = &index else {
@@ -579,9 +586,6 @@ fn mmap_builder_records_doc_len() {
 /// Without scoring, both open.
 #[test]
 fn new_mmap_without_lengths_is_absent_under_scoring() {
-    use crate::data_types::index::TextScoringParams;
-    use crate::types::Memory;
-
     let config = |scoring: bool| TextIndexParams {
         tokenizer: TokenizerType::Whitespace,
         lowercase: Some(true),
@@ -654,9 +658,6 @@ fn read_surface_reports_absence_without_scoring() {
 /// lengths.
 #[test]
 fn text_statistics_gather_sums_lengths_and_frequencies() {
-    use crate::data_types::query_context::TextFieldStats;
-    use crate::index::field_index::full_text_index::full_text_index_read::fill_text_statistics;
-
     let scoring_dir = Builder::new().prefix("stats_scoring").tempdir().unwrap();
     let index = two_document_mmap_index(scoring_dir.path().to_path_buf(), true);
     let _scope = ambient::test_guard();
@@ -691,9 +692,6 @@ fn text_statistics_gather_sums_lengths_and_frequencies() {
 /// count, for the document count, the frequencies and the total alike.
 #[test]
 fn text_statistics_gather_over_a_corpus() {
-    use crate::data_types::query_context::TextFieldStats;
-    use crate::index::field_index::full_text_index::full_text_index_read::fill_text_statistics;
-
     let seeded = || TextFieldStats {
         df: ["the", "alpha", "absent"]
             .map(|term| (term.to_string(), 0))
@@ -736,8 +734,6 @@ fn text_statistics_gather_over_a_corpus() {
 /// exactly where their subwords are contiguous, and a joined identifier only matches alone.
 #[test]
 fn test_code_tokenizer_phrases() {
-    use super::full_text_index_read::PayloadMatchQueryType;
-
     let _scope = ambient::test_guard();
 
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
@@ -831,4 +827,141 @@ fn test_code_tokenizer_phrases() {
             }
         }
     }
+}
+
+/// A text or phrase condition with a token the index has never seen matches nothing. Its
+/// estimation must still carry the condition as a primary clause, so the planner reads the
+/// (empty) index result instead of scanning every point.
+#[test]
+fn test_unseen_token_estimation_is_primary() {
+    let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
+    let config = TextIndexParams {
+        memory: None,
+        r#type: TextIndexType::Text,
+        tokenizer: TokenizerType::Word,
+        min_token_len: None,
+        max_token_len: None,
+        lowercase: Some(true),
+        phrase_matching: Some(true),
+        stopwords: None,
+        on_disk: None,
+        stemmer: None,
+        ascii_folding: None,
+        enable_hnsw: None,
+        scoring: None,
+        nested: None,
+    };
+
+    let mut index = FullTextIndex::new_gridstore(temp_dir.path().to_path_buf(), config, true)
+        .unwrap()
+        .unwrap();
+
+    let _scope = ambient::test_guard();
+
+    for (i, text) in movie_titles().iter().enumerate() {
+        index
+            .add_many(i as PointOffsetType, vec![text.clone()])
+            .unwrap();
+    }
+
+    let conditions = [
+        Match::new_text("qzxvbnm"),
+        Match::new_text("man qzxvbnm"),
+        Match::Phrase(MatchPhrase {
+            phrase: "qzxvbnm man".into(),
+        }),
+    ];
+
+    for r#match in conditions {
+        let condition = FieldCondition::new_match("title".try_into().unwrap(), r#match);
+
+        let estimation = index.estimate_cardinality(&condition).unwrap().unwrap();
+        assert_eq!(estimation.max, 0, "{condition:?}");
+        assert_eq!(
+            estimation.primary_clauses,
+            vec![PrimaryClause {
+                condition: PrimaryCondition::Condition(Box::new(condition.clone())),
+                exp: 0,
+            }],
+            "{condition:?}",
+        );
+
+        let matched = index.filter(&condition).unwrap().unwrap().count();
+        assert_eq!(matched, 0, "{condition:?}");
+    }
+}
+
+/// An object store opens a file without checking that it exists. An index
+/// without the length sidecar must still open over one when nothing
+/// preopened it, as on a config reload.
+#[test]
+fn test_cold_open_without_doc_len_sidecar() {
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("cold_no_doc_len").tempdir().unwrap();
+    drop(two_document_mmap_index(
+        temp_dir.path().to_path_buf(),
+        false,
+    ));
+
+    let cold = ColdFs::new(temp_dir.path());
+    let config = TextIndexParams {
+        tokenizer: TokenizerType::Whitespace,
+        lowercase: Some(true),
+        phrase_matching: Some(false),
+        ..TextIndexParams::default()
+    };
+    let index = ReadOnlyFullTextIndex::<ColdFile>::open_immutable(
+        &cold.fs,
+        temp_dir.path().to_path_buf(),
+        config,
+        Memory::Cold,
+        &BitVec::new(),
+    )
+    .unwrap()
+    .expect("the index is on disk");
+    assert_eq!(index.document_count(), 2);
+}
+
+/// A token-count read that fails under the on-disk index must surface as an
+/// error, not as a point without values.
+#[test]
+fn test_on_disk_index_reports_unreadable_values() {
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("mmap_unreadable").tempdir().unwrap();
+    drop(two_document_mmap_index(temp_dir.path().to_path_buf(), true));
+
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let config = TextIndexParams {
+        tokenizer: TokenizerType::Whitespace,
+        lowercase: Some(true),
+        phrase_matching: Some(false),
+        ..TextIndexParams::default()
+    };
+    let index = ReadOnlyFullTextIndex::<BlobFile<FlakyLocalSource>>::open_immutable(
+        &fs,
+        temp_dir.path().to_path_buf(),
+        config,
+        Memory::Cold,
+        &BitVec::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let ReadOnlyFullTextIndex::OnDisk(_) = &index else {
+        panic!("a cold immutable text index must be served from storage");
+    };
+
+    assert_eq!(index.values_count(0).unwrap(), 3);
+    assert!(!index.values_is_empty(0).unwrap());
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(index.values_count(0), "values_count");
+    assert_injected(index.values_is_empty(0), "values_is_empty");
+
+    // The failure was transient.
+    fail_reads.store(false, Ordering::Relaxed);
+    assert_eq!(index.values_count(0).unwrap(), 3);
 }

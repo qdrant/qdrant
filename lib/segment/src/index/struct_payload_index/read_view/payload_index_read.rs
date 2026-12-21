@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
+use common::condition_checker::{ConditionChecker as _, Rest, Select};
 use common::either_variant::EitherVariant;
 use common::generic_consts::AccessPattern;
 use common::iterator_ext::IteratorExt;
@@ -10,10 +11,9 @@ use common::types::{DeferredBehavior, PointOffsetType, ScoreType, ScoredPointOff
 
 use super::StructPayloadIndexReadView;
 use super::materialization::MaterializationHint;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::id_tracker::IdTrackerRead;
-use crate::index::PayloadIndexRead;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::index::field_index::{
@@ -21,10 +21,13 @@ use crate::index::field_index::{
 };
 use crate::index::query_estimator::estimate_filter;
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
+use crate::index::struct_payload_index::IdsConditionChecker;
+use crate::index::{ConditionCheckerEnum, FilterCandidates, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -57,7 +60,11 @@ where
             // A full scan: every point is checked against the filter
             return Ok(self.available_point_count());
         }
-        self.count_primary_candidates(estimation)
+        Ok(self.count_primary_candidates(estimation))
+    }
+
+    fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo> {
+        self.estimate_filter_io(filter, estimation)
     }
 
     fn estimate_nested_cardinality(
@@ -125,7 +132,7 @@ where
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
         let Some(indexes) = self.field_indexes.get(field) else {
@@ -158,6 +165,7 @@ where
         &'q self,
         parsed_formula: &'q ParsedFormula,
         prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         let ParsedFormula {
             payload_vars,
@@ -166,7 +174,7 @@ where
             formula,
         } = parsed_formula;
 
-        let payload_retrievers = self.retrievers_map(payload_vars.clone())?;
+        let payload_retrievers = self.retrievers_map(payload_vars.clone(), queried_points)?;
 
         let payload_provider = PayloadProvider::new(self.payload.clone());
         let total = self.available_point_count();
@@ -179,8 +187,20 @@ where
                 None,
             )?
             .into_iter()
-            .map(|(checker, _estimation)| checker)
-            .collect();
+            .map(|(checker, _estimation)| {
+                // A checker reading a cold index would make a storage round trip
+                // per point: check all `queried_points` now, in a batch, and keep
+                // only the matches.
+                if !checker.reads_cold_index() {
+                    return Ok(checker);
+                }
+                let mut matches = queried_points.iter().copied().collect::<Vec<_>>();
+                let count = checker.check_batched(&mut matches, Select::Matches, Rest::Discard)?;
+                matches.truncate(count);
+                let matches = IdsConditionChecker(matches.into_iter().collect());
+                Ok(ConditionCheckerEnum::Ids(matches))
+            })
+            .collect::<OperationResult<_>>()?;
 
         Ok(FormulaScorer::new(
             formula.clone(),
@@ -229,31 +249,12 @@ where
             let primary_clause_iterators: OperationResult<Option<Vec<_>>> = query_cardinality
                 .primary_clauses
                 .iter()
-                .map(|clause| self.query_field(clause))
+                .map(|clause| self.query_field(&clause.condition, first))
                 .collect();
 
             if let Some(primary_iterators) = primary_clause_iterators? {
-                // Whether the primary clauses yield exactly the points matching the filter, so
-                // that no candidate needs checking against it.
-                //
-                // Primary clauses only come from positive conditions, so they never cover a
-                // `must_not` condition, even one equal to a primary clause. E.g. a proxy segment
-                // reads `HasId` of its deleted points as `must: HasId(ids), must_not: HasId(ids)`.
-                //
-                // With `min_count > 1`, the primary clauses of `min_should` are the smallest
-                // condition of each combination: candidates, not the matching points. E.g.
-                // `min_should: [A, B, A], min_count: 2` makes both A and B primary, but means A.
-                let primary_clauses_match_filter = filter
-                    .must_not
-                    .as_ref()
-                    .is_none_or(|conditions| conditions.is_empty())
-                    && filter
-                        .min_should
-                        .as_ref()
-                        .is_none_or(|min_should| min_should.min_count <= 1)
-                    && filter
-                        .iter_conditions()
-                        .all(|condition| query_cardinality.is_primary(condition));
+                let primary_clauses_match_filter =
+                    self.primary_clauses_match_filter(filter, query_cardinality)?;
 
                 // Primary clause iterators come from field indexes and don't go through
                 // the mapping, so deferred filtering must be applied to them explicitly.
@@ -273,11 +274,10 @@ where
                     EitherVariant::B(iter.take(first_n))
                 } else {
                     // Some conditions are primary clauses, some are not
-                    // Every candidate of the primary clauses is checked once. The primary
-                    // conditions themselves are not read up front again.
+                    // Every candidate of the primary clauses is checked once.
                     let materialization = MaterializationHint {
                         expected_checks: ExpectedChecks::Batched {
-                            count: self.count_primary_candidates(query_cardinality)?,
+                            count: self.count_primary_candidates(query_cardinality),
                         },
                         primary: Some(query_cardinality),
                     };
@@ -317,6 +317,49 @@ where
 
             Ok(EitherVariant::D(iter.take(first_n)))
         }
+    }
+
+    fn filter_candidates(
+        &self,
+        filter: &Filter,
+        query_cardinality: &CardinalityEstimation,
+        max_points: usize,
+        is_stopped: &AtomicBool,
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<Option<FilterCandidates>> {
+        if query_cardinality.primary_clauses.is_empty() {
+            return Ok(None);
+        }
+        let primary_iterators: Option<Vec<_>> = query_cardinality
+            .primary_clauses
+            .iter()
+            // Read lazily: the listing stops after `max_points + 1` candidates
+            .map(|clause| self.query_field(&clause.condition, Some(max_points.saturating_add(1))))
+            .collect::<OperationResult<_>>()?;
+        let Some(primary_iterators) = primary_iterators else {
+            return Ok(None);
+        };
+        let mut visited_list = self.visited_pool.get(self.id_tracker.total_point_count());
+        // Primary clause iterators come from field indexes and don't go through the mapping
+        let points: Vec<PointOffsetType> = self
+            .id_tracker
+            .point_mappings()
+            .filter_deferred_and_deleted(primary_iterators.into_iter().flatten(), deferred_behavior)
+            .stop_if(is_stopped)
+            .filter(|&id| !visited_list.check_and_update_visited(id))
+            .take(max_points.saturating_add(1))
+            .collect();
+        check_process_stopped(is_stopped)?;
+        if points.len() > max_points {
+            return Ok(None);
+        }
+        let primary_clauses_match_filter =
+            self.primary_clauses_match_filter(filter, query_cardinality)?;
+        Ok(Some(if primary_clauses_match_filter {
+            FilterCandidates::Matches(points)
+        } else {
+            FilterCandidates::Superset(points)
+        }))
     }
 
     fn indexed_points(&self, field: PayloadKeyTypeRef) -> OperationResult<usize> {

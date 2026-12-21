@@ -9,7 +9,7 @@ use segment::types::{
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{CollectionConfigInternal, CollectionParams, RescoringStrategy, WalConfig};
 use crate::operations::types::{OptimizersStatus, ReshardingInfo, ShardStatus, ShardTransferInfo};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
@@ -195,6 +195,9 @@ pub struct CollectionConfigTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[anonymize(value = None)]
     pub metadata: Option<Payload>,
+    /// Stored rescoring strategy, `auto` included
+    #[anonymize(false)]
+    pub rescoring_strategy: RescoringStrategy,
 }
 
 impl From<CollectionConfigInternal> for CollectionConfigTelemetry {
@@ -209,16 +212,18 @@ impl From<CollectionConfigInternal> for CollectionConfigTelemetry {
             uuid,
             metadata,
             created_at: _,
+            rescoring_strategy,
         } = config;
         CollectionConfigTelemetry {
             params,
-            hnsw_config,
+            hnsw_config: hnsw_config.with_resolved_ef_construct(),
             optimizer_config,
             wal_config,
             quantization_config,
             strict_mode_config: strict_mode_config.map(StrictModeConfigOutput::from),
             uuid,
             metadata,
+            rescoring_strategy,
         }
     }
 }
@@ -316,6 +321,7 @@ mod tests {
 mod internal_conversions {
     use api::grpc::conversions::{convert_shard_key_from_grpc_opt, convert_shard_key_to_grpc};
     use api::grpc::qdrant as grpc;
+    use shard::generations::ShardHistory;
     use tonic::Status;
 
     use super::*;
@@ -660,6 +666,7 @@ mod internal_conversions {
                 async_scorer: _,  // not included in grpc
                 indexed_only_excluded_vectors,
                 update_queue: _, // not included in grpc
+                history,
             } = value;
 
             grpc::LocalShardTelemetry {
@@ -680,6 +687,7 @@ mod internal_conversions {
                     .flatten()
                     .map(|(k, v)| (k, v as u64))
                     .collect(),
+                history: history.map(grpc::ShardHistory::from),
             }
         }
     }
@@ -796,6 +804,7 @@ mod internal_conversions {
                 num_vectors,
                 num_vectors_by_name,
                 indexed_only_excluded_vectors,
+                history,
             } = value;
 
             Ok(LocalShardTelemetry {
@@ -830,6 +839,15 @@ mod internal_conversions {
                     },
                 ),
                 update_queue: None, // Not included in grpc
+                // Optional: a history a peer reports but this version doesn't accept is left out,
+                // instead of failing the shard's whole telemetry
+                history: history.and_then(|history| {
+                    ShardHistory::try_from(history)
+                        .inspect_err(|err| {
+                            log::debug!("Ignoring shard history reported by a peer: {err}");
+                        })
+                        .ok()
+                }),
             })
         }
     }

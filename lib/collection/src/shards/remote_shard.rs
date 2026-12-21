@@ -12,11 +12,12 @@ use api::grpc::qdrant::shard_snapshots_client::ShardSnapshotsClient;
 use api::grpc::qdrant::{
     CollectionOperationResponse, CoreSearchBatchPointsInternal, CountPoints, CountPointsInternal,
     CountResponse, FacetCountsInternal, GetCollectionInfoRequest, GetCollectionInfoRequestInternal,
-    GetPoints, GetPointsInternal, GetShardOptimizationsRequest, GetShardRecoveryPointRequest,
-    HealthCheckRequest, InitiateShardTransferRequest, QueryBatchPointsInternal,
-    QueryBatchResponseInternal, QueryShardPoints, RecoverShardSnapshotRequest,
-    RecoverSnapshotResponse, ScrollPoints, ScrollPointsInternal, SearchBatchResponse,
-    ShardSnapshotLocation, UpdateShardCutoffPointRequest, WaitForShardStateRequest,
+    GetPoints, GetPointsInternal, GetShardOptimizationsRequest, GetShardOrphanPointsRequest,
+    GetShardRecoveryPointRequest, GetShardRecoveryPointResponse, HealthCheckRequest,
+    InitiateShardTransferRequest, QueryBatchPointsInternal, QueryBatchResponseInternal,
+    QueryShardPoints, RecoverShardSnapshotRequest, RecoverSnapshotResponse, ScrollPoints,
+    ScrollPointsInternal, SearchBatchResponse, ShardSnapshotLocation,
+    UpdateShardCutoffPointRequest, WaitForShardStateRequest,
 };
 use api::grpc::transport_channel_pool::{MAX_GRPC_CHANNEL_TIMEOUT, PoolInterceptor};
 use api::grpc::update_operation::Update;
@@ -65,6 +66,7 @@ use crate::operations::vector_ops::VectorOperations;
 use crate::operations::{
     CollectionUpdateOperations, FieldIndexOperations, OperationWithClockTag, VectorNameOperations,
 };
+use crate::orphan_points::OrphanPoints;
 use crate::shards::CollectionId;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::conversions::{
@@ -76,11 +78,23 @@ use crate::shards::conversions::{
 };
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::shard::{PeerId, ShardId};
+use crate::shards::shard_holder::cleanup_marker::TransferCleanup;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::shards::telemetry::RemoteShardTelemetry;
 
 /// Timeout for transferring and recovering a shard snapshot on a remote peer.
 const SHARD_SNAPSHOT_TRANSFER_RECOVER_TIMEOUT: Duration = MAX_GRPC_CHANNEL_TIMEOUT;
+
+/// Recovery point of a remote shard, see [`RemoteShard::shard_recovery_point_with_tagged_records`]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRecoveryPoint {
+    pub recovery_point: RecoveryPoint,
+
+    /// How many records a WAL delta scan can read backwards from the end of the remote shard's WAL
+    ///
+    /// `None` if the remote peer doesn't report it, on an older version.
+    pub tagged_records: Option<u64>,
+}
 
 /// RemoteShard
 ///
@@ -236,6 +250,7 @@ impl RemoteShard {
     pub async fn initiate_transfer(
         &self,
         from_peer_id: PeerId,
+        cleanup: TransferCleanup,
     ) -> CollectionResult<CollectionOperationResponse> {
         let res = self
             .with_collections_client(|mut client| async move {
@@ -244,6 +259,7 @@ impl RemoteShard {
                         collection_name: self.collection_id.clone(),
                         shard_id: self.id,
                         from_peer_id: Some(from_peer_id),
+                        cleanup_required: Some(cleanup.as_flag()),
                     })
                     .await
             })
@@ -1014,6 +1030,12 @@ impl RemoteShard {
                             self.id
                         );
                     }
+                    shard::operations::staging::StagingOperations::UntaggedUpdate(_) => {
+                        log::debug!(
+                            "StagingOperation::UntaggedUpdate: skipping remote shard {}",
+                            self.id
+                        );
+                    }
                 }
                 timer.set_success(true);
                 return Ok(UpdateResult {
@@ -1114,6 +1136,23 @@ impl RemoteShard {
         collection_name: &str,
         shard_id: ShardId,
     ) -> CollectionResult<RecoveryPoint> {
+        let RemoteRecoveryPoint {
+            recovery_point,
+            tagged_records: _,
+        } = self
+            .shard_recovery_point_with_tagged_records(collection_name, shard_id)
+            .await?;
+
+        Ok(recovery_point)
+    }
+
+    /// Request the recovery point on the remote shard, with how many records its WAL delta scan can
+    /// read
+    pub async fn shard_recovery_point_with_tagged_records(
+        &self,
+        collection_name: &str,
+        shard_id: ShardId,
+    ) -> CollectionResult<RemoteRecoveryPoint> {
         let res = self
             .with_collections_client(|mut client| async move {
                 client
@@ -1126,13 +1165,55 @@ impl RemoteShard {
             .await?
             .into_inner();
 
-        let Some(recovery_point) = res.recovery_point else {
+        let GetShardRecoveryPointResponse {
+            recovery_point,
+            time: _,
+            tagged_records,
+        } = res;
+
+        let Some(recovery_point) = recovery_point else {
             return Err(CollectionError::service_error(
                 "Recovery point data is missing in recovery point response",
             ));
         };
 
-        Ok(recovery_point.try_into()?)
+        let recovery_point = RecoveryPoint::try_from(recovery_point)?;
+
+        Ok(RemoteRecoveryPoint {
+            recovery_point,
+            tagged_records,
+        })
+    }
+
+    /// Request the points changed by orphan operations on the remote shard
+    ///
+    /// See [`crate::orphan_points::find_orphan_points`] for `source_clocks`.
+    pub async fn shard_orphan_points(
+        &self,
+        collection_name: &str,
+        shard_id: ShardId,
+        source_clocks: &RecoveryPoint,
+    ) -> CollectionResult<OrphanPoints> {
+        let res = self
+            .with_collections_client(|mut client| async move {
+                client
+                    .get_shard_orphan_points(GetShardOrphanPointsRequest {
+                        collection_name: collection_name.into(),
+                        shard_id,
+                        source_clocks: Some(source_clocks.into()),
+                    })
+                    .await
+            })
+            .await?
+            .into_inner();
+
+        let Some(orphan_points) = res.orphan_points else {
+            return Err(CollectionError::service_error(
+                "Orphan points data is missing in orphan points response",
+            ));
+        };
+
+        Ok(orphan_points.try_into()?)
     }
 
     /// Update the shard cutoff point on the remote shard

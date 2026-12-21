@@ -8,6 +8,19 @@ use crate::universal_io::{UioResult, UniversalIoError};
 /// mistaken for the "real" (remote) copy.
 const LOCAL_FILE_SUFFIX: &str = ".partial";
 
+/// What happens to a local mirror once its [`DiskCache`](super::DiskCache) is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorMode {
+    /// Every open gets its own mirror, removed on drop.
+    PerOpen,
+    /// Every open still gets its own mirror, but on drop it stays on disk and a
+    /// `.meta` next to the mirrors of that remote file names it. A later open
+    /// takes the meta and reuses the mirror's blocks if the remote's etag and
+    /// length still match. Nothing bounds the disk use: the caller deletes
+    /// mirrors it no longer wants.
+    Persistent,
+}
+
 /// Configuration for [`DiskCache`](super::DiskCache).
 ///
 /// Remote files under `remote_dir` are mirrored under `local_dir`, preserving the
@@ -16,6 +29,7 @@ const LOCAL_FILE_SUFFIX: &str = ".partial";
 pub struct DiskCacheConfig {
     remote_dir: PathBuf,
     local_dir: PathBuf,
+    mirror_mode: MirrorMode,
 }
 
 impl DiskCacheConfig {
@@ -28,14 +42,33 @@ impl DiskCacheConfig {
         Ok(Self {
             remote_dir: canonicalize_remote(&remote_dir),
             local_dir,
+            mirror_mode: MirrorMode::PerOpen,
         })
+    }
+
+    pub fn with_mirror_mode(self, mirror_mode: MirrorMode) -> Self {
+        let Self {
+            remote_dir,
+            local_dir,
+            mirror_mode: _,
+        } = self;
+        Self {
+            remote_dir,
+            local_dir,
+            mirror_mode,
+        }
     }
 
     pub fn local_dir(&self) -> &Path {
         &self.local_dir
     }
 
-    /// Maps a remote path to its local mirror (`<local_dir>/<rel>` + `.partial`);
+    pub fn mirror_mode(&self) -> MirrorMode {
+        self.mirror_mode
+    }
+
+    /// Maps a remote path to the base of its local mirrors (`<local_dir>/<rel>` + `.partial`),
+    /// which each open suffixes with a random name;
     /// `NotFound` if `remote_path` isn't under `remote_dir`.
     pub fn local_path_for(&self, remote_path: &Path) -> UioResult<PathBuf> {
         let resolved = canonicalize_remote(remote_path);

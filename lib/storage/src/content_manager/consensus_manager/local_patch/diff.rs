@@ -23,6 +23,7 @@ use crate::content_manager::alias_mapping::AliasMapping;
 use crate::content_manager::consensus_manager::{CollectionsSnapshot, SnapshotData};
 use crate::content_manager::errors::{StorageError, StorageResult};
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
 use crate::types::PeerAddressById;
 
 /// Changes to consensus state, applied to a single peer without going through consensus.
@@ -40,6 +41,7 @@ pub struct ConsensusStateDiff {
     pub peer_metadata: Option<HashMap<PeerId, Option<PeerMetadata>>>,
     pub cluster_metadata: Option<HashMap<String, Option<serde_json::Value>>>,
     pub quota_config: Option<QuotaConfig>,
+    pub shared_indexing: Option<SharedIndexingConfig>,
 }
 
 /// Change to an existing collection. Collections can't be created.
@@ -104,6 +106,7 @@ impl ConsensusStateDiff {
             peer_metadata,
             cluster_metadata,
             quota_config,
+            shared_indexing,
         } = self;
 
         let SnapshotData {
@@ -116,6 +119,7 @@ impl ConsensusStateDiff {
             metadata_by_id: state_metadata,
             cluster_metadata: state_cluster_metadata,
             quota_config: state_quota_config,
+            shared_indexing: state_shared_indexing,
         } = state;
 
         for (name, diff) in collections.into_iter().flatten() {
@@ -241,6 +245,15 @@ impl ConsensusStateDiff {
                 state_quota_config,
                 Some(quota_config),
                 "quota_config".to_string(),
+                report,
+            )?;
+        }
+
+        if let Some(shared_indexing) = shared_indexing {
+            replace(
+                state_shared_indexing,
+                Some(shared_indexing),
+                "shared_indexing".to_string(),
                 report,
             )?;
         }

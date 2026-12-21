@@ -13,6 +13,7 @@ use collection::operations::universal_query::shard_query::{FusionInternal, Sampl
 use ordered_float::OrderedFloat;
 use segment::data_types::order_by::OrderBy;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, MultiDenseVectorInternal, VectorInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, PointIdType, SearchParams};
 use segment::vector_storage::query::{
     ContextPair, ContextQuery, DiscoverQuery, FeedbackItem, RecoQuery,
@@ -58,15 +59,13 @@ pub async fn convert_query_point_groups_from_grpc(
     }
 
     for p in &prefetch {
-        collect_prefetch(p, &mut batch)?;
+        collect_prefetch(p, &mut batch, 0)?;
     }
 
     let BatchAccumGrpc { objects } = batch;
 
     let (inferred, usage) =
-        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params)
-            .await
-            .map_err(|e| Status::internal(format!("Inference error: {e}")))?;
+        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params).await?;
 
     let query = if let Some(q) = query {
         Some(convert_query_with_inferred(q, &inferred)?)
@@ -76,7 +75,7 @@ pub async fn convert_query_point_groups_from_grpc(
 
     let prefetch = prefetch
         .into_iter()
-        .map(|p| convert_prefetch_with_inferred(p, &inferred))
+        .map(|p| convert_prefetch_with_inferred(p, &inferred, 0))
         .collect::<Result<Vec<_>, _>>()?;
 
     let request = CollectionQueryGroupsRequest {
@@ -128,6 +127,7 @@ pub async fn convert_query_points_from_grpc(
         shard_key_selector: _,
         lookup_from,
         timeout: _,
+        with_prefetch_scores,
     } = query;
 
     let mut batch = BatchAccumGrpc::new();
@@ -137,19 +137,17 @@ pub async fn convert_query_points_from_grpc(
     }
 
     for p in &prefetch {
-        collect_prefetch(p, &mut batch)?;
+        collect_prefetch(p, &mut batch, 0)?;
     }
 
     let BatchAccumGrpc { objects } = batch;
 
     let (inferred, usage) =
-        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params)
-            .await
-            .map_err(|e| Status::internal(format!("Inference error: {e}")))?;
+        BatchAccumInferred::from_objects(objects, InferenceType::Search, inference_params).await?;
 
     let prefetch = prefetch
         .into_iter()
-        .map(|p| convert_prefetch_with_inferred(p, &inferred))
+        .map(|p| convert_prefetch_with_inferred(p, &inferred, 0))
         .collect::<Result<Vec<_>, _>>()?;
 
     let query = query
@@ -178,15 +176,24 @@ pub async fn convert_query_points_from_grpc(
                 .transpose()?
                 .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PAYLOAD),
             lookup_from: lookup_from.map(LookupLocation::try_from).transpose()?,
+            with_prefetch_scores: with_prefetch_scores
+                .map(WithPrefetchScores::from)
+                .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH_SCORES),
         },
         usage.unwrap_or_default().into(),
     ))
 }
 
+/// Convert a gRPC prefetch tree. `depth` is the nesting depth of `prefetch`, 0
+/// for the top-level prefetches of a request. See
+/// [`api::grpc::conversions::MAX_PREFETCH_NESTING`].
 fn convert_prefetch_with_inferred(
     prefetch: grpc::PrefetchQuery,
     inferred: &BatchAccumInferred,
+    depth: usize,
 ) -> Result<CollectionPrefetch, Status> {
+    api::grpc::conversions::check_prefetch_nesting(depth)?;
+
     let grpc::PrefetchQuery {
         prefetch,
         query,
@@ -200,7 +207,7 @@ fn convert_prefetch_with_inferred(
 
     let nested_prefetches = prefetch
         .into_iter()
-        .map(|p| convert_prefetch_with_inferred(p, inferred))
+        .map(|p| convert_prefetch_with_inferred(p, inferred, depth + 1))
         .collect::<Result<Vec<_>, _>>()?;
 
     let query = query
@@ -295,6 +302,7 @@ fn convert_query_with_inferred(
         Variant::OrderBy(order_by) => Query::OrderBy(OrderBy::try_from(order_by)?),
         Variant::Fusion(fusion) => Query::Fusion(FusionInternal::try_from(fusion)?),
         Variant::Rrf(rrf) => Query::Fusion(FusionInternal::try_from(rrf)?),
+        Variant::Dbsf(dbsf) => Query::Fusion(FusionInternal::from(dbsf)),
         Variant::Formula(formula) => Query::Formula(FormulaInternal::try_from(formula)?),
         Variant::Sample(sample) => Query::Sample(SampleInternal::try_from(sample)?),
         Variant::Text(grpc::TextQuery { query, scoring }) => {
@@ -389,9 +397,7 @@ fn convert_vector_input_with_inferred(
             VectorInternal::MultiDense(MultiDenseVectorInternal::from(multi_dense)),
         )),
         Variant::Document(doc) => {
-            let doc: rest::Document = doc
-                .try_into()
-                .map_err(|e| Status::internal(format!("Document conversion error: {e}")))?;
+            let doc: rest::Document = doc.try_into()?;
             let data = InferenceData::Document(doc);
             let vector = inferred
                 .get_vector(&data)
@@ -402,9 +408,7 @@ fn convert_vector_input_with_inferred(
             )))
         }
         Variant::Image(img) => {
-            let img: rest::Image = img
-                .try_into()
-                .map_err(|e| Status::internal(format!("Image conversion error: {e}",)))?;
+            let img: rest::Image = img.try_into()?;
             let data = InferenceData::Image(img);
 
             let vector = inferred
@@ -416,9 +420,7 @@ fn convert_vector_input_with_inferred(
             )))
         }
         Variant::Object(obj) => {
-            let obj: rest::InferenceObject = obj
-                .try_into()
-                .map_err(|e| Status::internal(format!("Object conversion error: {e}")))?;
+            let obj: rest::InferenceObject = obj.try_into()?;
             let data = InferenceData::Object(obj);
             let vector = inferred
                 .get_vector(&data)
@@ -618,5 +620,43 @@ mod tests {
                 .message()
                 .contains("positive is missing"),
         );
+    }
+
+    /// Build a gRPC prefetch nested `depth` levels deep.
+    fn nested_prefetch(depth: usize) -> grpc::PrefetchQuery {
+        let mut prefetch = grpc::PrefetchQuery::default();
+        for _ in 0..depth {
+            prefetch = grpc::PrefetchQuery {
+                prefetch: vec![prefetch],
+                ..Default::default()
+            };
+        }
+        prefetch
+    }
+
+    #[test]
+    fn prefetch_at_max_nesting_is_accepted() {
+        let max = api::grpc::conversions::MAX_PREFETCH_NESTING;
+        let prefetch = nested_prefetch(max);
+
+        let mut batch = BatchAccumGrpc::new();
+        assert!(collect_prefetch(&prefetch, &mut batch, 0).is_ok());
+
+        let inferred = BatchAccumInferred::new();
+        assert!(convert_prefetch_with_inferred(prefetch, &inferred, 0).is_ok());
+    }
+
+    #[test]
+    fn prefetch_beyond_max_nesting_is_rejected() {
+        let max = api::grpc::conversions::MAX_PREFETCH_NESTING;
+        let prefetch = nested_prefetch(max + 1);
+
+        let mut batch = BatchAccumGrpc::new();
+        let err = collect_prefetch(&prefetch, &mut batch, 0).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let inferred = BatchAccumInferred::new();
+        let err = convert_prefetch_with_inferred(prefetch, &inferred, 0).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

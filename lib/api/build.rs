@@ -221,6 +221,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("WaitForShardStateRequest.timeout", "range(min = 1)"),
             ("GetShardRecoveryPointRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("UpdateShardCutoffPointRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
+            ("GetShardOrphanPointsRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("GetShardOptimizationsRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("GetShardMemoryReportRequest.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
         ], &[])
@@ -232,11 +233,13 @@ fn configure_validation(builder: Builder) -> Builder {
             ("UpsertPoints.points", ""),
             ("UpsertPoints.update_filter", ""),
             ("DeletePoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
+            // Leading dot: match the top-level message only, not `PointsUpdateOperation.DeletePoints`
+            (".qdrant.DeletePoints.points", ""),
             ("UpdatePointVectors.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("UpdatePointVectors.points", ""),
             ("UpdatePointVectors.update_filter", ""),
             ("DeletePointVectors.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
-            ("DeletePointVectors.vector_names", "length(min = 1, message = \"must specify vector names to delete\")"),
+            ("DeletePointVectors.vectors", "custom(function = \"crate::grpc::validate::validate_vectors_to_delete\")"),
             ("DeletePointVectors.points_selector", ""),
             ("PointVectors.vectors", ""),
             ("GetPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
@@ -247,7 +250,8 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ClearPayloadPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("ClearPayloadPoints.points", ""),
             ("UpdateBatchPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
-            ("UpdateBatchPoints.operations", "length(min = 1)"),
+            ("UpdateBatchPoints.operations", "length(min = 1), nested"),
+            ("PointsUpdateOperation.operation", ""),
             ("CreateFieldIndexCollection.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
             ("CreateFieldIndexCollection.field_name", "length(min = 1)"),
             ("CreateFieldIndexCollection.field_index_params", ""),
@@ -278,6 +282,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("SearchParams.quantization", ""),
             ("SearchParams.acorn", ""),
             ("SearchParams.idf", ""),
+            ("SearchParams.max_sparse_dims", "range(min = 1)"),
             ("IdfParams.corpus", ""),
             ("QuantizationSearchParams.oversampling", "range(min = 1.0)"),
             ("ScrollPoints.collection_name", "length(min = 1, max = 255), custom(function = \"common::validation::validate_collection_name_legacy\")"),
@@ -317,6 +322,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("GeoPolygon.exterior", "custom(function = \"crate::grpc::validate::validate_geo_polygon_exterior\"), nested"),
             ("GeoPolygon.interiors", "custom(function = \"crate::grpc::validate::validate_geo_polygon_interiors\"), nested"),
             ("GeoRadius.center", ""),
+            ("GeoDistance.origin", ""),
             ("Filter.should", ""),
             ("Filter.must", ""),
             ("Filter.must_not", ""),
@@ -341,7 +347,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ContextInputPair.negative", ""),
             ("ContextInput.pairs", ""),
             ("RelevanceFeedbackInput.target", ""),
-            ("RelevanceFeedbackInput.feedback", ""),
+            ("RelevanceFeedbackInput.feedback", "length(min = 1, max = 100), nested"),
             ("RelevanceFeedbackInput.strategy", ""),
             ("FeedbackStrategy.variant", ""),
             ("FeedbackItem.example", ""),
@@ -488,6 +494,8 @@ fn configure_validation(builder: Builder) -> Builder {
             ("ReadBatchRequest.path", "length(min = 1)"),
             ("ReadBatchRequest.ranges", "length(min = 1)"),
         ], &[])
+        // Cross-field validation: `exact` cannot be combined with `max_sparse_dims`
+        .type_attribute("SearchParams", "#[validate(schema(function = \"crate::grpc::validate::validate_search_params\"))]")
 }
 
 fn append_to_file(path: &str, line: &str) {

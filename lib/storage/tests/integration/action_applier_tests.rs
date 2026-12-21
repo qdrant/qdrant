@@ -28,7 +28,7 @@ use common::types::DeferredBehavior;
 use parking_lot::Mutex;
 use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
 use segment::json_path::JsonPath;
-use segment::types::{Distance, ExtendedPointId, PayloadFieldSchema, PayloadSchemaType, ShardKey};
+use segment::types::{Distance, Payload, PayloadFieldSchema, PayloadSchemaType, ShardKey};
 use shard::count::CountRequestInternal;
 use shard::operations::{CreateVectorName, DeleteVectorName, VectorNameOperations};
 use shard::segment_holder::SegmentHolder;
@@ -179,6 +179,166 @@ fn create_collection_action_replay() {
 }
 
 #[test]
+fn unregister_transfer_action_triggers_marker_cleanup() {
+    let (_storage_dir, handle, dispatcher) = new_dispatcher();
+    create_collection(&handle, &dispatcher, "other");
+
+    let pass = new_unchecked_verification_pass();
+    let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+    // Enabled before the collection exists, so this also checks that a collection created by
+    // consensus gets marker cleanup enabled
+    handle.block_on(toc.enable_marker_cleanup());
+    let state = create_collection_action_state(&toc.collection_state("other").unwrap());
+    toc.apply_action(Action::CreateCollection {
+        collection: "test".into(),
+        state: Box::new(state),
+    })
+    .unwrap();
+    let collection = get_test_collection(&handle, toc);
+
+    // A transfer out of the receiver blocks its cleanup
+    let transfer = ShardTransfer {
+        from: toc.this_peer_id,
+        ..ordinary_transfer()
+    };
+    toc.apply_action(Action::RegisterTransfer {
+        collection: "test".into(),
+        transfer: transfer.clone(),
+    })
+    .unwrap();
+    let own = handle.block_on(abort_scale_down_with_copies(&collection));
+    handle
+        .block_on(wait_cleaned(&collection, own, Duration::from_secs(1)))
+        .expect_err("a transfer must block the cleanup");
+
+    // Nothing polls, unregistering the transfer triggers the cleanup
+    toc.apply_action(Action::UnregisterTransfer {
+        collection: "test".into(),
+        key: transfer.key(),
+        outcome: TransferOutcome::Abort,
+    })
+    .unwrap();
+    handle
+        .block_on(wait_cleaned(&collection, own, Duration::from_secs(5)))
+        .expect("the transfer end must trigger the cleanup");
+}
+
+fn get_test_collection(
+    handle: &Handle,
+    toc: &storage::content_manager::toc::TableOfContent,
+) -> Arc<collection::collection::Collection> {
+    let collection_pass = FULL_ACCESS
+        .check_collection_access("test", AccessRequirements::new(), "test")
+        .unwrap();
+    handle
+        .block_on(toc.get_collection(&collection_pass))
+        .unwrap()
+}
+
+/// Put points of both shards into shard 0 and abort a scale-down of shard 1, which marks shard 0
+///
+/// Returns how many of the points belong in shard 0.
+async fn abort_scale_down_with_copies(collection: &collection::collection::Collection) -> usize {
+    let key = ReshardKey {
+        uuid: uuid::Uuid::new_v4(),
+        direction: ReshardingDirection::Down,
+        peer_id: 2,
+        shard_id: 1,
+        shard_key: None,
+    };
+
+    // Points of both shards in shard 0, as a scale-down of shard 1 leaves them
+    let ids: Vec<u64> = (0..20).collect();
+    let own = {
+        let holder = collection.shards_holder();
+        let holder = holder.read().await;
+        let ring = holder.hash_ring_router(0).unwrap();
+        ids.iter()
+            .filter(|&&id| ring.is_in_shard(&segment::types::ExtendedPointId::from(id), 0))
+            .count()
+    };
+    assert!(own < ids.len());
+    let operation = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::PointsList(
+            ids.iter()
+                .map(|&id| PointStructPersisted {
+                    id: id.into(),
+                    vector: VectorStructPersisted::Single(vec![1.0; 10]),
+                    payload: None,
+                })
+                .collect(),
+        ),
+    ));
+    collection
+        .shards_holder()
+        .read()
+        .await
+        .get_shard(0)
+        .unwrap()
+        .update_local(operation.into(), WaitUntil::Visible, None, false)
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    collection
+        .shards_holder()
+        .write()
+        .await
+        .start_resharding_unchecked(key.clone(), None)
+        .await
+        .unwrap();
+    collection
+        .abort_resharding(key, false, Default::default())
+        .await
+        .unwrap();
+    assert!(
+        collection
+            .shards_holder()
+            .read()
+            .await
+            .is_marked_for_cleanup(0)
+    );
+
+    own
+}
+
+/// Wait until shard 0 holds only its `own` points and is not marked anymore
+async fn wait_cleaned(
+    collection: &collection::collection::Collection,
+    own: usize,
+    timeout: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let holder = collection.shards_holder();
+            let holder = holder.read().await;
+            let count = holder
+                .get_shard(0)
+                .unwrap()
+                .count_local(
+                    Arc::new(CountRequestInternal {
+                        filter: None,
+                        exact: true,
+                    }),
+                    None,
+                    DeferredBehavior::WithDeferred,
+                )
+                .measured(AmbientContext::new())
+                .await
+                .unwrap()
+                .unwrap()
+                .count;
+            if count == own && !holder.is_marked_for_cleanup(0) {
+                break;
+            }
+            drop(holder);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
+#[test]
 fn create_collection_action_incomplete_directory_retry() {
     let (storage_dir, handle, dispatcher) = new_dispatcher();
     create_collection(&handle, &dispatcher, "other");
@@ -228,6 +388,33 @@ fn create_collection_action_different_uuid() {
 
     assert!(matches!(error, StorageError::ServiceError { .. }));
     assert_eq!(toc.collection_state("test").unwrap(), initial_state);
+}
+
+#[test]
+fn update_metadata_action_null_without_metadata_replay() {
+    let (_storage_dir, handle, dispatcher) = new_dispatcher();
+    create_collection(&handle, &dispatcher, "test");
+
+    let pass = new_unchecked_verification_pass();
+    let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+    assert_eq!(toc.collection_state("test").unwrap().config.metadata, None);
+
+    let metadata: Payload =
+        serde_json::from_value(serde_json::json!({"region": "eu", "tier": null})).unwrap();
+    let action = Action::UpdateCollectionConfig {
+        collection: "test".into(),
+        diff: Box::new(CollectionConfigDiff::Metadata(metadata)),
+    };
+
+    // The first run must not store the null, which a replay would remove
+    let expected: Payload = serde_json::from_value(serde_json::json!({"region": "eu"})).unwrap();
+
+    for _ in 0..2 {
+        toc.apply_action(action.clone()).unwrap();
+
+        let state = toc.collection_state("test").unwrap();
+        assert_eq!(state.config.metadata, Some(expected.clone()));
+    }
 }
 
 fn create_collection_action_state(template: &collection_state::State) -> collection_state::State {
@@ -664,6 +851,23 @@ fn drop_collection_action_delete_failure_retry() {
         assert!(toc.collection_state("test").is_none());
         assert!(!storage_dir.path().join("collections/test").exists());
     }
+}
+
+#[test]
+fn drop_collection_leftovers_removed_on_restart() {
+    let (storage_dir, handle, dispatcher) = new_dispatcher();
+    stop_collections(&handle, &dispatcher);
+    drop(dispatcher);
+    drop(handle);
+
+    // A crash can interrupt background removal of a collection moved into `.deleted`
+    let leftover = storage_dir.path().join(".deleted/collection/x");
+    fs_err::create_dir_all(&leftover).unwrap();
+    fs_err::write(leftover.join("segment"), "partially removed collection").unwrap();
+
+    let (storage_dir, _handle, _dispatcher, _proposals) = open_dispatcher(storage_dir);
+
+    assert!(!storage_dir.path().join(".deleted").exists());
 }
 
 #[cfg(feature = "staging")]
@@ -1748,7 +1952,7 @@ fn create_resharding_collection(
 }
 
 #[test]
-fn delete_migrated_points_action_replay() {
+fn mark_scale_down_receivers_action_replay() {
     let (_storage_dir, handle, dispatcher) = new_dispatcher();
     create_custom_collection(&handle, &dispatcher, "test");
 
@@ -1784,28 +1988,8 @@ fn delete_migrated_points_action_replay() {
         .block_on(toc.get_collection(&collection_pass))
         .unwrap();
     let holder = collection.shards_holder();
-    let context = AmbientContext::request("test", toc.get_collection_hw_metrics("test".into()));
-    let point_ids: Vec<ExtendedPointId> = (0..64u64).map(Into::into).collect();
-    let points = point_ids
-        .iter()
-        .map(|&id| PointStructPersisted {
-            id,
-            vector: VectorStructPersisted::Single(vec![1.0; 10]),
-            payload: None,
-        })
-        .collect();
-    let operation = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
-        PointInsertOperationsInternal::PointsList(points),
-    ));
-    handle
-        .block_on(
-            collection
-                .update_all_local(operation, WaitUntil::Visible, true)
-                .measured(context.clone()),
-        )
-        .unwrap();
 
-    // Cleanup must force deletion even after a surviving replica has become dead
+    // A surviving replica that became dead still holds the copies, so it's marked too
     toc.apply_action(Action::SetReplicaState {
         collection: "test".into(),
         shard_id: 1,
@@ -1820,25 +2004,16 @@ fn delete_migrated_points_action_replay() {
         shard_id: 2,
         shard_key: Some("tenant".into()),
     };
-    let old_ring = handle.block_on(async {
+    handle.block_on(async {
         let mut holder = holder.write().await;
-        let old_ring = holder.hash_ring_router(1).unwrap().clone();
         holder
             .start_resharding_unchecked(key.clone(), None)
             .await
             .unwrap();
         assert!(!holder.get_shard(3).unwrap().has_local_shard().await);
-        old_ring
     });
-    let expected_ids: Vec<_> = point_ids
-        .iter()
-        .copied()
-        .filter(|id| old_ring.is_in_shard(id, 1))
-        .collect();
-    assert!(!expected_ids.is_empty());
-    assert!(expected_ids.len() < point_ids.len());
     let before = toc.collection_state("test").unwrap();
-    let action = Action::DeleteMigratedPoints {
+    let action = Action::MarkScaleDownReceivers {
         collection: "test".into(),
         key,
     };
@@ -1848,40 +2023,10 @@ fn delete_migrated_points_action_replay() {
 
         handle.block_on(async {
             let holder = holder.read().await;
-            // Shard 2 is the scale-down target; shards 4 and 5 belong to another key.
-            // They retain every point, while shard 1 keeps only its old-ring points.
-            for (id, expected) in [
-                (1, &expected_ids),
-                (2, &point_ids),
-                (4, &point_ids),
-                (5, &point_ids),
-            ] {
-                let replica_set = holder.get_shard(id).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let records = replica_set
-                            .local_scroll_by_id(
-                                None,
-                                65,
-                                &false.into(),
-                                &false.into(),
-                                None,
-                                None,
-                                None,
-                                DeferredBehavior::WithDeferred,
-                            )
-                            .measured(context.clone())
-                            .await
-                            .unwrap();
-                        let ids: Vec<_> = records.into_iter().map(|record| record.id).collect();
-                        if &ids == expected {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("local points did not converge after cleanup");
+            // Shard 2 is the scale-down target, shard 3 is remote, shards 4 and 5 belong to
+            // another key. Only shard 1 received points.
+            for (id, marked) in [(1, true), (2, false), (3, false), (4, false), (5, false)] {
+                assert_eq!(holder.is_marked_for_cleanup(id), marked, "shard {id}");
             }
         });
         assert_eq!(toc.collection_state("test").unwrap(), before);
@@ -2409,7 +2554,8 @@ fn spawn_transfer_driver_action_reports_failure() {
     })
     .unwrap();
 
-    let proposal = proposals.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The driver backs off between attempts. Allow time for it to finish on busy CI runners.
+    let proposal = proposals.recv_timeout(Duration::from_secs(30)).unwrap();
     let expected =
         ConsensusOperations::abort_transfer("test".into(), transfer.clone(), "transmission failed");
     assert_eq!(proposal, expected);
@@ -2523,7 +2669,11 @@ fn invalidate_clean_local_shards_action_replay() {
         .block_on(collection.cleanup_local_shard(0, true, Some(Duration::from_secs(5))))
         .unwrap();
     assert_eq!(result.status, UpdateStatus::Completed);
-    assert!(collection.clean_local_shards_statuses().contains_key(&0));
+    assert!(
+        handle
+            .block_on(collection.clean_local_shards_statuses())
+            .contains_key(&0)
+    );
     let initial_state = toc.collection_state("test").unwrap();
     let action = Action::InvalidateCleanLocalShards {
         collection: "test".into(),
@@ -2533,7 +2683,11 @@ fn invalidate_clean_local_shards_action_replay() {
     toc.apply_action(action.clone()).unwrap();
     toc.apply_action(action).unwrap();
 
-    assert!(collection.clean_local_shards_statuses().is_empty());
+    assert!(
+        handle
+            .block_on(collection.clean_local_shards_statuses())
+            .is_empty()
+    );
     assert_eq!(toc.collection_state("test").unwrap(), initial_state);
 }
 

@@ -18,6 +18,8 @@ use super::{RemoteShard, ShardReplicaSet, clock_set};
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
+#[cfg(feature = "staging")]
+use crate::shards::local_shard::shard_ops::SubmitOutcome;
 use crate::shards::local_shard::shard_ops::await_update_result;
 use crate::shards::replica_set::clock_set::ClockGuard;
 use crate::shards::replica_set::replica_set_state::{ReplicaSetState, ReplicaState};
@@ -97,7 +99,8 @@ impl ShardReplicaSet {
                     );
                 } else {
                     log::debug!(
-                        "Operation {operation:?} rejected on this peer, force flag required in recovery state",
+                        "Operation {} rejected on this peer, force flag required in recovery state",
+                        operation.operation.log_summary(),
                     );
                 }
             }
@@ -118,11 +121,10 @@ impl ShardReplicaSet {
                 .await?;
         }
 
-        // For a plain `Shard::Local`, submit the operation while the read
-        // guard is held (brief), then drop the guard before awaiting
-        // completion. Holding the guard across a deferred-points wait would
-        // deadlock concurrent shard transfers that need `local.write()`.
-        // Proxy variants are transient and keep the inline-await path.
+        // For a plain `Shard::Local` or `Shard::QueueProxy`, submit the operation while the read
+        // guard is held (brief), then drop the guard before awaiting completion. Holding the guard
+        // across a deferred-points wait would deadlock concurrent shard transfers that need
+        // `local.write()`. Other proxy variants are transient and keep the inline-await path.
         let result = match shard {
             Shard::Local(local_shard) => {
                 let outcome = local_shard
@@ -132,7 +134,15 @@ impl ShardReplicaSet {
                 drop(local);
                 await_update_result(outcome, effective_timeout).await?
             }
-            Shard::ForwardProxy(_) | Shard::QueueProxy(_) | Shard::Dummy(_) => {
+            Shard::QueueProxy(queue_proxy) => {
+                let outcome = queue_proxy
+                    .submit_update(operation, effective_wait)
+                    .in_ambient(handoff)
+                    .await?;
+                drop(local);
+                await_update_result(outcome, effective_timeout).await?
+            }
+            Shard::ForwardProxy(_) | Shard::Dummy(_) => {
                 shard
                     .get()
                     .update(operation, effective_wait, effective_timeout)
@@ -303,17 +313,19 @@ impl ShardReplicaSet {
                     );
                 } else {
                     log::warn!(
-                        "Operation {operation:?} was rejected by some node(s), retrying... \
-                         (attempt {attempt}/{UPDATE_MAX_CLOCK_REJECTED_RETRIES})"
+                        "Operation {} was rejected by some node(s), retrying... \
+                         (attempt {attempt}/{UPDATE_MAX_CLOCK_REJECTED_RETRIES})",
+                        operation.log_summary(),
                     );
                 }
             }
         }
 
         Err(CollectionError::service_error(format!(
-            "Failed to apply operation {operation:?} \
+            "Failed to apply operation {} \
              after {UPDATE_MAX_CLOCK_REJECTED_RETRIES} attempts, \
              all attempts were rejected",
+            operation.log_summary(),
         )))
     }
 
@@ -421,7 +433,31 @@ impl ShardReplicaSet {
         let mut all_res: Vec<Result<(PeerId, UpdateResult), (PeerId, CollectionError)>> =
             match local.deref() {
                 Some(Shard::Local(local_shard)) if local_is_updatable => {
+                    #[cfg(feature = "staging")]
+                    let abort_after_local_update =
+                        super::staging::abort_after_local_update(&operation.operation);
+
                     let outcome = local_shard.submit_update(operation, local_wait).await?;
+
+                    // A rejected clock tick is not written to the local WAL,
+                    // so we don't abort and let the update retry with a newer tick
+                    #[cfg(feature = "staging")]
+                    let is_written_to_wal = match &outcome {
+                        SubmitOutcome::Submitted { .. } => true,
+                        SubmitOutcome::ClockRejected { .. } => false,
+                    };
+
+                    #[cfg(feature = "staging")]
+                    if abort_after_local_update && is_written_to_wal {
+                        log::warn!(
+                            "Aborting after local update of shard {}:{}, \
+                             before sending it to remote replicas",
+                            self.collection_id,
+                            self.shard_id,
+                        );
+                        std::process::abort();
+                    }
+
                     drop(local);
 
                     let mut update_futures = Vec::with_capacity(remote_futures.len() + 1);
@@ -682,7 +718,7 @@ impl ShardReplicaSet {
                     .await
                 {
                     Ok(est) => ratelimiter_cost = 1.max(est.exp),
-                    Err(err) => log::error!("Estimating cardinality: {err:?}"),
+                    Err(err) => log::error!("Estimating cardinality: {err}"),
                 }
 
                 ratelimiter_cost
@@ -1082,6 +1118,7 @@ mod tests {
             uuid: None,
             metadata: None,
             created_at: None,
+            rescoring_strategy: crate::config::RescoringStrategy::Auto,
         };
 
         let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();

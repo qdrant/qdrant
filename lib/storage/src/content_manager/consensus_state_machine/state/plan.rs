@@ -10,6 +10,9 @@ use collection::operations::types::PeerMetadata;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::resharding::{ReshardKey, ReshardState, ReshardingStage};
 use collection::shards::shard::{PeerId, ShardId};
+use collection::shards::transfer::helpers::{
+    check_resharding_destination, check_transfer_conflicts,
+};
 use collection::shards::transfer::{
     ShardTransfer, ShardTransferKey, ShardTransferMethod, ShardTransferRestart,
 };
@@ -23,6 +26,7 @@ use crate::content_manager::consensus_state_machine::{
     apply_collection_config_diffs,
 };
 use crate::content_manager::toc::apply_alias_actions;
+use crate::shared_indexing::SharedIndexingConfig;
 
 type Actions = Vec<Action>;
 
@@ -213,33 +217,16 @@ impl ClusterState {
         let state = self.collection(collection).expect("collection exists");
         let fixed_cancellation =
             self.all_peers_at_version(&ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION);
+        let resume_dropped_shard =
+            self.all_peers_at_version(&RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION);
         let mut validated = Vec::with_capacity(changes.len());
 
-        // TODO: Validate each removal against earlier removals in the same batch.
-        //
-        // Checking each removal against the initial replica set lets a batch remove
-        // the last source of truth even though every removal passes validation.
-        for change in changes {
-            let &collection::shards::replica_set::Change::Remove(shard_id, peer_id) = change;
-            let Some(shard) = state.shards.get(&shard_id) else {
-                return Err(StorageError::bad_request(format!(
-                    "Shard {shard_id} of {collection} not found"
-                )));
-            };
+        // Replicas left after earlier removals in the same batch.
+        // Validating each removal against the initial replica set would let a batch remove
+        // the same replica twice, or remove the last source of truth.
+        let mut remaining_replicas = BTreeMap::new();
 
-            if !shard.replicas.contains_key(&peer_id) {
-                return Err(StorageError::bad_request(format!(
-                    "Peer {peer_id} has no replica of shard {shard_id}"
-                )));
-            }
-
-            if shard.replicas.len() == 1 || is_last_source_of_truth(&shard.replicas, peer_id) {
-                return Err(StorageError::bad_request(format!(
-                    "Shard {shard_id} must have at least one active replica after removing \
-                     {peer_id}",
-                )));
-            }
-
+        let replica_transfers = |shard_id, peer_id| {
             let mut transfers: Vec<_> = state
                 .transfers
                 .iter()
@@ -253,7 +240,43 @@ impl ClusterState {
                 .map(ShardTransfer::key)
                 .collect();
             transfers.sort_by_key(|&key| transfer_sort_key(key));
-            validated.push((shard_id, peer_id, transfers));
+            transfers
+        };
+
+        for change in changes {
+            let &collection::shards::replica_set::Change::Remove(shard_id, peer_id) = change;
+            let Some(shard) = state.shards.get(&shard_id) else {
+                // Aborting a resharding transfer of this replica aborts a scale-up, which drops
+                // this shard. If a crash interrupted that, finish aborting the transfers left.
+                let transfers = replica_transfers(shard_id, peer_id);
+                if !resume_dropped_shard || transfers.is_empty() {
+                    return Err(StorageError::bad_request(format!(
+                        "Shard {shard_id} of {collection} not found"
+                    )));
+                }
+                validated.push((shard_id, peer_id, transfers));
+                continue;
+            };
+
+            let replicas = remaining_replicas
+                .entry(shard_id)
+                .or_insert_with(|| shard.replicas.clone());
+
+            if !replicas.contains_key(&peer_id) {
+                return Err(StorageError::bad_request(format!(
+                    "Peer {peer_id} has no replica of shard {shard_id}"
+                )));
+            }
+
+            if replicas.len() == 1 || is_last_source_of_truth(replicas, peer_id) {
+                return Err(StorageError::bad_request(format!(
+                    "Shard {shard_id} must have at least one active replica after removing \
+                     {peer_id}",
+                )));
+            }
+
+            replicas.remove(&peer_id);
+            validated.push((shard_id, peer_id, replica_transfers(shard_id, peer_id)));
         }
 
         let mut planned = self.clone();
@@ -282,6 +305,17 @@ impl ClusterState {
                 actions.extend(abort);
             }
 
+            // The aborts above dropped the shard if they aborted a scale-up that creates it
+            let shard_exists = planned
+                .collection(collection)
+                .expect("collection exists")
+                .shards
+                .contains_key(&shard_id);
+
+            if !shard_exists {
+                continue;
+            }
+
             let remove = Action::RemoveReplica {
                 collection: collection.into(),
                 shard_id,
@@ -304,10 +338,18 @@ impl ClusterState {
         let collection = self.resolve_collection(collection_name)?;
 
         // Same as in `plan_create_collection`: the API validates the name before proposal,
-        // but a committed entry does not have to come through it
-        common::validation::validate_vector_name(vector_name).map_err(|err| {
-            StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
-        })?;
+        // but a committed entry does not have to come through it.
+        //
+        // Peers older than `REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION` accept a sparse vector
+        // named `""`. Reject it only once every peer rejects it too, so that during a rolling
+        // upgrade all peers apply the same entry the same way.
+        if self.all_peers_at_version(&REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION) {
+            op.validate_vector_name()?;
+        } else {
+            common::validation::validate_vector_name(vector_name).map_err(|err| {
+                StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
+            })?;
+        }
 
         // Reject vector that already exists with different config.
         //
@@ -445,11 +487,15 @@ impl ClusterState {
             )));
         }
 
-        // TODO: Check that nested *replica* placement lists are not empty (e.g., `[[], [], []]`)
-
         if placement.is_empty() {
             return Err(StorageError::bad_request(format!(
                 "Shard key {shard_key} placement cannot be empty"
+            )));
+        }
+
+        if placement.iter().any(|replicas| replicas.is_empty()) {
+            return Err(StorageError::bad_request(format!(
+                "Shard key {shard_key} placement cannot contain empty replica lists"
             )));
         }
 
@@ -473,6 +519,9 @@ impl ClusterState {
 
         let base_id = max_id + 1;
 
+        // The dispatcher always sets the initial state when proposing `CreateShardKey`.
+        // Operations proposed by older peers, or by cluster migration, can still omit it,
+        // and then each peer resolves it here, as older versions do.
         let init_state = initial_state.unwrap_or_else(|| {
             let use_initializing = context.is_distributed
                 && self.all_peers_at_version(&CREATE_CUSTOM_SHARDS_IN_INITIALIZING_STATE);
@@ -550,6 +599,15 @@ impl ClusterState {
         let mut shard_ids: Vec<_> = shard_ids.iter().copied().collect();
         shard_ids.sort_unstable();
 
+        // Abort before `RemoveShardKey`: replay after a crash past it finds the key gone and plans
+        // nothing
+        actions.extend(planned.plan_abort_transfers_of_dropped_shards(
+            context,
+            &collection,
+            &shard_ids,
+            None,
+        ));
+
         actions.extend([
             Action::InvalidateCleanLocalShards {
                 collection: collection.clone(),
@@ -594,7 +652,9 @@ impl ClusterState {
                 self.plan_commit_write_resharding(collection, key)
             }
 
-            ReshardingOperation::Finish(key) => self.plan_finish_resharding(collection, key),
+            ReshardingOperation::Finish(key) => {
+                self.plan_finish_resharding(context, collection, key)
+            }
 
             ReshardingOperation::Abort(key) => self.plan_abort_resharding(
                 context,
@@ -667,6 +727,15 @@ impl ClusterState {
                     key.shard_id,
                 )));
             }
+        }
+
+        // With auto sharding, finish and abort derive the shard count from the target shard ID,
+        // so it must be the last shard (for scale-down) or the one after it (for scale-up).
+        //
+        // Finishing scale-down drops the target shard,
+        // so with custom sharding it must belong to the given shard key.
+        if is_new_resharding {
+            validate_resharding_target(state, sharding_method, key)?;
         }
 
         let mut actions = Actions::new();
@@ -775,6 +844,7 @@ impl ClusterState {
 
     fn plan_finish_resharding(
         &self,
+        context: &NodeContext,
         collection: String,
         key: &ReshardKey,
     ) -> StorageResult<Actions> {
@@ -785,6 +855,24 @@ impl ClusterState {
         };
 
         check_resharding_state(resharding, key, ReshardingStage::WriteHashRingCommitted)?;
+
+        // The new shard can't be activated anymore once resharding is finished
+        if key.direction == ReshardingDirection::Up {
+            let has_active_replica = state.shards.get(&key.shard_id).is_some_and(|shard| {
+                shard
+                    .replicas
+                    .values()
+                    .any(|replica_state| replica_state.is_active())
+            });
+
+            if !has_active_replica {
+                return Err(StorageError::bad_request(format!(
+                    "Can't finish resharding, because new shard {} has no active replica, \
+                     finish migrating points first",
+                    key.shard_id,
+                )));
+            }
+        }
 
         let mut actions = Actions::new();
 
@@ -804,8 +892,8 @@ impl ClusterState {
                 state.config.params.sharding_method.unwrap_or_default() == ShardingMethod::Auto;
 
             if is_auto_sharding {
-                // TODO: When starting resharding, validate that auto-sharding scale-down targets
-                // the last nonzero shard, so a malformed entry cannot panic here
+                // When starting scale-down resharding, we validate that there are at least
+                // two shards and that resharding targets the last one, so it's never zero
                 let shard_number = NonZeroU32::new(key.shard_id)
                     .expect("cannot have zero shards after finishing resharding down");
 
@@ -823,6 +911,13 @@ impl ClusterState {
                     shard_id: key.shard_id,
                 });
             }
+
+            actions.extend(self.plan_abort_transfers_of_dropped_shards(
+                context,
+                &collection,
+                &[key.shard_id],
+                None,
+            ));
         }
 
         actions.push(Action::SetReshardingState {
@@ -873,7 +968,7 @@ impl ClusterState {
         if key.direction == ReshardingDirection::Down {
             actions.extend(self.plan_restore_resharding_replicas(&collection, key, scope));
 
-            actions.push(Action::DeleteMigratedPoints {
+            actions.push(Action::MarkScaleDownReceivers {
                 collection: collection.clone(),
                 key: key.clone(),
             });
@@ -920,6 +1015,19 @@ impl ClusterState {
                 key: transfer_key,
                 outcome: TransferOutcome::Abort,
             });
+        }
+
+        // Abort the remaining transfers of the dropped shard, which are not related to resharding
+        if key.direction == ReshardingDirection::Up {
+            let mut planned = self.clone();
+            apply_actions(&mut planned, &actions);
+
+            actions.extend(planned.plan_abort_transfers_of_dropped_shards(
+                context,
+                &collection,
+                &[key.shard_id],
+                scope.skip_transfer,
+            ));
         }
 
         actions.push(Action::SetReshardingState {
@@ -989,8 +1097,8 @@ impl ClusterState {
             state.config.params.sharding_method.unwrap_or_default() == ShardingMethod::Auto;
 
         if is_auto_sharding {
-            // TODO: When starting resharding, validate that auto-sharding scale-up targets
-            //       the next shard ID, so a malformed entry targeting shard 0 cannot panic here
+            // When starting scale-up resharding, we validate that resharding targets
+            // the shard after the last one, so it's never zero
             let shard_number = NonZeroU32::new(key.shard_id)
                 .expect("cannot have zero shards after aborting resharding up");
 
@@ -1081,6 +1189,30 @@ impl ClusterState {
         let state = self.collection(&collection).expect("collection exists");
         validate_transfer(transfer, &self.peer_address_by_id, state)?;
 
+        if self.is_transfer_start_applied(state, transfer) {
+            return Err(StorageError::bad_request(format!(
+                "Shard {} is already involved in transfer {} -> {}",
+                transfer.shard_id, transfer.from, transfer.to,
+            )));
+        }
+
+        // Aborting resharding only aborts its related transfers, reject unrelated ones
+        if let Some(resharding) = &state.resharding
+            && transfer.method == Some(ShardTransferMethod::ReshardingStreamRecords)
+            && !transfer.is_related_to_resharding(&resharding.key())
+        {
+            let direction = match resharding.direction {
+                ReshardingDirection::Up => "into",
+                ReshardingDirection::Down => "out of",
+            };
+
+            return Err(StorageError::bad_request(format!(
+                "Resharding shard transfer can't be started, because it doesn't move points \
+                 {direction} resharding shard {}",
+                resharding.shard_id,
+            )));
+        }
+
         let method = self.resolve_transfer_method(context, state, transfer)?;
 
         let mut transfer = transfer.clone();
@@ -1092,11 +1224,6 @@ impl ClusterState {
         if context.peer_id == transfer.from {
             actions.push(Action::TestPauseShardTransferStart);
         }
-
-        actions.push(Action::RegisterTransfer {
-            collection: collection.clone(),
-            transfer: transfer.clone(),
-        });
 
         let destination_shard = transfer.to_shard_id.unwrap_or(transfer.shard_id);
 
@@ -1117,6 +1244,12 @@ impl ClusterState {
             state: initial_state,
         });
 
+        // Register last: replay treats a registered transfer as a completed start
+        actions.push(Action::RegisterTransfer {
+            collection: collection.clone(),
+            transfer: transfer.clone(),
+        });
+
         if context.peer_id == transfer.from {
             actions.push(Action::SpawnTransferDriver {
                 collection,
@@ -1125,6 +1258,44 @@ impl ClusterState {
         }
 
         Ok(actions)
+    }
+
+    /// Check if a transfer start operation is already applied in full
+    fn is_transfer_start_applied(
+        &self,
+        state: &collection::collection_state::State,
+        transfer: &ShardTransfer,
+    ) -> bool {
+        if transfer_by_key(state, transfer.key()).is_none() {
+            return false;
+        }
+
+        // When transfer start operation is applied it does two actions (that matter for this check):
+        // set destination replica state (e.g., to `Partial`) and register shard transfer.
+        //
+        // Since `REGISTER_TRANSFER_LAST_FROM_VERSION` it sets replica state first
+        // and registers transfer last.
+        //
+        // So if transfer is registered, operation is already applied completely.
+        if self.all_peers_at_version(&REGISTER_TRANSFER_LAST_FROM_VERSION) {
+            return true;
+        }
+
+        // Before `REGISTER_TRANSFER_LAST_FROM_VERSION` it registered transfer first
+        // and set replica state last.
+        //
+        // So if an older peer crashed in between these two steps, the transfer is registered,
+        // but replica state might not be set yet.
+        //
+        // We need to check if replica is in transfer-related state,
+        // and re-apply the operation if it's not.
+        let destination_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+
+        state
+            .shards
+            .get(&destination_shard_id)
+            .and_then(|shard| shard.replicas.get(&transfer.to))
+            .is_some_and(|&replica_state| replica_state.is_partial_or_recovery())
     }
 
     fn resolve_transfer_method(
@@ -1533,6 +1704,59 @@ impl ClusterState {
         actions
     }
 
+    /// Abort the transfers from or to dropped shards, leaving the replicas of these shards alone
+    ///
+    /// Otherwise the transfers stay registered, and their abort or finish would later change a
+    /// new shard that reuses the ID.
+    fn plan_abort_transfers_of_dropped_shards(
+        &self,
+        context: &NodeContext,
+        collection: &str,
+        shard_ids: &[ShardId],
+        skip_transfer: Option<ShardTransferKey>,
+    ) -> Actions {
+        if !self.all_peers_at_version(&ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION) {
+            return Actions::new();
+        }
+
+        let state = self.collection(collection).expect("collection exists");
+
+        let mut transfers: Vec<_> = state
+            .transfers
+            .iter()
+            .filter(|transfer| {
+                let to_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+                let is_dropped =
+                    shard_ids.contains(&transfer.shard_id) || shard_ids.contains(&to_shard_id);
+                is_dropped && skip_transfer != Some(transfer.key())
+            })
+            .cloned()
+            .collect();
+
+        transfers.sort_by_key(|transfer| transfer_sort_key(transfer.key()));
+
+        let mut planned = self.clone();
+        let mut actions = Actions::new();
+
+        for transfer in transfers {
+            let to_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+            let skip_replica = shard_ids
+                .contains(&to_shard_id)
+                .then_some((to_shard_id, transfer.to));
+
+            let abort = planned.plan_abort_transfer_record(
+                context,
+                collection.into(),
+                &transfer,
+                AbortTransferScope { skip_replica },
+            );
+            apply_actions(&mut planned, &abort);
+            actions.extend(abort);
+        }
+
+        actions
+    }
+
     pub fn plan_set_shard_replica_state(
         &self,
         context: &NodeContext,
@@ -1657,14 +1881,26 @@ impl ClusterState {
                     continue;
                 }
 
-                let abort = planned.plan_abort_transfer(context, collection.clone(), key)?;
+                // The transfer abort must leave this replica untouched, because the final
+                // `SetReplicaState` below writes `Dead` anyway. Otherwise a non-sync transfer
+                // abort removes the replica, and a replay after a crash right after the removal
+                // is rejected if the peer has left the cluster, because the replica is missing.
+                let abort = planned.plan_abort_transfer_scoped(
+                    context,
+                    collection.clone(),
+                    key,
+                    AbortTransferScope {
+                        skip_replica: Some((shard_id, peer_id)),
+                    },
+                )?;
                 apply_actions(&mut planned, &abort);
                 actions.extend(abort);
             }
 
             // Keep aborting after a resharding abort drops the shard: an ordinary transfer of
             // the dropped shard is not related to resharding, so the resharding abort leaves it
-            // registered. The retained handler aborts it too, then fails its final write to the
+            // registered until all peers run `ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION`.
+            // The retained handler aborts it too, then fails its final write to the
             // dropped shard. Skip that write instead, as the resharding branch above does.
             let shard_exists = planned
                 .collection(&collection)
@@ -1727,6 +1963,11 @@ impl ClusterState {
         // `QuotaManager::set_config` additionally clears exceeded-quota flags,
         // so we always emit the action, even if the config is the same
         Ok(vec![Action::SetQuotaConfig { config }])
+    }
+
+    pub fn plan_set_shared_indexing(&self, &config: &SharedIndexingConfig) -> Actions {
+        // Always emitted, so that a peer whose switch file diverged gets it back in line
+        vec![Action::SetSharedIndexing { config }]
     }
 
     pub fn plan_add_peer(&self, peer_id: PeerId, uri: &str) -> StorageResult<Actions> {
@@ -1974,6 +2215,82 @@ fn initial_replica_state_for_transfer(
     }
 }
 
+/// Check that resharding targets the shard the API selects.
+///
+/// Scaling up targets the shard after the last one, across all shard keys.
+/// Scaling down targets the last shard with auto sharding,
+/// and a shard of the given shard key with custom sharding.
+fn validate_resharding_target(
+    state: &collection::collection_state::State,
+    sharding_method: ShardingMethod,
+    key: &ReshardKey,
+) -> StorageResult<()> {
+    if key.direction == ReshardingDirection::Down && sharding_method == ShardingMethod::Custom {
+        let key_shard_ids = shard_ids_for_key(state, key.shard_key.as_ref());
+
+        if !key_shard_ids.contains(&key.shard_id) {
+            return Err(StorageError::bad_request(format!(
+                "resharding down must target a shard of shard key {:?}, but targets shard {}",
+                key.shard_key, key.shard_id,
+            )));
+        }
+
+        return Ok(());
+    }
+
+    // When scaling up, Start creates the target shard before saving the resharding state.
+    // If Start is replayed in between (after a crash or a failed write),
+    // the target shard already exists, and must not count as the last shard.
+    //
+    // Start creates the target shard with exactly one replica,
+    // in `Resharding` state on the target peer, so we check for that.
+    let target_shard_is_already_created = key.direction == ReshardingDirection::Up
+        && state.shards.get(&key.shard_id).is_some_and(|shard| {
+            shard.replicas.get(&key.peer_id) == Some(&ReplicaState::Resharding)
+                && shard.replicas.len() == 1
+        });
+
+    // Skip the target shard when calculating the last shard ID, if it's already created
+    let last_shard_id = state
+        .shards
+        .keys()
+        .copied()
+        .filter(|&shard_id| !(shard_id == key.shard_id && target_shard_is_already_created))
+        .max();
+
+    let Some(last_shard_id) = last_shard_id else {
+        return Err(StorageError::bad_request(
+            "cannot reshard collection without shards",
+        ));
+    };
+
+    let expected_shard_id = match key.direction {
+        ReshardingDirection::Up => {
+            // Scale-up must target `last_shard + 1`, and with auto sharding,
+            // Start sets the shard count to `target_shard + 1`,
+            // so `last_shard + 2` must fit into `u32`
+            if last_shard_id > u32::MAX - 2 {
+                return Err(StorageError::bad_request(format!(
+                    "cannot add shard after shard {last_shard_id} by resharding up",
+                )));
+            }
+
+            last_shard_id + 1
+        }
+
+        ReshardingDirection::Down => last_shard_id,
+    };
+
+    if key.shard_id != expected_shard_id {
+        return Err(StorageError::bad_request(format!(
+            "resharding {:?} must target shard {expected_shard_id}, but targets shard {}",
+            key.direction, key.shard_id,
+        )));
+    }
+
+    Ok(())
+}
+
 fn validate_transfer(
     transfer: &ShardTransfer,
     peer_addresses: &crate::types::PeerAddressById,
@@ -2021,31 +2338,13 @@ fn validate_transfer(
         .and_then(|shard_id| state.shards.get(&shard_id))
         .map(|shard| &shard.replicas);
 
-    if transfer_by_key(state, transfer.key()).is_some() {
-        let destination_replicas = destination_replicas.unwrap_or(source_replicas);
-
-        if let Some(replica_state) = destination_replicas.get(&transfer.to)
-            && replica_state.is_partial_or_recovery()
-        {
-            return Err(StorageError::bad_request(format!(
-                "Shard {} is already involved in transfer {} -> {}",
-                transfer.shard_id, transfer.from, transfer.to,
-            )));
-        }
-    }
-
-    let conflicting_transfer = state
-        .transfers
-        .iter()
-        .filter(|existing| {
-            existing.key() != transfer.key() && existing.shard_id == transfer.shard_id
-        })
-        .find(|existing| {
-            existing.from == transfer.from
-                || existing.to == transfer.from
-                || existing.from == transfer.to
-                || existing.to == transfer.to
-        });
+    let conflicting_transfer = check_transfer_conflicts(
+        transfer,
+        state
+            .transfers
+            .iter()
+            .filter(|existing| existing.key() != transfer.key()),
+    );
 
     if let Some(existing) = conflicting_transfer {
         return Err(StorageError::bad_request(format!(
@@ -2101,6 +2400,17 @@ fn validate_transfer(
     if !is_resharding {
         return Ok(());
     }
+
+    check_resharding_destination(
+        transfer.to,
+        to_shard_id,
+        destination_replicas.get(&transfer.to).copied(),
+        state
+            .resharding
+            .as_ref()
+            .map(|resharding| resharding.direction),
+    )
+    .map_err(StorageError::bad_request)?;
 
     let source_key = state
         .shards_key_mapping

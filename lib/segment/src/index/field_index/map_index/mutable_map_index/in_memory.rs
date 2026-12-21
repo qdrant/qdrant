@@ -6,9 +6,10 @@ use std::iter;
 use blobstore::Blob;
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
+use itertools::Itertools as _;
 use roaring::RoaringBitmap;
 
-use super::super::read_ops::MapIndexRead;
+use super::super::read_ops::{MapIndexRead, default_count_for_values_batch};
 use super::super::{IdIter, MapIndexKey};
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::utils::check_each_sequential;
@@ -56,7 +57,6 @@ where
             return;
         }
 
-        self.values_count += values.len();
         if self.point_to_values.len() <= idx as usize {
             self.point_to_values.resize_with(idx as usize + 1, Vec::new)
         }
@@ -72,6 +72,7 @@ where
 
             // only insert into forward index if it is not a duplicate
             if inserted {
+                self.values_count += 1;
                 self.point_to_values[idx as usize].push(value);
             }
         }
@@ -143,17 +144,16 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
-        Some(
-            self.point_to_values
-                .get(idx as usize)?
-                .iter()
-                .map(|v| Cow::Borrowed(v.borrow())),
-        )
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
+        let values = self.point_to_values.get(idx as usize);
+        Ok(values.map(|values| values.iter().map(|v| Cow::Borrowed(v.borrow()))))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        self.point_to_values.get(idx as usize).map(Vec::len)
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        Ok(self.point_to_values.get(idx as usize).map(Vec::len))
     }
 
     fn get_indexed_points(&self) -> usize {
@@ -168,15 +168,35 @@ where
         self.map.len()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
-        self.map.get(value).map(|p| p.len() as usize)
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
+        Ok(self.map.get(value).map(|p| p.len() as usize))
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
-        self.map
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        default_count_for_values_batch(self, values, f)
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
+        Ok(self
+            .map
             .get(value)
             .map(|ids| Box::new(ids.iter()) as IdIter)
-            .unwrap_or_else(|| Box::new(iter::empty::<PointOffsetType>()))
+            .unwrap_or_else(|| Box::new(iter::empty::<PointOffsetType>())))
+    }
+
+    fn iter_for_values<V: Borrow<N> + 'a>(
+        &'a self,
+        values: impl Iterator<Item = V> + 'a,
+    ) -> OperationResult<IdIter<'a>> {
+        Ok(Box::new(
+            values
+                .flat_map(move |value| self.map.get(value.borrow()).into_iter().flatten())
+                .unique_with_hasher(ahash::RandomState::new()),
+        ))
     }
 
     fn for_each_value(&self, mut f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()> {

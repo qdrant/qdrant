@@ -1,24 +1,42 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use blobstore::Blob;
 use common::ambient;
 use common::bitvec::{BitSlice, BitVec};
+use common::stored_bitmask::save_bitmask;
 use common::types::PointOffsetType;
+use common::universal_io::{
+    CachedFs, CachedReadFs as _, MmapFile, MmapFs, ReadOnly, UniversalReadFs as _,
+};
+use io_bridge_object_store::{AsyncRead, BlobFile, BlobFs, BridgeRuntime};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use rand::prelude::StdRng;
 use rand::{RngExt, SeedableRng};
+use roaring::RoaringBitmap;
 use rstest::rstest;
 use serde_json::Value;
 use tempfile::{Builder, TempDir};
 
+use super::on_disk_numeric_index::OnDiskNumericIndex;
 use super::*;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::field_index::deleted_mask::{DELETED_MASK_FILE, deleted_mask_path};
+use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
 };
+use crate::index::query_optimization::rescore_formula::FormulaScorer;
+use crate::index::query_optimization::rescore_formula::parsed_formula::{
+    ParsedExpression, VariableId,
+};
 use crate::json_path::JsonPath;
-use crate::types::{FieldCondition, FloatPayloadType, Memory, Range, RangeInterface};
+use crate::types::{
+    FieldCondition, FloatPayloadType, IntPayloadType, Memory, Range, RangeInterface,
+};
 
 /// Generous default size for the deleted-points bitslice used in tests.
 ///
@@ -33,7 +51,7 @@ fn empty_deleted() -> BitVec {
 }
 
 /// Deletion bitslice with specific points marked as deleted.
-fn deleted_with(points: &[PointOffsetType]) -> BitVec {
+pub(super) fn deleted_with(points: &[PointOffsetType]) -> BitVec {
     let mut v = empty_deleted();
     for &p in points {
         v.set(p as usize, true);
@@ -42,7 +60,7 @@ fn deleted_with(points: &[PointOffsetType]) -> BitVec {
 }
 
 #[derive(Clone, Copy)]
-enum IndexType {
+pub(super) enum IndexType {
     MutableGridstore,
     Mmap,
     RamMmap,
@@ -98,7 +116,7 @@ fn get_index_builder(index_type: IndexType) -> (TempDir, IndexBuilder) {
     (temp_dir, builder)
 }
 
-fn open_index_from_disk(
+pub(super) fn open_index_from_disk(
     temp_dir: &Path,
     index_type: IndexType,
     deleted: &BitSlice,
@@ -116,7 +134,7 @@ fn open_index_from_disk(
     }
 }
 
-fn random_index(
+pub(super) fn random_index(
     num_points: usize,
     values_per_point: usize,
     index_type: IndexType,
@@ -144,12 +162,7 @@ fn cardinality_request(
     index: &NumericIndex<FloatPayloadType, FloatPayloadType>,
     query: Range<FloatPayloadType>,
 ) -> CardinalityEstimation {
-    let ordered_range = Range {
-        lt: query.lt.map(OrderedFloat::from),
-        gt: query.gt.map(OrderedFloat::from),
-        gte: query.gte.map(OrderedFloat::from),
-        lte: query.lte.map(OrderedFloat::from),
-    };
+    let ordered_range = query.map(OrderedFloat::from);
 
     let estimation =
         query::range_cardinality(index.inner(), &RangeInterface::Float(ordered_range)).unwrap();
@@ -182,14 +195,14 @@ fn test_set_empty_payload() {
 
     let point_id = 42;
 
-    let values_count = index.inner().get_values(point_id).unwrap().count();
+    let values_count = index.inner().get_values(point_id).unwrap().unwrap().count();
 
     assert_ne!(values_count, 0);
 
     let payload = serde_json::json!(null);
     index.add_point(point_id, &[&payload]).unwrap();
 
-    let values_count = index.inner().get_values(point_id).unwrap().count();
+    let values_count = index.inner().get_values(point_id).unwrap().unwrap().count();
 
     assert_eq!(values_count, 0);
 }
@@ -201,64 +214,37 @@ fn test_set_empty_payload() {
 fn test_cardinality_exp(#[case] index_type: IndexType) {
     let (_temp_dir, index) = random_index(1000, 1, index_type);
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(60.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
+    cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
     let (_temp_dir, index) = random_index(1000, 2, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(60.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
+    cardinality_request(&index, Range::from_bounds(10.0..60.0));
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..));
 
-    cardinality_request(
-        &index,
-        Range {
-            lt: None,
-            gt: None,
-            gte: Some(110.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(110.0..));
+}
+
+/// A stop raised while values are read ends the read at the next point, in RAM and on disk.
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_for_each_value_stops(#[case] index_type: IndexType) {
+    let (_temp_dir, index) = random_index(100, 2, index_type);
+    let _scope = ambient::test_guard();
+
+    let is_stopped = AtomicBool::new(false);
+    let mut points = Vec::new();
+    let items = (0..100).map(|idx| (idx, idx));
+    let result = index.inner().for_each_value(items, &is_stopped, |idx, _| {
+        points.push(idx);
+        is_stopped.store(true, Ordering::Relaxed);
+    });
+    assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+    points.dedup();
+    assert_eq!(points.len(), 1);
 }
 
 #[rstest]
@@ -394,14 +380,145 @@ fn test_numeric_index_load_from_disk(#[case] index_type: IndexType) {
 
     test_cond(
         &new_index,
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
+}
+
+/// Loading a pinned index reads every point's values from `point_to_values.bin`.
+/// A read that fails must fail the load, not produce an index without those points.
+#[test]
+fn test_pinned_numeric_index_load_fails_on_unreadable_values() {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::RamMmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    // Keep the header but cut off the per-point ranges and values, so every
+    // per-point read runs past the end of the file.
+    let point_to_values = temp_dir.path().join("point_to_values.bin");
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(&point_to_values)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+
+    let result = NumericIndex::<FloatPayloadType, FloatPayloadType>::new_immutable(
+        temp_dir.path(),
+        Memory::Pinned,
+        &empty_deleted(),
+    );
+    assert!(
+        result.is_err(),
+        "a pinned index must not load when its values can't be read",
+    );
+}
+
+/// Per-point reads of an on-disk index happen at query time. A read that
+/// fails must surface as an error, not as a point without values.
+#[test]
+fn test_on_disk_numeric_index_reports_unreadable_values() {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::Mmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let deleted = empty_deleted();
+    let index = ReadOnlyNumericIndex::<
+        FloatPayloadType,
+        FloatPayloadType,
+        BlobFile<FlakyLocalSource>,
+    >::open_immutable(&fs, temp_dir.path(), Memory::Cold, &deleted)
+    .unwrap()
+    .unwrap();
+
+    let check_healthy = || {
+        let values = index.get_values(3).unwrap().unwrap().collect_vec();
+        assert_eq!(values, vec![3.0]);
+        assert_eq!(index.values_count(3).unwrap(), Some(1));
+        assert!(!index.values_is_empty(3).unwrap());
+    };
+
+    check_healthy();
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(index.get_values(3).map(|_| ()), "get_values");
+    assert_injected(index.values_count(3), "values_count");
+    assert_injected(index.values_is_empty(3), "values_is_empty");
+
+    // The failure was transient: nothing was cached as "no values".
+    fail_reads.store(false, Ordering::Relaxed);
+    check_healthy();
+}
+
+/// A formula reading a variable from a cold numeric index must fail when the
+/// read fails: neither score the point with the variable's default, nor
+/// report the value as missing.
+#[rstest]
+#[case::without_default(None)]
+#[case::with_default(Some(-1.0))]
+fn test_formula_reports_unreadable_numeric_values(#[case] default: Option<f64>) {
+    let (temp_dir, mut index_builder) = get_index_builder(IndexType::Mmap);
+
+    let _scope = ambient::test_guard();
+
+    for idx in 0..10u32 {
+        let value = Value::from(f64::from(idx));
+        index_builder.add_point(idx, &[&value]).unwrap();
+    }
+    drop(index_builder.finalize().unwrap());
+
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fs = BlobFs::new(
+        FlakyLocalSource::open(&fail_reads).unwrap(),
+        BridgeRuntime::global(),
+    );
+    let deleted = empty_deleted();
+    let index = ReadOnlyNumericIndex::<
+        FloatPayloadType,
+        FloatPayloadType,
+        BlobFile<FlakyLocalSource>,
+    >::open_immutable(&fs, temp_dir.path(), Memory::Cold, &deleted)
+    .unwrap()
+    .unwrap();
+
+    let path = JsonPath::new("value");
+    let defaults = default
+        .map(|default| (VariableId::Payload(path.clone()), Value::from(default)))
+        .into_iter()
+        .collect();
+    let scorer = FormulaScorer::new(
+        ParsedExpression::new_payload_id(path.clone()),
+        &[],
+        HashMap::from([(path, index.value_retriever())]),
+        Vec::new(),
+        defaults,
+    );
+
+    assert_eq!(scorer.score(3).unwrap(), 3.0);
+
+    fail_reads.store(true, Ordering::Relaxed);
+    assert_injected(scorer.score(3), "formula score");
+
+    // The failure was transient: nothing was cached as "no values".
+    fail_reads.store(false, Ordering::Relaxed);
+    assert_eq!(scorer.score(3).unwrap(), 3.0);
 }
 
 #[rstest]
@@ -446,47 +563,23 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
+        Range::from_bounds(..2.6),
         vec![1, 2, 3, 4, 5, 6, 7],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     // Remove some points
     index.remove_point(1).unwrap();
@@ -506,47 +599,19 @@ fn test_numeric_index(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![3, 4, 6, 7, 8, 9],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
-        vec![3, 4, 6, 7],
-    );
+    test_cond(index.inner(), Range::from_bounds(..2.6), vec![3, 4, 6, 7]);
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![3, 4, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 }
 
 #[rstest]
@@ -591,47 +656,23 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
+        Range::from_bounds(..2.6),
         vec![1, 2, 3, 4, 5, 6, 7],
     );
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![1, 2, 3, 4, 5, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     // Remove some points
     index.remove_point(1).unwrap();
@@ -662,47 +703,19 @@ fn test_numeric_index_reload(#[case] index_type: IndexType) {
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![3, 4, 6, 7, 8, 9],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: Some(2.6),
-            lte: None,
-        },
-        vec![3, 4, 6, 7],
-    );
+    test_cond(index.inner(), Range::from_bounds(..2.6), vec![3, 4, 6, 7]);
 
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: None,
-            lt: None,
-            lte: Some(2.6),
-        },
+        Range::from_bounds(..=2.6),
         vec![3, 4, 6, 7, 8],
     );
 
-    test_cond(
-        index.inner(),
-        Range {
-            gt: None,
-            gte: Some(2.0),
-            lt: None,
-            lte: Some(2.6),
-        },
-        vec![6, 7, 8],
-    );
+    test_cond(index.inner(), Range::from_bounds(2.0..=2.6), vec![6, 7, 8]);
 
     assert_eq!(index.inner().get_points_count(), 6);
 }
@@ -752,12 +765,7 @@ fn test_numeric_index_reload_short_deleted_bitslice(#[case] index_type: IndexTyp
     // empty payload), every other id live including those beyond the bitslice.
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![2, 3, 5, 6, 7, 8, 9],
     );
     assert_eq!(index.inner().get_points_count(), 7);
@@ -773,12 +781,6 @@ fn test_numeric_index_reload_short_deleted_bitslice(#[case] index_type: IndexTyp
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_numeric_index_open_compact_deleted_mask(#[case] index_type: IndexType) {
-    use common::stored_bitmask::save_bitmask;
-    use common::universal_io::MmapFs;
-    use roaring::RoaringBitmap;
-
-    use crate::index::field_index::deleted_mask::{DELETED_MASK_FILE, deleted_mask_path};
-
     let (temp_dir, mut index_builder) = get_index_builder(index_type);
 
     // Same setup as `test_numeric_index_reload_short_deleted_bitslice`:
@@ -826,12 +828,7 @@ fn test_numeric_index_open_compact_deleted_mask(#[case] index_type: IndexType) {
     // Same expectations as the legacy-format test.
     test_cond(
         index.inner(),
-        Range {
-            gt: None,
-            gte: Some(1.0),
-            lt: None,
-            lte: None,
-        },
+        Range::from_bounds(1.0..),
         vec![2, 3, 5, 6, 7, 8, 9],
     );
     assert_eq!(index.inner().get_points_count(), 7);
@@ -844,12 +841,7 @@ fn test_cond<T: NumericIndexValue + PartialOrd + Clone + 'static>(
 ) where
     Vec<T>: Blob,
 {
-    let ordered_range = Range {
-        lt: rng.lt.map(OrderedFloat::from),
-        gt: rng.gt.map(OrderedFloat::from),
-        gte: rng.gte.map(OrderedFloat::from),
-        lte: rng.lte.map(OrderedFloat::from),
-    };
+    let ordered_range = rng.map(OrderedFloat::from);
 
     let condition = FieldCondition::new_range(JsonPath::new("unused"), ordered_range);
     let _scope = ambient::test_guard();
@@ -927,26 +919,10 @@ fn test_numeric_index_combined_range_bounds(#[case] index_type: IndexType) {
 #[case(IndexType::RamMmap)]
 fn test_empty_cardinality(#[case] index_type: IndexType) {
     let (_temp_dir, index) = random_index(0, 1, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
 
     let (_temp_dir, index) = random_index(0, 0, index_type);
-    cardinality_request(
-        &index,
-        Range {
-            lt: Some(20.0),
-            gt: None,
-            gte: Some(10.0),
-            lte: None,
-        },
-    );
+    cardinality_request(&index, Range::from_bounds(10.0..20.0));
 }
 
 /// Reopen an immutable numeric index with an id-tracker deletion bitslice and
@@ -956,8 +932,6 @@ fn test_empty_cardinality(#[case] index_type: IndexType) {
 /// `lib/segment/src/segment/tests/test_immutable_payload_index_files.rs`.
 #[test]
 fn test_remove_reopen() {
-    use crate::index::field_index::PayloadFieldIndexRead;
-
     let _scope = ambient::test_guard();
     let (temp_dir, mut builder) = get_index_builder(IndexType::Mmap);
     let values = [10.0_f64, 20.0, 30.0, 40.0];
@@ -982,12 +956,7 @@ fn test_remove_reopen() {
 
     // Range query covering all four original values returns only the live
     // ones; deleted points must be filtered out by the immutable index.
-    let range = Range {
-        lt: None,
-        gt: None,
-        gte: Some(OrderedFloat(0.0)),
-        lte: Some(OrderedFloat(100.0)),
-    };
+    let range = Range::from_bounds_float(0.0..=100.0);
     let mut hits: Vec<_> = index
         .inner()
         .filter(&FieldCondition::new_range(JsonPath::new("unused"), range))
@@ -999,10 +968,10 @@ fn test_remove_reopen() {
 
     // Per-point queries: deleted points report no values; live points still
     // see their original value.
-    assert_eq!(index.values_count(0), 1);
-    assert_eq!(index.values_count(1), 0);
-    assert_eq!(index.values_count(2), 1);
-    assert_eq!(index.values_count(3), 0);
+    assert_eq!(index.values_count(0).unwrap(), 1);
+    assert_eq!(index.values_count(1).unwrap(), 0);
+    assert_eq!(index.values_count(2).unwrap(), 1);
+    assert_eq!(index.values_count(3).unwrap(), 0);
 }
 
 /// Regression test for #9049: fractional `f64` range bounds were truncated
@@ -1012,8 +981,6 @@ fn test_remove_reopen() {
 /// `f64`-comparison semantics for every fractional bound.
 #[test]
 fn test_integer_index_fractional_range_bounds() {
-    use crate::types::IntPayloadType;
-
     let temp_dir = Builder::new()
         .prefix("test_integer_index_fractional_range_bounds")
         .tempdir()
@@ -1040,10 +1007,7 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `gte: 1.5` ⇒ `>= 1.5` ⇒ integer 1 must NOT match, integer 2 must match.
     assert_eq!(
-        run(Range {
-            gte: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(1.5..)),
         vec![1],
         "gte: 1.5 must exclude integer 1",
     );
@@ -1060,20 +1024,14 @@ fn test_integer_index_fractional_range_bounds() {
 
     // `lt: 1.5` ⇒ `< 1.5` ⇒ integer 1 must match, integer 2 must NOT.
     assert_eq!(
-        run(Range {
-            lt: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(..1.5)),
         vec![0],
         "lt: 1.5 must include integer 1 and exclude 2",
     );
 
     // `lte: 1.5` ⇒ `<= 1.5` ⇒ integer 1 must match, integer 2 must NOT.
     assert_eq!(
-        run(Range {
-            lte: Some(1.5),
-            ..Default::default()
-        }),
+        run(Range::from_bounds(..=1.5)),
         vec![0],
         "lte: 1.5 must include integer 1 and exclude 2",
     );
@@ -1109,6 +1067,12 @@ fn test_block_index_fallback_equivalence() {
 
     // 3000 points x 2 values = 6000 pairs, several 16KiB blocks.
     let (temp_dir, index) = random_index(3000, 2, IndexType::Mmap);
+    // Stored values, so that some bounds fall exactly on a pair, including
+    // pairs at the edges of a block.
+    let stored_values = (0..3000)
+        .step_by(97)
+        .flat_map(|idx| index.get_values(idx).unwrap().into_iter().flatten())
+        .collect_vec();
     drop(index);
 
     let block_index_path = temp_dir
@@ -1125,24 +1089,34 @@ fn test_block_index_fallback_equivalence() {
         let b: FloatPayloadType = rng.random_range(-10.0..110.0);
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let (lo, hi) = (OrderedFloat(lo), OrderedFloat(hi));
-        queries.push(Range {
-            lt: None,
-            gt: None,
-            gte: Some(lo),
-            lte: Some(hi),
-        });
+        queries.push(Range::from_bounds(lo..=hi));
         queries.push(Range {
             lt: Some(hi),
             gt: Some(lo),
             gte: None,
             lte: None,
         });
+        queries.push(Range::from_bounds(lo..=lo));
+        // One-sided ranges
         queries.push(Range {
             lt: None,
-            gt: None,
-            gte: Some(lo),
-            lte: Some(lo),
+            gt: Some(lo),
+            gte: None,
+            lte: None,
         });
+        queries.push(Range::from_bounds(..=hi));
+    }
+    for &value in &stored_values {
+        let value = OrderedFloat(value);
+        for (lt, gt, gte, lte) in [
+            (None, None, Some(value), Some(value)),
+            (Some(value), None, None, None),
+            (None, Some(value), None, None),
+            (None, None, Some(value), None),
+            (None, None, None, Some(value)),
+        ] {
+            queries.push(Range { lt, gt, gte, lte });
+        }
     }
 
     let deleted = empty_deleted();
@@ -1171,10 +1145,6 @@ fn test_block_index_fallback_equivalence() {
 #[test]
 fn test_block_index_preopen() {
     let _scope = ambient::test_guard();
-    use common::universal_io::{CachedFs, CachedReadFs as _, MmapFile, Populate, ReadOnly};
-
-    use crate::index::field_index::numeric_index::on_disk_numeric_index::OnDiskNumericIndex;
-
     type Storage = ReadOnly<MmapFile>;
     type RoFs = <Storage as common::universal_io::UniversalRead>::Fs;
 
@@ -1186,7 +1156,6 @@ fn test_block_index_preopen() {
     let deleted = empty_deleted();
 
     // Same order as the segment open path: snapshot, then preopen, then open.
-    use common::universal_io::UniversalReadFs as _;
     let fs = RoFs::from_context(Default::default()).unwrap();
     let mut cached_fs = CachedFs::new(fs.clone(), temp_dir.path()).unwrap();
     cached_fs.cache_file_info().unwrap();
@@ -1194,7 +1163,7 @@ fn test_block_index_preopen() {
         OnDiskNumericIndex::<FloatPayloadType, Storage>::preopen(
             &cached_fs,
             temp_dir.path(),
-            Populate::PreferBackground,
+            Memory::Cached,
         )
         .unwrap()
     );
@@ -1206,7 +1175,7 @@ fn test_block_index_preopen() {
     let index = OnDiskNumericIndex::<FloatPayloadType, Storage>::open(
         &cached_fs,
         temp_dir.path(),
-        Populate::PreferBackground,
+        Memory::Cached,
         &deleted,
     )
     .unwrap()
@@ -1222,14 +1191,14 @@ fn test_block_index_preopen() {
         OnDiskNumericIndex::<FloatPayloadType, Storage>::preopen(
             &cached_fs,
             temp_dir.path(),
-            Populate::PreferBackground,
+            Memory::Cached,
         )
         .unwrap()
     );
     let index = OnDiskNumericIndex::<FloatPayloadType, Storage>::open(
         &cached_fs,
         temp_dir.path(),
-        Populate::PreferBackground,
+        Memory::Cached,
         &deleted,
     )
     .unwrap()

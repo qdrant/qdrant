@@ -118,16 +118,18 @@ impl<S: UniversalReadExt> ReadOnlyBoolIndex<S> {
 #[cfg(test)]
 mod tests {
     use common::ambient;
-    use common::bitvec::BitSlice;
+    use common::bitvec::{BitSlice, BitVec};
     use common::sorted_slice::SortedSlice;
     use common::universal_io::{
-        CachedFs, CachedReadFs, MmapFile, Populate, ReadOnly, UniversalRead, UniversalReadFs,
+        CachedFs, CachedReadFs, IsNotFound as _, MmapFile, Populate, ReadOnly, UniversalRead,
+        UniversalReadFs,
     };
     use itertools::Itertools as _;
     use rstest::rstest;
     use serde_json::json;
     use tempfile::TempDir;
 
+    use super::super::immutable_bool_index::ImmutableBoolIndex;
     use super::super::mutable_bool_index::{FALSES_DIRNAME, MutableBoolIndex, TRUES_DIRNAME};
     use super::super::read_ops::BoolIndexRead;
     use super::ReadOnlyBoolIndex;
@@ -240,8 +242,6 @@ mod tests {
         #[case] preload: bool,
     ) {
         let _scope = ambient::test_guard();
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         let dir = TempDir::with_prefix("read_only_bool_index_live_reload").unwrap();
 
         // Initial on-disk state: points 0..=5.
@@ -366,17 +366,10 @@ mod tests {
         assert_eq!(card(&reloaded, false), 3);
     }
 
-    /// A partial on-disk layout — exactly one of the `trues` / `falses` flag
-    /// directories present — is corrupt storage: `open` surfaces an error in
-    /// either direction, rather than silently reporting a missing index.
     /// Deleted points are cleared like in the writable immutable index: when the index
     /// opens, and on live reload.
     #[test]
     fn deleted_points_are_cleared_like_immutable_index() {
-        use common::bitvec::BitVec;
-
-        use super::super::immutable_bool_index::ImmutableBoolIndex;
-
         let dir = TempDir::with_prefix("read_only_bool_index_deleted").unwrap();
         let fixture = [json!(true), json!(false), json!([true, false]), json!(true)];
         let mut builder = ImmutableBoolIndex::builder(dir.path()).unwrap();
@@ -460,6 +453,11 @@ mod tests {
         assert_eq!(read_only.count_indexed_points().unwrap(), 2);
     }
 
+    /// A partial on-disk layout — exactly one of the `trues` / `falses` flag
+    /// directories present — fails `open` in either direction, rather than
+    /// silently reporting a missing index. The error is not-found (naming the
+    /// missing half): that is what a follower sees when the leader removes the
+    /// segment between the two opens, and it must be able to retry on it.
     #[test]
     fn open_inconsistent_storage_errors() {
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
@@ -478,18 +476,24 @@ mod tests {
         // `trues` present, `falses` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(FALSES_DIRNAME)).unwrap();
-        assert!(
+        let Err(err) =
             ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
-                .is_err()
-        );
+        else {
+            panic!("half-present bool index must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+        assert!(err.to_string().contains(FALSES_DIRNAME), "{err}");
 
         // `falses` present, `trues` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(TRUES_DIRNAME)).unwrap();
-        assert!(
+        let Err(err) =
             ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
-                .is_err()
-        );
+        else {
+            panic!("half-present bool index must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+        assert!(err.to_string().contains(TRUES_DIRNAME), "{err}");
     }
 
     /// Opening must not read the flags files — that whole-file scan is the cost

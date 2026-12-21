@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
+use ahash::AHashSet;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use serde_json::Value;
 
@@ -24,6 +25,7 @@ use crate::index::field_index::numeric_index::{
 use crate::index::field_index::{
     CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition, PayloadFieldIndexRead,
 };
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -64,6 +66,27 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidMapIndex(idx) => idx.filter(condition),
             ReadOnlyFieldIndex::NullIndex(idx) => idx.filter(condition),
             ReadOnlyFieldIndex::Nested(idx) => idx.filter(condition),
+        }
+    }
+
+    fn filter_into(
+        &self,
+        condition: &FieldCondition,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::DatetimeIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::KeywordIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::FloatIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::BoolIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::GeoIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::UuidIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::FullTextIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::NullIndex(idx) => idx.filter_into(condition, sink),
+            ReadOnlyFieldIndex::Nested(idx) => idx.filter_into(condition, sink),
         }
     }
 
@@ -213,30 +236,30 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         Ok(match self {
             ReadOnlyFieldIndex::IntIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::DatetimeIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::IntMapIndex(idx) => {
-                MapIndexRead::values_count(idx, point_id).unwrap_or(0)
+                MapIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::KeywordIndex(idx) => {
-                MapIndexRead::values_count(idx, point_id).unwrap_or(0)
+                MapIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::FloatIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::BoolIndex(idx) => BoolIndexRead::values_count(idx, point_id)?,
-            ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_count(idx, point_id),
+            ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_count(idx, point_id)?,
             ReadOnlyFieldIndex::UuidIndex(idx) => {
-                NumericIndexRead::values_count(idx, point_id).unwrap_or(0)
+                NumericIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::FullTextIndex(idx) => {
-                FullTextIndexRead::values_count(idx, point_id)
+                FullTextIndexRead::values_count(idx, point_id)?
             }
             ReadOnlyFieldIndex::UuidMapIndex(idx) => {
-                MapIndexRead::values_count(idx, point_id).unwrap_or(0)
+                MapIndexRead::values_count(idx, point_id)?.unwrap_or(0)
             }
             ReadOnlyFieldIndex::NullIndex(idx) => NullIndexRead::values_count(idx, point_id)?,
             ReadOnlyFieldIndex::Nested(idx) => idx.values_count(point_id)?,
@@ -245,26 +268,31 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
 
     fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         Ok(match self {
-            ReadOnlyFieldIndex::IntIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::IntIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::DatetimeIndex(idx) => {
-                NumericIndexRead::values_is_empty(idx, point_id)
+                NumericIndexRead::values_is_empty(idx, point_id)?
             }
-            ReadOnlyFieldIndex::IntMapIndex(idx) => MapIndexRead::values_is_empty(idx, point_id),
-            ReadOnlyFieldIndex::KeywordIndex(idx) => MapIndexRead::values_is_empty(idx, point_id),
-            ReadOnlyFieldIndex::FloatIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => MapIndexRead::values_is_empty(idx, point_id)?,
+            ReadOnlyFieldIndex::KeywordIndex(idx) => MapIndexRead::values_is_empty(idx, point_id)?,
+            ReadOnlyFieldIndex::FloatIndex(idx) => {
+                NumericIndexRead::values_is_empty(idx, point_id)?
+            }
             ReadOnlyFieldIndex::BoolIndex(idx) => BoolIndexRead::values_is_empty(idx, point_id)?,
-            ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_is_empty(idx, point_id),
-            ReadOnlyFieldIndex::UuidIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::GeoIndex(idx) => GeoIndexRead::values_is_empty(idx, point_id)?,
+            ReadOnlyFieldIndex::UuidIndex(idx) => NumericIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::FullTextIndex(idx) => {
-                FullTextIndexRead::values_is_empty(idx, point_id)
+                FullTextIndexRead::values_is_empty(idx, point_id)?
             }
-            ReadOnlyFieldIndex::UuidMapIndex(idx) => MapIndexRead::values_is_empty(idx, point_id),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => MapIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::NullIndex(idx) => NullIndexRead::values_is_empty(idx, point_id)?,
             ReadOnlyFieldIndex::Nested(idx) => idx.values_is_empty(point_id)?,
         })
     }
 
-    fn value_retriever<'a, 'q>(&'a self) -> OperationResult<Option<VariableRetrieverFn<'q>>>
+    fn value_retriever<'a, 'q>(
+        &'a self,
+        queried_points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<Option<VariableRetrieverFn<'q>>>
     where
         'a: 'q,
     {
@@ -276,15 +304,15 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         Ok(match self {
             ReadOnlyFieldIndex::IntIndex(idx) => Some(idx.value_retriever()),
             ReadOnlyFieldIndex::DatetimeIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::IntMapIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::KeywordIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => Some(idx.value_retriever(queried_points)?),
+            ReadOnlyFieldIndex::KeywordIndex(idx) => Some(idx.value_retriever(queried_points)?),
             ReadOnlyFieldIndex::FloatIndex(idx) => Some(idx.value_retriever()),
             ReadOnlyFieldIndex::BoolIndex(idx) => Some(idx.value_retriever()?),
             ReadOnlyFieldIndex::GeoIndex(idx) => Some(idx.value_retriever()),
             ReadOnlyFieldIndex::UuidIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::UuidMapIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => Some(idx.value_retriever(queried_points)?),
             ReadOnlyFieldIndex::FullTextIndex(_) | ReadOnlyFieldIndex::NullIndex(_) => None,
-            ReadOnlyFieldIndex::Nested(idx) => idx.value_retriever()?,
+            ReadOnlyFieldIndex::Nested(idx) => idx.value_retriever(queried_points)?,
         })
     }
 
@@ -337,7 +365,7 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Option<Vec<ScoredPointOffset>>> {
         match self {

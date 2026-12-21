@@ -4,13 +4,15 @@
 //! A set is either a dense bitset over all point offsets of the segment or a sorted list of
 //! offsets. The bitset costs `total_points / 8` bytes to allocate and zero no matter how
 //! few points it holds, so it only pays off when the set is large or checked many times.
-//! [`PointSet::union`] and [`PointSet::intersection`] merge the posting lists of one clause
-//! into a single set, so a clause pays for at most one bitset.
+//! [`PointSetBuilder`] reads a dense posting list straight into a bitset, without
+//! collecting it first. [`PointSet::union_sets`] and [`PointSet::intersection_sets`] merge
+//! the posting lists of one clause into a single set, reusing one of their bitsets.
 
 use common::bitvec::BitVec;
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use common::types::PointOffsetType;
 
+use super::point_sink::PointSink;
 use crate::common::operation_error::{OperationError, OperationResult};
 
 /// Cost model constants, in nanoseconds, measured with a micro-benchmark of
@@ -44,6 +46,15 @@ impl PointSetContext {
             total_points,
             expected_checks: 0,
         }
+    }
+
+    /// Whether a posting list of about `expected_len` points is read into a bitset rather
+    /// than a sorted list: only when the bitset is no larger than the list and cheaper
+    /// for the expected checks.
+    fn posting_prefers_bits(&self, expected_len: usize) -> bool {
+        let list_bytes = expected_len.saturating_mul(size_of::<PointOffsetType>());
+        let bits_bytes = self.total_points.div_ceil(8);
+        list_bytes >= bits_bytes && self.prefer_bits(expected_len, false)
     }
 
     /// Whether a bitset is cheaper than a sorted list for a set of `len` points.
@@ -122,6 +133,53 @@ impl PointSet {
         PointSet::Sorted(points)
     }
 
+    /// Points that match any of `sets`. Reuses one of the bitsets, if any, for the result.
+    pub fn union_sets(sets: Vec<PointSet>, context: PointSetContext) -> Self {
+        let (mut bitsets, lists) = split_sets(sets);
+        let Some(mut bits) = bitsets.pop() else {
+            return Self::union(lists, context);
+        };
+        for other in &bitsets {
+            or_bits(&mut bits, other);
+        }
+        for point in lists.into_iter().flatten() {
+            set_bit(&mut bits, point);
+        }
+        PointSet::Bits(bits)
+    }
+
+    /// Points that match every one of `sets`. Allocates at most one new bitset.
+    pub fn intersection_sets(sets: Vec<PointSet>, context: PointSetContext) -> Self {
+        let (bitsets, lists) = split_sets(sets);
+        let mut bitsets = bitsets.into_iter();
+        let mut result = if !lists.is_empty() {
+            Self::intersection(lists, context)
+        } else if let Some(first) = bitsets.next() {
+            PointSet::Bits(first)
+        } else {
+            // See `intersection`: callers never build an intersection of nothing.
+            return PointSet::Sorted(Vec::new());
+        };
+        for bits in bitsets {
+            result = result.retain_in(&bits);
+        }
+        result
+    }
+
+    /// Keep only the points that are also in `bits`.
+    fn retain_in(self, bits: &BitVec) -> Self {
+        match self {
+            PointSet::Bits(mut own) => {
+                and_bits(&mut own, bits);
+                PointSet::Bits(own)
+            }
+            PointSet::Sorted(mut points) => {
+                points.retain(|&point| bits.get(point as usize).is_some_and(|bit| *bit));
+                PointSet::Sorted(points)
+            }
+        }
+    }
+
     /// Points that match any of `postings`.
     pub fn union(postings: Vec<Vec<PointOffsetType>>, context: PointSetContext) -> Self {
         let total_len: usize = postings.iter().map(Vec::len).sum();
@@ -193,6 +251,130 @@ impl PointSet {
     }
 }
 
+/// Builds the [`PointSet`] of a posting list of about `expected_len` points from the
+/// points an index pushes into it, without collecting them first.
+///
+/// A bitset is filled straight from the pushed points when the merged set prefers one
+/// and the bitset is no larger than the list would be. A dense posting then never holds
+/// a list of 4 bytes per point, which `collect` grows by doubling: up to 12 bytes per
+/// point while it reallocates. A sparse posting is collected into a sorted list, so a
+/// clause with several of them holds small lists rather than one bitset each. Nothing
+/// is allocated until the first point arrives.
+#[derive(Debug)]
+pub struct PointSetBuilder {
+    context: PointSetContext,
+    expected_len: usize,
+    state: BuilderState,
+}
+
+#[derive(Debug)]
+enum BuilderState {
+    /// No point pushed yet.
+    Empty,
+    Bits(BitVec),
+    /// Unsorted, possibly repeated points.
+    List(Vec<PointOffsetType>),
+}
+
+impl PointSetBuilder {
+    /// A builder for a posting list of about `expected_len` points.
+    pub fn for_posting(expected_len: usize, context: PointSetContext) -> Self {
+        Self {
+            context,
+            expected_len,
+            state: BuilderState::Empty,
+        }
+    }
+
+    /// The set of the pushed points.
+    pub fn build(self) -> PointSet {
+        match self.state {
+            BuilderState::Empty => PointSet::Sorted(Vec::new()),
+            BuilderState::Bits(bits) => PointSet::Bits(bits),
+            BuilderState::List(mut points) => {
+                sort_unique(&mut points);
+                PointSet::Sorted(points)
+            }
+        }
+    }
+
+    fn start(&self) -> BuilderState {
+        let Self {
+            context,
+            expected_len,
+            state: _,
+        } = *self;
+        if context.posting_prefers_bits(expected_len) {
+            BuilderState::Bits(BitVec::repeat(false, context.total_points))
+        } else {
+            // A list never needs more than one bitset worth of memory up front, even if
+            // the estimation is far off.
+            let max_reserved = context.total_points.div_ceil(8) / size_of::<PointOffsetType>();
+            BuilderState::List(Vec::with_capacity(expected_len.min(max_reserved)))
+        }
+    }
+}
+
+impl PointSink for PointSetBuilder {
+    fn push(&mut self, point: PointOffsetType) {
+        if let BuilderState::Empty = self.state {
+            self.state = self.start();
+        }
+        match &mut self.state {
+            BuilderState::Bits(bits) => set_bit(bits, point),
+            BuilderState::List(points) => points.push(point),
+            BuilderState::Empty => unreachable!("started above"),
+        }
+    }
+
+    fn extend_from_slice(&mut self, points: &[PointOffsetType]) {
+        if points.is_empty() {
+            return;
+        }
+        if let BuilderState::Empty = self.state {
+            self.state = self.start();
+        }
+        match &mut self.state {
+            BuilderState::Bits(bits) => {
+                for &point in points {
+                    set_bit(bits, point);
+                }
+            }
+            BuilderState::List(list) => list.extend_from_slice(points),
+            BuilderState::Empty => unreachable!("started above"),
+        }
+    }
+}
+
+/// Bitsets and sorted lists of `sets`, apart.
+fn split_sets(sets: Vec<PointSet>) -> (Vec<BitVec>, Vec<Vec<PointOffsetType>>) {
+    let mut bitsets = Vec::new();
+    let mut lists = Vec::new();
+    for set in sets {
+        match set {
+            PointSet::Bits(bits) => bitsets.push(bits),
+            PointSet::Sorted(points) => lists.push(points),
+        }
+    }
+    (bitsets, lists)
+}
+
+/// `bits |= other`, word by word. Both are sized for the same segment.
+fn or_bits(bits: &mut BitVec, other: &BitVec) {
+    debug_assert_eq!(bits.len(), other.len());
+    for (word, other) in bits.as_raw_mut_slice().iter_mut().zip(other.as_raw_slice()) {
+        *word |= *other;
+    }
+}
+
+/// `bits &= other`, word by word. Both are sized for the same segment.
+fn and_bits(bits: &mut BitVec, other: &BitVec) {
+    debug_assert_eq!(bits.len(), other.len());
+    for (word, other) in bits.as_raw_mut_slice().iter_mut().zip(other.as_raw_slice()) {
+        *word &= *other;
+    }
+}
+
 fn set_bit(bits: &mut BitVec, point: PointOffsetType) {
     // Ids beyond the segment's point count can't be candidates; ignore them.
     if let Some(mut bit) = bits.get_mut(point as usize) {
@@ -252,6 +434,18 @@ mod tests {
         }
     }
 
+    fn from_posting(
+        points: impl IntoIterator<Item = PointOffsetType>,
+        expected_len: usize,
+        context: PointSetContext,
+    ) -> PointSet {
+        let mut builder = PointSetBuilder::for_posting(expected_len, context);
+        for point in points {
+            builder.push(point);
+        }
+        builder.build()
+    }
+
     fn members(set: &PointSet, total: u32) -> Vec<PointOffsetType> {
         (0..total + 5).filter(|&id| set.contains(id)).collect()
     }
@@ -291,6 +485,78 @@ mod tests {
         let inter = PointSet::intersection(vec![a, b.clone()], ctx);
         assert!(matches!(inter, PointSet::Bits(_)));
         assert_eq!(members(&inter, total as u32), b);
+    }
+
+    #[test]
+    fn builder_fills_a_bitset_only_when_it_is_no_larger_than_the_list() {
+        let total = 64_000;
+        let ctx = context(total, total);
+        // 2000 points * 4 B = 8000 B = the bitset size: bitset.
+        let dense = from_posting((0..2000).rev(), 2000, ctx);
+        assert!(matches!(dense, PointSet::Bits(_)));
+        assert_eq!(
+            dense.iter().collect::<Vec<_>>(),
+            (0..2000).collect::<Vec<_>>()
+        );
+        // 1000 points: a list is smaller than the bitset.
+        let sparse = from_posting((0..1000).rev(), 1000, ctx);
+        assert!(matches!(sparse, PointSet::Sorted(_)));
+        assert_eq!(
+            sparse.iter().collect::<Vec<_>>(),
+            (0..1000).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn builder_takes_points_in_any_order_and_repeated() {
+        let total = 64_000;
+        let ctx = context(total, total);
+        // Two "postings" pushed one after another, overlapping, chunk by chunk.
+        let first: Vec<PointOffsetType> = (0..3000).collect();
+        let second: Vec<PointOffsetType> = (2000..5000).collect();
+        let expected: Vec<PointOffsetType> = (0..5000).collect();
+        for expected_len in [100, 5000] {
+            let mut builder = PointSetBuilder::for_posting(expected_len, ctx);
+            for chunk in first.chunks(128).chain(second.chunks(128)) {
+                builder.extend_from_slice(chunk);
+            }
+            builder.push(42);
+            let set = builder.build();
+            assert_eq!(set.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(set.len(), expected.len());
+        }
+        // Nothing pushed: an empty set, and nothing allocated for it.
+        let empty = PointSetBuilder::for_posting(total, ctx).build();
+        assert!(matches!(&empty, PointSet::Sorted(points) if points.capacity() == 0));
+    }
+
+    #[test]
+    fn set_merges_match_set_semantics_for_mixed_representations() {
+        let total = 50;
+        let bits = |points: &[PointOffsetType]| {
+            let mut bits = BitVec::repeat(false, total);
+            for &point in points {
+                set_bit(&mut bits, point);
+            }
+            PointSet::Bits(bits)
+        };
+        let sorted = |points: &[PointOffsetType]| PointSet::Sorted(points.to_vec());
+        let a = [1, 3, 7, 9, 42];
+        let b = [3, 4, 7, 8];
+        let c = [3, 7, 49];
+        for ctx in [context(total, 1), context(total, 1_000_000)] {
+            for (x, y, z) in [
+                (bits(&a), bits(&b), bits(&c)),
+                (bits(&a), sorted(&b), bits(&c)),
+                (sorted(&a), sorted(&b), bits(&c)),
+                (sorted(&a), sorted(&b), sorted(&c)),
+            ] {
+                let union = PointSet::union_sets(vec![x, y], ctx);
+                assert_eq!(members(&union, total as u32), vec![1, 3, 4, 7, 8, 9, 42]);
+                let inter = PointSet::intersection_sets(vec![union, bits(&b), z], ctx);
+                assert_eq!(members(&inter, total as u32), vec![3, 7]);
+            }
+        }
     }
 
     #[test]

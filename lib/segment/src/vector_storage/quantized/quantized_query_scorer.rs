@@ -93,6 +93,14 @@ where
         Ok(())
     }
 
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_stored_batch(ids, scores)
+    }
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
         self.quantized_data.score_internal(point_a, point_b)
     }

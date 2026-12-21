@@ -85,6 +85,11 @@ impl<'a> MutableCursors<'a> {
 }
 
 impl TermCursors for MutableCursors<'_> {
+    /// Reading a frequency after a seek costs a bitmap `rank`, so listing loses to the walk
+    /// from about 2,000 points. On 200k documents, listing 1,500 points takes 0.92 of the
+    /// walk's time, 2,000 points 1.06, and 4,999 points 1.70 (medians over the queries).
+    const MAX_LISTED_POINTS: usize = 1_500;
+
     fn current(&self, term: usize) -> Option<PointOffsetType> {
         self.cursors[term].as_ref()?.current
     }

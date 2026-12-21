@@ -36,7 +36,8 @@
 //!
 //! A `SetFlushInterval` op line changes the flush cadence from that point on, so the `Header`'s
 //! `flush_interval_sec` is the run's *initial* value, not necessarily the one in effect at the
-//! failing op.
+//! failing op. Likewise a `SetOptimizer` op line turns the optimizer on or off from that point on,
+//! so the `Header`'s `disable_optimizer` is only the run's initial state.
 //!
 //! `extra` = ids the engine has that the model doesn't.
 //! `missing` = ids the model has that the engine doesn't.
@@ -74,7 +75,7 @@ use fs_err::File;
 use segment::types::PointIdType;
 use serde_json::{Value, json};
 
-use super::op::{NamedVectors, Op};
+use super::op::{ModelFilter as _, NamedVectors, Op, OptimizerState, RescoreRequest};
 
 pub(super) struct Trace {
     writer: BufWriter<File>,
@@ -323,6 +324,24 @@ fn op_payload(op: &Op) -> Value {
         Op::ScrollFilteredByUrlPrefix(prefix) => json!({ "url_prefix": prefix }),
         Op::CountByUrlSubstring(substring) => json!({ "url_substring": substring }),
         Op::ScrollFilteredByUrlSubstring(substring) => json!({ "url_substring": substring }),
+        Op::CountByExpr(expr) | Op::ScrollByExpr(expr) | Op::DeleteByExpr(expr) => json!({
+            "filter": expr.filter(),
+        }),
+        Op::SearchByExpr {
+            vector_name,
+            limit,
+            exact,
+            expr,
+            ..
+        } => json!({
+            "vector_name": vector_name,
+            "limit": limit,
+            "exact": exact,
+            "filter": expr.filter(),
+        }),
+        Op::CountByNested(filter) | Op::ScrollFilteredByNested(filter) => {
+            json!({ "nested": filter })
+        }
         Op::ScrollOrdered(dir) => json!({ "direction": dir }),
         Op::Recommend {
             positive,
@@ -397,6 +416,46 @@ fn op_payload(op: &Op) -> Value {
         // The flush cadence in effect for the op events that follow, until the next
         // `SetFlushInterval` (the value is persisted, so restarts don't reset it).
         Op::SetFlushInterval(sec) => json!({ "flush_interval_sec": sec }),
+        // The optimizer state in effect for the op events that follow, until the next
+        // `SetOptimizer` (persisted, so restarts don't reset it).
+        Op::SetOptimizer(state) => json!({ "optimizer": match state {
+            OptimizerState::Enabled => "enabled",
+            OptimizerState::Disabled => "disabled",
+        } }),
+        Op::SearchRescore { requests, api } => json!({
+            "api": format!("{api:?}"),
+            "requests": requests
+                .iter()
+                .map(|request| {
+                    let RescoreRequest {
+                        vector_name,
+                        query: _,
+                        limit,
+                        offset,
+                        filter_num,
+                        quantization,
+                        with_payload,
+                        with_vector,
+                    } = request;
+                    json!({
+                        "vector_name": vector_name,
+                        "limit": limit,
+                        "offset": offset,
+                        "filter_num": filter_num,
+                        "quantization": quantization,
+                        "with_payload": with_payload,
+                        "with_vector": with_vector,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+        // The quantization config of `name` that the segments rebuilt from here on get
+        Op::SetQuantization { name, kind } => json!({
+            "name": name,
+            "quantization": kind.map(|kind| format!("{kind:?}")),
+        }),
+        // The strategy in effect for the searches that follow, until the next one (persisted)
+        Op::SetRescoringStrategy(strategy) => json!({ "rescoring_strategy": strategy }),
         Op::QueryText {
             text,
             limit,

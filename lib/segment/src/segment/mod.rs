@@ -1,7 +1,9 @@
 mod entry;
+pub(crate) mod file_observations;
 pub mod memory;
 mod search;
 mod segment_ops;
+mod snapshot_validation;
 pub mod vector_data_read;
 mod vector_name_ops;
 mod version_tracker;
@@ -10,6 +12,8 @@ pub mod snapshot;
 
 mod as_view;
 mod read_view;
+#[cfg(test)]
+pub(crate) use read_view::{FilteredReadPlan, StreamRead};
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +32,7 @@ use common::storage_version::StorageVersion;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use self::file_observations::FileObservations;
 use self::version_tracker::VersionTracker;
 use crate::common::operation_error::SegmentFailedState;
 use crate::id_tracker::IdTrackerEnum;
@@ -103,6 +108,8 @@ pub struct Segment {
     /// Pending changes log files found in the segment directory on load, part of this segment's
     /// state until removed, see [`crate::pending_changes::recover_pending_changes`]
     pub pending_changes_logs: Vec<PathBuf>,
+    /// When each file was last seen changing, to narrow the file versions of segment manifests
+    pub(crate) file_observations: FileObservations,
 }
 
 pub struct VectorData {

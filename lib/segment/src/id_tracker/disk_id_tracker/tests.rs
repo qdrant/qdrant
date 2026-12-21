@@ -1,14 +1,25 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use common::types::DeferredBehavior;
-use common::universal_io::{MmapFile, MmapFs, Populate};
+use common::universal_io::{
+    DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile, MmapFs, Populate,
+    UniversalReadFs,
+};
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 use tempfile::Builder;
 
+use super::on_disk_format::{
+    E2I_HEADER_SIZE, E2iHeader, I2E_HEADER_SIZE, I2eHeader, NUM_ENTRY_SIZE, SECTION_ALIGN,
+    UUID_ENTRY_SIZE, store_e2i, store_i2e,
+};
 use super::{DiskIdTracker, ReadOnlyDiskIdTracker, VersionsFormat, compact_versions};
 use crate::id_tracker::compressed::compressed_point_mappings::CompressedPointMappings;
 use crate::id_tracker::delete_versions::DeleteGating;
 use crate::id_tracker::immutable_id_tracker::ImmutableIdTracker;
+use crate::id_tracker::immutable_id_tracker::read_only::ReadOnlyImmutableIdTracker;
 use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
 use crate::id_tracker::read_only_tracker_enum::ReadOnlyIdTrackerEnum;
 use crate::id_tracker::{IdTracker, IdTrackerRead};
@@ -208,12 +219,15 @@ fn iter_from_boundaries() {
     let dir = Builder::new().prefix("disk").tempdir().unwrap();
     let disk = DiskIdTracker::<MmapFile>::new(&MmapFs, dir.path(), &versions, mappings).unwrap();
 
+    let ids: Vec<_> = immutable.point_mappings().iter_external().collect();
     let starts = [
         None,
         Some(PointIdType::NumId(0)),
         Some(PointIdType::NumId(u64::MAX)),
         Some(PointIdType::Uuid(uuid::Uuid::from_u128(0))),
         Some(PointIdType::Uuid(uuid::Uuid::from_u128(u128::MAX))),
+        Some(ids[ids.len() / 4]),
+        Some(ids[ids.len() * 3 / 4]),
     ];
     for start in starts {
         let expected: Vec<_> = immutable.point_mappings().iter_from(start).collect();
@@ -291,8 +305,6 @@ fn is_uuid_sidecar_written_and_listed() {
 
 #[test]
 fn iter_random_yields_all_live_points() {
-    use std::collections::HashSet;
-
     let (versions, mappings) = make_data(9);
     let immutable = build_immutable(&versions, mappings.clone());
     let expected: HashSet<(PointIdType, u32)> =
@@ -363,9 +375,60 @@ fn deletion_and_live_reload() {
         assert_eq!(read_only.external_id(*offset), None);
     }
 
+    // The reader keeps its deleted count in step with the deleted set, and a reload with
+    // nothing new leaves it alone.
+    assert_eq!(read_only.deleted_point_count(), disk.deleted_point_count());
+    assert!(read_only.live_reload(&MmapFs).unwrap().deleted.is_empty());
+    assert_eq!(read_only.deleted_point_count(), disk.deleted_point_count());
+
     // Batch lookups agree with the single-point paths after the deletions too.
     assert_batch_parity(&disk);
     assert_batch_parity(&read_only);
+}
+
+/// The writable tracker's cached deleted count follows every delete path, counts a point once,
+/// and matches a fresh count after reopening.
+#[test]
+fn deleted_count_follows_drops() {
+    let (versions, mappings) = make_data(6);
+    let dir = Builder::new().prefix("disk").tempdir().unwrap();
+    let mut disk =
+        DiskIdTracker::<MmapFile>::new(&MmapFs, dir.path(), &versions, mappings).unwrap();
+
+    let bitslice_count =
+        |disk: &DiskIdTracker<MmapFile>| disk.deleted_point_bitslice().count_ones();
+    let initial = disk.deleted_point_count();
+    assert_eq!(initial, bitslice_count(&disk));
+
+    let live: Vec<(PointIdType, u32)> = disk.point_mappings().iter_from(None).take(20).collect();
+    let (by_external, by_internal) = live.split_at(10);
+
+    for (external_id, _) in by_external {
+        disk.drop(*external_id, None).unwrap();
+    }
+    // Dropping again by external id finds nothing live.
+    disk.drop(by_external[0].0, None).unwrap();
+    assert_eq!(disk.deleted_point_count(), initial + 10);
+
+    for (_, offset) in by_internal {
+        disk.drop_internal(*offset, None).unwrap();
+    }
+    // An already deleted slot, by either path, is not counted twice.
+    disk.drop_internal(by_internal[0].1, None).unwrap();
+    disk.drop_internal(by_external[0].1, None).unwrap();
+    assert_eq!(disk.deleted_point_count(), initial + 20);
+    assert_eq!(disk.deleted_point_count(), bitslice_count(&disk));
+
+    disk.mapping_flusher()().unwrap();
+    disk.versions_flusher()().unwrap();
+    let expected = disk.deleted_point_count();
+    drop(disk);
+
+    let reopened = DiskIdTracker::<MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+    assert_eq!(reopened.deleted_point_count(), expected);
+    let read_only =
+        ReadOnlyDiskIdTracker::<MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+    assert_eq!(read_only.deleted_point_count(), expected);
 }
 
 /// Live-reload staleness regression (audit cases 1+2): the `deleted` file is
@@ -375,14 +438,6 @@ fn deletion_and_live_reload() {
 #[test]
 fn deletion_and_live_reload_disk_cache() {
     let _scope = common::ambient::test_guard();
-    use std::sync::Arc;
-
-    use common::universal_io::{
-        DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, UniversalReadFs,
-    };
-
-    use crate::id_tracker::immutable_id_tracker::read_only::ReadOnlyImmutableIdTracker;
-
     let dir = Builder::new().prefix("disk").tempdir().unwrap();
     let remote_root = dir.path().join("remote");
     let local_root = dir.path().join("local");
@@ -468,11 +523,6 @@ fn deletion_and_live_reload_disk_cache() {
 /// offsets must land exactly at the section ends implied by the written bytes.
 #[test]
 fn on_disk_sections_are_aligned() {
-    use super::on_disk_format::{
-        E2I_HEADER_SIZE, E2iHeader, I2E_HEADER_SIZE, I2eHeader, NUM_ENTRY_SIZE, SECTION_ALIGN,
-        UUID_ENTRY_SIZE, store_e2i, store_i2e,
-    };
-
     assert_eq!(I2E_HEADER_SIZE % SECTION_ALIGN, 0);
     assert_eq!(E2I_HEADER_SIZE % SECTION_ALIGN, 0);
 

@@ -1,13 +1,19 @@
 use std::io::Write;
+use std::sync::Arc;
 
-use common::types::PointOffsetType;
-use common::universal_io::{MmapFile, MmapFs};
+use common::types::{DeferredBehavior, PointOffsetType};
+use common::universal_io::{
+    DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile, MmapFs, UniversalReadFs,
+};
 use fs_err as fs;
 use tempfile::Builder;
 
 use super::{LiveReloadResult, ReadOnlyAppendableIdTracker, TrackerProbe};
 use crate::id_tracker::mutable_id_tracker::MutableIdTracker;
 use crate::id_tracker::mutable_id_tracker::mappings_storage::mappings_path;
+use crate::id_tracker::mutable_id_tracker::update_only::{
+    MappingOperation, UpdateOnlyAppendableIdTracker,
+};
 use crate::id_tracker::mutable_id_tracker::versions_storage::versions_path;
 use crate::id_tracker::{IdTracker, IdTrackerRead};
 use crate::types::{PointIdType, SeqNumberType};
@@ -309,12 +315,10 @@ fn test_live_reload_serves_update_versioned_alongside_newer_pending_one() {
 
 #[test]
 fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
-    use crate::id_tracker::mutable_id_tracker::update_only::MappingOperation::Insert;
-    use crate::id_tracker::mutable_id_tracker::update_only::UpdateOnlyAppendableIdTracker as Writer;
     let dir = Builder::new().prefix("reload_relink").tempdir().unwrap();
     let resume = || {
         let view = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
-        Writer::new(
+        UpdateOnlyAppendableIdTracker::new(
             &MmapFs,
             dir.path(),
             view.max_claimed_internal_id(),
@@ -325,13 +329,13 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
     };
     let mut writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[0], &[100]).unwrap();
     let mut reader = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
 
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[1], &[101]).unwrap();
     // The first reload reports slot 1, but a component fails, preventing publication.
@@ -341,11 +345,11 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
 
     // A store at slot 2 fails. Recovery relinks 1 and commits another point at 3.
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(200.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(200.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[3], &[103]).unwrap();
     let fresh = reader.live_reload(&MmapFs, None).unwrap();
@@ -366,13 +370,10 @@ fn test_live_reload_relink_restores_an_unpublished_committed_slot() {
 
 #[test]
 fn test_live_reload_repeated_relinks_keep_the_published_slot() {
-    use crate::id_tracker::mutable_id_tracker::update_only::MappingOperation::Insert;
-    use crate::id_tracker::mutable_id_tracker::update_only::UpdateOnlyAppendableIdTracker as Writer;
-
     let dir = Builder::new().prefix("reload_relink").tempdir().unwrap();
     let resume = || {
         let view = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
-        Writer::new(
+        UpdateOnlyAppendableIdTracker::new(
             &MmapFs,
             dir.path(),
             view.max_claimed_internal_id(),
@@ -383,18 +384,18 @@ fn test_live_reload_repeated_relinks_keep_the_published_slot() {
     };
     let mut writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[0], &[100]).unwrap();
     let mut reader = ReadOnlyTracker::open(&MmapFs, dir.path(), None).unwrap();
 
     // A failed update to point 100, followed by recovery and a successful other insert.
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(200.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(200.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[2], &[102]).unwrap();
     let mut pending = reader.live_reload(&MmapFs, None).unwrap();
@@ -404,11 +405,11 @@ fn test_live_reload_repeated_relinks_keep_the_published_slot() {
 
     // Another failed update to 100, recovery, and successful insert of a third point.
     writer
-        .insert_operations(&MmapFs, &[Insert(100.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(100.into())])
         .unwrap();
     writer = resume();
     writer
-        .insert_operations(&MmapFs, &[Insert(300.into())])
+        .insert_operations(&MmapFs, &[MappingOperation::Insert(300.into())])
         .unwrap();
     writer.set_internal_versions(&MmapFs, &[4], &[104]).unwrap();
     let fresh = reader.live_reload(&MmapFs, None).unwrap();
@@ -866,12 +867,6 @@ fn test_probe_changes_anchors_max_committed_id_and_detects_pure_delete() {
 #[test]
 fn test_probe_committed_over_disk_cache() {
     let _scope = common::ambient::test_guard();
-    use std::sync::Arc;
-
-    use common::universal_io::{
-        DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, UniversalReadFs,
-    };
-
     let tmp = Builder::new()
         .prefix("disk_cache_tracker")
         .tempdir()
@@ -918,4 +913,83 @@ fn test_probe_committed_over_disk_cache() {
         },
         "probe_committed over DiskCache must report changed after inserts"
     );
+}
+
+/// A writer that recovers an abandoned relocation (its mappings flushed, its version not) must
+/// leave the point on its previous copy for every reader of the log, also once a later version
+/// write covers the abandoned slots. Writing a version past them extends the versions file with
+/// zero-filled gaps, after which those slots look committed to a reader of the log.
+#[test]
+fn recovered_relocation_survives_covered_abandoned_slots() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let relocated = PointIdType::NumId(203);
+    let resolve = |tracker: &dyn Fn(PointIdType) -> Option<PointOffsetType>| tracker(relocated);
+
+    {
+        let mut writer = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+        insert(&mut writer, relocated, 0, 53);
+        insert(&mut writer, PointIdType::NumId(7), 1, 54);
+        flush(&writer);
+
+        // Relocate twice, then crash after flushing mappings only
+        insert(&mut writer, relocated, 2, 600);
+        insert(&mut writer, relocated, 3, 601);
+        writer.mapping_flusher()().unwrap();
+    }
+
+    // A follower that was live across the crash holds the abandoned inserts as pending
+    let mut live_follower = ReadOnlyTracker::open(&MmapFs, segment_dir.path(), None).unwrap();
+    assert_eq!(
+        live_follower.internal_id_with_behavior(relocated, DeferredBehavior::WithDeferred),
+        Some(0),
+    );
+
+    {
+        // Writer restarts and recovers
+        let mut writer = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+        writer.fix_inconsistencies().unwrap();
+        assert_eq!(
+            resolve(&|id| writer.internal_id_with_behavior(id, DeferredBehavior::WithDeferred)),
+            Some(0),
+        );
+
+        // A new point lands above the abandoned slots: their versions become zero-filled gaps
+        assert_eq!(writer.total_point_count(), 4);
+        insert(&mut writer, PointIdType::NumId(8), 4, 700);
+        flush(&writer);
+    }
+    assert_eq!(
+        fs::metadata(versions_path(segment_dir.path()))
+            .unwrap()
+            .len(),
+        5 * size_of::<SeqNumberType>() as u64,
+        "the abandoned slots must be covered for this test to mean anything",
+    );
+
+    let writer = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+    assert_eq!(
+        writer.internal_id_with_behavior(relocated, DeferredBehavior::WithDeferred),
+        Some(0),
+        "writer reopened over covered abandoned slots",
+    );
+    assert_eq!(writer.internal_version(0), Some(53));
+
+    let fresh_follower = ReadOnlyTracker::open(&MmapFs, segment_dir.path(), None).unwrap();
+    assert_eq!(
+        fresh_follower.internal_id_with_behavior(relocated, DeferredBehavior::WithDeferred),
+        Some(0),
+        "follower opened over covered abandoned slots",
+    );
+
+    let result = reload(&mut live_follower, None);
+    assert_eq!(
+        live_follower.internal_id_with_behavior(relocated, DeferredBehavior::WithDeferred),
+        Some(0),
+        "live follower reloaded over covered abandoned slots",
+    );
+    assert!(
+        !result.inserted.contains(&2) && !result.inserted.contains(&3),
+        "abandoned slots must never be reported as inserted: {result:?}",
+    );
+    assert_in_sync(&live_follower, &writer);
 }

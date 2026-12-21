@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collection::collection_state;
-use collection::config::CollectionConfigInternal;
+use collection::config::{CollectionConfigInternal, RescoringStrategy};
 use collection::operations::config_diff::{
     CollectionParamsDiff, DiffConfig as _, HnswConfigDiff, OptimizersConfigDiff,
     QuantizationConfigDiff,
@@ -25,6 +25,9 @@ use crate::content_manager::collection_meta_ops::UpdateCollection;
 use crate::content_manager::collection_meta_ops::{TestSlowDown, TestTransientError};
 use crate::content_manager::errors::StorageResult;
 use crate::quota::QuotaConfig;
+use crate::shared_indexing::SharedIndexingConfig;
+
+mod display;
 
 /// A single change a consensus operation makes
 #[derive(Clone, Debug, PartialEq)]
@@ -141,8 +144,8 @@ pub enum Action {
         method: ShardTransferMethod,
     },
 
-    /// Delete points copied from the scale-down target into the remaining shards
-    DeleteMigratedPoints {
+    /// Mark the remaining shards for cleanup of points copied from the scale-down target
+    MarkScaleDownReceivers {
         collection: CollectionId,
         key: ReshardKey,
     },
@@ -212,6 +215,10 @@ pub enum Action {
         config: QuotaConfig,
     },
 
+    SetSharedIndexing {
+        config: SharedIndexingConfig,
+    },
+
     /// Introduce the requested delay on the selected peers
     #[cfg(feature = "staging")]
     TestSlowDown(TestSlowDown),
@@ -251,7 +258,7 @@ impl Action {
             | Action::InitLocalShard { collection, .. }
             | Action::RegisterTransfer { collection, .. }
             | Action::SetTransferMethod { collection, .. }
-            | Action::DeleteMigratedPoints { collection, .. }
+            | Action::MarkScaleDownReceivers { collection, .. }
             | Action::RevertHashRing { collection, .. }
             | Action::SetReshardingState { collection, .. }
             | Action::SetReshardingStage { collection, .. }
@@ -270,7 +277,8 @@ impl Action {
             | Action::UpdateAliases { .. }
             | Action::SetPeerMetadata { .. }
             | Action::SetClusterMetadataKey { .. }
-            | Action::SetQuotaConfig { .. } => None,
+            | Action::SetQuotaConfig { .. }
+            | Action::SetSharedIndexing { .. } => None,
 
             // Staging actions only pause or interrupt application on this peer.
             #[cfg(feature = "staging")]
@@ -306,6 +314,7 @@ pub enum CollectionConfigDiff {
     SparseVectors(SparseVectorsConfig),
     StrictMode(StrictModeConfig),
     Metadata(Payload),
+    RescoringStrategy(RescoringStrategy),
 }
 
 impl CollectionConfigDiff {
@@ -360,11 +369,18 @@ impl CollectionConfigDiff {
                 });
             }
 
-            // Metadata is merged, not replaced, and a null value removes its key
-            CollectionConfigDiff::Metadata(metadata) => match &mut config.metadata {
-                Some(current) => current.merge(metadata),
-                None => config.metadata = Some(metadata.clone()),
-            },
+            // Metadata update is merged into existing metadata, and a `null` value removes its key.
+            //
+            // If collection has no metadata yet, saving the update as is would store `null` values:
+            // `{"a": 1, "b": null}` would be saved with `"b": null`.
+            // Merging into empty metadata removes `null` values on the first update too.
+            CollectionConfigDiff::Metadata(metadata) => {
+                config.metadata.get_or_insert_default().merge(metadata);
+            }
+
+            CollectionConfigDiff::RescoringStrategy(strategy) => {
+                config.rescoring_strategy = *strategy;
+            }
         }
 
         Ok(())
@@ -390,6 +406,7 @@ pub fn apply_collection_config_diffs(
         sparse_vectors,
         strict_mode_config,
         metadata,
+        rescoring_strategy,
     } = update;
 
     let diffs = [
@@ -409,6 +426,7 @@ pub fn apply_collection_config_diffs(
             .clone()
             .map(CollectionConfigDiff::StrictMode),
         metadata.clone().map(CollectionConfigDiff::Metadata),
+        rescoring_strategy.map(CollectionConfigDiff::RescoringStrategy),
     ];
 
     let mut applied = Vec::new();

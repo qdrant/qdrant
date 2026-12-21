@@ -4,6 +4,7 @@ mod consensus;
 mod greeting;
 mod issues_setup;
 mod migrations;
+mod remote_indexing;
 mod settings;
 mod snapshots;
 mod startup;
@@ -21,7 +22,10 @@ use ::common::ambient;
 use ::common::budget::{ResourceBudget, get_io_budget};
 use ::common::cpu::get_cpu_budget;
 use ::common::flags::{feature_flags, init_feature_flags};
-use ::common::fs::{FsCheckResult, check_fs_info, check_mmap_functionality};
+use ::common::fs::{
+    FsCheckResult, MMAP_UPDATES_MTIME_CHECK_RESULT, check_fs_info, check_mmap_functionality,
+    check_mmap_updates_mtime,
+};
 use ::common::low_memory::init_low_memory_mode;
 use ::common::memory_usage::set_resident_bytes_reader;
 use ::common::mmap::MULTI_MMAP_SUPPORT_CHECK_RESULT;
@@ -53,9 +57,11 @@ use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_reporting::TelemetryReporter;
 use crate::greeting::welcome;
 use crate::migrations::single_to_cluster::handle_existing_collections;
-use crate::settings::Settings;
+use crate::settings::{ResourceLimitsConfig, Settings};
 use crate::snapshots::{recover_full_snapshot, recover_snapshots};
-use crate::startup::{remove_started_file_indicator, touch_started_file_indicator};
+use crate::startup::{
+    raise_open_files_limit, remove_started_file_indicator, touch_started_file_indicator,
+};
 
 #[cfg(jemalloc)]
 #[global_allocator]
@@ -131,7 +137,7 @@ struct Args {
     /// If it doesn't have - it'll remove other peers from voters promote
     ///             the current peer to the leader and the single member of the cluster.
     ///             It'll also compact consensus WAL to force snapshot
-    #[arg(long, action, default_value_t = false)]
+    #[arg(long, action, default_value_t = false, env = "QDRANT_REINIT")]
     reinit: bool,
 }
 
@@ -139,12 +145,13 @@ struct Args {
 // Helpers
 //
 
-/// Install `ring` as the default rustls CryptoProvider.
+/// Install `aws-lc-rs` as the default rustls CryptoProvider.
 ///
-/// reqwest 0.13 "rustls" feature pulls in aws-lc-rs; we install ring
-/// explicitly to use the same provider as before.
+/// Installed explicitly so that all TLS users (actix, tonic, reqwest) share the same
+/// provider. Unlike `ring`, `aws-lc-rs` supports post-quantum key exchange
+/// (X25519MLKEM768), which rustls prefers by default.
 fn install_default_crypto_provider() {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default CryptoProvider");
 }
@@ -408,9 +415,22 @@ fn main() -> anyhow::Result<()> {
 
     setup_panic_hook(reporting_enabled, reporting_id.to_string());
 
+    if let Some(delay_sec) = settings.startup_delay_sec.filter(|&sec| sec > 0) {
+        log::warn!("Delaying startup by {delay_sec} seconds (startup_delay_sec)");
+        std::thread::sleep(Duration::from_secs(delay_sec));
+    }
+
     //
     // Runtime tuning knobs
     //
+
+    if settings
+        .resource_limits
+        .as_ref()
+        .is_some_and(ResourceLimitsConfig::raise_open_files_limit)
+    {
+        raise_open_files_limit();
+    }
 
     set_global(settings.storage.mmap_advice);
 
@@ -472,6 +492,12 @@ fn main() -> anyhow::Result<()> {
     settings.validate_and_warn();
 
     //
+    // Remote indexing
+    //
+
+    remote_indexing::init_remote_indexing(&settings);
+
+    //
     // Storage directory & filesystem compatibility
     //
 
@@ -479,6 +505,16 @@ fn main() -> anyhow::Result<()> {
 
     let mmaps_working = check_filesystem_compatibility(&settings.storage.storage_path);
     let _ = MULTI_MMAP_SUPPORT_CHECK_RESULT.set(mmaps_working);
+
+    let mmap_updates_mtime = check_mmap_updates_mtime(&settings.storage.storage_path)
+        .unwrap_or_else(|err| {
+            log::warn!(
+                "Unable to check whether writes through mmap update file modification times for storage path {}: {err}",
+                settings.storage.storage_path.display(),
+            );
+            false
+        });
+    let _ = MMAP_UPDATES_MTIME_CHECK_RESULT.set(mmap_updates_mtime);
 
     // Report feature flags that are enabled for easier debugging
     let flags = feature_flags();
@@ -606,7 +642,7 @@ fn main() -> anyhow::Result<()> {
             TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
 
-        telemetry_collector = Arc::new(tokio::sync::Mutex::new(telemetry));
+        telemetry_collector = Arc::new(telemetry);
 
         // `raft` crate uses `slog` crate so it is needed to use `slog_stdlog::StdLog` to forward
         // logs from it to `log` crate
@@ -639,6 +675,19 @@ fn main() -> anyhow::Result<()> {
         .expect("Can't initialize consensus");
 
         handles.push(handle);
+
+        // Marker cleanup needs an up-to-date hash ring, the health checker enables it once this
+        // peer caught up. It only advances on `/readyz` calls, drive it until then. This ends
+        // right after startup, and doesn't wait for readiness: a shard that never heals would
+        // keep marker cleanup off.
+        if let Some(health_checker) = health_checker.clone() {
+            let _catch_up_handle = runtime_handle.spawn(async move {
+                while !health_checker.is_caught_up() {
+                    health_checker.notify_task();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
 
         let toc_arc_clone = toc_arc.clone();
         let consensus_state_clone = consensus_state.clone();
@@ -692,8 +741,11 @@ fn main() -> anyhow::Result<()> {
             TelemetryCollector::new(settings.clone(), dispatcher_arc.clone(), reporting_id);
 
         tonic_telemetry_collector = telemetry.tonic_telemetry_collector.clone();
-        telemetry_collector = Arc::new(tokio::sync::Mutex::new(telemetry));
+        telemetry_collector = Arc::new(telemetry);
         health_checker = None;
+
+        // No consensus to catch up with
+        runtime_handle.block_on(toc_arc.enable_marker_cleanup());
     };
 
     //

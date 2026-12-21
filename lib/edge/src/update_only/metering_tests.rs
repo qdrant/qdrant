@@ -228,7 +228,7 @@ fn dense_datatypes_and_quantization_have_separate_byte_sizes() {
 }
 
 #[test]
-fn multivectors_without_hnsw_have_no_indexing_charge_even_with_quantization() {
+fn multivectors_without_hnsw_charge_their_quantized_copy_only() {
     let mut config = test_config();
     let params = config.vectors.get_mut(VECTOR_NAME).unwrap();
     params.size = 3;
@@ -241,16 +241,27 @@ fn multivectors_without_hnsw_have_no_indexing_charge_even_with_quantization() {
         payload_m: Some(0),
         ..Default::default()
     });
-    config.quantization_config = Some(serde_json::from_str(r#"{"binary":{}}"#).unwrap());
     let point = resolved(VectorInternal::MultiDense(
         MultiDenseVectorInternal::new_unchecked(vec![vec![1.0; 3], vec![2.0; 3]]),
     ));
+
+    // No graph and no quantized copy: nothing indexes the vectors.
+    assert_eq!(
+        UpdateMetering::new(&config, []).measure(&point).unwrap(),
+        UpdateBytes {
+            updated_bytes: 14,
+            indexed_bytes: 0
+        }
+    );
+
+    // The quantized copy is built without a graph too: 2 rows of 3 bits, a byte each.
+    config.quantization_config = Some(serde_json::from_str(r#"{"binary":{}}"#).unwrap());
     let metering = UpdateMetering::new(&config, []);
     assert_eq!(
         metering.measure(&point).unwrap(),
         UpdateBytes {
             updated_bytes: 14,
-            indexed_bytes: 0
+            indexed_bytes: 2
         }
     );
 
@@ -263,7 +274,18 @@ fn multivectors_without_hnsw_have_no_indexing_charge_even_with_quantization() {
         metering.measure(&retained).unwrap(),
         UpdateBytes {
             updated_bytes: 14,
-            indexed_bytes: 0
+            indexed_bytes: 2
+        }
+    );
+
+    // ColBERT-like rows at the serverless default: 8-bit turbo, a byte per dimension.
+    config.quantization_config =
+        Some(serde_json::from_str(r#"{"turbo":{"bits":"bits8"}}"#).unwrap());
+    assert_eq!(
+        UpdateMetering::new(&config, []).measure(&retained).unwrap(),
+        UpdateBytes {
+            updated_bytes: 14,
+            indexed_bytes: 6
         }
     );
 }
@@ -376,4 +398,46 @@ fn retained_vector_without_a_meter_is_rejected_before_decoding() {
         err.contains("Missing update metering schema"),
         "unknown name must not be decoded as sparse: {err}"
     );
+}
+
+#[test]
+fn usage_in_splits_a_batch_by_point_version() {
+    let config = test_config();
+    let metering = UpdateMetering::new(&config, []);
+    let (_dir, writer) = writer(config);
+
+    let set_payload = PayloadOperation(PayloadOps::SetPayload(SetPayloadOp {
+        payload: payload_json! { "a": 1 },
+        points: Some(vec![PointId::NumId(2)]),
+        filter: None,
+        key: None,
+    }));
+    let operations = [
+        (1, PointOperation(UpsertPoints(PointsList(vec![point(1)])))),
+        (2, PointOperation(UpsertPoints(PointsList(vec![point(2)])))),
+        (3, set_payload),
+        (4, PointOperation(UpsertPoints(PointsList(vec![point(3)])))),
+    ];
+    let (_, outcome) = writer.apply_batch_metered(operations, &metering).unwrap();
+
+    // Point 2 is folded into operation 3, so 1..=2 only pays for point 1.
+    let first = outcome.usage_in(1..=2);
+    let second = outcome.usage_in(3..=4);
+    assert_eq!(
+        first,
+        UpdateBytes {
+            updated_bytes: 6,
+            indexed_bytes: 4
+        }
+    );
+    assert_eq!(
+        second,
+        UpdateBytes {
+            updated_bytes: 6 + r#"{"a":1}"#.len() as u64 + 4,
+            indexed_bytes: 8
+        }
+    );
+    let mut sum = first;
+    sum += second;
+    assert_eq!(sum, outcome.usage);
 }

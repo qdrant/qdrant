@@ -17,9 +17,6 @@ use crate::blocked::Micro;
 use crate::codes::{Codebook, Codes2, Codes4, Codes8};
 use crate::operands::KernelElem;
 
-/// Codes the i32 accumulators hold without overflow, see the module.
-pub(crate) const MAX_CODES: usize = 1 << 16;
-
 /// How a code type unpacks into i16 pairs: one pair step is two depth codes.
 pub(crate) trait Unpack: KernelElem + crate::scratch::Plain {
     /// Elements per group of two steps.

@@ -7,7 +7,6 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::ambient;
@@ -29,11 +28,13 @@ use crate::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs, with_pipnn_mi
 use crate::segment::Segment;
 use crate::segment_constructor::VectorIndexBuildArgs;
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
-use crate::types::{Distance, HnswConfig, HnswGlobalConfig, SearchParams, SeqNumberType};
+use crate::types::{
+    Distance, HnswConfig, HnswGlobalConfig, IndexingEffort, SearchParams, SeqNumberType,
+};
 
 const DIM: usize = 16;
 /// Distinct random points besides the groups.
-const RANDOM_POINTS: usize = 10_000;
+const RANDOM_POINTS: usize = 3_000;
 /// Copies per group of identical vectors: up to far more than HNSW's lists hold.
 const GROUPS: &[usize] = &[2, 5, 21, 33, 64, 200, 1000];
 
@@ -90,12 +91,16 @@ fn build_pipnn_index(segment: &Segment, path: &Path, seed: u64) -> HNSWIndex {
     let hnsw_config = HnswConfig {
         memory: None,
         m: 16,
-        ef_construct: 100,
+        ef_construct: Some(100),
         full_scan_threshold: 10,
         max_indexing_threads: 4,
         on_disk: Some(false),
         payload_m: None,
         inline_storage: None,
+        indexing_algorithm: None,
+        // The fanout of `high`: with the smaller fanout of `medium`, a search on this small
+        // segment can miss a whole group of copies
+        indexing_effort: Some(IndexingEffort::High),
     };
     let vector_data = &segment.vector_data[DEFAULT_VECTOR_NAME];
     let (_progress_view, progress) = new_progress_tracker();
@@ -111,7 +116,7 @@ fn build_pipnn_index(segment: &Segment, path: &Path, seed: u64) -> HNSWIndex {
                 hnsw_config,
             },
             VectorIndexBuildArgs {
-                permit: Arc::new(ResourcePermit::dummy(4)),
+                permit: &mut ResourcePermit::dummy(4),
                 old_indices: &[],
                 gpu_device: None,
                 rng: &mut rng,

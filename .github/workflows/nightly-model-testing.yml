@@ -125,8 +125,11 @@ jobs:
       # Which passes broke is the first thing triage needs: non-edge vs edge isolates
       # follower/append-only divergences. Rendered here rather than in the issue template
       # so the template stays a plain fill-in-the-blanks form.
+      # Also runs on cancellation: GitHub-hosted jobs are killed at 6h, and both passes share
+      # that budget, so a slow non-edge pass can cancel the edge pass mid-run. Without this,
+      # such a night ends silently with no issue and no Edge coverage.
       - name: Describe which passes failed
-        if: ${{ failure() && github.event_name == 'schedule' }}
+        if: ${{ (failure() || cancelled()) && github.event_name == 'schedule' }}
         env:
           BUILD: ${{ steps.build.outcome }}
           NON_EDGE: ${{ steps.non_edge.conclusion }}
@@ -136,8 +139,14 @@ jobs:
           [ "$BUILD" = failure ] && failed+=("build")
           [ "$NON_EDGE" = failure ] && failed+=("non-edge")
           [ "$EDGE" = failure ] && failed+=("edge")
-          if [ "${#failed[@]}" -eq 0 ]; then
+          cancelled=()
+          [ "$BUILD" = cancelled ] && cancelled+=("build")
+          [ "$NON_EDGE" = cancelled ] && cancelled+=("non-edge")
+          [ "$EDGE" = cancelled ] && cancelled+=("edge")
+          if [ "${#failed[@]}" -eq 0 ] && [ "${#cancelled[@]}" -eq 0 ]; then
             summary="no model-testing pass, the job broke around them (build=$BUILD, non-edge=$NON_EDGE, edge=$EDGE)"
+          elif [ "${#failed[@]}" -eq 0 ]; then
+            summary=""
           elif [ "${#failed[@]}" -eq 1 ] && [ "$BUILD" = failure ]; then
             summary="build (passes skipped)"
           elif [ "${#failed[@]}" -eq 2 ] && [ "$BUILD" != failure ]; then
@@ -147,11 +156,17 @@ jobs:
             summary=$(IFS=', '; echo "${failed[*]}" | sed 's/, \([^,]*\)$/ and \1/')
             summary="$summary only"
           fi
+          if [ "${#cancelled[@]}" -gt 0 ]; then
+            names=$(IFS=', '; echo "${cancelled[*]}" | sed 's/, \([^,]*\)$/ and \1/')
+            note="cancelled: $names (job hit the 6h limit or was cancelled by hand; check the run)"
+            summary="${summary:+$summary; }$note"
+          fi
           echo "FAILED_PASSES=$summary" >> "$GITHUB_ENV"
         shell: bash
-      # Only alert for unattended nightly failures; dispatch/PR runs are watched live.
+      # Only alert for unattended nightly failures and cancellations; dispatch/PR runs are
+      # watched live.
       - name: Open issue on failure
-        if: ${{ failure() && github.event_name == 'schedule' }}
+        if: ${{ (failure() || cancelled()) && github.event_name == 'schedule' }}
         continue-on-error: true
         uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
         env:

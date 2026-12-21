@@ -17,8 +17,8 @@ use common::mmap::{transmute_to_u8, transmute_to_u8_slice};
 use common::storage_version::StorageVersion;
 use common::types::PointOffsetType;
 use common::universal_io::{
-    CachedReadFs, MmapFs, OpenOptions, Populate, ReadBytesItem, UioResult, UniversalRead,
-    UniversalReadFs, UniversalWrite, UserData, read_json_via,
+    CachedReadFs, MmapFs, OpenOptions, Populate, ReadBytesItem, UioResult, UniversalIoError,
+    UniversalRead, UniversalReadFs, UniversalWrite, UserData, read_json_via,
 };
 use serde::{Deserialize, Serialize};
 use zerocopy::{FromBytes, Immutable, KnownLayout};
@@ -359,13 +359,33 @@ impl<W: Weight, S: UniversalRead + Debug + 'static> InvertedIndexCompressedMmap<
 
     /// Reads the headers of all posting lists as one contiguous, sequential range.
     fn read_all_headers(&self) -> UioResult<ACow<'_>> {
+        // Fail on overflow rather than wrap, so we never read fewer headers than posting lists
+        let headers_len = self
+            .file_header
+            .posting_count
+            .checked_mul(Self::HEADER_SIZE)
+            .ok_or_else(corrupted_index)?;
         let headers = self.storage.read_bytes(
-            0..(self.file_header.posting_count * Self::HEADER_SIZE) as u64,
+            0..headers_len as u64,
             Sequential,
             align_of::<PostingListFileHeader<W>>(),
         )?;
         HwMetric::VectorIoRead.bump(headers.len());
         Ok(headers)
+    }
+
+    /// Validate every posting list in the index, see [`CompressedPostingListView::validate`].
+    ///
+    /// Must pass before searching an index from an untrusted source, such as a snapshot.
+    pub fn validate(&self) -> UioResult<()> {
+        self.for_each_view(|dim, view| {
+            view.validate().map_err(|reason| {
+                UniversalIoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Sparse index posting list {dim} is corrupted: {reason}"),
+                ))
+            })
+        })
     }
 
     /// Calls `callback` for each posting list view in the file.
@@ -598,7 +618,7 @@ impl<W: Weight, S: UniversalRead + Debug + 'static> InvertedIndexCompressedMmap<
 #[cfg(test)]
 mod tests {
     use common::ambient;
-    use common::universal_io::MmapFile;
+    use common::universal_io::{CachedFs, CachedReadFs, MmapFile};
     use tempfile::Builder;
 
     use super::*;
@@ -750,8 +770,6 @@ mod tests {
     #[tokio::test]
     async fn preopen_then_open_ro_through_cached_fs() {
         let _scope = ambient::async_test_guard();
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         let mut builder = InvertedIndexBuilder::new();
         builder.add(1, [(1, 10.0), (2, 10.0), (3, 10.0)].into());
         builder.add(2, [(1, 20.0), (3, 20.0)].into());

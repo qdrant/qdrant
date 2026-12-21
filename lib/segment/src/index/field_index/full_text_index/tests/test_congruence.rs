@@ -11,9 +11,12 @@ use tempfile::{Builder, TempDir};
 
 use crate::common::operation_error::OperationResult;
 use crate::data_types::index::{TextIndexParams, TextScoringParams};
+use crate::data_types::query_context::TextFieldStats;
 use crate::fixtures::payload_fixtures::random_full_text_payload;
 use crate::index::field_index::field_index_base::{PayloadFieldIndex, PayloadFieldIndexRead};
-use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead;
+use crate::index::field_index::full_text_index::full_text_index_read::{
+    FullTextIndexRead, fill_text_statistics,
+};
 use crate::index::field_index::full_text_index::inverted_index::{
     ARRAY_BOUNDARY_SENTINEL, Document, ParsedQuery, TokenId, TokenSet,
 };
@@ -131,7 +134,7 @@ fn reopen_index(
     // are responsible for the cumulative deletion mask.
     let mut deleted = BitVec::repeat(false, num_points);
     for point_id in 0..num_points as PointOffsetType {
-        if index.values_is_empty(point_id) {
+        if index.values_is_empty(point_id).unwrap() {
             deleted.set(point_id as usize, true);
         }
     }
@@ -311,12 +314,12 @@ fn test_congruence(
         assert_eq!(index_a.points_count(), index_b.points_count());
         for point_id in 0..POINT_COUNT as PointOffsetType {
             assert_eq!(
-                index_a.values_count(point_id),
-                index_b.values_count(point_id),
+                index_a.values_count(point_id).unwrap(),
+                index_b.values_count(point_id).unwrap(),
             );
             assert_eq!(
-                index_a.values_is_empty(point_id),
-                index_b.values_is_empty(point_id),
+                index_a.values_is_empty(point_id).unwrap(),
+                index_b.values_is_empty(point_id).unwrap(),
             );
         }
 
@@ -361,7 +364,7 @@ fn test_congruence(
             if !deleted {
                 let field_condition = FieldCondition::new_values_count(
                     JsonPath::new(FIELD_NAME),
-                    ValuesCount::from(0..10),
+                    ValuesCount::from_bounds(0..10),
                 );
                 let cardinality_a =
                     index_a.estimate_query_cardinality(&parsed_query_a, &field_condition);
@@ -370,11 +373,31 @@ fn test_congruence(
                 assert_eq!(cardinality_a, cardinality_b);
             }
 
-            for point_id in 0..POINT_COUNT as PointOffsetType {
-                assert_eq!(
-                    index_a.check_match(&parsed_query_a, point_id).unwrap(),
-                    index_b.check_match(&parsed_query_b, point_id).unwrap(),
-                );
+            // All and any of the tokens, checked one by one and in a batch.
+            let any_query = |query: &ParsedQuery| match query {
+                ParsedQuery::AllTokens(tokens) => ParsedQuery::AnyTokens(tokens.clone()),
+                ParsedQuery::AnyTokens(_) | ParsedQuery::Phrase(_) => unreachable!(),
+            };
+            for (query_a, query_b) in [
+                (parsed_query_a.clone(), parsed_query_b.clone()),
+                (any_query(&parsed_query_a), any_query(&parsed_query_b)),
+            ] {
+                let mut batch_a = vec![None; POINT_COUNT];
+                let mut batch_b = vec![None; POINT_COUNT];
+                let points = || (0..POINT_COUNT).map(|i| (i, i as PointOffsetType));
+                index_a
+                    .check_match_batch(&query_a, points(), |i, matched| batch_a[i] = Some(matched))
+                    .unwrap();
+                index_b
+                    .check_match_batch(&query_b, points(), |i, matched| batch_b[i] = Some(matched))
+                    .unwrap();
+                assert_eq!(batch_a, batch_b);
+
+                for point_id in 0..POINT_COUNT as PointOffsetType {
+                    let matched = index_a.check_match(&query_a, point_id).unwrap();
+                    assert_eq!(matched, index_b.check_match(&query_b, point_id).unwrap());
+                    assert_eq!(Some(matched), batch_a[point_id as usize]);
+                }
             }
 
             assert_eq!(
@@ -401,7 +424,7 @@ fn test_congruence(
                 if !deleted {
                     let field_condition = FieldCondition::new_values_count(
                         JsonPath::new(FIELD_NAME),
-                        ValuesCount::from(0..10),
+                        ValuesCount::from_bounds(0..10),
                     );
                     assert_eq!(
                         index_a.estimate_query_cardinality(&parsed_query_a, &field_condition),
@@ -644,7 +667,7 @@ fn a_value_without_tokens_is_not_a_document(#[values(false, true)] phrase_matchi
 
     for (index, _temp_dir, index_type) in &built {
         assert!(
-            index.values_is_empty(1),
+            index.values_is_empty(1).unwrap(),
             "{index_type:?} indexed a token for a punctuation-only value",
         );
         assert_eq!(
@@ -689,9 +712,6 @@ fn removing_a_value_without_tokens_keeps_the_count(#[values(false, true)] phrase
 /// probed into it, three walk it. `rare` is always walked.
 #[rstest]
 fn corpus_frequencies_agree_between_probe_and_walk(#[values(false, true)] phrase_matching: bool) {
-    use crate::data_types::query_context::TextFieldStats;
-    use crate::index::field_index::full_text_index::full_text_index_read::fill_text_statistics;
-
     let _scope = ambient::test_guard();
     let is_stopped = std::sync::atomic::AtomicBool::new(false);
     let points = 3 * posting_list::CHUNK_LEN as PointOffsetType;

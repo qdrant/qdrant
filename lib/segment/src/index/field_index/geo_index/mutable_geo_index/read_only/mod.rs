@@ -93,9 +93,9 @@ mod tests {
         assert_eq!(index.max_values_per_point(), 2);
 
         // Per-point values reconstructed into `point_to_values`.
-        assert_eq!(index.values_count(0), 1);
-        assert_eq!(index.values_count(2), 2);
-        assert_eq!(index.get_values(0).unwrap().count(), 1);
-        assert_eq!(index.get_values(2).unwrap().count(), 2);
+        assert_eq!(index.values_count(0).unwrap(), 1);
+        assert_eq!(index.values_count(2).unwrap(), 2);
+        assert_eq!(index.get_values(0).unwrap().unwrap().count(), 1);
+        assert_eq!(index.get_values(2).unwrap().unwrap().count(), 2);
     }
 }

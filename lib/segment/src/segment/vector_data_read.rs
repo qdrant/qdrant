@@ -4,7 +4,7 @@ use atomic_refcell::AtomicRef;
 
 use crate::index::{VectorIndexEnum, VectorIndexRead};
 use crate::segment::VectorData;
-use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
+use crate::vector_storage::{RawScorerBuilder, VectorStorageEnum, VectorStorageRead};
 
 /// Read-only view over a single named vector entry of a segment.
 ///
@@ -16,7 +16,7 @@ pub trait VectorDataRead {
     where
         Self: 'a;
 
-    type StorageRef<'a>: Deref<Target: VectorStorageRead>
+    type StorageRef<'a>: Deref<Target: VectorStorageRead + RawScorerBuilder + Sized>
     where
         Self: 'a;
 

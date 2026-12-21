@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Utc};
 use collection::config::{
     CollectionConfigInternal, CollectionParams, IdTrackerParams, PayloadStorageParams,
-    ShardingMethod,
+    RescoringStrategy, ShardingMethod,
 };
 use collection::operations::config_diff::{
     CollectionParamsDiff, HnswConfigDiff, OptimizersConfigDiff, QuantizationConfigDiff,
@@ -46,6 +46,35 @@ pub(crate) static CREATE_CUSTOM_SHARDS_IN_INITIALIZING_STATE: LazyLock<semver::V
 /// ignore the parameter and silently build a flattened index instead.
 pub static NESTED_PAYLOAD_INDEX_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.19.3-dev").unwrap());
+
+/// First version that rejects a committed [`CreateNamedVector`] for a sparse vector named `""`.
+/// Older peers accept and apply it, so consensus may only reject it once every peer runs this
+/// version. Otherwise upgraded and old peers would apply the same entry differently.
+pub static REJECT_EMPTY_SPARSE_VECTOR_NAME_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.3-dev").unwrap());
+
+/// First version that applies a transfer start operation in this order:
+/// set the destination replica state first and register the transfer last.
+///
+/// Once every peer runs this version, a registered transfer means the start was applied completely.
+///
+/// Older peers register the transfer first. If such a peer crashed in between the two steps,
+/// the transfer is registered, but the replica state might not be set yet.
+pub(crate) static REGISTER_TRANSFER_LAST_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
+
+/// First version that aborts the transfers of a shard when consensus drops the shard. Older peers
+/// keep these transfers registered, so consensus may only abort them once every peer runs this
+/// version. Otherwise upgraded and old peers would apply the same entry differently.
+pub(crate) static ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
+
+/// First version that resumes a replica removal whose shard was dropped by the scale-up abort it
+/// triggered, instead of rejecting the missing shard.
+///
+/// Older peers reject it, so consensus may only resume it once every peer runs this version.
+pub(crate) static RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
 
 // *Operation wrapper structure is only required for better OpenAPI generation
 
@@ -178,6 +207,10 @@ pub struct CreateCollection {
     #[serde(default)]
     #[validate(nested)]
     pub id_tracker: Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Default: `auto`, the strategy recommended by this version (`by_shard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
     /// Custom params for HNSW index. If none - values from service configuration file are used.
     #[validate(nested)]
     pub hnsw_config: Option<HnswConfigDiff>,
@@ -310,7 +343,23 @@ pub struct CreateCollectionOperation {
 }
 
 impl CreateCollectionOperation {
+    /// Operation for a create collection request.
     pub fn new(
+        collection_name: String,
+        create_collection: CreateCollection,
+    ) -> StorageResult<Self> {
+        create_collection.validate_hnsw_limits().map_err(|errs| {
+            StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
+        })?;
+
+        Self::for_existing_collection(collection_name, create_collection)
+    }
+
+    /// Operation for a collection that exists already: restored from a snapshot, or moved from
+    /// standalone to cluster mode. Unlike [`Self::new`], it skips the limits for new requests in
+    /// [`hnsw_request_limits`](super::hnsw_request_limits), which a collection created before
+    /// they existed may exceed.
+    pub fn for_existing_collection(
         collection_name: String,
         create_collection: CreateCollection,
     ) -> StorageResult<Self> {
@@ -383,6 +432,11 @@ pub struct UpdateCollection {
     /// Individual keys can be removed by setting their value to `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Payload>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Takes effect on the next search; nothing is rebuilt. `auto` returns to the strategy
+    /// recommended by this version. If none - it is left unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
 }
 
 /// Operation for updating parameters of the existing collection
@@ -407,6 +461,7 @@ impl UpdateCollectionOperation {
                 sparse_vectors: None,
                 strict_mode_config: None,
                 metadata: None,
+                rescoring_strategy: None,
             },
             shard_replica_changes: None,
         }
@@ -416,8 +471,12 @@ impl UpdateCollectionOperation {
         collection_name: String,
         update_collection: UpdateCollection,
     ) -> StorageResult<Self> {
-        // API-layer-independent validation, see `CreateCollectionOperation::new`.
+        // API-layer-independent validation, see `CreateCollectionOperation::for_existing_collection`.
         update_collection.validate().map_err(|errs| {
+            StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
+        })?;
+
+        update_collection.validate_hnsw_limits().map_err(|errs| {
             StorageError::bad_input(validation::label_errors("Validation error in body", &errs))
         })?;
 
@@ -541,6 +600,38 @@ pub struct CreateNamedVector {
     pub config: shard::operations::vector_name_ops::VectorNameConfig,
 }
 
+impl CreateNamedVector {
+    /// Validate the new vector's name, with the same rules as
+    /// [`CreateCollectionOperation::validate_vector_names`].
+    ///
+    /// Sparse vectors can't use the empty name: it is the name of the unnamed dense vector,
+    /// and both would share a storage directory in a segment.
+    pub fn validate_vector_name(&self) -> StorageResult<()> {
+        let Self {
+            collection_name: _,
+            vector_name,
+            config,
+        } = self;
+
+        common::validation::validate_vector_name(vector_name).map_err(|err| {
+            StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
+        })?;
+
+        match config {
+            shard::operations::vector_name_ops::VectorNameConfig::Dense(_) => {}
+            shard::operations::vector_name_ops::VectorNameConfig::Sparse(_) => {
+                if vector_name == DEFAULT_VECTOR_NAME {
+                    return Err(StorageError::bad_input(
+                        "Sparse vector name cannot be empty",
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash, Clone)]
 pub struct DeleteNamedVector {
     pub collection_name: String,
@@ -589,6 +680,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             uuid,
             metadata,
             created_at,
+            rescoring_strategy,
         } = value;
 
         let CollectionParams {
@@ -614,6 +706,7 @@ impl From<CollectionConfigInternal> for CreateCollection {
             on_disk_payload,
             payload,
             id_tracker,
+            rescoring_strategy: Some(rescoring_strategy),
             hnsw_config: Some(hnsw_config.into()),
             wal_config: Some(wal_config.into()),
             optimizers_config: Some(optimizer_config.into()),

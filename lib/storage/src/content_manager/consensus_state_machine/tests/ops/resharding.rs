@@ -67,6 +67,132 @@ fn resharding_start_up_replay() {
 }
 
 #[test]
+fn resharding_start_up_partial_replay() {
+    let state = auto_resharding_state(2);
+    let operation = resharding_op(ReshardingOperation::Start(resharding_key(
+        ReshardingDirection::Up,
+        2,
+    )));
+
+    let mut machine = state_machine(state.clone());
+    let Ok(Plan { actions, .. }) = machine.apply(&operation) else {
+        panic!("starting scale-up resharding should be accepted");
+    };
+    let goal = machine.state().clone();
+
+    // Replay after creating the target shard must not count it as the last shard
+    for cut in 0..=actions.len() {
+        let mut partial = state.clone();
+        for action in &actions[..cut] {
+            partial.apply_action(action);
+        }
+
+        let mut replay = state_machine(partial);
+        let outcome = replay.apply(&operation);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(replay.state(), &goal);
+    }
+}
+
+#[test]
+fn resharding_start_up_reject_target() {
+    // Existing shards, including the last one, and a gap after the last shard
+    for shard_id in [0, 1, 3] {
+        resharding_start_rejects_without_change(
+            auto_resharding_state(2),
+            resharding_key(ReshardingDirection::Up, shard_id),
+        );
+    }
+
+    // Shard 0 of a single-shard collection would derive zero shards on abort
+    resharding_start_rejects_without_change(
+        auto_resharding_state(1),
+        resharding_key(ReshardingDirection::Up, 0),
+    );
+
+    // Shard `u32::MAX` would derive a shard count that doesn't fit into `u32` on start
+    let mut state = auto_resharding_state(1);
+    let collection = state.collections.get_mut(COLLECTION).expect("collection");
+    let last_shard = collection.shards[&0].clone();
+    collection.shards.insert(u32::MAX - 1, last_shard);
+
+    resharding_start_rejects_without_change(
+        state,
+        resharding_key(ReshardingDirection::Up, u32::MAX),
+    );
+}
+
+#[test]
+fn resharding_start_down_reject_target() {
+    // Shards other than the last one
+    for shard_id in [0, 1] {
+        resharding_start_rejects_without_change(
+            auto_resharding_state(3),
+            resharding_key(ReshardingDirection::Down, shard_id),
+        );
+    }
+}
+
+#[test]
+fn resharding_start_up_custom_reject_target() {
+    let shard_key = ShardKey::from("north");
+    let mut state = custom_sharding_state();
+    add_shard_key(&mut state, shard_key.clone(), &[1]);
+    add_shard_key(&mut state, "south".into(), &[2]);
+
+    // A shard of this key, a shard of another key, and a gap after the last shard
+    for shard_id in [1, 2, 4] {
+        let mut key = resharding_key(ReshardingDirection::Up, shard_id);
+        key.shard_key = Some(shard_key.clone());
+
+        resharding_start_rejects_without_change(state.clone(), key);
+    }
+}
+
+#[test]
+fn resharding_start_down_custom_reject_target() {
+    let shard_key = ShardKey::from("north");
+    let mut state = custom_sharding_state();
+    add_shard_key(&mut state, shard_key.clone(), &[1, 2]);
+    add_shard_key(&mut state, "south".into(), &[3]);
+
+    // Shard of another key
+    let mut key = resharding_key(ReshardingDirection::Down, 3);
+    key.shard_key = Some(shard_key);
+
+    resharding_start_rejects_without_change(state, key);
+}
+
+#[test]
+fn resharding_start_down_custom() {
+    let shard_key = ShardKey::from("north");
+    let mut state = custom_sharding_state();
+    add_shard_key(&mut state, shard_key.clone(), &[1, 2]);
+    add_shard_key(&mut state, "south".into(), &[3]);
+
+    // Not the last shard of the key, but still one of its shards
+    let mut key = resharding_key(ReshardingDirection::Down, 1);
+    key.shard_key = Some(shard_key);
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Start(key)));
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+fn resharding_start_rejects_without_change(state: ClusterState, key: ReshardKey) {
+    let mut machine = state_machine(state.clone());
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Start(key.clone())));
+
+    assert!(
+        matches!(outcome, Err(StorageError::BadRequest { .. })),
+        "starting resharding with {key:?} should be rejected, got {outcome:?}",
+    );
+    assert_eq!(machine.state(), &state);
+}
+
+#[test]
 fn resharding_start_up_reject_missing_shard_key() {
     let shard_key = ShardKey::from("north");
     let mut state = custom_sharding_state();
@@ -231,6 +357,106 @@ fn resharding_finish_down() {
     assert!(collection.resharding.is_none());
 }
 
+/// Scale-up into shard 1 up to the write hash ring commit. The replica of the new shard is still
+/// `Resharding`.
+fn resharding_up_write_committed() -> (ConsensusStateMachine, ReshardKey) {
+    let key = resharding_key(ReshardingDirection::Up, 1);
+    let mut state = auto_resharding_state(1);
+    add_peer(&mut state, PEER_ID, None);
+
+    let mut machine = state_machine(state);
+    for operation in [
+        ReshardingOperation::Start(key.clone()),
+        ReshardingOperation::CommitRead(key.clone()),
+        ReshardingOperation::CommitWrite(key.clone()),
+    ] {
+        machine
+            .apply(&resharding_op(operation))
+            .expect("resharding step");
+    }
+
+    (machine, key)
+}
+
+#[test]
+fn resharding_finish_up_rejects_inactive_shard() {
+    let (mut machine, key) = resharding_up_write_committed();
+    let state = machine.state().clone();
+
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key.clone())));
+
+    assert!(
+        matches!(outcome, Err(StorageError::BadRequest { .. })),
+        "got {outcome:?}",
+    );
+    assert_eq!(machine.state(), &state);
+
+    // Finish migrating points, which activates the new replica
+    machine
+        .apply(&set_replica_state_op(
+            1,
+            PEER_ID,
+            ReplicaState::Active,
+            Some(ReplicaState::Resharding),
+        ))
+        .expect("activate new replica");
+
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key)));
+    assert!(outcome.is_ok(), "got {outcome:?}");
+}
+
+#[test]
+fn resharding_finish_down_aborts_transfers() {
+    let key = resharding_key(ReshardingDirection::Down, 1);
+    let mut state = auto_resharding_state(2);
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+    let transfer = add_replication(&mut state, 1);
+
+    let mut resharding = ReshardState::new(
+        key.uuid,
+        key.direction,
+        key.peer_id,
+        key.shard_id,
+        key.shard_key.clone(),
+    );
+    resharding.stage = ReshardingStage::WriteHashRingCommitted;
+    state
+        .collections
+        .get_mut(COLLECTION)
+        .expect("collection")
+        .resharding = Some(resharding);
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Finish(key)));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("finishing scale-down resharding should be accepted, got {outcome:?}");
+    };
+
+    let drop = vec![
+        Action::SetShardNumber {
+            collection: COLLECTION.into(),
+            shard_number: NonZeroU32::new(1).unwrap(),
+        },
+        Action::DropShard {
+            collection: COLLECTION.into(),
+            shard_id: 1,
+        },
+    ];
+    let clear = vec![Action::SetReshardingState {
+        collection: COLLECTION.into(),
+        state: None,
+    }];
+    assert_eq!(
+        actions,
+        [drop, abort_dropped_transfer_actions(&transfer), clear].concat(),
+    );
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.transfers.is_empty());
+}
+
 #[test]
 fn resharding_abort_up() {
     let key = resharding_key(ReshardingDirection::Up, 1);
@@ -267,6 +493,67 @@ fn resharding_abort_up() {
     assert_eq!(collection.config.params.shard_number.get(), 1);
     assert!(!collection.shards.contains_key(&1));
     assert!(collection.resharding.is_none());
+}
+
+#[test]
+fn resharding_abort_up_aborts_transfers() {
+    let key = resharding_key(ReshardingDirection::Up, 1);
+    let mut state = auto_resharding_state(1);
+    add_peer(&mut state, PEER_ID, Some("1.20.5"));
+    add_peer(&mut state, OTHER_PEER_ID, Some("1.20.5"));
+
+    let mut machine = state_machine(state);
+    machine
+        .apply(&resharding_op(ReshardingOperation::Start(key.clone())))
+        .unwrap();
+
+    // The new shard is replicated when the scale-up is aborted
+    let mut state = machine.state().clone();
+    let transfer = add_replication(&mut state, 1);
+
+    let mut machine = state_machine(state);
+    let outcome = machine.apply(&resharding_op(ReshardingOperation::Abort(key.clone())));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("aborting scale-up resharding should be accepted, got {outcome:?}");
+    };
+
+    let actions = actions.as_slice();
+
+    #[cfg(feature = "staging")]
+    let [actions @ .., Action::TestPauseReshardingAbort] = actions else {
+        panic!("abort hooks must follow the state clear, got {actions:?}");
+    };
+
+    let drop = vec![
+        Action::InvalidateCleanLocalShards {
+            collection: COLLECTION.into(),
+            shard_ids: vec![1],
+        },
+        Action::RevertHashRing {
+            collection: COLLECTION.into(),
+            key,
+        },
+        Action::SetShardNumber {
+            collection: COLLECTION.into(),
+            shard_number: NonZeroU32::new(1).unwrap(),
+        },
+        Action::DropShard {
+            collection: COLLECTION.into(),
+            shard_id: 1,
+        },
+    ];
+    let clear = vec![Action::SetReshardingState {
+        collection: COLLECTION.into(),
+        state: None,
+    }];
+    assert_eq!(
+        actions,
+        [drop, abort_dropped_transfer_actions(&transfer), clear].concat(),
+    );
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.transfers.is_empty());
 }
 
 #[test]
@@ -351,7 +638,7 @@ fn resharding_abort_down_reverts_replicas() {
                 state: ReplicaState::Active,
                 ..
             },
-            Action::DeleteMigratedPoints { .. },
+            Action::MarkScaleDownReceivers { .. },
             Action::RevertHashRing { .. },
             Action::SetReshardingState { state: None, .. },
         ]
@@ -423,7 +710,7 @@ fn resharding_abort_down_without_key_matches_unmapped_shards() {
                 state: ReplicaState::Active,
                 ..
             },
-            Action::DeleteMigratedPoints { .. },
+            Action::MarkScaleDownReceivers { .. },
             Action::RevertHashRing { .. },
             Action::SetReshardingState { state: None, .. },
         ]

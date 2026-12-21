@@ -3,6 +3,7 @@ mod collection_container;
 mod collection_meta_ops;
 mod create_collection;
 pub mod dispatcher;
+mod limits;
 mod point_ops;
 mod point_ops_internal;
 pub mod request_hw_counter;
@@ -17,6 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use api::rest::models::HardwareUsage;
@@ -28,6 +30,7 @@ use collection::shards::channel_service::ChannelService;
 use collection::shards::replica_set::AbortShardTransfer;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId};
+use collection::shards::shard_holder::cleanup_marker::TransferCleanup;
 use collection::shards::{CollectionId, replica_set};
 use common::ambient::hw::{HwMetric, HwSharedDrain};
 use common::budget::ResourceBudget;
@@ -43,6 +46,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 
 pub(crate) use self::collection_meta_ops::apply_alias_actions;
 use self::dispatcher::TocDispatcher;
+use self::temp_directories::DELETED_SUBDIR_NAME;
 use crate::ConsensusOperations;
 use crate::content_manager::alias_mapping::AliasPersistence;
 use crate::content_manager::collection_meta_ops::CreateCollectionOperation;
@@ -53,6 +57,9 @@ use crate::content_manager::shard_distribution::ShardDistributionProposal;
 use crate::content_manager::toc::telemetry::TocTelemetryCollector;
 use crate::quota::{self, QuotaConfig, QuotaManager};
 use crate::rbac::{Access, AccessRequirements, CollectionMultipass, CollectionPass};
+use crate::shared_indexing::{
+    SHARED_INDEXING_SWITCH_VERSION, SharedIndexingConfig, SharedIndexingSwitch,
+};
 use crate::types::StorageConfig;
 
 pub const ALIASES_PATH: &str = "aliases";
@@ -109,11 +116,38 @@ pub struct TableOfContent {
     telemetry: TocTelemetryCollector,
     /// Cluster-wide resource quotas, applied to updates on top of strict mode.
     quota_manager: Arc<QuotaManager>,
+    /// Cluster-wide switch of shared indexing for new index builds.
+    shared_indexing: SharedIndexingSwitch,
     /// Collections changed outside consensus since the last state machine resync
     dirty_collections: parking_lot::Mutex<BTreeSet<CollectionId>>,
+    /// Set once this peer caught up with consensus, then every collection cleans shards marked by
+    /// an aborted scale-down when triggered
+    marker_cleanup_enabled: AtomicBool,
 }
 
 impl TableOfContent {
+    /// Allow cleaning shards marked by an aborted scale-down, in every collection now and added
+    /// later, and clean the ones marked now
+    ///
+    /// Call once this peer caught up with consensus, or at once in single node mode.
+    pub async fn enable_marker_cleanup(&self) {
+        self.marker_cleanup_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+        for collection in self.collections.read().await.values() {
+            collection.enable_marker_cleanup();
+        }
+    }
+
+    /// Enable marker cleanup of a newly added collection, if it is enabled already
+    pub(crate) fn enable_marker_cleanup_if_enabled(&self, collection: &Collection) {
+        if self
+            .marker_cleanup_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            collection.enable_marker_cleanup();
+        }
+    }
+
     /// PeerId does not change during execution so it is ok to copy it here.
     pub fn new(
         storage_config: &StorageConfig,
@@ -170,6 +204,10 @@ impl TableOfContent {
             storage_config.quotas.unwrap_or_default(),
         )?);
         quota::set_global(quota_manager.clone());
+
+        // Also before the collections: their optimizations may start building right away,
+        // and a disabled switch must hold from the first build on.
+        let shared_indexing = SharedIndexingSwitch::load(&storage_config.storage_path)?;
 
         // Collect valid collection paths for loading
         let mut collection_load_tasks = Vec::new();
@@ -299,7 +337,9 @@ impl TableOfContent {
             collection_hw_metrics: DashMap::new(),
             telemetry,
             quota_manager,
+            shared_indexing,
             dirty_collections: Default::default(),
+            marker_cleanup_enabled: AtomicBool::new(false),
         })
     }
 
@@ -342,6 +382,59 @@ impl TableOfContent {
                 .map_err(|err| {
                     StorageError::service_error(format!(
                         "Failed to propose and confirm quota update operation through consensus: {err}",
+                    ))
+                })?;
+        } else {
+            self.get_consensus_proposal_sender()?.send(operation)?;
+        }
+
+        Ok(())
+    }
+
+    /// Cluster-wide switch of shared indexing for new index builds.
+    pub fn shared_indexing(&self) -> &SharedIndexingSwitch {
+        &self.shared_indexing
+    }
+
+    /// Enable or disable shared indexing for new index builds in the whole cluster.
+    ///
+    /// Like [`Self::update_quota_config`]: proposed through consensus in distributed mode, so
+    /// every peer persists and applies it; `wait` blocks until this peer applied it.
+    pub async fn update_shared_indexing_config(
+        &self,
+        config: SharedIndexingConfig,
+        wait: bool,
+    ) -> Result<(), StorageError> {
+        if !self.is_distributed() {
+            return self.shared_indexing.set_config(config);
+        }
+
+        // A peer that does not know the operation would fail to apply the entry
+        if !self
+            .channel_service
+            .all_peers_at_version(&SHARED_INDEXING_SWITCH_VERSION)
+        {
+            return Err(StorageError::bad_request(format!(
+                "Shared indexing can be switched once all peers run version {} or newer",
+                *SHARED_INDEXING_SWITCH_VERSION,
+            )));
+        }
+
+        let operation = ConsensusOperations::SetSharedIndexing(config);
+
+        if wait {
+            let dispatcher = self
+                .toc_dispatcher
+                .lock()
+                .clone()
+                .ok_or_else(StorageError::standalone_mode)?;
+            dispatcher
+                .consensus_state()
+                .propose_consensus_op_with_await(operation, None)
+                .await
+                .map_err(|err| {
+                    StorageError::service_error(format!(
+                        "Failed to propose and confirm shared indexing operation through consensus: {err}",
                     ))
                 })?;
         } else {
@@ -620,12 +713,13 @@ impl TableOfContent {
         collection_name: String,
         shard_id: ShardId,
         from_peer_id: Option<PeerId>,
+        cleanup: TransferCleanup,
     ) -> Result<(), StorageError> {
         log::info!("Initiating receiving shard {collection_name}:{shard_id}");
 
         self.get_collection_unchecked(&collection_name)
             .await?
-            .initiate_shard_transfer(shard_id, from_peer_id)
+            .initiate_shard_transfer(shard_id, from_peer_id, cleanup)
             .await?;
 
         Ok(())
@@ -838,7 +932,7 @@ impl TableOfContent {
                 );
 
                 let path = path.clone();
-                let deleted_dir = self.storage_config.storage_path.join(".deleted");
+                let deleted_dir = self.storage_config.storage_path.join(DELETED_SUBDIR_NAME);
                 tokio::task::spawn_blocking(move || {
                     safe_delete_in_tmp(&path, &deleted_dir)?.close()
                 })
@@ -942,3 +1036,28 @@ mod tests {
         assert_eq!(default_shard_number_per_node(3, 1000).get(), 1);
     }
 }
+
+// Speeds up compilation of the `qdrant` binary, see the macro's docs.
+common::impl_send_sync_checked!(TableOfContent {
+    collections,
+    storage_config,
+    adaptive_search_handle,
+    _high_cpu_search_runtime,
+    _high_io_search_runtime,
+    update_runtime,
+    general_runtime,
+    optimizer_resource_budget,
+    alias_persistence,
+    this_peer_id,
+    channel_service,
+    consensus_proposal_sender,
+    toc_dispatcher,
+    update_rate_limiter,
+    collection_create_lock,
+    collection_hw_metrics,
+    telemetry,
+    quota_manager,
+    shared_indexing,
+    dirty_collections,
+    marker_cleanup_enabled,
+});

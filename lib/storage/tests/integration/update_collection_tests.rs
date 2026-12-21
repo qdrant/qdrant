@@ -39,7 +39,7 @@ use storage::content_manager::errors::StorageError;
 use storage::content_manager::toc::TableOfContent;
 use storage::dispatcher::Dispatcher;
 use storage::rbac::{Access, AccessRequirements, Auth};
-use storage::types::{PerformanceConfig, StorageConfig};
+use storage::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 
@@ -75,6 +75,7 @@ fn update_collection_reject_mid_operation() {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     };
 
     let error = handle
@@ -193,6 +194,7 @@ fn empty_update() -> UpdateCollection {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     }
 }
 
@@ -249,6 +251,7 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
             async_scorer: None,
             io_uring: None,
             load_concurrency: LoadConcurrencyConfig::default(),
+            temp_segment_absorb_max_points: None,
         },
         hnsw_index: Default::default(),
         hnsw_global_config: Default::default(),
@@ -262,6 +265,10 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        limits: LimitsConfig {
+            max_shard_number: None,
+            max_named_vectors: None,
+        },
         quotas: Default::default(),
     };
 
@@ -307,6 +314,7 @@ fn create_collection(
                             on_disk_payload: None,
                             payload: None,
                             id_tracker: None,
+                            rescoring_strategy: None,
                             replication_factor: None,
                             write_consistency_factor: None,
                             quantization_config: None,

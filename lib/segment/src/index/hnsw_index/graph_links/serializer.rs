@@ -50,8 +50,10 @@ pub fn serialize_graph_links<W: Write + Seek>(
 
     // create map from index in `offsets` to point_id
     let mut back_index: Vec<PointOffsetType> = (0..edges.len()).map(|i| i as _).collect();
-    // sort by max layer and use this map to build `reindex`
-    back_index.sort_unstable_by_key(|&i| Reverse(edges[i as usize].len()));
+    // sort by max layer and use this map to build `reindex`.
+    // Stable, so that points of the same level stay ordered by id: this keeps
+    // the `upper_reindex` sidecar compressible.
+    back_index.sort_by_key(|&i| Reverse(edges[i as usize].len()));
 
     let levels_count = back_index.first().map_or(0, |&id| edges[id as usize].len());
     let mut point_count_by_level = vec![0; levels_count];

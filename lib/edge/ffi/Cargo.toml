@@ -7,7 +7,7 @@ name = "qdrant-edge-ffi"
 # `lib/edge/VERSION` single-source-of-truth file and its CI `version-sync` check
 # (also covering the Gradle `VERSION_NAME` and Swift release tag) are introduced
 # with the Gradle/Swift packaging in those follow-up PRs.
-version = "0.9.0"
+version = "0.10.0"
 authors = ["Qdrant Team <info@qdrant.tech>"]
 license = "Apache-2.0"
 edition = "2024"
@@ -47,7 +47,7 @@ segment = { path = "../../segment", default-features = false }
 shard = { path = "../../shard", default-features = false }
 sparse = { path = "../../sparse" }
 
-uniffi = "0.32"
+uniffi = "0.33"
 thiserror = "2"
 uuid = "1"
 ahash = { workspace = true }

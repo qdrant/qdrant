@@ -9,7 +9,9 @@ use tempfile::Builder;
 
 use super::super::FullTextIndex;
 use crate::data_types::index::{TextIndexParams, TextIndexType, TokenizerType};
-use crate::index::field_index::{PayloadFieldIndex, ValueIndexer};
+use crate::index::field_index::full_text_index::inverted_index::InvertedIndex;
+use crate::index::field_index::full_text_index::inverted_index::mutable_inverted_index::MutableInvertedIndex;
+use crate::index::field_index::{PayloadFieldIndex, PayloadFieldIndexRead, ValueIndexer};
 use crate::json_path::JsonPath;
 use crate::types::{FieldCondition, Match};
 
@@ -19,10 +21,6 @@ fn filter_request(text: &str) -> FieldCondition {
 
 #[test]
 fn test_full_text_indexing() {
-    use common::ambient;
-
-    use crate::index::field_index::{PayloadFieldIndex, PayloadFieldIndexRead, ValueIndexer};
-
     let payloads: Vec<_> = vec![
         serde_json::json!(
             "The celebration had a long way to go and even in the silent depths of Multivac's underground chambers, it hung in the air."
@@ -288,8 +286,6 @@ fn doc_len_excludes_array_boundary_sentinels() {
 /// would count it in BM25's `N` and `avgdl` with phrase matching on.
 #[rstest]
 fn array_of_empty_values_is_not_a_document(#[values(false, true)] phrase_matching: bool) {
-    use crate::index::field_index::full_text_index::inverted_index::InvertedIndex;
-
     let temp_dir = Builder::new().prefix("doc_len_empty").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
@@ -384,8 +380,6 @@ fn removing_a_point_discounts_its_length() {
 /// [`length_config`].
 #[test]
 fn overwriting_a_point_replaces_its_length() {
-    use crate::index::field_index::full_text_index::inverted_index::mutable_inverted_index::MutableInvertedIndex;
-
     // Through the inverted index rather than `add_point`, which removes the
     // point first and so always hands `set_doc_len` a zeroed slot. Live reload
     // is the caller that overwrites in place.

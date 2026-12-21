@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Builds the debug binary once; the integration and consensus test jobs download it.
+  # Builds the debug binary once; the integration, consensus, and shard snapshot test jobs download it.
   build-qdrant:
 
     runs-on: ubuntu-latest
@@ -63,7 +63,7 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.9.17"
       - name: Install Python dependencies
@@ -98,7 +98,7 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.9.17"
       - name: Install Python dependencies
@@ -154,7 +154,7 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.9.17"
       - name: Install Python dependencies
@@ -192,6 +192,10 @@ jobs:
       - name: Install minimal stable
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: integration-tests
+          save-if: "false"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Install dependencies
@@ -210,6 +214,7 @@ jobs:
         run: ./tests/openapi_consistency_check.sh
 
   test-shard-snapshot-api-s3-minio:
+    needs: build-qdrant
     runs-on: ubuntu-latest
     # Setup minio server
     services:
@@ -227,20 +232,16 @@ jobs:
           AWS_SECRET_ACCESS_KEY: "minioadmin"
           AWS_EC2_METADATA_DISABLED: "true"
         run: echo $(aws --endpoint-url http://127.0.0.1:9000/ s3 mb s3://test-bucket)
-      - name: Install minimal stable
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: integration-tests
-          # integration-tests is the broadest build in this group and owns saving the cache
-          save-if: "false"
-      - name: Install Protoc
-        uses: ./.github/actions/setup-protoc
-      - name: Install dependencies
-        run: sudo apt-get install clang jq
-      - name: Build
-        run: cargo build --bin qdrant --features "staging" --locked
+          persist-credentials: false
+      - name: Download qdrant binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qdrant-debug
+          path: target/debug
+      - name: Make qdrant binary executable
+        run: chmod +x target/debug/qdrant
       - name: Run Shard Snapshot API Tests (local)
         timeout-minutes: 15
         run: ./tests/shard-snapshot-api-tests.sh
@@ -343,7 +344,7 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.9.17"
       - name: Install Python dependencies
