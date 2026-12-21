@@ -42,6 +42,7 @@ pub use self::history::{ShardHistory, SyncKind};
 const MAX_GENERATIONS: usize = 16;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "ShardGeneration")]
 pub struct Generation {
     /// Random id of the generation
     pub id: Uuid,

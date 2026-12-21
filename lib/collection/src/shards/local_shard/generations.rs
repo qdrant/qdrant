@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
-use shard::generations::{ShardGenerations, ShardHistory};
-use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::generations::ShardHistory;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -12,33 +11,8 @@ impl LocalShard {
     ///
     /// Fails if the segment holder or any segment can't be read-locked within `timeout`.
     pub async fn history(&self, timeout: Duration) -> CollectionResult<ShardHistory> {
-        self.history_reader().read(timeout).await
-    }
-
-    /// What reading [`Self::history`] needs, without borrowing the shard.
-    ///
-    /// Lets a caller release the lock it holds the shard with before waiting on segment locks.
-    pub fn history_reader(&self) -> HistoryReader {
-        HistoryReader {
-            segments: self.segments.clone(),
-            generations: self.generations.clone(),
-        }
-    }
-}
-
-/// Reads the history of a local shard, see [`LocalShard::history_reader`].
-pub struct HistoryReader {
-    segments: LockedSegmentHolder,
-    generations: ShardGenerations,
-}
-
-impl HistoryReader {
-    /// See [`LocalShard::history`].
-    pub async fn read(self, timeout: Duration) -> CollectionResult<ShardHistory> {
-        let Self {
-            segments,
-            generations,
-        } = self;
+        let segments = self.segments.clone();
+        let generations = self.generations.clone();
 
         let version = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + timeout;
