@@ -515,7 +515,7 @@ async fn serve_recording_remote(
 
 async fn local_wal(replica_set: &ShardReplicaSet) -> LockedWal {
     match replica_set.local.read().await.deref() {
-        Some(Shard::Local(local)) => Arc::clone(&local.wal.wal),
+        Some(Shard::Local(local)) => local.wal.wal.clone(),
         _ => panic!("replica set must have a plain local shard"),
     }
 }

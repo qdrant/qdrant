@@ -162,7 +162,7 @@ impl ShardReplicaSet {
         let wal_ack_pins = local_shard.update_handler.lock().await.wal_ack_pins.clone();
 
         // Lock WAL before taking the local shard, queue proxy creation needs it
-        let wal = Arc::clone(&local_shard.wal.wal);
+        let wal = local_shard.wal.wal.clone();
         let wal_lock = wal.lock().await;
 
         // Proxify local shard

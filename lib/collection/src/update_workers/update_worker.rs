@@ -420,7 +420,7 @@ mod tests {
     use shard::segment_holder::SegmentHolder;
     use shard::wal::SerdeWal;
     use tempfile::Builder;
-    use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot, watch};
+    use tokio::sync::{mpsc, oneshot, watch};
     use wal::WalOptions;
 
     use super::*;
@@ -502,7 +502,7 @@ mod tests {
             Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
         let wal: SerdeWal<OperationWithClockTag> =
             SerdeWal::new(dir.path(), WalOptions::default()).unwrap();
-        let wal = Arc::new(TokioMutex::new(wal));
+        let wal = LockedWal::new(wal);
 
         let (update_sender, update_receiver) = mpsc::channel(8);
         let (optimize_sender, _optimize_receiver) = mpsc::channel(8);
