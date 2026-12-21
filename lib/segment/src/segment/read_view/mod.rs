@@ -4,6 +4,7 @@ mod formula_rescore;
 mod info;
 mod order_by;
 mod payload;
+pub(crate) mod rescore_at;
 mod sampling;
 mod scroll;
 mod search;

@@ -185,6 +185,29 @@ impl ReadSegmentEntry for Segment {
         })
     }
 
+    fn rescore_at(
+        &self,
+        vector_name: &VectorName,
+        query_vector: &QueryVector,
+        points: &[PointAtOffset],
+        top: usize,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>> {
+        self.with_view(|view| {
+            view.rescore_at(
+                vector_name,
+                query_vector,
+                points,
+                top,
+                with_payload,
+                with_vector,
+                query_context,
+            )
+        })
+    }
+
     fn retrieve_raw(
         &self,
         point_ids: &[PointIdType],
