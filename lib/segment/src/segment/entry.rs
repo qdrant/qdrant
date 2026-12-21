@@ -28,7 +28,7 @@ use crate::entry::entry_point::{
 use crate::id_tracker::{IdTracker, IdTrackerRead, PointMappingsGuard};
 use crate::index::field_index::full_text_index::Bm25Params;
 use crate::index::field_index::{CardinalityEstimation, FieldIndex};
-use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
+use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead, VectorIndex};
 use crate::json_path::JsonPath;
 use crate::telemetry::SegmentTelemetry;
 use crate::types::{
@@ -993,8 +993,10 @@ impl SegmentEntry for Segment {
                     .vector_data
                     .get(vector_name)
                     .ok_or_else(|| OperationError::vector_name_not_exists(vector_name))?;
-                let mut vector_storage = vector_data.vector_storage.borrow_mut();
-                vector_storage.delete_vector(internal_id)
+                vector_data
+                    .vector_index
+                    .borrow_mut()
+                    .delete_vector(internal_id)
             },
             |raw_vectors, _updated_vectors, _payload| {
                 raw_vectors.remove(vector_name);

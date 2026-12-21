@@ -41,6 +41,10 @@ impl VectorIndex for PlainVectorIndex {
         Ok(())
     }
 
+    fn delete_vector(&mut self, id: PointOffsetType) -> OperationResult<bool> {
+        self.vector_storage.borrow_mut().delete_vector(id)
+    }
+
     fn update_vector_raw(
         &mut self,
         id: PointOffsetType,

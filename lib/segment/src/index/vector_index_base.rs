@@ -104,6 +104,12 @@ pub trait VectorIndex: VectorIndexRead {
         vector: Option<VectorRef>,
     ) -> OperationResult<()>;
 
+    /// Delete the vector at `id` from storage and drop it from the index if the index is mutable.
+    /// Immutable indexes keep their entries; search skips vectors deleted in storage.
+    ///
+    /// Returns whether the vector was present before this call.
+    fn delete_vector(&mut self, id: PointOffsetType) -> OperationResult<bool>;
+
     /// Byte-blob analogue of [`VectorIndex::update_vector`]: `vector` is the
     /// storage-native serialized form (the [`retrieve_raw`] format), letting
     /// requantized storages ingest bytes verbatim instead of a lossy
@@ -441,6 +447,20 @@ impl VectorIndex for VectorIndexEnum {
             Self::SparseCompressedMmapF32(index) => index.update_vector(id, vector),
             Self::SparseCompressedMmapF16(index) => index.update_vector(id, vector),
             Self::SparseCompressedMmapU8(index) => index.update_vector(id, vector),
+        }
+    }
+
+    fn delete_vector(&mut self, id: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            Self::Plain(index) => index.delete_vector(id),
+            Self::Hnsw(index) => index.delete_vector(id),
+            Self::SparseRam(index) => index.delete_vector(id),
+            Self::SparseCompressedImmutableRamF32(index) => index.delete_vector(id),
+            Self::SparseCompressedImmutableRamF16(index) => index.delete_vector(id),
+            Self::SparseCompressedImmutableRamU8(index) => index.delete_vector(id),
+            Self::SparseCompressedMmapF32(index) => index.delete_vector(id),
+            Self::SparseCompressedMmapF16(index) => index.delete_vector(id),
+            Self::SparseCompressedMmapU8(index) => index.delete_vector(id),
         }
     }
 
