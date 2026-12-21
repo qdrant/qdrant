@@ -7928,29 +7928,12 @@
         }
       },
       "RescoringStrategy": {
-        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.",
-        "oneOf": [
-          {
-            "description": "Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`.\n\nDefault for new collections. Not shown in collection info.",
-            "type": "string",
-            "enum": [
-              "auto"
-            ]
-          },
-          {
-            "description": "Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`.\n\nCollections created before this setting existed use it.",
-            "type": "string",
-            "enum": [
-              "by_segment"
-            ]
-          },
-          {
-            "description": "`oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.",
-            "type": "string",
-            "enum": [
-              "by_shard"
-            ]
-          }
+        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.\n\n* `auto` - Not chosen by the user: the strategy recommended by this Qdrant version, `by_shard`. Default for new collections. Not shown in collection info.\n\n* `by_segment` - Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`. Collections created before this setting existed use it.\n\n* `by_shard` - `oversampling` applies to the shard: each segment returns its probabilistic share of `limit` and rescores its probabilistic share of `oversampling * limit` candidates. A segment whose share turns out too small is searched again without sampling.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "by_segment",
+          "by_shard"
         ]
       },
       "PayloadIndexInfo": {
