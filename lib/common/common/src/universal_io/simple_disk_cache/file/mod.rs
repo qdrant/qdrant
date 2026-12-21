@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use super::local_state::LocalState;
 use super::meta::{self, MirrorMeta};
 use super::{DiskCacheFs, DiskCacheRemote};
-use crate::universal_io::simple_disk_cache::{BLOCK_SIZE, REMOTE_OPEN_OPTIONS};
+use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::{
     OpenOptions, OwnedPipeline, UioResult, UniversalFlush, UniversalIoError, UniversalRead,
     UniversalReadFs,
@@ -192,30 +192,6 @@ impl<R: UniversalRead + 'static> ScheduledReopen<R> {
     /// reopen can only fail, so the next `live_preload` stages it again.
     pub(super) fn has_failed(&self) -> bool {
         self.future().peek().is_some_and(Result::is_err)
-    }
-
-    /// `true` if this is a fetch, not failed, of at least the bytes `from..target_len` that
-    /// brings the mirror to `target_len`.
-    pub(super) fn fetches_tail(&self, from: u64, target_len: u64) -> bool {
-        match self {
-            ScheduledReopen::Tail {
-                future: _,
-                data: _,
-                blocks_range,
-                target_len: staged_len,
-            } => {
-                *staged_len == target_len
-                    && u64::from(blocks_range.start) * BLOCK_SIZE as u64 <= from
-                    && !self.has_failed()
-            }
-            ScheduledReopen::Unchanged
-            | ScheduledReopen::Resize { target_len: _ }
-            | ScheduledReopen::UnboundedTail {
-                future: _,
-                data: _,
-                from: _,
-            } => false,
-        }
     }
 }
 

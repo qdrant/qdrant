@@ -264,11 +264,9 @@ where
         let future = if from == remote_len {
             *scheduled_reopen = Some(ScheduledReopen::Unchanged);
             async { Ok(()) }.boxed().shared()
-        } else if let Some(staged) = scheduled_reopen.as_ref()
-            && staged.fetches_tail(from, remote_len)
-        {
-            staged.future()
         } else {
+            // Never reuse a staged fetch: the writer may have replaced the tail since, at the same
+            // length.
             self.schedule_bounded_tail(scheduled_reopen, from, remote_len)?
         };
         drop(state);
