@@ -57,6 +57,43 @@ impl ProxySegment {
     /// Takes the wrapped info rather than fetching it, so both
     /// [`SegmentEntry::info`] (which needs `index_schema`, and can fail) and
     /// [`SegmentEntry::size_info`] (which cannot) can share it.
+    /// The wrapped segment's index schema with the pending index changes
+    /// applied, as [`ReadSegmentEntry::get_indexed_fields`] applies them.
+    /// Without this, collection info kept listing an index deleted while the
+    /// segment was proxied, and left out one created then, until the
+    /// optimization finished.
+    fn pending_index_schema(
+        &self,
+        mut schema: HashMap<PayloadKeyType, PayloadIndexInfo>,
+    ) -> HashMap<PayloadKeyType, PayloadIndexInfo> {
+        for (field_name, change) in self.pending_changes.index_changes().iter_unordered() {
+            let current = schema
+                .get(field_name)
+                .cloned()
+                .and_then(|info| PayloadFieldSchema::try_from(info).ok());
+            match change {
+                ProxyIndexChange::Create(field_schema, _) => {
+                    if current.as_ref() != Some(field_schema) {
+                        // Not built here: the optimized segment indexes its points.
+                        schema.insert(
+                            field_name.to_owned(),
+                            PayloadIndexInfo::new(field_schema.to_owned(), 0),
+                        );
+                    }
+                }
+                ProxyIndexChange::Delete(_) => {
+                    schema.remove(field_name);
+                }
+                ProxyIndexChange::DeleteIfIncompatible(_, field_schema) => {
+                    if current.is_some_and(|current| &current != field_schema) {
+                        schema.remove(field_name);
+                    }
+                }
+            }
+        }
+        schema
+    }
+
     fn adjusted_info(&self, wrapped_info: SegmentInfo) -> SegmentInfo {
         // Remove vector-data entries for names that the proxy has deleted or
         // superseded with a different schema — their counts and size reflect
@@ -123,7 +160,7 @@ impl ProxySegment {
             ram_usage_bytes: wrapped_info.ram_usage_bytes,
             disk_usage_bytes: wrapped_info.disk_usage_bytes,
             is_appendable: false,
-            index_schema: wrapped_info.index_schema,
+            index_schema: self.pending_index_schema(wrapped_info.index_schema),
             vector_data,
             payload_storage_io_backend: wrapped_info.payload_storage_io_backend,
             deferred_internal_id: wrapped_info.deferred_internal_id,
