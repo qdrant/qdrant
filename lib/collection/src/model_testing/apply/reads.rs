@@ -23,6 +23,7 @@ use shard::query::text::TextScoringQuery;
 use shard::query::{FusionInternal, ScoringQuery, ShardPrefetch, ShardQueryRequest};
 use shard::scroll::ScrollRequestInternal;
 use shard::segment_holder::SegmentId;
+use sparse::common::sparse_vector::SparseVector;
 
 use super::super::op::{
     FilterExpr, FusionKind, ModelFilter, NamedVectors, Prefetch, QUERY_TEXT_ALL, ScrollFilter,
@@ -516,6 +517,50 @@ async fn assert_nearest_size_invariant(
     );
 }
 
+/// Sparse nearest scores must equal the model's dot product exactly. Generated sparse values
+/// come from {0.25, 0.5, 0.75, 1.0} with at most 6 nonzeros, so every product and partial sum is
+/// a multiple of 1/16 and representable in f32: the sum is exact in any order. This catches
+/// stale postings left in the sparse index, which add to a point's score or make a point with
+/// no overlap a hit.
+fn assert_sparse_scores_exact(
+    returned: &[(PointIdType, f32)],
+    model: &Model,
+    vector_name: &str,
+    query: &VectorValue,
+    label: &str,
+) {
+    let VectorValue::Sparse(query) = query else {
+        return;
+    };
+    for &(id, score) in returned {
+        // Membership is checked by `assert_nearest_results_valid`.
+        let Some(VectorValue::Sparse(stored)) = model
+            .get(&id)
+            .and_then(|entry| entry.vectors.get(vector_name))
+        else {
+            continue;
+        };
+        let expected = sparse_dot(query, stored);
+        assert_eq!(
+            score, expected,
+            "{label}(sparse, name={vector_name}) id {id:?} scored {score}, model dot product is \
+             {expected}; query: {query:?}; stored: {stored:?}",
+        );
+    }
+}
+
+fn sparse_dot(a: &SparseVector, b: &SparseVector) -> f32 {
+    a.indices
+        .iter()
+        .zip(&a.values)
+        .filter_map(|(index, value)| {
+            let position = b.indices.iter().position(|other| other == index)?;
+            Some(value * b.values[position])
+        })
+        // `fold` from +0.0: `f32::sum` starts at -0.0, which prints confusingly in failures.
+        .fold(0.0, |acc, product| acc + product)
+}
+
 pub(super) fn nearest_internal_query(query: &VectorValue) -> VectorInternal {
     match query {
         VectorValue::Dense(v) => VectorInternal::Dense(v.clone()),
@@ -563,18 +608,19 @@ pub(super) async fn apply_search(
             .await
             .expect("search failed")
             .iter()
-            .map(|r| r.id)
-            .collect::<AHashSet<PointIdType>>()
+            .map(|r| (r.id, r.score))
+            .collect::<Vec<_>>()
     };
 
-    let returned_ids = run().await;
+    let returned = run().await;
+    let returned_ids: AHashSet<PointIdType> = returned.iter().map(|(id, _)| *id).collect();
     let (candidates, expected_len) =
         nearest_candidates(model, vector_name, filter_num, filter_url_prefix, limit);
     let strict = nearest_is_strict(exact, query);
 
     // Only re-run for the diagnostic comparison when we're about to fail the strict check.
     let retry_ids = if strict && returned_ids.len() != expected_len {
-        run().await
+        run().await.into_iter().map(|(id, _)| id).collect()
     } else {
         AHashSet::new()
     };
@@ -600,13 +646,15 @@ pub(super) async fn apply_search(
         filter_url_prefix,
         "search",
     );
+    assert_sparse_scores_exact(&returned, model, vector_name, query, "search");
 }
 
 /// Basic coverage of the Query API. Issues a plain Nearest query (no prefetch/fusion) via
 /// `collection.query`. Shares the exact same invariant checks as [`apply_search`] (candidate set,
 /// strict top-k vs. upper bound, per-result membership, and the diagnostic probes on failure) — the
-/// only difference is the request goes through the unified query entrypoint. Scores are float-flaky
-/// so we never compare them.
+/// only difference is the request goes through the unified query entrypoint. Dense scores are
+/// float-flaky so we never compare them; sparse scores are exact (see
+/// [`assert_sparse_scores_exact`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_query(
     collection: &Collection,
@@ -646,17 +694,18 @@ pub(super) async fn apply_query(
             .await
             .expect("query failed")
             .iter()
-            .map(|r| r.id)
-            .collect::<AHashSet<PointIdType>>()
+            .map(|r| (r.id, r.score))
+            .collect::<Vec<_>>()
     };
 
-    let returned_ids = run().await;
+    let returned = run().await;
+    let returned_ids: AHashSet<PointIdType> = returned.iter().map(|(id, _)| *id).collect();
     let (candidates, expected_len) =
         nearest_candidates(model, vector_name, filter_num, filter_url_prefix, limit);
     let strict = nearest_is_strict(exact, query);
 
     let retry_ids = if strict && returned_ids.len() != expected_len {
-        run().await
+        run().await.into_iter().map(|(id, _)| id).collect()
     } else {
         AHashSet::new()
     };
@@ -682,6 +731,7 @@ pub(super) async fn apply_query(
         filter_url_prefix,
         "query",
     );
+    assert_sparse_scores_exact(&returned, model, vector_name, query, "query");
 }
 
 /// Coverage of the Query API's `prefetch` + fusion path (the plain `Query` op only does a top-level
