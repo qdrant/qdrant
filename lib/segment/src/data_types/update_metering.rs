@@ -162,7 +162,9 @@ impl DenseMeter {
             VectorStorageDatatype::Float32
             | VectorStorageDatatype::Float16
             | VectorStorageDatatype::Uint8 => storage_bytes_per_row,
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => {
                 shared::quantized_vector_size(*size, *distance, shared::tq_bits(datatype))
@@ -248,6 +250,8 @@ impl SparseMeter {
             VectorStorageDatatype::Float16 => 2,
             VectorStorageDatatype::Uint8 => 1,
             VectorStorageDatatype::Float32
+            | VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
             | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => 4,
@@ -280,6 +284,8 @@ fn storage_bits_per_row(datatype: VectorStorageDatatype, dim: usize) -> usize {
         VectorStorageDatatype::Float16 | VectorStorageDatatype::Turbo16 => dim * 16,
         VectorStorageDatatype::Uint8 | VectorStorageDatatype::Turbo8 => dim * 8,
         VectorStorageDatatype::Turbo4 => dim * 4,
+        VectorStorageDatatype::Turbo2 => dim * 2,
+        VectorStorageDatatype::Turbo1 => dim,
     }
 }
 

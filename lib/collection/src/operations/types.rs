@@ -1458,6 +1458,8 @@ pub enum Datatype {
     Float32,
     Uint8,
     Float16,
+    Turbo1,
+    Turbo2,
     Turbo4,
     Turbo8,
     Turbo16,
@@ -1469,6 +1471,8 @@ impl From<Datatype> for VectorStorageDatatype {
             Datatype::Float32 => VectorStorageDatatype::Float32,
             Datatype::Uint8 => VectorStorageDatatype::Uint8,
             Datatype::Float16 => VectorStorageDatatype::Float16,
+            Datatype::Turbo1 => VectorStorageDatatype::Turbo1,
+            Datatype::Turbo2 => VectorStorageDatatype::Turbo2,
             Datatype::Turbo4 => VectorStorageDatatype::Turbo4,
             Datatype::Turbo8 => VectorStorageDatatype::Turbo8,
             Datatype::Turbo16 => VectorStorageDatatype::Turbo16,
@@ -1548,6 +1552,8 @@ pub fn validate_nonzerou64_range_min_1_max_65536(
 /// `validator` unwraps `Option<Datatype>` before calling, so we receive `&Datatype`.
 fn validate_sparse_datatype(datatype: &Datatype) -> Result<(), ValidationError> {
     match datatype {
+        Datatype::Turbo1 => return Err(common::validation::sparse_turbo1_unsupported_error()),
+        Datatype::Turbo2 => return Err(common::validation::sparse_turbo2_unsupported_error()),
         Datatype::Turbo4 => return Err(common::validation::sparse_turbo4_unsupported_error()),
         Datatype::Turbo8 => return Err(common::validation::sparse_turbo8_unsupported_error()),
         Datatype::Turbo16 => return Err(common::validation::sparse_turbo16_unsupported_error()),

@@ -131,7 +131,9 @@ fn test_restore_validates_sparse_index(
         VectorStorageDatatype::Float32 => corrupt_first_remainder::<f32>(&segment_path),
         VectorStorageDatatype::Float16 => corrupt_first_remainder::<f16>(&segment_path),
         VectorStorageDatatype::Uint8 => corrupt_first_remainder::<QuantizedU8>(&segment_path),
-        VectorStorageDatatype::Turbo4
+        VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
+        | VectorStorageDatatype::Turbo4
         | VectorStorageDatatype::Turbo8
         | VectorStorageDatatype::Turbo16 => unreachable!(),
     }

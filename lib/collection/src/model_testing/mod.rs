@@ -367,7 +367,13 @@ fn assert_candidates_predictable() {
     for c in ALL_CANDIDATES {
         let turbo4 = matches!(
             c.datatype,
-            Some(Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16)
+            Some(
+                Datatype::Turbo1
+                    | Datatype::Turbo2
+                    | Datatype::Turbo4
+                    | Datatype::Turbo8
+                    | Datatype::Turbo16
+            )
         );
         let supported = match c.kind {
             VectorKind::Dense(_) => {

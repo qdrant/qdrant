@@ -2261,6 +2261,10 @@ pub enum VectorStorageDatatype {
     Float16,
     // Unsigned 8-bit integer
     Uint8,
+    // TurboQuant 1-bit compressed storage
+    Turbo1,
+    // TurboQuant 2-bit compressed storage
+    Turbo2,
     // TurboQuant 4-bit compressed storage
     Turbo4,
     // TurboQuant 8-bit compressed storage

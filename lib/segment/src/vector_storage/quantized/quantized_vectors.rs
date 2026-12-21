@@ -357,7 +357,9 @@ pub fn should_keep_source_rotated(
     };
     matches!(
         source_datatype,
-        VectorStorageDatatype::Turbo4
+        VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16
     ) && turbo.turbo.bits.unwrap_or_default() != TurboQuantBitSize::Bits1_5

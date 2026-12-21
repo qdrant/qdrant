@@ -283,6 +283,8 @@ fn storage_datatype_to_collection(
             crate::operations::types::Datatype::Float16
         }
         segment::types::VectorStorageDatatype::Uint8 => crate::operations::types::Datatype::Uint8,
+        segment::types::VectorStorageDatatype::Turbo1 => crate::operations::types::Datatype::Turbo1,
+        segment::types::VectorStorageDatatype::Turbo2 => crate::operations::types::Datatype::Turbo2,
         segment::types::VectorStorageDatatype::Turbo4 => crate::operations::types::Datatype::Turbo4,
         segment::types::VectorStorageDatatype::Turbo8 => crate::operations::types::Datatype::Turbo8,
         segment::types::VectorStorageDatatype::Turbo16 => {

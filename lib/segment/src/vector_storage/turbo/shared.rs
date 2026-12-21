@@ -34,6 +34,8 @@ pub(crate) const DELETED_DIR_PATH: &str = "deleted";
 /// Bit width of a TurboQuant datatype, `None` for the other datatypes.
 pub fn datatype_bits(datatype: VectorStorageDatatype) -> Option<TQBits> {
     match datatype {
+        VectorStorageDatatype::Turbo1 => Some(TQBits::Bits1),
+        VectorStorageDatatype::Turbo2 => Some(TQBits::Bits2),
         VectorStorageDatatype::Turbo4 => Some(TQBits::Bits4),
         VectorStorageDatatype::Turbo8 => Some(TQBits::Bits8),
         VectorStorageDatatype::Turbo16 => Some(TQBits::Bits16),
@@ -57,9 +59,9 @@ pub(crate) fn storage_datatype(quantizer: &TurboQuantizer) -> VectorStorageDatat
         TQBits::Bits16 => VectorStorageDatatype::Turbo16,
         TQBits::Bits8 => VectorStorageDatatype::Turbo8,
         TQBits::Bits4 => VectorStorageDatatype::Turbo4,
-        bits @ (TQBits::Bits2 | TQBits::Bits1_5 | TQBits::Bits1) => {
-            unreachable!("no TurboQuant datatype stores {bits:?}")
-        }
+        TQBits::Bits2 => VectorStorageDatatype::Turbo2,
+        TQBits::Bits1 => VectorStorageDatatype::Turbo1,
+        TQBits::Bits1_5 => unreachable!("no TurboQuant datatype stores Bits1_5"),
     }
 }
 

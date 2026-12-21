@@ -496,7 +496,9 @@ pub fn open_appendable_memmap_vector_storage(
             madvise,
             populate,
         ),
-        VectorStorageDatatype::Turbo4
+        VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
+        | VectorStorageDatatype::Turbo4
         | VectorStorageDatatype::Turbo8
         | VectorStorageDatatype::Turbo16 => open_appendable_turbo_vector_storage(
             vector_storage_path,
@@ -543,7 +545,9 @@ pub fn open_appendable_memmap_multi_vector_storage(
             madvise,
             populate,
         ),
-        VectorStorageDatatype::Turbo4
+        VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
+        | VectorStorageDatatype::Turbo4
         | VectorStorageDatatype::Turbo8
         | VectorStorageDatatype::Turbo16 => open_appendable_turbo_multi_vector_storage(
             path,
