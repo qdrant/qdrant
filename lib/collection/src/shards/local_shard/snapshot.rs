@@ -27,8 +27,8 @@ use tokio_util::task::AbortOnDropHandle;
 use wal::{Wal, WalOptions};
 
 use crate::operations::types::{CollectionError, CollectionResult};
+use crate::shards::local_shard::optimizers_trigger::TriggerOptimizersOnDrop;
 use crate::shards::local_shard::{LocalShard, LocalShardClocks};
-use crate::update_handler::UpdateSignal;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 
 impl LocalShard {
@@ -108,7 +108,7 @@ impl LocalShard {
 
         let applied_seq_handler = self.applied_seq_handler.clone();
         let applied_seq_path = applied_seq_handler.path().to_path_buf();
-        let update_sender = self.update_sender.load_full();
+        let update_sender = self.update_sender.clone();
 
         let tar = tar.clone();
         let temp_path = temp_path.to_path_buf();
@@ -149,6 +149,14 @@ impl LocalShard {
             }
 
             let handle = tokio::task::spawn_blocking(move || {
+                // Snapshotting proxies every segment and routes writes that arrive meanwhile into
+                // a temporary segment. An optimizer signal sent while all segments are proxied sees
+                // no original segments to optimize and spawns nothing. Trigger the optimizers again
+                // once this task ends and the segments are unproxied, so a leftover temporary
+                // segment doesn't keep the shard yellow until the next write. Held by the blocking
+                // task, so it also fires if the snapshot fails or its caller is cancelled.
+                let _trigger_optimizers = TriggerOptimizersOnDrop::new(update_sender);
+
                 // Do not change segments while snapshotting
 
                 // For snapshots that include the WAL, pin the WAL acknowledge
@@ -307,13 +315,6 @@ impl LocalShard {
             });
 
             AbortOnDropHandle::new(handle).await??;
-
-            // Snapshotting proxies every segment and routes writes that arrive meanwhile into a
-            // temporary segment. An optimizer signal sent while all segments were proxied sees no
-            // original segments to optimize and spawns nothing. Trigger the optimizers again now
-            // that the segments are unproxied, so a leftover temporary segment doesn't keep the
-            // shard yellow until the next write.
-            let _ = update_sender.try_send(UpdateSignal::Nop);
 
             Ok(())
         };
