@@ -54,6 +54,7 @@ impl ShardHolder {
             .write_optional(move |_| Some(shard_key_mapping))?;
 
         self.shard_id_to_key_mapping = shard_id_to_key_mapping;
+        self.rings.publish(&self.shard_id_to_key_mapping);
 
         Ok(())
     }
@@ -124,6 +125,7 @@ impl ShardHolder {
             Some(key_mapping)
         })?;
         self.shard_id_to_key_mapping.remove(&shard_id);
+        self.rings.publish(&self.shard_id_to_key_mapping);
 
         Ok(())
     }
@@ -183,14 +185,19 @@ impl ShardHolder {
             }
         }
 
-        let ring = self
-            .rings
-            .entry(shard_key.clone())
-            .or_insert_with(HashRingRouter::single);
-
-        for &(shard_id, _) in &shards {
-            ring.add(shard_id);
+        if let Some(shard_key) = &shard_key {
+            for &(shard_id, _) in &shards {
+                self.shard_id_to_key_mapping
+                    .insert(shard_id, shard_key.clone());
+            }
         }
+
+        self.rings.update(&self.shard_id_to_key_mapping, |rings| {
+            let ring = rings.get_or_insert_single(shard_key.clone());
+            for &(shard_id, _) in &shards {
+                ring.add(shard_id);
+            }
+        });
 
         for (shard_id, shard) in shards {
             let evicted = self.shards.insert(shard_id, Arc::new(shard));
@@ -198,11 +205,6 @@ impl ShardHolder {
             if let Some(evicted) = evicted {
                 debug_assert!(false, "Overwriting existing shard id {shard_id}");
                 evicted.stop_gracefully().await;
-            }
-
-            if let Some(shard_key) = &shard_key {
-                self.shard_id_to_key_mapping
-                    .insert(shard_id, shard_key.clone());
             }
         }
 
@@ -221,9 +223,11 @@ impl ShardHolder {
             Some(key_mapping)
         })?;
 
-        self.rings.remove(&Some(shard_key.clone()));
         self.shard_id_to_key_mapping
             .retain(|_, key| key != shard_key);
+        self.rings.update(&self.shard_id_to_key_mapping, |rings| {
+            rings.remove(&Some(shard_key.clone()))
+        });
 
         Ok(())
     }
@@ -283,7 +287,9 @@ impl ShardHolder {
             }
         }
 
-        self.rings = rings;
+        self.rings.update(&self.shard_id_to_key_mapping, |current| {
+            current.replace(rings)
+        });
     }
 
     pub async fn apply_shards_state(
@@ -461,9 +467,7 @@ mod shard_key_mapping_tests {
         let mut mapping = ShardKeyMapping::default();
         mapping.insert(key.clone(), HashSet::from([1, 2]));
         holder.set_shard_key_mappings(mapping.clone()).unwrap();
-        holder
-            .rings
-            .insert(Some(key.clone()), HashRingRouter::single());
+        holder.set_ring(Some(key.clone()), HashRingRouter::single());
 
         // A directory at the destination makes the atomic rename fail
         let path = dir.path().join(SHARD_KEY_MAPPING_FILE);
@@ -498,9 +502,7 @@ mod shard_key_mapping_tests {
         let mut mapping = ShardKeyMapping::default();
         mapping.insert(key.clone(), HashSet::new());
         holder.set_shard_key_mappings(mapping).unwrap();
-        holder
-            .rings
-            .insert(Some(key.clone()), HashRingRouter::single());
+        holder.set_ring(Some(key.clone()), HashRingRouter::single());
 
         for _ in 0..2 {
             holder.remove_shard_key_mapping(&key).unwrap();
