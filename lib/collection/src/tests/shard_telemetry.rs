@@ -43,6 +43,7 @@ async fn test_shard_telemetry() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();

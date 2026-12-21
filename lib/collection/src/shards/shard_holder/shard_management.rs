@@ -366,10 +366,14 @@ impl ShardHolder {
         // it loads, and drops the inserted points that its ring doesn't route to it. Adding shards
         // to the rings one by one as they load would leave the resharding ring out until the end.
         self.rebuild_rings_for(shard_ids_list.iter().copied());
+        let shards_to_load: Vec<_> = shard_ids_list
+            .into_iter()
+            .map(|shard_id| (shard_id, self.ring_cell(shard_id)))
+            .collect();
 
         // Concurrently load all shards.
         let shard_id_to_key_mapping_clone = shard_id_to_key_mapping.clone();
-        let shard_futures = shard_ids_list.into_iter().map(|shard_id| {
+        let shard_futures = shards_to_load.into_iter().map(|(shard_id, ring_cell)| {
             // Check if shard is fully initialized on disk
             // The initialization flag should be absent for a well-formed replica set
             let initializing_flag = shard_initializing_flag_path(collection_path, shard_id).clone();
@@ -416,6 +420,7 @@ impl ShardHolder {
                     update_runtime,
                     search_runtime,
                     optimizer_resource_budget,
+                    ring_cell,
                 )
                 .await;
 

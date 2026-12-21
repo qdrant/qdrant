@@ -56,6 +56,7 @@ impl Collection {
             self.search_runtime.clone(),
             self.optimizer_resource_budget.clone(),
             effective_optimizers_config,
+            Some(replica_set.stray_filter()),
         )
         .await?;
 
@@ -250,6 +251,7 @@ impl Collection {
                     self.search_runtime.clone(),
                     self.optimizer_resource_budget.clone(),
                     effective_optimizers_config,
+                    Some(to_replica_set.stray_filter()),
                 )
                 .await?;
 

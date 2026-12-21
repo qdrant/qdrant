@@ -7,6 +7,7 @@ mod shard_management;
 mod snapshots;
 mod transfers;
 pub(crate) use resharding::{OperationsByMode, ReshardingCheck};
+pub use rings::RingCells;
 pub mod shard_mapping;
 pub mod shared_shard_holder;
 
@@ -127,6 +128,11 @@ impl ShardHolder {
     /// Ring cell of a shard, local shards filter stray points with it
     pub fn ring_cell(&self, shard_id: ShardId) -> ShardRingCell {
         self.rings.cell(shard_id, &self.shard_id_to_key_mapping)
+    }
+
+    /// Ring cells of all shards, shared with the collection
+    pub fn ring_cells(&self) -> Arc<RingCells> {
+        self.rings.cells()
     }
 
     /// Set the hash ring of a shard key
