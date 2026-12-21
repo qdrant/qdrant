@@ -125,11 +125,8 @@ fn compare_sparse_vectors_search_with_without_filter(full_scan_threshold: usize)
                 no_filter_result.len(),
                 "query = {query:#?}, filter_result = {filter_result:#?} no_filter_result = {no_filter_result:#?}",
             );
-            // skip zero scores because index skips non-overlapping points, but plain search does not
-            for (filter_result, no_filter_result) in filter_result
-                .iter()
-                .filter(|s| s.score != 0.0)
-                .zip(no_filter_result.iter().filter(|s| s.score != 0.0))
+            for (filter_result, no_filter_result) in
+                filter_result.iter().zip(no_filter_result.iter())
             {
                 if filter_result.idx != no_filter_result.idx {
                     // we do not break ties when identical scores
@@ -152,6 +149,37 @@ fn sparse_vector_index_ram_filter_search() {
 fn sparse_vector_index_fallback_plain_search() {
     // very high full scan threshold to force fallback to plain search
     compare_sparse_vectors_search_with_without_filter(NUM_VECTORS + 1);
+}
+
+#[test]
+fn sparse_vector_index_keeps_zero_score() {
+    let data_dir = Builder::new().prefix("data_dir").tempdir().unwrap();
+    let sparse_vector_index: SparseVectorIndex<InvertedIndexCompressedImmutableRam<f32>> =
+        fixture_sparse_index_from_iter(
+            data_dir.path(),
+            vec![
+                // Cancels with the query to an exact zero score.
+                SparseVector::new(vec![1, 2], vec![1.0, -1.0]).unwrap(),
+                SparseVector::new(vec![1, 2], vec![1.0, 1.0]).unwrap(),
+                // Does not overlap the query and must stay excluded.
+                SparseVector::new(vec![3], vec![5.0]).unwrap(),
+            ]
+            .into_iter(),
+            0,
+            SparseIndexType::ImmutableRam,
+        )
+        .unwrap();
+    let query_vector: QueryVector = SparseVector::new(vec![1, 2], vec![1.0, 1.0])
+        .unwrap()
+        .into();
+
+    let _scope = ambient::test_guard();
+    let results = sparse_vector_index
+        .search(&[&query_vector], None, 3, None, &Default::default())
+        .unwrap();
+    assert_eq!(results[0].len(), 2);
+    assert_eq!((results[0][0].idx, results[0][0].score), (1, 2.0));
+    assert_eq!((results[0][1].idx, results[0][1].score), (0, 0.0));
 }
 
 /// Checks that the sparse vector index is consistent with the underlying storage

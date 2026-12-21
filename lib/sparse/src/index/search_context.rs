@@ -33,13 +33,11 @@ fn publish_scores<F: Fn(PointOffsetType) -> bool>(
     top_results: &mut TopK,
     first_id: PointOffsetType,
     scores: &[ScoreType],
+    presence: &[u8],
     filter_condition: &F,
 ) {
-    for (offset, &score) in scores.iter().enumerate() {
-        // Publish only the non-zero scores above the current min to beat.
-        // A non-negative threshold already rules out zero scores; testing
-        // `score != 0.0` on every slot would be a badly predicted branch.
-        if score > top_results.threshold() && (top_results.threshold() >= 0.0 || score != 0.0) {
+    for (offset, (&score, &is_present)) in scores.iter().zip(presence).enumerate() {
+        if is_present != 0 && score > top_results.threshold() {
             let real_id = first_id + offset as PointOffsetType;
             // do not score if filter condition is not satisfied
             if !filter_condition(real_id) {
@@ -63,6 +61,8 @@ pub struct SearchContext<'a, T: PostingListIter = PostingListIterator<'a>> {
     max_record_id: PointOffsetType,         // max_record_id ids across all posting lists
     /// Scores buffer from [`SearchScratch`].
     scores: &'a mut Vec<ScoreType>,
+    /// Presence buffer from [`SearchScratch`], non-zero for ids that contributed.
+    presence: &'a mut Vec<u8>,
     use_pruning: bool,
 }
 
@@ -110,6 +110,7 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
             min_record_id,
             max_record_id,
             scores: &mut scratch.scores,
+            presence: &mut scratch.presence,
             use_pruning,
         })
     }
@@ -178,40 +179,63 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
         let batch_len = batch_last_id - batch_start_id + 1;
         self.scores.clear(); // keep underlying allocated memory
         self.scores.resize(batch_len as usize, 0.0);
+        self.presence.clear();
+        self.presence.resize(batch_len as usize, 0);
 
+        let mut score_context = (self.scores.as_mut_slice(), self.presence.as_mut_slice());
         for posting in self.postings_iterators.iter_mut() {
             posting.posting_list_iterator.for_each_till_id(
                 batch_last_id,
-                self.scores.as_mut_slice(),
+                &mut score_context,
                 #[inline(always)]
-                |scores, id, weight| {
+                |score_context, id, weight| {
                     let element_score = weight * posting.query_weight;
                     let local_id = (id - batch_start_id) as usize;
+                    let (scores, presence) = score_context;
                     // SAFETY: posting lists are sorted by id and end at their last id, so `id` is
                     // within `batch_start_id..=batch_last_id`, and `local_id` within `0..batch_len`.
                     // Persisted posting lists from a snapshot are untrusted, restoring one
                     // validates this, see `CompressedPostingListView::validate`.
                     *unsafe { scores.get_unchecked_mut(local_id) } += element_score;
+                    *unsafe { presence.get_unchecked_mut(local_id) } = 1;
                 },
             );
         }
 
         let (blocks, remainder) = self.scores.as_chunks::<SCORE_BLOCK_SIZE>();
-        for (block_index, block) in blocks.iter().enumerate() {
+        let (presence_blocks, presence_remainder) = self.presence.as_chunks::<SCORE_BLOCK_SIZE>();
+        for (block_index, (block, presence_block)) in blocks.iter().zip(presence_blocks).enumerate()
+        {
             // The threshold only rises on a push, so a block with no score to publish
             // at its start has none to publish at all.
             let threshold = self.top_results.threshold();
             // Non-short-circuit `|` and `&` keep this check free of branches, so it vectorizes
-            if block.iter().fold(false, |any, &score| {
-                any | ((score > threshold) & (score != 0.0))
-            }) {
+            if block
+                .iter()
+                .zip(presence_block)
+                .fold(false, |any, (&score, &is_present)| {
+                    any | ((score > threshold) & (is_present != 0))
+                })
+            {
                 let first_id = batch_start_id + (block_index * SCORE_BLOCK_SIZE) as PointOffsetType;
-                publish_scores(&mut self.top_results, first_id, block, filter_condition);
+                publish_scores(
+                    &mut self.top_results,
+                    first_id,
+                    block,
+                    presence_block,
+                    filter_condition,
+                );
             }
         }
         if !remainder.is_empty() {
             let first_id = batch_start_id + (blocks.len() * SCORE_BLOCK_SIZE) as PointOffsetType;
-            publish_scores(&mut self.top_results, first_id, remainder, filter_condition);
+            publish_scores(
+                &mut self.top_results,
+                first_id,
+                remainder,
+                presence_remainder,
+                filter_condition,
+            );
         }
     }
 

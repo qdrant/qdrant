@@ -117,7 +117,7 @@ fn test_search_matches_brute_force() {
                     if !filter(id as PointOffsetType) {
                         return None;
                     }
-                    query.score(vector).filter(|&score| score != 0.0)
+                    query.score(vector)
                 })
                 .collect();
             let mut expected: Vec<ScoreType> = scores.iter().flatten().copied().collect();
