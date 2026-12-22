@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use common::types::{DeferredBehavior, PointOffsetType};
 
 use super::StructPayloadIndexReadView;
@@ -27,18 +29,20 @@ where
         condition: &FieldCondition,
         nested_path: Option<&JsonPath>,
     ) -> OperationResult<Option<CardinalityEstimation>> {
-        let full_path = JsonPath::extend_or_new(nested_path, &condition.key);
-        let Some(indexes) = self.field_indexes.get(&full_path) else {
-            return Ok(None);
-        };
         // rewrite condition with fullpath to enable cardinality estimation
-        let full_path_condition = FieldCondition {
-            key: full_path,
-            ..condition.clone()
+        let condition = match nested_path {
+            None => Cow::Borrowed(condition),
+            Some(nested_path) => Cow::Owned(FieldCondition {
+                key: nested_path.extend(&condition.key),
+                ..condition.clone()
+            }),
+        };
+        let Some(indexes) = self.field_indexes.get(&condition.key) else {
+            return Ok(None);
         };
         indexes
             .iter()
-            .find_map(|index| index.estimate_cardinality(&full_path_condition).transpose())
+            .find_map(|index| index.estimate_cardinality(&condition).transpose())
             .transpose()
     }
 

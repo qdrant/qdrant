@@ -118,7 +118,7 @@ where
                     &must_not_estimation,
                     total,
                 );
-        let filter_estimations = [
+        let filter_estimations = vec![
             should_estimation,
             min_should_estimation,
             must_estimation,
@@ -127,7 +127,7 @@ where
 
         Ok((
             optimized_filter,
-            combine_must_estimations(&filter_estimations, total),
+            combine_must_estimations(filter_estimations, total),
         ))
     }
 
@@ -257,7 +257,7 @@ where
             self.point_set_context(materialization),
         );
 
-        Ok((conditions, combine_should_estimations(&estimations, total)))
+        Ok((conditions, combine_should_estimations(estimations, total)))
     }
 
     fn optimize_min_should<'b, S: PayloadStorageRead + 'b>(
@@ -317,7 +317,7 @@ where
             self.point_set_context(materialization),
         );
 
-        Ok((conditions, combine_must_estimations(&estimations, total)))
+        Ok((conditions, combine_must_estimations(estimations, total)))
     }
 
     fn optimize_must_not<'b, S: PayloadStorageRead + 'b>(
@@ -348,7 +348,7 @@ where
         Ok((
             conditions,
             combine_must_estimations(
-                &estimations
+                estimations
                     .into_iter()
                     .map(|estimation| invert_estimation(&estimation, total))
                     .collect_vec(),
