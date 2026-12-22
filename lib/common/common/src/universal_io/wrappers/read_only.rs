@@ -127,6 +127,15 @@ where
     }
 
     #[inline]
+    fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        unchanged_len: u64,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        self.0.live_preload_tail(unchanged_len, get_file_info)
+    }
+
+    #[inline]
     fn read<P: AccessPattern, T: Item>(
         &self,
         range: ReadRange,

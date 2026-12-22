@@ -87,6 +87,10 @@ where
                 // resize only after the fetch succeeded
                 local.resize(&self.local_path, target_len)?;
 
+                // The fetch can start below the old length: what the mirror held from there on
+                // is replaced, not kept.
+                local.forget_blocks(blocks_range.clone());
+
                 if !fetched.is_empty() {
                     // SAFETY: `fetched` covers `blocks_range` exactly
                     // (clamped to EOF)
@@ -224,14 +228,62 @@ where
         }
     }
 
+    /// Body of [`UniversalRead::live_preload_tail`].
+    ///
+    /// Stages the fetch of everything from `unchanged_len` to the listed end of the file,
+    /// whatever the populate mode. The apply replaces what the mirror held from there on.
+    ///
+    /// [`UniversalRead::live_preload_tail`]: crate::universal_io::UniversalRead::live_preload_tail
+    pub(super) fn live_preload_tail_impl(
+        &self,
+        unchanged_len: u64,
+        file_info: FileInfo,
+    ) -> UioResult<SharedFetch> {
+        let FileInfo {
+            size: remote_len,
+            last_modified: _,
+            etag,
+        } = file_info;
+
+        self.init_state()?;
+
+        let mut state = self.state.lock();
+        let State::Ready {
+            remote: _,
+            local,
+            scheduled_reopen,
+        } = &mut *state
+        else {
+            unreachable!("init_state drives state to Ready");
+        };
+
+        let local_len = local.mmap().len::<u8>()?;
+        check_not_shrunk(local_len, remote_len)?;
+        let from = unchanged_len.min(local_len);
+
+        let future = if from == remote_len {
+            *scheduled_reopen = Some(ScheduledReopen::Unchanged);
+            async { Ok(()) }.boxed().shared()
+        } else {
+            // Never reuse a staged fetch: the writer may have replaced the tail since, at the same
+            // length.
+            self.schedule_bounded_tail(scheduled_reopen, from, remote_len)?
+        };
+        drop(state);
+
+        self.set_etag(etag);
+        Ok(future)
+    }
+
+    /// Stage the fetch of the blocks holding the bytes `from..remote_len`.
     fn schedule_bounded_tail(
         &self,
         scheduled_reopen: &mut Option<ScheduledReopen<R>>,
-        local_len: u64,
+        from: u64,
         remote_len: u64,
     ) -> UioResult<SharedFetch> {
-        let (blocks_range, byte_range) = block_aligned_fetch(local_len..remote_len, remote_len)
-            .expect("the byte range is non-empty");
+        let (blocks_range, byte_range) =
+            block_aligned_fetch(from..remote_len, remote_len).expect("the byte range is non-empty");
 
         let new_remote = self.open_remote()?;
         let (tx, rx) = futures::channel::oneshot::channel();

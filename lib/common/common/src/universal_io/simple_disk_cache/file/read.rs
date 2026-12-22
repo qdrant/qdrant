@@ -8,7 +8,7 @@ use std::path::Path;
 
 use futures::FutureExt as _;
 
-use super::DiskCache;
+use super::{DiskCache, SharedFetch};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::cached_fs::FileInfo;
@@ -18,6 +18,17 @@ use crate::universal_io::simple_disk_cache::{BLOCK_SIZE, DiskCacheRemote, to_blo
 use crate::universal_io::{
     Item, ReadPipeline, ReadRange, UioResult, UniversalKind, UniversalRead, UserData,
 };
+
+/// Poll a staged fetch once, so that its async work begins right away, and hand its completion
+/// to the caller.
+fn start_staged(mut future: SharedFetch) -> impl Future<Output = UioResult<()>> + Send + 'static {
+    let future = match (&mut future).now_or_never() {
+        Some(result) => ready(result).left_future(),
+        None => future.right_future(),
+    };
+
+    future.map(|result| result.map_err(|err| err.duplicate()))
+}
 
 impl<R> DiskCache<R>
 where
@@ -66,15 +77,20 @@ where
         &self,
         get_file_info: F,
     ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static> {
-        let mut future = self.live_preload_impl(get_file_info)?;
+        Ok(start_staged(self.live_preload_impl(get_file_info)?))
+    }
 
-        // Poll once so that actual async work begins right away
-        let future = match (&mut future).now_or_never() {
-            Some(result) => ready(result).left_future(),
-            None => future.right_future(),
+    fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        unchanged_len: u64,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        // Without a listed length there is no bound to fetch the tail to.
+        let Some(file_info) = get_file_info(&self.remote_path) else {
+            return Ok(None);
         };
-
-        Ok(future.map(|result| result.map_err(|err| err.duplicate())))
+        let future = self.live_preload_tail_impl(unchanged_len, file_info)?;
+        Ok(Some(start_staged(future)))
     }
 
     fn read_bytes<P: AccessPattern>(

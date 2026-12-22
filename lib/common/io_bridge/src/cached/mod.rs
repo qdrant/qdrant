@@ -194,6 +194,14 @@ where
         self.cache.live_preload(get_file_info)
     }
 
+    fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        unchanged_len: u64,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        self.cache.live_preload_tail(unchanged_len, get_file_info)
+    }
+
     fn read_bytes<P: AccessPattern>(
         &self,
         range: Range<u64>,

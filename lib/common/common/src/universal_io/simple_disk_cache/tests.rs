@@ -505,6 +505,122 @@ mod tests_mod {
         assert_eq!(&*bytes, &new_data[original_len as usize..]);
     }
 
+    /// `live_preload_tail` fetches the tail with the staged reopen whether or not the file was
+    /// opened with populate: after the apply, the grown blocks, and the block the old tail ended
+    /// in, are local and hold the new bytes.
+    #[test]
+    fn live_preload_tail_makes_growth_resident() {
+        let _scope = ambient::test_guard();
+        let mut scn = Scenario::new(BLOCK_SIZE * 2 + 100);
+        let mut cache = scn.open::<R>(PREFILL);
+        let original_len = scn.data.len() as u64;
+
+        // Cache the partial tail block before the remote grows.
+        let _ = cache
+            .read::<_, u8>(ReadRange::one(original_len - 1), Sequential)
+            .unwrap();
+
+        let new_data = scn.grow_remote(BLOCK_SIZE * 2);
+        let staged = cache
+            .live_preload_tail(original_len, scn.snapshot_file_info::<R>())
+            .unwrap()
+            .expect("a disk cache stages its tail");
+        futures::executor::block_on(staged).unwrap();
+
+        // Staging stays invisible until the apply.
+        assert_eq!(cache.len::<u8>().unwrap(), original_len);
+
+        cache.live_reload().unwrap();
+
+        assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
+        let tail_block = (original_len / BLOCK_SIZE as u64) as u32;
+        let end_block = (new_data.len() as u64).div_ceil(BLOCK_SIZE as u64) as u32;
+        assert!(
+            cache.state().unwrap().local.contains(tail_block..end_block),
+            "the growth must be local before any read",
+        );
+        let from = tail_block as usize * BLOCK_SIZE;
+        let bytes = cache
+            .read::<_, u8>(
+                ReadRange::new(from as u64, (new_data.len() - from) as u64),
+                Sequential,
+            )
+            .unwrap();
+        assert_eq!(&*bytes, &new_data[from..]);
+    }
+
+    /// Only the bytes below `unchanged_len` are kept: what the mirror held from there on is
+    /// replaced by the remote's, also below the length the mirror had.
+    #[test]
+    fn live_preload_tail_replaces_what_follows_the_unchanged_length() {
+        let _scope = ambient::test_guard();
+        let scn = Scenario::new(BLOCK_SIZE * 3 + 100);
+        let mut cache = scn.open::<R>(PREFILL);
+        let original = cache.read_whole::<u8>().unwrap().into_owned();
+
+        // The remote keeps a prefix, ending mid-block, and differs from there on.
+        let unchanged_len = BLOCK_SIZE + 100;
+        let mut new_data = scn.data[..unchanged_len].to_vec();
+        new_data.resize(BLOCK_SIZE * 4 + 50, 0xA5);
+        // Overwrite in place: the remote may be mapped, and Windows refuses to truncate a mapped
+        // file. The new contents are longer, so nothing past them is left over.
+        assert!(new_data.len() >= scn.data.len());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&scn.remote_path)
+            .unwrap()
+            .write_all(&new_data)
+            .unwrap();
+
+        let staged = cache
+            .live_preload_tail(unchanged_len as u64, scn.snapshot_file_info::<R>())
+            .unwrap()
+            .expect("a disk cache stages its tail");
+        futures::executor::block_on(staged).unwrap();
+
+        // Staging stays invisible until the apply.
+        assert_eq!(&*cache.read_whole::<u8>().unwrap(), &original[..]);
+
+        cache.live_reload().unwrap();
+
+        let end_block = new_data.len().div_ceil(BLOCK_SIZE) as u32;
+        assert!(cache.state().unwrap().local.contains(0..end_block));
+        assert_eq!(&*cache.read_whole::<u8>().unwrap(), &new_data[..]);
+    }
+
+    /// A lazy resize already staged for the same length is staged again as a fetch when the
+    /// tail is asked for; plain `live_preload` keeps the lazy resize.
+    #[test]
+    fn live_preload_tail_replaces_a_staged_resize() {
+        let _scope = ambient::test_guard();
+        let mut scn = Scenario::new(BLOCK_SIZE * 2);
+        let mut cache = scn.open::<R>(PREFILL);
+        let original_len = scn.data.len() as u64;
+        let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
+
+        let new_data = scn.grow_remote(BLOCK_SIZE);
+        let new_block = (original_len / BLOCK_SIZE as u64) as u32;
+
+        let staged = cache.live_preload(scn.snapshot_file_info::<R>()).unwrap();
+        futures::executor::block_on(staged).unwrap();
+        let staged = cache
+            .live_preload_tail(original_len, scn.snapshot_file_info::<R>())
+            .unwrap()
+            .expect("a disk cache stages its tail");
+        futures::executor::block_on(staged).unwrap();
+        cache.live_reload().unwrap();
+
+        assert!(
+            cache
+                .state()
+                .unwrap()
+                .local
+                .contains(new_block..new_block + 1)
+        );
+        let bytes = cache.read_whole::<u8>().unwrap();
+        assert_eq!(&*bytes, &new_data[..]);
+    }
+
     /// Staging from within an executor (as the edge live reload drives it)
     /// must not enter a nested one.
     #[test]
