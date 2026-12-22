@@ -328,25 +328,6 @@ pub enum DocumentOptions {
     Bm25(Bm25Config),
 }
 
-#[cfg(test)]
-mod tests {
-    use std::assert_matches;
-
-    use super::*;
-
-    #[test]
-    fn test_document_options_should_deserialize_into_common() {
-        let json = Bm25Config {
-            tokenizer: TokenizerType::Word,
-            ..Default::default()
-        };
-        let valid_bm25_config = serde_json::to_string(&json).unwrap();
-        let options: DocumentOptions = serde_json::from_str(&valid_bm25_config).unwrap();
-        // Bm25 option is used only for schema, actual deserialization will happen in specialized code
-        assert_matches!(options, DocumentOptions::Common(_));
-    }
-}
-
 impl DocumentOptions {
     pub fn into_options(self) -> HashMap<String, JsonValue> {
         match self {
@@ -1832,5 +1813,24 @@ impl From<MaxOptimizationThreads> for Option<usize> {
             MaxOptimizationThreads::Setting(MaxOptimizationThreadsSetting::Auto) => None,
             MaxOptimizationThreads::Threads(threads) => Some(threads),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[test]
+    fn test_document_options_should_deserialize_into_common() {
+        let json = Bm25Config {
+            tokenizer: TokenizerType::Word,
+            ..Default::default()
+        };
+        let valid_bm25_config = serde_json::to_string(&json).unwrap();
+        let options: DocumentOptions = serde_json::from_str(&valid_bm25_config).unwrap();
+        // Bm25 option is used only for schema, actual deserialization will happen in specialized code
+        assert_matches!(options, DocumentOptions::Common(_));
     }
 }
