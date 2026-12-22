@@ -130,7 +130,8 @@ where
 
                 PayloadConditionChecker {
                     payload_provider,
-                    field: None,
+                    // The filter only reads the elements of this array
+                    field: nested_path.first_key.clone(),
                     check: move |payload, point_id| {
                         let field_values = payload.get_value(&nested_path);
 
@@ -205,7 +206,7 @@ fn field_condition_checker<'a>(
     Ok(PayloadConditionChecker {
         payload_provider,
         // The condition only reads `key`, which lives under its first key
-        field: Some(key.first_key.clone()),
+        field: key.first_key.clone(),
         check: move |payload, _| check(payload),
     }
     .into_enum())
@@ -218,8 +219,8 @@ where
     F: Fn(OwnedPayloadRef, PointOffsetType) -> OperationResult<bool>,
 {
     payload_provider: PayloadProvider<S>,
-    /// Top-level field the check reads, if it reads only one: parse just that field.
-    field: Option<String>,
+    /// Top-level field the check reads: only that field is parsed.
+    field: String,
     check: F,
 }
 
@@ -231,13 +232,10 @@ where
     type Error = OperationError;
 
     fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
-        let check = |payload: OwnedPayloadRef| (self.check)(payload, point_id);
-        match &self.field {
-            Some(field) => self
-                .payload_provider
-                .with_payload_field(point_id, field, check),
-            None => self.payload_provider.with_payload(point_id, check),
-        }
+        self.payload_provider
+            .with_payload_field(point_id, &self.field, |payload| {
+                (self.check)(payload, point_id)
+            })
     }
 
     /// Reads the payloads of the whole batch in one pipelined read: on cold storage
@@ -254,12 +252,8 @@ where
             p.write(item, matched == select.is_match());
             Ok(())
         };
-        match &self.field {
-            Some(field) => self
-                .payload_provider
-                .read_payload_fields(points, field, on_payload)?,
-            None => self.payload_provider.read_payloads(points, on_payload)?,
-        }
+        self.payload_provider
+            .read_payload_fields(points, &self.field, on_payload)?;
         Ok(p.finish())
     }
 }

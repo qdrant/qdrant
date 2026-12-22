@@ -49,28 +49,29 @@ fn payload_variable_retriever<'a, P: PayloadStorageRead + 'a>(
     json_path: JsonPath,
 ) -> VariableRetrieverFn<'a> {
     let retriever_fn = move |point_id: PointOffsetType| {
-        // `with_payload` panics on a read error rather than returning it.
-        let values = payload_provider.with_payload(point_id, |payload| {
-            let values = payload.get_value_cloned(&json_path);
+        // `with_payload_field` panics on a read error rather than returning it.
+        let values =
+            payload_provider.with_payload_field(point_id, &json_path.first_key, |payload| {
+                let values = payload.get_value_cloned(&json_path);
 
-            if json_path.has_wildcard_suffix() {
-                return values;
-            }
-
-            // Not using array wildcard `[]` on a key which has an array value will return the whole
-            // array as one value, let's flatten the array if that is the case.
-            //
-            // This is the same thing we do for indexing payload values
-            let mut multi_value = MultiValue::new();
-            for value in values {
-                if let Value::Array(array) = value {
-                    multi_value.extend(array);
-                } else {
-                    multi_value.push(value);
+                if json_path.has_wildcard_suffix() {
+                    return values;
                 }
-            }
-            multi_value
-        });
+
+                // Not using array wildcard `[]` on a key which has an array value will return the whole
+                // array as one value, let's flatten the array if that is the case.
+                //
+                // This is the same thing we do for indexing payload values
+                let mut multi_value = MultiValue::new();
+                for value in values {
+                    if let Value::Array(array) = value {
+                        multi_value.extend(array);
+                    } else {
+                        multi_value.push(value);
+                    }
+                }
+                multi_value
+            });
         Ok(values)
     };
     Box::new(retriever_fn)
@@ -93,14 +94,16 @@ mod tests {
     use crate::index::field_index::numeric_index::NumericIndex;
     use crate::index::field_index::{FieldIndex, FieldIndexBuilderTrait};
     use crate::index::query_optimization::payload_provider::PayloadProvider;
+    use crate::payload_storage::PayloadStorage;
     use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
     use crate::payload_storage::payload_storage_enum::PayloadStorageEnum;
+    use crate::payload_storage::payload_storage_impl::PayloadStorageImpl;
     use crate::types::{Memory, Payload};
 
-    pub fn fixture_payload_provider() -> PayloadProvider<PayloadStorageEnum> {
-        // Create an in-memory payload storage and populate it with some payload maps containing numbers and geo points.
-        let mut in_memory_storage = InMemoryPayloadStorage::default();
-
+    /// Populate the storage with some payload maps containing numbers and geo points.
+    fn fixture_payload_provider(
+        mut storage: PayloadStorageEnum,
+    ) -> PayloadProvider<PayloadStorageEnum> {
         // For point id 0: a payload with a numeric value.
         let payload0: Payload = from_value(json!({
             "value": 42
@@ -136,23 +139,31 @@ mod tests {
         }))
         .unwrap();
 
-        // Insert the payloads into the in-memory storage.
-        in_memory_storage.payload.insert(0, payload0);
-        in_memory_storage.payload.insert(1, payload1);
-        in_memory_storage.payload.insert(2, payload2);
-        in_memory_storage.payload.insert(3, payload3);
+        // Insert the payloads into the storage.
+        for (id, payload) in (0..).zip([payload0, payload1, payload2, payload3]) {
+            storage.overwrite(id, &payload).unwrap();
+        }
 
-        // Wrap the in-memory storage in a PayloadStorageEnum.
-        let storage_enum = PayloadStorageEnum::InMemory(in_memory_storage);
-
-        let arc_storage = Arc::new(AtomicRefCell::new(storage_enum));
-        PayloadProvider::new(arc_storage)
+        PayloadProvider::new(Arc::new(AtomicRefCell::new(storage)))
     }
 
     #[test]
     fn test_variable_retriever_from_payload() {
-        let payload_provider = fixture_payload_provider();
+        let _scope = ambient::test_guard();
 
+        let in_memory = PayloadStorageEnum::InMemory(InMemoryPayloadStorage::default());
+        check_variable_retriever_from_payload(fixture_payload_provider(in_memory));
+
+        // Unlike the in-memory storage, parses only the field of the variable
+        let dir = tempfile::tempdir().unwrap();
+        let mmap: PayloadStorageImpl =
+            PayloadStorageImpl::open_or_create(dir.path().to_path_buf(), false).unwrap();
+        check_variable_retriever_from_payload(fixture_payload_provider(mmap.into()));
+    }
+
+    fn check_variable_retriever_from_payload(
+        payload_provider: PayloadProvider<PayloadStorageEnum>,
+    ) {
         // No indices — pick FieldIndex as the concrete F for type inference.
         let no_indices: AHashMap<_, Vec<FieldIndex>> = Default::default();
 
