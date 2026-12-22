@@ -107,6 +107,8 @@ impl BlockSize {
         byte_range: Range<u64>,
         file_len: u64,
     ) -> Option<(Range<u32>, Range<u64>)> {
+        // Blocks past EOF hold nothing: recorded as fetched, they would hide a later growth.
+        let byte_range = byte_range.start..byte_range.end.min(file_len);
         let blocks_range = self.to_block_range(byte_range);
         if blocks_range.is_empty() {
             return None;
