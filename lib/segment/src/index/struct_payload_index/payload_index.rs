@@ -187,16 +187,21 @@ impl PayloadIndex for StructPayloadIndex {
         };
 
         // Re-read the payload after the write so field indexes see the merged
-        // value. Inlined `get_payload` to avoid going through `with_view` from
-        // a `&mut self` write path.
-        let updated_payload = self.payload.borrow().get(point_id)?;
+        // value, but only if there is an index to update. Inlined `get_payload`
+        // to avoid going through `with_view` from a `&mut self` write path.
+        let mut updated_payload = None;
         for (field, field_index) in &mut self.field_indexes {
             for index in field_index {
                 let input_path = index.input_path(field);
-                if input_path.is_affected_by_value_set(&payload.0, key.as_ref()) {
-                    let values = updated_payload.get_value(input_path);
-                    update_index(index, point_id, &values)?;
+                if !input_path.is_affected_by_value_set(&payload.0, key.as_ref()) {
+                    continue;
                 }
+                let updated_payload = match &mut updated_payload {
+                    Some(payload) => payload,
+                    None => updated_payload.insert(self.payload.borrow().get(point_id)?),
+                };
+                let values = updated_payload.get_value(input_path);
+                update_index(index, point_id, &values)?;
             }
         }
         Ok(())
