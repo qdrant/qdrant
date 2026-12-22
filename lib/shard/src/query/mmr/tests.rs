@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use common::ambient;
+use indexmap::IndexSet;
 use ordered_float::OrderedFloat;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use rstest::rstest;
 use segment::common::operation_error::OperationError;
 use segment::data_types::vectors::{
@@ -451,5 +454,70 @@ fn test_mmr_multi_vector_wrong_query_dim(#[case] query: VectorInternal) {
             ),
             "expected dimension error for distance {distance:?}, got {result:?}",
         );
+    }
+}
+
+/// Compare the selection, including its tie-breaking, with a direct implementation that looks at
+/// all selected points for each candidate. Vectors on a coarse grid give many equal scores.
+#[rstest]
+fn test_mmr_matches_naive_selection(
+    #[values(Distance::Dot, Distance::Euclid)] distance: Distance,
+    #[values(0.0, 0.3, 0.7, 1.0)] lambda: f32,
+) {
+    const NUM_POINTS: usize = 60;
+
+    let similarity = |a: &[f32], b: &[f32]| -> f32 {
+        let pairs = a.iter().zip(b);
+        match distance {
+            Distance::Dot => pairs.map(|(a, b)| a * b).sum(),
+            Distance::Euclid => -pairs.map(|(a, b)| (a - b) * (a - b)).sum::<f32>(),
+            Distance::Cosine | Distance::Manhattan => unreachable!(),
+        }
+    };
+
+    let mut rng = StdRng::seed_from_u64(42);
+    for _ in 0..20 {
+        let mut random_vector =
+            || -> Vec<f32> { (0..3).map(|_| rng.random_range(-2..=2) as f32).collect() };
+        let query = random_vector();
+        let vectors: Vec<_> = (0..NUM_POINTS).map(|_| random_vector()).collect();
+        let relevance: Vec<_> = vectors.iter().map(|v| similarity(&query, v)).collect();
+
+        let mut remaining: IndexSet<usize> = (0..NUM_POINTS).collect();
+        let mut selected: Vec<usize> = Vec::new();
+        while selected.len() < NUM_POINTS / 2 {
+            let best = *remaining
+                .iter()
+                .max_by_key(|&&idx| {
+                    let max_similarity = selected
+                        .iter()
+                        .map(|&s| similarity(&vectors[idx], &vectors[s]))
+                        .max_by_key(|&sim| OrderedFloat(sim));
+                    OrderedFloat(match max_similarity {
+                        Some(sim) => lambda * relevance[idx] - (1.0 - lambda) * sim,
+                        None => relevance[idx],
+                    })
+                })
+                .unwrap();
+            remaining.swap_remove(&best);
+            selected.push(best);
+        }
+
+        let points = (0u64..)
+            .zip(&vectors)
+            .map(|(id, v)| create_scored_point_with_vector(id.into(), v.clone(), None));
+        let mmr = MmrInternal {
+            vector: VectorInternal::Dense(query),
+            using: VectorNameBuf::from(""),
+            lambda: OrderedFloat(lambda),
+            candidates_limit: NUM_POINTS,
+        };
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(points, mmr, distance, None, NUM_POINTS / 2)
+        });
+
+        let result_ids: Vec<_> = result.unwrap().into_iter().map(|p| p.id).collect();
+        let expected_ids: Vec<_> = selected.into_iter().map(|i| (i as u64).into()).collect();
+        assert_eq!(result_ids, expected_ids);
     }
 }
