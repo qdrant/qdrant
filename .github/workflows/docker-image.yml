@@ -45,7 +45,7 @@ jobs:
         echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u qdrant --password-stdin
 
         GITHUB_IMAGE="ghcr.io/qdrant/qdrant/qdrant"
-        OUTPUT="type=image,\"name=qdrant/qdrant,${GITHUB_IMAGE}\",push-by-digest=true,name-canonical=true,push=true"
+        OUTPUT="type=image,name=qdrant/qdrant,push-by-digest=true,name-canonical=true,push=true"
         METADATA="${RUNNER_TEMP}/metadata.json"
 
         # Build regular image
@@ -58,7 +58,7 @@ jobs:
 
         docker buildx build --sbom=true --platform='linux/amd64,linux/arm64' --build-arg GIT_COMMIT_ID=${{ github.sha }} --output "$OUTPUT" --metadata-file "$METADATA" --label "org.opencontainers.image.version"=$RELEASE_VERSION .
         DIGEST=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' "$METADATA")
-        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST}" "${GITHUB_IMAGE}@${DIGEST}"
+        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST}"
 
         # Build unprivileged image
         DOCKERHUB_TAG_UNPRIVILEGED="qdrant/qdrant:${{ github.ref_name }}-unprivileged"
@@ -70,12 +70,15 @@ jobs:
 
         docker buildx build --sbom=true --build-arg='USER_ID=1000' --platform='linux/amd64,linux/arm64' --output "$OUTPUT" --metadata-file "$METADATA" --label "org.opencontainers.image.version"=$RELEASE_VERSION .
         DIGEST_UNPRIVILEGED=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' "$METADATA")
-        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST_UNPRIVILEGED}" "${GITHUB_IMAGE}@${DIGEST_UNPRIVILEGED}"
+        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST_UNPRIVILEGED}"
 
         docker buildx imagetools create $TAGS "qdrant/qdrant@${DIGEST}"
         docker buildx imagetools create $TAGS_UNPRIVILEGED "qdrant/qdrant@${DIGEST_UNPRIVILEGED}"
-        docker buildx imagetools create -t $GITHUB_TAG "${GITHUB_IMAGE}@${DIGEST}"
-        docker buildx imagetools create -t $GITHUB_TAG_UNPRIVILEGED "${GITHUB_IMAGE}@${DIGEST_UNPRIVILEGED}"
+
+        # Copy to GitHub Packages after Docker Hub is released, keeping the digest, and sign there too
+        docker buildx imagetools create -t $GITHUB_TAG "qdrant/qdrant@${DIGEST}"
+        docker buildx imagetools create -t $GITHUB_TAG_UNPRIVILEGED "qdrant/qdrant@${DIGEST_UNPRIVILEGED}"
+        cosign sign --new-bundle-format=false --use-signing-config=false --yes "${GITHUB_IMAGE}@${DIGEST}" "${GITHUB_IMAGE}@${DIGEST_UNPRIVILEGED}"
 
   build-gpu:
     runs-on: [self-hosted, linux, x64]
@@ -113,7 +116,7 @@ jobs:
         echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u qdrant --password-stdin
 
         GITHUB_IMAGE="ghcr.io/qdrant/qdrant/qdrant"
-        OUTPUT="type=image,\"name=qdrant/qdrant,${GITHUB_IMAGE}\",push-by-digest=true,name-canonical=true,push=true"
+        OUTPUT="type=image,name=qdrant/qdrant,push-by-digest=true,name-canonical=true,push=true"
         METADATA="${RUNNER_TEMP}/metadata.json"
 
         # Build GPU NVIDIA image
@@ -126,7 +129,7 @@ jobs:
 
         docker buildx build --sbom=true --build-arg GPU=nvidia --platform='linux/amd64' --build-arg GIT_COMMIT_ID=${{ github.sha }} --output "$OUTPUT" --metadata-file "$METADATA" --label "org.opencontainers.image.version"=$RELEASE_VERSION .
         DIGEST=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' "$METADATA")
-        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST}" "${GITHUB_IMAGE}@${DIGEST}"
+        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST}"
 
         # Build GPU AMD image
         DOCKERHUB_TAG_AMD="qdrant/qdrant:${{ github.ref_name }}-gpu-amd"
@@ -138,9 +141,12 @@ jobs:
 
         docker buildx build --sbom=true --build-arg GPU=amd --platform='linux/amd64' --build-arg GIT_COMMIT_ID=${{ github.sha }} --output "$OUTPUT" --metadata-file "$METADATA" --label "org.opencontainers.image.version"=$RELEASE_VERSION .
         DIGEST_AMD=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' "$METADATA")
-        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST_AMD}" "${GITHUB_IMAGE}@${DIGEST_AMD}"
+        cosign sign --new-bundle-format=false --use-signing-config=false --yes "qdrant/qdrant@${DIGEST_AMD}"
 
         docker buildx imagetools create $TAGS "qdrant/qdrant@${DIGEST}"
         docker buildx imagetools create $TAGS_AMD "qdrant/qdrant@${DIGEST_AMD}"
-        docker buildx imagetools create -t $GITHUB_TAG "${GITHUB_IMAGE}@${DIGEST}"
-        docker buildx imagetools create -t $GITHUB_TAG_AMD "${GITHUB_IMAGE}@${DIGEST_AMD}"
+
+        # Copy to GitHub Packages after Docker Hub is released, keeping the digest, and sign there too
+        docker buildx imagetools create -t $GITHUB_TAG "qdrant/qdrant@${DIGEST}"
+        docker buildx imagetools create -t $GITHUB_TAG_AMD "qdrant/qdrant@${DIGEST_AMD}"
+        cosign sign --new-bundle-format=false --use-signing-config=false --yes "${GITHUB_IMAGE}@${DIGEST}" "${GITHUB_IMAGE}@${DIGEST_AMD}"
