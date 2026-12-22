@@ -30,16 +30,52 @@ use crate::fixtures::{
 };
 use crate::operations::payload_ops::{PayloadOps, SetPayloadOp};
 use crate::operations::point_ops::{
-    PointStructPersisted, PointStructRawPersisted, RawVectorsPersisted, VectorPersisted,
+    ConditionalInsertOperationInternal, PointInsertOperationsInternal, PointStructPersisted,
+    PointStructRawPersisted, RawVectorsPersisted, UpdateMode, VectorPersisted,
     VectorStructPersisted,
 };
 use crate::segment_holder::{FlushMode, SegmentHolder};
 use crate::update::payload::PAYLOAD_OP_BATCH_SIZE;
 use crate::update::{
-    clear_payload_by_filter, create_field_index, delete_payload_by_filter, delete_points_by_filter,
-    delete_vectors_by_filter, overwrite_payload_by_filter, process_payload_operation, set_payload,
-    set_payload_by_filter, sync_points_raw, upsert_points, upsert_points_raw,
+    clear_payload_by_filter, conditional_upsert, create_field_index, delete_payload_by_filter,
+    delete_points_by_filter, delete_vectors_by_filter, overwrite_payload_by_filter,
+    process_payload_operation, set_payload, set_payload_by_filter, sync_points_raw, upsert_points,
+    upsert_points_raw,
 };
+
+#[test]
+fn conditional_upsert_repeated_point_id_apply_keeps_first() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut holder = SegmentHolder::default();
+    let sid = holder.add_new(empty_segment(dir.path()));
+
+    let operation = ConditionalInsertOperationInternal {
+        points_op: PointInsertOperationsInternal::PointsList(vec![
+            PointStructPersisted {
+                id: 1.into(),
+                vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                payload: Some(payload_json! {"source": "first"}),
+            },
+            PointStructPersisted {
+                id: 1.into(),
+                vector: VectorStructPersisted::Single(vec![0.0, 1.0, 0.0, 0.0]),
+                payload: Some(payload_json! {"source": "second"}),
+            },
+        ]),
+        condition: Filter::default(),
+        update_mode: Some(UpdateMode::InsertOnly),
+    };
+
+    conditional_upsert(&holder, 100, operation, None).unwrap();
+
+    let record = retrieve_raw_record(&holder, sid, 1).unwrap();
+    assert_eq!(
+        stored_payload(&record),
+        Some(payload_json! {"source": "first"})
+    );
+}
 
 #[test]
 fn test_delete_by_filter_version_bump() {

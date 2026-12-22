@@ -231,19 +231,50 @@ fn resolve_set_payload(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use common::ambient;
+    use common::types::DeferredBehavior;
     use segment::payload_json;
     use segment::types::{
-        Condition, FieldCondition, Filter, Match, MatchValue, Payload, ValueVariants,
+        Condition, FieldCondition, Filter, Match, MatchValue, Payload, ValueVariants, WithPayload,
+        WithVector,
     };
     use tempfile::Builder;
 
     use super::*;
     use crate::fixtures::{build_segment_1, build_segment_2};
     use crate::operations::point_ops::{
-        PointInsertOperationsInternal, PointStructPersisted, UpdateMode, VectorStructPersisted,
+        BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal,
+        PointStructPersisted, UpdateMode, VectorStructPersisted,
     };
     use crate::update::{delete_points_by_filter, points_by_filter, process_point_operation};
+
+    fn stored_payload(holder: &SegmentHolder, id: PointIdType) -> Option<Payload> {
+        let is_stopped = AtomicBool::new(false);
+        holder.iter().find_map(|(_, segment)| {
+            let segment = segment.get().read();
+            let mut records = segment
+                .retrieve(
+                    &[id],
+                    &WithPayload::from(true),
+                    &WithVector::Bool(false),
+                    &is_stopped,
+                    DeferredBehavior::WithDeferred,
+                )
+                .unwrap();
+            records.remove(&id).and_then(|record| record.payload)
+        })
+    }
+
+    fn rev_filter(rev: i64) -> Filter {
+        Filter::new_must(Condition::Field(FieldCondition::new_match(
+            "rev".parse().unwrap(),
+            Match::Value(MatchValue {
+                value: ValueVariants::Integer(rev),
+            }),
+        )))
+    }
 
     fn color_filter(color: &str) -> Filter {
         Filter::new_must(Condition::Field(FieldCondition::new_match(
@@ -340,6 +371,111 @@ mod tests {
             panic!("expected plain UpsertPoints");
         };
         assert_eq!(points_op.point_ids(), vec![100.into()]);
+    }
+
+    #[test]
+    fn resolve_conditional_upsert_repeated_point_id_insert_only_keeps_first() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let holder = build_holder(dir.path());
+
+        let operation = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPointsConditional(ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsList(vec![
+                    point(100, payload_json! {"source": "first"}),
+                    point(100, payload_json! {"source": "second"}),
+                ]),
+                condition: Filter::default(),
+                update_mode: Some(UpdateMode::InsertOnly),
+            }),
+        );
+
+        let resolved = resolve_operation(&holder, operation).unwrap();
+        let CollectionUpdateOperations::PointOperation(op) = resolved else {
+            panic!("expected a point operation");
+        };
+        process_point_operation(&holder, 100, op, None).unwrap();
+
+        assert_eq!(
+            stored_payload(&holder, 100.into()),
+            Some(payload_json! {"source": "first"}),
+        );
+    }
+
+    #[test]
+    fn resolve_conditional_upsert_repeated_point_id_batch_insert_only_keeps_first() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let holder = build_holder(dir.path());
+
+        let operation = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPointsConditional(ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsBatch(BatchPersisted {
+                    ids: vec![100.into(), 100.into()],
+                    vectors: BatchVectorStructPersisted::Single(vec![
+                        vec![1.0, 0.0, 0.5, 0.25],
+                        vec![0.0, 1.0, 0.5, 0.25],
+                    ]),
+                    payloads: Some(vec![
+                        Some(payload_json! {"source": "first"}),
+                        Some(payload_json! {"source": "second"}),
+                    ]),
+                }),
+                condition: Filter::default(),
+                update_mode: Some(UpdateMode::InsertOnly),
+            }),
+        );
+
+        let resolved = resolve_operation(&holder, operation).unwrap();
+        let CollectionUpdateOperations::PointOperation(op) = resolved else {
+            panic!("expected a point operation");
+        };
+        process_point_operation(&holder, 100, op, None).unwrap();
+
+        assert_eq!(
+            stored_payload(&holder, 100.into()),
+            Some(payload_json! {"source": "first"}),
+        );
+    }
+
+    #[test]
+    fn resolve_conditional_upsert_repeated_point_id_update_filter_uses_first_state() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let holder = build_holder(dir.path());
+
+        process_point_operation(
+            &holder,
+            50,
+            PointOperations::UpsertPoints(PointInsertOperationsInternal::PointsList(vec![point(
+                1,
+                payload_json! {"rev": 1},
+            )])),
+            None,
+        )
+        .unwrap();
+
+        let operation = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPointsConditional(ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsList(vec![
+                    point(1, payload_json! {"rev": 2}),
+                    point(1, payload_json! {"rev": 3}),
+                ]),
+                condition: rev_filter(1),
+                update_mode: None,
+            }),
+        );
+
+        let resolved = resolve_operation(&holder, operation).unwrap();
+        let CollectionUpdateOperations::PointOperation(op) = resolved else {
+            panic!("expected a point operation");
+        };
+        process_point_operation(&holder, 100, op, None).unwrap();
+
+        assert_eq!(
+            stored_payload(&holder, 1.into()),
+            Some(payload_json! {"rev": 2}),
+        );
     }
 
     #[test]

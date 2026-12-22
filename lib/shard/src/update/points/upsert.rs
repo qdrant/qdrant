@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::RwLockWriteGuard;
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::named_vectors::NamedVectors;
@@ -73,8 +73,15 @@ pub(crate) fn retain_conditional_upsert_points(
     condition: Filter,
     update_mode: Option<UpdateMode>,
 ) -> OperationResult<()> {
-    let point_ids = points_op.point_ids();
     let update_mode = update_mode.unwrap_or_default();
+
+    // A conditional mode judges a point against state before the operation, so
+    // a repeated id must not let a later copy act on stale state. Keep only
+    // the first occurrence of each id, matching one-request-per-copy behavior.
+    let mut seen = AHashSet::new();
+    points_op.retain_point_ids(|id| seen.insert(*id));
+
+    let point_ids = points_op.point_ids();
 
     match update_mode {
         UpdateMode::Upsert => {
