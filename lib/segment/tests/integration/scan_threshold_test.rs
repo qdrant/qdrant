@@ -24,13 +24,12 @@ use segment::index::{PayloadIndex, PayloadIndexRead, VectorIndexRead};
 use segment::json_path::JsonPath;
 use segment::payload_json;
 use segment::segment::Segment;
-use segment::segment_constructor::load_segment;
 use segment::segment_constructor::segment_builder::SegmentBuilder;
-use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
+use segment::segment_constructor::{build_segment, load_segment};
 use segment::types::{
     AcornSearchParams, Condition, Distance, FieldCondition, Filter, HnswConfig, HnswGlobalConfig,
-    Indexes, PayloadSchemaType, QuantizationConfig, QuantizationSearchParams, Range,
-    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig,
+    Indexes, MultiVectorConfig, PayloadSchemaType, QuantizationConfig, QuantizationSearchParams,
+    Range, ScalarQuantization, ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig,
     SeqNumberType, VectorDataConfig, VectorStorageType,
 };
 use tempfile::{Builder, TempDir};
@@ -42,8 +41,10 @@ const NUM_POINTS: u64 = 20_000;
 const FULL_SCAN_THRESHOLD: usize = 512;
 const KEY: &str = "int";
 
-/// Segments with the same points, one per vector storage config.
+/// Segments with the same points, one per vector storage config. With `multivector_config`, each
+/// vector is the only one of its multivector.
 fn build_segments<const N: usize>(
+    multivector_config: Option<MultiVectorConfig>,
     configs: [(VectorStorageType, Option<QuantizationConfig>); N],
 ) -> (TempDir, [Segment; N]) {
     let stopped = AtomicBool::new(false);
@@ -54,7 +55,26 @@ fn build_segments<const N: usize>(
     fs_err::create_dir_all(&source_dir).unwrap();
     fs_err::create_dir_all(&temp_dir).unwrap();
 
-    let mut source = build_simple_segment(&source_dir, DIM, Distance::Cosine).unwrap();
+    let source_config = SegmentConfig {
+        vector_data: HashMap::from([(
+            DEFAULT_VECTOR_NAME.to_owned(),
+            VectorDataConfig {
+                size: DIM,
+                distance: Distance::Cosine,
+                storage_type: VectorStorageType::default(),
+                index: Indexes::Plain {},
+                quantization_config: None,
+                multivector_config,
+                datatype: None,
+            },
+        )]),
+        sparse_vector_data: Default::default(),
+        payload_storage_type: Default::default(),
+        id_tracker_memory: None,
+    };
+    let mut source = build_segment(&source_dir, &source_config, None, true)
+        .unwrap()
+        .0;
     for n in 0..NUM_POINTS {
         let vector = random_vector(&mut rng, DIM);
         let op_num = n as SeqNumberType;
@@ -92,7 +112,7 @@ fn build_segments<const N: usize>(
                         indexing_effort: None,
                     }),
                     quantization_config,
-                    multivector_config: None,
+                    multivector_config,
                     datatype: None,
                 },
             )]),
@@ -208,12 +228,19 @@ fn scan_where_cheaper_than_graph_search() {
             },
         }))
     };
-    let (_dir, [original, cold, quantized, cold_quantized]) = build_segments([
-        (VectorStorageType::InRamMmap, None),
-        (VectorStorageType::Mmap, None),
-        (VectorStorageType::Mmap, sq8(true)),
-        (VectorStorageType::Mmap, sq8(false)),
-    ]);
+    let (_dir, [original, cold, quantized, cold_quantized]) = build_segments(
+        None,
+        [
+            (VectorStorageType::InRamMmap, None),
+            (VectorStorageType::Mmap, None),
+            (VectorStorageType::Mmap, sq8(true)),
+            (VectorStorageType::Mmap, sq8(false)),
+        ],
+    );
+    let (_multi_dir, [multi]) = build_segments(
+        Some(MultiVectorConfig::default()),
+        [(VectorStorageType::InRamChunkedMmap, None)],
+    );
 
     let mut rng = StdRng::seed_from_u64(7);
     let nearest = QueryVector::from(random_vector(&mut rng, DIM));
@@ -259,8 +286,9 @@ fn scan_where_cheaper_than_graph_search() {
     assert!(!is_scan(&cold, &nearest, few, &acorn));
     assert!(!is_scan(&cold_quantized, &nearest, few, &params(512)));
 
-    // Queries that compute several distances per point aren't covered by the model
+    // Searches that compute several distances per point aren't covered by the model
     assert!(!is_scan(&original, &discover, few, &params(512)));
+    assert!(!is_scan(&multi, &nearest, few, &params(512)));
 
     // Too few points to search the graph for, in any case
     let below = FULL_SCAN_THRESHOLD / 4;

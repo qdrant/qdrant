@@ -189,7 +189,13 @@ where
         });
         // Without links inside payload blocks, a graph search does less and finds less
         let has_payload_links = self.config.payload_m.unwrap_or(self.config.m) > 0;
-        if points < MIN_POINTS || !is_nearest || !has_payload_links {
+        if points < MIN_POINTS
+            || !is_nearest
+            || self.vector_storage.has_multi_vectors()
+            || !has_payload_links
+            // Links with inline vectors are read and scored differently
+            || self.graph.has_inline_vectors()
+        {
             return configured;
         }
         let Some(mean_links) = self.graph.mean_links() else {
@@ -206,8 +212,6 @@ where
             .quantized_vectors
             .filter(|_| is_quantized_search(self.quantized_vectors, params));
         let (scored_bytes, is_cold) = match quantized_vectors {
-            // Links with inline vectors are read and scored differently
-            Some(_) if self.graph.has_inline_vectors() => return configured,
             Some(quantized) => (scored_bytes(quantized.config()), quantized.is_cold()),
             None if algorithm == SearchAlgorithm::Hnsw && ef < MIN_EF_ORIGINAL_VECTORS => {
                 return configured;

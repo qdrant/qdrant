@@ -84,6 +84,28 @@ impl<S: UniversalRead> VectorStorageReadEnum<S> {
 }
 
 impl<S: UniversalRead> RawScorerBuilder for VectorStorageReadEnum<S> {
+    fn has_multi_vectors(&self) -> bool {
+        match self {
+            VectorStorageReadEnum::MultiDenseChunked(_)
+            | VectorStorageReadEnum::MultiDenseChunkedByte(_)
+            | VectorStorageReadEnum::MultiDenseChunkedHalf(_)
+            | VectorStorageReadEnum::MultiDenseTurbo(_) => true,
+            VectorStorageReadEnum::Dense(_)
+            | VectorStorageReadEnum::DenseByte(_)
+            | VectorStorageReadEnum::DenseHalf(_)
+            | VectorStorageReadEnum::DenseGraphInline(_)
+            | VectorStorageReadEnum::DenseGraphInlineByte(_)
+            | VectorStorageReadEnum::DenseGraphInlineHalf(_)
+            | VectorStorageReadEnum::DenseChunked(_)
+            | VectorStorageReadEnum::DenseChunkedByte(_)
+            | VectorStorageReadEnum::DenseChunkedHalf(_)
+            | VectorStorageReadEnum::DenseTurbo(_)
+            | VectorStorageReadEnum::DenseTurboGraphInline(_)
+            | VectorStorageReadEnum::DenseTurboChunked(_)
+            | VectorStorageReadEnum::Sparse(_) => false,
+        }
+    }
+
     fn dense_chunk_reads(&self) -> DenseChunkReads {
         match self {
             VectorStorageReadEnum::Dense(s) => s.chunk_reads(),

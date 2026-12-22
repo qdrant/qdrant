@@ -156,6 +156,9 @@ pub trait RawScorerBuilder {
     /// storage at once, which its blocked kernels need, or one at a time.
     fn dense_chunk_reads(&self) -> DenseChunkReads;
 
+    /// Whether points have multivectors: scoring one takes a distance per pair of vectors.
+    fn has_multi_vectors(&self) -> bool;
+
     fn build_raw_scorer<'a>(
         &'a self,
         query: QueryVector,
@@ -182,6 +185,10 @@ pub enum DenseChunkReads {
 }
 
 impl RawScorerBuilder for VectorStorageEnum {
+    fn has_multi_vectors(&self) -> bool {
+        self.try_multi_vector_config().is_some()
+    }
+
     fn dense_chunk_reads(&self) -> DenseChunkReads {
         match self {
             VectorStorageEnum::DenseMemmap(s) => s.chunk_reads(),
