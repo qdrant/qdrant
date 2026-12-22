@@ -914,6 +914,59 @@ fn test_numeric_index_combined_range_bounds(#[case] index_type: IndexType) {
         },
         vec![],
     );
+
+    // Equal bounds: the strict one wins, so the boundary value itself is out.
+    test_cond(
+        index.inner(),
+        Range {
+            gt: Some(2.5),
+            gte: Some(2.5),
+            lt: None,
+            lte: None,
+        },
+        vec![8, 9],
+    );
+    test_cond(
+        index.inner(),
+        Range {
+            gt: None,
+            gte: None,
+            lt: Some(2.5),
+            lte: Some(2.5),
+        },
+        vec![1, 2, 3, 4, 5, 6],
+    );
+
+    // Two bounds on one side must estimate the same as the tighter bound alone.
+    let estimate = |range: Range<FloatPayloadType>| {
+        let range = RangeInterface::Float(range.map(OrderedFloat::from));
+        query::range_cardinality(index.inner(), &range).unwrap()
+    };
+    let lower = |gt, gte| {
+        estimate(Range {
+            gt,
+            gte,
+            lt: None,
+            lte: None,
+        })
+    };
+    assert_ne!(lower(Some(1.0), None), lower(None, Some(2.5)));
+    assert_eq!(lower(Some(1.0), Some(2.5)), lower(None, Some(2.5)));
+    assert_eq!(lower(Some(2.5), Some(1.0)), lower(Some(2.5), None));
+    assert_eq!(lower(Some(1.0), Some(1.0)), lower(Some(1.0), None));
+
+    let upper = |lt, lte| {
+        estimate(Range {
+            gt: None,
+            gte: None,
+            lt,
+            lte,
+        })
+    };
+    assert_ne!(upper(Some(3.0), None), upper(None, Some(2.5)));
+    assert_eq!(upper(Some(3.0), Some(2.5)), upper(None, Some(2.5)));
+    assert_eq!(upper(Some(2.5), Some(3.0)), upper(Some(2.5), None));
+    assert_eq!(upper(Some(2.5), Some(2.5)), upper(Some(2.5), None));
 }
 
 // Check we don't panic on an empty index. See <https://github.com/qdrant/qdrant/pull/2933>.
