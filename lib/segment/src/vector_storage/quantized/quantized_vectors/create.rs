@@ -479,7 +479,8 @@ impl QuantizedVectors {
         let vectors = vector_storage.iterate_inner_vectors().map(|vector| {
             PrimitiveVectorElement::quantization_preprocess(quantization_config, distance, vector)
         });
-        let inner_vectors_count = vectors.clone().count();
+        // Count without `quantization_preprocess`, which converts each vector to `f32`
+        let inner_vectors_count = vector_storage.iterate_inner_vectors().count();
         let keep = Self::calibration_mask(vector_storage, |point| {
             vector_storage
                 .get_multi::<Random>(point)
