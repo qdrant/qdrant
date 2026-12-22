@@ -78,11 +78,17 @@ impl GroupsAggregator {
             })
             .ok_or(AggregatorError::KeyNotFound)?;
 
-        let unique_group_keys: Vec<_> =
-            itertools::process_results(payload_values.into_iter().map(GroupId::try_from), |iter| {
-                iter.unique().collect()
-            })
-            .map_err(|_| AggregatorError::BadKeyType)?;
+        // Ignore values which can't be used as a group key, a single one of them must not discard
+        // the other keys of the point.
+        let unique_group_keys: Vec<_> = payload_values
+            .iter()
+            .filter_map(|value| GroupId::try_from(*value).ok())
+            .unique()
+            .collect();
+
+        if unique_group_keys.is_empty() && !payload_values.is_empty() {
+            return Err(AggregatorError::BadKeyType);
+        }
 
         for group_key in unique_group_keys {
             let group = self.groups.entry(group_key.clone()).or_insert_with(|| {
@@ -409,6 +415,49 @@ mod unit_tests {
             let group_id_score: Vec<_> = group.hits.into_iter().map(|x| (x.id, x.score)).collect();
             assert_eq!(expected_id_score, group_id_score);
         }
+    }
+
+    /// Values of unsupported types are ignored without discarding the valid keys of the same point.
+    /// See issue #12296.
+    #[test]
+    fn test_group_by_array_with_unsupported_values() {
+        let mut aggregator =
+            GroupsAggregator::new(10, 10, "docId".parse().unwrap(), Some(Order::LargeBetter));
+
+        for (idx, score, payload) in [
+            (1, 1.0, json!(["a", null])),
+            (2, 0.9, json!("a")),
+            (3, 0.8, json!(["a", 1.5])),
+            (4, 0.7, json!(["a", "b"])),
+        ] {
+            assert_eq!(aggregator.add_point(&point(idx, score, payload)), Ok(()));
+        }
+
+        // No usable key at all
+        assert_eq!(
+            aggregator.add_point(&point(5, 0.6, json!([null, 1.5]))),
+            Err(AggregatorError::BadKeyType),
+        );
+
+        let groups: Vec<_> = aggregator
+            .distill()
+            .into_iter()
+            .map(|group| {
+                let ids: Vec<_> = group.hits.into_iter().map(|hit| hit.id).collect();
+                (group.key, ids)
+            })
+            .collect();
+
+        assert_eq!(
+            groups,
+            vec![
+                (
+                    GroupId::from("a"),
+                    vec![1.into(), 2.into(), 3.into(), 4.into()],
+                ),
+                (GroupId::from("b"), vec![4.into()]),
+            ],
+        );
     }
 
     #[test]
