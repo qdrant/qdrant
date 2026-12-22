@@ -10,6 +10,7 @@ pub(super) mod search;
 pub(super) mod shard_ops;
 
 mod generations;
+mod optimizers_trigger;
 mod snapshot;
 mod telemetry;
 pub(super) mod updaters;
@@ -122,7 +123,9 @@ pub struct LocalShard {
     pub(crate) payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     pub(super) wal: RecoverableWal,
     pub(super) update_handler: Arc<Mutex<UpdateHandler>>,
-    pub(super) update_sender: ArcSwap<Sender<UpdateSignal>>,
+    /// Shared so that work outliving a borrow of the shard (e.g. snapshot creation) can reach the
+    /// current sender, which is replaced when the update workers restart
+    pub(super) update_sender: Arc<ArcSwap<Sender<UpdateSignal>>>,
     pub(super) update_tracker: UpdateTracker,
     pub(super) update_lock: tokio::sync::RwLock<()>,
     pub(super) path: PathBuf,
@@ -379,7 +382,7 @@ impl LocalShard {
                 clocks.tagged_from,
             ),
             update_handler: Arc::new(Mutex::new(update_handler)),
-            update_sender: ArcSwap::from_pointee(update_sender),
+            update_sender: Arc::new(ArcSwap::from_pointee(update_sender)),
             update_tracker,
             update_lock: tokio::sync::RwLock::new(()),
             path: shard_path.to_owned(),

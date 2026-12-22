@@ -151,6 +151,172 @@ async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] 
     collection.stop_gracefully().await;
 }
 
+/// Snapshotting proxies every segment and routes writes that arrive meanwhile into a temporary
+/// segment. While all segments are proxied, the optimizer signal sent by such a write sees no
+/// original segments in `plan_optimizations` and spawns nothing. Once the snapshot unproxies the
+/// segments it must trigger the optimizers again, otherwise a leftover temporary segment keeps
+/// the shard yellow until another write.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_snapshot_triggers_optimizers_after_unproxying() {
+    let collection_dir = tempfile::tempdir().unwrap();
+    let snapshots_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = create_collection_config();
+    let distribution = CollectionShardDistribution::all_local(Some(1), TEST_PEER_ID);
+    let collection = Collection::new(
+        TEST_COLLECTION_ID.to_string(),
+        TEST_PEER_ID,
+        collection_dir.path(),
+        snapshots_dir.path(),
+        &config,
+        Arc::new(Default::default()),
+        distribution,
+        None,
+        ChannelService::default(),
+        Arc::new(|_, _, _| {}),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let shard = collection
+        .shards_holder()
+        .read()
+        .await
+        .get_shard(0)
+        .cloned()
+        .unwrap();
+    let local_read = shard.local.read().await;
+    let Some(Shard::Local(local)) = local_read.as_ref() else {
+        panic!("fixture must have a local shard");
+    };
+
+    // Stop the workers and keep hold of the update queue to observe the optimizer trigger.
+    {
+        let mut update_handler = local.update_handler.lock().await;
+        update_handler.stop_flush_worker();
+        update_handler.stop_update_worker();
+    }
+    let mut pending = local
+        .wait_update_workers_stop()
+        .await
+        .unwrap()
+        .expect("local shard must have an update worker");
+    while pending.try_recv().is_ok() {}
+
+    collection
+        .create_snapshot(temp_dir.path(), TEST_PEER_ID)
+        .await
+        .unwrap();
+
+    let signal = tokio::time::timeout(Duration::from_secs(2), pending.recv())
+        .await
+        .expect("snapshot must trigger optimizers after unproxying segments")
+        .expect("update channel must stay open");
+    assert!(
+        matches!(signal, UpdateSignal::Nop),
+        "snapshot must send an optimizer trigger, got {signal:?}",
+    );
+
+    drop(local_read);
+    collection.stop_gracefully().await;
+}
+
+/// The update sender is replaced when the update workers restart (e.g. WAL truncation), and the
+/// old receiver is dropped. A snapshot running meanwhile must trigger the optimizers through the
+/// current sender, not the one it saw when it was set up.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_triggers_optimizers_through_replaced_sender() {
+    let collection_dir = tempfile::tempdir().unwrap();
+    let snapshots_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = create_collection_config();
+    let distribution = CollectionShardDistribution::all_local(Some(1), TEST_PEER_ID);
+    let collection = Collection::new(
+        TEST_COLLECTION_ID.to_string(),
+        TEST_PEER_ID,
+        collection_dir.path(),
+        snapshots_dir.path(),
+        &config,
+        Arc::new(Default::default()),
+        distribution,
+        None,
+        ChannelService::default(),
+        Arc::new(|_, _, _| {}),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let shard = collection
+        .shards_holder()
+        .read()
+        .await
+        .get_shard(0)
+        .cloned()
+        .unwrap();
+    let local_read = shard.local.read().await;
+    let Some(Shard::Local(local)) = local_read.as_ref() else {
+        panic!("fixture must have a local shard");
+    };
+
+    // Stop the workers and keep hold of the update queue
+    {
+        let mut update_handler = local.update_handler.lock().await;
+        update_handler.stop_flush_worker();
+        update_handler.stop_update_worker();
+    }
+    let old_receiver = local
+        .wait_update_workers_stop()
+        .await
+        .unwrap()
+        .expect("local shard must have an update worker");
+
+    // Set up the snapshot with the WAL, which doesn't need a plunger on the stopped queue
+    let tar_file = temp_dir.path().join("shard.tar");
+    let tar =
+        common::tar_ext::BuilderExt::new_seekable_owned(fs_err::File::create(&tar_file).unwrap());
+    let snapshot = local
+        .get_snapshot_creator(
+            temp_dir.path(),
+            &tar,
+            segment::types::SnapshotFormat::Regular,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Restart on a new channel like WAL truncation does, closing the old one
+    let (sender, mut receiver) = mpsc::channel(8);
+    let _old_sender = local.update_sender.swap(Arc::new(sender));
+    drop(old_receiver);
+
+    snapshot.await.unwrap();
+
+    let signal = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("snapshot must trigger optimizers through the current sender")
+        .expect("update channel must stay open");
+    assert!(
+        matches!(signal, UpdateSignal::Nop),
+        "snapshot must send an optimizer trigger, got {signal:?}",
+    );
+
+    drop(local_read);
+    collection.stop_gracefully().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_cancel_snapshot_recovery_before_initializing_flag_does_not_mark_dirty() {
     let target_collection_dir = Builder::new()
