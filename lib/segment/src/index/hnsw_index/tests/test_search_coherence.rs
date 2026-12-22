@@ -14,7 +14,7 @@
 //! variant. How close they must be depends on how they differ ([`Tier`]):
 //!
 //! - [`Tier::Exact`]: same steps, different code. Same results, and the same
-//!   points expanded.
+//!   points expanded, except where the link budgets differ.
 //! - [`Tier::SameSteps`]: same steps, different IO model. The same points
 //!   expanded, except for intended differences, with a small tolerance for
 //!   the order in which reads complete. This is the sharp check: a changed
@@ -26,9 +26,9 @@
 //! In all tiers, the recall of the exact top is not worse than the
 //! reference's, minus a small margin.
 //!
-//! Intended differences are listed in code: [`terminal_read`] and
-//! [`links_scoring`]. A new variant goes into [`Variant`] and [`CASES`]; the
-//! exhaustive matches make the test cover it.
+//! Intended differences are listed in code: [`terminal_read`],
+//! [`links_scoring`] and [`link_budget`]. A new variant goes into
+//! [`Variant`] and [`CASES`]; the exhaustive matches make the test cover it.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -71,6 +71,9 @@ const RECALL_MARGIN: usize = QUERIES * TOP / 50;
 /// [`Tier::SameSteps`]: allowed share of expanded points that differ from
 /// the peer's, beyond intended differences.
 const PATH_TOLERANCE: f64 = 0.02;
+/// [`Tier::Exact`]: allowed share of expanded points that differ from the
+/// peer's, where the [`link_budget`] differs and binds.
+const BUDGET_PATH_TOLERANCE: f64 = 0.2;
 
 /// A level-0 search implementation, with its parameters.
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +90,8 @@ enum Variant {
 /// How close a variant must be to its peer.
 #[derive(Clone, Copy, Debug)]
 enum Tier {
-    /// Same results, same points expanded.
+    /// Same results, same points expanded. Where the [`link_budget`] differs
+    /// and binds: same points expanded, up to [`BUDGET_PATH_TOLERANCE`].
     Exact,
     /// Same points expanded, up to intended differences and
     /// [`PATH_TOLERANCE`].
@@ -162,6 +166,29 @@ fn links_scoring(variant: Variant, algorithm: SearchAlgorithm) -> LinksScoring {
     }
 }
 
+/// Which links use up the per-node link limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkBudget {
+    /// Links that are visited or match the filter.
+    VisitedAndMatches,
+    /// Only unvisited links that match the filter.
+    UnvisitedMatches,
+}
+
+/// Intended difference: only the in-RAM HNSW search counts visited links, see
+/// [`crate::index::hnsw_index::link_budget`]. ACORN has its own limits, which
+/// are the same in all variants.
+fn link_budget(variant: Variant, algorithm: SearchAlgorithm) -> LinkBudget {
+    match (variant, algorithm) {
+        (Variant::InRam, SearchAlgorithm::Hnsw) => LinkBudget::VisitedAndMatches,
+        (Variant::Batched { .. } | Variant::Streaming { .. }, SearchAlgorithm::Hnsw)
+        | (
+            Variant::InRam | Variant::Batched { .. } | Variant::Streaming { .. },
+            SearchAlgorithm::Acorn,
+        ) => LinkBudget::UnvisitedMatches,
+    }
+}
+
 /// Graphs to search: the regular one, and one where most nodes have more
 /// than `m0` links (merged extra links, as payload index blocks add), so the
 /// per-node limits bind and ACORN takes its tail-bridge path.
@@ -169,6 +196,16 @@ fn links_scoring(variant: Variant, algorithm: SearchAlgorithm) -> LinksScoring {
 enum GraphKind {
     Regular,
     ExtraLinks,
+}
+
+impl GraphKind {
+    /// Whether nodes have more links than the per-node limit.
+    fn exceeds_link_limit(self) -> bool {
+        match self {
+            GraphKind::Regular => false,
+            GraphKind::ExtraLinks => true,
+        }
+    }
 }
 
 #[test]
@@ -312,7 +349,7 @@ fn check_coherence(kind: GraphKind) {
                         variant = format!("{:?}", case.variant),
                     );
                 }
-                check_stats(&ctx, algorithm, &stats, &mut failures);
+                check_stats(&ctx, kind, algorithm, &stats, &mut failures);
             }
         }
     }
@@ -320,7 +357,13 @@ fn check_coherence(kind: GraphKind) {
 }
 
 /// Compare the totals of each variant with its peer's.
-fn check_stats(ctx: &str, algorithm: SearchAlgorithm, stats: &[Stats], failures: &mut Vec<String>) {
+fn check_stats(
+    ctx: &str,
+    kind: GraphKind,
+    algorithm: SearchAlgorithm,
+    stats: &[Stats],
+    failures: &mut Vec<String>,
+) {
     let reference = stats[0];
     for (case, s) in CASES.iter().zip(stats) {
         let variant = case.variant;
@@ -337,7 +380,18 @@ fn check_stats(ctx: &str, algorithm: SearchAlgorithm, stats: &[Stats], failures:
         let p = stats[peer_idx];
         match tier {
             Tier::Exact => {
-                if s.results_diff > 0 || s.path_diff > 0 {
+                let budget_differs = kind.exceeds_link_limit()
+                    && link_budget(variant, algorithm) != link_budget(peer, algorithm);
+                if budget_differs {
+                    let allowed = (p.base_scored as f64 * BUDGET_PATH_TOLERANCE).ceil() as usize;
+                    if s.path_diff > allowed {
+                        failures.push(format!(
+                            "{ctx}, {variant:?}: {} points expanded differ from {peer:?} \
+                             (of {}) with another link budget, allowed {allowed}",
+                            s.path_diff, p.base_scored,
+                        ));
+                    }
+                } else if s.results_diff > 0 || s.path_diff > 0 {
                     failures.push(format!(
                         "{ctx}, {variant:?}: differs from {peer:?}: results in {} queries, \
                          {} points expanded",
