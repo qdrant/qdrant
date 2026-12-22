@@ -1,3 +1,4 @@
+mod callbacks;
 mod clean;
 mod collection_ops;
 pub mod distance_matrix;
@@ -16,10 +17,11 @@ mod snapshots;
 mod state_management;
 mod telemetry;
 mod transfer_source;
+
+pub use callbacks::{OnTransferFailure, OnTransferSuccess, RequestShardTransfer};
 pub mod vector_name_schema;
 
 use std::collections::HashMap;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -35,7 +37,7 @@ use segment::types::{SeqNumberType, ShardKey};
 use semver::Version;
 use shard::operations::optimization::{OptimizationsRequestOptions, OptimizationsResponse};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 pub use self::resharding::AbortReshardingScope;
 pub use crate::collection::collection_ops::ABORT_TRANSFERS_ON_SHARD_DROP_FIX_FROM_VERSION;
@@ -47,7 +49,7 @@ use crate::common::collection_size_stats::{
     CollectionSizeAtomicStats, CollectionSizeStats, CollectionSizeStatsCache,
 };
 use crate::common::is_ready::IsReady;
-use crate::config::{CollectionConfigInternal, ShardingMethod};
+use crate::config::{CollectionConfigInternal, ShardingMethod, SharedCollectionConfig};
 use crate::operations::OperationWithClockTag;
 use crate::operations::config_diff::{DiffConfig, OptimizersConfigDiff};
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
@@ -76,7 +78,7 @@ use crate::telemetry::CollectionsAggregatedTelemetry;
 pub struct Collection {
     pub(crate) id: CollectionId,
     pub(crate) shards_holder: SharedShardHolder,
-    pub(crate) collection_config: Arc<RwLock<CollectionConfigInternal>>,
+    pub(crate) collection_config: SharedCollectionConfig,
     pub(crate) shared_storage_config: Arc<SharedStorageConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     optimizers_overwrite: Option<OptimizersConfigDiff>,
@@ -87,7 +89,7 @@ pub struct Collection {
     transfer_tasks: Mutex<TransferTasksPool>,
     request_shard_transfer_cb: RequestShardTransfer,
     notify_peer_failure_cb: ChangePeerFromState,
-    abort_shard_transfer_cb: replica_set::AbortShardTransfer,
+    abort_shard_transfer_cb: replica_set::AbortShardTransferCallback,
     init_time: Duration,
     // One-way boolean flag that is set to true when the collection is fully initialized
     // i.e. all shards are activated for the first time.
@@ -108,11 +110,6 @@ pub struct Collection {
     recreate_optimizers_state: Arc<RecreateOptimizersState>,
 }
 
-pub type RequestShardTransfer = Arc<dyn Fn(ShardTransfer) + Send + Sync>;
-
-pub type OnTransferFailure = Arc<dyn Fn(ShardTransfer, CollectionId, &str) + Send + Sync>;
-pub type OnTransferSuccess = Arc<dyn Fn(ShardTransfer, CollectionId) + Send + Sync>;
-
 impl Collection {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -127,7 +124,7 @@ impl Collection {
         channel_service: ChannelService,
         on_replica_failure: ChangePeerFromState,
         request_shard_transfer: RequestShardTransfer,
-        abort_shard_transfer: replica_set::AbortShardTransfer,
+        abort_shard_transfer: replica_set::AbortShardTransferCallback,
         search_runtime: Option<AdaptiveSearchHandle>,
         update_runtime: Option<Handle>,
         optimizer_resource_budget: ResourceBudget,
@@ -141,7 +138,7 @@ impl Collection {
 
         let payload_index_schema = Arc::new(Self::load_payload_index_schema(path)?);
 
-        let shared_collection_config = Arc::new(RwLock::new(collection_config.clone()));
+        let shared_collection_config = SharedCollectionConfig::new(collection_config.clone());
         for (shard_id, mut peers) in shard_distribution.shards {
             let is_local = peers.remove(&this_peer_id);
 
@@ -230,7 +227,7 @@ impl Collection {
         channel_service: ChannelService,
         on_replica_failure: replica_set::ChangePeerFromState,
         request_shard_transfer: RequestShardTransfer,
-        abort_shard_transfer: replica_set::AbortShardTransfer,
+        abort_shard_transfer: replica_set::AbortShardTransferCallback,
         search_runtime: Option<AdaptiveSearchHandle>,
         update_runtime: Option<Handle>,
         optimizer_resource_budget: ResourceBudget,
@@ -279,7 +276,7 @@ impl Collection {
             effective_optimizers_config = effective_optimizers_config.update(&optimizers_overwrite);
         }
 
-        let shared_collection_config = Arc::new(RwLock::new(collection_config.clone()));
+        let shared_collection_config = SharedCollectionConfig::new(collection_config.clone());
 
         let payload_index_schema = Arc::new(
             Self::load_payload_index_schema(path)
@@ -883,7 +880,7 @@ impl Collection {
                         "Transfer {:?} does not exist, but not reported as cancelled. Reporting now.",
                         transfer.key(),
                     );
-                    on_transfer_failure(
+                    on_transfer_failure.call(
                         transfer,
                         self.name().to_string(),
                         "transfer task does not exist",
@@ -895,14 +892,14 @@ impl Collection {
                         "Transfer {:?} is finished successfully, but not reported. Reporting now.",
                         transfer.key(),
                     );
-                    on_transfer_success(transfer, self.name().to_string());
+                    on_transfer_success.call(transfer, self.name().to_string());
                 }
                 Some(TaskResult::Failed) => {
                     log::debug!(
                         "Transfer {:?} is failed, but not reported as failed. Reporting now.",
                         transfer.key(),
                     );
-                    on_transfer_failure(transfer, self.name().to_string(), "transfer failed");
+                    on_transfer_failure.call(transfer, self.name().to_string(), "transfer failed");
                 }
             }
         }
@@ -928,7 +925,7 @@ impl Collection {
             if this_peer_state == Some(Initializing) {
                 // It is possible, that collection creation didn't report
                 // Try to activate shard, as the collection clearly exists
-                on_finish_init(this_peer_id, shard_id);
+                on_finish_init.call(this_peer_id, shard_id);
                 continue;
             }
 
@@ -939,12 +936,12 @@ impl Collection {
 
                 if this_peer_state == Some(Active) && !is_last_active {
                     // Convert active node from active to listener
-                    on_convert_to_listener(this_peer_id, shard_id);
+                    on_convert_to_listener.call(this_peer_id, shard_id);
                     continue;
                 }
             } else if this_peer_state == Some(Listener) {
                 // Convert listener node to active
-                on_convert_from_listener(this_peer_id, shard_id);
+                on_convert_from_listener.call(this_peer_id, shard_id);
                 continue;
             }
 
@@ -1157,7 +1154,7 @@ impl Collection {
     }
 
     pub fn request_shard_transfer(&self, shard_transfer: ShardTransfer) {
-        self.request_shard_transfer_cb.deref()(shard_transfer)
+        self.request_shard_transfer_cb.call(shard_transfer)
     }
 
     pub fn snapshots_path(&self) -> &Path {

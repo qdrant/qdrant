@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 use api::rest::{NamedVectorStruct, SearchRequestInternal};
 use bm25::{Bm25, Bm25Params};
 use collection::common::adaptive_handle::AdaptiveSearchHandle;
-use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use collection::config::{
+    CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
+};
 use collection::operations::CollectionUpdateOperations;
 use collection::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorPersisted,
@@ -59,7 +61,6 @@ use shard::search::CoreSearchRequestBatch;
 use sparse::common::sparse_vector::SparseVector;
 use tempfile::Builder;
 use tokio::runtime::Runtime;
-use tokio::sync::RwLock;
 
 const SPARSE_VECTOR_NAME: &str = "text";
 const DEFAULT_POINT_COUNT: usize = 200_000;
@@ -239,7 +240,7 @@ fn shard_with(
             0,
             "bm25_sparse".to_string(),
             storage_dir.path(),
-            Arc::new(RwLock::new(collection_config)),
+            SharedCollectionConfig::new(collection_config),
             Default::default(),
             payload_index_schema,
             handle.clone(),

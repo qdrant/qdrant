@@ -70,7 +70,7 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use shard::wal::SerdeWal;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::{Mutex, RwLock as TokioRwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 use self::clock_map::{ClockMap, RecoveryPoint};
@@ -87,7 +87,7 @@ use crate::collection_manager::segments_searcher::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::file_utils::{move_dir, move_file};
 use crate::common::memory_reporter::CollectionMemoryReport;
-use crate::config::CollectionConfigInternal;
+use crate::config::SharedCollectionConfig;
 use crate::operations::OperationWithClockTag;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{
@@ -99,9 +99,10 @@ use crate::shards::CollectionId;
 use crate::shards::shard::ShardId;
 use crate::shards::shard_config::ShardConfig;
 use crate::update_handler::{OperationData, Optimizer, UpdateHandler, UpdateSignal};
+use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
-use crate::wal_delta::RecoverableWal;
 use crate::wal_delta::tagged_from::TaggedFrom;
+use crate::wal_delta::{LockedWal, RecoverableWal};
 
 /// If rendering WAL load progression in basic text form, report progression every 60 seconds.
 const WAL_LOAD_REPORT_EVERY: Duration = Duration::from_secs(60);
@@ -118,7 +119,7 @@ const WAL_SLOW_OP_REPORT_THRESHOLD: Duration = Duration::from_secs(30);
 pub struct LocalShard {
     collection_name: CollectionId,
     pub(super) segments: LockedSegmentHolder,
-    pub(super) collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+    pub(super) collection_config: SharedCollectionConfig,
     pub(super) shared_storage_config: Arc<SharedStorageConfig>,
     pub(crate) payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     pub(super) wal: RecoverableWal,
@@ -139,22 +140,8 @@ pub struct LocalShard {
 
     is_gracefully_stopped: bool,
 
-    /// Update operation lock
-    /// The lock, which must prevent updates critical sections of other operations, which
-    /// are not compatible with updates.
-    ///
-    /// Currently used for:
-    ///
-    /// * Blocking updates during scroll + retrieve operations
-    ///   Consistency of scroll operations is especially important for internal processes like
-    ///   re-sharding and shard transfer, so explicit lock for those operations is required.
-    ///
-    /// * Blocking updates during some parts of snapshot creation
-    ///   Snapshotting process wraps and unwraps proxy segments, which might
-    ///   create inconsistencies if updates are applied concurrently.
-    ///
-    /// Write lock must be held for updates, while read lock must be held for critical sections
-    pub(super) update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Shared with [`UpdateHandler`], which takes it for every update operation.
+    pub(super) update_operation_lock: UpdateOperationLock,
 
     /// Persist the applied op_num sequence number
     applied_seq_handler: Arc<AppliedSeqHandler>,
@@ -291,7 +278,7 @@ impl LocalShard {
     pub async fn new(
         collection_name: String,
         segment_holder: SegmentHolder,
-        collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         wal: SerdeWal<OperationWithClockTag>,
@@ -306,7 +293,7 @@ impl LocalShard {
     ) -> Self {
         let segment_holder = LockedSegmentHolder::new(segment_holder);
         let config = collection_config.read().await;
-        let locked_wal = Arc::new(Mutex::new(wal));
+        let locked_wal = LockedWal::new(wal);
         let optimizers_log = Arc::new(ParkingMutex::new(Default::default()));
         let total_optimized_points = Arc::new(AtomicUsize::new(0));
 
@@ -320,7 +307,7 @@ impl LocalShard {
         )
         .await;
 
-        let scroll_read_lock = Arc::new(tokio::sync::RwLock::new(()));
+        let update_operation_lock = UpdateOperationLock::new();
         let update_tracker = UpdateTracker::default();
 
         let wal_last_index = locked_wal.lock().await.last_index();
@@ -345,7 +332,7 @@ impl LocalShard {
                 .unwrap_or_default(),
             clocks.clone(),
             shard_path.into(),
-            scroll_read_lock.clone(),
+            update_operation_lock.clone(),
             update_tracker.clone(),
             applied_seq_handler.clone(),
         );
@@ -394,7 +381,7 @@ impl LocalShard {
             read_rate_limiter,
             write_rate_limiter,
             is_gracefully_stopped: false,
-            update_operation_lock: scroll_read_lock,
+            update_operation_lock,
             applied_seq_handler,
             effective_optimizers_config,
             generations,
@@ -412,7 +399,7 @@ impl LocalShard {
         shard_id: ShardId,
         collection_id: CollectionId,
         shard_path: &Path,
-        collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
@@ -671,7 +658,7 @@ impl LocalShard {
         id: ShardId,
         collection_id: CollectionId,
         shard_path: &Path,
-        collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         update_runtime: Handle,
@@ -704,7 +691,7 @@ impl LocalShard {
         id: ShardId,
         collection_id: CollectionId,
         shard_path: &Path,
-        collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         update_runtime: Handle,

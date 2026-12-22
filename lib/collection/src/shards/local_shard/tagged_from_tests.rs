@@ -12,9 +12,9 @@ use shard::operations::{ClockTag, CollectionUpdateOperations, OperationWithClock
 use shard::segment_holder::FlushMode;
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::shards::local_shard::LocalShard;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::tests::fixtures::{create_collection_config, init_test_feature_flags};
@@ -58,7 +58,7 @@ async fn test_tagged_from_survives_restart() {
         0,
         "test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         Handle::current(),
@@ -139,7 +139,7 @@ async fn test_tagged_from_survives_restart() {
         0,
         "test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,

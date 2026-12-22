@@ -487,7 +487,7 @@ fn debug_assert_wal_of_shard(
     shard: &LocalShard,
 ) {
     debug_assert!(
-        std::ptr::eq(MutexGuard::mutex(wal_lock), Arc::as_ptr(&shard.wal.wal)),
+        shard.wal.wal.is_locked_by(wal_lock),
         "WAL lock must be of the WAL of the wrapped shard",
     );
 }
@@ -668,7 +668,7 @@ impl Inner {
     async fn read_wal_batch(&self, from: u64) -> CollectionResult<WalBatch> {
         // Take the lock here rather than inside the closure, so a blocking-pool thread is only
         // occupied by the read itself and never by waiting for a concurrent writer.
-        let wal = Mutex::lock_owned(self.wrapped_shard.wal.wal.clone()).await;
+        let wal = self.wrapped_shard.wal.wal.lock_owned().await;
         let started_at = self.started_at;
 
         AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {

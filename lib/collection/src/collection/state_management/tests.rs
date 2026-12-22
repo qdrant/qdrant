@@ -9,15 +9,17 @@ use common::budget::ResourceBudget;
 use segment::types::Distance;
 use tempfile::TempDir;
 
-use crate::collection::Collection;
+use crate::collection::{Collection, RequestShardTransfer};
 use crate::config::CollectionConfigInternal;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::VectorsConfig;
 use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
-use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
+use crate::shards::replica_set::{
+    AbortShardTransferCallback, ChangePeerFromState, ShardReplicaSet,
+};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::tests::fixtures::create_collection_config;
 
@@ -41,9 +43,9 @@ async fn collection_fixture(path: &Path, mut config: CollectionConfigInternal) -
         },
         None,
         ChannelService::default(),
-        Arc::new(|_, _, _| {}),
-        Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
+        ChangePeerFromState::new(|_, _, _| {}),
+        RequestShardTransfer::new(|_| {}),
+        AbortShardTransferCallback::new(|_, _| {}),
         None,
         None,
         ResourceBudget::default(),

@@ -13,9 +13,9 @@ use shard::operations::point_ops::{
 };
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::operations::types::{PointRequestInternal, UpdateStatus};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
@@ -60,7 +60,7 @@ async fn build_shard(
         0,
         "test_deferred".to_string(),
         collection_dir,
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         update_runtime.clone(),

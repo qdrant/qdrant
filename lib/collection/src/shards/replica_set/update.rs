@@ -981,7 +981,6 @@ mod tests {
     use segment::types::Distance;
     use tempfile::{Builder, TempDir};
     use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
 
     use super::*;
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -989,7 +988,7 @@ mod tests {
     use crate::operations::types::VectorsConfig;
     use crate::operations::vector_params_builder::VectorParamsBuilder;
     use crate::optimizers_builder::OptimizersConfig;
-    use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+    use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 
     #[test]
     fn test_merge_successful_update_results_wait_timeout_dominates() {
@@ -1126,7 +1125,7 @@ mod tests {
         let payload_index_schema =
             Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
 
-        let shared_config = Arc::new(RwLock::new(config.clone()));
+        let shared_config = SharedCollectionConfig::new(config.clone());
         let remotes = HashSet::from([2, 3, 4, 5]);
         ShardReplicaSet::build(
             1,
@@ -1153,10 +1152,10 @@ mod tests {
     }
 
     fn dummy_on_replica_failure() -> ChangePeerFromState {
-        Arc::new(move |_peer_id, _shard_id, _from_state| {})
+        ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
     }
 
-    fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-        Arc::new(|_shard_transfer, _reason| {})
+    fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+        AbortShardTransferCallback::new(|_shard_transfer, _reason| {})
     }
 }

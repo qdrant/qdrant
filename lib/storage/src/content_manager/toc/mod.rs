@@ -27,7 +27,7 @@ use collection::common::adaptive_handle::{AdaptiveSearchHandle, SearchMode};
 use collection::config::{CollectionConfigInternal, default_replication_factor};
 use collection::operations::types::*;
 use collection::shards::channel_service::ChannelService;
-use collection::shards::replica_set::AbortShardTransfer;
+use collection::shards::replica_set::AbortShardTransferCallback;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::shard_holder::cleanup_marker::TransferCleanup;
@@ -807,7 +807,9 @@ impl TableOfContent {
     ) -> replica_set::ChangePeerState {
         let callback =
             Self::change_peer_from_state_callback(proposal_sender, collection_name, state);
-        Arc::new(move |peer_id, shard_id| callback(peer_id, shard_id, from_state))
+        replica_set::ChangePeerState::new(move |peer_id, shard_id| {
+            callback.call(peer_id, shard_id, from_state)
+        })
     }
 
     fn change_peer_from_state_callback(
@@ -815,7 +817,7 @@ impl TableOfContent {
         collection_name: String,
         state: ReplicaState,
     ) -> replica_set::ChangePeerFromState {
-        Arc::new(move |peer_id, shard_id, from_state| {
+        replica_set::ChangePeerFromState::new(move |peer_id, shard_id, from_state| {
             if let Some(proposal_sender) = &proposal_sender {
                 if let Err(send_error) = Self::send_set_replica_state_proposal_op(
                     proposal_sender,
@@ -859,7 +861,7 @@ impl TableOfContent {
         proposal_sender: Option<OperationSender>,
         collection_name: String,
     ) -> RequestShardTransfer {
-        Arc::new(move |shard_transfer| {
+        RequestShardTransfer::new(move |shard_transfer| {
             if let Some(proposal_sender) = &proposal_sender {
                 let collection_name = collection_name.clone();
                 let to_peer = shard_transfer.to;
@@ -881,8 +883,8 @@ impl TableOfContent {
     fn abort_shard_transfer_callback(
         proposal_sender: Option<OperationSender>,
         collection_name: String,
-    ) -> AbortShardTransfer {
-        Arc::new(move |shard_transfer, reason| {
+    ) -> AbortShardTransferCallback {
+        AbortShardTransferCallback::new(move |shard_transfer, reason| {
             if let Some(proposal_sender) = &proposal_sender {
                 let shard_id = shard_transfer.shard_id;
                 let from = shard_transfer.from;

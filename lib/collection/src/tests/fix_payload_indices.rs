@@ -7,9 +7,9 @@ use segment::pending_changes::PersistedProxyChanges;
 use segment::types::{PayloadFieldSchema, PayloadSchemaType};
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::shards::local_shard::LocalShard;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::tests::fixtures::*;
@@ -35,7 +35,7 @@ async fn test_fix_payload_indices() {
         0,
         collection_name.clone(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         update_runtime.clone(),
@@ -91,7 +91,7 @@ async fn test_fix_payload_indices() {
         0,
         collection_name,
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,

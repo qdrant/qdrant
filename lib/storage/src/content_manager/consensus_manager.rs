@@ -1528,8 +1528,8 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    use collection::shards::channel_service::SharedPeerAddresses;
     use collection::shards::shard::PeerId;
-    use parking_lot::RwLock;
     use proptest::prelude::*;
     use raft::eraftpb::{
         ConfChange, ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType,
@@ -1659,7 +1659,7 @@ mod tests {
     struct NoCollections {
         snapshot_reads: std::sync::atomic::AtomicUsize,
         this_peer_id: PeerId,
-        peer_addresses: Arc<RwLock<PeerAddressById>>,
+        peer_addresses: SharedPeerAddresses,
         peer_channel_removals: parking_lot::Mutex<Vec<PeerId>>,
         peer_channel_error: parking_lot::Mutex<Option<crate::StorageError>>,
     }
