@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nix::libc;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
 use super::super::*;
 use super::pipeline::IoUringPipeline;
@@ -361,6 +362,99 @@ fn test_io_uring_direct_io() -> UioResult<()> {
 
     let num_blocks = data.len().div_ceil(KERNEL_PAGE_SIZE);
     assert_eq!(count, num_blocks);
+
+    Ok(())
+}
+
+/// Submit a write of `bytes` at `offset`, but have the kernel write only the first `submitted`
+/// bytes, so that it completes short. Returns the result of the completed operation.
+fn short_write(
+    file: &IoUringFile,
+    offset: u64,
+    bytes: &[u8],
+    submitted: u32,
+) -> UioResult<io::Result<()>> {
+    let mut rt = IoUringWriteRuntime::new()?;
+
+    // Registers the full write in slot 0, submit a truncated entry in its place
+    let _ = rt.state().write((), file, offset, bytes);
+    let entry = ::io_uring::opcode::Write::new(file.fd(), bytes.as_ptr(), submitted)
+        .offset(offset)
+        .build()
+        .user_data(0);
+
+    rt.enqueue(entry)?;
+    rt.submit_and_wait(1)?;
+
+    let result = rt.completed().next().expect("write is completed");
+    Ok(result.map(|((), ())| ()))
+}
+
+/// A short write must be completed, not panic.
+#[test]
+fn test_io_uring_short_write_is_completed() -> UioResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short_write.bin");
+    let file = test_file(&path, &[0u8; 64], false)?;
+
+    let bytes: Vec<u8> = (1..=32).collect();
+
+    for submitted in [0, 1, 31, 32] {
+        fs_err::write(&path, [0u8; 64])?;
+        short_write(&file, 16, &bytes, submitted)??;
+
+        let written = fs_err::read(&path)?;
+        assert_eq!(written[..16], [0; 16]);
+        assert_eq!(written[16..48], bytes);
+        assert_eq!(written[48..], [0; 16]);
+    }
+
+    Ok(())
+}
+
+/// If the rest of a short write can't be written, the error must be returned, not panic.
+///
+/// Uses `RLIMIT_FSIZE` to make the kernel itself cut the write short, and fail the retry. This is
+/// how a full disk behaves as well: a short write up to the last free block, then `ENOSPC`.
+#[test]
+fn test_io_uring_short_write_returns_error() -> UioResult<()> {
+    // The limit is process wide. Keep it well above what other tests may write.
+    const LIMIT: u64 = 1 << 40;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short_write_error.bin");
+
+    // Sparse file, takes no actual disk space
+    fs_err::File::create(&path)?.set_len(LIMIT + 4096)?;
+    let mut file = IoUringFs.open(
+        &path,
+        OpenOptions::new_for_test(),
+        IoUringOpenExtra::default(),
+    )?;
+
+    // Exceeding the limit also raises `SIGXFSZ`, which would kill the process
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let (soft, hard) = getrlimit(Resource::RLIMIT_FSIZE).unwrap();
+    setrlimit(Resource::RLIMIT_FSIZE, LIMIT, hard).unwrap();
+
+    let bytes = [7u8; 128];
+    let batch = file.write_batch([(LIMIT - 64, bytes.as_slice())]);
+    let multi = IoUringFile::write_multi(
+        std::slice::from_mut(&mut file),
+        [(0, LIMIT - 64, bytes.as_slice())],
+    );
+
+    setrlimit(Resource::RLIMIT_FSIZE, soft, hard).unwrap();
+
+    for result in [batch, multi] {
+        let Err(UniversalIoError::Io(err)) = result else {
+            panic!("expected an IO error, got {result:?}");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    // The runtime stays usable after a failed write
+    file.write_batch([(0, bytes.as_slice())])?;
 
     Ok(())
 }
