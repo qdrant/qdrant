@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, Distance, HnswConfig, Indexes, Memory,
     PayloadStorageType, QuantizationConfig, QuantizationSearchParams, ScalarQuantization,
-    ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig, VectorDataConfig,
-    VectorStorageType,
+    ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig, TurboQuantBitSize,
+    TurboQuantQuantizationConfig, TurboQuantization, VectorDataConfig, VectorStorageType,
 };
 use shard::search::{BatchSearchParams, SearchType};
 use shard::segment_holder::quantization::ShardQuantization;
@@ -349,10 +349,9 @@ fn mixed_quantization_rescores_shares_in_segments() {
 /// Candidates that a shard of `segments` rescores for a search of `limit` under `auto`, without
 /// an `oversampling` in the request. Segments that rescore by themselves add up, candidates are
 /// cut to one number for the shard.
-fn auto_rescored(vectors: Vectors, segments: &[usize], limit: usize) -> usize {
-    let config = segment_config(vectors, Index::Hnsw);
+fn auto_rescored(config: &SegmentConfig, segments: &[usize], limit: usize) -> usize {
     let mut shard_quantization = ShardQuantization::default();
-    shard_quantization.add(&config);
+    shard_quantization.add(config);
     let vector_name = String::new();
     let request = BatchSearchParams {
         search_type: SearchType::Nearest,
@@ -369,7 +368,7 @@ fn auto_rescored(vectors: Vectors, segments: &[usize], limit: usize) -> usize {
             strategy: RescoringStrategy::Auto,
             sampling: Sampling::Enabled,
             request: &request,
-            segment_config: &config,
+            segment_config: config,
             shard_quantization: &shard_quantization,
             segment_points,
             total_points: segments.iter().sum(),
@@ -404,6 +403,8 @@ fn auto_rescored(vectors: Vectors, segments: &[usize], limit: usize) -> usize {
 /// or cold, until the padded shares of `limit` alone exceed it.
 #[test]
 fn auto_rescores_alike_for_any_number_of_segments() {
+    let cold_config = segment_config(Vectors::Cold, Index::Hnsw);
+    let in_ram_config = segment_config(Vectors::InRam, Index::Hnsw);
     let one: &[usize] = &[SHARD];
     let uneven = &[SHARD / 2, SHARD / 4, SHARD / 8, SHARD / 8];
     let eight = &[SHARD / 8; 8];
@@ -412,10 +413,10 @@ fn auto_rescores_alike_for_any_number_of_segments() {
     // Binary 1-bit: 4 * limit, at most 500 beyond it
     for (limit, expected) in [(10, 40), (100, 400), (300, 800), (1000, 1500)] {
         for segments in [one, uneven, eight, sixteen] {
-            let cold = auto_rescored(Vectors::Cold, segments, limit);
+            let cold = auto_rescored(&cold_config, segments, limit);
             assert_eq!(cold, expected, "limit {limit}, {segments:?}");
 
-            let in_ram = auto_rescored(Vectors::InRam, segments, limit);
+            let in_ram = auto_rescored(&in_ram_config, segments, limit);
             let padded_shares: usize = segments
                 .iter()
                 .map(|&points| sampling_limit(limit, Some(0), points, SHARD))
@@ -429,5 +430,84 @@ fn auto_rescores_alike_for_any_number_of_segments() {
         }
     }
     // The padded shares of a small limit are enough by themselves
-    assert_eq!(auto_rescored(Vectors::InRam, eight, 10), 64);
+    assert_eq!(auto_rescored(&in_ram_config, eight, 10), 64);
+}
+
+fn turbo_config(vectors: Vectors, bits: TurboQuantBitSize) -> SegmentConfig {
+    let mut config = segment_config(vectors, Index::Hnsw);
+    #[expect(deprecated, reason = "the struct still has the deprecated field")]
+    let quantization = QuantizationConfig::Turbo(TurboQuantization {
+        turbo: TurboQuantQuantizationConfig {
+            always_ram: None,
+            memory: None,
+            bits: Some(bits),
+        },
+    });
+    for vector in config.vector_data.values_mut() {
+        vector.quantization_config = Some(quantization.clone());
+    }
+    config
+}
+
+/// The numbers of rescored candidates `auto` is tuned to, for TurboQuant.
+#[test]
+fn auto_rescored_candidates_of_turbo_quant() {
+    use TurboQuantBitSize::{Bits1, Bits1_5, Bits2};
+
+    #[rustfmt::skip]
+    let cases = [
+        // bits, limit, cold, in RAM with 1, 4, 8 and 16 equal segments
+        (Bits2,     10,   20, [  20,   40,   64,   96]),
+        (Bits2,    100,  200, [ 200,  200,  224,  288]),
+        (Bits2,   1000, 1500, [1500, 1500, 1504, 1536]),
+        (Bits1_5,   10,   30, [  30,   40,   64,   96]),
+        (Bits1_5,  100,  300, [ 300,  300,  304,  304]),
+        (Bits1_5, 1000, 1500, [1500, 1500, 1504, 1536]),
+        (Bits1,     10,   40, [  40,   40,   64,   96]),
+        (Bits1,    100,  400, [ 400,  400,  400,  400]),
+        (Bits1,   1000, 1500, [1500, 1500, 1504, 1536]),
+    ];
+    for (bits, limit, cold, in_ram) in cases {
+        for (count, in_ram) in [1, 4, 8, 16].into_iter().zip(in_ram) {
+            let segments = vec![SHARD / count; count];
+            let case = format!("{bits:?}, limit {limit}, {count} segments");
+            let config = turbo_config(Vectors::Cold, bits);
+            assert_eq!(
+                auto_rescored(&config, &segments, limit),
+                cold,
+                "cold, {case}"
+            );
+            let config = turbo_config(Vectors::InRam, bits);
+            assert_eq!(
+                auto_rescored(&config, &segments, limit),
+                in_ram,
+                "in RAM, {case}"
+            );
+        }
+    }
+}
+
+/// TurboQuant 4 and 8 bits do not rescore by default, and `auto` does not change that.
+#[test]
+fn auto_does_not_rescore_fine_turbo_quant() {
+    for bits in [TurboQuantBitSize::Bits4, TurboQuantBitSize::Bits8] {
+        for vectors in [Vectors::Cold, Vectors::InRam] {
+            let config = turbo_config(vectors, bits);
+            let params = SearchParams::default();
+            let search = plan(
+                RescoringStrategy::Auto,
+                Sampling::Enabled,
+                &config,
+                &params,
+                SEGMENT,
+            );
+            assert_eq!(
+                search,
+                SegmentSearch::AsRequested {
+                    top: sampling_limit(LIMIT, Some(HNSW_EF), SEGMENT, SHARD),
+                    auto_params: None,
+                },
+            );
+        }
+    }
 }
