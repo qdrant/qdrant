@@ -83,12 +83,6 @@ pub fn atomic_save_json<T: Serialize>(path: &Path, object: &T) -> Result<()> {
     })
 }
 
-pub fn read_bin<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let file = File::open(path)?;
-    bincode::deserialize_from(BufReader::new(file))
-        .map_err(|e| Error::other(format!("Failed to deserialize {}: {e}", path.display())))
-}
-
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let file = File::open(path)?;
     serde_json::from_reader(BufReader::new(file))

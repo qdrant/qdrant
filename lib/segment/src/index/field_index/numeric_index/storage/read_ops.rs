@@ -2,8 +2,7 @@
 //!
 //! Forwards every read-path method to the active storage variant. Each
 //! variant already implements [`NumericIndexRead`]; this impl just picks
-//! the arm. `point_ids_by_value` is an enum-only convenience wrapper that
-//! isn't part of the shared trait.
+//! the arm.
 
 use std::ops::Bound;
 use std::sync::atomic::AtomicBool;
@@ -191,19 +190,6 @@ impl<T: Encodable + Numericable + StoredValue + Send + Sync + Default> NumericIn
 where
     Vec<T>: Blob,
 {
-    /// All point IDs that carry exactly `value`.
-    ///
-    /// Enum-only convenience wrapper around [`NumericIndexRead::values_range`]
-    /// with the single-value bounds — not part of the shared trait.
-    pub fn point_ids_by_value<'a>(
-        &'a self,
-        value: T,
-    ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a> {
-        let start = Bound::Included(Point::new(value, PointOffsetType::MIN));
-        let end = Bound::Included(Point::new(value, PointOffsetType::MAX));
-        self.values_range(start, end)
-    }
-
     pub fn is_cold(&self) -> bool {
         match self {
             NumericIndexInner::Mutable(_) => false,

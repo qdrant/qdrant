@@ -12,7 +12,7 @@ pub use check::{
 };
 pub use fadvise::{OneshotFile, clear_disk_cache};
 pub use r#move::{move_dir, move_file};
-pub use ops::{atomic_save, atomic_save_bin, atomic_save_json, read_bin, read_json};
+pub use ops::{atomic_save, atomic_save_bin, atomic_save_json, read_json};
 pub use retry::{persist_while_held, rename_while_held};
 pub use safe_delete::{
     safe_delete_in_tmp, safe_delete_with_suffix, sync_parent_dir, sync_parent_dir_async,
