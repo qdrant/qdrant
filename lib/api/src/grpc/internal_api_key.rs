@@ -9,7 +9,7 @@ use tonic::metadata::errors::InvalidMetadataValue;
 ///
 /// Shared by everything that talks to peers, and replaced as a whole when the keys are
 /// reloaded, so a rotated key is used without a restart.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InternalApiKey {
     keys: Arc<ArcSwap<Keys>>,
 }
@@ -25,8 +25,17 @@ struct Keys {
 }
 
 impl InternalApiKey {
+    /// No keys, requests to peers are sent without authentication.
+    ///
+    /// Deliberately not a `Default` impl, so that sending no key is always an explicit choice.
+    pub fn none() -> Self {
+        Self {
+            keys: Arc::new(ArcSwap::from_pointee(Keys::default())),
+        }
+    }
+
     pub fn new(peer: Option<&str>, callback: Option<&str>) -> Result<Self, InvalidMetadataValue> {
-        let keys = Self::default();
+        let keys = Self::none();
         keys.set(peer, callback)?;
         Ok(keys)
     }

@@ -284,7 +284,7 @@ impl Default for ChannelService {
             channel_pool: Default::default(),
             current_rest_port: 6333,
             rest_tls_enabled: false,
-            internal_api_key: InternalApiKey::default(),
+            internal_api_key: InternalApiKey::none(),
         }
     }
 }

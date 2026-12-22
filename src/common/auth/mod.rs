@@ -291,6 +291,7 @@ impl AuthKeys {
 
 #[cfg(test)]
 mod tests {
+    use api::grpc::internal_api_key::InternalApiKey;
     use collection::shards::channel_service::ChannelService;
     use common::budget::ResourceBudget;
     use serde_json::json;
@@ -320,7 +321,7 @@ mod tests {
         let toc = TableOfContent::new(
             &cfg,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, Default::default()),
+            ChannelService::new(6333, false, InternalApiKey::none()),
             0,
             None,
         )

@@ -47,7 +47,7 @@ impl ApiKeyStore {
                 anyhow::bail!("`service.{name}` can't be sent to peers: {err}");
             }
             // Not sent to anyone in single node mode
-            Err(_) => InternalApiKey::default(),
+            Err(_) => InternalApiKey::none(),
         };
 
         Ok(Some(Self {
@@ -75,7 +75,7 @@ mod tests {
         let internal_api_key = ApiKeyStore::init(settings)
             .unwrap()
             .map(|keys| keys.internal_api_key().clone())
-            .unwrap_or_default();
+            .unwrap_or_else(InternalApiKey::none);
         let peer_key = internal_api_key
             .peer_key()
             .map(|key| key.to_str().unwrap().to_string());

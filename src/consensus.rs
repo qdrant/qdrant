@@ -1673,6 +1673,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use api::grpc::internal_api_key::InternalApiKey;
     use collection::operations::vector_params_builder::VectorParamsBuilder;
     use collection::shards::channel_service::ChannelService;
     use common::budget::ResourceBudget;
@@ -1709,7 +1710,7 @@ mod tests {
             ChannelService::new(
                 settings.service.http_port,
                 settings.service.enable_tls,
-                Default::default(),
+                InternalApiKey::none(),
             ),
             persistent_state.this_peer_id(),
             Some(operation_sender.clone()),
@@ -1743,7 +1744,7 @@ mod tests {
             ChannelService::new(
                 settings.service.http_port,
                 settings.service.enable_tls,
-                Default::default(),
+                InternalApiKey::none(),
             ),
             handle.clone(),
             false,

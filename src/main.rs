@@ -568,7 +568,7 @@ fn main() -> anyhow::Result<()> {
     let internal_api_key = api_keys
         .as_ref()
         .map(|keys| keys.internal_api_key().clone())
-        .unwrap_or_default();
+        .unwrap_or_else(InternalApiKey::none);
     let channel_service = init_channel_service(
         &settings,
         &persistent_consensus_state,
