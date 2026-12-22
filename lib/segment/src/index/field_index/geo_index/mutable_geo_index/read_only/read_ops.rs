@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
@@ -51,6 +52,7 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyAppendableGeoIndex<S> {
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        _is_stopped: &AtomicBool,
         check_fn: impl Fn(&GeoPoint) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {

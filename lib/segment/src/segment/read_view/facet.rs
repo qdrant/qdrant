@@ -317,7 +317,7 @@ where
             is_stopped,
             DeferredBehavior::VisibleOnly,
         )?;
-        facet_index.for_points_values(points, |_point_id, iter| {
+        facet_index.for_points_values(points, is_stopped, |_point_id, iter| {
             iter.for_each(|value| {
                 let value = value.to_owned();
                 *hits.entry(value).or_insert(0) += 1;
@@ -449,6 +449,7 @@ where
                 id_stream
                     .by_ref()
                     .take(MAX_NO_NEW_POINTS.min(sample_target)),
+                is_stopped,
                 |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
                     for v in vals_iter {
                         if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
@@ -499,7 +500,7 @@ where
                     DeferredBehavior::VisibleOnly,
                 )?
                 .filter(|&point_id| !self.id_tracker.is_deleted_point(point_id));
-            facet_index.for_points_values(points, |_point_id, iter| {
+            facet_index.for_points_values(points, is_stopped, |_point_id, iter| {
                 values.extend(iter.map(|v| v.to_owned()));
             })?;
         } else {

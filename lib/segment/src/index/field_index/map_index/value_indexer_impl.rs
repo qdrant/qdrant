@@ -13,8 +13,8 @@ use super::read_only::ReadOnlyMapIndex;
 use super::read_ops::MapIndexRead;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::MultiValue;
-use crate::index::field_index::ValueIndexer;
 use crate::index::field_index::utils::value_to_integer;
+use crate::index::field_index::{NOT_STOPPABLE, ValueIndexer};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::types::{IntPayloadType, UuidIntType, UuidPayloadType};
 
@@ -232,11 +232,17 @@ where
         }));
     };
     let mut values = AHashMap::with_capacity(queried_points.len());
-    cold.for_points_values(queried_points.iter().copied(), |point_id, point_values| {
-        let point_values: MultiValue<_> =
-            point_values.filter_map(|value| to_json(&value)).collect();
-        values.insert(point_id, point_values);
-    })?;
+    cold.for_points_values(
+        queried_points.iter().copied(),
+        // `formula_scorer` takes no stop flag. The points are the formula's rescored
+        // candidates, bounded by the prefetch limits.
+        &NOT_STOPPABLE,
+        |point_id, point_values| {
+            let point_values: MultiValue<_> =
+                point_values.filter_map(|value| to_json(&value)).collect();
+            values.insert(point_id, point_values);
+        },
+    )?;
     Ok(Box::new(move |point_id| Ok(values[&point_id].clone())))
 }
 

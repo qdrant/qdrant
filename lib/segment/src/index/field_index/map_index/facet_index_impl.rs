@@ -1,4 +1,5 @@
 use std::borrow::{Borrow, Cow};
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -25,6 +26,7 @@ where
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         mut f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         match self {
@@ -34,9 +36,11 @@ where
             MapIndex::Immutable(index) => index.for_points_values(points, |idx, slice| {
                 f(idx, &mut slice.iter().map(|v| v.borrow().into()));
             }),
-            MapIndex::OnDisk(index) => index.for_points_values(points, |idx, vals| {
-                f(idx, &mut vals.map(|v| v.into()));
-            })?,
+            MapIndex::OnDisk(index) => {
+                index.for_points_values(points, is_stopped, |idx, vals| {
+                    f(idx, &mut vals.map(|v| v.into()));
+                })?
+            }
         }
         Ok(())
     }
@@ -103,6 +107,7 @@ where
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         mut f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         match self {
@@ -118,9 +123,11 @@ where
                 });
                 Ok(())
             }
-            ReadOnlyMapIndex::OnDisk(index) => index.for_points_values(points, |idx, vals| {
-                f(idx, &mut vals.map(|v| v.into()));
-            }),
+            ReadOnlyMapIndex::OnDisk(index) => {
+                index.for_points_values(points, is_stopped, |idx, vals| {
+                    f(idx, &mut vals.map(|v| v.into()));
+                })
+            }
         }
     }
 

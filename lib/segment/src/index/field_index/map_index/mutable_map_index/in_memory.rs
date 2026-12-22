@@ -2,6 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::iter;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -138,6 +139,7 @@ where
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        _is_stopped: &AtomicBool,
         check_fn: impl Fn(&N) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {

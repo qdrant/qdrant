@@ -39,13 +39,14 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&N) -> bool,
         mut on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
-            &AtomicBool::new(false),
+            is_stopped,
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
@@ -265,12 +266,13 @@ impl<N: MapIndexKey + Key + ?Sized, S: UniversalRead> OnDiskMapIndex<N, S> {
     pub fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(PointOffsetType, ValuesIter<'_, N>),
     ) -> OperationResult<()> {
         self.storage.point_to_values.values_iter_batch(
             points.map(|point_id| (point_id, point_id)),
             &self.storage.deleted,
-            &AtomicBool::new(false),
+            is_stopped,
             f,
         )
     }

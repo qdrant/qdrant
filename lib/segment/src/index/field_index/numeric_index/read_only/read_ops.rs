@@ -40,11 +40,12 @@ where
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&T) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         self.inner
-            .for_each_matching_value(items, check_fn, on_match)
+            .for_each_matching_value(items, is_stopped, check_fn, on_match)
     }
 
     fn get_values(
@@ -132,6 +133,7 @@ where
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        _is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         Ok(push_filtered(self.filter(condition)?, sink))

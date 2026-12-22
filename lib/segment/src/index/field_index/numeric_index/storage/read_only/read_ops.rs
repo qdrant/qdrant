@@ -42,18 +42,19 @@ where
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&T) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         match self {
             ReadOnlyNumericIndexInner::Appendable(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
             ReadOnlyNumericIndexInner::Immutable(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
             ReadOnlyNumericIndexInner::OnDisk(index) => {
-                index.for_each_matching_value(items, check_fn, on_match)
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
             }
         }
     }

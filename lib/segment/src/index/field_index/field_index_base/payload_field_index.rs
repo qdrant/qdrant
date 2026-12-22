@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::types::PointOffsetType;
 use serde_json::Value;
@@ -44,6 +45,7 @@ pub trait PayloadFieldIndexRead {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool>
     where

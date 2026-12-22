@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use common::types::PointOffsetType;
 
 use super::super::read_ops::{self, BoolIndexRead};
@@ -66,6 +68,7 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyBoolIndex<S> {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        _is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         Ok(push_filtered(self.filter(condition)?, sink))
@@ -108,6 +111,7 @@ impl<S: UniversalReadExt> FacetIndex for ReadOnlyBoolIndex<S> {
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        _is_stopped: &AtomicBool,
         mut f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         for point_id in points {

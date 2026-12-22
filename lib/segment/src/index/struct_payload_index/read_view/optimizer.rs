@@ -11,7 +11,7 @@ use super::materialization::{
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::condition_checker::ConditionCheckerEnum;
-use crate::index::field_index::{CardinalityEstimation, FieldIndexRead};
+use crate::index::field_index::{CardinalityEstimation, FieldIndexRead, NOT_STOPPABLE};
 use crate::index::query_estimator::{
     combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
     invert_estimation,
@@ -395,7 +395,9 @@ where
             // Pushed straight into the set: an index that reads its postings in a callback
             // doesn't collect them for an iterator first.
             let mut builder = PointSetBuilder::for_posting(estimation.exp, context);
-            if index.filter_into(condition, &mut builder)? {
+            // No stop flag reaches the filter's construction. Only posting lists are read
+            // here, which don't take one.
+            if index.filter_into(condition, &NOT_STOPPABLE, &mut builder)? {
                 return Ok(Some(builder.build()));
             }
         }

@@ -126,6 +126,7 @@ where
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        _is_stopped: &AtomicBool,
         check_fn: impl Fn(&T) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {

@@ -29,7 +29,9 @@ use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::utils::check_boundaries;
-use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
+use crate::index::field_index::{
+    CardinalityEstimation, NOT_STOPPABLE, PayloadBlockCondition, PrimaryCondition,
+};
 use crate::types::{
     FieldCondition, FloatPayloadType, IntPayloadType, Match, MatchValue, PayloadKeyType, Range,
     RangeInterface, UuidIntType, ValueVariants,
@@ -364,6 +366,8 @@ where
         let p = Partitioner::new(ids);
         self.index.for_each_matching_value(
             p.iter().map(|item| (item, item.point_id())),
+            // One batch of candidates: callers check the stop flag between batches.
+            &NOT_STOPPABLE,
             |value| self.typed_range.check_range(*value),
             |item, matched| p.write(item, matched == select.is_match()),
         )?;

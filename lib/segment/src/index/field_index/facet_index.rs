@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 use itertools::Itertools;
@@ -19,9 +21,15 @@ pub trait FacetIndex {
     fn unique_values_count(&self) -> usize;
 
     /// Call a closure on value->point_ids mapping for specified `points`.
+    ///
+    /// Fails with [`OperationError::Cancelled`] once `is_stopped` is set, if the index
+    /// reads the values from storage.
+    ///
+    /// [`OperationError::Cancelled`]: crate::common::operation_error::OperationError::Cancelled
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()>;
 
@@ -136,19 +144,34 @@ impl<'a, S: UniversalReadExt> FacetIndex for FacetIndexEnum<'a, S> {
     fn for_points_values(
         &self,
         points: impl Iterator<Item = PointOffsetType>,
+        is_stopped: &AtomicBool,
         f: impl FnMut(PointOffsetType, &mut dyn Iterator<Item = FacetValueRef<'_>>),
     ) -> OperationResult<()> {
         match self {
-            FacetIndexEnum::Keyword(index) => FacetIndex::for_points_values(*index, points, f),
-            FacetIndexEnum::Int(index) => FacetIndex::for_points_values(*index, points, f),
-            FacetIndexEnum::Uuid(index) => FacetIndex::for_points_values(*index, points, f),
-            FacetIndexEnum::Bool(index) => FacetIndex::for_points_values(*index, points, f),
-            FacetIndexEnum::KeywordReadOnly(index) => {
-                FacetIndex::for_points_values(*index, points, f)
+            FacetIndexEnum::Keyword(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
             }
-            FacetIndexEnum::IntReadOnly(index) => FacetIndex::for_points_values(*index, points, f),
-            FacetIndexEnum::UuidReadOnly(index) => FacetIndex::for_points_values(*index, points, f),
-            FacetIndexEnum::BoolReadOnly(index) => FacetIndex::for_points_values(*index, points, f),
+            FacetIndexEnum::Int(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
+            FacetIndexEnum::Uuid(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
+            FacetIndexEnum::Bool(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
+            FacetIndexEnum::KeywordReadOnly(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
+            FacetIndexEnum::IntReadOnly(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
+            FacetIndexEnum::UuidReadOnly(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
+            FacetIndexEnum::BoolReadOnly(index) => {
+                FacetIndex::for_points_values(*index, points, is_stopped, f)
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 use std::iter;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -59,6 +60,7 @@ impl PayloadFieldIndexRead for MapIndex<UuidIntType> {
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        _is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         Ok(push_filtered(self.filter(condition)?, sink))
@@ -106,6 +108,7 @@ where
     fn filter_into(
         &self,
         condition: &FieldCondition,
+        _is_stopped: &AtomicBool,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         Ok(push_filtered(self.filter(condition)?, sink))

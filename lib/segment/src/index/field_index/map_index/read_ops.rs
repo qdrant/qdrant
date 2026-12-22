@@ -1,5 +1,6 @@
 use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher, Hash};
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::bitvec::BitVec;
@@ -13,8 +14,8 @@ use memchr::memmem::Finder;
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::stat_tools::number_of_selected_points;
+use crate::index::field_index::{CardinalityEstimation, NOT_STOPPABLE};
 use crate::index::payload_config::{IndexMutability, StorageType};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -82,6 +83,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&N) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()>;
@@ -404,13 +406,20 @@ where
     fn for_each_matching_value<U: UserData>(
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
         check_fn: impl Fn(&N) -> bool,
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()> {
         match self {
-            MapIndex::Mutable(index) => index.for_each_matching_value(items, check_fn, on_match),
-            MapIndex::Immutable(index) => index.for_each_matching_value(items, check_fn, on_match),
-            MapIndex::OnDisk(index) => index.for_each_matching_value(items, check_fn, on_match),
+            MapIndex::Mutable(index) => {
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
+            }
+            MapIndex::Immutable(index) => {
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
+            }
+            MapIndex::OnDisk(index) => {
+                index.for_each_matching_value(items, is_stopped, check_fn, on_match)
+            }
         }
     }
 
@@ -703,6 +712,8 @@ where
         let p = Partitioner::new(ids);
         self.index.for_each_matching_value(
             p.iter().map(|item| (item, item.point_id())),
+            // One batch of candidates: callers check the stop flag between batches.
+            &NOT_STOPPABLE,
             |value| self.matches(value),
             |item, matched| p.write(item, matched == select.is_match()),
         )?;
