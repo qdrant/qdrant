@@ -216,7 +216,20 @@ impl<T: Numericable + Serialize + DeserializeOwned> Histogram<T> {
                     let covered_frac = cover_range / val_range;
                     let estimate = (a_count.right as f64 * covered_frac).round() as usize + 1;
 
-                    let min_estimate = if cover_range == val_range {
+                    // Equal values don't imply full coverage: an excluded bound cuts off
+                    // the duplicates of its value, so the borders must be in range too.
+                    let left_covered = match &from_ {
+                        Included(from) => a >= from,
+                        Excluded(from) => a > from,
+                        Unbounded => true,
+                    };
+                    let right_covered = match &to_ {
+                        Included(to) => b <= to,
+                        Excluded(to) => b < to,
+                        Unbounded => true,
+                    };
+                    let min_estimate = if cover_range == val_range && left_covered && right_covered
+                    {
                         a_count.right + 1
                     } else {
                         0
