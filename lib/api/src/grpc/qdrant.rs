@@ -2952,7 +2952,8 @@ pub enum RescoringStrategy {
     /// (not `memory: cold`) rescores by itself its probabilistic share of
     /// `oversampling * limit`, when the search is sampled over several segments.
     /// If the search leaves `oversampling` unset, it also chooses how many candidates
-    /// to rescore, by the quantization type, aiming at a recall of about 0.98.
+    /// the shard rescores, in proportion to `limit` and by the quantization type,
+    /// whatever the number of segments.
     /// Default for new collections; not reported in collection info.
     RescoringAuto = 0,
     /// Each segment rescores `oversampling` times its own result count.

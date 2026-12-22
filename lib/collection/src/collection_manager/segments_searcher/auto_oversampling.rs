@@ -1,38 +1,38 @@
 //! How much `auto` rescores when the request leaves `oversampling` unset.
 //!
-//! Under `rescoring_strategy: auto`, a search that rescores quantized results and does not
-//! set `oversampling` rescores enough candidates to reach a recall@10 of about 0.98. The shard
-//! rescores `top + extra` candidates, where `extra` depends on how coarse the quantization is
-//! ([`extra_candidates`]). The searcher fills in the matching `oversampling` before planning
-//! the segment searches, so every strategy (`RescoreShare` in RAM, the shard cut on cold
-//! storage, `AsRequested` on a single segment) sizes its rescoring from it.
+//! The shard rescores `top * factor` candidates, where the factor depends on how coarse the
+//! quantization is ([`oversampling_factor`]) and nothing else: recall follows the number of
+//! rescored candidates per returned point, whatever `top` and the number of segments are. At
+//! most [`MAX_EXTRA_CANDIDATES`] are rescored beyond `top`.
+//!
+//! How the segments share these candidates is decided by [`search_plan`](super::search_plan).
 //!
 //! An explicit `oversampling` is kept as is: `auto` then only decides how to rescore.
-//!
-//! The numbers of [`extra_candidates`] are a first draft: only binary 1-bit is measured, see
-//! the function.
 
 use std::borrow::Cow;
 
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, BinaryQuantizationEncoding, QuantizationConfig,
-    QuantizationSearchParams, TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization,
+    QuantizationSearchParams, SearchParams, TurboQuantBitSize, TurboQuantQuantizationConfig,
+    TurboQuantization,
 };
-use shard::search::{BatchSearchParams, CoreSearchRequest, CoreSearchRequestBatch};
+use shard::search::{BatchSearchParams, CoreSearchRequestBatch};
 use shard::segment_holder::quantization::ShardQuantization;
 
-/// Candidates rescored beyond `top`, for a recall@10 of about 0.98, by quantization config.
+/// Most candidates rescored beyond `top`: bounds the reads of a search with a large `top`, at
+/// the price of a lower recall there.
+const MAX_EXTRA_CANDIDATES: usize = 1000;
+
+/// Candidates rescored per returned point, by quantization config.
 ///
-/// - Binary 1-bit: measured on dbpedia-1M (1536 dimensions, 9 segments, `limit` 10). The shard
-///   cut of 150 candidates gives 0.976, the per-segment shares of `oversampling` 15 give 0.984.
-/// - Every other value is an estimate, to be calibrated with a benchmark sweep.
-/// - A quantization that does not rescore by default (scalar, product, TurboQuant 4 and 8
-///   bits) and is rescored with `rescore: true` keeps rescoring `top`.
+/// From a sweep over 4 datasets of 1M to 2M points (384 to 1536 dimensions), `limit` 10 to
+/// 1000. A quantization that does not rescore by default (scalar, product, TurboQuant 4 and 8
+/// bits) and is rescored with `rescore: true` keeps rescoring `top`.
 #[expect(
     deprecated,
     reason = "the structs still have the deprecated `always_ram` field"
 )]
-fn extra_candidates(config: &QuantizationConfig) -> usize {
+fn oversampling_factor(config: &QuantizationConfig) -> usize {
     match config {
         QuantizationConfig::Binary(BinaryQuantization {
             binary:
@@ -43,9 +43,9 @@ fn extra_candidates(config: &QuantizationConfig) -> usize {
                     query_encoding: _,
                 },
         }) => match encoding.unwrap_or_default() {
-            BinaryQuantizationEncoding::OneBit => 140,
-            BinaryQuantizationEncoding::OneAndHalfBits => 100,
-            BinaryQuantizationEncoding::TwoBits => 70,
+            BinaryQuantizationEncoding::OneBit => 4,
+            BinaryQuantizationEncoding::OneAndHalfBits => 3,
+            BinaryQuantizationEncoding::TwoBits => 2,
         },
         QuantizationConfig::Turbo(TurboQuantization {
             turbo:
@@ -55,75 +55,83 @@ fn extra_candidates(config: &QuantizationConfig) -> usize {
                     memory: _,
                 },
         }) => match bits.unwrap_or_default() {
-            TurboQuantBitSize::Bits1 => 140,
-            TurboQuantBitSize::Bits1_5 => 100,
-            TurboQuantBitSize::Bits2 => 70,
-            TurboQuantBitSize::Bits4 | TurboQuantBitSize::Bits8 => 0,
+            TurboQuantBitSize::Bits1 => 4,
+            TurboQuantBitSize::Bits1_5 => 3,
+            TurboQuantBitSize::Bits2 => 2,
+            TurboQuantBitSize::Bits4 | TurboQuantBitSize::Bits8 => 1,
         },
-        QuantizationConfig::Scalar(_) | QuantizationConfig::Product(_) => 0,
+        QuantizationConfig::Scalar(_) | QuantizationConfig::Product(_) => 1,
     }
 }
 
-/// `oversampling` that `auto` searches `request` with, if the request leaves it unset and
-/// some segment rescores it: `(top + extra) / top`, with the largest `extra` of the configs
-/// that rescore it.
-fn auto_oversampling(
-    request: &CoreSearchRequest,
+/// Candidates that `auto` rescores in the shard for `request`, if the request leaves
+/// `oversampling` unset and some segment rescores it. Uses the largest factor of the configs
+/// that rescore it. `None` if there is nothing to rescore beyond `top`.
+fn auto_candidates(
+    request: &BatchSearchParams,
     shard_quantization: &ShardQuantization,
-) -> Option<f64> {
+) -> Option<usize> {
     let explicit = request
         .params
-        .as_ref()
         .and_then(|params| params.quantization)
         .and_then(|quantization| quantization.oversampling);
     if explicit.is_some() {
         return None;
     }
-    let top = request.limit + request.offset;
-    if top == 0 {
-        return None;
-    }
-    let extra = shard_quantization
-        .rescoring_configs(&BatchSearchParams::from(request))
-        .map(extra_candidates)
-        .max()
-        .filter(|&extra| extra > 0)?;
-    Some((top + extra) as f64 / top as f64)
+    let factor = shard_quantization
+        .rescoring_configs(request)
+        .map(oversampling_factor)
+        .max()?;
+    let extra = request
+        .top
+        .saturating_mul(factor.saturating_sub(1))
+        .min(MAX_EXTRA_CANDIDATES);
+    (extra > 0).then(|| request.top.saturating_add(extra))
 }
 
-/// The batch as `auto` searches it: with `oversampling` filled in where [`auto_oversampling`]
-/// sets one, or unchanged.
+/// Search params of `request` with the `oversampling` that `auto` chooses, or `None` if `auto`
+/// leaves the request as it is.
+pub(super) fn auto_search_params(
+    request: &BatchSearchParams,
+    shard_quantization: &ShardQuantization,
+) -> Option<SearchParams> {
+    let candidates = auto_candidates(request, shard_quantization)?;
+    let mut params = request.params.cloned().unwrap_or_default();
+    let QuantizationSearchParams {
+        ignore,
+        rescore,
+        oversampling: _,
+    } = params.quantization.unwrap_or_default();
+    params.quantization = Some(QuantizationSearchParams {
+        ignore,
+        rescore,
+        // `floor(oversampling * top)` = `candidates`, whatever the rounding of the division
+        oversampling: Some((candidates as f64 + 0.5) / request.top as f64),
+    });
+    Some(params)
+}
+
+/// The batch with the `oversampling` that `auto` chooses filled in ([`auto_search_params`]).
 pub(super) fn with_auto_oversampling<'a>(
     batch: &'a CoreSearchRequestBatch,
     shard_quantization: &ShardQuantization,
 ) -> Cow<'a, CoreSearchRequestBatch> {
-    let oversamplings: Vec<_> = batch
+    let auto_params: Vec<_> = batch
         .searches
         .iter()
-        .map(|request| auto_oversampling(request, shard_quantization))
+        .map(|request| auto_search_params(&BatchSearchParams::from(request), shard_quantization))
         .collect();
-    if oversamplings.iter().all(Option::is_none) {
+    if auto_params.iter().all(Option::is_none) {
         return Cow::Borrowed(batch);
     }
     let searches = batch
         .searches
         .iter()
-        .zip(oversamplings)
-        .map(|(request, oversampling)| {
+        .zip(auto_params)
+        .map(|(request, auto_params)| {
             let mut request = request.clone();
-            if let Some(oversampling) = oversampling {
-                let mut params = request.params.unwrap_or_default();
-                let QuantizationSearchParams {
-                    ignore,
-                    rescore,
-                    oversampling: _,
-                } = params.quantization.unwrap_or_default();
-                params.quantization = Some(QuantizationSearchParams {
-                    ignore,
-                    rescore,
-                    oversampling: Some(oversampling),
-                });
-                request.params = Some(params);
+            if auto_params.is_some() {
+                request.params = auto_params;
             }
             request
         })

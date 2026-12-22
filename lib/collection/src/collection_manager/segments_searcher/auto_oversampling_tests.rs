@@ -10,6 +10,7 @@ use shard::query::query_enum::QueryEnum;
 use shard::search::{CoreSearchRequest, CoreSearchRequestBatch};
 use shard::segment_holder::quantization::ShardQuantization;
 
+use super::super::search_plan::candidate_limit;
 use super::*;
 
 fn binary() -> QuantizationConfig {
@@ -77,28 +78,34 @@ fn request(limit: usize, quantization: Option<QuantizationSearchParams>) -> Core
     }
 }
 
-fn oversampling_of(
+/// Candidates rescored for `request`, and its `oversampling`, once `auto` filled it in.
+fn auto_sized(
     request: CoreSearchRequest,
     shard_quantization: &ShardQuantization,
-) -> Option<f64> {
+) -> (usize, Option<f64>) {
     let batch = CoreSearchRequestBatch {
         searches: vec![request],
     };
     let batch = with_auto_oversampling(&batch, shard_quantization);
-    batch.searches[0]
+    let request = &batch.searches[0];
+    let oversampling = request
         .params
         .as_ref()
         .and_then(|params| params.quantization)
-        .and_then(|quantization| quantization.oversampling)
+        .and_then(|quantization| quantization.oversampling);
+    let candidates = candidate_limit(request.limit + request.offset, request.params.as_ref());
+    (candidates, oversampling)
 }
 
+/// Exactly 4 candidates per returned point for binary, up to 1000 beyond `limit`.
 #[test]
-fn binary_rescores_top_plus_extra() {
+fn binary_rescores_in_proportion_to_limit() {
     let shard = shard(&[binary()]);
-    // `limit` 10: 150 candidates
-    assert_eq!(oversampling_of(request(10, None), &shard), Some(15.0));
-    // `limit` 100: 240 candidates
-    assert_eq!(oversampling_of(request(100, None), &shard), Some(2.4));
+    for limit in 1..=1100 {
+        let (candidates, _) = auto_sized(request(limit, None), &shard);
+        assert_eq!(candidates, limit + (3 * limit).min(1000));
+    }
+    assert_eq!(auto_sized(request(0, None), &shard), (0, None));
 }
 
 #[test]
@@ -110,8 +117,8 @@ fn explicit_oversampling_is_kept() {
         oversampling: Some(3.0),
     };
     assert_eq!(
-        oversampling_of(request(10, Some(explicit)), &shard),
-        Some(3.0)
+        auto_sized(request(10, Some(explicit)), &shard),
+        (30, Some(3.0))
     );
 }
 
@@ -119,8 +126,8 @@ fn explicit_oversampling_is_kept() {
 fn no_rescoring_is_unchanged() {
     // Scalar does not rescore by default
     assert_eq!(
-        oversampling_of(request(10, None), &shard(&[scalar()])),
-        None
+        auto_sized(request(10, None), &shard(&[scalar()])),
+        (10, None)
     );
     // Rescoring turned off
     let no_rescore = QuantizationSearchParams {
@@ -129,8 +136,8 @@ fn no_rescoring_is_unchanged() {
         oversampling: None,
     };
     assert_eq!(
-        oversampling_of(request(10, Some(no_rescore)), &shard(&[binary()])),
-        None,
+        auto_sized(request(10, Some(no_rescore)), &shard(&[binary()])),
+        (10, None),
     );
     // Scalar rescored on request keeps rescoring `limit`
     let rescore = QuantizationSearchParams {
@@ -139,13 +146,14 @@ fn no_rescoring_is_unchanged() {
         oversampling: None,
     };
     assert_eq!(
-        oversampling_of(request(10, Some(rescore)), &shard(&[scalar()])),
-        None,
+        auto_sized(request(10, Some(rescore)), &shard(&[scalar()])),
+        (10, None),
     );
 }
 
 #[test]
-fn mixed_configs_take_the_largest_extra() {
+fn mixed_configs_take_the_largest_factor() {
     let shard = shard(&[scalar(), binary()]);
-    assert_eq!(oversampling_of(request(10, None), &shard), Some(15.0));
+    let (candidates, _) = auto_sized(request(10, None), &shard);
+    assert_eq!(candidates, 40);
 }

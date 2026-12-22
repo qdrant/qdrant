@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 ///   `by_shard`, except that a segment whose original vectors are kept in RAM (not `memory:
 ///   cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the search
 ///   is sampled over several segments. If the search leaves `oversampling` unset, `auto` also
-///   chooses how many candidates to rescore, by the quantization type, aiming at a recall of
-///   about 0.98. Default for new collections. Not shown in collection info.
+///   chooses how many candidates the shard rescores, in proportion to `limit` and by the
+///   quantization type, whatever the number of segments. Default for new collections. Not shown in collection info.
 ///
 /// * `by_segment` - Each segment returns up to `limit` points, raised to `hnsw_ef`, and
 ///   rescores `oversampling` times that many candidates. A shard with many segments reads many
@@ -33,8 +33,8 @@ pub enum RescoringStrategy {
     // `by_shard`, except that a segment whose original vectors are kept in RAM (not `memory:
     // cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the
     // search is sampled over several segments. If the search leaves `oversampling` unset,
-    // `auto` also chooses how many candidates to rescore, by the quantization type, aiming at a
-    // recall of about 0.98.
+    // `auto` also chooses how many candidates the shard rescores, in proportion to `limit` and
+    // by the quantization type, whatever the number of segments.
     //
     // Default for new collections. Not shown in collection info.
     Auto,

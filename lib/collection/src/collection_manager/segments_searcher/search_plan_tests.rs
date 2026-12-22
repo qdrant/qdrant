@@ -139,7 +139,10 @@ enum Kind {
 
 fn kind(search: &SegmentSearch) -> Kind {
     match search {
-        SegmentSearch::AsRequested { top: _ } => Kind::AsRequested,
+        SegmentSearch::AsRequested {
+            top: _,
+            auto_params: _,
+        } => Kind::AsRequested,
         SegmentSearch::RescoreShare { top: _, params: _ } => Kind::RescoreShare,
         SegmentSearch::Candidates { top: _, params: _ } => Kind::Candidates,
     }
@@ -341,4 +344,90 @@ fn mixed_quantization_rescores_shares_in_segments() {
         let search = plan_in(strategy, sampling, config, params, SEGMENT, shard);
         assert_eq!(kind(&search), expected, "case {i}: {search:?}");
     }
+}
+
+/// Candidates that a shard of `segments` rescores for a search of `limit` under `auto`, without
+/// an `oversampling` in the request. Segments that rescore by themselves add up, candidates are
+/// cut to one number for the shard.
+fn auto_rescored(vectors: Vectors, segments: &[usize], limit: usize) -> usize {
+    let config = segment_config(vectors, Index::Hnsw);
+    let mut shard_quantization = ShardQuantization::default();
+    shard_quantization.add(&config);
+    let vector_name = String::new();
+    let request = BatchSearchParams {
+        search_type: SearchType::Nearest,
+        vector_name: vector_name.as_str(),
+        filter: None,
+        with_payload: false.into(),
+        with_vector: false.into(),
+        top: limit,
+        params: None,
+    };
+    let auto_params = auto_search_params(&request, &shard_quantization);
+    let rescored = segments.iter().map(|&segment_points| {
+        let search = plan_segment_search(&SegmentSearchInput {
+            strategy: RescoringStrategy::Auto,
+            sampling: Sampling::Enabled,
+            request: &request,
+            segment_config: &config,
+            shard_quantization: &shard_quantization,
+            segment_points,
+            total_points: segments.iter().sum(),
+        });
+        match search {
+            SegmentSearch::AsRequested { top, auto_params } => {
+                Some(candidate_limit(top, auto_params.as_ref()))
+            }
+            SegmentSearch::RescoreShare { top, params } => {
+                assert_eq!(
+                    top,
+                    sampling_limit(limit, Some(0), segment_points, segments.iter().sum())
+                );
+                let candidates = candidate_limit(top, Some(&params));
+                assert_eq!(params.hnsw_ef, Some(HNSW_EF.max(candidates)));
+                Some(candidates)
+            }
+            SegmentSearch::Candidates { top: _, params } => {
+                assert!(params.hnsw_ef.unwrap() >= HNSW_EF);
+                None
+            }
+        }
+    });
+    let rescored: Option<Vec<usize>> = rescored.collect();
+    match rescored {
+        Some(rescored) => rescored.into_iter().sum(),
+        None => candidate_limit(limit, auto_params.as_ref()),
+    }
+}
+
+/// `auto` rescores the same number of candidates in a shard of any number of segments, in RAM
+/// or cold, until the padded shares of `limit` alone exceed it.
+#[test]
+fn auto_rescores_alike_for_any_number_of_segments() {
+    let one: &[usize] = &[SHARD];
+    let uneven = &[SHARD / 2, SHARD / 4, SHARD / 8, SHARD / 8];
+    let eight = &[SHARD / 8; 8];
+    let sixteen = &[SHARD / 16; 16];
+
+    // Binary 1-bit: 4 * limit, at most 1000 beyond it
+    for (limit, expected) in [(10, 40), (100, 400), (300, 1200), (1000, 2000)] {
+        for segments in [one, uneven, eight, sixteen] {
+            let cold = auto_rescored(Vectors::Cold, segments, limit);
+            assert_eq!(cold, expected, "limit {limit}, {segments:?}");
+
+            let in_ram = auto_rescored(Vectors::InRam, segments, limit);
+            let padded_shares: usize = segments
+                .iter()
+                .map(|&points| sampling_limit(limit, Some(0), points, SHARD))
+                .sum();
+            // A small segment may need its padded share while a large one needs its exact share
+            assert!(in_ram >= expected, "limit {limit}, {segments:?}: {in_ram}");
+            assert!(
+                in_ram <= expected.max(padded_shares) * 5 / 4 + segments.len(),
+                "limit {limit}, {segments:?}: {in_ram}",
+            );
+        }
+    }
+    // The padded shares of a small limit are enough by themselves
+    assert_eq!(auto_rescored(Vectors::InRam, eight, 10), 64);
 }

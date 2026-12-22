@@ -401,7 +401,9 @@ impl SegmentsSearcher {
             (locked_segments, segments_lock.quantization())
         };
 
-        // `auto` sizes the rescoring of requests that leave `oversampling` unset
+        // The segment searches take the requests as they came: `search_plan` tells an `oversampling`
+        // chosen by `auto` from an explicit one. Every later stage takes them with the one chosen.
+        let requested_batch = batch_request.clone();
         let batch_request = match rescoring_strategy {
             RescoringStrategy::Auto => {
                 match with_auto_oversampling(&batch_request, &shard_quantization) {
@@ -440,7 +442,7 @@ impl SegmentsSearcher {
 
         let searches = (0..locked_segments.len())
             .map(|segment_id| {
-                let searches = batch_request.clone();
+                let searches = requested_batch.clone();
                 context.spawn_search(segment_id, searches, sampling, rescoring_strategy)
             })
             .collect();
