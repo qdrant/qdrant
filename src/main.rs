@@ -2,6 +2,7 @@ mod actix;
 mod common;
 mod consensus;
 mod greeting;
+mod healthcheck;
 mod issues_setup;
 mod migrations;
 mod remote_indexing;
@@ -33,7 +34,7 @@ use ::common::mmap::advice::set_global;
 use ::common::reason::reason;
 use ::tonic::transport::Uri;
 use api::grpc::transport_channel_pool::TransportChannelPool;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use collection::profiling::interface::init_requests_profile_collector;
 use collection::shards::channel_service::ChannelService;
 use collection::shards::shard::PeerId;
@@ -76,6 +77,10 @@ const FULL_ACCESS: Access = Access::full("For main");
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
+    /// Commands that don't start the Qdrant server.
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Uri of the peer to bootstrap from in case of multi-peer deployment.
     /// If not specified - this peer will be considered as a first in a new deployment.
     #[arg(long, value_parser, value_name = "URI", env = "QDRANT_BOOTSTRAP")]
@@ -139,6 +144,21 @@ struct Args {
     ///             It'll also compact consensus WAL to force snapshot
     #[arg(long, action, default_value_t = false, env = "QDRANT_REINIT")]
     reinit: bool,
+}
+
+/// Commands that don't start the Qdrant server.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Check if a running Qdrant instance is ready to serve requests, and exit.
+    ///
+    /// Probes the `/readyz` endpoint of the local instance by default. Exits
+    /// with 0 if the instance is ready, 1 if it is not ready or unreachable,
+    /// and 2 if the check could not be performed.
+    ///
+    /// Intended as the healthcheck command for Docker, Docker Compose and
+    /// Kubernetes, including images without a shell or an HTTP client, such as
+    /// distroless images. See `qdrant healthcheck --help` for the options.
+    Healthcheck(healthcheck::HealthcheckArgs),
 }
 
 //
@@ -380,6 +400,14 @@ fn main() -> anyhow::Result<()> {
     install_default_crypto_provider();
 
     let args = Args::parse();
+
+    if let Some(command) = &args.command {
+        match command {
+            Command::Healthcheck(healthcheck_args) => {
+                std::process::exit(healthcheck::run(healthcheck_args, args.config_path));
+            }
+        }
+    }
 
     if args.stacktrace {
         run_stacktrace_collector();

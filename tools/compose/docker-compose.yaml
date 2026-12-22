@@ -11,7 +11,20 @@ services:
       - "6333:6333"
       - "6334:6334"
     command: ./qdrant --uri 'http://qdrant_node_1:6335'
-    # No healthcheck: the image has no shell or network tools to run one.
+    healthcheck:
+      # The image has no shell or HTTP client, so the probe is the Qdrant binary
+      # itself: it checks the /readyz endpoint of the local instance and exits
+      # non-zero until the instance is ready to serve requests.
+      #
+      # The probe requires an image that contains the `healthcheck` subcommand.
+      # Older images lack it and would be marked unhealthy even while serving —
+      # when running one, remove this healthcheck, or use the previous bash
+      # probe: `bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1`.
+      test: ["CMD", "./qdrant", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   qdrant_node_2:
     image: qdrant/qdrant:latest
