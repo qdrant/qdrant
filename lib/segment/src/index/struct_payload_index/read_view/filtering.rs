@@ -36,10 +36,25 @@ where
             key: full_path,
             ..condition.clone()
         };
-        indexes
-            .iter()
-            .find_map(|index| index.estimate_cardinality(&full_path_condition).transpose())
-            .transpose()
+        // In a nested filter, one element without a value matches `is_empty`, and one without
+        // a null matches `is_null: false`. A regular index only knows whether that holds for
+        // all the elements of a point together, so its points don't cover the matching ones.
+        // Only a per-element index of the array does.
+        let array_key = nested_path
+            .filter(|_| condition.is_empty == Some(true) || condition.is_null == Some(false));
+        for index in indexes {
+            if let Some(array_key) = array_key
+                && index
+                    .element_condition_checker(array_key, &full_path_condition)?
+                    .is_none()
+            {
+                continue;
+            }
+            if let Some(estimation) = index.estimate_cardinality(&full_path_condition)? {
+                return Ok(Some(estimation));
+            }
+        }
+        Ok(None)
     }
 
     /// `first`: see [`PayloadIndexRead::iter_filtered_points_first`].

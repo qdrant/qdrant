@@ -941,6 +941,77 @@ fn unindexed_conditions_on_mmap_match_full_payload_checks() {
     });
 }
 
+/// A nested filter matches a point if one of its elements does. A regular index only knows
+/// about all the elements of a point together, so it must not decide which points to check.
+#[test]
+fn nested_missing_value_is_found_with_any_index() {
+    let _scope = ambient::test_guard();
+
+    let payloads = [
+        json!({"arr": [{"v": 1}, {}]}),
+        json!({"arr": [{"v": 1}, {"v": null}]}),
+        json!({"arr": [{"v": 1}]}),
+        json!({"arr": [{"v": null}]}),
+        json!({"arr": [{}]}),
+        json!({"arr": []}),
+        json!({}),
+    ];
+    let filters = [
+        (json!({"key": "v", "is_empty": true}), vec![0, 1, 3, 4]),
+        (json!({"is_empty": {"key": "v"}}), vec![0, 1, 3, 4]),
+        (json!({"key": "v", "is_empty": false}), vec![0, 1, 2]),
+        (json!({"key": "v", "is_null": true}), vec![1, 3]),
+        (json!({"is_null": {"key": "v"}}), vec![1, 3]),
+        (json!({"key": "v", "is_null": false}), vec![0, 1, 2, 4]),
+    ];
+
+    for schema in [
+        None,
+        Some(json!({"type": "integer"})),
+        Some(json!({"type": "integer", "nested": "arr[]"})),
+    ] {
+        let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
+        let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+        for (i, payload) in (0u64..).zip(&payloads) {
+            segment
+                .upsert_point(0, i.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            let payload: Payload = serde_json::from_value(payload.clone()).unwrap();
+            segment.set_full_payload(0, i.into(), &payload).unwrap();
+        }
+        if let Some(schema) = &schema {
+            let schema: PayloadFieldSchema = serde_json::from_value(schema.clone()).unwrap();
+            segment
+                .create_field_index(1, &JsonPath::new("arr[].v"), Some(&schema))
+                .unwrap();
+        }
+
+        segment.payload_index.borrow().with_view(|view| {
+            for (condition, expected) in &filters {
+                // No index serves a count, so beside one the payload is checked
+                for conditions in [
+                    json!([condition]),
+                    json!([condition, {"key": "v", "values_count": {"lt": 9}}]),
+                ] {
+                    let nested = json!({"nested": {"key": "arr", "filter": {"must": conditions}}});
+                    let query = |filter: Value| -> Vec<u32> {
+                        let filter: Filter = serde_json::from_value(filter).unwrap();
+                        let mut hits = view.query_points(&filter, &AtomicBool::new(false)).unwrap();
+                        hits.sort_unstable();
+                        hits
+                    };
+                    let case = format!("index {schema:?}, filter {nested}");
+                    assert_eq!(&query(json!({"must": [nested]})), expected, "{case}");
+                    let others: Vec<u32> = (0..payloads.len() as u32)
+                        .filter(|point| !expected.contains(point))
+                        .collect();
+                    assert_eq!(query(json!({"must_not": [nested]})), others, "not {case}");
+                }
+            }
+        });
+    }
+}
+
 /// A point is rejected by the first `must_not` condition it matches, so the condition
 /// most points match is checked first.
 #[test]
