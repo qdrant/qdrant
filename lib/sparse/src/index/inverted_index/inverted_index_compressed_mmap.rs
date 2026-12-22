@@ -513,12 +513,11 @@ impl<W: Weight, S: UniversalRead + Debug + 'static> InvertedIndexCompressedMmap<
         path: P,
     ) -> UioResult<Self> {
         let total_posting_headers_size =
-            index.postings.as_slice().len() * size_of::<PostingListFileHeader<W>>();
+            index.postings.len() * size_of::<PostingListFileHeader<W>>();
 
         let file_length = total_posting_headers_size
             + index
                 .postings
-                .as_slice()
                 .iter()
                 .map(|p| p.view().store_size().total)
                 .sum::<usize>();
@@ -565,7 +564,7 @@ impl<W: Weight, S: UniversalRead + Debug + 'static> InvertedIndexCompressedMmap<
 
         // save header properties
         let file_header = InvertedIndexFileHeader {
-            posting_count: index.postings.as_slice().len(),
+            posting_count: index.postings.len(),
             vector_count: index.vector_count,
             total_sparse_size: Some(index.total_sparse_size),
         };

@@ -151,7 +151,7 @@ pub fn combine_should_estimations(
         if estimation.primary_clauses.is_empty() {
             // If some branch is un-indexed - we can't make
             // any assumptions about the whole `should` clause
-            clauses = vec![];
+            clauses.clear();
             break;
         }
         clauses.append(&mut estimation.primary_clauses.clone());
