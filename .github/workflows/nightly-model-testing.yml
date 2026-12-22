@@ -16,7 +16,6 @@ on:
 
 permissions:
   contents: read
-  issues: write  # open/update an issue when the nightly fails
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,10 +26,20 @@ env:
   RESTART_PROBABILITY: 0.001
   ID_POOL: 1000
 
+# Layout: one `build` job, then the non-edge and edge passes as two parallel jobs that share
+# the binary (via an artifact), the seed and the op budget, then a `report` job.
+#
+# Each pass gets its own job, so its own 6h GitHub-hosted limit: a slow non-edge pass can no
+# longer eat the edge pass's budget. And when the 6h limit kills a job, no step of that job
+# runs afterwards (not even `if: cancelled()` ones), so the reporting lives in a separate job
+# that `needs` the others and runs with `if: always()`: it still sees `cancelled` there.
 jobs:
-  model-testing:
+  build:
     runs-on: ubuntu-latest
-
+    outputs:
+      seed: ${{ steps.params.outputs.seed }}
+      op_num: ${{ steps.params.outputs.op_num }}
+      tested_sha: ${{ steps.params.outputs.tested_sha }}
     steps:
       - name: Free disk space
         uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
@@ -50,6 +59,31 @@ jobs:
           # ref (e.g. the PR merge ref). github.ref_name would be "<pr>/merge" here,
           # which checkout wrongly resolves as a branch and fails to fetch.
           ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+      # Resolve the per-run parameters before the build so a compile failure still
+      # produces a useful failure issue (seed / op budget / tested SHA). They are job
+      # outputs, so both passes run the same seed and the report job can quote it.
+      # workflow_dispatch inputs override the env constants when set; otherwise we
+      # keep OP_NUM and pick a fresh random seed so each night explores a different
+      # op sequence. The seed is logged in each run's banner (model_testing: seed=...),
+      # so a failing night stays reproducible. Inputs are read via env (not ${{ }}
+      # interpolation) to avoid script injection.
+      - name: Resolve run parameters
+        id: params
+        env:
+          INPUT_OP_NUM: ${{ inputs.op_num }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          # The commit actually under test. `github.sha` is the default branch (master) on a
+          # scheduled run, but the checkout above forces `dev`, so reporting `github.sha` points
+          # the failure issue at code that was never run.
+          echo "tested_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "op_num=${INPUT_OP_NUM:-$OP_NUM}" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_SEED" ]; then
+            echo "seed=$INPUT_SEED" >> "$GITHUB_OUTPUT"
+          else
+            echo "seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Save only on the nightly run (scheduled events run in the default-branch
@@ -58,44 +92,51 @@ jobs:
           save-if: ${{ github.event_name == 'schedule' }}
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
-      # Resolve the per-run parameters before the build so a compile failure still
-      # produces a useful failure issue (seed / op budget / tested SHA).
-      # workflow_dispatch inputs override the env constants when set; otherwise we
-      # keep OP_NUM and pick a fresh random seed so each night explores a different
-      # op sequence. The seed is logged in each run's banner (model_testing: seed=...),
-      # so a failing night stays reproducible. Inputs are read via env (not ${{ }}
-      # interpolation) to avoid script injection.
-      - name: Resolve run parameters
-        env:
-          INPUT_OP_NUM: ${{ inputs.op_num }}
-          INPUT_SEED: ${{ inputs.seed }}
-        run: |
-          # The commit actually under test. `github.sha` is the default branch (master) on a
-          # scheduled run, but the checkout above forces `dev`, so reporting `github.sha` points
-          # the failure issue at code that was never run.
-          echo "TESTED_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          if [ -n "$INPUT_OP_NUM" ]; then
-            echo "OP_NUM=$INPUT_OP_NUM" >> "$GITHUB_ENV"
-          fi
-          if [ -n "$INPUT_SEED" ]; then
-            echo "SEED=$INPUT_SEED" >> "$GITHUB_ENV"
-          else
-            echo "SEED=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')" >> "$GITHUB_ENV"
-          fi
-        shell: bash
       - name: Build model testing binary
-        id: build
         run: |
           RUSTFLAGS="--cfg tokio_unstable" \
             cargo build --bin model_testing --features "service_debug edge-verify" --profile perf
         shell: bash
         timeout-minutes: 60
-      # Two sequential passes sharing one binary and seed. Both use --async-scorer;
-      # the prior no-io_uring pass is dropped so the nightly axis is non-edge vs edge.
+      - name: Upload model testing binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: model_testing
+          path: target/perf/model_testing
+          if-no-files-found: error
+          # "Re-run all jobs" re-uploads under the same name in the same run.
+          overwrite: true
+          retention-days: 1
+
+  # Same seed and op budget, so non-edge vs edge isolates follower/append-only divergences.
+  # Both use --async-scorer; the prior no-io_uring pass is dropped so the nightly axis is
+  # non-edge vs edge. The two jobs differ only by `--edge-verify`.
+  non-edge:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+      - name: Download model testing binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model_testing
       - name: Run model testing (non-edge)
-        id: non_edge
+        env:
+          SEED: ${{ needs.build.outputs.seed }}
+          OP_NUM: ${{ needs.build.outputs.op_num }}
         run: |
-          target/perf/model_testing \
+          # Artifacts don't keep the executable bit.
+          chmod +x ./model_testing
+          ./model_testing \
             --seed "$SEED" \
             --op-num "$OP_NUM" \
             --shard-count "$SHARD_COUNT" \
@@ -104,14 +145,33 @@ jobs:
             --on-disk \
             --async-scorer
         shell: bash
-        timeout-minutes: 360
+
+  edge:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+      - name: Download model testing binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model_testing
       - name: Run model testing (edge)
-        id: edge
-        # Run even if non-edge failed, so Edge coverage is still collected.
-        # Skip if the build failed so we don't mislabel a missing binary as Edge.
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SEED: ${{ needs.build.outputs.seed }}
+          OP_NUM: ${{ needs.build.outputs.op_num }}
         run: |
-          target/perf/model_testing \
+          # Artifacts don't keep the executable bit.
+          chmod +x ./model_testing
+          ./model_testing \
             --seed "$SEED" \
             --op-num "$OP_NUM" \
             --shard-count "$SHARD_COUNT" \
@@ -121,19 +181,27 @@ jobs:
             --async-scorer \
             --edge-verify
         shell: bash
-        timeout-minutes: 360
+
+  # Runs after the others whatever happened to them, including a 6h kill (job result
+  # `cancelled`). The summary is written on every run (so a dispatch run shows it too); the
+  # issue is only opened for unattended nightly runs, dispatch runs are watched live.
+  report:
+    needs: [build, non-edge, edge]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write  # open/update an issue when the nightly fails
+    steps:
       # Which passes broke is the first thing triage needs: non-edge vs edge isolates
       # follower/append-only divergences. Rendered here rather than in the issue template
       # so the template stays a plain fill-in-the-blanks form.
-      # Also runs on cancellation: GitHub-hosted jobs are killed at 6h, and both passes share
-      # that budget, so a slow non-edge pass can cancel the edge pass mid-run. Without this,
-      # such a night ends silently with no issue and no Edge coverage.
       - name: Describe which passes failed
-        if: ${{ (failure() || cancelled()) && github.event_name == 'schedule' }}
+        id: describe
         env:
-          BUILD: ${{ steps.build.outcome }}
-          NON_EDGE: ${{ steps.non_edge.conclusion }}
-          EDGE: ${{ steps.edge.conclusion }}
+          BUILD: ${{ needs.build.result }}
+          NON_EDGE: ${{ needs.non-edge.result }}
+          EDGE: ${{ needs.edge.result }}
         run: |
           failed=()
           [ "$BUILD" = failure ] && failed+=("build")
@@ -144,6 +212,11 @@ jobs:
           [ "$NON_EDGE" = cancelled ] && cancelled+=("non-edge")
           [ "$EDGE" = cancelled ] && cancelled+=("edge")
           if [ "${#failed[@]}" -eq 0 ] && [ "${#cancelled[@]}" -eq 0 ]; then
+            if [ "$BUILD" = success ] && [ "$NON_EDGE" = success ] && [ "$EDGE" = success ]; then
+              echo "All passes succeeded." >> "$GITHUB_STEP_SUMMARY"
+              echo "report=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             summary="no model-testing pass, the job broke around them (build=$BUILD, non-edge=$NON_EDGE, edge=$EDGE)"
           elif [ "${#failed[@]}" -eq 0 ]; then
             summary=""
@@ -161,22 +234,28 @@ jobs:
             note="cancelled: $names (job hit the 6h limit or was cancelled by hand; check the run)"
             summary="${summary:+$summary; }$note"
           fi
+          echo "Failed: $summary" >> "$GITHUB_STEP_SUMMARY"
           echo "FAILED_PASSES=$summary" >> "$GITHUB_ENV"
+          echo "report=true" >> "$GITHUB_OUTPUT"
         shell: bash
-      # Only alert for unattended nightly failures and cancellations; dispatch/PR runs are
-      # watched live.
+      # The issue template lives in the repo.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.describe.outputs.report == 'true' && github.event_name == 'schedule' }}
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+          sparse-checkout: .github/ISSUE_TEMPLATE
       - name: Open issue on failure
-        if: ${{ (failure() || cancelled()) && github.event_name == 'schedule' }}
+        if: ${{ steps.describe.outputs.report == 'true' && github.event_name == 'schedule' }}
         continue-on-error: true
         uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SEED: ${{ env.SEED }}
-          OP_NUM: ${{ env.OP_NUM }}
+          SEED: ${{ needs.build.outputs.seed }}
+          OP_NUM: ${{ needs.build.outputs.op_num || env.OP_NUM }}
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          # Falls back to github.sha if we failed before resolving the checked-out commit.
-          SHA: ${{ env.TESTED_SHA || github.sha }}
+          # Falls back to github.sha if the build job died before resolving the checked-out commit.
+          SHA: ${{ needs.build.outputs.tested_sha || github.sha }}
         with:
           filename: .github/ISSUE_TEMPLATE/model_testing_failure.md
           update_existing: true
