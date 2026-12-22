@@ -4,6 +4,7 @@ use std::time::Duration;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use segment::index::field_index::full_text_index::bm25_embedder::{
     Bm25Embedder, Bm25EmbedderConfig, UnknownLanguage,
 };
@@ -186,4 +187,52 @@ async fn run_inference_with_mocked_remote(
         .await;
 
     res
+}
+
+/// Redirects must not be followed: the target would receive provider API keys, the inference
+/// token and the input.
+#[tokio::test]
+async fn test_redirect_not_followed() {
+    for status in [307, 308] {
+        let mut target = mockito::Server::new_async().await;
+        let target_mock = target
+            .mock("POST", "/")
+            .with_body(r#"{"embeddings":[[0.5]]}"#)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let mut origin = mockito::Server::new_async().await;
+        let origin_mock = origin
+            .mock("POST", "/")
+            .match_header("openai-api-key", "provider-key")
+            .with_status(status)
+            .with_header("location", &target.url())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let params = RequestParams {
+            token: Some("token".to_string()),
+            headers: HeaderMap::from_iter([(
+                HeaderName::from_static("openai-api-key"),
+                HeaderValue::from_static("provider-key"),
+            )]),
+            timeout: None,
+        };
+        let result = client(Some(origin.url()))
+            .infer(
+                vec![text_input("some input", "anyModel")],
+                InferenceType::Update,
+                params,
+            )
+            .await;
+
+        origin_mock.assert_async().await;
+        target_mock.assert_async().await;
+        let Err(InferenceError::Rejected(rejection)) = result else {
+            panic!("expected the redirect to be rejected, got {result:?}");
+        };
+        assert_eq!(usize::from(rejection.status.as_u16()), status);
+    }
 }
