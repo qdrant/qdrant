@@ -45,11 +45,13 @@ pub fn intersect_compressed_postings_iterator<'a, V: PostingValue + 'a>(
         .map(|(idx, _posting)| idx)
         .unwrap();
     let smallest_posting = postings.remove(smallest_posting_idx);
-    let smallest_posting_iterator = smallest_posting.into_iter();
+
+    // Only ids are needed, so use `len_iter`, which doesn't read the values (a.k.a. positions).
+    let smallest_posting_iterator = smallest_posting.len_iter();
 
     let mut posting_iterators = postings
         .into_iter()
-        .map(PostingListView::into_iter)
+        .map(PostingListView::len_iter)
         .collect::<Vec<_>>();
 
     smallest_posting_iterator
@@ -62,8 +64,6 @@ pub fn intersect_compressed_postings_iterator<'a, V: PostingValue + 'a>(
                     //
                     // This means that the other iterators can remember the last id they returned to avoid extra work
                     posting_iterator
-                        // potential optimization: Make posting iterator of just ids, without values (a.k.a. positions).
-                        //                         We are discarding them here, thus unnecessarily reading them from the tails of the posting lists.
                         .advance_until_greater_or_equal(*id)
                         .is_some_and(|elem| elem.id == *id)
                 })
@@ -76,9 +76,8 @@ pub fn merge_compressed_postings_iterator<'a, V: PostingValue + 'a>(
 ) -> impl Iterator<Item = PointOffsetType> + 'a {
     postings
         .into_iter()
-        // potential optimization: Make posting iterator of just ids, without values (a.k.a. positions).
-        //                         We are discarding them here, thus unnecessarily reading them from the tails of the posting lists.
-        .map(|view| view.into_iter().map(|elem| elem.id))
+        // Only ids are needed, so use `len_iter`, which doesn't read the values (a.k.a. positions).
+        .map(|view| view.len_iter().map(|elem| elem.id))
         .kmerge_by(|a, b| a < b)
         .dedup()
         .filter(move |id| is_active(*id))
@@ -222,5 +221,53 @@ mod tests {
         let res = merged.collect::<Vec<_>>();
 
         assert_eq!(res, vec![2, 5]);
+    }
+
+    /// Postings with positions select the same points as postings with only ids, over lists long
+    /// enough to have both compressed chunks and remainders.
+    #[test]
+    fn test_postings_iterator_with_positions() {
+        fn select<V: PostingValue>(
+            value: impl Fn(u32) -> V,
+            is_active: impl Fn(PointOffsetType) -> bool + Copy,
+        ) -> (Vec<PointOffsetType>, Vec<PointOffsetType>) {
+            let lists: Vec<posting_list::PostingList<V>> = [2, 3, 5]
+                .into_iter()
+                .map(|step| {
+                    let ids = (0..5000).step_by(step);
+                    ids.map(|id| (id, value(id))).collect()
+                })
+                .collect();
+            let views = || lists.iter().map(|list| list.view()).collect::<Vec<_>>();
+            (
+                intersect_compressed_postings_iterator(views(), is_active).collect(),
+                merge_compressed_postings_iterator(views(), is_active).collect(),
+            )
+        }
+
+        let is_active = |id| id % 7 != 0;
+        let positions = |id| {
+            let mut positions = Positions::default();
+            (0..=id % 4).for_each(|position| positions.push(position));
+            positions
+        };
+
+        let (intersection, union) = select(positions, is_active);
+        assert_eq!(
+            (intersection.clone(), union.clone()),
+            select(|_| (), is_active)
+        );
+
+        let active = (0..5000).filter(|id| is_active(*id));
+        assert_eq!(
+            intersection,
+            active.clone().filter(|id| id % 30 == 0).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            union,
+            active
+                .filter(|id| id % 2 == 0 || id % 3 == 0 || id % 5 == 0)
+                .collect::<Vec<_>>(),
+        );
     }
 }
