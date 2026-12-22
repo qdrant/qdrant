@@ -2,7 +2,6 @@ use std::cmp::max;
 
 use ahash::{AHashMap, AHashSet};
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
-use common::types::ScoreType;
 use segment::types::{PointIdType, ScoredPoint, SeqNumberType};
 
 /// Avoid excessive memory allocation and allocation failures on huge limits
@@ -116,12 +115,6 @@ impl BatchResultAggregator {
                 aggregator.push(scored_point);
             }
         }
-    }
-
-    /// Return lowest acceptable score for given batch id
-    pub fn batch_lowest_scores(&self, batch_id: usize) -> Option<ScoreType> {
-        let batch_scores = &self.batch_aggregators[batch_id];
-        batch_scores.lowest().map(|x| x.score)
     }
 
     pub fn into_topk(self) -> Vec<Vec<ScoredPoint>> {

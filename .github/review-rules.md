@@ -2,7 +2,7 @@
 
 - Prefer explicit `SomeType::from(x)` over implicit `x.into()`.
 
-- In new code, don't use `transmute_from_u8`, `transmute_to_u8`, `transmute_from_u8_to_slice`, `transmute_from_u8_to_mut_slice`, `transmute_to_u8_slice`.
+- In new code, don't use `transmute_to_u8`, `transmute_from_u8_to_slice`, `transmute_from_u8_to_mut_slice`, `transmute_to_u8_slice`.
   Use `bytemuck` or `zerocopy` crates instead.
 
 - Prefer explicit exhaustive matches over catch-all `_` arm, so we don't miss handling new enum variants when they are added later.
