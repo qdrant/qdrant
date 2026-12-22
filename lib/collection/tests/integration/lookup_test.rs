@@ -152,7 +152,7 @@ async fn happy_lookup_ids() {
             .get(&id_value)
             .unwrap_or_else(|| panic!("Expected to find record for id {id_value}"));
 
-        assert_eq!(record.id, PointIdType::try_from(id_value.clone()).unwrap());
+        assert_eq!(record.id, PointIdType::try_from(&id_value).unwrap());
         assert_eq!(
             record.payload,
             Some(payload_json! { "foo": format!("bar {}", id_value) })
@@ -189,7 +189,7 @@ async fn lookup_preserves_uuid_group_keys() {
     .unwrap();
 
     for key in keys {
-        assert_eq!(result[&key].id, PointIdType::try_from(key).unwrap());
+        assert_eq!(result[&key].id, PointIdType::try_from(&key).unwrap());
     }
 }
 
@@ -205,7 +205,7 @@ fn first_uuid() -> String {
 #[case::existing_uint(999u64)]
 fn parsable_pseudo_id_to_point_id(#[case] value: impl Into<PseudoId>) {
     let value = value.into();
-    assert!(PointIdType::try_from(value).is_ok());
+    assert!(PointIdType::try_from(&value).is_ok());
 }
 
 #[rstest]
@@ -213,7 +213,7 @@ fn parsable_pseudo_id_to_point_id(#[case] value: impl Into<PseudoId>) {
 #[case::non_uuid_string("not a uuid")]
 fn non_parsable_pseudo_id_to_point_id(#[case] value: impl Into<PseudoId>) {
     let value = value.into();
-    assert!(PointIdType::try_from(value).is_err());
+    assert!(PointIdType::try_from(&value).is_err());
 }
 
 #[rstest]

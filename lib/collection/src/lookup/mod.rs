@@ -52,7 +52,7 @@ where
     // Different group keys can identify the same point, e.g. upper- and lowercase UUIDs.
     let mut keys_by_id = values
         .into_iter()
-        .filter_map(|key| Some((PointIdType::try_from(key.clone()).ok()?, key)))
+        .filter_map(|key| Some((PointIdType::try_from(&key).ok()?, key)))
         .into_group_map();
 
     if keys_by_id.is_empty() {
