@@ -7,6 +7,7 @@ use collection::operations::snapshot_ops::{
     ShardSnapshotLocation, SnapshotDescription, SnapshotPriority,
 };
 use collection::operations::verification::VerificationPass;
+use collection::shards::replica_set::ShardReplicaSet;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
@@ -318,7 +319,8 @@ pub async fn recover_shard_snapshot(
             Some(recovery_guard.progress_handle()),
             cancel,
         )
-        .await;
+        .await
+        .map(|_replica_set| ());
 
         // `recovery_guard` is dropped here (and on every early return above), releasing
         // the shard for the next queued recovery and stopping progress tracking.
@@ -329,26 +331,6 @@ pub async fn recover_shard_snapshot(
     .await??;
 
     Ok(())
-}
-
-/// Count a partial snapshot of `received_bytes` that was received and applied to `shard`, in its
-/// replica set telemetry.
-pub async fn count_partial_snapshot_recovery(
-    collection: &Collection,
-    shard: ShardId,
-    received_bytes: u64,
-) {
-    let shard_holder = collection.shards_holder();
-    let shard_holder = shard_holder.read().await;
-    match shard_holder.get_shard(shard) {
-        Some(replica_set) => replica_set
-            .partial_snapshot_meta
-            .count_recovery(received_bytes),
-        None => log::warn!(
-            "Shard {shard} of collection {} was removed after a partial snapshot recovery, not counting it",
-            collection.name(),
-        ),
-    }
 }
 
 /// # Cancel safety
@@ -364,7 +346,7 @@ pub async fn recover_shard_snapshot_impl(
     recovery_type: RecoveryType,
     recovery_progress: Option<RecoveryProgressHandle>,
     cancel: cancel::CancellationToken,
-) -> Result<(), StorageError> {
+) -> Result<Arc<ShardReplicaSet>, StorageError> {
     let _recover_tracker_guard = toc
         .snapshot_telemetry_collector(collection.name())
         .running_snapshot_recovery
@@ -376,7 +358,7 @@ pub async fn recover_shard_snapshot_impl(
     // It is *possible* to make this function to be cancel safe, but it is *extremely tedious* to do so
 
     // TODO: `Collection::restore_shard_snapshot` *is* cancel-safe, but `recover_shard_snapshot_impl` is *not* cancel-safe (yet)
-    collection
+    let replica_set = collection
         .restore_shard_snapshot(
             shard,
             snapshot_data,
@@ -462,7 +444,7 @@ pub async fn recover_shard_snapshot_impl(
         }
     }
 
-    Ok(())
+    Ok(replica_set)
 }
 
 pub async fn try_take_partial_snapshot_recovery_lock(

@@ -508,7 +508,7 @@ async fn upload_shard_snapshot(
             SnapshotData::Packed(MaybeTempPath::from(form.snapshot.file.into_temp_path()));
 
         // `recover_shard_snapshot_impl` is *not* cancel safe
-        common::snapshots::recover_shard_snapshot_impl(
+        let _replica_set = common::snapshots::recover_shard_snapshot_impl(
             dispatcher.toc(&auth, &pass),
             &collection,
             shard,
@@ -693,7 +693,7 @@ async fn recover_partial_snapshot(
             SnapshotData::Packed(MaybeTempPath::from(form.snapshot.file.into_temp_path()));
 
         // `recover_shard_snapshot_impl` is *not* cancel safe
-        common::snapshots::recover_shard_snapshot_impl(
+        let replica_set = common::snapshots::recover_shard_snapshot_impl(
             dispatcher.toc(&auth, &pass),
             &collection,
             shard,
@@ -706,8 +706,9 @@ async fn recover_partial_snapshot(
         )
         .await?;
 
-        common::snapshots::count_partial_snapshot_recovery(&collection, shard, received_bytes)
-            .await;
+        replica_set
+            .partial_snapshot_meta
+            .count_recovery(received_bytes);
 
         Ok(())
     })
@@ -872,7 +873,7 @@ async fn recover_partial_snapshot_from(
         let snapshot_data =
             SnapshotData::Packed(MaybeTempPath::from(partial_snapshot_temp_path));
 
-        common::snapshots::recover_shard_snapshot_impl(
+        let replica_set = common::snapshots::recover_shard_snapshot_impl(
             dispatcher.toc(&auth, &pass),
             &collection,
             shard_id,
@@ -885,8 +886,9 @@ async fn recover_partial_snapshot_from(
         )
         .await?;
 
-        common::snapshots::count_partial_snapshot_recovery(&collection, shard_id, bytes_downloaded)
-            .await;
+        replica_set
+            .partial_snapshot_meta
+            .count_recovery(bytes_downloaded);
 
         Ok(true)
     })
