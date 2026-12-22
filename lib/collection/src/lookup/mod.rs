@@ -49,22 +49,23 @@ where
             CollectionError::not_found(format!("Collection {}", request.collection_name))
         })?;
 
-    let ids = values
+    // Different group keys can identify the same point, e.g. upper- and lowercase UUIDs.
+    let mut keys_by_id = values
         .into_iter()
-        .filter_map(|v| PointIdType::try_from(v).ok())
-        .collect_vec();
+        .filter_map(|key| Some((PointIdType::try_from(key.clone()).ok()?, key)))
+        .into_group_map();
 
-    if ids.is_empty() {
+    if keys_by_id.is_empty() {
         return Ok(HashMap::new());
     }
 
     let point_request = PointRequestInternal {
-        ids,
+        ids: keys_by_id.keys().copied().collect(),
         with_payload: request.with_payload,
         with_vector: request.with_vectors.unwrap_or_default(),
     };
 
-    let result = collection
+    let points = collection
         .retrieve(
             point_request,
             read_consistency,
@@ -72,10 +73,19 @@ where
             shard_selection,
             timeout,
         )
-        .await?
-        .into_iter()
-        .map(|point| (PseudoId::from(point.id), point))
-        .collect();
+        .await?;
 
+    let mut result = HashMap::with_capacity(points.len());
+    for point in points {
+        let Some(mut keys) = keys_by_id.remove(&point.id) else {
+            continue;
+        };
+        if let Some(key) = keys.pop() {
+            for alias in keys {
+                result.insert(alias, point.clone());
+            }
+            result.insert(key, point);
+        }
+    }
     Ok(result)
 }

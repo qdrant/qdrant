@@ -161,6 +161,38 @@ async fn happy_lookup_ids() {
     }
 }
 
+#[tokio::test]
+async fn lookup_preserves_uuid_group_keys() {
+    let Resources {
+        request,
+        collection,
+        read_consistency,
+        ..
+    } = setup().await;
+    let uuid = first_uuid();
+    let keys = vec![
+        PseudoId::String(uuid.to_uppercase()),
+        PseudoId::String(uuid),
+    ];
+
+    let result = lookup_ids(
+        request,
+        keys.clone(),
+        |_| async move { Some(collection) },
+        read_consistency,
+        None,
+        &ShardSelectorInternal::All,
+        None,
+    )
+    .measured(AmbientContext::new())
+    .await
+    .unwrap();
+
+    for key in keys {
+        assert_eq!(result[&key].id, PointIdType::try_from(key).unwrap());
+    }
+}
+
 fn first_uuid() -> String {
     let mut rng = SmallRng::seed_from_u64(SEED);
     Uuid::from_u128(rng.random()).to_string()
