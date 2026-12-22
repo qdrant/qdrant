@@ -143,9 +143,13 @@ pub fn expected_should_estimation(estimations: impl Iterator<Item = usize>, tota
 }
 
 pub fn combine_should_estimations(
-    estimations: &[CardinalityEstimation],
+    estimations: Vec<CardinalityEstimation>,
     total: usize,
 ) -> CardinalityEstimation {
+    let min_estimation = estimations.iter().map(|x| x.min).max().unwrap_or(0);
+    let exp_estimation = expected_should_estimation(estimations.iter().map(|x| x.exp), total);
+    let max_estimation = min(estimations.iter().map(|x| x.max).sum(), total);
+
     let mut clauses: Vec<PrimaryClause> = vec![];
     for estimation in estimations {
         if estimation.primary_clauses.is_empty() {
@@ -154,14 +158,14 @@ pub fn combine_should_estimations(
             clauses.clear();
             break;
         }
-        clauses.append(&mut estimation.primary_clauses.clone());
+        clauses.extend(estimation.primary_clauses);
     }
-    let expected_count = expected_should_estimation(estimations.iter().map(|x| x.exp), total);
+
     CardinalityEstimation {
         primary_clauses: clauses,
-        min: estimations.iter().map(|x| x.min).max().unwrap_or(0),
-        exp: expected_count,
-        max: min(estimations.iter().map(|x| x.max).sum(), total),
+        min: min_estimation,
+        exp: exp_estimation,
+        max: max_estimation,
     }
 }
 
@@ -221,12 +225,12 @@ pub fn combine_min_should_estimations(
             .iter()
             .combinations(min_count)
             .map(|intersection| {
-                combine_must_estimations(&intersection.into_iter().cloned().collect_vec(), total)
+                combine_must_estimations(intersection.into_iter().cloned().collect_vec(), total)
             })
             .collect_vec();
-        combine_should_estimations(&intersection_estimations, total)
+        combine_should_estimations(intersection_estimations, total)
     } else {
-        approximate_min_should_estimations(&counts, total)
+        approximate_min_should_estimations(counts, total)
     };
 
     CardinalityEstimation {
@@ -303,7 +307,7 @@ fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
 /// bound is claimed: requiring several matches can yield fewer points than any
 /// single condition, so `min` is `0`.
 fn approximate_min_should_estimations(
-    estimations: &[CardinalityEstimation],
+    estimations: Vec<CardinalityEstimation>,
     total: usize,
 ) -> CardinalityEstimation {
     let CardinalityEstimation {
@@ -321,7 +325,7 @@ fn approximate_min_should_estimations(
 }
 
 pub fn combine_must_estimations(
-    estimations: &[CardinalityEstimation],
+    estimations: Vec<CardinalityEstimation>,
     total: usize,
 ) -> CardinalityEstimation {
     let min_estimation = estimations
@@ -341,10 +345,10 @@ pub fn combine_must_estimations(
     let exp_estimation = (exp_estimation_prob * (total as f64)).round() as usize;
 
     let clauses = estimations
-        .iter()
+        .into_iter()
         .filter(|x| !x.primary_clauses.is_empty())
         .min_by_key(|x| x.exp)
-        .map(|x| x.primary_clauses.clone())
+        .map(|x| x.primary_clauses)
         .unwrap_or_default();
 
     CardinalityEstimation {
@@ -423,7 +427,7 @@ where
         Some(_) | None => {}
     }
 
-    Ok(combine_must_estimations(&filter_estimations, total))
+    Ok(combine_must_estimations(filter_estimations, total))
 }
 
 fn estimate_should<F>(
@@ -436,7 +440,7 @@ where
 {
     let estimate = |x| estimate_condition(estimator, x, total);
     let should_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_should_estimations(&should_estimations?, total))
+    Ok(combine_should_estimations(should_estimations?, total))
 }
 
 fn estimate_min_should<F>(
@@ -467,7 +471,7 @@ where
 {
     let estimate = |x| estimate_condition(estimator, x, total);
     let must_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_must_estimations(&must_estimations?, total))
+    Ok(combine_must_estimations(must_estimations?, total))
 }
 
 pub fn invert_estimation(
@@ -495,7 +499,7 @@ where
         Ok(invert_estimation(&estimation, total))
     };
     let must_not_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_must_estimations(&must_not_estimations?, total))
+    Ok(combine_must_estimations(must_not_estimations?, total))
 }
 
 #[cfg(test)]
@@ -856,10 +860,10 @@ mod tests {
             .iter()
             .combinations(min_count)
             .map(|intersection| {
-                combine_must_estimations(&intersection.into_iter().cloned().collect_vec(), total)
+                combine_must_estimations(intersection.into_iter().cloned().collect_vec(), total)
             })
             .collect_vec();
-        combine_should_estimations(&intersection_estimations, total)
+        combine_should_estimations(intersection_estimations, total)
     }
 
     fn assert_envelope(approx: &CardinalityEstimation, exact: &CardinalityEstimation) {
@@ -948,7 +952,7 @@ mod tests {
         ];
         for (estimations, min_count) in cases {
             let exact = combine_min_should_estimations_exact(&estimations, min_count, total);
-            let approx = approximate_min_should_estimations(&estimations, total);
+            let approx = approximate_min_should_estimations(estimations, total);
             assert_envelope(&approx, &exact);
             assert!(approx.max <= total);
             assert_eq!(approx.min, 0);
@@ -969,7 +973,7 @@ mod tests {
                 })
                 .collect();
             let exact = combine_min_should_estimations_exact(&estimations, min_count, total);
-            let approx = approximate_min_should_estimations(&estimations, total);
+            let approx = approximate_min_should_estimations(estimations, total);
             assert_envelope(&approx, &exact);
         }
     }
@@ -1094,7 +1098,7 @@ mod tests {
             max: 12,
         }];
 
-        let res = combine_must_estimations(&estimations, 10_000);
+        let res = combine_must_estimations(estimations, 10_000);
         eprintln!("res = {res:#?}");
     }
 

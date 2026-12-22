@@ -228,7 +228,7 @@ fn estimate_cardinality_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
                 let estimation = if estimations.is_empty() {
                     CardinalityEstimation::exact(0)
                 } else {
-                    combine_should_estimations(&estimations, index.get_indexed_points())
+                    combine_should_estimations(estimations, index.get_indexed_points())
                 };
                 Some(
                     estimation.with_primary_clause(PrimaryCondition::Condition(Box::new(
