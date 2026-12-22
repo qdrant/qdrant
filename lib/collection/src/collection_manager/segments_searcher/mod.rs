@@ -6,7 +6,7 @@ mod bm25;
 mod query_context;
 /// Formula rescoring: [`SegmentsSearcher::rescore_with_formula`]
 mod rescore;
-/// Point reads: [`SegmentsSearcher::retrieve`], [`SegmentsSearcher::read_filtered`]
+/// Point reads: [`SegmentsSearcher::retrieve`], [`SegmentsSearcher::count_filtered`]
 mod retrieve;
 /// Probabilistic per-segment limit
 mod sampling;

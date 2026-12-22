@@ -4,10 +4,10 @@ use ahash::AHashMap;
 use common::ambient;
 use common::ambient::hw;
 use common::types::DeferredBehavior;
-use itertools::Itertools;
 use segment::data_types::segment_record::SegmentRecordRaw;
 use segment::types::{Filter, PointIdType, WithPayload, WithVector};
 use shard::common::stopping_guard::StoppingGuard;
+use shard::count::count_distinct_sorted;
 use shard::retrieve::record_internal::RecordInternal;
 use shard::retrieve::retrieve_blocking::{retrieve_blocking, retrieve_raw_blocking};
 use shard::segment_holder::locked::LockedSegmentHolder;
@@ -124,7 +124,7 @@ impl SegmentsSearcher {
             let _scope = handoff.enter_guard();
 
             let work = || -> CollectionResult<_> {
-                let count = segments
+                let per_segment = segments
                     .into_iter()
                     .map(|segment| {
                         segment.get().read().read_filtered(
@@ -135,8 +135,8 @@ impl SegmentsSearcher {
                             deferred_behavior,
                         )
                     })
-                    .process_results(|iter| iter.flatten().sorted().dedup().count())?;
-                Ok(count)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(count_distinct_sorted(per_segment))
             };
 
             hw::cpu_utilization().measure(work)

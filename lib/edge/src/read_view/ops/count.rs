@@ -1,9 +1,8 @@
 use common::types::DeferredBehavior;
-use itertools::Itertools as _;
 use segment::common::operation_error::OperationResult;
 use segment::entry::ReadSegmentEntry;
 use segment::index::field_index::EstimationMerge;
-use shard::count::CountRequestInternal;
+use shard::count::{CountRequestInternal, count_distinct_sorted};
 
 use crate::read_view::{EdgeReadView, ReadSegmentHandle};
 
@@ -23,7 +22,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 )
             })?;
 
-            per_segment.into_iter().flatten().sorted().dedup().count()
+            count_distinct_sorted(per_segment)
         } else {
             let estimations = self.par_map_segments(|segment| {
                 segment
