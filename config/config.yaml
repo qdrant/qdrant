@@ -567,7 +567,11 @@ service:
   # QDRANT__SERVICE__SNAPSHOT_URL_RECOVERY_ALLOWLIST=https://a.example.com,https://b.example.com
   #
   # Default: not set, all remote URLs are allowed
+  #
+  # The first entry allows snapshots hosted by Qdrant, like the sample datasets in the
+  # Web UI and documentation. The others are examples, replace them with your own sources.
   # snapshot_url_recovery_allowlist:
+  #   - https://snapshots.qdrant.io
   #   - https://snapshots.example.com
   #   - https://storage.example.com:9000/my-bucket/snapshots
   #   - https://*.storage.example.com/snapshots-*
