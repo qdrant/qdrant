@@ -213,25 +213,21 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
 
         debug_assert!(validate_vector_parameters(orig_data.clone(), vector_parameters).is_ok());
         let (calibration_data, calibration_count) = calibration_vectors(orig_data.clone(), keep);
-        let (alpha, offset) = if calibration_count == 0 {
-            (0.0, 0.0)
-        } else {
-            Self::find_alpha_offset_size_dim(calibration_data.clone())
-        };
-        let (alpha, offset) = if let Some(quantile) = quantile {
-            if let Some((min, max)) = find_quantile_interval(
-                calibration_data,
+        let quantile_interval = match quantile {
+            Some(quantile) => find_quantile_interval(
+                calibration_data.clone(),
                 vector_parameters.dim,
                 calibration_count,
                 quantile,
                 stopped,
-            )? {
-                Self::alpha_offset_from_min_max(min, max)
-            } else {
-                (alpha, offset)
-            }
-        } else {
-            (alpha, offset)
+            )?,
+            None => None,
+        };
+        let (alpha, offset) = match quantile_interval {
+            Some((min, max)) => Self::alpha_offset_from_min_max(min, max),
+            None if calibration_count == 0 => (0.0, 0.0),
+            // Reads all vectors, so do it only if there is no quantile interval
+            None => Self::find_alpha_offset_size_dim(calibration_data),
         };
 
         let multiplier = match vector_parameters.distance_type {
