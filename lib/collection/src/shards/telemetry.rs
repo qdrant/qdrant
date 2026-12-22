@@ -100,6 +100,12 @@ pub struct PartialSnapshotTelemetry {
     pub is_recovering: bool,
     #[anonymize(false)]
     pub recovery_timestamp: u64,
+    /// Partial snapshots received and applied to this replica since the node started
+    #[anonymize(false)]
+    pub recoveries_count: u64,
+    /// Bytes of the partial snapshots counted in `recoveries_count`
+    #[anonymize(false)]
+    pub recoveries_received_bytes: u64,
 }
 
 impl PartialSnapshotTelemetry {
@@ -108,6 +114,8 @@ impl PartialSnapshotTelemetry {
             ongoing_create_snapshot_requests: 0,
             is_recovering: false,
             recovery_timestamp: 0,
+            recoveries_count: 0,
+            recoveries_received_bytes: 0,
         }
     }
 }

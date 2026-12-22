@@ -331,6 +331,26 @@ pub async fn recover_shard_snapshot(
     Ok(())
 }
 
+/// Count a partial snapshot of `received_bytes` that was received and applied to `shard`, in its
+/// replica set telemetry.
+pub async fn count_partial_snapshot_recovery(
+    collection: &Collection,
+    shard: ShardId,
+    received_bytes: u64,
+) {
+    let shard_holder = collection.shards_holder();
+    let shard_holder = shard_holder.read().await;
+    match shard_holder.get_shard(shard) {
+        Some(replica_set) => replica_set
+            .partial_snapshot_meta
+            .count_recovery(received_bytes),
+        None => log::warn!(
+            "Shard {shard} of collection {} was removed after a partial snapshot recovery, not counting it",
+            collection.name(),
+        ),
+    }
+}
+
 /// # Cancel safety
 ///
 /// This function is *not* cancel safe.

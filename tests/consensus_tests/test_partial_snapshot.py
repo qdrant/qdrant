@@ -111,8 +111,19 @@ def test_partial_snapshot(
         # another optimization; wait so the partial snapshot is not mid-opt.
         wait_collection_green(write_peer, COLLECTION)
 
-    recover_partial_snapshot_from(read_peer, write_peer)
+    before = partial_snapshot_telemetry(read_peer)
+    recovered = recover_partial_snapshot_from(read_peer, write_peer)
     assert_consistency(read_peer, write_peer)
+
+    # Every applied partial snapshot is counted, with the bytes downloaded from the write peer.
+    # An empty one (nothing changed on the write peer) is not.
+    after = partial_snapshot_telemetry(read_peer)
+    if recovered:
+        assert after['recoveries_count'] == before['recoveries_count'] + 1
+        assert after['recoveries_received_bytes'] > before['recoveries_received_bytes']
+    else:
+        assert after['recoveries_count'] == before['recoveries_count']
+        assert after['recoveries_received_bytes'] == before['recoveries_received_bytes']
 
 @pytest.mark.parametrize("wait", [True, False])
 def test_partial_snapshot_recovery_lock(tmp_path: pathlib.Path, wait: bool):
@@ -189,6 +200,38 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     # recovery ts should be updated despite empty partial snapshot
     recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
     assert recovery_ts > 0
+
+    # but nothing was received and applied, so it isn't counted
+    telemetry = partial_snapshot_telemetry(read_peer)
+    assert telemetry['recoveries_count'] == 0
+    assert telemetry['recoveries_received_bytes'] == 0
+
+def test_partial_snapshot_upload_counted(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    write_peer, read_peer = bootstrap_peers(tmp_path, bootstrap_points = 100, recover_read = True, wait_for_green = True)
+    wait_collection_green(read_peer, COLLECTION)
+
+    upsert(write_peer, 100, offset = 100)
+    wait_collection_green(write_peer, COLLECTION)
+
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = get_snapshot_manifest(read_peer))
+    assert_http_ok(resp)
+    snapshot = resp.content
+    assert len(snapshot) > 0
+
+    resp = requests.post(
+        f"{read_peer}/collections/{COLLECTION}/shards/0/snapshot/partial/recover",
+        params = { "wait": "true" },
+        files = { "snapshot": ("partial.snapshot", snapshot, "application/octet-stream") },
+    )
+    assert_http_ok(resp)
+    assert_consistency(read_peer, write_peer)
+
+    # An uploaded partial snapshot counts with its size as received
+    telemetry = partial_snapshot_telemetry(read_peer)
+    assert telemetry['recoveries_count'] == 1
+    assert telemetry['recoveries_received_bytes'] == len(snapshot)
 
 def test_partial_snapshot_update_payload_index_schema(tmp_path: pathlib.Path):
     assert_project_root()
@@ -407,6 +450,10 @@ def try_recover_partial_snapshot_from(peer_url: str, recover_peer_url: str, shar
     )
 
     return resp
+
+def partial_snapshot_telemetry(peer_url: str, shard = 0) -> dict:
+    shards = get_telemetry_collections(peer_url)[0]['shards']
+    return next(s for s in shards if s['id'] == shard)['partial_snapshot']
 
 def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any):
     resp = requests.post(

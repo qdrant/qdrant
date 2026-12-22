@@ -13801,6 +13801,8 @@
         "required": [
           "is_recovering",
           "ongoing_create_snapshot_requests",
+          "recoveries_count",
+          "recoveries_received_bytes",
           "recovery_timestamp"
         ],
         "properties": {
@@ -13813,6 +13815,18 @@
             "type": "boolean"
           },
           "recovery_timestamp": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "recoveries_count": {
+            "description": "Partial snapshots received and applied to this replica since the node started",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "recoveries_received_bytes": {
+            "description": "Bytes of the partial snapshots counted in `recoveries_count`",
             "type": "integer",
             "format": "uint64",
             "minimum": 0

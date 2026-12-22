@@ -688,6 +688,7 @@ async fn recover_partial_snapshot(
 
         let collection = cancel::future::cancel_on_token(cancel.clone(), cancel_safe).await??;
 
+        let received_bytes = form.snapshot.size as u64;
         let snapshot_data =
             SnapshotData::Packed(MaybeTempPath::from(form.snapshot.file.into_temp_path()));
 
@@ -704,6 +705,9 @@ async fn recover_partial_snapshot(
             cancel,
         )
         .await?;
+
+        common::snapshots::count_partial_snapshot_recovery(&collection, shard, received_bytes)
+            .await;
 
         Ok(())
     })
@@ -880,6 +884,9 @@ async fn recover_partial_snapshot_from(
             cancel,
         )
         .await?;
+
+        common::snapshots::count_partial_snapshot_recovery(&collection, shard_id, bytes_downloaded)
+            .await;
 
         Ok(true)
     })
