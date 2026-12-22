@@ -78,11 +78,15 @@ impl GroupsAggregator {
             })
             .ok_or(AggregatorError::KeyNotFound)?;
 
-        let unique_group_keys: Vec<_> =
-            itertools::process_results(payload_values.into_iter().map(GroupId::try_from), |iter| {
-                iter.unique().collect()
-            })
-            .map_err(|_| AggregatorError::BadKeyType)?;
+        let unique_group_keys: Vec<_> = payload_values
+            .into_iter()
+            .filter_map(|value| GroupId::try_from(value).ok())
+            .unique()
+            .collect();
+
+        if unique_group_keys.is_empty() {
+            return Err(AggregatorError::BadKeyType);
+        }
 
         for group_key in unique_group_keys {
             let group = self.groups.entry(group_key.clone()).or_insert_with(|| {
@@ -279,6 +283,45 @@ mod unit_tests {
         assert_eq!(result[1].hits.len(), 2);
         assert_eq!(result[1].hits[0].id, 2.into());
         assert_eq!(result[1].hits[1].id, 3.into());
+    }
+
+    #[test]
+    fn test_group_by_skips_unsupported_values_in_arrays() {
+        let scored_points = vec![
+            point(1, 0.9, json!(["a", null])),
+            point(2, 0.8, json!("a")),
+            point(3, 0.7, json!(["a", 1.5])),
+            point(4, 0.6, json!(["a", "b"])),
+            point(5, 0.5, json!([3, null])),
+            point(6, 0.4, json!([null, true, 1.5, {"nested": "x"}])),
+        ];
+
+        let mut aggregator =
+            GroupsAggregator::new(10, 10, "docId".parse().unwrap(), Some(Order::LargeBetter));
+        aggregator.add_points(&scored_points);
+
+        // A point whose array has no supported values is still remembered as processed.
+        assert!(aggregator.ids().contains(&6.into()));
+
+        let groups = aggregator.distill();
+        let summary: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                let ids: Vec<_> = group.hits.iter().map(|hit| hit.id).collect();
+                (group.key.clone(), ids)
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    GroupId::from("a"),
+                    vec![1.into(), 2.into(), 3.into(), 4.into()]
+                ),
+                (GroupId::from("b"), vec![4.into()]),
+                (GroupId::NumberU64(3), vec![5.into()]),
+            ]
+        );
     }
 
     struct Case {
