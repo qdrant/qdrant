@@ -30,7 +30,7 @@ use tempfile::{Builder, TempDir};
 
 use super::*;
 use crate::common::operation_error::OperationError::PointIdError;
-use crate::common::{check_named_vectors, check_vector, check_vector_name};
+use crate::common::{check_named_vectors, check_query_vectors, check_vector_name};
 use crate::data_types::facets::{FacetParams, FacetValue};
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::order_by::OrderBy;
@@ -2164,7 +2164,7 @@ fn test_vector_compatibility_checks() {
 
     for (vector_name, vector) in &wrong_vectors_single {
         let query_vector = vector.to_owned().into();
-        check_vector(vector_name, &query_vector, &segment.segment_config)
+        check_query_vectors(vector_name, &[&query_vector], &segment.segment_config)
             .err()
             .unwrap();
         segment
@@ -2211,7 +2211,7 @@ fn test_vector_compatibility_checks() {
             .err()
             .unwrap();
         segment
-            .update_vectors(internal_id, 0, vectors.clone())
+            .update_vectors(internal_id, 0, &vectors)
             .err()
             .unwrap();
         segment

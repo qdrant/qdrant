@@ -970,7 +970,7 @@ impl SegmentEntry for Segment {
             point_id,
             internal_id,
             |segment, internal_id| {
-                segment.update_vectors(internal_id, op_num, vectors.clone())?;
+                segment.update_vectors(internal_id, op_num, &vectors)?;
                 Ok(true)
             },
             |_raw_vectors, updated_vectors, _payload| {
