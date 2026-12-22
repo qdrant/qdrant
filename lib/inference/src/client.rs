@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use itertools::{Either, Itertools};
 use reqwest::header::HeaderMap;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, redirect};
 use segment::index::field_index::full_text_index::bm25_embedder::UnknownLanguage;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -54,7 +54,11 @@ impl InferenceClient {
             user_agent,
             unknown_bm25_language,
         } = config;
-        let mut builder = Client::builder().timeout(timeout);
+        // Requests carry provider API keys, the inference token and user input. Reqwest would send
+        // all of them along to the redirect target, even on another host.
+        let mut builder = Client::builder()
+            .timeout(timeout)
+            .redirect(redirect::Policy::none());
         if let Some(user_agent) = user_agent {
             builder = builder.user_agent(user_agent);
         }
