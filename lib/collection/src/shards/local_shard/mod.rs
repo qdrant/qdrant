@@ -13,6 +13,7 @@ mod generations;
 mod optimizers_trigger;
 mod snapshot;
 mod telemetry;
+mod unproxy_on_drop;
 pub(super) mod updaters;
 
 #[cfg(test)]

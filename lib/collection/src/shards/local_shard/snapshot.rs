@@ -28,6 +28,7 @@ use wal::{Wal, WalOptions};
 
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::optimizers_trigger::TriggerOptimizersOnDrop;
+use crate::shards::local_shard::unproxy_on_drop::UnproxyOnDrop;
 use crate::shards::local_shard::{LocalShard, LocalShardClocks};
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 
@@ -527,13 +528,23 @@ where
     // Proxy all segments
     // Proxied segments are sorted by flush ordering
     log::trace!("Proxying all shard segments to apply function");
-    let (proxies, tmp_segment_id, mut segments_lock) = SegmentHolder::proxy_all_segments(
+    let (proxies, tmp_segment_id, segments_lock) = SegmentHolder::proxy_all_segments(
         segments_lock,
         segments_path,
         segment_config,
         payload_index_schema,
         deferred_internal_id,
     )?;
+
+    // Unproxy all segments on every exit, including early returns below, so proxy segments are
+    // never left behind
+    let mut unproxy_guard = UnproxyOnDrop::new(
+        &segments,
+        segments_lock,
+        &proxies,
+        tmp_segment_id,
+        absorb_limits,
+    );
 
     // Flush all pending changes of each segment, now wrapped segments won't change anymore.
     // Segment snapshots rely on this: they don't pack the pending changes logs of unwrapped
@@ -548,12 +559,13 @@ where
     // partial snapshots record file observations, after this flush. Other segment manifests may be
     // built while pages are dirty, so they only look observations up.
     // See <https://github.com/qdrant/qdrant/pull/11894>.
-    segments_lock.flush_all_up_to(FlushMode::Sync, true, applied_up_to)?;
+    unproxy_guard
+        .segments_lock()?
+        .flush_all_up_to(FlushMode::Sync, true, applied_up_to)
+        .inspect_err(|err| log::error!("Failed to flush proxied shard segments: {err}"))?;
 
     // Apply provided function
     log::trace!("Applying function on all proxied shard segments");
-    let mut result = Ok(());
-    let mut unproxied_segment_ids = Vec::with_capacity(proxies.len());
 
     // Proxied segments are sorted by flush ordering, important because the operation we apply
     // might explicitly flush segments
@@ -576,45 +588,23 @@ where
             }
         };
 
-        if let Err(err) = op_result {
-            result = Err(OperationError::service_error(format!(
+        op_result.map_err(|err| {
+            OperationError::service_error(format!(
                 "Applying function to a proxied shard segment {segment_id} failed: {err}"
-            )));
-            break;
-        }
+            ))
+        })?;
 
         // Try to unproxy/release this segment since we don't use it anymore
         // Unproxying now lets us release the segment earlier, prevent unnecessary writes to the temporary segment.
         // Make sure to keep at least one proxy segment to maintain access to the points in the shared write segment.
         // The last proxy and the shared write segment will be promoted into the segment_holder atomically
-        // by `Self::unproxy_all_segments` afterwards to maintain the read consistency.
-        let remaining = proxies.len() - unproxied_segment_ids.len();
-        if remaining > 1 {
-            match SegmentHolder::try_unproxy_segment(&segments, segments_lock, *segment_id) {
-                Ok(lock) => {
-                    segments_lock = lock;
-                    unproxied_segment_ids.push(*segment_id);
-                }
-                Err(lock) => segments_lock = lock,
-            }
+        // by `UnproxyOnDrop::unproxy` afterwards to maintain the read consistency.
+        if unproxy_guard.remaining_proxies() > 1 {
+            unproxy_guard.try_unproxy_segment(*segment_id)?;
         }
     }
-    let remaining_proxy_ids: Vec<_> = proxies
-        .iter()
-        .map(|(segment_id, _)| *segment_id)
-        .filter(|segment_id| !unproxied_segment_ids.contains(segment_id))
-        .collect();
+    log::trace!("Function was applied to all proxied shard segments");
 
-    // Unproxy all segments
-    // Always do this to prevent leaving proxy segments behind
-    log::trace!("Unproxying all shard segments after function is applied");
-    SegmentHolder::unproxy_all_segments(
-        &segments,
-        segments_lock,
-        &remaining_proxy_ids,
-        tmp_segment_id,
-        absorb_limits,
-    )?;
-
-    result
+    // Unproxy the remaining segments here rather than on drop, to return the error
+    unproxy_guard.unproxy()
 }
