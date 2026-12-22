@@ -409,8 +409,8 @@ fn auto_rescores_alike_for_any_number_of_segments() {
     let eight = &[SHARD / 8; 8];
     let sixteen = &[SHARD / 16; 16];
 
-    // Binary 1-bit: 4 * limit, at most 1000 beyond it
-    for (limit, expected) in [(10, 40), (100, 400), (300, 1200), (1000, 2000)] {
+    // Binary 1-bit: 4 * limit, at most 500 beyond it
+    for (limit, expected) in [(10, 40), (100, 400), (300, 800), (1000, 1500)] {
         for segments in [one, uneven, eight, sixteen] {
             let cold = auto_rescored(Vectors::Cold, segments, limit);
             assert_eq!(cold, expected, "limit {limit}, {segments:?}");

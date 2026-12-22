@@ -19,14 +19,17 @@ use segment::types::{
 use shard::search::{BatchSearchParams, CoreSearchRequestBatch};
 use shard::segment_holder::quantization::ShardQuantization;
 
-/// Most candidates rescored beyond `top`: bounds the reads of a search with a large `top`, at
-/// the price of a lower recall there.
-const MAX_EXTRA_CANDIDATES: usize = 1000;
+/// Most candidates rescored beyond `top`: a search with a large `top` reads about as many
+/// original vectors as `by_segment` does, at the price of a lower recall there.
+const MAX_EXTRA_CANDIDATES: usize = 500;
 
 /// Candidates rescored per returned point, by quantization config.
 ///
-/// From a sweep over 4 datasets of 1M to 2M points (384 to 1536 dimensions), `limit` 10 to
-/// 1000. A quantization that does not rescore by default (scalar, product, TurboQuant 4 and 8
+/// Tuned for TurboQuant: the coarser sizes get about the recall that 4 bits, its default, have
+/// without rescoring (0.94 to 0.95). From a sweep over 4 datasets of 1M to 2M points (384 to 1536
+/// dimensions), `limit` 10 to 1000. Binary takes the factors of the same number of bits.
+///
+/// A quantization that does not rescore by default (scalar, product, TurboQuant 4 and 8
 /// bits) and is rescored with `rescore: true` keeps rescoring `top`.
 #[expect(
     deprecated,

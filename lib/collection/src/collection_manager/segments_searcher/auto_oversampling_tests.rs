@@ -97,13 +97,13 @@ fn auto_sized(
     (candidates, oversampling)
 }
 
-/// Exactly 4 candidates per returned point for binary, up to 1000 beyond `limit`.
+/// Exactly 4 candidates per returned point for binary, up to 500 beyond `limit`.
 #[test]
 fn binary_rescores_in_proportion_to_limit() {
     let shard = shard(&[binary()]);
     for limit in 1..=1100 {
         let (candidates, _) = auto_sized(request(limit, None), &shard);
-        assert_eq!(candidates, limit + (3 * limit).min(1000));
+        assert_eq!(candidates, limit + (3 * limit).min(500));
     }
     assert_eq!(auto_sized(request(0, None), &shard), (0, None));
 }
