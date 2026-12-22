@@ -121,7 +121,7 @@ impl GroupsAggregator {
                         *other_score = point.clone();
                     }
                 })
-                .or_insert(point.clone());
+                .or_insert_with(|| point.clone());
         }
         Ok(())
     }
