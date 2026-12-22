@@ -126,7 +126,7 @@ impl LocalShard {
             .collect();
 
         // Collect retrieved records into a hashmap for fast lookup
-        let records_map = tokio::time::timeout(
+        let mut records_map = tokio::time::timeout(
             timeout,
             SegmentsSearcher::retrieve(
                 self.segments.clone(),
@@ -141,6 +141,9 @@ impl LocalShard {
         .await
         .map_err(|_| CollectionError::timeout(timeout, "retrieve"))??;
 
+        // A point can be in several results, otherwise take the records without cloning
+        let may_repeat = records_map.len() < point_ids.len();
+
         // It might be possible, that we won't find all records,
         // so we need to re-collect the results
         let query_response: ShardQueryResponse = query_response
@@ -149,11 +152,14 @@ impl LocalShard {
                 points
                     .into_iter()
                     .filter_map(|mut point| {
-                        records_map.get(&point.id).map(|record| {
-                            point.payload.clone_from(&record.payload);
-                            point.vector.clone_from(&record.vector);
-                            point
-                        })
+                        let record = if may_repeat {
+                            records_map.get(&point.id).cloned()
+                        } else {
+                            records_map.remove(&point.id)
+                        }?;
+                        point.payload = record.payload;
+                        point.vector = record.vector;
+                        Some(point)
                     })
                     .collect()
             })

@@ -465,11 +465,19 @@ impl ShardOperation for LocalShard {
         )
         .await
         {
-            Ok(Ok(records_map)) => {
+            Ok(Ok(mut records_map)) => {
+                // Repeated ids get a record each, otherwise take the records without cloning
+                let may_repeat = records_map.len() < request.ids.len();
                 let ordered_records = request
                     .ids
                     .iter()
-                    .filter_map(|point| records_map.get(point).cloned())
+                    .filter_map(|point| {
+                        if may_repeat {
+                            records_map.get(point).cloned()
+                        } else {
+                            records_map.remove(point)
+                        }
+                    })
                     .collect();
 
                 Ok(ordered_records)
