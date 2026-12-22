@@ -28,7 +28,7 @@ pub mod indexed_only;
 pub mod testing;
 mod wal_ops;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -57,8 +57,8 @@ use segment::index::field_index::{CardinalityEstimation, EstimationMerge};
 use segment::pending_changes::PersistedProxyChanges;
 use segment::segment_constructor::{build_segment, load_segment, normalize_segment_dir};
 use segment::types::{
-    Filter, PayloadIndexInfo, PayloadKeyType, PointIdType, SegmentConfig, SegmentType,
-    SeqNumberType, StrictModeConfig,
+    Filter, PayloadIndexInfo, PayloadKeyType, SegmentConfig, SegmentType, SeqNumberType,
+    StrictModeConfig,
 };
 use shard::files::{NEWEST_CLOCKS_PATH, OLDEST_CLOCKS_PATH, ShardDataFiles};
 use shard::generations::ShardGenerations;
@@ -1225,15 +1225,15 @@ impl LocalShard {
         Ok(cardinality)
     }
 
-    pub async fn read_filtered<'a>(
+    pub async fn count_filtered<'a>(
         &'a self,
         filter: Option<&'a Filter>,
         runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
-    ) -> CollectionResult<BTreeSet<PointIdType>> {
+    ) -> CollectionResult<usize> {
         let segments = self.segments.clone();
-        SegmentsSearcher::read_filtered(
+        SegmentsSearcher::count_filtered(
             segments,
             filter,
             runtime_handle,

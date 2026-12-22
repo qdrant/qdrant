@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ahash::AHashMap;
@@ -94,13 +93,15 @@ impl SegmentsSearcher {
         Ok(AbortOnDropHandle::new(points).await??)
     }
 
-    pub async fn read_filtered(
+    /// Exact number of points matching the filter. A point that is in several segments is
+    /// counted once.
+    pub async fn count_filtered(
         segments: LockedSegmentHolder,
         filter: Option<&Filter>,
         runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
-    ) -> CollectionResult<BTreeSet<PointIdType>> {
+    ) -> CollectionResult<usize> {
         let stopping_guard = StoppingGuard::new();
         // cloning filter spawning task
         let filter = filter.cloned();
@@ -114,7 +115,7 @@ impl SegmentsSearcher {
                     None => Ok(segments.read()),
                     Some(t) => segments
                         .try_read_for(t)
-                        .ok_or_else(|| CollectionError::timeout(t, "read_filtered")),
+                        .ok_or_else(|| CollectionError::timeout(t, "count_filtered")),
                 }?
                 .non_appendable_then_appendable_segments()
                 .collect()
@@ -123,7 +124,7 @@ impl SegmentsSearcher {
             let _scope = handoff.enter_guard();
 
             let work = || -> CollectionResult<_> {
-                let all_points: BTreeSet<_> = segments
+                let count = segments
                     .into_iter()
                     .map(|segment| {
                         segment.get().read().read_filtered(
@@ -134,8 +135,8 @@ impl SegmentsSearcher {
                             deferred_behavior,
                         )
                     })
-                    .process_results(|iter| iter.flatten().collect())?;
-                Ok(all_points)
+                    .process_results(|iter| iter.flatten().sorted().dedup().count())?;
+                Ok(count)
             };
 
             hw::cpu_utilization().measure(work)

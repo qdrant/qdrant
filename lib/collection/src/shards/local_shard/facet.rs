@@ -117,14 +117,13 @@ impl LocalShard {
 
             async move {
                 let count = self
-                    .read_filtered(
+                    .count_filtered(
                         filter.as_ref(),
                         search_runtime_handle,
                         Some(timeout.saturating_sub(instant.elapsed())),
                         DeferredBehavior::VisibleOnly,
                     )
-                    .await?
-                    .len();
+                    .await?;
                 CollectionResult::Ok(FacetValueHit { value, count })
             }
         });

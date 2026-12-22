@@ -1,6 +1,5 @@
-use std::collections::BTreeSet;
-
 use common::types::DeferredBehavior;
+use itertools::Itertools as _;
 use segment::common::operation_error::OperationResult;
 use segment::entry::ReadSegmentEntry;
 use segment::index::field_index::EstimationMerge;
@@ -24,11 +23,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 )
             })?;
 
-            per_segment
-                .into_iter()
-                .flatten()
-                .collect::<BTreeSet<_>>()
-                .len()
+            per_segment.into_iter().flatten().sorted().dedup().count()
         } else {
             let estimations = self.par_map_segments(|segment| {
                 segment
