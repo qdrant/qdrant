@@ -24,6 +24,7 @@ use segment::id_tracker::IdTrackerRead;
 use segment::index::hnsw_index::get_num_indexing_threads;
 use segment::index::hnsw_index::hnsw::with_pipnn_min_points;
 use segment::json_path::JsonPath;
+use segment::payload_json;
 use segment::segment::Segment;
 use segment::segment_constructor::normalize_segment_dir;
 use segment::segment_constructor::segment_builder::{INDEX_BUILD_SEED, SegmentBuilder};
@@ -103,6 +104,32 @@ fn test_building_new_segment() {
     );
 
     assert_eq!(merged_segment.point_version(3.into()), Some(100));
+}
+
+/// An upsert stores a null, and rebuilding the segment must not lose it.
+#[test]
+fn test_building_segment_keeps_null_payload() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut segment = build_segment_1(dir.path());
+    let payload = payload_json! {"a": 1, "b": null};
+    segment.set_full_payload(100, 1.into(), &payload).unwrap();
+
+    let mut builder = SegmentBuilder::new(
+        temp_dir.path(),
+        &segment.segment_config,
+        &HnswGlobalConfig::default(),
+        FeatureFlags::default(),
+    )
+    .unwrap();
+    builder
+        .update(&[&segment], &AtomicBool::new(false))
+        .unwrap();
+    let rebuilt: Segment = builder.build_for_test(dir.path());
+
+    assert_eq!(rebuilt.payload(1.into()).unwrap(), payload);
 }
 
 #[test]
