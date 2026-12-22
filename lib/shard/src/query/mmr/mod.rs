@@ -1,9 +1,7 @@
-mod lazy_matrix;
-
 #[cfg(test)]
 mod tests;
 
-use common::types::ScoreType;
+use common::types::{PointOffsetType, ScoreType};
 use indexmap::IndexSet;
 use itertools::Itertools as _;
 use ordered_float::OrderedFloat;
@@ -14,10 +12,9 @@ use segment::vector_storage::dense::volatile_dense_vector_storage::new_volatile_
 use segment::vector_storage::multi_dense::volatile_multi_dense_vector_storage::new_volatile_multi_dense_vector_storage;
 use segment::vector_storage::sparse::volatile_sparse_vector_storage::new_volatile_sparse_vector_storage;
 use segment::vector_storage::{
-    VectorStorage as _, VectorStorageEnum, VectorStorageRead as _, new_raw_scorer,
+    RawScorer, VectorStorage as _, VectorStorageEnum, VectorStorageRead as _, new_raw_scorer,
 };
 
-use self::lazy_matrix::LazyMatrix;
 use super::MmrInternal;
 
 /// Calculate the MMR (Maximal Marginal Relevance) score for a set of points with vectors.
@@ -74,14 +71,17 @@ pub fn mmr_from_points_with_vector(
     // get similarities against query
     let query_similarities = relevance_similarities(&volatile_storage, mmr.vector)?;
 
-    // get similarity matrix between candidates
-    let similarity_matrix = similarity_matrix(&volatile_storage, vectors)?;
+    // scorers to compare each candidate against the selected ones
+    let scorers = vectors
+        .into_iter()
+        .map(|vector| new_raw_scorer(QueryVector::Nearest(vector), &volatile_storage))
+        .collect::<OperationResult<Vec<_>>>()?;
 
     // compute MMR
     maximal_marginal_relevance(
         candidates,
         query_similarities,
-        similarity_matrix,
+        &scorers,
         mmr.lambda.0,
         limit,
     )
@@ -173,32 +173,6 @@ fn relevance_similarities(
     Ok(similarities)
 }
 
-/// Returns a symmetric matrix where entry (i,j) represents the similarity
-/// between vector i and vector j. Diagonal entries are 0 (self-similarity is not calculated).
-/// Only computes each pair once for efficiency since similarity is symmetric.
-///
-/// Errors if there are less than 2 vectors.
-fn similarity_matrix(
-    volatile_storage: &VectorStorageEnum,
-    vectors: Vec<VectorInternal>,
-) -> OperationResult<LazyMatrix<'_>> {
-    let num_vectors = vectors.len();
-
-    // if we have less than 2 points, we can't build a matrix
-    debug_assert!(
-        num_vectors >= 2,
-        "There should be at least two vectors to calculate similarity matrix"
-    );
-
-    if num_vectors < 2 {
-        return Err(OperationError::service_error(
-            "There should be at least two vectors to calculate similarity matrix",
-        ));
-    }
-
-    LazyMatrix::new(vectors, volatile_storage)
-}
-
 /// Maximal Marginal Relevance (MMR) algorithm
 ///
 /// Iteratively selects points by considering their similarity to
@@ -208,13 +182,13 @@ fn similarity_matrix(
 ///
 /// * `candidates` - the list of points to select from
 /// * `query_similarities` - similarities to the query for each candidate. Offsets refer to the index of the candidate in the `candidates` vector.
-/// * `similarity_matrix` - full pairwise similarity matrix between candidates
+/// * `scorers` - for each candidate, a scorer with its vector as the query. Point offsets refer to the index of the candidate in the `candidates` vector.
 /// * `lambda` - the lambda parameter for the MMR algorithm (0.0 = max diversity, 1.0 = max relevance)
 /// * `limit` - the maximum number of points to select
 fn maximal_marginal_relevance(
     candidates: Vec<ScoredPoint>,
     query_similarities: Vec<ScoreType>,
-    mut similarity_matrix: LazyMatrix,
+    scorers: &[Box<dyn RawScorer + '_>],
     lambda: f32,
     limit: usize,
 ) -> OperationResult<Vec<ScoredPoint>> {
@@ -236,8 +210,13 @@ fn maximal_marginal_relevance(
         remaining_indices.swap_remove(&best_idx);
     }
 
+    // Highest similarity of each candidate to any of the selected points. A candidate is only
+    // compared to the point selected last, the previous ones are already accounted for.
+    let mut max_similarities = vec![OrderedFloat(ScoreType::NEG_INFINITY); num_candidates];
+
     // Iteratively select remaining points using MMR
     while selected_indices.len() < limit && !remaining_indices.is_empty() {
+        let last_selected = *selected_indices.last().expect("first point is selected");
         let best_candidate = remaining_indices
             .iter()
             .map(|&candidate_idx| -> OperationResult<_> {
@@ -250,17 +229,13 @@ fn maximal_marginal_relevance(
                 );
 
                 // Find maximum similarity to any already selected point
-                let max_similarity_to_selected = selected_indices
-                    .iter()
-                    .map(|selected_idx| {
-                        similarity_matrix.get_similarity(candidate_idx, *selected_idx)
-                    })
-                    .process_results(|sims| sims.max_by_key(|&sim| OrderedFloat(sim)))?
-                    .unwrap_or(0.0);
+                let similarity =
+                    scorers[candidate_idx].score_point(last_selected as PointOffsetType)?;
+                let max_similarity = &mut max_similarities[candidate_idx];
+                *max_similarity = std::cmp::max(*max_similarity, OrderedFloat(similarity));
 
-                // Calculate MMR score: λ * relevance - (1 - λ) * max_similarity_to_selected
-                let mmr_score =
-                    lambda * relevance_score - (1.0 - lambda) * max_similarity_to_selected;
+                // Calculate MMR score: λ * relevance - (1 - λ) * max_similarity
+                let mmr_score = lambda * relevance_score - (1.0 - lambda) * max_similarity.0;
 
                 Ok((candidate_idx, mmr_score))
             })
