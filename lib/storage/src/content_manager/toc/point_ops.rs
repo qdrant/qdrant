@@ -506,16 +506,13 @@ impl TableOfContent {
     ) -> StorageResult<UpdateResult> {
         // `Collection::update_from_client` is cancel safe, so this method is cancel safe.
 
+        // Moves the operation into the last update, so a single shard key does not clone it
+        let operations = std::iter::repeat_n(operation, shard_keys.len());
         let updates: FuturesUnordered<_> = shard_keys
             .into_iter()
-            .map(|shard_key| {
-                collection.update_from_client(
-                    operation.clone(),
-                    wait,
-                    timeout,
-                    ordering,
-                    Some(shard_key),
-                )
+            .zip(operations)
+            .map(|(shard_key, operation)| {
+                collection.update_from_client(operation, wait, timeout, ordering, Some(shard_key))
             })
             .collect();
 
