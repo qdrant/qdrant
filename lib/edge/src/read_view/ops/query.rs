@@ -488,6 +488,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             self.check_stopped()?;
         }
 
+        // A point can be in several results, otherwise take the records without cloning
+        let points_count: usize = query_response.iter().map(Vec::len).sum();
+        let may_repeat = records_map.len() < points_count;
+
         // It might be possible, that we won't find all records,
         // so we need to re-collect the results
         let query_response: ShardQueryResponse = query_response
@@ -496,11 +500,14 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 points
                     .into_iter()
                     .filter_map(|mut point| {
-                        records_map.get(&point.id).map(|record| {
-                            point.payload.clone_from(&record.payload);
-                            point.vector.clone_from(&record.vector);
-                            point
-                        })
+                        let record = if may_repeat {
+                            records_map.get(&point.id).cloned()
+                        } else {
+                            records_map.remove(&point.id)
+                        }?;
+                        point.payload = record.payload;
+                        point.vector = record.vector;
+                        Some(point)
                     })
                     .collect()
             })
