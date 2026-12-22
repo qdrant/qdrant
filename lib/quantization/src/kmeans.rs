@@ -47,7 +47,6 @@ pub fn kmeans(
             break;
         }
     }
-    update_indexes(&pool, data, &mut centroid_indexes, &centroids);
     Ok(centroids)
 }
 
