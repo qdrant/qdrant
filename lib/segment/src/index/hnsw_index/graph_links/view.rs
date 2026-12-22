@@ -321,6 +321,24 @@ impl GraphLinksView<'_> {
         }
     }
 
+    /// Number of links on all levels, without reading them. Compressed links are counted as if
+    /// each took the bits of an unsorted one, which is a bit low.
+    pub(super) fn total_links(&self) -> usize {
+        match self.compression {
+            CompressionInfo::Uncompressed { neighbors, .. } => neighbors.len(),
+            CompressionInfo::Compressed {
+                neighbors,
+                bits_per_unsorted,
+                ..
+            } => neighbors.len() * 8 / usize::from(bits_per_unsorted),
+            CompressionInfo::CompressedWithVectors {
+                neighbors,
+                link_vector_size,
+                ..
+            } => neighbors.len() / link_vector_size,
+        }
+    }
+
     pub(super) fn point_level(&self, point_id: PointOffsetType) -> usize {
         find_level(
             u64::from(self.reindex[point_id as usize]),

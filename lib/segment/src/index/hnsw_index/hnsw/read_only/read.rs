@@ -34,7 +34,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for ReadOnlyHNSWIndex<S> {
         top: usize,
         params: Option<&SearchParams>,
     ) -> OperationResult<FilterChecks> {
-        self.with_view(|view| view.filter_checks(query_vectors, cardinality, top, params))
+        self.with_view(|view| view.filter_checks(query_vectors, cardinality, top, params))?
     }
 
     fn get_telemetry_data(&self, detail: TelemetryDetail) -> VectorIndexSearchesTelemetry {

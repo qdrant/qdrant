@@ -113,10 +113,7 @@ impl QuantizedVectorsConfig {
     /// Size in bytes of a single quantized vector on disk, for this config.
     ///
     /// See [`QuantizedVectors::quantized_vector_size`].
-    pub(in crate::vector_storage::quantized) fn quantized_vector_size(
-        &self,
-        is_multi: bool,
-    ) -> usize {
+    pub(crate) fn quantized_vector_size(&self, is_multi: bool) -> usize {
         QuantizedVectors::quantized_vector_size(
             &self.quantization_config,
             &self.vector_parameters,

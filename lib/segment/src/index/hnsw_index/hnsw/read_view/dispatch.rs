@@ -134,7 +134,16 @@ where
                     );
                 }
 
-                if query_cardinality.max < self.config.full_scan_threshold {
+                let scan_threshold = self.scan_threshold(
+                    vectors.iter().copied(),
+                    &query_cardinality,
+                    self.payload_index
+                        .materialization_cost(&query_cardinality)?,
+                    top,
+                    params,
+                );
+
+                if query_cardinality.max < scan_threshold {
                     // if cardinality is small - use plain index
                     let _timer =
                         ScopeDurationMeasurer::new(&self.searches_telemetry.small_cardinality);
@@ -148,7 +157,7 @@ where
                     );
                 }
 
-                if query_cardinality.min > self.config.full_scan_threshold {
+                if query_cardinality.min > scan_threshold {
                     // if cardinality is high enough - use HNSW index
                     return self.search_vectors_with_graph_filtered(
                         vectors,
@@ -180,7 +189,7 @@ where
                         self.id_tracker
                             .sample_ids(Some(self.vector_storage.deleted_vector_bitslice())),
                         |idx| filter_context.check(idx),
-                        self.config.full_scan_threshold,
+                        scan_threshold,
                         available_vector_count, // Check cardinality among available vectors
                     )?
                 };
@@ -298,7 +307,7 @@ where
     }
 
     /// ACORN runs when it is enabled and the filter is selective enough.
-    fn filtered_graph_algorithm(
+    pub(super) fn filtered_graph_algorithm(
         &self,
         query_cardinality: &CardinalityEstimation,
         params: Option<&SearchParams>,
