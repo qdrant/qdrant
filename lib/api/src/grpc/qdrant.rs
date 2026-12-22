@@ -8712,10 +8712,12 @@ pub struct SearchPointGroups {
     pub sparse_indices: ::core::option::Option<SparseIndices>,
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartFrom {
     #[prost(oneof = "start_from::Value", tags = "1, 2, 3, 4")]
+    #[validate(nested)]
     pub value: ::core::option::Option<start_from::Value>,
 }
 /// Nested message and enum types in `StartFrom`.
@@ -8735,6 +8737,7 @@ pub mod start_from {
     }
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OrderBy {
@@ -8746,6 +8749,7 @@ pub struct OrderBy {
     pub direction: ::core::option::Option<i32>,
     /// Start from this value
     #[prost(message, optional, tag = "3")]
+    #[validate(nested)]
     pub start_from: ::core::option::Option<StartFrom>,
 }
 #[allow(clippy::all)]
@@ -8784,6 +8788,7 @@ pub struct ScrollPoints {
     pub shard_key_selector: ::core::option::Option<ShardKeySelector>,
     /// Order the records by a payload field
     #[prost(message, optional, tag = "10")]
+    #[validate(nested)]
     pub order_by: ::core::option::Option<OrderBy>,
     /// If set, overrides global timeout setting for this request. Unit is seconds.
     #[prost(uint64, optional, tag = "11")]
