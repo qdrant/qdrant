@@ -7333,7 +7333,6 @@ dependencies = [
  "geohash",
  "gpu",
  "half 2.7.1",
- "humantime",
  "indexmap 2.14.2",
  "indicatif",
  "integer-encoding",

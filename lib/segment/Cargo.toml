@@ -28,7 +28,6 @@ criterion = { workspace = true }
 dataset = { path = "../common/dataset" }
 env_logger = { workspace = true }
 fs-err = { workspace = true, features = ["debug"] }
-humantime = { workspace = true }
 indicatif = { workspace = true }
 ndarray = "0.17.2"
 ndarray-npy = { version = "0.11.0", default-features = false }
@@ -96,7 +95,6 @@ sha2 = { workspace = true }
 siphasher = "1.0.3"
 smallvec = { workspace = true }
 strum = { workspace = true }
-tokio = { workspace = true }
 byteorder = { workspace = true }
 crc32c = "0.6.8"
 stumpalo = { workspace = true }
