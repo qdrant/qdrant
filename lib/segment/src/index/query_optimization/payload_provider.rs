@@ -36,14 +36,15 @@ impl<P: PayloadStorageRead> PayloadProvider<P> {
         self.payload_storage.borrow().is_cold()
     }
 
-    pub fn with_payload<F, G>(&self, point_id: PointOffsetType, callback: F) -> G
+    /// Call `callback` with the payload of the point, which may hold only the top-level `field`.
+    pub fn with_payload_field<F, G>(&self, point_id: PointOffsetType, field: &str, callback: F) -> G
     where
         F: FnOnce(OwnedPayloadRef) -> G,
     {
         let guard = self.payload_storage.borrow();
         // ToDo(uio): expose error instead of panic
         // Same panic-on-error policy as the previous Mmap branch -- preserves
-        // behaviour. Currently it is possible for `payload_ref` to fail with
+        // behaviour. Currently it is possible for `payload_ref_field` to fail with
         // Err in the on-disk case, but this only happens if the disk or
         // storage is corrupted, in which case the service is no longer
         // usable. Tolerable to panic; downside is the API user is not
@@ -51,39 +52,14 @@ impl<P: PayloadStorageRead> PayloadProvider<P> {
         // would be to rewrite condition checking to support error reporting,
         // which would require pervasive changes.
         let payload = guard
-            .payload_ref(point_id)
-            .unwrap_or_else(|err| panic!("Payload storage is corrupted: {err}"));
-        callback(payload)
-    }
-
-    /// Like [`Self::with_payload`], but the payload may hold only the top-level `field`.
-    pub fn with_payload_field<F, G>(&self, point_id: PointOffsetType, field: &str, callback: F) -> G
-    where
-        F: FnOnce(OwnedPayloadRef) -> G,
-    {
-        let guard = self.payload_storage.borrow();
-        // Same panic-on-error policy as `with_payload`
-        let payload = guard
             .payload_ref_field(point_id, field)
             .unwrap_or_else(|err| panic!("Payload storage is corrupted: {err}"));
         callback(payload)
     }
 
-    /// Batched [`Self::with_payload`]: reads the payloads of all `points` in one
+    /// Batched [`Self::with_payload_field`]: reads the payloads of all `points` in one
     /// pipelined read, so on cold storage their reads overlap instead of each waiting
     /// for the previous one. `callback` gets them in any order.
-    pub fn read_payloads<U: UserData>(
-        &self,
-        points: impl Iterator<Item = (U, PointOffsetType)>,
-        mut callback: impl FnMut(U, OwnedPayloadRef) -> OperationResult<()>,
-    ) -> OperationResult<()> {
-        let guard = self.payload_storage.borrow();
-        guard.read_payloads::<Random, _>(points, |user_data, payload| {
-            callback(user_data, OwnedPayloadRef::from(payload))
-        })
-    }
-
-    /// Batched [`Self::with_payload_field`], see [`Self::read_payloads`].
     pub fn read_payload_fields<U: UserData>(
         &self,
         points: impl Iterator<Item = (U, PointOffsetType)>,
