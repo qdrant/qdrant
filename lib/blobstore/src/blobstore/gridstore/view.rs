@@ -112,10 +112,6 @@ impl<'a, V, S: UniversalRead, T: TrackerRead> GridstoreView<'a, V, S, T> {
 }
 
 impl<'a, V: Blob, S: UniversalRead, T: TrackerRead> GridstoreView<'a, V, S, T> {
-    pub(super) fn compress(&self, value: Vec<u8>) -> Vec<u8> {
-        self.config.compression.compress(value)
-    }
-
     pub(super) fn decompress<'val>(&self, value: Cow<'val, [u8]>) -> Result<Cow<'val, [u8]>> {
         self.config.compression.decompress(value)
     }

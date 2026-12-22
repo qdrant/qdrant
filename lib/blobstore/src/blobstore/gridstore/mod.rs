@@ -355,7 +355,7 @@ where
         // that should happen is that we mark more cells as used than they actually are,
         // so will never reuse such space, but data will not be corrupted.
 
-        let comp_value = self.with_view(|view| view.compress(value_bytes));
+        let comp_value = self.config.compression.compress(value_bytes);
         let value_size = comp_value.len();
 
         hw_metric.bump(value_size);
