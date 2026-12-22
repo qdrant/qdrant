@@ -82,6 +82,8 @@ pub fn rrf_scoring(
                 }
                 Entry::Vacant(entry) => {
                     point.score = rrf_score;
+                    // Rank by the fused score from now on, `order_value` would take precedence over it
+                    point.order_value = None;
                     // init score
                     entry.insert(point);
                 }
@@ -101,6 +103,7 @@ pub fn rrf_scoring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_types::order_by::OrderValue;
     use crate::types::ScoredPoint;
 
     fn make_scored_point(id: u64, score: f32) -> ScoredPoint {
@@ -171,6 +174,24 @@ mod tests {
 
         assert_eq!(scored_points[3].id, 5.into());
         assert_eq!(scored_points[3].score, 0.5);
+    }
+
+    #[test]
+    fn test_rrf_scoring_drops_order_value() {
+        let nearest = vec![make_scored_point(1, 0.9), make_scored_point(2, 0.8)];
+        let order_by = vec![ScoredPoint {
+            order_value: Some(OrderValue::Int(100)),
+            ..make_scored_point(3, 1.0)
+        }];
+
+        let weights = [3.0, 1.0];
+        let scored_points =
+            rrf_scoring(vec![nearest, order_by], DEFAULT_RRF_K, Some(&weights)).unwrap();
+
+        // Comparing the fused points, as grouping does, must rank them by fused score
+        let best = scored_points.iter().max().unwrap();
+        assert_eq!(best.id, 1.into());
+        assert!(scored_points.iter().all(|p| p.order_value.is_none()));
     }
 
     #[test]
