@@ -6,7 +6,7 @@ use api::rest::{
 };
 use storage::content_manager::errors::{StorageError, StorageResult};
 
-use super::service::{InferenceData, InferenceInput, InferenceRequest};
+use super::service::InferenceData;
 
 pub struct BatchAccum {
     pub(crate) objects: HashSet<InferenceData>,
@@ -29,21 +29,6 @@ impl BatchAccum {
 
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
-    }
-}
-
-impl From<&BatchAccum> for InferenceRequest {
-    fn from(batch: &BatchAccum) -> Self {
-        Self {
-            inputs: batch
-                .objects
-                .iter()
-                .cloned()
-                .map(InferenceInput::from)
-                .collect(),
-            inference: None,
-            token: None,
-        }
     }
 }
 
