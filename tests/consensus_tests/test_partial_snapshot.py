@@ -451,6 +451,34 @@ def try_recover_partial_snapshot_from(peer_url: str, recover_peer_url: str, shar
 
     return resp
 
+def test_partial_snapshot_metrics(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    flag = { "QDRANT__FEATURE_FLAGS__CROSS_REGION_READ_WRITE_SEGREGATION": "true" }
+    # The development config enables all feature flags, this one included
+    no_flags = { "QDRANT__FEATURE_FLAGS__ALL": "false" }
+    write_peer, read_peer = bootstrap_peers(tmp_path, bootstrap_points = 100, recover_read = True, wait_for_green = True, write_env = no_flags, read_env = flag)
+    wait_collection_green(read_peer, COLLECTION)
+
+    upsert(write_peer, 100, offset = 100)
+    wait_collection_green(write_peer, COLLECTION)
+    assert recover_partial_snapshot_from(read_peer, write_peer)
+
+    telemetry = partial_snapshot_telemetry(read_peer)
+    labels = f'{{id="{COLLECTION}",shard="0"}}'
+    metrics = get_metrics_lines(read_peer)
+    assert f"collection_partial_snapshot_recoveries_total{labels} 1" in metrics
+    assert f"collection_partial_snapshot_recovered_bytes_total{labels} {telemetry['recoveries_received_bytes']}" in metrics
+    assert f"collection_partial_snapshot_last_recovery_timestamp_seconds{labels} {telemetry['recovery_timestamp']}" in metrics
+
+    # Without the flag, the write peer reports none of them
+    assert not any("collection_partial_snapshot_" in line for line in get_metrics_lines(write_peer))
+
+def get_metrics_lines(peer_url: str) -> list[str]:
+    resp = requests.get(f"{peer_url}/metrics")
+    assert_http_ok(resp)
+    return resp.text.splitlines()
+
 def partial_snapshot_telemetry(peer_url: str, shard = 0) -> dict:
     shards = get_telemetry_collections(peer_url)[0]['shards']
     return next(s for s in shards if s['id'] == shard)['partial_snapshot']

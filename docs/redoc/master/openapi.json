@@ -12375,6 +12375,11 @@
             "default": true,
             "type": "boolean"
           },
+          "cross_region_read_write_segregation": {
+            "description": "The node is part of a cross-region deployment with read-write segregation: a write cluster takes updates, and read clusters are kept in sync with partial snapshots. Enables metrics about partial snapshot recoveries in `/metrics`. Partial snapshot endpoints and their telemetry work regardless.",
+            "default": false,
+            "type": "boolean"
+          },
           "serverless_compatible": {
             "description": "Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`], [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`], [`Self::compact_logstore_tracker`] and [`Self::versioned_deletes`].\n\nNote that this will only be applied when passed into [`init_feature_flags`].",
             "default": false,
