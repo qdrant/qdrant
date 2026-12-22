@@ -406,7 +406,7 @@ impl ShardOperation for LocalShard {
             let timeout = self.timeout_or_default_search_timeout(timeout);
             match tokio::time::timeout(
                 timeout,
-                self.read_filtered(
+                self.count_filtered(
                     request.filter.as_ref(),
                     search_runtime_handle,
                     Some(timeout),
@@ -415,7 +415,7 @@ impl ShardOperation for LocalShard {
             )
             .await
             {
-                Ok(Ok(all_points)) => Ok(all_points.len()),
+                Ok(Ok(count)) => Ok(count),
                 Ok(Err(err)) => Err(err),
                 Err(_elapsed) => Err(CollectionError::timeout(timeout, "count")),
             }

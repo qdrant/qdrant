@@ -180,6 +180,9 @@ pub trait ReadSegmentEntry {
 
     /// Paginate over points which satisfies filtering condition starting with `offset` id including.
     ///
+    /// The returned ids must be sorted in ascending order and must not repeat: callers merge the
+    /// lists of several segments relying on it, e.g. to count points exactly.
+    ///
     /// Cancelled by `is_stopped` flag.
     fn read_filtered(
         &self,
