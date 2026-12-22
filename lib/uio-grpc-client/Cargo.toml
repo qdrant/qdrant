@@ -16,9 +16,11 @@ bytes = { workspace = true }
 futures = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
-tokio = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [build-dependencies]
 fs-err = { workspace = true }
