@@ -708,18 +708,22 @@ impl Collection {
     /// Find best result across last results of all shards.
     /// Presence of the worst result in final result means that there could be other results
     /// of that shard that could be included in the final result.
-    /// Used to check undersampling.
+    /// Used to check undersampling. `None` for a single shard, as there is nothing to merge.
     fn get_best_last_shard_result(
         shard_results: &[Vec<ScoredPoint>],
         order: Order,
     ) -> Option<ScoredPoint> {
+        if shard_results.len() <= 1 {
+            return None;
+        }
         shard_results
             .iter()
-            .filter_map(|shard_result| shard_result.last().cloned())
+            .filter_map(|shard_result| shard_result.last())
             .max_by(|a, b| match order {
                 Order::LargeBetter => ScoredPointTies(a).cmp(&ScoredPointTies(b)),
                 Order::SmallBetter => ScoredPointTies(a).cmp(&ScoredPointTies(b)).reverse(),
             })
+            .cloned()
     }
 
     /// Check that worst result of the shard in not present in the final result.
@@ -781,7 +785,6 @@ impl Collection {
             // `shards_results` shape: [num_shards, num_scored_points]
             let order =
                 shard_query::query_result_order(query_info.scoring_query, &collection_params)?;
-            let number_of_shards = shards_results.len();
 
             // Equivalent to:
             //
@@ -820,7 +823,6 @@ impl Collection {
                 let is_enough = merged.len() == query_info.take;
 
                 if let Some(best_last_result) = best_last_result
-                    && number_of_shards > 1
                     && is_enough
                 {
                     let worst_merged_point = merged.last();
