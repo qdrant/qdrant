@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::collections::Bound::Included;
+use std::collections::Bound::{Excluded, Included, Unbounded};
 
 use common::types::PointOffsetType;
 use rand::prelude::SliceRandom;
@@ -198,4 +198,20 @@ fn test_build_i64_histogram() {
     let (histogram, points_index) = build_histogram(max_bucket_size, precision, points);
     request_histogram_i64(&histogram, &points_index);
     // test_range_by_cardinality(&histogram);
+}
+
+/// An excluded bound on a duplicated value must not count its duplicates in the minimum.
+#[test]
+fn test_min_estimate_excluded_duplicates() {
+    let points: Vec<_> = (0..10_000u32)
+        .map(|i| Point::new(i64::from(i % 5), i))
+        .collect();
+    let (histogram, _) = build_histogram(1000, 0.01, points);
+
+    for value in 0..5 {
+        let (min, _, _) = histogram.estimate(Excluded(value), Unbounded);
+        assert!(min <= (4 - value) as usize * 2000, "gt {value}: min {min}");
+        let (min, _, _) = histogram.estimate(Unbounded, Excluded(value));
+        assert!(min <= value as usize * 2000, "lt {value}: min {min}");
+    }
 }
