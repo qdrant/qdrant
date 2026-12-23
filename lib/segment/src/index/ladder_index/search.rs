@@ -330,14 +330,25 @@ impl<S: UniversalRead> LadderData<S> {
 
         let dots = self.coder.dots(query, self.coder.coded());
         let mut codes = self.coder.query(query, &dots);
-        let mut scored: Vec<(f32, PointOffsetType, u32)> = arena
+        // First stage for every point, second for the best of the first
+        let mut first: Vec<(f32, PointOffsetType, u32)> = arena
             .chunks_exact(stride)
             .zip(points)
             .enumerate()
-            .map(|(index, (stages, &id))| {
+            .map(|(index, (stages, &id))| (codes.est1(&stages[..stage0_bytes]), id, index as u32))
+            .collect();
+        let second_count = knobs.stage2_factor.saturating_mul(top).max(top);
+        if second_count < first.len() {
+            first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
+            first.truncate(second_count);
+        }
+        let mut scored: Vec<(f32, PointOffsetType, u32)> = first
+            .into_iter()
+            .map(|(_, id, index)| {
+                let stages = &arena[index as usize * stride..][..stride];
                 let (stage0, stage1) = stages.split_at(stage0_bytes);
                 let estimate = self.coder.estimate(&mut codes, &[stage0, stage1]);
-                (estimate, id, index as u32)
+                (estimate, id, index)
             })
             .collect();
         let final_count = knobs.rescore_factor.saturating_mul(top).max(top);
