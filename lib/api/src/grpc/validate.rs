@@ -743,19 +743,24 @@ impl Validate for grpc::points_update_operation::Operation {
     }
 }
 
+/// Reject NaN. The `range` validator lets it through, because every comparison with NaN is false.
+pub fn validate_not_nan(value: &f64) -> Result<(), ValidationError> {
+    if value.is_nan() {
+        return Err(ValidationError::new("nan").with_message(Cow::Borrowed("must not be NaN")));
+    }
+    Ok(())
+}
+
+/// Reject NaN bounds, they would panic in the numeric index. Infinity is a valid open bound.
 impl Validate for grpc::Range {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::Range { lt, gt, gte, lte } = self;
         let mut errors = ValidationErrors::new();
-        for (field, value) in [("lt", *lt), ("gt", *gt), ("gte", *gte), ("lte", *lte)] {
-            if let Some(bound) = value
-                && !bound.is_finite()
+        for (field, bound) in [("lt", lt), ("gt", gt), ("gte", gte), ("lte", lte)] {
+            if let Some(bound) = bound
+                && let Err(err) = validate_not_nan(bound)
             {
-                errors.add(
-                    field,
-                    ValidationError::new("range_bound_not_finite")
-                        .with_message(Cow::Borrowed("Range bound must be a finite number")),
-                );
+                errors.add(field, err);
             }
         }
         if errors.is_empty() {
@@ -787,10 +792,10 @@ mod tests {
         DeletePointVectors, DeletePoints, DenseVector, DenseVectorCreationConfig, Expression,
         FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox,
         GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
-        NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, PointsUpdateOperation, Query,
-        QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints, SearchParams, SearchPoints,
-        ShardKey, SparseVector, SumExpression, TextIndexParams, UpdateBatchPoints,
-        UpdateCollection, Vector, VectorInput, VectorsSelector, condition,
+        NaiveFeedbackStrategy, OptimizersConfigDiff, PayloadIndexParams, PointsSelector,
+        PointsUpdateOperation, Query, QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints,
+        SearchParams, SearchPoints, ShardKey, SparseVector, SumExpression, TextIndexParams,
+        UpdateBatchPoints, UpdateCollection, Vector, VectorInput, VectorsSelector, condition,
         create_vector_name_request, expression, feedback_strategy, payload_index_params,
         points_selector, query, shard_key, vector, vector_input,
     };
@@ -1517,62 +1522,72 @@ mod tests {
     }
 
     #[test]
-    fn test_field_condition_rejects_non_finite_range_bounds() {
-        let valid = FieldCondition {
-            key: "score".into(),
-            range: Some(Range {
-                lt: Some(1e20),
-                gt: Some(-1e20),
-                gte: Some(-0.0),
-                lte: Some(1.5),
-            }),
+    fn test_range_rejects_nan_bounds() {
+        let validate = |range| {
+            FieldCondition {
+                key: "price".into(),
+                range: Some(range),
+                ..Default::default()
+            }
+            .validate()
+        };
+        let ranges = |bound| {
+            [
+                Range {
+                    lt: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    gt: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    gte: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    lte: Some(bound),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        for range in ranges(f64::NAN) {
+            assert!(validate(range).is_err(), "{range:?}");
+        }
+        for bound in [1.5, -0.0, 1e20, -1e20, f64::INFINITY, f64::NEG_INFINITY] {
+            for range in ranges(bound) {
+                assert!(validate(range).is_ok(), "{range:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_optimizers_config_rejects_nan_deleted_threshold() {
+        let config = |deleted_threshold| {
+            Some(OptimizersConfigDiff {
+                deleted_threshold: Some(deleted_threshold),
+                ..Default::default()
+            })
+        };
+        let create = |deleted_threshold| CreateCollection {
+            collection_name: "test".into(),
+            optimizers_config: config(deleted_threshold),
             ..Default::default()
         };
-        assert!(valid.validate().is_ok());
+        let update = |deleted_threshold| UpdateCollection {
+            collection_name: "test".into(),
+            optimizers_config: config(deleted_threshold),
+            ..Default::default()
+        };
 
-        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let cases = [
-                (
-                    "lt",
-                    Range {
-                        lt: Some(non_finite),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "gt",
-                    Range {
-                        gt: Some(non_finite),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "gte",
-                    Range {
-                        gte: Some(non_finite),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "lte",
-                    Range {
-                        lte: Some(non_finite),
-                        ..Default::default()
-                    },
-                ),
-            ];
-            for (bound_name, range) in cases {
-                let cond = FieldCondition {
-                    key: "score".into(),
-                    range: Some(range),
-                    ..Default::default()
-                };
-                let err = cond.validate().unwrap_err().to_string();
-                assert!(
-                    err.contains("finite"),
-                    "expected finite bound error for {bound_name}={non_finite}: {err}"
-                );
-            }
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert!(create(bad).validate().is_err(), "create {bad}");
+            assert!(update(bad).validate().is_err(), "update {bad}");
+        }
+        for good in [0.0, 0.2, 1.0] {
+            assert!(create(good).validate().is_ok(), "create {good}");
+            assert!(update(good).validate().is_ok(), "update {good}");
         }
     }
 }
