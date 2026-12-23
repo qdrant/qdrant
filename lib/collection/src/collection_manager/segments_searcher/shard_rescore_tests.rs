@@ -40,6 +40,7 @@ use super::segment_search::{SegmentResultKind, search_in_segment};
 use super::shard_rescore::{RescoreJob, rescore_in_segment};
 use crate::collection_manager::fixtures::TEST_TIMEOUT;
 use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
+use crate::collection_manager::segment_read_order::LockPending;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::config::RescoringStrategy;
 use crate::operations::types::CoreSearchRequest;
@@ -329,6 +330,7 @@ fn by_shard_segment_holding_all_points_rescores_by_itself() {
             &ShardQuantization::default(),
             &query_context.get_segment_query_context(),
             TEST_TIMEOUT,
+            LockPending::default(),
         )
         .unwrap();
         results.remove(0)
@@ -569,6 +571,7 @@ fn by_shard_rescores_in_segments_swapped_out_between_stages() {
                 &quantization,
                 &segment_query_context,
                 TEST_TIMEOUT,
+                LockPending::default(),
             )
             .unwrap();
             let result = results.remove(0);

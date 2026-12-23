@@ -26,6 +26,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ahash::AHashSet;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
@@ -36,11 +37,12 @@ use rand_distr::Zipf;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::data_types::vectors::VectorStructInternal;
 use segment::json_path::JsonPath;
-use segment::types::{Condition, FieldCondition, Filter, PayloadSchemaType, Range};
+use segment::types::{Condition, FieldCondition, Filter, HasIdCondition, PayloadSchemaType, Range};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
 
+use crate::collection_manager::fixtures::read_while_point_moves;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::point_ops::{
@@ -368,4 +370,25 @@ async fn approx_facet_matches_exact_across_strategies() {
     }
 
     fixture.shard.stop_gracefully().await;
+}
+
+/// A point that an upsert moves between segments exists all along: both facet paths count it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_facet_counts_point_moved_meanwhile() {
+    let fixture = Arc::new(build_facet_fixture().await);
+    // Neither deleted nor overwritten by the fixture: still in the immutable segment
+    let mut counted = Vec::new();
+    for (i, exact) in [(2, false), (7, true)] {
+        let point = make_point(i, COLOURS[i % COLOURS.len()], 1);
+        let filter = Filter::new_must(Condition::HasId(HasIdCondition::from(AHashSet::from([
+            point.id,
+        ]))));
+        let holder = fixture.shard.segments();
+        let reader = fixture.clone();
+        let facet = async move { reader.facet(COLOUR_KEY, Some(filter), exact).await };
+        let response = read_while_point_moves(&holder, point, false, facet).await;
+        let counts: Vec<_> = response.hits.iter().map(|hit| hit.count).collect();
+        counted.push((exact, counts));
+    }
+    assert_eq!(counted, [(false, vec![1]), (true, vec![1])]);
 }

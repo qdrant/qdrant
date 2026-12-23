@@ -20,6 +20,7 @@ use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment}
 use super::shard_rescore::{RescoreJob, rescore_in_segment};
 use super::{BatchOffset, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
+use crate::collection_manager::segment_read_order::{LockPending, SegmentReads};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
@@ -233,15 +234,15 @@ impl SearchContext<'_> {
         self.timeout.saturating_sub(self.start.elapsed())
     }
 
-    /// Searches `searches` of the batch in segment `segment_id`, on the search runtime.
+    /// Searches `searches` of the batch in `segment`, on the search runtime.
     fn spawn_search(
         &self,
-        segment_id: SegmentOffset,
+        segment: LockedSegment,
         searches: Arc<CoreSearchRequestBatch>,
         sampling: Sampling,
         rescoring: RescoringStrategy,
+        lock_pending: LockPending,
     ) -> AbortOnDropHandle<SegmentSearchExecutedResult> {
-        let segment = self.segments[segment_id].clone();
         let query_context = self.query_context.clone();
         let shard_quantization = self.shard_quantization.clone();
         let timeout = self.remaining_timeout();
@@ -257,6 +258,7 @@ impl SearchContext<'_> {
                     &shard_quantization,
                     &segment_query_context,
                     timeout,
+                    lock_pending,
                 )
             })
         });
@@ -291,10 +293,11 @@ impl SearchContext<'_> {
                         .collect(),
                 });
                 self.spawn_search(
-                    *segment_id,
+                    self.segments[*segment_id].clone(),
                     partial_batch_request,
                     Sampling::Disabled,
                     rescoring,
+                    LockPending::default(),
                 )
             })
             .collect();
@@ -383,7 +386,7 @@ impl SegmentsSearcher {
         let start = Instant::now();
         let query_context_arc = Arc::new(query_context);
 
-        let (locked_segments, shard_quantization): (Vec<LockedSegment>, _) = {
+        let (locked_segments, segment_reads, shard_quantization): (Vec<LockedSegment>, _, _) = {
             // Unfortunately, we have to do `segments.read()` twice, once in blocking task
             // and once here, due to `Send` bounds :/
             let Some(segments_lock) = segments.try_read_for(timeout) else {
@@ -396,7 +399,11 @@ impl SegmentsSearcher {
                 .collect();
             // Quantization configs of these same segments, kept by the holder: candidates of
             // segments with different configs can't be compared (see `search_plan`)
-            (locked_segments, segments_lock.quantization())
+            (
+                locked_segments,
+                SegmentReads::new(&segments_lock),
+                segments_lock.quantization(),
+            )
         };
 
         let context = SearchContext {
@@ -425,12 +432,18 @@ impl SegmentsSearcher {
             Sampling::Disabled
         };
 
-        let searches = (0..locked_segments.len())
-            .map(|segment_id| {
+        let searches = segment_reads
+            .spawn(|segment, lock_pending| {
                 let searches = batch_request.clone();
-                context.spawn_search(segment_id, searches, sampling, rescoring_strategy)
+                context.spawn_search(
+                    segment,
+                    searches,
+                    sampling,
+                    rescoring_strategy,
+                    lock_pending,
+                )
             })
-            .collect();
+            .await;
 
         // perform search on all segments concurrently
         // the resulting Vec is in the same order as the segment searches were provided.

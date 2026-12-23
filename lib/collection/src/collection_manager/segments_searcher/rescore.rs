@@ -13,6 +13,7 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::SegmentsSearcher;
+use crate::collection_manager::segment_read_order::SegmentReads;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::operations::types::{CollectionError, CollectionResult};
 
@@ -29,31 +30,34 @@ impl SegmentsSearcher {
         let limit = arc_ctx.limit;
 
         let mut futures = {
-            let segments: Vec<_> = {
+            let segment_reads = {
                 let Some(segments_guard) = segments.try_read_for(timeout) else {
                     return Err(CollectionError::timeout(timeout, "rescore_with_formula"));
                 };
                 // Collect the segments first so we don't lock the segment holder during the operations.
-                segments_guard
-                    .non_appendable_then_appendable_segments()
-                    .collect()
+                SegmentReads::new(&segments_guard)
             };
 
-            segments
-                .into_iter()
-                .map(|segment| {
+            segment_reads
+                .spawn(|segment, lock_pending| {
                     let handle = runtime_handle.spawn_blocking({
                         let arc_ctx = arc_ctx.clone();
                         let handoff = ambient::current();
                         let cpu_utilization = hw::cpu_utilization();
                         move || {
                             let _scope = handoff.enter_guard();
-                            cpu_utilization
-                                .measure(|| segment.get().read().rescore_with_formula(arc_ctx))
+                            cpu_utilization.measure(|| {
+                                let segment = segment.get();
+                                let read_segment = segment.read();
+                                drop(lock_pending);
+                                read_segment.rescore_with_formula(arc_ctx)
+                            })
                         }
                     });
                     AbortOnDropHandle::new(handle)
                 })
+                .await
+                .into_iter()
                 .collect::<FuturesUnordered<_>>()
         };
 

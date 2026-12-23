@@ -16,6 +16,7 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::SegmentsSearcher;
+use crate::collection_manager::segment_read_order::SegmentReads;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::operations::types::{CollectionError, CollectionResult};
 
@@ -65,15 +66,13 @@ impl SegmentsSearcher {
             return Ok(Vec::new());
         };
 
-        let segments: Vec<_> = {
+        let segment_reads = {
             let timeout = timeout.saturating_sub(start.elapsed());
             let Some(segments_guard) = segments.try_read_for(timeout) else {
                 return Err(CollectionError::timeout(timeout, "score_bm25"));
             };
             // Collect the segments first so we don't lock the segment holder during the operations.
-            segments_guard
-                .non_appendable_then_appendable_segments()
-                .collect()
+            SegmentReads::new(&segments_guard)
         };
 
         let query = Arc::new(SegmentBm25Query {
@@ -84,9 +83,8 @@ impl SegmentsSearcher {
             with_payload,
             with_vector,
         });
-        let mut futures = segments
-            .into_iter()
-            .map(|segment| {
+        let mut futures = segment_reads
+            .spawn(|segment, lock_pending| {
                 let query = query.clone();
                 let timeout = timeout.saturating_sub(start.elapsed());
                 let cpu_utilization = hw::cpu_utilization();
@@ -104,6 +102,7 @@ impl SegmentsSearcher {
                         let Some(read_segment) = segment.try_read_for(timeout) else {
                             return Err(CollectionError::timeout(timeout, "score_bm25"));
                         };
+                        drop(lock_pending);
                         let segment_query_context = query_context.get_segment_query_context();
                         Ok(read_segment.score_bm25(
                             field,
@@ -119,6 +118,8 @@ impl SegmentsSearcher {
                 });
                 AbortOnDropHandle::new(handle)
             })
+            .await
+            .into_iter()
             .collect::<FuturesUnordered<_>>();
 
         let mut segments_results = Vec::with_capacity(futures.len());

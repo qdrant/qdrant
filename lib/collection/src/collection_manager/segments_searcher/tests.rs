@@ -13,7 +13,7 @@ use common::ambient::{AmbientContext, AmbientFutureExt, Handoff};
 use common::types::{DeferredBehavior, ScoreType};
 use segment::common::operation_error::OperationError;
 use segment::data_types::index::TextIndexParams;
-use segment::data_types::query_context::QueryContext;
+use segment::data_types::query_context::{FormulaContext, QueryContext};
 use segment::data_types::vectors::{
     DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal, only_default_vector,
 };
@@ -21,6 +21,9 @@ use segment::entry::{NonAppendableSegmentEntry as _, ReadSegmentEntry as _, Segm
 use segment::fixtures::index_fixtures::random_vector;
 use segment::index::VectorIndexEnum;
 use segment::index::field_index::full_text_index::Bm25Params;
+use segment::index::query_optimization::rescore_formula::parsed_formula::{
+    ParsedExpression, ParsedFormula,
+};
 use segment::json_path::JsonPath;
 use segment::payload_json;
 use segment::segment_constructor::simple_segment_constructor::{
@@ -41,10 +44,13 @@ use tempfile::Builder;
 
 use super::SegmentsSearcher;
 use crate::collection_manager::fixtures::{
-    TEST_TIMEOUT, build_test_holder, random_multi_vec_segment, random_segment,
+    TEST_TIMEOUT, build_segment_1, build_test_holder, empty_segment, random_multi_vec_segment,
+    random_segment, read_while_point_moves,
 };
-use crate::collection_manager::holders::segment_holder::SegmentHolder;
+use crate::collection_manager::holders::proxy_segment::ProxySegment;
+use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::operations::point_ops::{PointStructPersisted, VectorStructPersisted};
 use crate::operations::types::CoreSearchRequest;
 
 #[test]
@@ -134,6 +140,153 @@ async fn test_segments_search() {
 
     assert!(result[0].id == 3.into() || result[0].id == 11.into());
     assert!(result[1].id == 3.into() || result[1].id == 11.into());
+}
+
+/// A holder with `source` behind a proxy, as during an optimization, so that updates move its
+/// points to `destination`.
+fn proxied_holder(
+    source: segment::segment::Segment,
+    destination: segment::segment::Segment,
+) -> LockedSegmentHolder {
+    let mut holder = SegmentHolder::default();
+    holder.add_new(ProxySegment::new(LockedSegment::from(source)));
+    holder.add_new(destination);
+    LockedSegmentHolder::new(holder)
+}
+
+/// A point that an upsert moves between segments exists all along: a search finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_search_finds_point_moved_meanwhile() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let holder = proxied_holder(build_segment_1(dir.path()), empty_segment(dir.path()));
+    let vector = vec![1.0, 0.0, 1.0, 1.0];
+    let point = PointStructPersisted {
+        id: 1.into(),
+        vector: VectorStructPersisted::from(vector.clone()),
+        payload: None,
+    };
+    let request = CoreSearchRequest {
+        query: vector.into(),
+        with_payload: None,
+        with_vector: None,
+        filter: None,
+        params: None,
+        limit: 10,
+        score_threshold: None,
+        offset: 0,
+    };
+    let searched = holder.clone();
+    let search = async move {
+        SegmentsSearcher::search(
+            searched,
+            Arc::new(CoreSearchRequestBatch {
+                searches: vec![request],
+            }),
+            &AdaptiveSearchHandle::current_for_tests(),
+            false,
+            crate::config::RescoringStrategy::new_collection_default(),
+            QueryContext::new(
+                DEFAULT_INDEXING_THRESHOLD_KB,
+                Handoff::Measured(AmbientContext::new()),
+            ),
+            TEST_TIMEOUT,
+        )
+        .await
+    };
+    let found = read_while_point_moves(&holder, point, false, search).await;
+    let ids: Vec<_> = found.unwrap()[0].iter().map(|point| point.id).collect();
+    assert!(ids.contains(&1.into()), "the search missed it: {ids:?}");
+    assert_eq!(ids.len(), 5, "each point once: {ids:?}");
+}
+
+/// Same as [`test_search_finds_point_moved_meanwhile`], for BM25 ranking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_score_bm25_finds_point_moved_meanwhile() {
+    let _scoring = TextIndexParams::override_scoring(true);
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let docs = |ids: std::ops::Range<u64>| ids.map(|i| (i, i + 1, text_of(i)));
+    let holder = proxied_holder(
+        text_segment(&dir.path().join("a"), docs(0..10)),
+        text_segment(&dir.path().join("b"), docs(10..20)),
+    );
+    let point = PointStructPersisted {
+        id: 5.into(),
+        vector: VectorStructPersisted::from(vec![1.0, 0.0, 0.0, 0.0]),
+        payload: Some(payload_json! { "text": text_of(5) }),
+    };
+    let searched = holder.clone();
+    let search = async move {
+        SegmentsSearcher::score_bm25(
+            searched,
+            JsonPath::new("text"),
+            vec!["alpha".to_owned()],
+            Bm25Params::default(),
+            None,
+            None,
+            20,
+            WithPayload::from(false),
+            WithVector::Bool(false),
+            &AdaptiveSearchHandle::current_for_tests(),
+            &StoppingGuard::new(),
+            TEST_TIMEOUT,
+        )
+        .measured(AmbientContext::new())
+        .await
+    };
+    let found = read_while_point_moves(&holder, point, true, search).await;
+    let ids: Vec<_> = found.unwrap().iter().map(|point| point.id).collect();
+    assert!(ids.contains(&5.into()), "the search missed it: {ids:?}");
+    assert_eq!(ids.len(), 20, "each point once: {ids:?}");
+}
+
+/// Same as [`test_search_finds_point_moved_meanwhile`], for formula rescoring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rescore_with_formula_finds_point_moved_meanwhile() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let holder = proxied_holder(build_segment_1(dir.path()), empty_segment(dir.path()));
+    let point = PointStructPersisted {
+        id: 1.into(),
+        vector: VectorStructPersisted::from(vec![1.0, 0.0, 1.0, 1.0]),
+        payload: None,
+    };
+    let prefetched = |id: u64| ScoredPoint {
+        id: id.into(),
+        version: 0,
+        score: id as ScoreType,
+        payload: None,
+        vector: None,
+        shard_key: None,
+        order_value: None,
+        location: None,
+        prefetch: None,
+    };
+    let context = FormulaContext {
+        formula: ParsedFormula {
+            payload_vars: Default::default(),
+            conditions: Vec::new(),
+            defaults: Default::default(),
+            formula: ParsedExpression::new_score_id(0),
+        },
+        prefetches_results: vec![(1..=5).map(prefetched).collect()],
+        limit: 10,
+        score_threshold: None,
+        is_stopped: Default::default(),
+    };
+    let searched = holder.clone();
+    let rescore = async move {
+        SegmentsSearcher::rescore_with_formula(
+            searched,
+            Arc::new(context),
+            &AdaptiveSearchHandle::current_for_tests(),
+            TEST_TIMEOUT,
+        )
+        .measured(AmbientContext::new())
+        .await
+    };
+    let found = read_while_point_moves(&holder, point, false, rescore).await;
+    let mut ids: Vec<_> = found.unwrap().iter().map(|point| point.id).collect();
+    ids.sort();
+    assert_eq!(ids, (1..=5).map(PointIdType::from).collect::<Vec<_>>());
 }
 
 /// Groups of one batch sharing a filter get it resolved to ids once per segment; the
