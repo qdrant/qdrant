@@ -1907,9 +1907,8 @@ async fn test_proxy_pending_changes_crash_recovery() {
         );
     }
 
-    // Loading while ignoring persisted proxy changes, as partial snapshot recovery does, must
-    // leave the segments and the logs untouched: the first delete is not replayed (and no longer
-    // in the WAL), only the second one comes back through the always replayed last WAL entry
+    // Loading with only the deletes in memory, as partial snapshot recovery does, must apply the
+    // first delete, which is no longer in the WAL, and leave the logs in place
     let shard = LocalShard::load(
         0,
         collection_name.clone(),
@@ -1919,7 +1918,7 @@ async fn test_proxy_pending_changes_crash_recovery() {
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         false,
-        PersistedProxyChanges::Ignore,
+        PersistedProxyChanges::DeletesInMemory,
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
@@ -1929,12 +1928,12 @@ async fn test_proxy_pending_changes_crash_recovery() {
     let points_count = shard.info().await.unwrap().points_count.unwrap_or(0);
     assert_eq!(
         points_count as u64,
-        total_points - 1,
-        "ignored persisted proxy changes must not be replayed",
+        total_points - 2,
+        "deletes in persisted proxy changes must be applied",
     );
     assert!(
         has_pending_changes_log(&segments_path),
-        "ignored pending changes logs must stay in place",
+        "pending changes logs must stay in place",
     );
     shard.stop_gracefully().await;
 
