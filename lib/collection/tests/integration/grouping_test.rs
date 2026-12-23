@@ -621,4 +621,103 @@ mod group_by_builder {
             assert_eq!(body, &format!("{} {BODY_TEXT}", lookup.id));
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_by_with_lookup_uuid_spellings() {
+        let doc_uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let spellings = [
+            doc_uuid.to_string(),
+            doc_uuid.to_string().to_uppercase(),
+            "550e8400-E29b-41D4-a716-446655440000".to_string(),
+            doc_uuid.simple().to_string(),
+            format!("urn:uuid:{doc_uuid}"),
+        ];
+
+        let ctx = AmbientContext::new();
+        let collection_dir = tempfile::Builder::new()
+            .prefix("chunks_uuid")
+            .tempdir()
+            .unwrap();
+        let collection = simple_collection_fixture(collection_dir.path(), 1).await;
+
+        let batch = BatchPersisted {
+            ids: (0..spellings.len() as u64).map(u64::into).collect_vec(),
+            vectors: BatchVectorStructPersisted::Single(vec![
+                vec![1.0, 0.0, 0.0, 0.0];
+                spellings.len()
+            ]),
+            payloads: spellings
+                .iter()
+                .map(|s| Some(payload_json! {"docId": s}))
+                .collect_vec()
+                .into(),
+        };
+        let insert_points = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPoints(PointInsertOperationsInternal::from(batch)),
+        );
+        collection
+            .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+            .measured(AmbientContext::clone(&ctx))
+            .await
+            .expect("chunk insert failed");
+
+        let lookup_dir = tempfile::Builder::new()
+            .prefix("lookup_uuid")
+            .tempdir()
+            .unwrap();
+        let lookup_collection = simple_collection_fixture(lookup_dir.path(), 1).await;
+        let lookup_batch = BatchPersisted {
+            ids: vec![segment::types::PointIdType::Uuid(doc_uuid)],
+            vectors: BatchVectorStructPersisted::Single(vec![vec![1.0, 0.0, 0.0, 0.0]]),
+            payloads: Some(vec![Some(payload_json! {"title": "Doc A"})]),
+        };
+        let insert_lookup = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPoints(PointInsertOperationsInternal::from(lookup_batch)),
+        );
+        lookup_collection
+            .update_from_client_simple(insert_lookup, true, None, WriteOrdering::default())
+            .measured(AmbientContext::clone(&ctx))
+            .await
+            .expect("lookup insert failed");
+        let lookup_collection = Arc::new(lookup_collection);
+
+        let source_request = SourceRequest::Search(SearchRequestInternal {
+            vector: vec![1.0, 0.0, 0.0, 0.0].into(),
+            filter: None,
+            params: None,
+            limit: 10,
+            offset: None,
+            with_payload: None,
+            with_vector: None,
+            score_threshold: None,
+        });
+        let mut request =
+            GroupRequest::with_limit_from_request(source_request, JsonPath::new("docId"), 1);
+        request.with_lookup = Some(WithLookup {
+            collection_name: "lookup".to_string(),
+            with_payload: Some(true.into()),
+            with_vectors: Some(false.into()),
+        });
+
+        let result = GroupBy::new(request, &collection, |_| async {
+            Some(lookup_collection.clone())
+        })
+        .execute()
+        .measured(AmbientContext::new())
+        .await
+        .expect("group_by with_lookup failed");
+
+        assert_eq!(result.len(), spellings.len());
+        for group in result {
+            let lookup = group
+                .lookup
+                .expect("expected lookup for UUID spelling group");
+            assert_eq!(lookup.id, segment::types::PointIdType::Uuid(doc_uuid));
+            let payload = lookup.payload.expect("expected payload");
+            assert_eq!(
+                payload.0.get("title").and_then(|v| v.as_str()),
+                Some("Doc A")
+            );
+        }
+    }
 }

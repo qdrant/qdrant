@@ -148,16 +148,68 @@ async fn happy_lookup_ids() {
         .map(VectorStructInternal::from);
 
     for (id_value, vector) in values.into_iter().zip(expected_vectors) {
+        let point_id = PointIdType::try_from(id_value.clone()).unwrap();
         let record = result
-            .get(&id_value)
+            .get(&point_id)
             .unwrap_or_else(|| panic!("Expected to find record for id {id_value}"));
 
-        assert_eq!(record.id, PointIdType::try_from(id_value.clone()).unwrap());
+        assert_eq!(record.id, point_id);
         assert_eq!(
             record.payload,
             Some(payload_json! { "foo": format!("bar {}", id_value) })
         );
         assert_eq!(record.vector, Some(vector));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_ids_keys_by_parsed_uuid_regardless_of_spelling() {
+    let Resources {
+        mut request,
+        collection,
+        read_consistency,
+        shard_selection,
+    } = setup().await;
+
+    let collection_by_name = |_: String| async { Some(collection.clone()) };
+    let shard_selection = match shard_selection {
+        Some(shard_id) => ShardSelectorInternal::ShardId(shard_id),
+        None => ShardSelectorInternal::All,
+    };
+
+    let uuid = first_uuid();
+    let expected_point_id = PointIdType::try_from(PseudoId::from(uuid.clone())).unwrap();
+    let uppercase = uuid.to_uppercase();
+    let hyphenless = uuid.replace('-', "");
+    let urn = format!("urn:uuid:{uuid}");
+
+    request.with_payload = Some(true.into());
+    request.with_vectors = Some(false.into());
+
+    let result = lookup_ids(
+        request,
+        vec![
+            PseudoId::from(uppercase.clone()),
+            PseudoId::from(hyphenless.clone()),
+            PseudoId::from(urn.clone()),
+        ],
+        collection_by_name,
+        read_consistency,
+        None,
+        &shard_selection,
+        None,
+    )
+    .measured(AmbientContext::new())
+    .await
+    .unwrap();
+
+    assert_eq!(result.len(), 1);
+    for spelling in [uuid, uppercase, hyphenless, urn] {
+        let parsed = PointIdType::try_from(PseudoId::from(spelling.clone())).unwrap();
+        let record = result
+            .get(&parsed)
+            .unwrap_or_else(|| panic!("Expected to find record for spelling {spelling}"));
+        assert_eq!(record.id, expected_point_id);
     }
 }
 

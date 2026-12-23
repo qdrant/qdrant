@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use futures::Future;
 use itertools::Itertools;
+use segment::types::PointIdType;
 
 use super::group_by::{GroupRequest, group_by};
 use crate::collection::Collection;
@@ -113,7 +114,7 @@ where
             let timeout = self
                 .timeout
                 .map(|timeout| timeout.saturating_sub(start.elapsed()));
-            let mut lookups = {
+            let lookups = {
                 let pseudo_ids = groups
                     .iter()
                     .map(|group| group.id.clone())
@@ -132,10 +133,14 @@ where
                 .await?
             };
 
-            // Put the lookups in their respective groups
+            // Attach lookups by parsed PointIdType so alternate UUID spellings
+            // (uppercase, hyphenless, urn:uuid:) match, and clone so distinct
+            // casings of the same UUID in one grouped query all receive the lookup.
             groups.iter_mut().for_each(|group| {
-                group.lookup = lookups
-                    .remove(&PseudoId::from(group.id.clone()))
+                group.lookup = PointIdType::try_from(PseudoId::from(group.id.clone()))
+                    .ok()
+                    .and_then(|point_id| lookups.get(&point_id))
+                    .cloned()
                     .map(api::rest::Record::from);
             });
         }
