@@ -642,7 +642,7 @@ def test_score_threshold(body, collection_name):
 
     assert len(points) < 8
     for point in points:
-        assert point["score"] >= score_threshold
+        assert point["score"] > score_threshold
 
 def test_query_missing_lookup_from_collection(collection_name):
     missing_collection = "missing_lookup_from_collection"

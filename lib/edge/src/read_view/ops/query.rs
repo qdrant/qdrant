@@ -364,7 +364,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         let top_fused: Vec<_> = if let Some(score_threshold) = score_threshold {
             fused
                 .into_iter()
-                .take_while(|point| point.score >= score_threshold)
+                .take_while(|point| point.score > score_threshold)
                 .take(limit)
                 .collect()
         } else {
