@@ -1,15 +1,18 @@
 use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
 
+use common::generic_consts::Sequential;
 use common::mmap::{Advice, AdviceSetting};
 use common::universal_io::{
-    CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs, read_whole_via,
+    CachedReadFs, OpenOptions, Populate, ReadRange, UniversalRead, UniversalReadFs, read_whole_via,
 };
 
 use super::codes::Coder;
 use super::config::{
     LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
-    LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig,
+    LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE,
+    LadderConfig,
 };
 use super::env::FinalNesting;
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
@@ -29,6 +32,9 @@ pub struct LadderData<S: UniversalRead> {
     pub(super) records: S,
     /// Stage codes by point offset.
     pub(super) point_codes: S,
+    /// Own leaf by point offset, and the same in RAM once a search needed it.
+    point_leaves_file: S,
+    point_leaves: OnceLock<Vec<u32>>,
     /// Final records by point offset.
     pub(super) finals: S,
 }
@@ -43,6 +49,8 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             router: _,
             records: _,
             point_codes: _,
+            point_leaves_file: _,
+            point_leaves: _,
             finals: _,
         } = self;
         f.debug_struct("LadderData")
@@ -86,6 +94,7 @@ impl<S: UniversalRead> LadderData<S> {
         for file in [
             LADDER_RECORDS_FILE,
             LADDER_POINT_CODES_FILE,
+            LADDER_POINT_LEAVES_FILE,
             LADDER_FINAL_FILE,
         ] {
             fs.schedule_open(&path.join(file), Some(records_open_options()), None);
@@ -197,6 +206,7 @@ impl<S: UniversalRead> LadderData<S> {
             LADDER_POINT_CODES_FILE,
             final_slots * config.point_code_bytes(),
         )?;
+        let point_leaves_file = open(LADDER_POINT_LEAVES_FILE, final_slots * size_of::<u32>())?;
         let finals = open(LADDER_FINAL_FILE, final_slots * config.final_record_bytes())?;
 
         Ok(Self {
@@ -207,8 +217,36 @@ impl<S: UniversalRead> LadderData<S> {
             router,
             records,
             point_codes,
+            point_leaves_file,
+            point_leaves: OnceLock::new(),
             finals,
         })
+    }
+
+    /// The own leaf of every point offset, `u32::MAX` for an offset without a point. The first
+    /// call reads the whole file, 4 bytes a point, and keeps it in RAM.
+    pub(super) fn point_leaves(&self) -> OperationResult<&[u32]> {
+        if let Some(leaves) = self.point_leaves.get() {
+            return Ok(leaves);
+        }
+        let bytes = self.config.final_slots * size_of::<u32>();
+        let mut leaves = Vec::with_capacity(self.config.final_slots);
+        self.point_leaves_file
+            .read_batch::<Sequential, u8, (), OperationError>(
+                [((), ReadRange::new(0, bytes as u64))],
+                Sequential,
+                |(), bytes| {
+                    leaves.extend(
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|chunk| u32::from_le_bytes(*chunk)),
+                    );
+                    Ok(())
+                },
+            )?;
+        Ok(self.point_leaves.get_or_init(|| leaves))
     }
 
     pub fn config(&self) -> &LadderConfig {
@@ -222,5 +260,6 @@ impl<S: UniversalRead> LadderData<S> {
         (self.config.dim + self.coder.coded()) * self.config.dim * size_of::<f32>()
             + self.leaf_offsets.len() * size_of::<u32>()
             + self.router.ram_bytes()
+            + self.point_leaves.get().map_or(0, Vec::len) * size_of::<u32>()
     }
 }

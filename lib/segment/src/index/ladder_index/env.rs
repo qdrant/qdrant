@@ -63,8 +63,12 @@ pub struct LadderFilterKnobs {
     /// Leaf records a filtered search reads at most. The leaves grow in number as the filter
     /// leaves fewer points, up to this.
     pub leaf_bytes: usize,
+    /// Requests a filtered search spends at most on the stage codes of single points, when the
+    /// points of the filter are scattered and the leaves it needs do not fit their budget.
+    pub point_requests: usize,
 }
 
+const POINT_REQUESTS_ENV: &str = "QDRANT_LADDER_FILTER_POINT_REQUESTS";
 const NARROW_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_NARROW_BYTES";
 const FILTER_LEAF_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_LEAF_BYTES";
 
@@ -72,6 +76,7 @@ static FILTER_KNOBS: LazyLock<RwLock<LadderFilterKnobs>> = LazyLock::new(|| {
     RwLock::new(LadderFilterKnobs {
         narrow_bytes: env_usize(NARROW_BYTES_ENV, 4 << 20),
         leaf_bytes: env_usize(FILTER_LEAF_BYTES_ENV, 32 << 20),
+        point_requests: env_usize(POINT_REQUESTS_ENV, 2048),
     })
 });
 

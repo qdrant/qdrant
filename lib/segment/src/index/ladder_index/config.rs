@@ -22,10 +22,13 @@ pub const LADDER_RECORDS_FILE: &str = "ladder_records.bin";
 /// Stage codes by point offset: what the leaf records hold, for a filter whose points lie in a
 /// few runs of offsets. Read by point at search.
 pub const LADDER_POINT_CODES_FILE: &str = "ladder_point_codes.bin";
+/// Own leaf of every point offset: what ranks the points of a scattered filter by their leaves.
+/// Read whole by the first search that needs it.
+pub const LADDER_POINT_LEAVES_FILE: &str = "ladder_point_leaves.bin";
 /// Final codes, external id and version by point offset. Read by point at search.
 pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
 
-pub const LADDER_FORMAT_VERSION: u32 = 6;
+pub const LADDER_FORMAT_VERSION: u32 = 7;
 
 /// Stages of the coder a record holds.
 pub const RECORD_STAGES: usize = 2;
@@ -96,6 +99,7 @@ pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
         path.join(LADDER_CENTROIDS_FILE),
         path.join(LADDER_RECORDS_FILE),
         path.join(LADDER_POINT_CODES_FILE),
+        path.join(LADDER_POINT_LEAVES_FILE),
         path.join(LADDER_FINAL_FILE),
     ]
 }

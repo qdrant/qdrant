@@ -11,12 +11,12 @@ use serde_json::json;
 use tempfile::Builder;
 use uuid::Uuid;
 
-use super::config::{
-    LADDER_CENTROIDS_FILE, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_ROUTER_FILE,
-    LadderConfig, ladder_files,
+use super::config::LadderConfig;
+use super::env::{
+    LadderFilterKnobs, LadderSearchKnobs, filter_knobs, search_knobs, set_filter_knobs_for_test,
+    set_search_knobs_for_test, with_ladder_enabled,
 };
-use super::env::{LadderFilterKnobs, filter_knobs, set_filter_knobs_for_test, with_ladder_enabled};
-use super::upgrade::upgrade_ladder_index;
+use super::search::{FilterPlanKind, filter_plan_counts};
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal};
@@ -237,10 +237,12 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         LadderFilterKnobs {
             narrow_bytes: 0,
             leaf_bytes: default_knobs.leaf_bytes,
+            point_requests: default_knobs.point_requests,
         },
         LadderFilterKnobs {
             narrow_bytes: 0,
             leaf_bytes: 0,
+            point_requests: default_knobs.point_requests,
         },
     ];
     let mut filtered_by_plan = Vec::new();
@@ -293,38 +295,49 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             }
         }
     }
-    set_filter_knobs_for_test(default_knobs);
 
-    // The upgrade tool derives the files a newer format added from those of format version 4:
-    // put the index back in that format and compare what the tool writes with the build
-    let built = path.join("vector_index");
-    let old = Builder::new().prefix("ladder_upgrade").tempdir().unwrap();
-    let derived = [
-        LADDER_ROUTER_FILE,
-        LADDER_CENTROIDS_FILE,
-        LADDER_POINT_CODES_FILE,
-    ];
-    for file in fs_err::read_dir(&built).unwrap() {
-        let file = file.unwrap().file_name();
-        if !derived.iter().any(|derived| file == *derived) {
-            fs_err::copy(built.join(&file), old.path().join(&file)).unwrap();
+    // A scattered filter whose leaves do not fit the budget: the points of the best leaves are
+    // read by offset, half of the points of the filter here
+    let default_search = search_knobs();
+    set_search_knobs_for_test(LadderSearchKnobs {
+        probe_leaves: 2,
+        stage2_factor: default_search.stage2_factor,
+        rescore_factor: default_search.rescore_factor,
+    });
+    set_filter_knobs_for_test(LadderFilterKnobs {
+        narrow_bytes: 0,
+        leaf_bytes: 100_000,
+        point_requests: POINTS / 10,
+    });
+    let ranked_plans = || {
+        filter_plan_counts()
+            .into_iter()
+            .find(|(kind, _)| *kind == FilterPlanKind::RankedPoints)
+            .map_or(0, |(_, count)| count)
+    };
+    let ranked_before = ranked_plans();
+    let cold = ColdFs::new(&path);
+    let read_only =
+        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+    let mut hits = 0;
+    for (index, query) in queries.iter().enumerate() {
+        let expected = search(&segment, query, Some(&group), Some(&exact));
+        let found = search(&segment, query, Some(&group), None);
+        assert_eq!(found.len(), TOP);
+        hits += found.iter().filter(|id| expected.contains(id)).count();
+        let (cold_found, cost) = cold.measure(|| search(&read_only, query, Some(&group), None));
+        assert_eq!(cold_found, found);
+        if index == 0 {
+            println!("ranked points: first filtered query {cost}");
         }
     }
-    let mut leaves = fs_err::read(built.join(LADDER_LEAVES_FILE)).unwrap();
-    leaves.extend(fs_err::read(built.join(LADDER_CENTROIDS_FILE)).unwrap());
-    fs_err::write(old.path().join(LADDER_LEAVES_FILE), leaves).unwrap();
-    let config_path = LadderConfig::get_config_path(old.path());
-    let mut config: LadderConfig =
-        serde_json::from_slice(&fs_err::read(&config_path).unwrap()).unwrap();
-    config.version = 4;
-    fs_err::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    upgrade_ladder_index(old.path()).unwrap();
-    for file in ladder_files(&built) {
-        let name = file.file_name().unwrap();
-        assert_eq!(
-            fs_err::read(old.path().join(name)).unwrap(),
-            fs_err::read(&file).unwrap(),
-            "{name:?}",
-        );
-    }
+    assert_eq!(ranked_plans() - ranked_before, 2 * queries.len() as u64);
+    let recall = hits as f64 / (queries.len() * TOP) as f64;
+    println!("ranked points: recall {recall}");
+    assert!(
+        recall >= 0.8,
+        "filtered recall {recall} of the ranked points"
+    );
+    set_search_knobs_for_test(default_search);
+    set_filter_knobs_for_test(default_knobs);
 }

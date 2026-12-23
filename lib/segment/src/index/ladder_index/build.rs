@@ -12,8 +12,8 @@ use rayon::prelude::*;
 use super::codes::Coder;
 use super::config::{
     FINAL_TAIL_BYTES, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
-    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE,
-    LADDER_ROUTER_FILE, LadderConfig, RECORD_STAGES,
+    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE,
+    LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, RECORD_STAGES,
 };
 use super::env::{FinalNesting, final_bits, final_nested};
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS, write_tail};
@@ -137,7 +137,6 @@ where
     // SOAR copies, after the own points of their leaf
     let (copies, _stats) =
         kmeans::soar_copies(dim, count, &vector, &leaf_of, &centroids, COPIES_PER_POINT);
-    drop(leaf_of);
     for &(point, leaf) in &copies {
         lists[leaf as usize].push(point);
     }
@@ -234,6 +233,23 @@ where
         },
     )?;
     drop(codes);
+
+    // The own leaf of every point offset
+    atomic_save(
+        &path.join(LADDER_POINT_LEAVES_FILE),
+        |writer| -> io::Result<()> {
+            let mut indexed = ids.iter().copied().enumerate().peekable();
+            for slot in 0..final_slots as PointOffsetType {
+                let leaf = match indexed.next_if(|&(_, id)| id == slot) {
+                    Some((index, _)) => leaf_of[index],
+                    None => u32::MAX,
+                };
+                writer.write_all(&leaf.to_le_bytes())?;
+            }
+            Ok(())
+        },
+    )?;
+    drop(leaf_of);
 
     // Final codes, external id and version of every point offset. A search reads them instead
     // of the vector storage and the id tracker.
