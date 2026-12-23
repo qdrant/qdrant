@@ -6,7 +6,7 @@ use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use common::ambient::AmbientFutureExt;
 use itertools::Itertools;
 use storage::content_manager::collection_verification::{
-    check_strict_mode, check_strict_mode_batch,
+    check_collection_read_access, check_strict_mode, check_strict_mode_batch,
 };
 use storage::content_manager::errors::StorageError;
 use storage::dispatcher::Dispatcher;
@@ -63,6 +63,8 @@ async fn query_points(
     let inference_params = InferenceParams::new(api_keys, params.timeout());
 
     let result = async {
+        check_collection_read_access(&collection.collection_name, &auth)?;
+
         let CollectionQueryRequestWithUsage { request, usage } =
             convert_query_request_from_rest(query_request, &inference_params).await?;
 
@@ -140,6 +142,8 @@ async fn query_points_batch(
     let inference_params = InferenceParams::new(api_keys, params.timeout());
 
     let result = async {
+        check_collection_read_access(&collection.collection_name, &auth)?;
+
         let mut batch = Vec::with_capacity(searches.len());
 
         for request_item in searches {
@@ -240,6 +244,8 @@ async fn query_points_groups(
     let inference_params = InferenceParams::new(api_keys, params.timeout());
 
     let result = async {
+        check_collection_read_access(&collection.collection_name, &auth)?;
+
         let shard_selection = match shard_key {
             None => ShardSelectorInternal::All,
             Some(shard_keys) => shard_keys.into(),
