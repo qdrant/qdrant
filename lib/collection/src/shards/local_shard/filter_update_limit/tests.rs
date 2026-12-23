@@ -22,6 +22,7 @@ use tokio::sync::RwLock;
 
 use super::FilterUpdateLimitCheck;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::operations::OperationWithClockTag;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::local_shard::shard_ops::await_update_result;
@@ -130,6 +131,13 @@ async fn update(
     .await
 }
 
+/// Last WAL record with its index. Unlike the number of records, it is not affected by flushes, which
+/// truncate the start of the WAL in the background.
+async fn last_wal_operation(shard: &LocalShard) -> (u64, OperationWithClockTag) {
+    let mut operations = shard.read_all_wal_operations().await;
+    operations.pop().expect("WAL is not empty")
+}
+
 #[track_caller]
 fn assert_refused(result: CollectionResult<()>, points: usize, total: u32) {
     let err = result.expect_err("update must be refused");
@@ -148,7 +156,7 @@ fn assert_refused(result: CollectionResult<()>, points: usize, total: u32) {
 #[tokio::test(flavor = "multi_thread")]
 async fn all_updates_by_filter_are_refused_before_wal() {
     let (shard, _dir) = fixture(true, Some(LIMIT)).await;
-    let wal_len = shard.read_all_wal_operations().await.len();
+    let last_index = last_wal_operation(&shard).await.0;
 
     let payload = CollectionUpdateOperations::PayloadOperation;
     let operations = [
@@ -171,7 +179,7 @@ async fn all_updates_by_filter_are_refused_before_wal() {
         assert_refused(result, POINTS as usize, 8);
     }
 
-    assert_eq!(shard.read_all_wal_operations().await.len(), wal_len);
+    assert_eq!(last_wal_operation(&shard).await.0, last_index);
     shard.stop_gracefully().await;
 }
 
@@ -240,9 +248,10 @@ async fn suggested_slices_complete_the_update() {
             .unwrap();
     }
     // Nothing is left, so the filter is within any limit
-    let last = shard.read_all_wal_operations().await.len();
+    let last_index = last_wal_operation(&shard).await.0;
     update(&shard, delete(red()), enforce).await.unwrap();
-    let (_, last) = shard.read_all_wal_operations().await.swap_remove(last);
+    let (index, last) = last_wal_operation(&shard).await;
+    assert_eq!(index, last_index + 1);
     assert_eq!(last.operation.point_ids(), Some(vec![]));
     shard.stop_gracefully().await;
 }
