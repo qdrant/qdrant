@@ -19,6 +19,7 @@ use segment::types::{
 use shard::common::stopping_guard::StoppingGuard;
 use shard::operations::point_ops::PointStructRawPersisted;
 use shard::retrieve::record_internal::RecordInternal;
+use tokio::sync::RwLockReadGuard;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::LocalShard;
@@ -83,7 +84,7 @@ impl LocalShard {
                     with_vector,
                     filter.as_ref(),
                     search_runtime_handle,
-                    timeout,
+                    Some(timeout),
                     DeferredBehavior::VisibleOnly,
                 )
                 .await?
@@ -132,6 +133,27 @@ impl LocalShard {
         Ok(point_results)
     }
 
+    /// Wait for a running update operation, so a scroll never sees it partly applied
+    ///
+    /// Returns the lock, and the time that is left for the scroll. Without a timeout, this waits
+    /// until the operation is done, and the scroll gets the default search timeout. Shard transfers
+    /// need that, they must not fail if the shard is busy.
+    async fn lock_update_operation(
+        &self,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<(RwLockReadGuard<'_, ()>, Duration)> {
+        let Some(timeout) = timeout else {
+            let lock = self.update_operation_lock.read().await;
+            return Ok((lock, self.shared_storage_config.search_timeout));
+        };
+
+        let start = Instant::now();
+        let lock = tokio::time::timeout(timeout, self.update_operation_lock.read())
+            .await
+            .map_err(|_| CollectionError::timeout(timeout, "scroll, waiting for an update"))?;
+        Ok((lock, timeout.saturating_sub(start.elapsed())))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn internal_scroll_by_id(
         &self,
@@ -141,12 +163,12 @@ impl LocalShard {
         with_vector: &WithVector,
         filter: Option<&Filter>,
         search_runtime_handle: &AdaptiveSearchHandle,
-        timeout: Duration,
+        timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(timeout).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
-        let update_operation_lock = self.update_operation_lock.read().await;
         let segments = self.segments.clone();
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
@@ -228,12 +250,12 @@ impl LocalShard {
         with_vector: &WithVector,
         filter: Option<&Filter>,
         search_runtime_handle: &AdaptiveSearchHandle,
-        timeout: Duration,
+        timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<PointStructRawPersisted>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(timeout).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
-        let update_operation_lock = self.update_operation_lock.read().await;
         let segments = self.segments.clone();
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
@@ -321,11 +343,11 @@ impl LocalShard {
         timeout: Duration,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(Some(timeout)).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
         let segments = self.segments.clone();
 
-        let update_operation_lock = self.update_operation_lock.read().await;
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
                 return Err(CollectionError::timeout(
@@ -423,11 +445,11 @@ impl LocalShard {
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(Some(timeout)).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
         let segments = self.segments.clone();
 
-        let update_operation_lock = self.update_operation_lock.read().await;
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
                 return Err(CollectionError::timeout(timeout, "scroll_randomly"));
