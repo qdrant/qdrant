@@ -16,6 +16,7 @@ use crate::grpc::dynamic_pool::CountedItem;
 use crate::grpc::qdrant::HealthCheckRequest;
 use crate::grpc::qdrant::qdrant_client::QdrantClient;
 use crate::grpc::timeout_status::classify_timeout;
+use crate::grpc::tracked_channel::TrackedChannel;
 
 /// Maximum lifetime of a gRPC channel.
 ///
@@ -238,7 +239,7 @@ impl TransportChannelPool {
     /// peer uses a different connection, so it can be healthy while the one we wait on is stalled.
     ///
     /// Probes use a much smaller timeout than the request itself. If there is no response within
-    /// that timeout, and no other request succeeded on the channel, we assume the channel is dead.
+    /// that timeout, and no response data was received on the channel, we assume the channel is dead.
     /// For performance reasons, we start the check only after `SMART_CONNECT_INTERVAL`.
     ///
     /// Also returns if the pool for the `uri` is dropped, meaning the peer is not available anymore.
@@ -261,8 +262,8 @@ impl TransportChannelPool {
                     res
                 }
                 _ = tokio::time::sleep(HEALTH_CHECK_TIMEOUT) => {
-                    // Current healthcheck timed out, but maybe there were other requests
-                    // that succeeded in a given time window.
+                    // Current healthcheck timed out, but maybe we received data of other
+                    // responses in a given time window.
                     // If so, we can continue watching.
                     if channel.last_success_age() > HEALTH_CHECK_TIMEOUT {
                         return HealthCheckError::RequestError(Status::deadline_exceeded(format!("Healthcheck timeout {}ms exceeded", HEALTH_CHECK_TIMEOUT.as_millis())))
@@ -284,7 +285,7 @@ impl TransportChannelPool {
     async fn make_request<T, O: Future<Output = Result<T, Status>>>(
         &self,
         uri: &Uri,
-        f: &impl Fn(InterceptedService<Channel, PoolInterceptor>) -> O,
+        f: &impl Fn(InterceptedService<TrackedChannel, PoolInterceptor>) -> O,
         timeout: Duration,
     ) -> Result<T, RequestFailure> {
         let channel = match self.get_or_create_pooled_channel(uri).await {
@@ -295,7 +296,7 @@ impl TransportChannelPool {
         };
 
         let intercepted_channel = InterceptedService::new(
-            channel.item().clone(),
+            TrackedChannel::new(channel.item().clone(), channel.success_reporter()),
             PoolInterceptor::new(timeout, self.api_key.clone()),
         );
 
@@ -332,7 +333,7 @@ impl TransportChannelPool {
     pub async fn with_channel_timeout<T, O: Future<Output = Result<T, Status>>>(
         &self,
         uri: &Uri,
-        f: impl Fn(InterceptedService<Channel, PoolInterceptor>) -> O,
+        f: impl Fn(InterceptedService<TrackedChannel, PoolInterceptor>) -> O,
         timeout: Option<Duration>,
         retries: usize,
     ) -> Result<T, RequestError<Status>> {
@@ -450,7 +451,7 @@ impl TransportChannelPool {
     pub async fn with_channel<T, O: Future<Output = Result<T, Status>>>(
         &self,
         uri: &Uri,
-        f: impl Fn(InterceptedService<Channel, PoolInterceptor>) -> O,
+        f: impl Fn(InterceptedService<TrackedChannel, PoolInterceptor>) -> O,
     ) -> Result<T, RequestError<Status>> {
         self.with_channel_timeout(uri, f, None, DEFAULT_RETRIES)
             .await

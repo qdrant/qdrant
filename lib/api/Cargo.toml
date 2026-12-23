@@ -19,6 +19,7 @@ remote-indexing = ["segment/remote-indexing", "dep:quantization"]
 ahash = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+http-body = "1"
 prost = { workspace = true }
 prost-wkt-types = { workspace = true }
 serde = { workspace = true }

@@ -40,7 +40,30 @@ pub struct CountedItem<T: Clone> {
     init_at: Instant,
 }
 
+/// Reports successful use of an item, without counting as its user.
+#[derive(Clone)]
+pub struct SuccessReporter<T: Clone> {
+    item: Arc<ItemWithStats<T>>,
+    init_at: Instant,
+}
+
+impl<T: Clone> SuccessReporter<T> {
+    pub fn report_success(&self) {
+        let time_since_init = self.init_at.elapsed().as_millis() as usize;
+        self.item
+            .last_success
+            .store(time_since_init, Ordering::Relaxed);
+    }
+}
+
 impl<T: Clone> CountedItem<T> {
+    pub fn success_reporter(&self) -> SuccessReporter<T> {
+        SuccessReporter {
+            item: self.item.clone(),
+            init_at: self.init_at,
+        }
+    }
+
     fn new(item_id: u64, item: Arc<ItemWithStats<T>>, init_at: Instant) -> Self {
         item.usage.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -55,16 +78,14 @@ impl<T: Clone> CountedItem<T> {
     }
 
     pub fn report_success(&self) {
-        let time_since_init = Instant::now().duration_since(self.init_at).as_millis() as usize;
-        self.item
-            .last_success
-            .store(time_since_init, Ordering::Relaxed);
+        self.success_reporter().report_success();
     }
 
     pub fn last_success_age(&self) -> Duration {
         let time_since_init = Instant::now().duration_since(self.init_at).as_millis() as usize;
         let time_since_last_success = self.item.last_success.load(Ordering::Relaxed);
-        Duration::from_millis((time_since_init - time_since_last_success) as u64)
+        // Another user of the item may report a success after we took the current time
+        Duration::from_millis(time_since_init.saturating_sub(time_since_last_success) as u64)
     }
 }
 

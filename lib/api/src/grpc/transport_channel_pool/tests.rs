@@ -6,7 +6,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -21,6 +21,9 @@ use crate::grpc::qdrant::qdrant_server::{Qdrant, QdrantServer};
 /// Metadata key that marks a health check as an application request, and holds its name.
 /// The probes sent by the pool don't have it.
 const REQUEST_NAME: &str = "test-request-name";
+
+/// Metadata key with the size of the response to an application request, in bytes.
+const RESPONSE_SIZE: &str = "test-response-size";
 
 /// Upper bound for anything that must happen "in seconds". It is below both the request and the
 /// keepalive timeouts, so that neither of them can be the reason a request fails over.
@@ -47,6 +50,11 @@ impl Qdrant for HoldingQdrant {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckReply>, Status> {
+        let response_size = match request.metadata().get(RESPONSE_SIZE) {
+            Some(size) => size.to_str().unwrap().parse().unwrap(),
+            None => 0,
+        };
+
         if let Some(name) = request.metadata().get(REQUEST_NAME) {
             let name = name.to_str().unwrap().to_string();
             let connection = request.remote_addr().unwrap();
@@ -63,7 +71,7 @@ impl Qdrant for HoldingQdrant {
         }
 
         Ok(Response::new(HealthCheckReply {
-            title: String::new(),
+            title: "x".repeat(response_size),
             version: String::new(),
             commit: None,
         }))
@@ -71,12 +79,13 @@ impl Qdrant for HoldingQdrant {
 }
 
 /// Forward bytes until the connection is stalled. A stalled connection stays open, but silently
-/// swallows all traffic.
+/// swallows all traffic. If `bytes_per_second` is set, the connection is slowed down to that speed.
 async fn forward(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,
     mut stalled: watch::Receiver<Option<SocketAddr>>,
     connection: SocketAddr,
+    bytes_per_second: Option<u32>,
 ) {
     let mut buffer = vec![0; 16 * 1024];
     loop {
@@ -89,6 +98,10 @@ async fn forward(
             read = from.read(&mut buffer) => match read {
                 Ok(0) | Err(_) => return,
                 Ok(len) => {
+                    if let Some(bytes_per_second) = bytes_per_second {
+                        let seconds = len as f64 / f64::from(bytes_per_second);
+                        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                    }
                     if to.write_all(&buffer[..len]).await.is_err() {
                         return;
                     }
@@ -109,6 +122,11 @@ struct TestPeer {
 
 impl TestPeer {
     async fn start() -> Self {
+        Self::start_with_download_speed(None).await
+    }
+
+    /// Limit the speed of responses on each connection, in bytes per second.
+    async fn start_with_download_speed(bytes_per_second: Option<u32>) -> Self {
         let (arrivals_sender, arrivals) = mpsc::unbounded_channel();
         let held = Arc::new(Mutex::new(HashMap::new()));
 
@@ -129,7 +147,10 @@ impl TestPeer {
         tokio::spawn(async move {
             loop {
                 let (client, _) = proxy_listener.accept().await.unwrap();
-                let server = TcpStream::connect(server_address).await.unwrap();
+                // Small receive buffer, so that a slow response queues up on the server side
+                let server = TcpSocket::new_v4().unwrap();
+                server.set_recv_buffer_size(32 * 1024).unwrap();
+                let server = server.connect(server_address).await.unwrap();
                 // This is the address the server sees as the remote one
                 let connection = server.local_addr().unwrap();
                 let (client_read, client_write) = client.into_split();
@@ -140,12 +161,14 @@ impl TestPeer {
                     server_write,
                     stalled.clone(),
                     connection,
+                    None,
                 ));
                 tokio::spawn(forward(
                     server_read,
                     client_write,
                     stalled.clone(),
                     connection,
+                    bytes_per_second,
                 ));
             }
         });
@@ -161,6 +184,15 @@ impl TestPeer {
 
     /// Send a request through the pool, and wait until the server holds it.
     async fn send(&mut self, name: &str) -> (Arrival, JoinHandle<Result<(), Status>>) {
+        self.send_with_response_size(name, 0).await
+    }
+
+    /// Same as [`Self::send`], but the server answers with a response of the given size.
+    async fn send_with_response_size(
+        &mut self,
+        name: &str,
+        response_size: usize,
+    ) -> (Arrival, JoinHandle<Result<(), Status>>) {
         let pool = self.pool.clone();
         let uri = self.uri.clone();
         let request_name = name.to_string();
@@ -171,6 +203,9 @@ impl TestPeer {
                     request
                         .metadata_mut()
                         .insert(REQUEST_NAME, request_name.parse().unwrap());
+                    request
+                        .metadata_mut()
+                        .insert(RESPONSE_SIZE, response_size.into());
                     async move { QdrantClient::new(channel).health_check(request).await }
                 })
                 .await;
@@ -266,5 +301,20 @@ async fn test_dropped_pool_stops_request() {
         status.message(),
         format!("Peer {} is not available", peer.uri),
     );
+    assert!(peer.arrivals.try_recv().is_err(), "must not be retried");
+}
+
+/// A large response over a slow connection delays the probes, because they share the connection.
+/// The request must not be given up while its response is still being received.
+#[tokio::test]
+async fn test_slow_response_is_not_retried() {
+    const BYTES_PER_SECOND: u32 = 500_000;
+    const RESPONSE_BYTES: usize = 3_500_000;
+
+    let mut peer = TestPeer::start_with_download_speed(Some(BYTES_PER_SECOND)).await;
+    let (_, handle) = peer.send_with_response_size("a", RESPONSE_BYTES).await;
+    peer.release("a");
+
+    finish(handle).await.unwrap();
     assert!(peer.arrivals.try_recv().is_err(), "must not be retried");
 }
