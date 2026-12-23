@@ -1,4 +1,4 @@
-//! Hidden switches of the ladder index prototype. Not part of any public configuration.
+//! Environment switches of the ladder index prototype. Not part of any public configuration.
 
 #[cfg(any(test, feature = "testing"))]
 use std::cell::Cell;
@@ -7,7 +7,8 @@ use std::sync::LazyLock;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-/// Builds a ladder index where the segment config asks for HNSW, if set to `1` or `true`.
+/// A ladder index is built where the segment config asks for HNSW, unless this is set to `0`
+/// or `false`.
 const ENABLED_ENV: &str = "QDRANT_LADDER_INDEX";
 const PROBE_LEAVES_ENV: &str = "QDRANT_LADDER_PROBE_LEAVES";
 const STAGE2_FACTOR_ENV: &str = "QDRANT_LADDER_STAGE2_FACTOR";
@@ -36,13 +37,14 @@ fn env_usize(name: &str, default: usize) -> usize {
     }
 }
 
-static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var(ENABLED_ENV).is_ok_and(|value| value == "1" || value == "true"));
+static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+    !std::env::var(ENABLED_ENV).is_ok_and(|value| value == "0" || value == "false")
+});
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
-    /// Set while [`with_ladder_enabled`] runs on this thread.
-    static FORCED: Cell<bool> = const { Cell::new(false) };
+    /// Set while [`with_ladder_enabled`] or [`with_ladder_disabled`] runs on this thread.
+    static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
@@ -149,8 +151,8 @@ pub fn final_bits() -> usize {
 
 pub fn ladder_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
-    if FORCED.get() {
-        return true;
+    if let Some(forced) = FORCED.get() {
+        return forced;
     }
     *ENABLED
 }
@@ -163,7 +165,19 @@ pub fn search_knobs() -> LadderSearchKnobs {
 /// says.
 #[cfg(any(test, feature = "testing"))]
 pub fn with_ladder_enabled<T>(f: impl FnOnce() -> T) -> T {
-    let before = FORCED.replace(true);
+    with_ladder_forced(true, f)
+}
+
+/// Index builds started by `f` on this thread make the index the segment config asks for,
+/// whatever the environment says.
+#[cfg(any(test, feature = "testing"))]
+pub fn with_ladder_disabled<T>(f: impl FnOnce() -> T) -> T {
+    with_ladder_forced(false, f)
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn with_ladder_forced<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    let before = FORCED.replace(Some(enabled));
     let result = f();
     FORCED.set(before);
     result

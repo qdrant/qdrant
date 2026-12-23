@@ -64,7 +64,7 @@ pub(crate) fn open_vector_index(
             quantized_vectors,
             payload_index,
         )),
-        // A ladder index is built where the config asks for HNSW, behind a hidden switch, so
+        // A ladder index is built where the config asks for HNSW and has no config of its own, so
         // it is recognized by its own files
         Indexes::Hnsw(_) if LadderIndex::exists(path) => {
             VectorIndexEnum::Ladder(LadderIndex::open(LadderIndexOpenArgs {

@@ -101,7 +101,7 @@ use segment::fixtures::cold_fs_fixtures::RemoteIoCost;
 use segment::index::UniversalReadExt;
 use segment::index::ladder_index::env::{
     LadderFilterKnobs, LadderSearchKnobs, filter_knobs, search_knobs, set_filter_knobs_for_test,
-    set_search_knobs_for_test, with_ladder_enabled,
+    set_search_knobs_for_test, with_ladder_disabled, with_ladder_enabled,
 };
 use segment::index::ladder_index::filter_plan_counts;
 use segment::json_path::JsonPath;
@@ -1697,7 +1697,7 @@ fn main() {
             };
             let (segment, copy_seconds, index_seconds) = match cfg.variant {
                 Variant::Ladder => with_ladder_enabled(build),
-                Variant::Hnsw | Variant::HnswInline => build(),
+                Variant::Hnsw | Variant::HnswInline => with_ladder_disabled(build),
             };
             let meta = json!({
                 "key": segment_key,

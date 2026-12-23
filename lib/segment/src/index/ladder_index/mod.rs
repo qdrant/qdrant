@@ -1,7 +1,7 @@
 //! Quantization ladder index for segments read from object storage.
 //!
-//! A prototype built where the segment config asks for HNSW, behind a hidden switch (see
-//! [`env`]). Points are grouped in leaves by a flat k-means; a leaf holds one record per point:
+//! A prototype built where the segment config asks for HNSW, unless the environment turns it
+//! off (see [`env`]). Points are grouped in leaves by a flat k-means; a leaf holds one record per point:
 //! its offset and the first two stages of nested codes along principal directions. A file of
 //! final codes holds, by point offset, every direction of a point at more bits, then its
 //! external id and version. A search ranks the leaves by a table of coded centroids in RAM, reads the
