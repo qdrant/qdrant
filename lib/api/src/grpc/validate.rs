@@ -775,18 +775,11 @@ impl Validate for grpc::start_from::Value {
     fn validate(&self) -> Result<(), ValidationErrors> {
         use grpc::start_from::Value;
         match self {
-            Value::Float(float) => {
-                if !float.is_nan() {
-                    return Ok(());
-                }
+            Value::Float(float) => validate_not_nan(float).map_err(|err| {
                 let mut errors = ValidationErrors::new();
-                errors.add(
-                    "float",
-                    ValidationError::new("start_from_nan")
-                        .with_message(Cow::Borrowed("must not be NaN")),
-                );
-                Err(errors)
-            }
+                errors.add("float", err);
+                errors
+            }),
             Value::Integer(_) | Value::Timestamp(_) | Value::Datetime(_) => Ok(()),
         }
     }
