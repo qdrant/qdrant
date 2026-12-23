@@ -206,16 +206,26 @@ impl Validate for grpc::RestartTransfer {
 
 impl Validate for grpc::ReplicatePoints {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        if self.from_shard_key != self.to_shard_key {
-            return Ok(());
-        }
+        let grpc::ReplicatePoints {
+            from_shard_key,
+            to_shard_key,
+            filter,
+        } = self;
 
         let mut errors = ValidationErrors::new();
-        errors.add(
-            "to_shard_key",
-            validator::ValidationError::new("must be different from from_shard_key"),
-        );
-        Err(errors)
+        if from_shard_key == to_shard_key {
+            errors.add(
+                "to_shard_key",
+                validator::ValidationError::new("must be different from from_shard_key"),
+            );
+        }
+        errors.merge_self("filter", filter.validate());
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 }
 
@@ -773,15 +783,16 @@ mod tests {
     use validator::Validate;
 
     use crate::grpc::qdrant::{
-        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DeletePointVectors,
-        DeletePoints, DenseVector, DenseVectorCreationConfig, Expression, FeedbackItem,
-        FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox, GeoDistance,
-        GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
+        Condition, CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest,
+        DeletePointVectors, DeletePoints, DenseVector, DenseVectorCreationConfig, Expression,
+        FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox,
+        GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
         NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, PointsUpdateOperation, Query,
-        QueryPoints, Range, RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector,
-        SumExpression, TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput,
-        VectorsSelector, create_vector_name_request, expression, feedback_strategy,
-        payload_index_params, points_selector, query, vector, vector_input,
+        QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints, SearchParams, SearchPoints,
+        ShardKey, SparseVector, SumExpression, TextIndexParams, UpdateBatchPoints,
+        UpdateCollection, Vector, VectorInput, VectorsSelector, condition,
+        create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        points_selector, query, shard_key, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -1473,6 +1484,36 @@ mod tests {
         };
         assert!(delete(0).validate().is_err());
         assert!(delete(1).validate().is_ok());
+    }
+
+    #[test]
+    fn test_replicate_points_validates_filter() {
+        let key = |k: &str| {
+            Some(ShardKey {
+                key: Some(shard_key::Key::Keyword(k.into())),
+            })
+        };
+        let op = |to: &str, bound: Option<f64>| ReplicatePoints {
+            from_shard_key: key("default"),
+            to_shard_key: key(to),
+            filter: bound.map(|b| Filter {
+                must: vec![Condition {
+                    condition_one_of: Some(condition::ConditionOneOf::Field(FieldCondition {
+                        key: "score".into(),
+                        range: Some(Range {
+                            lt: Some(b),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+        };
+        assert!(op("tenant1", None).validate().is_ok());
+        assert!(op("tenant1", Some(1.0)).validate().is_ok());
+        assert!(op("tenant1", Some(f64::NAN)).validate().is_err());
+        assert!(op("default", Some(1.0)).validate().is_err());
     }
 
     #[test]
