@@ -7790,6 +7790,13 @@
             "minimum": 0,
             "nullable": true
           },
+          "max_filter_update_points_per_shard": {
+            "description": "Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard. Every shard checks this on its own before it applies the update, so other shards may have applied their part when the request is refused. Split larger updates with a `slice` filter condition. Updates by point id are not affected.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true
+          },
           "search_max_batchsize": {
             "description": "Max batchsize when searching",
             "type": "integer",
@@ -10380,6 +10387,13 @@
             "type": "integer",
             "format": "uint",
             "minimum": 0,
+            "nullable": true
+          },
+          "max_filter_update_points_per_shard": {
+            "description": "Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard. Every shard checks this on its own before it applies the update, so other shards may have applied their part when the request is refused. Split larger updates with a `slice` filter condition. Updates by point id are not affected.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 1,
             "nullable": true
           },
           "search_max_batchsize": {

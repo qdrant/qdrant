@@ -40,6 +40,7 @@ use crate::operations::types::{
 use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::shards::local_shard::LocalShard;
+use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
 use crate::shards::local_shard::shard_ops::{SubmitOutcome, await_update_result};
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::shards::telemetry::LocalShardTelemetry;
@@ -223,8 +224,11 @@ impl QueueProxyShard {
         &self,
         operation: OperationWithClockTag,
         wait: WaitUntil,
+        limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
-        self.inner_unchecked().submit_update(operation, wait).await
+        self.inner_unchecked()
+            .submit_update(operation, wait, limit_check)
+            .await
     }
 
     pub async fn on_optimizer_config_update(&self) -> CollectionResult<()> {
@@ -569,12 +573,15 @@ impl Inner {
         &self,
         operation: OperationWithClockTag,
         wait: WaitUntil,
+        limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
         // Hold the update lock while the update is written to the WAL, so the transfer of missed
         // updates can block new updates when it finalizes. Waiting for the update to complete
         // doesn't need the lock: the transfer only reads updates from the WAL.
         let _update_lock = self.update_lock.lock().await;
-        self.wrapped_shard.submit_update(operation, wait).await
+        self.wrapped_shard
+            .submit_update(operation, wait, limit_check)
+            .await
     }
 
     /// Transfer all updates that the remote missed from WAL
@@ -855,7 +862,8 @@ impl ShardOperation for Inner {
         timeout: Option<Duration>,
     ) -> CollectionResult<UpdateResult> {
         // Same as `LocalShard::update`, which is cancel safe, so this is also cancel safe.
-        let outcome = self.submit_update(operation, wait).await?;
+        let limit_check = FilterUpdateLimitCheck::for_current_scope();
+        let outcome = self.submit_update(operation, wait, limit_check).await?;
         await_update_result(outcome, timeout).await
     }
 

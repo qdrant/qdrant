@@ -245,3 +245,132 @@ def test_write_rate_limiting_across_node(tmp_path: pathlib.Path):
             return
 
     raise AssertionError("rate limiter was never triggered")
+
+
+def test_strict_mode_max_filter_update_points_per_shard(tmp_path: pathlib.Path):
+    """
+    Every replica checks the points that match in its shard. A refusal must reach the client from
+    any peer, also if the peer has no replica of the shard, and must not deactivate replicas.
+    """
+    assert_project_root()
+
+    peer_api_uris, _peer_dirs, _bootstrap_uri = start_cluster(tmp_path, 3)
+
+    create_collection(
+        peer_api_uris[0],
+        collection=COLLECTION_NAME,
+        shard_number=1,
+        replication_factor=2,
+        sharding_method="custom",
+        strict_mode={"enabled": True, "max_filter_update_points_per_shard": 100},
+    )
+    wait_collection_exists_and_active_on_all_peers(
+        collection_name=COLLECTION_NAME, peer_api_uris=peer_api_uris
+    )
+    # Each shard of `small` is within the limit, but `large` is not
+    for shard_key, first_id, count in (("small", 0, 60), ("large", 1000, 300)):
+        create_shard_key(
+            shard_key, peer_api_uris[0], collection=COLLECTION_NAME, shard_number=1, replication_factor=2
+        )
+        wait_for_same_commit(peer_api_uris)
+        assert_http_ok(requests.put(
+            f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/points?wait=true",
+            json={
+                "points": [
+                    {"id": first_id + i, "vector": {}, "payload": {"color": "red"}}
+                    for i in range(count)
+                ],
+                "shard_key": shard_key,
+            },
+        ))
+
+    red = {"key": "color", "match": {"value": "red"}}
+
+    def update(peer_api_uri, method, path, shard_key, must, params="wait=true"):
+        return requests.request(
+            method,
+            f"{peer_api_uri}/collections/{COLLECTION_NAME}/points{path}?{params}",
+            json={"payload": {"color": "red"}, "filter": {"must": must}, "shard_key": shard_key},
+        )
+
+    def assert_active():
+        for peer_api_uri in peer_api_uris:
+            assert check_all_replicas_active(peer_api_uri, COLLECTION_NAME)
+
+    operations = [("POST", "/payload"), ("PUT", "/payload"), ("POST", "/delete")]
+
+    # Also without `wait`, because the check is done before the update is acknowledged
+    for peer_api_uri in peer_api_uris:
+        for method, path in operations:
+            for params in ("wait=true", "wait=false", "wait=true&ordering=strong"):
+                resp = update(peer_api_uri, method, path, "large", [red], params)
+                assert resp.status_code == 400, resp.text
+                assert "too many points in one shard (300 > 100)" in resp.text, resp.text
+                assert '\\"total\\": 6,' in resp.text, resp.text
+    assert_active()
+
+    for peer_api_uri in peer_api_uris:
+        for method, path in operations[:2]:
+            assert_http_ok(update(peer_api_uri, method, path, "small", [red]))
+        assert get_collection_point_count(peer_api_uri, COLLECTION_NAME, exact=True) == 360
+
+    # Complete the update as suggested by the error
+    for index in range(6):
+        slice_condition = {"slice": {"total": 6, "index": index}}
+        peer_api_uri = peer_api_uris[index % 3]
+        assert_http_ok(update(peer_api_uri, "POST", "/delete", "large", [red, slice_condition]))
+
+    for peer_api_uri in peer_api_uris:
+        assert get_collection_point_count(peer_api_uri, COLLECTION_NAME, exact=True) == 60
+    assert_active()
+
+
+def test_strict_mode_max_filter_update_points_partially_applied(tmp_path: pathlib.Path):
+    """
+    If only some of the shards refuse, the error says so and sending all slices completes the update.
+    """
+    assert_project_root()
+
+    peer_api_uris, _peer_dirs, _bootstrap_uri = start_cluster(tmp_path, 2)
+    create_collection(
+        peer_api_uris[0],
+        collection=COLLECTION_NAME,
+        shard_number=2,
+        replication_factor=1,
+        strict_mode={"enabled": True, "max_filter_update_points_per_shard": 1000},
+    )
+    wait_collection_exists_and_active_on_all_peers(
+        collection_name=COLLECTION_NAME, peer_api_uris=peer_api_uris
+    )
+    assert_http_ok(requests.put(
+        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/points?wait=true",
+        json={"points": [{"id": i, "vector": {}, "payload": {"color": "red"}} for i in range(500)]},
+    ))
+
+    # Put the limit between the sizes of both shards
+    info = get_collection_cluster_info(peer_api_uris[0], COLLECTION_NAME)
+    local = info["local_shards"][0]["points_count"]
+    small, large = sorted((local, 500 - local))
+    assert small < large
+    assert_http_ok(requests.patch(
+        f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}",
+        json={"strict_mode_config": {"max_filter_update_points_per_shard": small}},
+    ))
+    wait_for_same_commit(peer_api_uris)
+
+    def delete(*conditions):
+        red = {"key": "color", "match": {"value": "red"}}
+        return requests.post(
+            f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}/points/delete?wait=true",
+            json={"filter": {"must": [red, *conditions]}},
+        )
+
+    resp = delete()
+    assert resp.status_code == 400, resp.text
+    assert "1 out of 2 shards" in resp.text, resp.text
+    assert f"too many points in one shard ({large} > {small})" in resp.text, resp.text
+    assert get_collection_point_count(peer_api_uris[0], COLLECTION_NAME, exact=True) == large
+
+    for index in range(3):
+        assert_http_ok(delete({"slice": {"total": 3, "index": index}}))
+    assert get_collection_point_count(peer_api_uris[0], COLLECTION_NAME, exact=True) == 0
