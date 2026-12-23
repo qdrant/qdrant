@@ -23,14 +23,34 @@ use shard::segment_holder::quantization::ShardQuantization;
 /// original vectors as `by_segment` does, at the price of a lower recall there.
 const MAX_EXTRA_CANDIDATES: usize = 500;
 
-/// Candidates rescored per returned point, by quantization config.
+/// Candidates rescored per returned point (`k`), by quantization config.
 ///
 /// Tuned for TurboQuant: the coarser sizes get about the recall that 4 bits, its default, have
-/// without rescoring (0.94 to 0.95). From a sweep over 4 datasets of 1M to 2M points (384 to 1536
-/// dimensions), `limit` 10 to 1000. Binary takes the factors of the same number of bits.
+/// without rescoring (0.94 to 0.95), until [`MAX_EXTRA_CANDIDATES`] applies. From a sweep with
+/// `limit` 10 to 1000 over 4 datasets: dbpedia (1M points, 1536 dimensions), cohere-wiki (1M,
+/// 768), laion (1M, 512) and arxiv (2.1M, 384).
+///
+/// Binary is not tuned: it borrows the factors of TurboQuant with the same number of bits, and
+/// gets a lower recall with them.
 ///
 /// A quantization that does not rescore by default (scalar, product, TurboQuant 4 and 8
 /// bits) and is rescored with `rescore: true` keeps rescoring `top`.
+///
+/// # Calibrating a new quantization
+///
+/// Don't copy the factor of another quantization with the same number of bits, measure it:
+///
+/// 1. Index the datasets above with the new quantization, and with TurboQuant 4 bits as the
+///    reference, in shards of several segments (the sweep had 7).
+/// 2. Measure recall@`limit` against exact search, without rescoring. If it matches the
+///    reference, the factor is 1 and [`QuantizationConfig::rescores_by_default`] is `false`.
+/// 3. Otherwise search with `rescoring_strategy: by_shard`, `rescore: true` and an explicit
+///    `oversampling` of 1 to 8 or more, at `limit` 10 and 100. The shard then rescores
+///    `oversampling * limit` candidates.
+/// 4. Take the smallest whole factor that matches the reference on each dataset, not only on
+///    average. [`MAX_EXTRA_CANDIDATES`] caps it at 6 for `limit` 100, and at 1.5 for 1000.
+/// 5. Confirm with `auto`, with the original vectors in RAM and on `memory: cold`, in one and in
+///    several segments: segments in RAM share the candidates differently.
 #[expect(
     deprecated,
     reason = "the structs still have the deprecated `always_ram` field"
