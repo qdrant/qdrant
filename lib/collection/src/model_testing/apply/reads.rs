@@ -19,6 +19,7 @@ use segment::types::{
     VectorNameBuf, WithPayload, WithPayloadInterface, WithVector,
 };
 use serde_json::Value;
+use shard::locked_segment::LockedSegment;
 use shard::query::query_enum::QueryEnum;
 use shard::query::text::TextScoringQuery;
 use shard::query::{FusionInternal, ScoringQuery, ShardPrefetch, ShardQueryRequest};
@@ -1479,13 +1480,16 @@ fn scores_match(a: f32, b: f32) -> bool {
 /// runs.
 ///
 /// Across queries, which only holds while the statistics stay put: each shard's ranking is taken
-/// before and after the others, and when the two agree, the top `top_k` of a shard are the top of
-/// its full ranking (what the scorer's pruning must get right) and the collection's top `limit`
-/// is the merge of the shards'. With `no_proxies` (the optimizer off, and no snapshot proxying
-/// segments) they must agree, and the statistics are exactly the model's: no segment keeps
-/// deleted points in its postings, and no proxy counts a moved point twice. So there every score
-/// is also checked against BM25 by definition, over the model's documents in that shard, unless
-/// append-only mutations left tombstones the index still counts.
+/// before and after the others, and when the two agree and the shard holds the same segments at
+/// both ends, the top `top_k` of a shard are the top of its full ranking (what the scorer's pruning
+/// must get right) and the collection's top `limit` is the merge of the shards'. Equal rankings
+/// alone are not enough: when an optimization or a snapshot ends, the points of its temp segment
+/// move into another segment, and a query that listed both before the move and reads them after it
+/// counts those points twice, for that one query. With `no_proxies` (the optimizer off, and no
+/// snapshot proxying segments) they must agree, and the statistics are exactly the model's: no
+/// segment keeps deleted points in its postings, and no proxy counts a moved point twice. So there
+/// every score is also checked against BM25 by definition, over the model's documents in that
+/// shard, unless append-only mutations left tombstones the index still counts.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_query_text(
     collection: &Collection,
@@ -1555,9 +1559,11 @@ pub(super) async fn apply_query_text(
         .shard_number
         .get();
 
+    let mut segments_before = Vec::with_capacity(shard_count as usize);
     let mut exact_stats_before = Vec::with_capacity(shard_count as usize);
     let mut before = Vec::with_capacity(shard_count as usize);
     for shard_id in 0..shard_count {
+        segments_before.push(shard_segments(collection, shard_id).await);
         exact_stats_before.push(exact_stats_layout(collection, shard_id).await);
         before.push(run(ShardSelectorInternal::ShardId(shard_id), QUERY_TEXT_ALL).await);
     }
@@ -1579,9 +1585,11 @@ pub(super) async fn apply_query_text(
     }
     let mut after = Vec::with_capacity(shard_count as usize);
     let mut exact_stats_after = Vec::with_capacity(shard_count as usize);
+    let mut segments_after = Vec::with_capacity(shard_count as usize);
     for shard_id in 0..shard_count {
         after.push(run(ShardSelectorInternal::ShardId(shard_id), QUERY_TEXT_ALL).await);
         exact_stats_after.push(exact_stats_layout(collection, shard_id).await);
+        segments_after.push(shard_segments(collection, shard_id).await);
     }
 
     // Across the collection. Exactly the matches only below the undersampling threshold: from
@@ -1620,6 +1628,8 @@ pub(super) async fn apply_query_text(
             shard_stable || !no_proxies,
             "{shard_ctx}: the same query scored differently twice with no proxy in the shard",
         );
+        let shard_stable =
+            shard_stable && segments_before[shard_id as usize] == segments_after[shard_id as usize];
         stable &= shard_stable;
         if shard_stable {
             for (cut, top) in &tops[shard_id as usize] {
@@ -1906,6 +1916,23 @@ fn check_merge(points: &[ScoredPoint], shards: &[Vec<ScoredPoint>], limit: usize
             point.id,
         );
     }
+}
+
+/// The segments of one shard, and whether each is behind a proxy. Unchanged over a series of
+/// queries, no points moved between segments under them.
+async fn shard_segments(collection: &Collection, shard_id: u32) -> Option<Vec<(SegmentId, bool)>> {
+    let holder = collection.shards_holder.read().await;
+    let segments = holder
+        .get_shard(shard_id)?
+        .local_segments_for_test()
+        .await?;
+    let segments = segments.read();
+    let mut ids: Vec<_> = segments
+        .iter()
+        .map(|(id, segment)| (id, matches!(segment, LockedSegment::Proxy(_))))
+        .collect();
+    ids.sort_unstable();
+    Some(ids)
 }
 
 /// One shard's segments as `(id, appendable, available points)`, when its text statistics are
