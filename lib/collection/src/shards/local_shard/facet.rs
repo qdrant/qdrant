@@ -16,6 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::LocalShard;
 use crate::collection_manager::holders::segment_holder::LockedSegment;
+use crate::collection_manager::segment_read_order::{LockPending, SegmentReads};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::operations::types::{CollectionError, CollectionResult};
 
@@ -29,7 +30,7 @@ impl LocalShard {
     ) -> CollectionResult<Vec<FacetValueHit>> {
         let stopping_guard = StoppingGuard::new();
 
-        let spawn_read = |segment: LockedSegment| {
+        let spawn_read = |segment: LockedSegment, lock_pending: LockPending| {
             let request = Arc::clone(&request);
             let is_stopped = stopping_guard.get_is_stopped();
 
@@ -40,6 +41,7 @@ impl LocalShard {
                 let work = || {
                     let get_segment = segment.get();
                     let read_segment = get_segment.read();
+                    drop(lock_pending);
 
                     read_segment.facet(&request, &is_stopped)
                 };
@@ -48,18 +50,10 @@ impl LocalShard {
             AbortOnDropHandle::new(task)
         };
 
-        let all_reads = {
-            let segments_lock = self.segments.read();
-
-            tokio::time::timeout(
-                timeout,
-                try_join_all(
-                    segments_lock
-                        .non_appendable_then_appendable_segments()
-                        .map(spawn_read),
-                ),
-            )
-        }
+        let segment_reads = SegmentReads::new(&self.segments.read());
+        let all_reads = tokio::time::timeout(timeout, async {
+            try_join_all(segment_reads.spawn(spawn_read).await).await
+        })
         .await
         .map_err(|_: Elapsed| CollectionError::timeout(timeout, "facet"))??;
 
@@ -150,7 +144,7 @@ impl LocalShard {
     ) -> CollectionResult<BTreeSet<FacetValue>> {
         let stopping_guard = StoppingGuard::new();
 
-        let spawn_read = |segment: LockedSegment| {
+        let spawn_read = |segment: LockedSegment, lock_pending: LockPending| {
             let request = Arc::clone(&request);
 
             let is_stopped = stopping_guard.get_is_stopped();
@@ -162,6 +156,7 @@ impl LocalShard {
                 let work = || {
                     let get_segment = segment.get();
                     let read_segment = get_segment.read();
+                    drop(lock_pending);
 
                     read_segment.unique_values(&request.key, request.filter.as_ref(), &is_stopped)
                 };
@@ -171,18 +166,10 @@ impl LocalShard {
             AbortOnDropHandle::new(task)
         };
 
-        let all_reads = {
-            let segments_lock = self.segments.read();
-
-            tokio::time::timeout(
-                timeout,
-                try_join_all(
-                    segments_lock
-                        .non_appendable_then_appendable_segments()
-                        .map(spawn_read),
-                ),
-            )
-        }
+        let segment_reads = SegmentReads::new(&self.segments.read());
+        let all_reads = tokio::time::timeout(timeout, async {
+            try_join_all(segment_reads.spawn(spawn_read).await).await
+        })
         .await
         .map_err(|_: Elapsed| CollectionError::timeout(timeout, "facet"))??;
 

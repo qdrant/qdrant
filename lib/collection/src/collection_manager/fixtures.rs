@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::ambient;
+use common::types::DeferredBehavior;
 use rand::RngExt;
 use rand::rngs::ThreadRng;
 use segment::data_types::named_vectors::NamedVectors;
@@ -18,11 +19,13 @@ use segment::types::{Distance, HnswGlobalConfig, Payload, PointIdType, SeqNumber
 use shard::operations::optimization::OptimizerThresholds;
 use shard::optimizers::config::SegmentOptimizerConfig;
 use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::update::upsert_points;
 
-use crate::collection_manager::holders::segment_holder::SegmentHolder;
+use crate::collection_manager::holders::segment_holder::{LockedSegment, SegmentHolder};
 use crate::collection_manager::optimizers::indexing_optimizer::IndexingOptimizer;
 use crate::collection_manager::optimizers::merge_optimizer::MergeOptimizer;
 use crate::config::CollectionParams;
+use crate::operations::point_ops::PointStructPersisted;
 use crate::operations::types::VectorsConfig;
 use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::optimizers_builder::build_segment_optimizer_config;
@@ -295,4 +298,80 @@ pub(crate) fn get_indexing_optimizer(
         segment_config,
         HnswGlobalConfig::default(),
     )
+}
+
+/// Runs `read` while an upsert of `point` moves it out of the non-appendable segment that holds it
+/// into an appendable one, and returns the result of `read`.
+///
+/// The order is the one that hides the point from a read of all segments at once: the appendable
+/// segments are read before the move, the segment that held the point after it. The test holds
+/// that segment as any earlier read would. The upsert, then `read`, wait for it, in this order;
+/// the read of the appendable segments waits for neither.
+///
+/// `gathers_statistics`: `read` first visits all segments for statistics, and lists the segments
+/// again to read them. The upsert then starts between the two.
+// The locks held across the awaits are what forces the order
+#[allow(clippy::await_holding_lock)]
+pub async fn read_while_point_moves<T: Send + 'static>(
+    holder: &LockedSegmentHolder,
+    point: PointStructPersisted,
+    gathers_statistics: bool,
+    read: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let step = || tokio::time::sleep(Duration::from_millis(200));
+    let id = point.id;
+    let holds = |segment: &LockedSegment| {
+        let segment = segment.get();
+        let segment = segment.read();
+        segment.has_point(id, DeferredBehavior::VisibleOnly)
+    };
+    let (non_appendable, appendable) = holder.read().split_segments();
+    let source = non_appendable.iter().find(|segment| holds(segment));
+    let source = source
+        .expect("a non-appendable segment holds the point")
+        .clone();
+    assert!(!appendable.iter().any(holds));
+
+    // The same segments, for the upsert not to need the holder that `read` waits for
+    let mut twin = SegmentHolder::default();
+    for segment in non_appendable.iter().chain(&appendable) {
+        twin.add_new_locked(segment.clone());
+    }
+
+    let start_upsert = || {
+        let earlier_read = source.get().read();
+        let upsert = std::thread::spawn(move || {
+            let _scope = ambient::test_guard();
+            upsert_points(&twin, 1_000_000, &[point], None).unwrap()
+        });
+        (earlier_read, upsert)
+    };
+
+    let (read, earlier_read, upsert) = if gathers_statistics {
+        // Stop the statistics at the appendable segments, then the holder's lock stops the read
+        let stops: Vec<_> = appendable.iter().map(|s| s.get().write()).collect();
+        let read = tokio::spawn(read);
+        step().await;
+        let stop = holder.write();
+        drop(stops);
+        std::thread::sleep(Duration::from_millis(200));
+        let (earlier_read, upsert) = start_upsert();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(stop);
+        (read, earlier_read, upsert)
+    } else {
+        let (earlier_read, upsert) = start_upsert();
+        step().await;
+        (tokio::spawn(read), earlier_read, upsert)
+    };
+    step().await;
+    drop(earlier_read);
+    upsert.join().unwrap();
+    let result = read.await.unwrap();
+
+    assert!(
+        !holds(&source) && appendable.iter().any(holds),
+        "the upsert moved the point"
+    );
+    result
 }

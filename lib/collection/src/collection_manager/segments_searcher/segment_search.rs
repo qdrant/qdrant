@@ -14,6 +14,7 @@ use shard::segment_holder::quantization::ShardQuantization;
 
 use super::search_plan::{Sampling, SegmentSearch, SegmentSearchInput, plan_segment_search};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
+use crate::collection_manager::segment_read_order::LockPending;
 use crate::config::RescoringStrategy;
 use crate::operations::types::{CollectionError, CollectionResult};
 
@@ -47,8 +48,10 @@ pub(super) struct SegmentResult {
 /// * `rescoring` - How a search that rescores is executed, see `search_plan`
 /// * `shard_quantization` - Quantization configs of all segments of the shard
 /// * `segment_query_context` - Additional context for the search
+/// * `lock_pending` - Dropped once the segment is locked
 ///
 /// Returns the results of each request of the batch.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search_in_segment(
     segment: LockedSegment,
     request: Arc<CoreSearchRequestBatch>,
@@ -57,6 +60,7 @@ pub(super) fn search_in_segment(
     shard_quantization: &ShardQuantization,
     segment_query_context: &SegmentQueryContext,
     timeout: Duration,
+    lock_pending: LockPending,
 ) -> CollectionResult<Vec<SegmentResult>> {
     if segment_query_context.is_stopped() {
         return Err(CollectionError::cancelled(
@@ -74,6 +78,7 @@ pub(super) fn search_in_segment(
     let Some(read_segment) = locked_segment.try_read_for(timeout) else {
         return Err(CollectionError::timeout(timeout, "batch search"));
     };
+    drop(lock_pending);
 
     let shared_filters = share_group_filters(&groups, &*read_segment, segment_query_context)?;
 
