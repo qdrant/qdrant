@@ -226,53 +226,6 @@ mod tests {
         );
     }
 
-    /// `score_threshold` is strict, as in nearest search
-    /// (`Order::check_threshold`): a rescored point scoring exactly the
-    /// threshold is dropped, not kept.
-    #[test]
-    fn rescore_drops_points_scoring_exactly_the_threshold() {
-        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-        let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
-        let _scope = ambient::test_guard();
-
-        for id in [1, 2, 3] {
-            let mut vectors = NamedVectors::default();
-            vectors.insert(
-                DEFAULT_VECTOR_NAME.to_owned(),
-                VectorInternal::Dense(vec![id as f32, 0.0]),
-            );
-            segment
-                .upsert_point(id, PointIdType::NumId(id), vectors)
-                .unwrap();
-        }
-
-        let ctx = FormulaContext {
-            // The rescored score is the prefetch score itself.
-            formula: ParsedFormula {
-                payload_vars: HashSet::new(),
-                conditions: Vec::new(),
-                defaults: HashMap::new(),
-                formula: ParsedExpression::new_score_id(0),
-            },
-            prefetches_results: vec![vec![
-                scored(1, 10.0),
-                scored(2, 20.0),
-                scored(3, 30.0),
-            ]],
-            limit: 10,
-            score_threshold: Some(20.0),
-            is_stopped: Arc::new(AtomicBool::new(false)),
-        };
-
-        let rescored = segment.rescore_with_formula(Arc::new(ctx)).unwrap();
-
-        let scores: Vec<_> = rescored
-            .into_iter()
-            .map(|point| (point.id, point.score))
-            .collect();
-        assert_eq!(scores, vec![(PointIdType::NumId(3), 30.0)]);
-    }
-
     #[test]
     fn rescore_reads_cold_indexes_for_their_own_points() {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();

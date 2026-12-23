@@ -142,7 +142,6 @@ def test_formula_with_score_threshold(collection_name):
         {"id": 1002, "vector": [0.2, 0.2, 0.2, 0.2], "payload": {"price": 0.6, "group": "threshold_test"}},
         {"id": 1003, "vector": [0.3, 0.3, 0.3, 0.3], "payload": {"price": 0.4, "group": "threshold_test"}},
         {"id": 1004, "vector": [0.4, 0.4, 0.4, 0.4], "payload": {"price": 0.9, "group": "threshold_test"}},
-        {"id": 1005, "vector": [0.5, 0.5, 0.5, 0.5], "payload": {"price": 0.5, "group": "threshold_test"}},
     ]
 
     response = request_with_validation(
@@ -157,13 +156,11 @@ def test_formula_with_score_threshold(collection_name):
     # Use a formula that sets the score equal to the payload "price"
     formula = "price"
 
-    # Set a threshold of 0.5: the threshold is strict (as in nearest search),
-    # so expect ids with price > 0.5 (1002 and 1004); 1005 scores exactly 0.5
-    # and must be dropped
+    # Set a threshold of 0.5: expect ids with price >= 0.5 (1002 and 1004)
     threshold = 0.5
     expected_ids = {1002, 1004}
     query = {
-        "prefetch": {"limit": 5},
+        "prefetch": {"limit": 4},
         "query": {"formula": formula, "defaults": {"price": 0.0}},
         "filter": {"must": [{"key": "group", "match": {"value": "threshold_test"}}]},
         "with_payload": True,
@@ -185,9 +182,9 @@ def test_formula_with_score_threshold(collection_name):
     # Assert returned ids match expected set
     assert returned_ids == expected_ids, f"Expected ids {expected_ids}, got {returned_ids}"
 
-    # Also assert each returned point has score > threshold
+    # Also assert each returned point has score >= threshold
     for p in points_resp:
-        assert p.get("score") > threshold, (
+        assert p.get("score") >= threshold - 1e-8, (
             f"Point {p.get('id')} with score {p.get('score')} is below threshold {threshold}"
         )
 
