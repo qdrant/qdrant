@@ -6,6 +6,7 @@ use geo::{Coord, Distance, Haversine, Intersects, LineString, Point, Polygon};
 use geohash::{Direction, GeohashError, decode, decode_bbox, encode};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
+use smallvec::SmallVec;
 
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::types::{GeoBoundingBox, GeoPoint, GeoPolygon, GeoRadius};
@@ -176,6 +177,12 @@ impl GeoHash {
         GeoHash::new_from_parts(self.0, new_len as u64)
     }
 
+    /// Number of leading characters that both hashes have in common.
+    fn common_prefix_len(&self, other: GeoHash) -> usize {
+        let same_chars = (self.0 ^ other.0).leading_zeros() / GeoHash::CHAR_BITS;
+        (same_chars as usize).min(self.len()).min(other.len())
+    }
+
     pub fn starts_with(&self, other: GeoHash) -> bool {
         if self.len() < other.len() {
             // other is longer than self
@@ -204,6 +211,26 @@ impl From<GeoPoint> for Coord<f64> {
             x: point.lon.0,
             y: point.lat.0,
         }
+    }
+}
+
+/// Call `f` once for each distinct prefix of `geo_hashes`, from the empty one to the full hashes,
+/// in no particular order.
+pub fn for_each_distinct_prefix(
+    geo_hashes: impl IntoIterator<Item = GeoHash>,
+    mut f: impl FnMut(GeoHash),
+) {
+    // Points rarely have more than a few locations
+    let mut geo_hashes: SmallVec<[GeoHash; 8]> = geo_hashes.into_iter().collect();
+    // Among the preceding hashes in ascending order, the closest one shares the longest prefix
+    geo_hashes.sort_unstable();
+    let mut previous = None;
+    for geo_hash in geo_hashes {
+        let first_new_len = previous.map_or(0, |previous| geo_hash.common_prefix_len(previous) + 1);
+        for len in first_new_len..=geo_hash.len() {
+            f(geo_hash.truncate(len));
+        }
+        previous = Some(geo_hash);
     }
 }
 
@@ -674,6 +701,36 @@ mod tests {
         lat: OrderedFloat(40.75798),
         lon: OrderedFloat(-73.991516),
     };
+
+    #[test]
+    fn distinct_prefixes() {
+        let sets: [&[&str]; 7] = [
+            &[],
+            &["dr5ruj4477kd"],
+            &["dr5ruj4477kd", "dr5ruj4477kd"],
+            &[
+                "dr5ruj4477kd",
+                "u33dc0cppjs7",
+                "dr5ruj4477ke",
+                "dr5000000000",
+            ],
+            // `0` is the character with all bits unset
+            &["d", "d0", "d00", "d000", ""],
+            &["d00", "d", "d01", "d0"],
+            &["000000000000", "0", "zzzzzzzzzzzz"],
+        ];
+        for set in sets {
+            let hashes: Vec<_> = set.iter().map(|s| GeoHash::new(s).unwrap()).collect();
+            let expected: std::collections::BTreeSet<_> = hashes
+                .iter()
+                .flat_map(|hash| (0..=hash.len()).map(|len| hash.truncate(len)))
+                .collect();
+            let mut prefixes = Vec::new();
+            for_each_distinct_prefix(hashes, |prefix| prefixes.push(prefix));
+            prefixes.sort_unstable();
+            assert!(prefixes.into_iter().eq(expected), "{set:?}");
+        }
+    }
 
     #[test]
     fn geohash_ordering() {

@@ -10,7 +10,9 @@ use itertools::Itertools;
 
 use super::super::read_ops::{GeoIndexRead, default_counts_of_hashes_batch};
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::geo_hash::{GeoHash, encode_max_precision};
+use crate::index::field_index::geo_hash::{
+    GeoHash, encode_max_precision, for_each_distinct_prefix,
+};
 use crate::index::field_index::utils::check_each_sequential;
 use crate::index::payload_config::StorageType;
 use crate::types::GeoPoint;
@@ -177,16 +179,9 @@ impl InMemoryGeoIndex {
     }
 
     pub(super) fn increment_hash_point_counts(&mut self, geo_hashes: &[GeoHash]) {
-        let mut seen_hashes: AHashSet<GeoHash> = Default::default();
-
-        for geo_hash in geo_hashes {
-            for i in 0..=geo_hash.len() {
-                let sub_geo_hash = geo_hash.truncate(i);
-                if seen_hashes.insert(sub_geo_hash) {
-                    *self.points_per_hash.entry(sub_geo_hash).or_insert(0) += 1;
-                }
-            }
-        }
+        for_each_distinct_prefix(geo_hashes.iter().copied(), |sub_geo_hash| {
+            *self.points_per_hash.entry(sub_geo_hash).or_insert(0) += 1;
+        });
     }
 
     fn decrement_hash_value_counts(&mut self, geo_hash: GeoHash) {
@@ -206,24 +201,18 @@ impl InMemoryGeoIndex {
     }
 
     fn decrement_hash_point_counts(&mut self, geo_hashes: impl IntoIterator<Item = GeoHash>) {
-        let mut seen_hashes: AHashSet<GeoHash> = Default::default();
-        for geo_hash in geo_hashes {
-            for i in 0..=geo_hash.len() {
-                let sub_geo_hash = geo_hash.truncate(i);
-                if seen_hashes.insert(sub_geo_hash) {
-                    match self.points_per_hash.entry(sub_geo_hash) {
-                        Entry::Occupied(mut entry) => *entry.get_mut() -= 1,
-                        Entry::Vacant(entry) => {
-                            debug_assert!(
-                                false,
-                                "Hash point count is not found for hash: {sub_geo_hash}",
-                            );
-                            entry.insert(0);
-                        }
-                    }
+        for_each_distinct_prefix(geo_hashes, |sub_geo_hash| {
+            match self.points_per_hash.entry(sub_geo_hash) {
+                Entry::Occupied(mut entry) => *entry.get_mut() -= 1,
+                Entry::Vacant(entry) => {
+                    debug_assert!(
+                        false,
+                        "Hash point count is not found for hash: {sub_geo_hash}",
+                    );
+                    entry.insert(0);
                 }
             }
-        }
+        });
     }
 }
 

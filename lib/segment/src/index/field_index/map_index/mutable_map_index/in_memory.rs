@@ -1,8 +1,9 @@
 use std::borrow::{Borrow, Cow};
+use std::collections::BTreeSet;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
 use std::iter;
 
+use ahash::HashMap;
 use blobstore::Blob;
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
@@ -44,7 +45,7 @@ where
 {
     pub(in crate::index::field_index::map_index) fn empty(prefix_index: bool) -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::default(),
             point_to_values: Vec::new(),
             indexed_points: 0,
             values_count: 0,

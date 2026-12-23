@@ -76,7 +76,13 @@ where
             flatten_values.extend(payload_values);
         }
         let flatten_values: Vec<<N as MapIndexKey>::Owned> =
-            flatten_values.into_iter().map_into().unique().collect();
+            flatten_values.into_iter().map_into().collect();
+        // Most points have a single value: don't hash it only to find that it is unique.
+        let flatten_values = if flatten_values.len() > 1 {
+            flatten_values.into_iter().unique().collect()
+        } else {
+            flatten_values
+        };
 
         if self.point_to_values.len() <= id as usize {
             self.point_to_values.resize_with(id as usize + 1, Vec::new);
