@@ -62,6 +62,23 @@ fn matching_entry() {
 }
 
 #[test]
+fn reports_repeatedly_until_dropped() {
+    let (sender, reports) = mpsc::channel();
+    let guard = report_until_dropped(Duration::from_millis(10), move |elapsed| {
+        sender.send(elapsed).unwrap();
+    });
+
+    let first = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(first < second);
+
+    // The reporting thread stops, which disconnects the channel
+    drop(guard);
+    while reports.recv_timeout(Duration::from_secs(10)).is_ok() {}
+    assert_eq!(reports.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
 fn manager_initializes_state_machine_on_construction() {
     let container = Arc::new(container());
     let dir = tempdir();
