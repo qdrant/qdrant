@@ -12,8 +12,8 @@ use rayon::prelude::*;
 use super::codes::Coder;
 use super::config::{
     FINAL_TAIL_BYTES, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
-    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE,
-    LadderConfig, RECORD_STAGES,
+    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE,
+    LADDER_ROUTER_FILE, LadderConfig, RECORD_STAGES,
 };
 use super::env::{FinalNesting, final_bits, final_nested};
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS, write_tail};
@@ -215,6 +215,25 @@ where
             Ok(())
         },
     )?;
+
+    // The same stage codes by point offset
+    atomic_save(
+        &path.join(LADDER_POINT_CODES_FILE),
+        |writer| -> io::Result<()> {
+            let empty = vec![0u8; code_bytes];
+            let mut indexed = ids.iter().copied().enumerate().peekable();
+            for slot in 0..final_slots as PointOffsetType {
+                match indexed.next_if(|&(_, id)| id == slot) {
+                    Some((index, _)) => {
+                        writer.write_all(&codes[index * code_bytes..(index + 1) * code_bytes])?;
+                    }
+                    None => writer.write_all(&empty)?,
+                }
+            }
+            Ok(())
+        },
+    )?;
+    drop(codes);
 
     // Final codes, external id and version of every point offset. A search reads them instead
     // of the vector storage and the id tracker.

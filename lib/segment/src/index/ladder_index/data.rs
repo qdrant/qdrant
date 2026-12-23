@@ -9,7 +9,7 @@ use common::universal_io::{
 use super::codes::Coder;
 use super::config::{
     LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
-    LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig,
+    LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig,
 };
 use super::env::FinalNesting;
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
@@ -27,6 +27,8 @@ pub struct LadderData<S: UniversalRead> {
     pub(super) router: Router,
     /// Stage records by leaf.
     pub(super) records: S,
+    /// Stage codes by point offset.
+    pub(super) point_codes: S,
     /// Final records by point offset.
     pub(super) finals: S,
 }
@@ -40,6 +42,7 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             leaf_offsets: _,
             router: _,
             records: _,
+            point_codes: _,
             finals: _,
         } = self;
         f.debug_struct("LadderData")
@@ -80,7 +83,11 @@ impl<S: UniversalRead> LadderData<S> {
         fs.schedule_open(&path.join(LADDER_CODER_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_ROUTER_FILE), None, None);
-        for file in [LADDER_RECORDS_FILE, LADDER_FINAL_FILE] {
+        for file in [
+            LADDER_RECORDS_FILE,
+            LADDER_POINT_CODES_FILE,
+            LADDER_FINAL_FILE,
+        ] {
             fs.schedule_open(&path.join(file), Some(records_open_options()), None);
         }
     }
@@ -186,6 +193,10 @@ impl<S: UniversalRead> LadderData<S> {
             Ok(opened)
         };
         let records = open(LADDER_RECORDS_FILE, record_count * config.record_bytes())?;
+        let point_codes = open(
+            LADDER_POINT_CODES_FILE,
+            final_slots * config.point_code_bytes(),
+        )?;
         let finals = open(LADDER_FINAL_FILE, final_slots * config.final_record_bytes())?;
 
         Ok(Self {
@@ -195,6 +206,7 @@ impl<S: UniversalRead> LadderData<S> {
             leaf_offsets,
             router,
             records,
+            point_codes,
             finals,
         })
     }

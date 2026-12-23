@@ -19,10 +19,13 @@ pub const LADDER_ROUTER_FILE: &str = "ladder_router.bin";
 pub const LADDER_CENTROIDS_FILE: &str = "ladder_centroids.bin";
 /// Stage records by leaf. Read by leaf at search.
 pub const LADDER_RECORDS_FILE: &str = "ladder_records.bin";
+/// Stage codes by point offset: what the leaf records hold, for a filter whose points lie in a
+/// few runs of offsets. Read by point at search.
+pub const LADDER_POINT_CODES_FILE: &str = "ladder_point_codes.bin";
 /// Final codes, external id and version by point offset. Read by point at search.
 pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
 
-pub const LADDER_FORMAT_VERSION: u32 = 5;
+pub const LADDER_FORMAT_VERSION: u32 = 6;
 
 /// Stages of the coder a record holds.
 pub const RECORD_STAGES: usize = 2;
@@ -62,6 +65,11 @@ impl LadderConfig {
         RECORD_ID_BYTES + self.stage_bytes.iter().sum::<usize>()
     }
 
+    /// Bytes of the stage codes of a point.
+    pub fn point_code_bytes(&self) -> usize {
+        self.stage_bytes.iter().sum::<usize>()
+    }
+
     pub fn final_record_bytes(&self) -> usize {
         self.final_code_bytes + FINAL_TAIL_BYTES
     }
@@ -87,6 +95,7 @@ pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
         path.join(LADDER_ROUTER_FILE),
         path.join(LADDER_CENTROIDS_FILE),
         path.join(LADDER_RECORDS_FILE),
+        path.join(LADDER_POINT_CODES_FILE),
         path.join(LADDER_FINAL_FILE),
     ]
 }

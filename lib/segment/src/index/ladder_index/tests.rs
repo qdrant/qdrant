@@ -224,13 +224,24 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             lte: None,
         },
     )));
+    // Every plan of a filter: narrow, then with no narrow budget (the range goes by its stage
+    // codes, the group through the leaves as a list of points), then with no budget at all
+    // (through the leaves, the filter asked as the payload index gives it)
     let default_knobs = filter_knobs();
-    let mut filtered_by_plan = Vec::new();
-    for narrow_bytes in [default_knobs.narrow_bytes, 0] {
-        set_filter_knobs_for_test(LadderFilterKnobs {
-            narrow_bytes,
+    let plans = [
+        default_knobs,
+        LadderFilterKnobs {
+            narrow_bytes: 0,
             leaf_bytes: default_knobs.leaf_bytes,
-        });
+        },
+        LadderFilterKnobs {
+            narrow_bytes: 0,
+            leaf_bytes: 0,
+        },
+    ];
+    let mut filtered_by_plan = Vec::new();
+    for knobs in plans {
+        set_filter_knobs_for_test(knobs);
         let mut filtered = Vec::new();
         for filter in [&group, &rank] {
             let mut hits = 0;
@@ -242,10 +253,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
                 filtered.push(found);
             }
             let recall = hits as f64 / (queries.len() * TOP) as f64;
-            assert!(
-                recall >= 0.9,
-                "filtered recall {recall}, narrow {narrow_bytes}"
-            );
+            assert!(recall >= 0.9, "filtered recall {recall} with {knobs:?}");
         }
         filtered_by_plan.push(filtered);
     }
@@ -264,15 +272,9 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
     }
 
-    // Filtered, through the leaves (the budget of the last pass is still set) and narrow
-    for (narrow_bytes, expected) in [0, default_knobs.narrow_bytes]
-        .into_iter()
-        .zip(filtered_by_plan.iter().rev())
-    {
-        set_filter_knobs_for_test(LadderFilterKnobs {
-            narrow_bytes,
-            leaf_bytes: default_knobs.leaf_bytes,
-        });
+    // Filtered, every plan again
+    for (knobs, expected) in plans.into_iter().zip(&filtered_by_plan) {
+        set_filter_knobs_for_test(knobs);
         let cold = ColdFs::new(&path);
         let read_only =
             ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
@@ -282,7 +284,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
                 let (found, cost) = cold.measure(|| search(&read_only, query, Some(filter), None));
                 assert_eq!(Some(&found), expected.next());
                 if index == 0 {
-                    println!("narrow budget {narrow_bytes}: first filtered query {cost}");
+                    println!("{knobs:?}: first filtered query {cost}");
                 }
             }
         }
