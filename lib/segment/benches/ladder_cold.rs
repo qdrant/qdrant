@@ -15,8 +15,10 @@
 //! - `LADDER_VARIANT`: `ladder` (default), `hnsw` (default HNSW config, original vectors in
 //!   the vector storage), `hnsw-inline` (HNSW with `inline_storage` and int8 scalar
 //!   quantization, quantile 0.99). `LADDER_BASELINE=hnsw` is the old spelling of `hnsw`.
+//!   `LADDER_INLINE_QUANT` picks the quantization of the neighbor vectors of `hnsw-inline`:
+//!   `int8` (default), or `turbo1`, `turbo2`, `turbo4`, `turbo8` for TurboQuant of that many bits.
 //! - `LADDER_POINTS` (100000), `LADDER_DISTANCE` (`dot` or `cosine`, default `dot`),
-//!   `LADDER_DATATYPE` (`f32`, default, or `f16` elements in the vector storage).
+//!   `LADDER_DATATYPE` (`f32`, default, `f16`, or `turbo16` elements in the vector storage).
 //! - `LADDER_ID_TRACKER`: `cold` (default, the disk-resident id tracker of the serverless
 //!   mode), `pinned`, `default`.
 //! - `LADDER_PAYLOADS`: `none` (default), `synthetic` (the fields `tenant`, `label`, `num`,
@@ -289,7 +291,21 @@ struct Config {
     datatype: Option<VectorStorageDatatype>,
 }
 
+/// Quantization of the neighbor vectors of HNSW with inline storage, by its short name.
+fn inline_quant() -> String {
+    env_or("LADDER_INLINE_QUANT", "int8".to_owned())
+}
+
 impl Config {
+    fn datatype_name(&self) -> &'static str {
+        match self.datatype {
+            None => "f32",
+            Some(VectorStorageDatatype::Float16) => "f16",
+            Some(VectorStorageDatatype::Turbo16) => "turbo16",
+            Some(other) => panic!("datatype {other:?} is not one the bench sets"),
+        }
+    }
+
     fn from_env() -> Self {
         let variant = match (
             std::env::var("LADDER_VARIANT").as_deref(),
@@ -434,7 +450,8 @@ impl Config {
             datatype: match std::env::var("LADDER_DATATYPE").as_deref() {
                 Err(_) | Ok("f32") => None,
                 Ok("f16") => Some(VectorStorageDatatype::Float16),
-                Ok(other) => panic!("LADDER_DATATYPE={other}: expected f32 or f16"),
+                Ok("turbo16") => Some(VectorStorageDatatype::Turbo16),
+                Ok(other) => panic!("LADDER_DATATYPE={other}: expected f32, f16 or turbo16"),
             },
             filter_phases: env_or("LADDER_FILTER_PHASES", "nocache,cold,warm".to_owned())
                 .split(',')
@@ -495,7 +512,10 @@ impl Config {
             }
         }
         if self.datatype.is_some() {
-            key["datatype"] = json!("f16");
+            key["datatype"] = json!(self.datatype_name());
+        }
+        if self.variant == Variant::HnswInline && inline_quant() != "int8" {
+            key["inline_quantization"] = json!(inline_quant());
         }
         if let Some(train_points) = kmeans_train_points() {
             key["kmeans_train_points"] = json!(train_points);
@@ -1612,10 +1632,15 @@ fn main() {
                             hnsw["memory"] = json!(memory);
                         }
                         let quantization = inline.then(|| {
-                            serde_json::from_value::<QuantizationConfig>(
-                                json!({"scalar": {"type": "int8", "quantile": 0.99}}),
-                            )
-                            .unwrap()
+                            let config = match inline_quant().as_str() {
+                                "int8" => json!({"scalar": {"type": "int8", "quantile": 0.99}}),
+                                "turbo1" => json!({"turbo": {"bits": "bits1"}}),
+                                "turbo2" => json!({"turbo": {"bits": "bits2"}}),
+                                "turbo4" => json!({"turbo": {"bits": "bits4"}}),
+                                "turbo8" => json!({"turbo": {"bits": "bits8"}}),
+                                other => panic!("LADDER_INLINE_QUANT={other}: unknown name"),
+                            };
+                            serde_json::from_value::<QuantizationConfig>(config).unwrap()
                         });
                         (
                             Indexes::Hnsw(serde_json::from_value(hnsw).unwrap()),
@@ -1737,6 +1762,10 @@ fn main() {
     base.insert("dim".to_owned(), json!(dim));
     base.insert("distance".to_owned(), json!(cfg.distance_name()));
     base.insert("variant".to_owned(), json!(cfg.variant.name()));
+    base.insert("datatype".to_owned(), json!(cfg.datatype_name()));
+    if cfg.variant == Variant::HnswInline {
+        base.insert("inline_quantization".to_owned(), json!(inline_quant()));
+    }
     if let Ok(server) = std::env::var("LADDER_S3_SERVER") {
         // What answers at `LADDER_S3_ENDPOINT`, in words, for whoever reads the rows of mode `s3`
         base.insert("s3_server".to_owned(), json!(server));
