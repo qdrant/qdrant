@@ -163,6 +163,11 @@ pub struct SegmentOptimizerConfig {
     pub payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
     /// See [`CacheAfterBuild`].
     pub cache_after_build: CacheAfterBuild,
+    /// Moves the points of an optimization's temp segment into another appendable segment when
+    /// it finishes, if it holds at most this many, see `SegmentHolder::release_tmp_segment`. A
+    /// node setting, wired in via [`SegmentOptimizerConfig::with_temp_segment_absorb_max_points`].
+    /// `0` always keeps the temp segment.
+    pub temp_segment_absorb_max_points: usize,
 }
 
 impl SegmentOptimizerConfig {
@@ -187,6 +192,11 @@ impl SegmentOptimizerConfig {
     #[must_use]
     pub fn with_live_vector_names(mut self, provider: LiveVectorNamesProvider) -> Self {
         self.live_vector_names = Some(provider);
+        self
+    }
+
+    pub fn with_temp_segment_absorb_max_points(mut self, max_points: usize) -> Self {
+        self.temp_segment_absorb_max_points = max_points;
         self
     }
 

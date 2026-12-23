@@ -439,21 +439,6 @@ impl SnapshotStorageManager {
         }
     }
 
-    pub async fn get_stored_file(
-        &self,
-        storage_path: &Path,
-        local_path: &Path,
-    ) -> CollectionResult<()> {
-        match self {
-            SnapshotStorageManager::LocalFS(storage_impl) => {
-                storage_impl.get_stored_file(storage_path, local_path).await
-            }
-            SnapshotStorageManager::Cloud(storage_impl) => {
-                storage_impl.get_stored_file(storage_path, local_path).await
-            }
-        }
-    }
-
     /// Get the storage path for a collection snapshot, confined to `snapshots_path`
     pub fn get_snapshot_path(
         &self,
@@ -615,23 +600,6 @@ impl SnapshotStorageLocalFS {
         get_snapshot_description(target_path).await
     }
 
-    async fn get_stored_file(
-        &self,
-        storage_path: &Path,
-        local_path: &Path,
-    ) -> CollectionResult<()> {
-        if let Some(target_dir) = local_path.parent()
-            && !target_dir.exists()
-        {
-            fs::create_dir_all(target_dir)?;
-        }
-
-        if storage_path != local_path {
-            move_file(&storage_path, &local_path).await?;
-        }
-        Ok(())
-    }
-
     /// Get absolute file path for a full snapshot by name
     ///
     /// This enforces the file to be inside the snapshots directory
@@ -725,23 +693,6 @@ impl SnapshotStorageCloud {
         snapshot_storage_ops::get_snapshot_description(&self.client, target_path).await
     }
 
-    async fn get_stored_file(
-        &self,
-        storage_path: &Path,
-        local_path: &Path,
-    ) -> CollectionResult<()> {
-        if let Some(target_dir) = local_path.parent()
-            && !target_dir.exists()
-        {
-            fs::create_dir_all(target_dir)?;
-        }
-        if storage_path != local_path {
-            // download snapshot from cloud storage to local path
-            snapshot_storage_ops::download_snapshot(&self.client, storage_path, local_path).await?;
-        }
-        Ok(())
-    }
-
     /// `snapshot_name` must pass [`validate_snapshot_name`] first: unlike the local filesystem,
     /// object storage has no `canonicalize` to confine the key afterwards.
     fn get_snapshot_path(snapshots_path: &Path, snapshot_name: &str) -> PathBuf {
@@ -796,8 +747,8 @@ mod tests {
     use std::sync::Arc;
 
     use futures::TryStreamExt;
-    use object_store::ObjectStore;
     use object_store::memory::InMemory;
+    use object_store::{ObjectStore, PutPayload};
 
     use super::*;
 
@@ -958,9 +909,11 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "my.snapshot");
 
-        let restored = temp_dir.path().join("restored.snapshot");
-        manager.get_stored_file(target, &restored).await.unwrap();
-        assert_eq!(fs::read(&restored).unwrap(), b"snapshot bytes");
+        let restored = manager
+            .get_snapshot_file(target, temp_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&*restored).unwrap(), b"snapshot bytes");
 
         assert!(manager.delete_snapshot(target).await.unwrap());
         assert!(matches!(
@@ -1081,8 +1034,6 @@ mod tests {
     /// Objects outside the prefix are invisible: not listed, not readable, not deletable.
     #[tokio::test]
     async fn object_storage_prefix_cannot_be_escaped_by_reads_lists_and_deletes() {
-        use object_store::PutPayload;
-
         let bucket = Arc::new(InMemory::new());
         // Two objects outside the prefix, one of them at the exact key a
         // caller would reach without the prefix.
@@ -1113,11 +1064,11 @@ mod tests {
                 "listing {probe:?} leaked {listed:?} from outside the prefix"
             );
 
-            let download = temp_dir.path().join("download.snapshot");
+            // Paths without a file name are rejected before the download
             assert!(
                 matches!(
-                    manager.get_stored_file(path, &download).await,
-                    Err(CollectionError::NotFound { .. })
+                    manager.get_snapshot_file(path, temp_dir.path()).await,
+                    Err(CollectionError::NotFound { .. } | CollectionError::BadRequest { .. })
                 ),
                 "download of {probe:?} reached outside the prefix"
             );

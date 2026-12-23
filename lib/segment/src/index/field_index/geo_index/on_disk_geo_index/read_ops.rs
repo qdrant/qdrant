@@ -31,6 +31,14 @@ impl<S: UniversalRead> GeoIndexRead for OnDiskGeoIndex<S> {
         OnDiskGeoIndex::values_of_hash(self, hash)
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        OnDiskGeoIndex::counts_of_hashes_batch(self, hashes, f)
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,
@@ -48,13 +56,16 @@ impl<S: UniversalRead> GeoIndexRead for OnDiskGeoIndex<S> {
         OnDiskGeoIndex::for_each_matching_value(self, items, check_fn, on_match)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
         OnDiskGeoIndex::values_count(self, idx)
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
-        OnDiskGeoIndex::get_values(self, idx)
-            .map(|iter| Box::new(iter) as Box<dyn Iterator<Item = GeoPoint> + '_>)
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
+        Ok(OnDiskGeoIndex::get_values(self, idx)?
+            .map(|iter| Box::new(iter) as Box<dyn Iterator<Item = GeoPoint> + '_>))
     }
 
     fn iterator(

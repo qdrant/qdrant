@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref as _;
-use std::sync::Arc;
+use std::path::PathBuf;
 
-use common::ambient::AmbientFutureExt;
-use common::reason::reason;
-use common::types::DeferredBehavior;
-use segment::types::{Condition, CustomIdCheckerCondition as _, Filter, ShardKey};
+use segment::types::{CustomIdCheckerCondition as _, Filter, ShardKey};
 use shard::operations::point_ops::UpdateMode;
+use uuid::Uuid;
 
 use super::ShardHolder;
 use crate::config::ShardingMethod;
@@ -19,7 +17,6 @@ use crate::operations::types::{CollectionError, CollectionResult, ReshardingInfo
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::resharding::{ReshardKey, ReshardState, ReshardingStage};
 use crate::shards::shard::{PeerId, ShardId};
-use crate::shards::shard_trait::WaitUntil;
 
 /// Outcome of a resharding pre-check: whether caller should run the operation,
 /// or treat it as already-applied no-op.
@@ -462,9 +459,9 @@ impl ShardHolder {
         replicas
     }
 
-    /// Scale-down resharding only. Delete points that were transferred from target
-    /// shard during scale-down resharding.
-    pub async fn scale_down_cleanup_points(
+    /// Scale-down resharding only. Mark the local shards that stay for cleanup, a cleanup
+    /// triggered later deletes the points copied into them from the target shard.
+    pub async fn mark_scale_down_receivers(
         &self,
         resharding_key: &ReshardKey,
     ) -> CollectionResult<()> {
@@ -472,33 +469,95 @@ impl ShardHolder {
             return Ok(());
         }
 
+        self.mark_receivers(resharding_key.shard_key.as_ref(), resharding_key.shard_id)
+            .await
+    }
+
+    /// Mark local shards of `shard_key` for cleanup, except `leaving`
+    ///
+    /// Proxied shards are marked too, a transfer source keeps its data. Dummy shards are marked
+    /// too, they may load their data again on a restart. The cleanup skips them until then.
+    pub(crate) async fn mark_receivers(
+        &self,
+        shard_key: Option<&ShardKey>,
+        leaving: ShardId,
+    ) -> CollectionResult<()> {
         for (&id, shard) in self.shards.iter() {
-            // Skip shards that do not belong to the resharding shard key
-            if self.shard_id_to_key_mapping.get(&id) != resharding_key.shard_key.as_ref() {
+            if self.shard_id_to_key_mapping.get(&id) != shard_key || id == leaving {
                 continue;
             }
-
-            // Skip target shard
-            if id == resharding_key.shard_id {
+            if !shard.holds_local_data().await && !shard.is_dummy().await {
                 continue;
             }
+            self.cleanup_markers.mark(shard)?;
+        }
+        Ok(())
+    }
 
-            // We only cleanup local shards
-            if !shard.is_local().await {
-                continue;
-            }
+    /// Local shards that have a cleanup marker, with the shard path and marker id
+    pub(crate) fn marked_shards(&self) -> Vec<(ShardId, PathBuf, Uuid)> {
+        self.shards
+            .iter()
+            .filter_map(|(&id, shard)| {
+                let marker = self.cleanup_markers.read(&shard.shard_path)?;
+                Some((id, shard.shard_path.clone(), marker))
+            })
+            .collect()
+    }
 
-            // Remove any points that might have been transferred from target shard
-            // Replica may be dead, so we force the delete operation
-            let filter = self.hash_ring_filter(id).expect("hash ring filter");
-            let filter = Filter::new_must_not(Condition::new_custom(Arc::new(filter)));
-            shard
-                .delete_local_points(filter, true, DeferredBehavior::WithDeferred, WaitUntil::Wal)
-                .unmeasured(reason("Internal operation"))
-                .await?;
+    /// Id of the cleanup marker of a local shard, `None` if it is not marked
+    pub fn cleanup_marker(&self, shard_id: ShardId) -> Option<Uuid> {
+        let shard = self.get_shard(shard_id)?;
+        self.cleanup_markers.read(&shard.shard_path)
+    }
+
+    pub fn is_marked_for_cleanup(&self, shard_id: ShardId) -> bool {
+        self.cleanup_marker(shard_id).is_some()
+    }
+
+    /// Whether a marked shard must not be cleaned right now
+    ///
+    /// A transfer or a resharding of its shard key can move points that the current hash ring
+    /// doesn't assign to it yet.
+    pub(crate) async fn marker_clean_blocked(&self, shard_id: ShardId) -> bool {
+        let Some(shard) = self.get_shard(shard_id) else {
+            return true;
+        };
+
+        // Only clean a plain local shard: a proxy is in a transfer, a dummy has no data
+        if !shard.is_local().await || shard.is_dummy().await {
+            return true;
         }
 
-        Ok(())
+        let this_peer_id = shard.this_peer_id();
+
+        // A partial snapshot recovery replaces the data, it drops the marker when done
+        if shard.partial_snapshot_meta.is_recovery_lock_taken() {
+            return true;
+        }
+
+        let transfers = self.get_transfers(|transfer| {
+            (transfer.from == this_peer_id || transfer.to == this_peer_id)
+                && (transfer.shard_id == shard_id || transfer.to_shard_id == Some(shard_id))
+        });
+        if !transfers.is_empty() {
+            return true;
+        }
+
+        let shard_key = self.shard_id_to_key_mapping.get(&shard_id);
+        let resharding = self
+            .resharding_state
+            .read()
+            .as_ref()
+            .is_some_and(|state| state.shard_key.as_ref() == shard_key);
+        if resharding {
+            return true;
+        }
+
+        match self.hash_ring_router(shard_id) {
+            Some(HashRingRouter::Single(_)) => false,
+            Some(HashRingRouter::Resharding { .. }) | None => true,
+        }
     }
 
     /// Revert resharding hash-ring into regular mode.
@@ -893,6 +952,8 @@ fn shard_key_fmt(key: &Option<ShardKey>) -> &dyn fmt::Display {
 /// returning `bad_request` errors that get silently swallowed.
 #[cfg(test)]
 mod tests {
+    use segment::data_types::vectors::VectorStructInternal;
+    use shard::operations::point_ops::{PointInsertOperationsInternal, PointStructPersisted};
     use uuid::Uuid;
 
     use super::*;
@@ -970,6 +1031,27 @@ mod tests {
                 stage != ReshardingStage::WriteHashRingCommitted
             );
         }
+    }
+
+    #[test]
+    fn update_only_existing_conversion_is_idempotent() {
+        // A leader re-splits forwarded parts, so converting twice must equal converting once
+        let point = PointStructPersisted {
+            id: 1.into(),
+            vector: VectorStructInternal::from(vec![1.0]).into(),
+            payload: None,
+        };
+        let upsert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(vec![point]),
+        ));
+
+        let once = OperationsByMode::default()
+            .with_update_only_existing(upsert)
+            .update_only_existing;
+        let twice = OperationsByMode::default()
+            .with_update_only_existing(once[0].clone())
+            .update_only_existing;
+        assert_eq!(once, twice);
     }
 
     fn make_holder() -> (tempfile::TempDir, ShardHolder) {

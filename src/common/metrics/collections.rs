@@ -48,6 +48,13 @@ impl CollectionsTelemetry {
         let mut snapshots_recovery_running = Vec::with_capacity(num_collections);
         let mut snapshots_created_total = Vec::with_capacity(num_collections);
 
+        // Partial snapshot recoveries, per shard, for read clusters synced from a write cluster
+        let partial_snapshot_metrics =
+            common::flags::feature_flags().cross_region_read_write_segregation;
+        let mut partial_snapshot_recoveries_total = Vec::new();
+        let mut partial_snapshot_recovered_bytes_total = Vec::new();
+        let mut partial_snapshot_last_recovery_timestamp = Vec::new();
+
         let mut vector_count_by_name = Vec::with_capacity(num_collections);
 
         // Shard transfers
@@ -222,6 +229,25 @@ impl CollectionsTelemetry {
                 total_deferred_count as f64,
                 &[("id", &collection.id)],
             ));
+
+            if partial_snapshot_metrics {
+                for replica_set in collection.shards.iter().flatten() {
+                    let Some(partial_snapshot) = &replica_set.partial_snapshot else {
+                        continue;
+                    };
+                    let shard_id = replica_set.id.to_string();
+                    let labels = [("id", collection.id.as_str()), ("shard", shard_id.as_str())];
+
+                    partial_snapshot_recoveries_total
+                        .push(counter(partial_snapshot.recoveries_count as f64, &labels));
+                    partial_snapshot_recovered_bytes_total.push(counter(
+                        partial_snapshot.recoveries_received_bytes as f64,
+                        &labels,
+                    ));
+                    partial_snapshot_last_recovery_timestamp
+                        .push(gauge(partial_snapshot.recovery_timestamp as f64, &labels));
+                }
+            }
         }
 
         for snapshot_telemetry in self.snapshots.iter().flatten() {
@@ -347,6 +373,32 @@ impl CollectionsTelemetry {
             snapshots_created_total,
             prefix,
         ));
+
+        if partial_snapshot_metrics {
+            metrics.push_metric(metric_family(
+                "collection_partial_snapshot_recoveries_total",
+                "partial snapshots received and applied to the shard since the node started",
+                MetricType::COUNTER,
+                partial_snapshot_recoveries_total,
+                prefix,
+            ));
+
+            metrics.push_metric(metric_family(
+                "collection_partial_snapshot_recovered_bytes_total",
+                "bytes of the partial snapshots received and applied to the shard",
+                MetricType::COUNTER,
+                partial_snapshot_recovered_bytes_total,
+                prefix,
+            ));
+
+            metrics.push_metric(metric_family(
+                "collection_partial_snapshot_last_recovery_timestamp_seconds",
+                "unix time of the last successful partial snapshot recovery of the shard, or of the last check that found it up to date, 0 if none since the node started",
+                MetricType::GAUGE,
+                partial_snapshot_last_recovery_timestamp,
+                prefix,
+            ));
+        }
 
         metrics.push_metric(metric_family(
             "collection_shard_transfer_incoming",

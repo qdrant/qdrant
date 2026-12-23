@@ -12,7 +12,6 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
 use itertools::Itertools as _;
-use ordered_float::OrderedFloat;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{Rng, RngExt, SeedableRng as _};
@@ -151,7 +150,7 @@ fn build_hnsw_index<R: Rng + ?Sized>(
     };
 
     let permit_cpu_count = get_num_indexing_threads(hnsw_config.max_indexing_threads);
-    let permit = Arc::new(ResourcePermit::dummy(permit_cpu_count as u32));
+    let mut permit = ResourcePermit::dummy(permit_cpu_count as u32);
 
     HNSWIndex::build(
         HnswIndexOpenArgs {
@@ -165,7 +164,7 @@ fn build_hnsw_index<R: Rng + ?Sized>(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit,
+            permit: &mut permit,
             old_indices,
             gpu_device: None,
             rng,
@@ -372,7 +371,7 @@ fn build_payload_hnsw_index<R: Rng + ?Sized>(
             hnsw_config,
         },
         VectorIndexBuildArgs {
-            permit: Arc::new(ResourcePermit::dummy(2)),
+            permit: &mut ResourcePermit::dummy(2),
             old_indices,
             gpu_device: None,
             rng,
@@ -409,12 +408,7 @@ fn filtered_recall(
             PayloadKind::Keyword => FieldCondition::new_match(key, format!("v{value}").into()),
             PayloadKind::Float => FieldCondition::new_range(
                 key,
-                Range {
-                    gte: Some(OrderedFloat(value as f64)),
-                    lt: Some(OrderedFloat(value as f64 + 1.0)),
-                    gt: None,
-                    lte: None,
-                },
+                Range::from_bounds_float(value as f64..value as f64 + 1.0),
             ),
         };
         let filter = Filter::new_must(Condition::Field(condition));

@@ -2,6 +2,7 @@ use common::types::ScoreType;
 use half::f16;
 
 use crate::data_types::vectors::{DenseVector, VectorElementTypeHalf};
+use crate::spaces::dot_batch::half::dot_similarity_half_batch;
 use crate::spaces::metric::Metric;
 #[cfg(target_arch = "x86_64")]
 use crate::spaces::metric_f16::avx::dot::avx_dot_similarity_half;
@@ -49,6 +50,14 @@ impl Metric<VectorElementTypeHalf> for DotProductMetric {
         }
 
         dot_similarity_half(v1, v2)
+    }
+
+    fn similarity_batch(
+        query: &[VectorElementTypeHalf],
+        vectors: &[impl AsRef<[VectorElementTypeHalf]>],
+        scores: &mut [ScoreType],
+    ) {
+        dot_similarity_half_batch(query, vectors, scores);
     }
 
     fn preprocess(vector: DenseVector) -> DenseVector {

@@ -3,6 +3,7 @@ use point_scorer::{FilteredBytesScorer, FilteredScorer};
 
 use crate::vector_storage::query_scorer::QueryScorerBytes;
 
+mod chunk_spread;
 mod config;
 mod entry_points;
 mod graph;
@@ -14,12 +15,14 @@ pub mod graph_layers_builder;
 mod graph_layers_healer;
 pub mod graph_links;
 pub mod hnsw;
+mod link_budget;
 mod links_container;
 mod pipnn;
 pub mod point_scorer;
 #[cfg(feature = "remote-indexing")]
 pub mod remote;
 mod search_context;
+mod streaming;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;

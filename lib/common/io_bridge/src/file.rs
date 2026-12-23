@@ -12,7 +12,9 @@ use common::universal_io::{
 };
 
 use crate::fs::BlobFs;
-use crate::pipeline::{BlobReadPipeline, read_into_byte_buffer, read_whole_into_byte_buffer};
+use crate::pipeline::{
+    BlobReadPipeline, read_from_into_sink, read_into_byte_buffer, read_whole_into_byte_buffer,
+};
 use crate::read::AsyncRead;
 use crate::runtime::BridgeRuntime;
 use crate::stats::RemoteIoStats;
@@ -148,6 +150,18 @@ impl<A: AsyncRead + Clone> UniversalRead for BlobFile<A> {
             .expect("buffer has compatible layout"))
     }
 
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        let (sink, _len) = self
+            .runtime
+            .block_on(read_from_into_sink(self, 0, init, write))?;
+        Ok(sink)
+    }
+
     fn len<T>(&self) -> UioResult<u64> {
         let enabled = log::log_enabled!(target: crate::LATENCY_LOG_TARGET, log::Level::Trace);
         let start_time = enabled.then(std::time::Instant::now);
@@ -264,6 +278,7 @@ mod tests {
 
     use bytes::Bytes;
     use common::ambient;
+    use common::ambient::trace::Op;
     use common::generic_consts::{Random, Sequential};
     use common::universal_io::{
         ListedFile, OpenOptions, ReadRange, UniversalIoError, UniversalReadFs, UniversalReadFsAsync,
@@ -720,8 +735,6 @@ mod tests {
     #[test]
     fn blob_fs_write_ops_round_trip() {
         let _scope = ambient::test_guard();
-        use common::universal_io::UniversalReadFs as _;
-
         let source = MutableMockSource::default();
         let fs = BlobFs::new(source.clone(), BridgeRuntime::global());
         let path = Path::new("obj");
@@ -743,9 +756,6 @@ mod tests {
     #[test]
     fn remote_requests_are_counted_per_op() {
         let _scope = ambient::test_guard();
-        use common::ambient::trace::Op;
-        use common::universal_io::{OpenOptions, UniversalReadFs as _};
-
         let source = MutableMockSource::default();
         let fs = BlobFs::new(source.clone(), BridgeRuntime::global());
         let stats = fs.stats();

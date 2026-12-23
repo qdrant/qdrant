@@ -132,6 +132,12 @@ pub(crate) struct FoldedStoredQuery {
 }
 
 impl SymmetricCorrection {
+    /// The `div` and `mm` of [`Self::centroid_dot`]: `folded / div + correction_a +
+    /// correction_b - mm`.
+    pub(crate) fn div_and_mm(self) -> (f32, f32) {
+        (self.div, self.mm)
+    }
+
     #[inline(always)]
     pub(crate) fn centroid_dot(
         self,
@@ -562,63 +568,38 @@ impl TurboQuantizer {
     {
         let (unpacked_iter, extras) = self.unpack_vector(quantized);
         let scaling_factor = f64::from(extras.scaling_factor());
-        // Materialize the unpacked centroids once. `unpack_vector` returns a
-        // streaming `BitReader` iterator and used to be invoked twice (here
-        // and in the `cn_quant` recompute below) — bit-unpacking the same
-        // bytes twice for every dequantize call.
-        let unpacked: Vec<f64> = unpacked_iter.collect();
+        // TQ+: stored centroids approximate `X+`; revert EC to recover the
+        // rescaled coordinates.
+        let values: Vec<f64> = match &self.error_correction {
+            Some(ec) => unpacked_iter
+                .enumerate()
+                .map(|(i, x)| x / f64::from(ec.scale[i]) - f64::from(ec.shift[i]))
+                .collect(),
+            None => unpacked_iter.collect(),
+        };
 
         // Stored `scaling_factor` is `l2/cn_quant` for Dot/Cosine/L2 (`l2 ==
-        // 1.0` for Cosine). To recover the original l2 length we either
-        // multiply by `cn_quant` recomputed from the unpacked centroids
-        // (Dot/Cosine — `l2` isn't stored separately) or read the dedicated
-        // `l2_length` field (L2 stores it directly, no recompute needed).
-        // For TQ+, `cn_quant` is measured in the EC-reverted (rescaled) space,
-        // matching `compute_centroid_norm`'s convention.
+        // 1.0` for Cosine), with `cn_quant` the norm of all the values. Dot and
+        // Cosine recover `l2` from it, L2 stores it directly and L1 stores it
+        // as `scaling_factor`.
         let recovered_l2 = match self.distance {
             DistanceType::Dot | DistanceType::Cosine => {
-                let cn_quant = match &self.error_correction {
-                    Some(ec) => unpacked
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &x)| {
-                            let r = x / f64::from(ec.scale[i]) - f64::from(ec.shift[i]);
-                            r * r
-                        })
-                        .sum::<f64>()
-                        .sqrt(),
-                    None => unpacked.iter().map(|&x| x * x).sum::<f64>().sqrt(),
-                };
-                scaling_factor * cn_quant
+                scaling_factor * values.iter().map(|&x| x * x).sum::<f64>().sqrt()
             }
             DistanceType::L2 => f64::from(extras.l2_length()),
             DistanceType::L1 => scaling_factor,
         };
 
-        let scale = if self.bits.grid_max().is_some() {
-            // Grid values carry a per-vector scale: divide by their own norm.
-            let cn_quant = unpacked.iter().map(|&x| x * x).sum::<f64>().sqrt();
-            if cn_quant > 0.0 {
-                recovered_l2 / cn_quant
-            } else {
-                0.0
-            }
-        } else {
-            recovered_l2 / (self.padded_dim as f64).sqrt()
-        };
-        match &self.error_correction {
-            // TQ+: stored centroids approximate `X+`; revert EC to recover the
-            // rescaled coordinate before applying the length scale.
-            Some(ec) => unpacked
-                .into_iter()
-                .enumerate()
-                .map(|(i, x)| {
-                    let rescaled = x / f64::from(ec.scale[i]) - f64::from(ec.shift[i]);
-                    (rescaled * scale).as_()
-                })
-                .collect(),
-            None => unpacked.into_iter().map(|x| (x * scale).as_()).collect(),
-        }
+        // Scale to the vector's own length, as scoring does. `l2 / sqrt(padded_dim)`
+        // left it as short as its centroids: 0.8 of its length at 1 bit. An
+        // unpadded rotation keeps the padding out of the norm.
+        let norm = values[..self.rotation.dim()]
+            .iter()
+            .map(|&x| x * x)
+            .sum::<f64>()
+            .sqrt();
+        let scale = if norm > 0.0 { recovered_l2 / norm } else { 0.0 };
+        values.into_iter().map(|x| (x * scale).as_()).collect()
     }
 
     /// `quantized` as a vector of the rotated, padded space: its centroids times its scaling
@@ -1208,7 +1189,6 @@ mod tests {
         similarity: f32,
         rng: &mut rand::prelude::StdRng,
     ) -> (Vec<f32>, Vec<f32>) {
-        use rand::RngExt;
         let a: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
         let noise: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
         let b: Vec<f32> = a
@@ -1403,9 +1383,6 @@ mod tests {
     /// Quantizing the same vector twice must produce identical output.
     #[test]
     fn quantize_deterministic() {
-        use rand::prelude::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         let mut rng = StdRng::seed_from_u64(123);
 
         for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
@@ -1455,9 +1432,6 @@ mod tests {
     /// into power-of-2 chunks internally).
     #[test]
     fn quantize_non_power_of_two_dims() {
-        use rand::prelude::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         let mut rng = StdRng::seed_from_u64(42);
         // Focus on small and odd dims where the Hadamard decomposition
         // into power-of-2 chunks is most likely to trip. The larger
@@ -1494,9 +1468,6 @@ mod tests {
     /// values — across a variety of dims and bit widths.
     #[test]
     fn pack_unpack_vector_roundtrip() {
-        use rand::prelude::StdRng;
-        use rand::{RngExt, SeedableRng};
-
         let mut rng = StdRng::seed_from_u64(321);
 
         for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {

@@ -40,6 +40,8 @@ enum IndexingVectorDatatype {
   IndexingTurbo4 = 4;
   IndexingTurbo8 = 5;
   IndexingTurbo16 = 6;
+  IndexingTurbo1 = 7;
+  IndexingTurbo2 = 8;
 }
 
 // What the indexer reads to build the graph.

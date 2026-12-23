@@ -89,6 +89,7 @@ fn batch_reaches_every_index_of_a_field() {
     let values = |slot| {
         keyword
             .get_values(slot)
+            .unwrap()
             .map(|values| values.map(String::from).collect::<Vec<_>>())
     };
     assert_eq!(values(0), Some(vec!["alpha".to_string()]));
@@ -140,6 +141,7 @@ fn batches_resume() {
         assert_eq!(
             keyword
                 .get_values(slot)
+                .unwrap()
                 .map(|values| values.map(String::from).collect::<Vec<_>>()),
             Some(vec![expected.to_string()]),
         );

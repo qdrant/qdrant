@@ -845,3 +845,42 @@ fn test_sparse_search_top_zero() {
         .search(&[&query_vector], None, top, None, &Default::default())
         .unwrap();
 }
+
+/// A sparse index with a TurboQuant datatype must fail to build with an error, not panic.
+#[test]
+fn sparse_vector_index_turbo_datatype_is_error() {
+    for datatype in [
+        VectorStorageDatatype::Turbo1,
+        VectorStorageDatatype::Turbo2,
+        VectorStorageDatatype::Turbo4,
+        VectorStorageDatatype::Turbo8,
+        VectorStorageDatatype::Turbo16,
+    ] {
+        for index_type in [SparseIndexType::ImmutableRam, SparseIndexType::Mmap] {
+            let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+            let config = SegmentConfig {
+                vector_data: Default::default(),
+                sparse_vector_data: HashMap::from([(
+                    SPARSE_VECTOR_NAME.to_owned(),
+                    SparseVectorDataConfig {
+                        index: SparseIndexConfig {
+                            memory: None,
+                            full_scan_threshold: Some(DEFAULT_SPARSE_FULL_SCAN_THRESHOLD),
+                            index_type,
+                            datatype: Some(datatype),
+                        },
+                        storage_type: SparseVectorStorageType::default(),
+                        modifier: None,
+                    },
+                )]),
+                payload_storage_type: Default::default(),
+                id_tracker_memory: None,
+            };
+            let result = build_segment(dir.path(), &config, None, true);
+            assert!(
+                result.is_err(),
+                "{index_type:?} sparse index with {datatype:?} must be rejected",
+            );
+        }
+    }
+}

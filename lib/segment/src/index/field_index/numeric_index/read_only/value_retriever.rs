@@ -15,6 +15,7 @@ use serde_json::{Number, Value};
 use super::super::Encodable;
 use super::super::numeric_index_read::NumericIndexRead;
 use super::ReadOnlyNumericIndex;
+use crate::common::operation_error::OperationResult;
 use crate::common::utils::MultiValue;
 use crate::index::field_index::numeric_point::Numericable;
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
@@ -79,12 +80,15 @@ where
     /// Used by rescore-formula value lookup; mirrors
     /// `NumericIndex::value_retriever` on the writable side.
     pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
-            self.get_values(point_id)
-                .into_iter()
-                .flatten()
-                .filter_map(Self::value_to_json)
-                .collect()
-        })
+        Box::new(
+            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+                Ok(self
+                    .get_values(point_id)?
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Self::value_to_json)
+                    .collect())
+            },
+        )
     }
 }

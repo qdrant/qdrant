@@ -11,6 +11,19 @@ use super::toc::TableOfContent;
 use crate::dispatcher::Dispatcher;
 use crate::rbac::{AccessRequirements, Auth};
 
+/// Check read access to a collection, without the rest of the strict mode check.
+///
+/// Call this before doing costly work for a request, such as inference, that has to happen
+/// before the strict mode check can run.
+pub fn check_collection_read_access(
+    collection_name: &str,
+    auth: &Auth,
+) -> Result<(), StorageError> {
+    auth.unlogged_access() // expected, like in the strict mode check
+        .check_collection_access(collection_name, AccessRequirements::new())?;
+    Ok(())
+}
+
 /// Checks strict mode using `TableOfContent` instead of `Dispatcher`.
 ///
 /// Note: Avoid this method if you can and use `check_strict_mode_batch` instead to retrieve TOC with the `VerificationPass` gained from the strict mode check.

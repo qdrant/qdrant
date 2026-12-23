@@ -5,11 +5,11 @@ use api::rest::models::{InferenceUsage, ModelUsage};
 use api::rest::{Document, Image, InferenceObject};
 use collection::operations::point_ops::VectorPersisted;
 use common::defaults::APP_USER_AGENT;
+pub use inference::InferenceType;
 use inference::{
     InferenceClient, InferenceClientConfig, InferenceError, Rejection, RequestParams,
     TransportError, TransportStage, UnknownLanguage,
 };
-pub use inference::{InferenceRequest, InferenceType};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use storage::content_manager::errors::StorageError;

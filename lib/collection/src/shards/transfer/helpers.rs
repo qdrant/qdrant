@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ShardTransfer, ShardTransferKey, ShardTransferMethod};
+use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::shard::PeerId;
+use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
 
 fn get_transfer(
@@ -21,19 +22,27 @@ fn get_transfer(
 /// returns `None` if there is no conflicts, otherwise returns conflicting transfer
 pub fn check_transfer_conflicts<'a, I>(
     transfer: &ShardTransfer,
-    current_transfers: I,
+    mut current_transfers: I,
 ) -> Option<ShardTransfer>
 where
     I: Iterator<Item = &'a ShardTransfer>,
 {
-    let res = current_transfers
-        .filter(|t| t.shard_id == transfer.shard_id)
-        .find(|t| {
-            t.from == transfer.from
+    let destination_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+
+    let res = current_transfers.find(|t| {
+        let same_shard = t.shard_id == transfer.shard_id
+            && (t.from == transfer.from
                 || t.to == transfer.from
                 || t.from == transfer.to
-                || t.to == transfer.to
-        });
+                || t.to == transfer.to);
+
+        // Resharding up may run several resharding transfers into the new shard
+        let same_destination_replica = t.to == transfer.to
+            && t.to_shard_id.unwrap_or(t.shard_id) == destination_shard_id
+            && !(t.is_resharding() && transfer.is_resharding());
+
+        same_shard || same_destination_replica
+    });
     res.cloned()
 }
 
@@ -53,6 +62,46 @@ where
             || t.to == transfer.to
     });
     res.cloned()
+}
+
+/// Check that a resharding transfer may promote the destination replica
+///
+/// `ReshardingScaleDown` counts as active, so only promote replicas that already hold the full
+/// shard. A missing replica is created empty, which is only fine when scaling up, because
+/// `Resharding` replicas are not active.
+///
+/// Returns the reason the transfer must be rejected.
+pub fn check_resharding_destination(
+    peer_id: PeerId,
+    shard_id: ShardId,
+    state: Option<ReplicaState>,
+    direction: Option<ReshardingDirection>,
+) -> Result<(), String> {
+    match state {
+        Some(
+            ReplicaState::Active | ReplicaState::ReshardingScaleDown | ReplicaState::Resharding,
+        ) => Ok(()),
+        Some(
+            state @ (ReplicaState::Dead
+            | ReplicaState::Partial
+            | ReplicaState::Initializing
+            | ReplicaState::Listener
+            | ReplicaState::PartialSnapshot
+            | ReplicaState::Recovery
+            | ReplicaState::ActiveRead
+            | ReplicaState::ManualRecovery),
+        ) => Err(format!(
+            "Resharding shard transfer can't be started, \
+             because destination shard {peer_id}/{shard_id} is in {state:?} state",
+        )),
+        None => match direction {
+            Some(ReshardingDirection::Up) => Ok(()),
+            Some(ReshardingDirection::Down) | None => Err(format!(
+                "Resharding shard transfer can't be started, \
+                 because peer {peer_id} has no replica of destination shard {shard_id}",
+            )),
+        },
+    }
 }
 
 /// Confirms that the transfer makes sense with the current state cluster
@@ -75,6 +124,7 @@ pub fn validate_transfer(
     destination_replicas: Option<&HashMap<PeerId, ReplicaState>>,
     current_transfers: &HashSet<ShardTransfer>,
     shards_key_mapping: &ShardKeyMapping,
+    resharding_direction: Option<ReshardingDirection>,
 ) -> CollectionResult<()> {
     let Some(source_replicas) = source_replicas else {
         return Err(CollectionError::bad_request(format!(
@@ -176,6 +226,14 @@ pub fn validate_transfer(
             )));
         }
 
+        check_resharding_destination(
+            transfer.to,
+            to_shard_id,
+            destination_replicas.get(&transfer.to).copied(),
+            resharding_direction,
+        )
+        .map_err(CollectionError::bad_request)?;
+
         // Both shard IDs must share the same shard key
         let source_shard_key = shards_key_mapping
             .iter()
@@ -230,6 +288,79 @@ pub fn validate_transfer(
 mod tests {
     use super::*;
 
+    fn transfer(
+        shard_id: ShardId,
+        to_shard_id: Option<ShardId>,
+        from: PeerId,
+        to: PeerId,
+        method: ShardTransferMethod,
+    ) -> ShardTransfer {
+        ShardTransfer {
+            shard_id,
+            to_shard_id,
+            from,
+            to,
+            sync: true,
+            method: Some(method),
+            filter: None,
+        }
+    }
+
+    #[test]
+    fn resharding_into_replica_being_copied_conflicts() {
+        let copy = transfer(0, None, 1, 3, ShardTransferMethod::StreamRecords);
+        let migrate = transfer(
+            1,
+            Some(0),
+            2,
+            3,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+
+        assert_eq!(
+            check_transfer_conflicts(&migrate, [&copy].into_iter()),
+            Some(copy.clone()),
+        );
+        assert_eq!(
+            check_transfer_conflicts(&copy, [&migrate].into_iter()),
+            Some(migrate),
+        );
+    }
+
+    #[test]
+    fn resharding_transfers_into_same_replica_do_not_conflict() {
+        let from_0 = transfer(
+            0,
+            Some(2),
+            1,
+            3,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+        let from_1 = transfer(
+            1,
+            Some(2),
+            2,
+            3,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+
+        assert_eq!(
+            check_transfer_conflicts(&from_1, [&from_0].into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn transfers_of_different_shards_into_same_peer_do_not_conflict() {
+        let copy_0 = transfer(0, None, 1, 3, ShardTransferMethod::StreamRecords);
+        let copy_1 = transfer(1, None, 2, 3, ShardTransferMethod::StreamRecords);
+
+        assert_eq!(
+            check_transfer_conflicts(&copy_1, [&copy_0].into_iter()),
+            None
+        );
+    }
+
     #[test]
     fn reject_resharding_transfer_between_shard_keys() {
         let transfer = ShardTransfer {
@@ -258,8 +389,52 @@ mod tests {
             Some(&destination_replicas),
             &HashSet::new(),
             &shards_key_mapping,
+            Some(ReshardingDirection::Up),
         );
 
         assert!(matches!(result, Err(CollectionError::BadRequest { .. })));
+    }
+
+    #[test]
+    fn missing_resharding_destination_only_allowed_when_scaling_up() {
+        assert_eq!(
+            check_resharding_destination(3, 0, None, Some(ReshardingDirection::Up)),
+            Ok(()),
+        );
+        assert!(check_resharding_destination(3, 0, None, Some(ReshardingDirection::Down)).is_err());
+        assert!(check_resharding_destination(3, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn validate_resharding_transfer_into_missing_replica() {
+        let transfer = transfer(
+            1,
+            Some(0),
+            1,
+            2,
+            ShardTransferMethod::ReshardingStreamRecords,
+        );
+        let all_peers = HashSet::from([1, 2]);
+        let source_replicas = HashMap::from([(1, ReplicaState::Active)]);
+        // Peer 2 has no replica of destination shard 0
+        let destination_replicas = HashMap::from([(1, ReplicaState::Active)]);
+
+        let validate = |direction| {
+            validate_transfer(
+                &transfer,
+                &all_peers,
+                Some(&source_replicas),
+                Some(&destination_replicas),
+                &HashSet::new(),
+                &ShardKeyMapping::default(),
+                Some(direction),
+            )
+        };
+
+        assert!(validate(ReshardingDirection::Up).is_ok());
+        assert!(matches!(
+            validate(ReshardingDirection::Down),
+            Err(CollectionError::BadRequest { .. }),
+        ));
     }
 }

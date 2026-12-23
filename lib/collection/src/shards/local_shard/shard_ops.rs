@@ -20,6 +20,8 @@ use tokio::time::error::Elapsed;
 
 use crate::collection_manager::segments_searcher::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+#[cfg(feature = "staging")]
+use crate::operations::CollectionUpdateOperations;
 use crate::operations::OperationWithClockTag;
 use crate::operations::generalizer::Generalizer;
 use crate::operations::point_ops::PointStructRawPersisted;
@@ -116,6 +118,18 @@ impl LocalShard {
         let update_sender = self.update_sender.load();
         let channel_permit = update_sender.reserve().await?;
 
+        // Write a staging untagged update without its clock tag. Return the tag anyway, so the
+        // update leader counts the update as accepted.
+        #[cfg(feature = "staging")]
+        let untagged_clock_tag = if let CollectionUpdateOperations::StagingOperation(staging) =
+            &operation.operation
+            && staging.writes_untagged()
+        {
+            operation.clock_tag.take()
+        } else {
+            None
+        };
+
         // It is *critical* to hold `_wal_lock` while sending operation to the update handler!
         //
         // TODO: Refactor `lock_and_write`, so this is less terrible? :/
@@ -136,6 +150,8 @@ impl LocalShard {
         // Instead, read operation data from the WAL when processing the operation.
         let keep_operation_in_ram = pending_operations_count < DEFAULT_UPDATE_QUEUE_RAM_BUFFER;
         let clock_tag = operation.clock_tag;
+        #[cfg(feature = "staging")]
+        let clock_tag = clock_tag.or(untagged_clock_tag);
         let operation_in_ram = keep_operation_in_ram.then(|| Box::new(operation.operation));
 
         channel_permit.send(UpdateSignal::Operation(OperationData {
@@ -390,7 +406,7 @@ impl ShardOperation for LocalShard {
             let timeout = self.timeout_or_default_search_timeout(timeout);
             match tokio::time::timeout(
                 timeout,
-                self.read_filtered(
+                self.count_filtered(
                     request.filter.as_ref(),
                     search_runtime_handle,
                     Some(timeout),
@@ -399,7 +415,7 @@ impl ShardOperation for LocalShard {
             )
             .await
             {
-                Ok(Ok(all_points)) => Ok(all_points.len()),
+                Ok(Ok(count)) => Ok(count),
                 Ok(Err(err)) => Err(err),
                 Err(_elapsed) => Err(CollectionError::timeout(timeout, "count")),
             }
@@ -449,11 +465,19 @@ impl ShardOperation for LocalShard {
         )
         .await
         {
-            Ok(Ok(records_map)) => {
+            Ok(Ok(mut records_map)) => {
+                // Repeated ids get a record each, otherwise take the records without cloning
+                let may_repeat = records_map.len() < request.ids.len();
                 let ordered_records = request
                     .ids
                     .iter()
-                    .filter_map(|point| records_map.get(point).cloned())
+                    .filter_map(|point| {
+                        if may_repeat {
+                            records_map.get(point).cloned()
+                        } else {
+                            records_map.remove(point)
+                        }
+                    })
                     .collect();
 
                 Ok(ordered_records)

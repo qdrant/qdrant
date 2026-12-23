@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use collection::collection::Collection;
 use collection::collection_state;
@@ -7,6 +8,8 @@ use collection::shards::collection_shard_distribution::CollectionShardDistributi
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::transfer::driver::revert_proxy_shard_to_local;
 use common::ambient::{AmbientContext, AmbientFutureExt};
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::TableOfContent;
 use crate::content_manager::consensus_ops::ConsensusOperations;
@@ -15,11 +18,23 @@ use crate::content_manager::consensus_state_machine::{
 };
 use crate::content_manager::errors::{StorageError, StorageResult};
 
+/// Warn if an action still blocks the consensus thread after this time, then at doubling intervals
+const BLOCKED_ACTION_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
 impl TableOfContent {
     /// Apply one planned action, returning runtime failures as service errors for replay.
     ///
     /// The consensus manager adds the action to the error description.
     pub(super) fn apply_action_sync(&self, action: Action) -> StorageResult<()> {
+        // Runs on another thread of the runtime, this one can't report anything while it's blocked
+        let description = action.to_string();
+        let _report_guard =
+            AbortOnDropHandle::new(self.general_runtime.spawn(report_blocked(move |elapsed| {
+                log::warn!(
+                    "Consensus thread blocked for {elapsed:?} and still applying {description}"
+                );
+            })));
+
         self.general_runtime
             .block_on(self.apply_action(&action))
             .map_err(|error| {
@@ -75,20 +90,22 @@ impl TableOfContent {
                     CollectionConfigDiff::Metadata(metadata) => {
                         collection.update_metadata(metadata.clone()).await?;
                     }
+                    CollectionConfigDiff::RescoringStrategy(strategy) => {
+                        collection.update_rescoring_strategy(*strategy).await?;
+                    }
                 }
 
                 let config_after = collection.config().await;
                 // Repeating unchanged config must preserve ongoing optimizations, while
                 // repeating it after an optimizer error must restart failed optimizers.
-                let recreate_optimizers = config_before.is_core_config_updated(&config_after)
-                    || collection.has_optimizer_errors().await;
+                let recreate_optimizers = config_before.is_core_config_updated(&config_after);
 
                 collection.print_warnings().await;
                 if recreate_optimizers {
                     collection.recreate_optimizers_background();
+                } else {
+                    collection.recreate_failed_or_trigger_optimizers_background();
                 }
-                // Wake up the optimizers, as any update does
-                collection.trigger_optimizers().await;
 
                 Ok(())
             }
@@ -235,10 +252,13 @@ impl TableOfContent {
                 peer_id,
                 state,
             } => {
-                self.get_collection_unchecked(collection)
-                    .await?
+                let collection = self.get_collection_unchecked(collection).await?;
+                collection
                     .apply_replica_state(*shard_id, *peer_id, *state)
                     .await?;
+
+                // A replica that rejected the deletes of its cleanup may accept them now
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -268,6 +288,9 @@ impl TableOfContent {
                 })?;
 
                 replica_set.remove_peer(*peer_id).await?;
+
+                // A removed local replica drops its marker
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -406,6 +429,9 @@ impl TableOfContent {
                     .await
                     .set_resharding_state(state.clone())?;
 
+                // Clearing the resharding unblocks the shards marked during it
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -417,14 +443,17 @@ impl TableOfContent {
                 Ok(())
             }
 
-            Action::DeleteMigratedPoints { collection, key } => {
+            Action::MarkScaleDownReceivers { collection, key } => {
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder
                     .read()
                     .await
-                    .scale_down_cleanup_points(key)
+                    .mark_scale_down_receivers(key)
                     .await?;
+
+                // Usually still blocked by the resharding, clearing it triggers again
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -434,6 +463,8 @@ impl TableOfContent {
                 let shard_holder = collection.shards_holder();
                 shard_holder.write().await.revert_resharding_hashring(key);
 
+                collection.trigger_marker_cleanup();
+
                 Ok(())
             }
 
@@ -441,6 +472,9 @@ impl TableOfContent {
                 collection,
                 transfer,
             } => {
+                #[cfg(feature = "staging")]
+                crate::content_manager::staging::crash_before_transfer_register();
+
                 let collection = self.get_collection_unchecked(collection).await?;
                 let shard_holder = collection.shards_holder();
                 shard_holder
@@ -484,6 +518,9 @@ impl TableOfContent {
                     TransferOutcome::Finish => shard_holder.register_finish_transfer(key)?,
                     TransferOutcome::Abort => shard_holder.register_abort_transfer(key)?,
                 };
+
+                // The last action of a transfer end, the source and target are no proxies anymore
+                collection.trigger_marker_cleanup();
 
                 Ok(())
             }
@@ -595,10 +632,11 @@ impl TableOfContent {
             .await?;
             collection.print_warnings().await;
             let collection = Arc::new(collection);
-            self.collections
-                .write()
-                .await
-                .insert(name.to_string(), collection.clone());
+            let mut collections = self.collections.write().await;
+            // Under the lock, so `enable_marker_cleanup` either finds it or has set the flag already
+            self.enable_marker_cleanup_if_enabled(&collection);
+            collections.insert(name.to_string(), collection.clone());
+            drop(collections);
             self.telemetry.init_snapshot_telemetry(name);
             collection
         };
@@ -614,5 +652,38 @@ impl TableOfContent {
         }
 
         Ok(())
+    }
+}
+
+/// Keep calling `report` with the elapsed time, first after [`BLOCKED_ACTION_WARN_INTERVAL`], then
+/// at doubling intervals
+async fn report_blocked(report: impl Fn(Duration)) {
+    let started = Instant::now();
+    let mut interval = BLOCKED_ACTION_WARN_INTERVAL;
+    loop {
+        tokio::time::sleep(interval).await;
+        report(started.elapsed());
+        interval *= 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_blocked_at_doubling_intervals() {
+        let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let task = AbortOnDropHandle::new(tokio::spawn(report_blocked(move |elapsed| {
+            sender.send(elapsed.as_secs()).unwrap();
+        })));
+
+        for expected in [10, 30, 70] {
+            assert_eq!(reports.recv().await, Some(expected));
+        }
+
+        // Stops once the action is applied
+        drop(task);
+        assert_eq!(reports.recv().await, None);
     }
 }

@@ -1,5 +1,6 @@
 use std::borrow::{Borrow, Cow};
 use std::iter;
+use std::sync::atomic::AtomicBool;
 
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::persisted_hashmap::{Key, READ_ENTRY_OVERHEAD};
@@ -44,30 +45,30 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
+            &AtomicBool::new(false),
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
         // We can account cost of reading `bool`, but it will likely be more expensive, than
         // actually reading bool itself.
 
         if self.storage.deleted.is_active(idx) {
-            self.storage
-                .point_to_values
-                .values_iter(idx)
-                .ok()?
-                .map(|iter| Box::new(iter) as Box<dyn Iterator<Item = Cow<'_, N>>>)
+            self.storage.point_to_values.values_iter(idx)
         } else {
-            None
+            Ok(None)
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         if self.storage.deleted.is_active(idx) {
-            self.storage.point_to_values.get_values_count(idx).ok()?
+            self.storage.point_to_values.get_values_count(idx)
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -88,32 +89,38 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         self.storage.value_to_points.keys_count()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         // Since `value_to_points.get` doesn't actually force read from disk for all values
         // we need to only account for the overhead of hashmap lookup
         HwMetric::PayloadIndexIoRead.bump(READ_ENTRY_OVERHEAD);
 
-        match self
+        Ok(self
             .storage
             .value_to_points
-            .unbatched_get_values_count(value)
-        {
-            Ok(Some(count)) => Some(count),
-            Ok(None) => None,
-            Err(err) => {
-                debug_assert!(
-                    false,
-                    "Error while getting count for a map index value: {err:?}",
-                );
-                log::error!("Error while getting count for a map index value: {err:?}");
-                None
-            }
-        }
+            .unbatched_get_values_count(value)?)
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
-        match self.storage.value_to_points.unbatched_get(value) {
-            Ok(Some(values)) => {
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        mut f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        let requests = values.map(|value| {
+            // See comment in `get_count_for_value`.
+            HwMetric::PayloadIndexIoRead.bump(READ_ENTRY_OVERHEAD);
+            ((), value)
+        });
+        self.storage
+            .value_to_points
+            .for_each_values_count_in_iter(requests, |(), count| {
+                f(count);
+                OperationResult::Ok(())
+            })
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
+        Ok(match self.storage.value_to_points.unbatched_get(value)? {
+            Some(values) => {
                 // We're iterating over the whole (mmapped) slice
                 HwMetric::PayloadIndexIoRead
                     .bump(size_of_val(values.as_slice()) + READ_ENTRY_OVERHEAD);
@@ -125,20 +132,12 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
                         .filter(move |idx| deleted.is_active(*idx)),
                 )
             }
-            Ok(None) => {
+            None => {
                 HwMetric::PayloadIndexIoRead.bump(READ_ENTRY_OVERHEAD);
 
                 Box::new(iter::empty())
             }
-            Err(err) => {
-                debug_assert!(
-                    false,
-                    "Error while getting iterator for a map index value: {err:?}",
-                );
-                log::error!("Error while getting iterator for a map index value: {err:?}");
-                Box::new(iter::empty())
-            }
-        }
+        })
     }
 
     /// Batched override of [`MapIndexRead::for_values_map`].
@@ -200,6 +199,10 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         })
     }
 
+    fn for_each_value_skips_postings(&self) -> bool {
+        self.storage.value_to_points.for_each_key_skips_values()
+    }
+
     fn for_each_count_per_value(
         &self,
         deferred_internal_id: Option<PointOffsetType>,
@@ -217,7 +220,8 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
                     // need to make sure that `v` is always sorted which we _can_ enforce when finalizing the index.
                     && deferred_internal_id.is_none_or(|deferred| idx < deferred)
                 })
-                .unique()
+                // Builds add each point once, in ascending order, as `for_counts_per_value` assumes
+                .dedup()
                 .count();
             f(k, count)
         })
@@ -266,6 +270,7 @@ impl<N: MapIndexKey + Key + ?Sized, S: UniversalRead> OnDiskMapIndex<N, S> {
         self.storage.point_to_values.values_iter_batch(
             points.map(|point_id| (point_id, point_id)),
             &self.storage.deleted,
+            &AtomicBool::new(false),
             f,
         )
     }

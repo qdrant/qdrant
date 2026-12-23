@@ -1,0 +1,280 @@
+//! Cleanup of local shards marked by an aborted scale-down.
+//!
+//! The abort only writes a marker per local receiver shard. Events that may make a marked shard
+//! cleanable call [`Collection::trigger_marker_cleanup`]: the end of a transfer or resharding, a
+//! replica state change, a restored shard snapshot, catching up with consensus on startup. A
+//! trigger starts a short task that cleans the marked shards one at a time and then ends.
+//!
+//! A shard that can't be cleaned yet keeps its marker until the next event, and is reported as not
+//! clean. Nothing retries on a timer: a cleanup request through the API (cluster manager, before
+//! it starts a resharding) cleans a marked shard too.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cancel::CancellationToken;
+use tokio::runtime::Handle;
+
+use super::Collection;
+use super::clean::ShardCleanTasks;
+use crate::shards::shard_holder::WeakShardHolder;
+
+/// Runs marker cleanup passes, at most one at a time per collection
+#[derive(Default)]
+pub(super) struct MarkerCleanup {
+    /// Set once this peer caught up with consensus
+    ///
+    /// Before that the hash ring may be stale, cleaning with it could delete points that a later
+    /// resharding moved into the shard.
+    enabled: AtomicBool,
+    pass: parking_lot::Mutex<PassState>,
+    /// Cancelled when the collection stops, a running pass ends and no new one starts
+    stop: CancellationToken,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum PassState {
+    #[default]
+    Idle,
+    Running,
+    /// Triggered while running, run another pass after this one
+    RunAgain,
+}
+
+impl MarkerCleanup {
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether the caller must start a pass
+    fn request_pass(&self) -> bool {
+        let mut pass = self.pass.lock();
+        match *pass {
+            PassState::Idle => {
+                *pass = PassState::Running;
+                true
+            }
+            PassState::Running | PassState::RunAgain => {
+                *pass = PassState::RunAgain;
+                false
+            }
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    fn is_running(&self) -> bool {
+        match *self.pass.lock() {
+            PassState::Idle => false,
+            PassState::Running | PassState::RunAgain => true,
+        }
+    }
+
+    /// Whether the pass that just finished must run again
+    fn finish_pass(&self) -> bool {
+        let mut pass = self.pass.lock();
+        match *pass {
+            PassState::RunAgain => {
+                *pass = PassState::Running;
+                true
+            }
+            PassState::Running | PassState::Idle => {
+                *pass = PassState::Idle;
+                false
+            }
+        }
+    }
+}
+
+/// Owns the marker cleanup of a collection, stops its passes when dropped
+///
+/// A pass holds the shard holder and the clean tasks while it runs, they must not outlive the
+/// collection.
+#[derive(Default)]
+pub(super) struct MarkerCleanupOwner(Arc<MarkerCleanup>);
+
+impl MarkerCleanupOwner {
+    pub(super) fn is_enabled(&self) -> bool {
+        self.0.is_enabled()
+    }
+
+    /// End a running pass and start no new one
+    pub(super) fn stop(&self) {
+        self.0.stop.cancel();
+    }
+}
+
+impl Drop for MarkerCleanupOwner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Resets the pass state if a pass panics, so later triggers still start one
+struct PassGuard(Arc<MarkerCleanup>);
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            *self.0.pass.lock() = PassState::Idle;
+        }
+    }
+}
+
+/// Starts marker cleanup passes of one collection, can outlive a borrow of the collection
+#[derive(Clone)]
+pub(super) struct MarkerCleanupTrigger {
+    collection_id: String,
+    weak_shard_holder: WeakShardHolder,
+    clean_tasks: ShardCleanTasks,
+    cleanup: Arc<MarkerCleanup>,
+    runtime: Handle,
+}
+
+impl MarkerCleanupTrigger {
+    /// See [`Collection::trigger_marker_cleanup`]
+    pub(super) fn trigger(&self) {
+        if self.cleanup.stop.is_cancelled()
+            || !self.cleanup.is_enabled()
+            || !self.cleanup.request_pass()
+        {
+            return;
+        }
+
+        self.runtime.spawn(run(
+            self.collection_id.clone(),
+            self.weak_shard_holder.clone(),
+            self.clean_tasks.clone(),
+            self.cleanup.clone(),
+        ));
+    }
+}
+
+impl Collection {
+    /// Allow cleaning marked shards, and clean the ones marked now
+    ///
+    /// Call once this peer has caught up with consensus. A stale hash ring would make the cleanup
+    /// delete points that a later resharding moved into the shard.
+    pub fn enable_marker_cleanup(&self) {
+        self.marker_cleanup.0.enabled.store(true, Ordering::Release);
+        self.trigger_marker_cleanup();
+    }
+
+    /// Clean marked shards that can be cleaned now, in the background
+    ///
+    /// Call after an event that may make a marked shard cleanable. Cheap and never blocks, so it
+    /// can be called on the consensus thread and under the shard holder lock. Does nothing before
+    /// [`Self::enable_marker_cleanup`].
+    pub fn trigger_marker_cleanup(&self) {
+        self.marker_cleanup_trigger().trigger();
+    }
+
+    /// Whether a marker cleanup pass is running or about to run
+    #[cfg(feature = "testing")]
+    pub fn is_marker_cleanup_running(&self) -> bool {
+        self.marker_cleanup.0.is_running()
+    }
+
+    pub(super) fn marker_cleanup_trigger(&self) -> MarkerCleanupTrigger {
+        MarkerCleanupTrigger {
+            collection_id: self.id.clone(),
+            weak_shard_holder: self.shards_holder.downgrade(),
+            clean_tasks: self.shard_clean_tasks.clone(),
+            cleanup: self.marker_cleanup.0.clone(),
+            runtime: self.update_runtime.clone(),
+        }
+    }
+}
+
+async fn run(
+    collection_id: String,
+    weak_shard_holder: WeakShardHolder,
+    clean_tasks: ShardCleanTasks,
+    marker_cleanup: Arc<MarkerCleanup>,
+) {
+    let _guard = PassGuard(marker_cleanup.clone());
+    let passes = async {
+        loop {
+            clean_marked_shards(&collection_id, &weak_shard_holder, &clean_tasks).await;
+            if !marker_cleanup.finish_pass() {
+                return;
+            }
+        }
+    };
+    // Dropping the pass releases the shard holder and the clean tasks, so dropping the
+    // collection cancels a running clean task
+    marker_cleanup.stop.run_until_cancelled(passes).await;
+}
+
+/// Clean every marked shard that can be cleaned right now, one at a time
+async fn clean_marked_shards(
+    collection_id: &str,
+    weak_shard_holder: &WeakShardHolder,
+    clean_tasks: &ShardCleanTasks,
+) {
+    let Some(shard_holder) = weak_shard_holder.upgrade() else {
+        return;
+    };
+
+    let marked = shard_holder.read().await.marked_shards();
+    for (shard_id, shard_path, marker) in marked {
+        {
+            let shard_holder = shard_holder.read().await;
+            // The replica was removed from this peer, its marker is meaningless now
+            let has_replica = match shard_holder.get_shard(shard_id) {
+                Some(shard) => shard.holds_local_data().await || shard.is_dummy().await,
+                None => false,
+            };
+            if !has_replica {
+                if let Err(err) = shard_holder.cleanup_markers.unmark(&shard_path, marker) {
+                    log::warn!("Failed to remove cleanup marker of shard {shard_id}: {err}");
+                }
+                continue;
+            }
+            // The event that unblocks it triggers another pass
+            if shard_holder.marker_clean_blocked(shard_id).await {
+                continue;
+            }
+        }
+
+        log::info!(
+            "Cleaning shard {shard_id} of collection {collection_id} after an aborted scale-down"
+        );
+        match clean_tasks
+            .clean_marked(&shard_holder, shard_id, marker)
+            .await
+        {
+            Ok(true) => log::info!(
+                "Cleaned shard {shard_id} of collection {collection_id} after an aborted scale-down",
+            ),
+            // A transfer or resharding started, its end triggers another pass
+            Ok(false) => {}
+            Err(err) => log::warn!(
+                "Failed to clean shard {shard_id} of collection {collection_id}, it stays marked \
+                 until the next trigger or cleanup request: {err}",
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pass_state() {
+        let cleanup = MarkerCleanup::default();
+
+        // First trigger starts a pass, the pass ends without another trigger
+        assert!(cleanup.request_pass());
+        assert!(!cleanup.finish_pass());
+        assert_eq!(*cleanup.pass.lock(), PassState::Idle);
+
+        // Triggers while running coalesce into one more pass
+        assert!(cleanup.request_pass());
+        assert!(!cleanup.request_pass());
+        assert!(!cleanup.request_pass());
+        assert!(cleanup.finish_pass());
+        assert!(!cleanup.finish_pass());
+        assert_eq!(*cleanup.pass.lock(), PassState::Idle);
+    }
+}

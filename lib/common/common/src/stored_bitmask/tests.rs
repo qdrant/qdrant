@@ -3,7 +3,7 @@ use std::path::Path;
 use roaring::RoaringBitmap;
 use tempfile::TempDir;
 
-use super::format::{BitmaskContent, Encoding};
+use super::format::{BitmaskContent, BitmaskHeader, Encoding};
 use super::{StoredBitmask, save_bitmask};
 use crate::bitvec::BitVec;
 use crate::universal_io::{MmapFile, MmapFs, OpenOptions};
@@ -191,8 +191,6 @@ fn rejects_positions_beyond_logical_len() {
     // Hand-craft a file whose roaring payload contains a position past
     // `logical_len` — the writer refuses to produce this, so build it from
     // format parts directly.
-    use super::format::BitmaskHeader;
-
     let bitmap = RoaringBitmap::from_sorted_iter([100u32]).unwrap();
     let mut payload = Vec::new();
     bitmap.serialize_into(&mut payload).unwrap();

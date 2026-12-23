@@ -100,7 +100,13 @@ fn basic_gpu_test() {
 
     // Compile shader code to SPIR-V.
     let spirv = crate::GPU_TEST_INSTANCE
-        .compile_shader(SHADER_CODE, "shader.glsl", None, None)
+        .compile_shader(
+            SHADER_CODE,
+            "shader.glsl",
+            None,
+            None,
+            crate::ShaderOptimization::Performance,
+        )
         .unwrap();
     // Create shader.
     let shader = crate::Shader::new(device.clone(), &spirv).unwrap();

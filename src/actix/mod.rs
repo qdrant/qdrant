@@ -5,6 +5,7 @@ mod certificate_helpers;
 mod forwarded;
 pub mod helpers;
 pub mod metrics_service;
+mod optional_middleware;
 pub mod web_ui;
 
 use std::io;
@@ -18,7 +19,6 @@ use actix_multipart::form::tempfile::TempFileConfig;
 use actix_web::http::KeepAlive;
 use actix_web::middleware::{Compress, Condition, Logger, NormalizePath};
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, error, get, web};
-use actix_web_extras::middleware::Condition as ConditionEx;
 use api::facet_api::config_facet_api;
 use collection::operations::validation;
 use collection::operations::verification::new_unchecked_verification_pass;
@@ -47,11 +47,12 @@ use crate::actix::api::snapshot_api::config_snapshots_api;
 use crate::actix::api::update_api::config_update_api;
 use crate::actix::api::vector_name_api::config_vector_name_api;
 use crate::actix::auth::{AuthTransform, WhitelistItem};
+use crate::actix::optional_middleware::OptionalMiddleware;
 use crate::actix::web_ui::{WEB_UI_PATH, web_ui_factory, web_ui_folder};
 use crate::common::auth::AuthKeys;
 use crate::common::debugger::DebuggerState;
 use crate::common::health;
-use crate::common::http_client::{HttpClient, ServerCertVerification};
+use crate::common::http_client::{HttpClient, Redirects, ServerCertVerification};
 use crate::common::telemetry::TelemetryCollector;
 use crate::settings::{Settings, max_web_workers};
 use crate::tracing::LoggerHandle;
@@ -63,7 +64,7 @@ pub async fn index() -> impl Responder {
 
 pub fn init(
     dispatcher: Arc<Dispatcher>,
-    telemetry_collector: Arc<tokio::sync::Mutex<TelemetryCollector>>,
+    telemetry_collector: Arc<TelemetryCollector>,
     health_checker: Option<Arc<health::HealthChecker>>,
     settings: Settings,
     logger_handle: LoggerHandle,
@@ -76,11 +77,7 @@ pub fn init(
             AuthKeys::try_create(&settings.service, dispatcher.toc(&auth, &pass).clone());
         let upload_dir = dispatcher.toc(&auth, &pass).upload_dir().unwrap();
         let dispatcher_data = web::Data::from(dispatcher);
-        let actix_telemetry_collector = telemetry_collector
-            .lock()
-            .await
-            .actix_telemetry_collector
-            .clone();
+        let actix_telemetry_collector = telemetry_collector.actix_telemetry_collector.clone();
         let debugger_state = web::Data::new(DebuggerState::from_settings(&settings));
         let telemetry_collector_data = web::Data::from(telemetry_collector);
         let logger_handle_data = web::Data::new(logger_handle);
@@ -88,6 +85,7 @@ pub fn init(
         let http_client = web::Data::new(HttpClient::from_settings(
             &settings,
             ServerCertVerification::Strict,
+            Redirects::Follow,
         )?);
         let health_checker = web::Data::new(health_checker);
         let web_ui_available = web_ui_folder(&settings);
@@ -121,7 +119,7 @@ pub fn init(
                 .wrap(Compress::default()) // Reads the `Accept-Encoding` header to negotiate which compression codec to use.
                 // api_key middleware
                 // note: the last call to `wrap()` or `wrap_fn()` is executed first
-                .wrap(ConditionEx::from_option(auth_keys.as_ref().map(
+                .wrap(OptionalMiddleware::new(auth_keys.as_ref().map(
                     |auth_keys| AuthTransform::new(auth_keys.clone(), api_key_whitelist.clone()),
                 )))
                 // Normalize path

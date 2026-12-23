@@ -226,7 +226,7 @@ pub trait InvertedIndex {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>>;
@@ -282,11 +282,12 @@ pub trait InvertedIndex {
             .product();
         let exp = (expected_frac * points_count as f64) as usize;
         Ok(CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            primary_clauses: vec![],
             min: 0, // ToDo: make better estimation
             exp,
             max: smallest_posting,
-        })
+        }
+        .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))))
     }
 
     fn estimate_has_any_cardinality(
@@ -321,11 +322,12 @@ pub trait InvertedIndex {
         let exp = expected_should_estimation(posting_lengths.into_iter(), points_count);
 
         Ok(CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            primary_clauses: vec![],
             min: largest_posting,
             exp,
             max: min(sum, points_count),
-        })
+        }
+        .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))))
     }
 
     fn estimate_has_phrase_cardinality(
@@ -346,11 +348,12 @@ pub trait InvertedIndex {
         let phrase_sq = phrase.len() * phrase.len();
 
         Ok(CardinalityEstimation {
-            primary_clauses: vec![PrimaryCondition::Condition(Box::new(condition.clone()))],
+            primary_clauses: vec![],
             min: subset_estimation.min / phrase_sq,
             exp: subset_estimation.exp / phrase_sq,
             max: subset_estimation.max / phrase_sq,
-        })
+        }
+        .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))))
     }
 
     fn for_each_vocab_with_postings_len(
@@ -393,9 +396,9 @@ pub trait InvertedIndex {
         point_id: PointOffsetType,
     ) -> OperationResult<bool>;
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool;
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool>;
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize;
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;
 
     fn points_count(&self) -> usize;
 
@@ -453,6 +456,8 @@ pub trait InvertedIndex {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use common::ambient;
     use common::ambient::AmbientContext;
     use common::ambient::hw::HwMetric;
@@ -604,8 +609,6 @@ mod tests {
         #[case] deleted_count: u32,
         #[values(false, true)] phrase_matching: bool,
     ) {
-        use std::collections::HashSet;
-
         let mutable = mutable_inverted_index(indexed_count, deleted_count, phrase_matching);
         let mmap_dir = tempfile::tempdir().unwrap();
 

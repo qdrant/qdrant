@@ -63,6 +63,14 @@ impl<TStorage: TurboScoring> QueryScorer for TurboQueryScorer<'_, TStorage> {
         self.storage.score_query_batch(&self.query, ids, scores)
     }
 
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_stored_batch(ids, scores)
+    }
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
         self.hw.cpu(1);
         self.storage.score_internal_encoded(point_a, point_b)

@@ -275,13 +275,6 @@ impl OperationDurationsAggregator {
 
     pub fn get_statistics(&self, detail: TelemetryDetail) -> OperationDurationStatistics {
         let duration_micros_histogram = if detail.histograms {
-            let mut duration_micros_histogram =
-                Vec::with_capacity(DEFAULT_BUCKET_BOUNDARIES_MICROS.len());
-            let mut cumulative_count = 0;
-            for (&count, &le) in self.buckets.iter().zip(&DEFAULT_BUCKET_BOUNDARIES_MICROS) {
-                cumulative_count += count;
-                duration_micros_histogram.push((le, cumulative_count));
-            }
             convert_histogram(&DEFAULT_BUCKET_BOUNDARIES_MICROS, &self.buckets)
         } else {
             Vec::new()
@@ -327,24 +320,11 @@ impl OperationDurationsAggregator {
 
 /// Convert a fixed-size non-cumulative histogram to a cumulative histogram.
 fn convert_histogram(le_boundaries: &[f32], counts: &[usize]) -> Vec<(f32, usize)> {
-    let rough_len_estimation = std::cmp::min(
-        le_boundaries.len(),
-        counts.iter().filter(|&&c| c != 0).count() * 2,
-    );
-    let mut result = Vec::with_capacity(rough_len_estimation);
+    let mut result = Vec::with_capacity(le_boundaries.len());
     let mut cumulative_count = 0;
-    let mut prev = None;
     for (idx, &le) in le_boundaries.iter().enumerate() {
-        let count = counts.get(idx).copied().unwrap_or(0);
-        if let Some(prev) = prev {
-            result.push((prev, cumulative_count));
-        }
-        cumulative_count += count;
+        cumulative_count += counts.get(idx).copied().unwrap_or(0);
         result.push((le, cumulative_count));
-        prev = None;
-    }
-    if let Some(prev) = prev {
-        result.push((prev, cumulative_count));
     }
     result
 }

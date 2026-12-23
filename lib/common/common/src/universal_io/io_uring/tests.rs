@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nix::libc;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
 use super::super::*;
+use super::pipeline::IoUringPipeline;
 use super::*;
 use crate::generic_consts::Sequential;
 use crate::universal_io::UioResult;
@@ -313,8 +315,6 @@ fn test_io_uring_eintr_handling() -> UioResult<()> {
 /// The last block extends past EOF, so its read returns a truncated tail of valid bytes.
 #[test]
 fn test_io_uring_direct_io() -> UioResult<()> {
-    use super::pipeline::IoUringPipeline;
-
     let dir = tempfile::tempdir().unwrap();
 
     // 2 + some pages of data
@@ -362,6 +362,207 @@ fn test_io_uring_direct_io() -> UioResult<()> {
 
     let num_blocks = data.len().div_ceil(KERNEL_PAGE_SIZE);
     assert_eq!(count, num_blocks);
+
+    Ok(())
+}
+
+/// Submit a write of `bytes` at `offset`, but have the kernel write only the first `submitted`
+/// bytes, so that it completes short. Returns the result of the completed operation.
+fn short_write(
+    file: &IoUringFile,
+    offset: u64,
+    bytes: &[u8],
+    submitted: u32,
+) -> UioResult<io::Result<()>> {
+    let mut rt = IoUringWriteRuntime::new()?;
+
+    // Registers the full write in slot 0, submit a truncated entry in its place
+    let _ = rt.state().write((), file, offset, bytes);
+    let entry = ::io_uring::opcode::Write::new(file.fd(), bytes.as_ptr(), submitted)
+        .offset(offset)
+        .build()
+        .user_data(0);
+
+    rt.enqueue(entry)?;
+    rt.submit_and_wait(1)?;
+
+    let result = rt.completed().next().expect("write is completed");
+    Ok(result.map(|((), ())| ()))
+}
+
+/// A short write must be completed, not panic.
+#[test]
+fn test_io_uring_short_write_is_completed() -> UioResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short_write.bin");
+    let file = test_file(&path, &[0u8; 64], false)?;
+
+    let bytes: Vec<u8> = (1..=32).collect();
+
+    for submitted in [0, 1, 31, 32] {
+        fs_err::write(&path, [0u8; 64])?;
+        short_write(&file, 16, &bytes, submitted)??;
+
+        let written = fs_err::read(&path)?;
+        assert_eq!(written[..16], [0; 16]);
+        assert_eq!(written[16..48], bytes);
+        assert_eq!(written[48..], [0; 16]);
+    }
+
+    Ok(())
+}
+
+/// If the rest of a short write can't be written, the error must be returned, not panic.
+///
+/// Uses `RLIMIT_FSIZE` to make the kernel itself cut the write short, and fail the retry. This is
+/// how a full disk behaves as well: a short write up to the last free block, then `ENOSPC`.
+#[test]
+fn test_io_uring_short_write_returns_error() -> UioResult<()> {
+    // The limit is process wide. Keep it well above what other tests may write.
+    const LIMIT: u64 = 1 << 40;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short_write_error.bin");
+
+    // Sparse file, takes no actual disk space
+    fs_err::File::create(&path)?.set_len(LIMIT + 4096)?;
+    let mut file = IoUringFs.open(
+        &path,
+        OpenOptions::new_for_test(),
+        IoUringOpenExtra::default(),
+    )?;
+
+    // Exceeding the limit also raises `SIGXFSZ`, which would kill the process
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let (soft, hard) = getrlimit(Resource::RLIMIT_FSIZE).unwrap();
+    setrlimit(Resource::RLIMIT_FSIZE, LIMIT, hard).unwrap();
+
+    let bytes = [7u8; 128];
+    let batch = file.write_batch([(LIMIT - 64, bytes.as_slice())]);
+    let multi = IoUringFile::write_multi(
+        std::slice::from_mut(&mut file),
+        [(0, LIMIT - 64, bytes.as_slice())],
+    );
+
+    setrlimit(Resource::RLIMIT_FSIZE, soft, hard).unwrap();
+
+    for result in [batch, multi] {
+        let Err(UniversalIoError::Io(err)) = result else {
+            panic!("expected an IO error, got {result:?}");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    // The runtime stays usable after a failed write
+    file.write_batch([(0, bytes.as_slice())])?;
+
+    Ok(())
+}
+
+/// Finalize a read of `range` as if the kernel only read the first `bytes_read` bytes of it.
+fn short_read(file: &IoUringFile, range: Range<u64>, bytes_read: u32) -> io::Result<Vec<u8>> {
+    let expected_length = (range.end - range.start) as u32;
+    let (align, kernel_length) = if file.direct_io {
+        let kernel_length = expected_length.next_multiple_of(KERNEL_PAGE_SIZE as u32);
+        (KERNEL_PAGE_SIZE, kernel_length)
+    } else {
+        (1, expected_length)
+    };
+
+    let content = fs_err::read(file.file.path())?;
+    let mut buffer = avec_rt!([align] | 0u8; kernel_length as usize);
+    buffer[..bytes_read as usize]
+        .copy_from_slice(&content[range.start as usize..][..bytes_read as usize]);
+
+    let read = Read {
+        file,
+        range,
+        buffer,
+    };
+
+    let result = read.finalize(bytes_read)?;
+    Ok(result.to_vec())
+}
+
+/// Read a single range through the pipeline, which always goes through io_uring.
+fn pipeline_read(file: &IoUringFile, range: Range<u64>) -> UioResult<Vec<u8>> {
+    let mut pipeline = IoUringPipeline::new()?;
+    pipeline.schedule::<Sequential>((), file, range, 1)?;
+    let ((), bytes) = pipeline.wait()?.expect("there's exactly one read");
+    Ok(bytes.to_vec())
+}
+
+fn assert_unexpected_eof(result: UioResult<Vec<u8>>) {
+    let Err(UniversalIoError::Io(err)) = result else {
+        panic!("expected an IO error, got {result:?}");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+/// A short read must be completed, not panic.
+#[test]
+fn test_io_uring_short_read_is_completed() -> UioResult<()> {
+    const PAGE: u64 = KERNEL_PAGE_SIZE as u64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short_read.bin");
+    let data: Vec<u8> = (0..PAGE * 3 + 1337).map(|i| (i % 251) as u8).collect();
+
+    for direct_io in [false, true] {
+        let file = test_file(&path, &data, direct_io)?;
+
+        // Ends within a block, at a block boundary, and at the end of the file
+        for end in [PAGE * 2 + 100, PAGE * 3, data.len() as u64] {
+            let expected = &data[PAGE as usize..end as usize];
+
+            // Cut short at a block boundary, and within a block
+            for bytes_read in [0, 1, 512, PAGE as u32, PAGE as u32 + 1] {
+                if bytes_read as usize > expected.len() {
+                    continue;
+                }
+                let bytes = short_read(&file, PAGE..end, bytes_read)?;
+                assert_eq!(bytes, expected, "{direct_io} {end} {bytes_read}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reading past the end of the file, e.g. because it got truncated, must return an error, not panic.
+#[test]
+fn test_io_uring_read_past_eof_returns_error() -> UioResult<()> {
+    const PAGE: u64 = KERNEL_PAGE_SIZE as u64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read_past_eof.bin");
+    let data = vec![7u8; KERNEL_PAGE_SIZE + 1337];
+
+    for direct_io in [false, true] {
+        let file = test_file(&path, &data, direct_io)?;
+
+        // Partially and entirely past the end of the file
+        assert_unexpected_eof(pipeline_read(&file, PAGE..PAGE + 1338));
+        assert_unexpected_eof(pipeline_read(&file, 0..PAGE * 3));
+        assert_unexpected_eof(pipeline_read(&file, PAGE * 2..PAGE * 3));
+
+        // Other reads still work after a failed one
+        assert_eq!(pipeline_read(&file, PAGE..PAGE + 1337)?, data[..1337]);
+    }
+
+    Ok(())
+}
+
+/// `O_DIRECT` reads whole blocks, only the requested part must be returned.
+#[test]
+fn test_io_uring_direct_io_partial_block() -> UioResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..KERNEL_PAGE_SIZE * 2).map(|i| (i % 251) as u8).collect();
+    let file = test_file(&dir.path().join("partial_block.bin"), &data, true)?;
+
+    for length in [1, 100, KERNEL_PAGE_SIZE + 1] {
+        assert_eq!(pipeline_read(&file, 0..length as u64)?, data[..length]);
+    }
 
     Ok(())
 }

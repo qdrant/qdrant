@@ -5,7 +5,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::UserData;
 use itertools::Either;
 
-use super::bm25::{Bm25Accept, Bm25Query, MutableCursors, score_top_k};
+use super::bm25::{Bm25Accept, Bm25Query, MutableCursors, score};
 use super::doc_len::round_doc_len;
 use super::posting_list::PostingList;
 use super::postings_iterator::{intersect_postings_iterator, merge_postings_iterator};
@@ -352,7 +352,7 @@ impl InvertedIndex for MutableInvertedIndex {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -371,7 +371,7 @@ impl InvertedIndex for MutableInvertedIndex {
         // Deleted points are removed from these postings, so only the caller's
         // filter applies.
         // In RAM: nothing to gain from reading lengths in batches.
-        score_top_k::<_, 1>(
+        score::<_, 1>(
             query,
             &mut cursors,
             self.point_to_tokens.len(),
@@ -433,13 +433,13 @@ impl InvertedIndex for MutableInvertedIndex {
         Ok(matched)
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
-        self.get_tokens(point_id).is_none_or(|x| x.is_empty())
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.get_tokens(point_id).is_none_or(|x| x.is_empty()))
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         // Maybe we want number of documents in the future?
-        self.get_tokens(point_id).map(|x| x.len()).unwrap_or(0)
+        Ok(self.get_tokens(point_id).map(|x| x.len()).unwrap_or(0))
     }
 
     fn points_count(&self) -> usize {

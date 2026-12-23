@@ -258,12 +258,7 @@ fn filters() -> [(&'static str, Filter); 4] {
     )));
     let range = Filter::new_must(Condition::Field(FieldCondition::new_range(
         JsonPath::new("num"),
-        Range {
-            lt: Some(300.0.into()),
-            gt: None,
-            gte: None,
-            lte: None,
-        },
+        Range::from_bounds_float(..300.0),
     )));
     let nested = Filter::new_must(Condition::Nested(NestedCondition::new(Nested {
         key: JsonPath::new("items"),
@@ -465,6 +460,7 @@ async fn test_batch_with_shared_filter_equals_single_searches() {
             Arc::new(CoreSearchRequestBatch { searches }),
             &handle,
             false,
+            crate::config::RescoringStrategy::new_collection_default(),
             QueryContext::new(
                 DEFAULT_INDEXING_THRESHOLD_KB,
                 Handoff::Measured(AmbientContext::new()),

@@ -133,6 +133,7 @@ async fn snapshot_preparation_releases_shard_holder(
             )
             .await?
             .await
+            .map(|_replica_set| ())
     });
     tokio::select! {
         result = &mut restore => panic!("restore finished before preparation paused: {result:?}"),

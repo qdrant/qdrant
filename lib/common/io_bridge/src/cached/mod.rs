@@ -194,6 +194,14 @@ where
         self.cache.live_preload(get_file_info)
     }
 
+    fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        unchanged_len: u64,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        self.cache.live_preload_tail(unchanged_len, get_file_info)
+    }
+
     fn read_bytes<P: AccessPattern>(
         &self,
         range: Range<u64>,
@@ -205,6 +213,15 @@ where
 
     fn read_whole<T: common::universal_io::Item>(&self) -> UioResult<std::borrow::Cow<'_, [T]>> {
         self.cache.read_whole()
+    }
+
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        self.cache.read_whole_into(init, write)
     }
 
     fn len<T>(&self) -> UioResult<u64> {

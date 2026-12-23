@@ -867,7 +867,10 @@ pub struct OptimizersConfigDiff {
     /// The minimal fraction of deleted vectors in a segment, required to perform
     /// segment optimization
     #[prost(double, optional, tag = "1")]
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[validate(
+        range(min = 0.0, max = 1.0),
+        custom(function = "crate::grpc::validate::validate_not_nan")
+    )]
     pub deleted_threshold: ::core::option::Option<f64>,
     /// The minimal number of vectors in a segment, required to perform segment
     /// optimization
@@ -1362,6 +1365,9 @@ pub struct CreateCollection {
     /// Configuration of the point id tracker
     #[prost(message, optional, tag = "20")]
     pub id_tracker: ::core::option::Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments, default = RescoringAuto
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "21")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -1413,6 +1419,10 @@ pub struct UpdateCollection {
     /// already stored metadata
     #[prost(map = "string, message", tag = "10")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, Value>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// RescoringAuto returns to the strategy recommended by this version.
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "11")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -1541,6 +1551,10 @@ pub struct CollectionConfig {
     /// Arbitrary JSON metadata for the collection
     #[prost(map = "string, message", tag = "7")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, Value>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Not set if RescoringAuto.
+    #[prost(enumeration = "RescoringStrategy", optional, tag = "8")]
+    pub rescoring_strategy: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -2443,6 +2457,8 @@ pub enum Datatype {
     Turbo4 = 4,
     Turbo8 = 5,
     Turbo16 = 6,
+    Turbo1 = 7,
+    Turbo2 = 8,
 }
 impl Datatype {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2458,6 +2474,8 @@ impl Datatype {
             Self::Turbo4 => "Turbo4",
             Self::Turbo8 => "Turbo8",
             Self::Turbo16 => "Turbo16",
+            Self::Turbo1 => "Turbo1",
+            Self::Turbo2 => "Turbo2",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2470,6 +2488,8 @@ impl Datatype {
             "Turbo4" => Some(Self::Turbo4),
             "Turbo8" => Some(Self::Turbo8),
             "Turbo16" => Some(Self::Turbo16),
+            "Turbo1" => Some(Self::Turbo1),
+            "Turbo2" => Some(Self::Turbo2),
             _ => None,
         }
     }
@@ -2925,6 +2945,48 @@ impl ShardingMethod {
         match value {
             "Auto" => Some(Self::Auto),
             "Custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+/// How a search that rescores quantized results splits the rescoring across segments.
+/// Transitional setting, expected to be deprecated in a future release.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RescoringStrategy {
+    /// Not chosen by the user: the strategy recommended by this Qdrant version.
+    /// RescoringByShard, except that a segment whose original vectors are kept in RAM
+    /// (not `memory: cold`) rescores by itself its probabilistic share of
+    /// `oversampling * limit`, when the search is sampled over several segments.
+    /// Default for new collections; not reported in collection info.
+    RescoringAuto = 0,
+    /// Each segment rescores `oversampling` times its own result count.
+    /// Collections created before this setting existed use it.
+    RescoringBySegment = 1,
+    /// `oversampling` applies to the shard: the shard keeps the best
+    /// `oversampling * limit` candidates of all segments by quantized score and rescores only those.
+    RescoringByShard = 2,
+}
+impl RescoringStrategy {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::RescoringAuto => "RescoringAuto",
+            Self::RescoringBySegment => "RescoringBySegment",
+            Self::RescoringByShard => "RescoringByShard",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RescoringAuto" => Some(Self::RescoringAuto),
+            "RescoringBySegment" => Some(Self::RescoringBySegment),
+            "RescoringByShard" => Some(Self::RescoringByShard),
             _ => None,
         }
     }
@@ -4482,6 +4544,9 @@ pub struct InitiateShardTransferRequest {
     /// Peer ID of the transfer source, checked against the registered shard transfer
     #[prost(uint64, optional, tag = "3")]
     pub from_peer_id: ::core::option::Option<u64>,
+    /// The source shard is marked for cleanup, so the target must be marked too
+    #[prost(bool, optional, tag = "4")]
+    pub cleanup_required: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -4532,6 +4597,9 @@ pub struct GetShardRecoveryPointResponse {
     /// Time spent to process
     #[prost(double, tag = "2")]
     pub time: f64,
+    /// How many records a WAL delta scan can read backwards from the end of the WAL
+    #[prost(uint64, optional, tag = "3")]
+    pub tagged_records: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -6498,6 +6566,8 @@ pub enum IndexingVectorDatatype {
     IndexingTurbo4 = 4,
     IndexingTurbo8 = 5,
     IndexingTurbo16 = 6,
+    IndexingTurbo1 = 7,
+    IndexingTurbo2 = 8,
 }
 impl IndexingVectorDatatype {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -6513,6 +6583,8 @@ impl IndexingVectorDatatype {
             Self::IndexingTurbo4 => "IndexingTurbo4",
             Self::IndexingTurbo8 => "IndexingTurbo8",
             Self::IndexingTurbo16 => "IndexingTurbo16",
+            Self::IndexingTurbo1 => "IndexingTurbo1",
+            Self::IndexingTurbo2 => "IndexingTurbo2",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -6525,6 +6597,8 @@ impl IndexingVectorDatatype {
             "IndexingTurbo4" => Some(Self::IndexingTurbo4),
             "IndexingTurbo8" => Some(Self::IndexingTurbo8),
             "IndexingTurbo16" => Some(Self::IndexingTurbo16),
+            "IndexingTurbo1" => Some(Self::IndexingTurbo1),
+            "IndexingTurbo2" => Some(Self::IndexingTurbo2),
             _ => None,
         }
     }
@@ -7605,6 +7679,9 @@ pub struct SparseIndices {
     #[prost(uint32, repeated, tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u32>,
 }
+/// Text document to be embedded into a vector by the specified model.
+/// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
+/// Other models require Qdrant Cloud Inference.
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7619,6 +7696,8 @@ pub struct Document {
     #[prost(map = "string, message", tag = "4")]
     pub options: ::std::collections::HashMap<::prost::alloc::string::String, Value>,
 }
+/// Image to be embedded into a vector by the specified model.
+/// Requires Qdrant Cloud Inference.
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7633,6 +7712,8 @@ pub struct Image {
     #[prost(map = "string, message", tag = "3")]
     pub options: ::std::collections::HashMap<::prost::alloc::string::String, Value>,
 }
+/// Custom object to be embedded into a vector by the specified model.
+/// Requires Qdrant Cloud Inference.
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7844,6 +7925,7 @@ pub struct DeletePoints {
     pub wait: ::core::option::Option<bool>,
     /// Affected points
     #[prost(message, optional, tag = "3")]
+    #[validate(nested)]
     pub points: ::core::option::Option<PointsSelector>,
     /// Write ordering guarantees
     #[prost(message, optional, tag = "4")]
@@ -7953,6 +8035,7 @@ pub struct DeletePointVectors {
     pub points_selector: ::core::option::Option<PointsSelector>,
     /// List of vector names to delete
     #[prost(message, optional, tag = "4")]
+    #[validate(custom(function = "crate::grpc::validate::validate_vectors_to_delete"))]
     pub vectors: ::core::option::Option<VectorsSelector>,
     /// Write ordering guarantees
     #[prost(message, optional, tag = "5")]
@@ -8137,7 +8220,7 @@ pub struct DenseVectorCreationConfig {
     /// Configuration for multi-vector search (e.g., ColBERT)
     #[prost(message, optional, tag = "3")]
     pub multivector_config: ::core::option::Option<MultiVectorConfig>,
-    /// Data type of the vectors (Float32, Float16, Uint8, Turbo4, Turbo8, Turbo16)
+    /// Data type of the vectors (Float32, Float16, Uint8, Turbo1, Turbo2, Turbo4, Turbo8, Turbo16)
     #[prost(enumeration = "Datatype", optional, tag = "4")]
     pub datatype: ::core::option::Option<i32>,
 }
@@ -8349,6 +8432,26 @@ pub mod with_vectors_selector {
         /// List of vectors to include into result
         #[prost(message, tag = "2")]
         Include(super::VectorsSelector),
+    }
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WithPrefetchScoresSelector {
+    #[prost(oneof = "with_prefetch_scores_selector::SelectorOptions", tags = "1")]
+    pub selector_options: ::core::option::Option<
+        with_prefetch_scores_selector::SelectorOptions,
+    >,
+}
+/// Nested message and enum types in `WithPrefetchScoresSelector`.
+pub mod with_prefetch_scores_selector {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum SelectorOptions {
+        /// If `true` - return the score of each point in every prefetch, if `false` - none
+        #[prost(bool, tag = "1")]
+        Enable(bool),
     }
 }
 #[allow(clippy::all)]
@@ -9090,7 +9193,7 @@ pub struct RelevanceFeedbackInput {
     pub target: ::core::option::Option<VectorInput>,
     /// Previous results scored by the feedback provider.
     #[prost(message, repeated, tag = "2")]
-    #[validate(nested)]
+    #[validate(length(min = 1, max = 100), nested)]
     pub feedback: ::prost::alloc::vec::Vec<FeedbackItem>,
     /// Formula and trained coefficients to use.
     #[prost(message, optional, tag = "3")]
@@ -9240,11 +9343,13 @@ pub mod expression {
     }
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GeoDistance {
     /// The origin geo point to measure from
     #[prost(message, optional, tag = "1")]
+    #[validate(nested)]
     pub origin: ::core::option::Option<GeoPoint>,
     /// Payload field with the destination geo point. If the field holds several geo points, the distance to the nearest one is used
     #[prost(string, tag = "2")]
@@ -9614,6 +9719,9 @@ pub struct QueryPoints {
     #[prost(uint64, optional, tag = "15")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
+    #[prost(message, optional, tag = "16")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -9865,6 +9973,7 @@ pub struct SearchMatrixOffsets {
     pub ids: ::prost::alloc::vec::Vec<PointId>,
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PointsUpdateOperation {
@@ -9872,6 +9981,7 @@ pub struct PointsUpdateOperation {
         oneof = "points_update_operation::Operation",
         tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
     )]
+    #[validate(nested)]
     pub operation: ::core::option::Option<points_update_operation::Operation>,
 }
 /// Nested message and enum types in `PointsUpdateOperation`.
@@ -10039,7 +10149,7 @@ pub struct UpdateBatchPoints {
     #[prost(bool, optional, tag = "2")]
     pub wait: ::core::option::Option<bool>,
     #[prost(message, repeated, tag = "3")]
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1), nested)]
     pub operations: ::prost::alloc::vec::Vec<PointsUpdateOperation>,
     /// Write ordering guarantees
     #[prost(message, optional, tag = "4")]
@@ -10115,7 +10225,42 @@ pub struct ScoredPoint {
     /// Order by value
     #[prost(message, optional, tag = "8")]
     pub order_value: ::core::option::Option<OrderValue>,
+    /// Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    #[prost(message, repeated, tag = "9")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
 }
+/// Result of a point in a single prefetch of a query.
+/// If `kind` is unset, the point did not come out of this prefetch.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PrefetchResult {
+    /// Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+    #[prost(message, repeated, tag = "2")]
+    pub prefetch: ::prost::alloc::vec::Vec<PrefetchResult>,
+    #[prost(oneof = "prefetch_result::Kind", tags = "1, 3")]
+    pub kind: ::core::option::Option<prefetch_result::Kind>,
+}
+/// Nested message and enum types in `PrefetchResult`.
+pub mod prefetch_result {
+    #[allow(clippy::all)]
+    #[derive(serde::Serialize)]
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        /// The point came out of this prefetch with this score, before it was rescored by the parent query.
+        #[prost(float, tag = "1")]
+        Score(f32),
+        /// The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+        #[prost(message, tag = "3")]
+        Unscored(super::PrefetchResultUnscored),
+    }
+}
+/// Marks a point that came out of a prefetch without a score.
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefetchResultUnscored {}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -14222,6 +14367,8 @@ pub struct QueryShardPoints {
     pub with_payload: ::core::option::Option<WithPayloadSelector>,
     #[prost(message, optional, tag = "10")]
     pub with_vectors: ::core::option::Option<WithVectorsSelector>,
+    #[prost(message, optional, tag = "11")]
+    pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
 }
 /// Nested message and enum types in `QueryShardPoints`.
 pub mod query_shard_points {
@@ -16517,6 +16664,31 @@ pub struct LocalShardTelemetry {
         ::prost::alloc::string::String,
         u64,
     >,
+    /// History of the shard's data, as generations of updates
+    #[prost(message, optional, tag = "13")]
+    pub history: ::core::option::Option<ShardHistory>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ShardGeneration {
+    /// Random id of the generation (UUID)
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Version the generation starts at. It covers the versions above it.
+    #[prost(uint64, tag = "2")]
+    pub start: u64,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ShardHistory {
+    /// Highest segment version of the shard
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    /// Generations of the shard, oldest first, without an empty last generation
+    #[prost(message, repeated, tag = "2")]
+    pub generations: ::prost::alloc::vec::Vec<ShardGeneration>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -16540,6 +16712,12 @@ pub struct PartialSnapshotTelemetry {
     /// Last successful recovery timestamp
     #[prost(uint64, tag = "3")]
     pub recovery_timestamp: u64,
+    /// Partial snapshots received and applied since the node started
+    #[prost(uint64, tag = "4")]
+    pub recoveries_count: u64,
+    /// Bytes of the partial snapshots counted in `recoveries_count`
+    #[prost(uint64, tag = "5")]
+    pub recoveries_received_bytes: u64,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18134,7 +18312,11 @@ pub mod raft_server {
 #[derive(serde::Serialize)]
 #[derive(validator::Validate)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CreateFullSnapshotRequest {}
+pub struct CreateFullSnapshotRequest {
+    /// Wait until the snapshot is created? Default is true. If false, the snapshot is created in the background and the response has no snapshot description.
+    #[prost(bool, optional, tag = "1")]
+    pub wait: ::core::option::Option<bool>,
+}
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
 #[derive(validator::Validate)]
@@ -18149,6 +18331,9 @@ pub struct DeleteFullSnapshotRequest {
     #[prost(string, tag = "1")]
     #[validate(length(min = 1))]
     pub snapshot_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is deleted? Default is true. If false, the snapshot is deleted in the background.
+    #[prost(bool, optional, tag = "2")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18162,6 +18347,9 @@ pub struct CreateSnapshotRequest {
         custom(function = "common::validation::validate_collection_name_legacy")
     )]
     pub collection_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is created? Default is true. If false, the snapshot is created in the background and the response has no snapshot description.
+    #[prost(bool, optional, tag = "2")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18192,6 +18380,9 @@ pub struct DeleteSnapshotRequest {
     #[prost(string, tag = "2")]
     #[validate(length(min = 1))]
     pub snapshot_name: ::prost::alloc::string::String,
+    /// Wait until the snapshot is deleted? Default is true. If false, the snapshot is deleted in the background.
+    #[prost(bool, optional, tag = "3")]
+    pub wait: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -18216,6 +18407,7 @@ pub struct SnapshotDescription {
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSnapshotResponse {
+    /// Description of the created snapshot. Not set if the request had `wait` set to false.
     #[prost(message, optional, tag = "1")]
     pub snapshot_description: ::core::option::Option<SnapshotDescription>,
     /// Time spent to process

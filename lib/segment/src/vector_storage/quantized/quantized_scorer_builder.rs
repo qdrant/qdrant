@@ -130,6 +130,8 @@ impl<'a> QuantizedScorerBuilder<'a> {
             // A TurboQuant source is dequantized to `f32` before re-quantization,
             // so its query is preprocessed as `VectorElementType` like Float32.
             VectorStorageDatatype::Float32
+            | VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
             | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => match self.distance {

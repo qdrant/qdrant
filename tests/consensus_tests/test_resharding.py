@@ -16,7 +16,7 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
     """
 
     # Bootstrap resharding cluster
-    peer_uris, _ = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
+    peer_uris, peer_ids = bootstrap_resharding(tmp_path, extra_env=LONGER_ELECTION_TIMEOUT_ENV)
 
     # Check that we can't (re)apply unexpected resharding state transitions
     try_requests(peer_uris[0], 400, [
@@ -48,6 +48,11 @@ def test_resharding_state_transitions(tmp_path: pathlib.Path):
         lambda peer_uri: start_resharding(peer_uri, direction="down"),
         abort_resharding,
     ])
+
+    # Activate the new shard's replica before finishing
+    info = get_collection_cluster_info(peer_uris[0], COLLECTION_NAME)
+    target_peer_id, _ = find_replica(3, info, peer_uris, peer_ids)
+    activate_replica(peer_uris[0], target_peer_id, 3)
 
     # Finish resharding
     resp = finish_resharding(peer_uris[0])
@@ -463,10 +468,13 @@ def test_resharding_down_abort_cleanup(tmp_path: pathlib.Path, peers: int):
     for replica in all_replicas(info):
         assert replica["state"] == "Active"
 
-    # Assert that forwarded and/or migrated points were deleted from non-target replicas
+    # Assert that forwarded and/or migrated points are deleted from non-target replicas
+    # by the triggered cleanup
     for shard_id, peer_uri in enumerate(replica_uris):
-        resharding_points_count = count_local_points(peer_uri, shard_id, target_shard_id, exact=True)
-        assert resharding_points_count == 0
+        wait_for(
+            lambda: count_local_points(peer_uri, shard_id, target_shard_id, exact=True) == 0,
+            wait_for_timeout=60,
+        )
 
 
 def bootstrap_resharding(

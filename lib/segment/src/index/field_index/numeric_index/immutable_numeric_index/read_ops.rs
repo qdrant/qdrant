@@ -1,4 +1,5 @@
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -7,7 +8,7 @@ use common::universal_io::{UniversalRead, UserData};
 use super::super::Encodable;
 use super::super::numeric_index_read::NumericIndexRead;
 use super::ImmutableNumericIndex;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
@@ -57,13 +58,32 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
-        let iter = self.point_to_values.get_values(idx)?;
-        Some(Box::new(iter.copied()))
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
+        Ok(self
+            .point_to_values
+            .get_values(idx)
+            .map(|iter| Box::new(iter.copied()) as Box<dyn Iterator<Item = T>>))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        self.point_to_values.get_values_count(idx)
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        mut f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        for (tag, idx) in items {
+            check_process_stopped(is_stopped)?;
+            let values = self.point_to_values.get_values(idx).into_iter().flatten();
+            values.for_each(|value| f(tag, *value));
+        }
+        Ok(())
+    }
+
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        Ok(self.point_to_values.get_values_count(idx))
     }
 
     fn total_unique_values_count(&self) -> OperationResult<usize> {
@@ -85,11 +105,12 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
         Ok(self
             .map
             .values_range(start_bound, end_bound)
-            .map(|Point { val, idx, .. }| (val, idx)))
+            .map(|Point { val, idx, .. }| Ok((val, idx))))
     }
 
     /// Cheap `O(log n)` boundary search over the precomputed sorted vector.

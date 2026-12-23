@@ -79,6 +79,7 @@ mod tests {
             live_vector_names: None,
             payload_schema: None,
             cache_after_build: CacheAfterBuild::Drop,
+            temp_segment_absorb_max_points: 0,
         }
     }
 
@@ -141,8 +142,18 @@ mod tests {
         assert_eq!(check_result.len(), 3);
     }
 
-    /// Plan merges for segments of the given sizes (KiB == vectors at dim 256).
+    /// Plan merges for segments of the given sizes (KiB == vectors at dim 256),
+    /// with a target of 1 segment.
     fn plan_sizes(sizes: &[usize], max_segment_size_kb: usize) -> Vec<Vec<usize>> {
+        plan_sizes_with_target(sizes, max_segment_size_kb, 1)
+    }
+
+    /// Plan merges for segments of the given sizes (KiB == vectors at dim 256).
+    fn plan_sizes_with_target(
+        sizes: &[usize],
+        max_segment_size_kb: usize,
+        default_segments_number: usize,
+    ) -> Vec<Vec<usize>> {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
         let dim = 256;
@@ -153,7 +164,7 @@ mod tests {
             id_to_size.insert(id, size);
         }
         let mut merge_optimizer = get_merge_optimizer(dir.path(), temp_dir.path(), dim, None);
-        merge_optimizer.set_default_segments_number_for_test(1);
+        merge_optimizer.set_default_segments_number_for_test(default_segments_number);
         merge_optimizer
             .threshold_config_mut_for_test()
             .max_segment_size_kb = max_segment_size_kb;
@@ -212,6 +223,46 @@ mod tests {
         assert_eq!(
             plan_sizes(&[0, 10, 30, 990, 995], 2000),
             vec![vec![0, 10, 30], vec![990, 995]]
+        );
+    }
+
+    #[test]
+    fn test_final_merge_to_target_ignores_share() {
+        // Target 2 (4 CPUs), 3 segments, nothing more arriving (e.g. after a
+        // snapshot restore): 800 is 73% of the batch, but merging all three
+        // brings the shard to its target, so it runs instead of leaving an
+        // extra segment to search forever.
+        assert_eq!(
+            plan_sizes_with_target(&[100, 200, 800], 2000, 2),
+            vec![vec![100, 200, 800]]
+        );
+        // Same with an empty appendable segment among the leftovers.
+        assert_eq!(
+            plan_sizes_with_target(&[0, 30, 900], 2000, 2),
+            vec![vec![0, 30, 900]]
+        );
+        // A final merge must still absorb something: an empty segment and one
+        // other would only be rewritten and recreated, again and again.
+        assert_eq!(
+            plan_sizes_with_target(&[0, 0, 900], 2000, 2),
+            Vec::<Vec<usize>>::new()
+        );
+        // A final merge still respects the size cap.
+        assert_eq!(
+            plan_sizes_with_target(&[2, 7, 900, 1500], 2000, 2),
+            Vec::<Vec<usize>>::new()
+        );
+        // Further from the target, a merge that does not reach it keeps the
+        // share rule: [2, 7, 900] would only remove one of the extra segments.
+        assert_eq!(
+            plan_sizes_with_target(&[2, 7, 900, 1500, 1600], 2000, 2),
+            Vec::<Vec<usize>>::new()
+        );
+        // A target of 1 can never be reached (a merge always leaves an
+        // appendable segment), so the share rule always holds.
+        assert_eq!(
+            plan_sizes_with_target(&[100, 200, 800], 2000, 1),
+            Vec::<Vec<usize>>::new()
         );
     }
 

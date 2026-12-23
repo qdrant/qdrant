@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use common::mmap::AdviceSetting;
 use common::universal_io::{
@@ -72,6 +73,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             directory: directory.to_owned(),
             advice,
             populate,
+            watermark_staged: AtomicBool::new(false),
         })
     }
 
@@ -104,6 +106,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             directory: _,
             advice: _,
             populate: _,
+            watermark_staged: _,
         } = self;
         for chunk in chunks {
             chunk.clear_ram_cache()?;

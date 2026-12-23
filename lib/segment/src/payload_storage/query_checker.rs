@@ -321,21 +321,27 @@ impl SimpleConditionChecker {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::str::FromStr;
 
     use ahash::AHashSet;
-    use ordered_float::OrderedFloat;
+    use common::ambient;
+    use tempfile::Builder;
+    use uuid::Uuid;
 
     use super::*;
+    use crate::data_types::index::{TextIndexParams, TextIndexType, TokenizerType};
     use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
     use crate::id_tracker::{IdTracker, IdTrackerEnum};
-    use crate::index::field_index::FieldIndex;
+    use crate::index::field_index::full_text_index::FullTextIndex;
+    use crate::index::field_index::{FieldIndex, ValueIndexer};
     use crate::json_path::JsonPath;
     use crate::payload_json;
     use crate::payload_storage::PayloadStorage;
     use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
     use crate::types::{
-        DateTimeWrapper, FieldCondition, GeoBoundingBox, GeoPoint, PayloadField, Range, ValuesCount,
+        Condition, DateTimeWrapper, FieldCondition, GeoBoundingBox, GeoPoint, MatchTextAny, Nested,
+        NestedCondition, PayloadField, PointIdType, Range, Slice, SliceCondition, ValuesCount,
     };
 
     #[test]
@@ -455,21 +461,17 @@ mod tests {
         ));
         let shipped_in_february = Condition::Field(FieldCondition::new_datetime_range(
             JsonPath::new("shipped_at"),
-            Range {
-                lt: Some(DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()),
-                gt: None,
-                gte: Some(DateTimeWrapper::from_str("2020-02-01T00:00:00Z").unwrap()),
-                lte: None,
-            },
+            Range::from_bounds(
+                DateTimeWrapper::from_str("2020-02-01T00:00:00Z").unwrap()
+                    ..DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap(),
+            ),
         ));
         let shipped_in_march = Condition::Field(FieldCondition::new_datetime_range(
             JsonPath::new("shipped_at"),
-            Range {
-                lt: Some(DateTimeWrapper::from_str("2020-04-01T00:00:00Z").unwrap()),
-                gt: None,
-                gte: Some(DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()),
-                lte: None,
-            },
+            Range::from_bounds(
+                DateTimeWrapper::from_str("2020-03-01T00:00:00Z").unwrap()
+                    ..DateTimeWrapper::from_str("2020-04-01T00:00:00Z").unwrap(),
+            ),
         ));
         let with_delivery = Condition::Field(FieldCondition::new_match(
             JsonPath::new("has_delivery"),
@@ -479,24 +481,14 @@ mod tests {
         let many_value_count_condition =
             Filter::new_must(Condition::Field(FieldCondition::new_values_count(
                 JsonPath::new("rating"),
-                ValuesCount {
-                    lt: None,
-                    gt: None,
-                    gte: Some(10),
-                    lte: None,
-                },
+                ValuesCount::from_bounds(10..),
             )));
         assert!(!payload_checker.check(0, &many_value_count_condition));
 
         let few_value_count_condition =
             Filter::new_must(Condition::Field(FieldCondition::new_values_count(
                 JsonPath::new("rating"),
-                ValuesCount {
-                    lt: Some(5),
-                    gt: None,
-                    gte: None,
-                    lte: None,
-                },
+                ValuesCount::from_bounds(..5),
             )));
         assert!(payload_checker.check(0, &few_value_count_condition));
 
@@ -518,12 +510,7 @@ mod tests {
 
         let with_bad_rating = Condition::Field(FieldCondition::new_range(
             JsonPath::new("rating"),
-            Range {
-                lt: None,
-                gt: None,
-                gte: None,
-                lte: Some(OrderedFloat(5.)),
-            },
+            Range::from_bounds_float(..=5.0),
         ));
 
         let query = Filter::new_must(match_red.clone());
@@ -657,12 +644,6 @@ mod tests {
 
     #[test]
     fn test_slice_condition_checker() {
-        use std::num::NonZeroU32;
-
-        use uuid::Uuid;
-
-        use crate::types::{PointIdType, Slice, SliceCondition};
-
         let payload_storage: PayloadStorageEnum =
             PayloadStorageEnum::InMemory(InMemoryPayloadStorage::default());
         let mut id_tracker = InMemoryIdTracker::new();
@@ -731,14 +712,6 @@ mod tests {
     /// `Match::TextAny`.
     #[test]
     fn test_nested_match_text_any_uses_full_text_index() {
-        use common::ambient;
-        use tempfile::Builder;
-
-        use crate::data_types::index::{TextIndexParams, TextIndexType, TokenizerType};
-        use crate::index::field_index::ValueIndexer;
-        use crate::index::field_index::full_text_index::FullTextIndex;
-        use crate::types::{Condition, MatchTextAny, Nested, NestedCondition};
-
         let _scope = ambient::test_guard();
 
         // --- build payloads with nested objects ---

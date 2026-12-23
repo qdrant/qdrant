@@ -305,6 +305,32 @@ impl TaskRegistry {
 
     // --- Indexer side, called by the gRPC service ---
 
+    /// The tombstone of a token revoked less than [`TOMBSTONE_TTL`] ago. An expired one is
+    /// removed here: cleanup in `revoke` only runs when another task is revoked.
+    fn tombstone(&self, token: &TaskToken) -> Option<Tombstone> {
+        let mut tombstones = self.tombstones.lock();
+        let (at, reason) = *tombstones.get(token)?;
+        if at.elapsed() < TOMBSTONE_TTL {
+            Some(reason)
+        } else {
+            tombstones.remove(token);
+            None
+        }
+    }
+
+    /// Refuse a token that no handler would accept: neither a live task nor a recently
+    /// cancelled one, whose heartbeat answers `CANCEL`. Checked before a request is decoded,
+    /// so a caller without such a token cannot make core decode a message.
+    pub fn check_token(&self, token: &TaskToken) -> Result<(), RemoteTaskError> {
+        if self.tasks.lock().contains_key(token) {
+            return Ok(());
+        }
+        match self.tombstone(token) {
+            Some(Tombstone::Cancelled) => Ok(()),
+            Some(Tombstone::Finished) | None => Err(RemoteTaskError::PermissionDenied),
+        }
+    }
+
     /// `GetTask`: the task parameters and the block plan. Marks the task as running.
     pub fn get_task(&self, token: &TaskToken) -> Result<TaskDescription, RemoteTaskError> {
         let state = self.get(token)?;
@@ -441,9 +467,9 @@ impl TaskRegistry {
         let state = match self.get(token) {
             Ok(state) => state,
             Err(err) => {
-                return match self.tombstones.lock().get(token) {
-                    Some((_, Tombstone::Cancelled)) => Ok(HeartbeatAction::Cancel),
-                    Some((_, Tombstone::Finished)) | None => Err(err),
+                return match self.tombstone(token) {
+                    Some(Tombstone::Cancelled) => Ok(HeartbeatAction::Cancel),
+                    Some(Tombstone::Finished) | None => Err(err),
                 };
             }
         };
@@ -711,6 +737,7 @@ mod tests {
         let token = handle.token();
         assert_eq!(Arc::strong_count(&storage), 2);
 
+        REMOTE_INDEXING_TASKS.check_token(&token).unwrap();
         let description = REMOTE_INDEXING_TASKS.get_task(&token).unwrap();
         assert_eq!(description.task_id, handle.task_id());
         let (vectors, next) = REMOTE_INDEXING_TASKS.read_vectors(&token, 0, 100).unwrap();
@@ -728,6 +755,10 @@ mod tests {
         // Unknown tokens learn nothing
         let other = TaskToken::random();
         assert!(matches!(
+            REMOTE_INDEXING_TASKS.check_token(&other),
+            Err(RemoteTaskError::PermissionDenied)
+        ));
+        assert!(matches!(
             REMOTE_INDEXING_TASKS.get_task(&other),
             Err(RemoteTaskError::PermissionDenied)
         ));
@@ -739,6 +770,7 @@ mod tests {
         // Core gives up: heartbeat says CANCEL, everything else is denied, storage released
         drop(handle);
         assert_eq!(Arc::strong_count(&storage), 1);
+        REMOTE_INDEXING_TASKS.check_token(&token).unwrap();
         assert_eq!(
             REMOTE_INDEXING_TASKS
                 .heartbeat(&token, TaskProgress::default())
@@ -756,6 +788,45 @@ mod tests {
     }
 
     #[test]
+    fn expired_tombstone_is_denied() {
+        let registry = TaskRegistry::default();
+        let fresh = TaskToken::random();
+        // One expired token per call: denying it also removes it, which would hide the other
+        let expired_check = TaskToken::random();
+        let expired_heartbeat = TaskToken::random();
+        let now = Instant::now();
+        let Some(expired_at) = now.checked_sub(TOMBSTONE_TTL + Duration::from_secs(1)) else {
+            return; // Monotonic clock too close to its origin to backdate
+        };
+        {
+            let mut tombstones = registry.tombstones.lock();
+            tombstones.insert(fresh, (now, Tombstone::Cancelled));
+            tombstones.insert(expired_check, (expired_at, Tombstone::Cancelled));
+            tombstones.insert(expired_heartbeat, (expired_at, Tombstone::Cancelled));
+        }
+
+        // A recently cancelled task still passes and gets CANCEL
+        registry.check_token(&fresh).unwrap();
+        assert_eq!(
+            registry.heartbeat(&fresh, TaskProgress::default()).unwrap(),
+            HeartbeatAction::Cancel
+        );
+
+        // Past the TTL it is denied, even though no other task was revoked since
+        assert!(matches!(
+            registry.check_token(&expired_check),
+            Err(RemoteTaskError::PermissionDenied)
+        ));
+        assert!(matches!(
+            registry.heartbeat(&expired_heartbeat, TaskProgress::default()),
+            Err(RemoteTaskError::PermissionDenied)
+        ));
+        let tombstones = registry.tombstones.lock();
+        assert!(!tombstones.contains_key(&expired_check));
+        assert!(!tombstones.contains_key(&expired_heartbeat));
+    }
+
+    #[test]
     fn finished_token_is_denied() {
         let (task, _storage) = new_task(3);
         let handle = REMOTE_INDEXING_TASKS.register(task);
@@ -770,6 +841,11 @@ mod tests {
             || false,
         );
         assert!(matches!(outcome, Ok(TaskOutcome::Failed(_))));
+        // No handler accepts a finished token, so neither does the check before decoding
+        assert!(matches!(
+            REMOTE_INDEXING_TASKS.check_token(&token),
+            Err(RemoteTaskError::PermissionDenied)
+        ));
         assert!(matches!(
             REMOTE_INDEXING_TASKS.heartbeat(&token, TaskProgress::default()),
             Err(RemoteTaskError::PermissionDenied)

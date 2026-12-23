@@ -1,6 +1,6 @@
 //! `CreateCollection` operation
 
-use collection::config::ShardingMethod;
+use collection::config::{RescoringStrategy, ShardingMethod};
 use collection::shards::shard::ShardId;
 use segment::data_types::collection_defaults::CollectionConfigDefaults;
 use serde_json::{Value, json};
@@ -74,6 +74,37 @@ fn create_collection_custom_sharding() {
     // Shards are created with the shard key, and the shard number counts shards per key
     assert!(state.shards.is_empty());
     assert_eq!(state.config.params.shard_number.get(), 1);
+}
+
+#[test]
+fn create_collection_rescoring_strategy() {
+    // An operation proposed before the setting existed carries none: the collection keeps the
+    // behavior it was created with on the peers that applied it then
+    let mut machine = state_machine(ClusterState::default());
+    machine
+        .apply(&create_collection_op(
+            create_collection_request(),
+            Some(vec![vec![PEER_ID]]),
+        ))
+        .unwrap();
+    let state = machine.state().collection(COLLECTION).expect("created");
+    assert_eq!(
+        state.config.rescoring_strategy,
+        RescoringStrategy::BySegment
+    );
+
+    // New operations carry the strategy chosen by the proposer: `auto` unless the request set one
+    let mut create_collection = create_collection_request();
+    create_collection.rescoring_strategy = Some(RescoringStrategy::Auto);
+    let mut machine = state_machine(ClusterState::default());
+    machine
+        .apply(&create_collection_op(
+            create_collection,
+            Some(vec![vec![PEER_ID]]),
+        ))
+        .unwrap();
+    let state = machine.state().collection(COLLECTION).expect("created");
+    assert_eq!(state.config.rescoring_strategy, RescoringStrategy::Auto);
 }
 
 #[test]

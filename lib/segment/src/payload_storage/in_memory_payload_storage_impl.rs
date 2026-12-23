@@ -151,9 +151,9 @@ impl PayloadStorage for InMemoryPayloadStorage {
         }
     }
 
-    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>> {
-        let res = self.payload.remove(&point_id);
-        Ok(res)
+    fn clear(&mut self, point_id: PointOffsetType) -> OperationResult<()> {
+        self.payload.remove(&point_id);
+        Ok(())
     }
 
     #[cfg(test)]

@@ -81,6 +81,7 @@ pub async fn collection_fixture(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let snapshot_path = collection_path.join("snapshots");
@@ -255,6 +256,7 @@ pub fn custom_sharding_config() -> CollectionConfigInternal {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     }
 }
 

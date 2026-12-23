@@ -38,6 +38,7 @@
 //! | [`view`]       | `GraphLinksView` — zero-copy parser/accessor over the bytes           |
 //! | [`links_file`] | [`GraphLinksFile`] — batched universal-IO reader                      |
 //! | [`serializer`] | [`serialize_graph_links`] — edges → serialized bytes                  |
+//! | [`upper_reindex`] | sidecar with the reindex entries of the points on levels > 0, for [`GraphLinksFile`] |
 //! | [`header`]     | on-disk header structs shared by the serializer and the view         |
 //! | [`format`]     | [`GraphLinksFormat`] / [`GraphLinksFormatParam`] format selectors     |
 //! | [`vectors`]    | [`GraphLinksVectors`] & friends: inline vectors for `CompressedWithVectors` |
@@ -79,6 +80,7 @@ mod header;
 mod links;
 mod links_file;
 mod serializer;
+mod upper_reindex;
 mod vectors;
 mod view;
 mod view_utils;
@@ -89,7 +91,12 @@ mod tests;
 pub use format::{GraphLinksFormat, GraphLinksFormatParam};
 pub use links::{GraphLinks, GraphLinksResidency};
 pub use links_file::GraphLinksFile;
+pub(crate) use links_file::LinksWithVectorsRequest;
 pub use serializer::serialize_graph_links;
+pub use upper_reindex::{
+    UPPER_REINDEX_FILE, UpperReindexFile, UpperReindexSource, save_upper_reindex,
+    upper_reindex_path,
+};
 pub use vectors::{GraphLinksVectors, GraphLinksVectorsLayout, StorageGraphLinksVectors};
 pub use view::LinksIterator;
 

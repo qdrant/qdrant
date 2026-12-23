@@ -75,7 +75,7 @@ use fs_err::File;
 use segment::types::PointIdType;
 use serde_json::{Value, json};
 
-use super::op::{ModelFilter as _, NamedVectors, Op, OptimizerState};
+use super::op::{ModelFilter as _, NamedVectors, Op, OptimizerState, RescoreRequest};
 
 pub(super) struct Trace {
     writer: BufWriter<File>,
@@ -422,6 +422,40 @@ fn op_payload(op: &Op) -> Value {
             OptimizerState::Enabled => "enabled",
             OptimizerState::Disabled => "disabled",
         } }),
+        Op::SearchRescore { requests, api } => json!({
+            "api": format!("{api:?}"),
+            "requests": requests
+                .iter()
+                .map(|request| {
+                    let RescoreRequest {
+                        vector_name,
+                        query: _,
+                        limit,
+                        offset,
+                        filter_num,
+                        quantization,
+                        with_payload,
+                        with_vector,
+                    } = request;
+                    json!({
+                        "vector_name": vector_name,
+                        "limit": limit,
+                        "offset": offset,
+                        "filter_num": filter_num,
+                        "quantization": quantization,
+                        "with_payload": with_payload,
+                        "with_vector": with_vector,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+        // The quantization config of `name` that the segments rebuilt from here on get
+        Op::SetQuantization { name, kind } => json!({
+            "name": name,
+            "quantization": kind.map(|kind| format!("{kind:?}")),
+        }),
+        // The strategy in effect for the searches that follow, until the next one (persisted)
+        Op::SetRescoringStrategy(strategy) => json!({ "rescoring_strategy": strategy }),
         Op::QueryText {
             text,
             limit,

@@ -121,11 +121,10 @@ impl ShardReplicaSet {
                 .await?;
         }
 
-        // For a plain `Shard::Local`, submit the operation while the read
-        // guard is held (brief), then drop the guard before awaiting
-        // completion. Holding the guard across a deferred-points wait would
-        // deadlock concurrent shard transfers that need `local.write()`.
-        // Proxy variants are transient and keep the inline-await path.
+        // For a plain `Shard::Local` or `Shard::QueueProxy`, submit the operation while the read
+        // guard is held (brief), then drop the guard before awaiting completion. Holding the guard
+        // across a deferred-points wait would deadlock concurrent shard transfers that need
+        // `local.write()`. Other proxy variants are transient and keep the inline-await path.
         let result = match shard {
             Shard::Local(local_shard) => {
                 let outcome = local_shard
@@ -135,7 +134,15 @@ impl ShardReplicaSet {
                 drop(local);
                 await_update_result(outcome, effective_timeout).await?
             }
-            Shard::ForwardProxy(_) | Shard::QueueProxy(_) | Shard::Dummy(_) => {
+            Shard::QueueProxy(queue_proxy) => {
+                let outcome = queue_proxy
+                    .submit_update(operation, effective_wait)
+                    .in_ambient(handoff)
+                    .await?;
+                drop(local);
+                await_update_result(outcome, effective_timeout).await?
+            }
+            Shard::ForwardProxy(_) | Shard::Dummy(_) => {
                 shard
                     .get()
                     .update(operation, effective_wait, effective_timeout)
@@ -711,7 +718,7 @@ impl ShardReplicaSet {
                     .await
                 {
                     Ok(est) => ratelimiter_cost = 1.max(est.exp),
-                    Err(err) => log::error!("Estimating cardinality: {err:?}"),
+                    Err(err) => log::error!("Estimating cardinality: {err}"),
                 }
 
                 ratelimiter_cost
@@ -1111,6 +1118,7 @@ mod tests {
             uuid: None,
             metadata: None,
             created_at: None,
+            rescoring_strategy: crate::config::RescoringStrategy::Auto,
         };
 
         let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();

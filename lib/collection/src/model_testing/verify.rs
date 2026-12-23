@@ -240,28 +240,37 @@ pub(super) async fn wait_for_pending_updates(collection: &Collection) {
     }
 }
 
-pub(super) async fn wait_for_optimizer(collection: &Collection) {
+/// Whether any local shard completed an optimization since it was opened. Counts runs, not just
+/// optimized points: rebuilding a segment that holds only deleted points optimizes zero points.
+pub(super) async fn optimizer_ran(collection: &Collection) -> bool {
     let detail = TelemetryDetail {
         level: DetailsLevel::Level3,
         histograms: false,
         per_collection: false,
     };
+    let telemetry = collection
+        .get_telemetry_data(detail, Duration::from_secs(5))
+        .await
+        .expect("telemetry failed");
+    telemetry
+        .shards
+        .iter()
+        .flatten()
+        .filter_map(|rs| rs.local.as_ref())
+        .any(|local| {
+            local.total_optimized_points > 0
+                || local
+                    .optimizations
+                    .as_ref()
+                    .is_some_and(|o| o.optimizations.count > 0)
+        })
+}
+
+pub(super) async fn wait_for_optimizer(collection: &Collection) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         collection.trigger_optimizers().await;
-        let telemetry = collection
-            .get_telemetry_data(detail, Duration::from_secs(5))
-            .await
-            .expect("telemetry failed");
-        let optimized: usize = telemetry
-            .shards
-            .iter()
-            .flatten()
-            .filter_map(|rs| rs.local.as_ref())
-            .map(|local| local.total_optimized_points)
-            .sum();
-        if optimized > 0 {
-            log::debug!("optimizer ran: {optimized} points optimized");
+        if optimizer_ran(collection).await {
             return;
         }
         assert!(

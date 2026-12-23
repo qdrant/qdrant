@@ -15,6 +15,8 @@ enum Datatype {
   Turbo4 = 4;
   Turbo8 = 5;
   Turbo16 = 6;
+  Turbo1 = 7;
+  Turbo2 = 8;
 }
 
 // Memory placement of a component's data.
@@ -485,6 +487,23 @@ enum ShardingMethod {
   Custom = 1;
 }
 
+// How a search that rescores quantized results splits the rescoring across segments.
+// Transitional setting, expected to be deprecated in a future release.
+enum RescoringStrategy {
+  // Not chosen by the user: the strategy recommended by this Qdrant version.
+  // RescoringByShard, except that a segment whose original vectors are kept in RAM
+  // (not `memory: cold`) rescores by itself its probabilistic share of
+  // `oversampling * limit`, when the search is sampled over several segments.
+  // Default for new collections; not reported in collection info.
+  RescoringAuto = 0;
+  // Each segment rescores `oversampling` times its own result count.
+  // Collections created before this setting existed use it.
+  RescoringBySegment = 1;
+  // `oversampling` applies to the shard: the shard keeps the best
+  // `oversampling * limit` candidates of all segments by quantized score and rescores only those.
+  RescoringByShard = 2;
+}
+
 message StrictModeConfig {
   // Whether strict mode is enabled for a collection or not.
   optional bool enabled = 1;
@@ -615,6 +634,8 @@ message CreateCollection {
   optional PayloadStorageParams payload = 19;
   // Configuration of the point id tracker
   optional IdTrackerParams id_tracker = 20;
+  // How a search that rescores quantized results splits the rescoring across segments, default = RescoringAuto
+  optional RescoringStrategy rescoring_strategy = 21;
 }
 
 message UpdateCollection {
@@ -642,6 +663,9 @@ message UpdateCollection {
   // Arbitrary JSON-like metadata for the collection, will be merged with
   // already stored metadata
   map<string, Value> metadata = 10;
+  // How a search that rescores quantized results splits the rescoring across segments.
+  // RescoringAuto returns to the strategy recommended by this version.
+  optional RescoringStrategy rescoring_strategy = 11;
 }
 
 message DeleteCollection {
@@ -722,6 +746,9 @@ message CollectionConfig {
   optional StrictModeConfig strict_mode_config = 6;
   // Arbitrary JSON metadata for the collection
   map<string, Value> metadata = 7;
+  // How a search that rescores quantized results splits the rescoring across segments.
+  // Not set if RescoringAuto.
+  optional RescoringStrategy rescoring_strategy = 8;
 }
 
 enum TokenizerType {

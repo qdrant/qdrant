@@ -8,7 +8,7 @@ use std::path::Path;
 
 use futures::FutureExt as _;
 
-use super::DiskCache;
+use super::{DiskCache, SharedFetch};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::cached_fs::FileInfo;
@@ -19,16 +19,23 @@ use crate::universal_io::{
     Item, ReadPipeline, ReadRange, UioResult, UniversalKind, UniversalRead, UserData,
 };
 
+/// Poll a staged fetch once, so that its async work begins right away, and hand its completion
+/// to the caller.
+fn start_staged(mut future: SharedFetch) -> impl Future<Output = UioResult<()>> + Send + 'static {
+    let future = match (&mut future).now_or_never() {
+        Some(result) => ready(result).left_future(),
+        None => future.right_future(),
+    };
+
+    future.map(|result| result.map_err(|err| err.duplicate()))
+}
+
 impl<R> DiskCache<R>
 where
     R: DiskCacheRemote,
 {
     /// Make sure every byte from `byte_start` to the end of the file is present on the local file
     fn populate_from(&self, byte_start: u64) -> UioResult<()> {
-        if crate::low_memory::low_memory_mode().skip_populate() {
-            return Ok(());
-        }
-
         // The mirror is sized to the remote file on init: no remote round-trip needed
         let len = self.len::<u8>()?;
         if len == 0 {
@@ -70,15 +77,20 @@ where
         &self,
         get_file_info: F,
     ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static> {
-        let mut future = self.live_preload_impl(get_file_info)?;
+        Ok(start_staged(self.live_preload_impl(get_file_info)?))
+    }
 
-        // Poll once so that actual async work begins right away
-        let future = match (&mut future).now_or_never() {
-            Some(result) => ready(result).left_future(),
-            None => future.right_future(),
+    fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        unchanged_len: u64,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        // Without a listed length there is no bound to fetch the tail to.
+        let Some(file_info) = get_file_info(&self.remote_path) else {
+            return Ok(None);
         };
-
-        Ok(future.map(|result| result.map_err(|err| err.duplicate())))
+        let future = self.live_preload_tail_impl(unchanged_len, file_info)?;
+        Ok(Some(start_staged(future)))
     }
 
     fn read_bytes<P: AccessPattern>(
@@ -94,9 +106,24 @@ where
     }
 
     fn read_whole<T: Item>(&self) -> UioResult<Cow<'_, [T]>> {
-        self.prefill_if_uninit()?;
+        self.populate_if_uninit()?;
         let length = self.len::<T>()?;
         self.read(ReadRange::new(0, length), Sequential)
+    }
+
+    fn read_whole_into<Sink, I, W>(&self, init: I, mut write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        // Fill the mirror in bounded fetches, then hand it over borrowed.
+        self.populate_if_uninit()?;
+        self.populate_from(0)?;
+        let bytes = self.read_whole::<u8>()?;
+        let mut sink = init(bytes.len() as u64)?;
+        write(&mut sink, 0, &bytes)?;
+        Ok(sink)
     }
 
     fn len<T>(&self) -> UioResult<u64> {
@@ -104,6 +131,9 @@ where
     }
 
     fn populate(&self) -> UioResult<()> {
+        if crate::low_memory::low_memory_mode().skip_populate() {
+            return Ok(());
+        }
         self.populate_from(0)
     }
 

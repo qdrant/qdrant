@@ -1,3 +1,4 @@
+use segment::json_path::MAX_PAYLOAD_NESTING_DEPTH;
 use segment::payload_json;
 use segment::types::{Condition, Filter, HasIdCondition, Payload, PointIdType};
 use shard::operations::CollectionUpdateOperations;
@@ -218,8 +219,6 @@ fn rejects_filter_selected_operations() {
 /// rejected, the deepest supported key is not.
 #[test]
 fn rejects_set_payload_nested_too_deep() {
-    use segment::json_path::MAX_PAYLOAD_NESTING_DEPTH;
-
     let keyed_set_payload = |key_len: usize| {
         CollectionUpdateOperations::PayloadOperation(PayloadOps::SetPayload(SetPayloadOp {
             payload: payload_json! { "b": 2 },

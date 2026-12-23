@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use atomic_refcell::AtomicRefCell;
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use common::generic_consts::AccessPattern;
@@ -24,10 +24,11 @@ use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, FacetIndex, PayloadBlockCondition};
 use crate::index::payload_config::PayloadConfig;
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::rescore_formula::FormulaScorer;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
-use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
+use crate::index::{BuildIndexResult, FilterCandidates, PayloadIndex, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::query_checker::SimpleConditionChecker;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -100,6 +101,11 @@ impl PayloadIndexRead for PlainPayloadIndex {
     fn materialization_cost(&self, _estimation: &CardinalityEstimation) -> OperationResult<usize> {
         // No primary clauses: every point is a candidate
         Ok(self.id_tracker.borrow().available_point_count())
+    }
+
+    fn filter_io(&self, _filter: &Filter, _estimation: &CardinalityEstimation) -> Option<FilterIo> {
+        // No field indexes: checks read the payload storage, which isn't priced as cold
+        None
     }
 
     /// Forward to non nested implementation.
@@ -207,7 +213,7 @@ impl PayloadIndexRead for PlainPayloadIndex {
         _terms: &[String],
         _context: &TextQueryContext<'_>,
         _params: Bm25Params,
-        _accept: &Bm25Accept<'_>,
+        _accept: &Bm25Accept<'_, '_>,
         _limit: usize,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
         // Plain index has no text index to score with.
@@ -223,6 +229,7 @@ impl PayloadIndexRead for PlainPayloadIndex {
         &'q self,
         _parsed_formula: &'q ParsedFormula,
         _prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
+        _queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>> {
         Err(OperationError::service_error(
             "Formula scoring is not supported by PlainPayloadIndex",
@@ -250,6 +257,18 @@ impl PayloadIndexRead for PlainPayloadIndex {
             .take(first.unwrap_or(usize::MAX))
             .collect::<OperationResult<_>>()?;
         Ok(matched.into_iter())
+    }
+
+    fn filter_candidates(
+        &self,
+        _filter: &Filter,
+        _query_cardinality: &CardinalityEstimation,
+        _max_points: usize,
+        _is_stopped: &AtomicBool,
+        _deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<Option<FilterCandidates>> {
+        // No field indexes, so no primary clauses
+        Ok(None)
     }
 }
 
@@ -338,7 +357,7 @@ impl PayloadIndex for PlainPayloadIndex {
         unreachable!()
     }
 
-    fn clear_payload(&mut self, _point_id: PointOffsetType) -> OperationResult<Option<Payload>> {
+    fn clear_payload(&mut self, _point_id: PointOffsetType) -> OperationResult<()> {
         unreachable!()
     }
 

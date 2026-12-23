@@ -331,6 +331,8 @@ fn resolve_endpoint_and_region(
 
 #[cfg(test)]
 mod tests {
+    use object_store::signer::Signer as _;
+
     use super::*;
 
     fn config(credentials: AwsCredentials) -> AwsConfig {
@@ -488,8 +490,6 @@ mod tests {
     /// virtual-hosted one (whose host already names the bucket).
     #[test]
     fn gcs_xml_api_object_urls_agree_with_the_store() {
-        use object_store::signer::Signer as _;
-
         let key = object_store::path::Path::from("dir/append.dat");
         for (endpoint, expected) in [
             (

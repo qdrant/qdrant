@@ -6,14 +6,30 @@ use common::ambient::{AmbientContext, Handoff};
 use common::types::DeferredBehavior;
 use common::{ambient, tar_ext};
 use fs_err::File;
+use rand::SeedableRng;
+use segment::data_types::filter_user::FilterUser;
+use segment::data_types::index::{TextIndexParams, TokenizerType};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::query_context::QueryContext;
-use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_vector};
+use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
+use segment::data_types::vectors::{
+    DEFAULT_VECTOR_NAME, QueryVector, VectorStructInternal, only_default_vector,
+};
 use segment::entry::{
-    NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _, SnapshotEntry as _,
+    NonAppendableSegmentEntry as _, ReadSegmentEntry, SegmentEntry as _, SnapshotEntry as _,
     StorageSegmentEntry as _,
 };
-use segment::types::{FieldCondition, PayloadSchemaType, PointAtOffset};
+use segment::fixtures::index_fixtures::random_vector;
+use segment::index::field_index::full_text_index::Bm25Params;
+use segment::json_path::JsonPath;
+use segment::payload_json;
+use segment::segment_constructor::simple_segment_constructor::{
+    VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
+};
+use segment::types::{
+    Distance, FieldCondition, PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType,
+    PointAtOffset,
+};
 use tempfile::Builder;
 
 use super::*;
@@ -32,8 +48,6 @@ impl ProxySegment {
         top: usize,
         params: Option<&SearchParams>,
     ) -> OperationResult<Vec<ScoredPoint>> {
-        use segment::data_types::query_context::QueryContext;
-
         let query_context = QueryContext::default();
         let segment_query_context = query_context.get_segment_query_context();
         let result = self.search_batch(
@@ -607,11 +621,6 @@ fn test_point_vector_count() {
 
 #[test]
 fn test_point_vector_count_multivec() {
-    use segment::segment_constructor::simple_segment_constructor::{
-        VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
-    };
-    use segment::types::Distance;
-
     // Create proxied multivec segment
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let dim = 1;
@@ -980,9 +989,6 @@ fn test_proxy_deferred() {
 /// See: <https://github.com/qdrant/qdrant/pull/10507>
 #[test]
 fn test_propagate_to_wrapped_vector_name_and_index() {
-    use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-    use segment::types::Distance;
-
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let wrapped_segment = LockedSegment::new(empty_segment(dir.path()));
 
@@ -1220,11 +1226,6 @@ fn test_pending_changes_log_manifest_version_tracks_content() {
 /// A text-indexed segment of `count` points, point `i` holding a document
 /// whose term counts vary with `i`, so BM25 ranks them apart.
 fn build_text_segment(path: &std::path::Path, count: u64) -> segment::segment::Segment {
-    use segment::data_types::index::TextIndexParams;
-    use segment::json_path::JsonPath;
-    use segment::payload_json;
-    use segment::types::{PayloadFieldSchema, PayloadSchemaParams};
-
     let _scope = ambient::test_guard();
     let mut segment = empty_segment(path);
     let params = TextIndexParams {
@@ -1261,11 +1262,6 @@ fn build_text_segment(path: &std::path::Path, count: u64) -> segment::segment::S
 /// proxy falls back to.
 #[test]
 fn test_score_bm25_hides_proxy_deletions() {
-    use segment::data_types::index::TextIndexParams;
-    use segment::entry::ReadSegmentEntry;
-    use segment::index::field_index::full_text_index::Bm25Params;
-    use segment::json_path::JsonPath;
-
     let _scoring = TextIndexParams::override_scoring(true);
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let count = 60;
@@ -1333,12 +1329,6 @@ fn test_score_bm25_hides_proxy_deletions() {
 /// leaves it serving.
 #[test]
 fn test_bm25_skips_a_stale_wrapped_text_index() {
-    use segment::data_types::index::{TextIndexParams, TokenizerType};
-    use segment::entry::ReadSegmentEntry;
-    use segment::index::field_index::full_text_index::Bm25Params;
-    use segment::json_path::JsonPath;
-    use segment::types::{PayloadFieldSchema, PayloadSchemaParams};
-
     let _scoring = TextIndexParams::override_scoring(true);
     let _scope = ambient::test_guard();
     let field = JsonPath::new("text");
@@ -1540,15 +1530,102 @@ fn test_retrieve_at_skips_pending_deletes() {
     assert_eq!(by_offset, by_id);
 }
 
+/// Rescoring located points through a proxy gives the wrapped segment's scores, without the
+/// points the proxy has marked for deletion, and with nothing of a vector it queued for deletion.
+#[test]
+fn test_rescore_at_skips_pending_deletes_and_stale_vectors() {
+    let _scope = ambient::test_guard();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let original_segment = LockedSegment::new(two_vector_segment(dir.path()));
+
+    let query_context = QueryContext::default();
+    let segment_query_context = query_context.get_segment_query_context();
+    let query = QueryVector::from(vec![1.0, 0.5, 0.25, 0.1]);
+    let top = 20;
+    let found = original_segment
+        .get()
+        .read()
+        .search_batch(
+            VECTOR1_NAME,
+            &[&query],
+            &WithPayload::from(false),
+            &false.into(),
+            None,
+            top,
+            None,
+            &segment_query_context,
+        )
+        .unwrap()
+        .remove(0);
+    let points: Vec<_> = found
+        .iter()
+        .map(|point| PointAtOffset {
+            id: point.id,
+            offset: point.location.expect("search results are located").offset,
+            version: point.version,
+        })
+        .collect();
+    let rescore = |segment: &dyn ReadSegmentEntry, vector_name, with_vector: &WithVector| {
+        segment
+            .rescore_at(
+                vector_name,
+                &query,
+                &points,
+                top,
+                &WithPayload::from(true),
+                with_vector,
+                &segment_query_context,
+            )
+            .unwrap()
+    };
+    let ids = |points: &[ScoredPoint]| points.iter().map(|point| point.id).collect::<Vec<_>>();
+    let all_vectors = WithVector::Bool(true);
+
+    // Nothing pending: the wrapped segment's scores, which are the search's
+    let mut proxy_segment = wrap_proxy(original_segment.clone());
+    let wrapped = rescore(&*original_segment.get().read(), VECTOR1_NAME, &all_vectors);
+    let proxied = rescore(&proxy_segment, VECTOR1_NAME, &all_vectors);
+    assert_eq!(wrapped.len(), top);
+    assert_eq!(proxied, wrapped);
+    assert_eq!(ids(&proxied), ids(&found));
+    for (rescored, found) in proxied.iter().zip(&found) {
+        assert_eq!(rescored.score, found.score);
+        assert!(rescored.payload.is_some());
+    }
+
+    // A point deleted through the proxy is left out, the others keep their scores
+    let deleted = found[3].id;
+    proxy_segment.delete_point(1000, deleted).unwrap();
+    let proxied = rescore(&proxy_segment, VECTOR1_NAME, &all_vectors);
+    let expected: Vec<_> = wrapped
+        .iter()
+        .filter(|point| point.id != deleted)
+        .cloned()
+        .collect();
+    assert_eq!(proxied, expected);
+    // The wrapped segment itself still holds it: the proxy only queued the deletion
+    let wrapped = rescore(&*original_segment.get().read(), VECTOR1_NAME, &all_vectors);
+    assert!(ids(&wrapped).contains(&deleted));
+
+    // A vector queued for deletion: its points are gone, and it is not read along another one
+    proxy_segment
+        .delete_vector_name(1001, VECTOR2_NAME)
+        .unwrap();
+    assert!(rescore(&proxy_segment, VECTOR2_NAME, &all_vectors).is_empty());
+    let proxied = rescore(&proxy_segment, VECTOR1_NAME, &all_vectors);
+    assert_eq!(proxied.len(), expected.len());
+    for point in &proxied {
+        let vectors = point.vector.as_ref().expect("vectors are read");
+        let VectorStructInternal::Named(vectors) = vectors else {
+            panic!("two named vectors: {vectors:?}");
+        };
+        assert!(vectors.contains_key(VECTOR1_NAME));
+        assert!(!vectors.contains_key(VECTOR2_NAME));
+    }
+}
+
 /// Two named vectors with plain indexes, and an indexed `tenth` in `0..10`.
 fn two_vector_segment(path: &std::path::Path) -> segment::segment::Segment {
-    use rand::SeedableRng;
-    use segment::fixtures::index_fixtures::random_vector;
-    use segment::segment_constructor::simple_segment_constructor::{
-        VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
-    };
-    use segment::types::Distance;
-
     let mut rng = rand::rngs::StdRng::seed_from_u64(42);
     let mut segment = build_segment_with_two_named_vecs(path, 4, 6, Distance::Dot).unwrap();
     segment
@@ -1574,9 +1651,6 @@ fn two_vector_segment(path: &std::path::Path) -> segment::segment::Segment {
 /// mask of a proxy over a segment and the `must_not` ids of a proxy over another proxy.
 #[test]
 fn test_share_filter_hides_proxy_deletions() {
-    use segment::data_types::filter_user::FilterUser;
-    use segment::segment_constructor::simple_segment_constructor::{VECTOR1_NAME, VECTOR2_NAME};
-
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let original_segment = LockedSegment::new(two_vector_segment(dir.path()));
@@ -1651,9 +1725,6 @@ fn test_share_filter_hides_proxy_deletions() {
 /// the stale vector's searches don't count as users, and a `has_vector` on it matches nothing.
 #[test]
 fn test_share_filter_redacts_stale_vectors() {
-    use segment::data_types::filter_user::FilterUser;
-    use segment::segment_constructor::simple_segment_constructor::{VECTOR1_NAME, VECTOR2_NAME};
-
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let original_segment = LockedSegment::new(two_vector_segment(dir.path()));

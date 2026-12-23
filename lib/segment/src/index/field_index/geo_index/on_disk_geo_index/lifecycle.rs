@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use ahash::AHashSet;
 use common::ambient::hw::HwMetric;
@@ -27,16 +28,17 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
+use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::geo_hash::{GeoHash, GeoHashRaw};
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
-use crate::types::GeoPoint;
+use crate::types::{GeoPoint, Memory};
 
 impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub fn build(
         fs: &S::Fs,
         dynamic_index: InMemoryGeoIndex,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
     ) -> OperationResult<Self> {
         fs::create_dir_all(path)?;
@@ -139,9 +141,24 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             },
         )?;
 
-        Self::open(fs, path, populate, deleted_points)?.ok_or_else(|| {
+        Self::open(fs, path, memory, deleted_points)?.ok_or_else(|| {
             OperationError::service_error("Failed to open OnDiskGeoIndex after building it")
         })
+    }
+
+    /// What `memory` means for the files of this index.
+    ///
+    /// `ImmutableGeoIndex::load_from_on_disk` reads every file, so they all follow the
+    /// placement.
+    fn file_load(memory: Memory) -> FileLoad {
+        match memory {
+            Memory::Cold => FileLoad::Lazy,
+            Memory::Cached | Memory::Pinned => FileLoad::Populate,
+        }
+    }
+
+    fn file_populate(memory: Memory, stage: OpenStage) -> Populate {
+        Self::file_load(memory).populate(stage)
     }
 
     fn open_options(populate: Populate) -> OpenOptions {
@@ -160,7 +177,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub fn preopen(
         fs: &impl CachedReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
     ) -> OperationResult<bool> {
         // Stats
         let stats_path = path.join(STATS_PATH);
@@ -171,7 +188,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         fs.schedule_open(&stats_path, None, None);
 
         // Geohash counts, points map, and point-id list
-        let options = Self::open_options(populate);
+        let options = Self::open_options(Self::file_populate(memory, OpenStage::Preopen));
         fs.schedule_open(&path.join(COUNTS_PER_HASH), Some(options), None);
         fs.schedule_open(&path.join(POINTS_MAP), Some(options), None);
         fs.schedule_open(&path.join(POINTS_MAP_IDS), Some(options), None);
@@ -182,7 +199,11 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         fs.schedule_open(&path.join(POINTS_MAP_BLOCK_INDEX), None, None);
 
         // Point to values
-        OnDiskPointToValues::<GeoPoint, S>::preopen(fs, path, populate);
+        OnDiskPointToValues::<GeoPoint, S>::preopen(
+            fs,
+            path,
+            Self::file_populate(memory, OpenStage::Preopen),
+        );
 
         // "No values" mask
         preopen_deleted_mask(
@@ -198,7 +219,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
         let stats_path = path.join(STATS_PATH);
@@ -212,7 +233,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             return Ok(None);
         };
 
-        let open_options = Self::open_options(populate);
+        let open_options = Self::open_options(Self::file_populate(memory, OpenStage::Open));
 
         let counts_per_hash =
             TypedStorage::new(fs.open(&counts_per_hash_path, open_options, Default::default())?);
@@ -230,7 +251,8 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         )?;
         let points_map_ids =
             TypedStorage::new(fs.open(&points_map_ids_path, open_options, Default::default())?);
-        let point_to_values = OnDiskPointToValues::open(fs, path, populate)?;
+        let point_to_values =
+            OnDiskPointToValues::open(fs, path, Self::file_populate(memory, OpenStage::Open))?;
 
         let mut deleted = deleted_points.to_owned();
 
@@ -244,7 +266,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             fs,
             path,
             DELETED_PATH,
-            Self::open_options(populate),
+            Self::open_options(Self::file_populate(memory, OpenStage::Open)),
             &mut deleted,
         )?;
 
@@ -262,7 +284,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             points_values_count: stats.points_values_count,
             max_values_per_point: stats.max_values_per_point,
             compact_deleted_mask,
-            cold: !populate.to_bool::<S>(),
+            cold: memory.is_cold(),
         }))
     }
 
@@ -290,29 +312,28 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         self.storage.point_to_values.values_iter_batch(
             items,
             &self.storage.deleted,
+            &AtomicBool::new(false),
             |tag, mut values| on_match(tag, values.any(|value| check_fn(&value))),
         )
     }
 
-    pub fn get_values(&self, idx: u32) -> Option<impl Iterator<Item = GeoPoint> + '_> {
-        self.storage
-            .point_to_values
-            .values_iter(idx)
-            .ok()?
-            .map(|iter| iter.map(Cow::into_owned))
+    pub fn get_values(
+        &self,
+        idx: u32,
+    ) -> OperationResult<Option<impl Iterator<Item = GeoPoint> + '_>> {
+        let values = self.storage.point_to_values.values_iter(idx)?;
+        Ok(values.map(|iter| iter.map(Cow::into_owned)))
     }
 
-    pub fn values_count(&self, idx: PointOffsetType) -> usize {
-        if self.storage.deleted.is_active(idx) {
-            self.storage
-                .point_to_values
-                .get_values_count(idx)
-                .ok()
-                .flatten()
-                .unwrap_or(0)
-        } else {
-            0
+    pub fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        if !self.storage.deleted.is_active(idx) {
+            return Ok(0);
         }
+        Ok(self
+            .storage
+            .point_to_values
+            .get_values_count(idx)?
+            .unwrap_or(0))
     }
 
     pub(in super::super) fn points_per_hash(
@@ -347,26 +368,45 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             .unwrap_or(0))
     }
 
+    /// Counts of all `hashes` in one batched read of their blocks.
+    pub fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        mut f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        let mut emit = |user_data, counts: Option<Counts>| {
+            let (points, values) =
+                counts.map_or((0, 0), |c| (c.points as usize, c.values as usize));
+            f(user_data, points, values);
+        };
+        let Some(block_index) = &self.storage.counts_per_hash_block_index else {
+            for (user_data, hash) in hashes {
+                emit(user_data, self.counts_of_hash(hash)?);
+            }
+            return Ok(());
+        };
+        let ranges = hashes
+            .map(|(user_data, hash)| ((user_data, hash), counts_block_range(block_index, hash)));
+        self.storage.counts_per_hash.read_batch(
+            ranges,
+            Random,
+            |(user_data, hash), counts: &[Counts]| {
+                emit(user_data, find_counts(counts, hash));
+                OperationResult::Ok(())
+            },
+        )
+    }
+
     fn counts_of_hash(&self, hash: GeoHash) -> OperationResult<Option<Counts>> {
         let len = self.storage.counts_per_hash.len()? as usize;
 
         if let Some(block_index) = &self.storage.counts_per_hash_block_index {
-            let block = block_index.find_block(|counts| counts.hash.normalize().cmp(&hash));
-            if block.is_empty() {
+            let range = counts_block_range(block_index, hash);
+            if range.length == 0 {
                 return Ok(None);
             }
-
-            HwMetric::PayloadIndexIoRead.bump(block.len() * size_of::<Counts>());
-
-            let range = ReadRange::new(
-                (block.start * size_of::<Counts>()) as u64,
-                block.len() as u64,
-            );
             let counts = self.storage.counts_per_hash.read(range, Random)?;
-            return Ok(counts
-                .binary_search_by(|counts| counts.hash.normalize().cmp(&hash))
-                .ok()
-                .map(|idx| counts[idx]));
+            return Ok(find_counts(&counts, hash));
         }
 
         // Simulate binary search complexity as IO read estimation
@@ -648,4 +688,21 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub(crate) fn ram_usage_bytes(&self) -> usize {
         self.storage.ram_usage_bytes()
     }
+}
+
+/// The block of `counts_per_hash` that may hold `hash`.
+fn counts_block_range(block_index: &SortedBlockIndex<Counts>, hash: GeoHash) -> ReadRange {
+    let block = block_index.find_block(|counts| counts.hash.normalize().cmp(&hash));
+    HwMetric::PayloadIndexIoRead.bump(block.len() * size_of::<Counts>());
+    ReadRange::new(
+        (block.start * size_of::<Counts>()) as u64,
+        block.len() as u64,
+    )
+}
+
+fn find_counts(counts: &[Counts], hash: GeoHash) -> Option<Counts> {
+    counts
+        .binary_search_by(|counts| counts.hash.normalize().cmp(&hash))
+        .ok()
+        .map(|idx| counts[idx])
 }

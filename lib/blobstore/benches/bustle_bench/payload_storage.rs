@@ -47,7 +47,7 @@ impl SequentialCollectionHandle for PayloadStorage {
     }
 
     fn remove(&mut self, key: &u32) -> bool {
-        self.delete_value(*key).unwrap().is_some()
+        self.delete_value(*key).unwrap()
     }
 
     fn update(&mut self, key: &u32, payload: &Payload) -> bool {

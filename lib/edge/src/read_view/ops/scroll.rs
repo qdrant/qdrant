@@ -32,6 +32,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         } = request;
 
         let limit = limit.unwrap_or(ScrollRequestInternal::default_limit());
+        if limit == 0 {
+            return Err(OperationError::validation_error("Limit cannot be 0"));
+        }
+
         let with_payload = with_payload.unwrap_or(ScrollRequestInternal::default_with_payload());
 
         match order_by.map(OrderBy::from) {
@@ -107,6 +111,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 shard_key: record.shard_key,
                 order_value: record.order_value,
                 location: None,
+                prefetch: None,
             })
             .collect();
 
@@ -298,5 +303,28 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         .collect();
 
         Ok(random_points)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_helpers::{point, test_config, upsert};
+    use crate::{EdgeShard, OperationError, ScrollRequestBuilder};
+
+    #[test]
+    fn scroll_rejects_zero_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = EdgeShard::new(dir.path(), test_config()).unwrap();
+        upsert(&shard, vec![point(1), point(2)]);
+
+        let (_, next) = shard
+            .scroll(ScrollRequestBuilder::new().limit(1).build())
+            .unwrap();
+        let request = ScrollRequestBuilder::new()
+            .offset(next.unwrap())
+            .limit(0)
+            .build();
+        let err = shard.scroll(request).unwrap_err();
+        assert!(matches!(err, OperationError::ValidationError { .. }));
     }
 }

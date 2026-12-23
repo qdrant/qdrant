@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,27 +9,38 @@ use common::storage_version::StorageVersion;
 use common::types::PointOffsetType;
 use parking_lot::{RwLockUpgradableReadGuard, RwLockWriteGuard};
 use segment::common::operation_error::OperationResult;
+use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry as _;
 use segment::segment::SegmentVersion;
 use segment::types::SegmentConfig;
 
+use crate::generations::ShardGenerations;
 use crate::locked_segment::LockedSegment;
 use crate::payload_index_schema::PayloadIndexSchema;
 use crate::proxy_segment::UnsyncedProxySegment;
 use crate::segment_holder::locked::LockedSegmentHolder;
-use crate::segment_holder::{SegmentHolder, SegmentId};
-use crate::snapshots::snapshot_manifest::SnapshotManifest;
+use crate::segment_holder::{SegmentHolder, SegmentId, TmpSegmentAbsorbLimits};
+use crate::snapshots::snapshot_manifest::{self, SnapshotManifest};
 
 impl SegmentHolder {
+    /// Snapshot manifest of the segments, without generations.
     pub fn snapshot_manifest(&self) -> OperationResult<SnapshotManifest> {
-        let mut manifest = SnapshotManifest::default();
+        Ok(SnapshotManifest::new(
+            ShardGenerations::default(),
+            self.segment_manifests()?,
+        ))
+    }
+
+    /// Manifests of the segments, by segment id.
+    pub fn segment_manifests(&self) -> OperationResult<HashMap<String, SegmentManifest>> {
+        let mut segments = HashMap::new();
 
         for (_, segment) in self.iter() {
             let segment_manifest = segment.get().read().get_segment_manifest()?;
-            manifest.add(segment_manifest);
+            snapshot_manifest::add_segment(&mut segments, segment_manifest);
         }
 
-        Ok(manifest)
+        Ok(segments)
     }
 
     /// Proxy all shard segments for [`proxy_all_segments_and_apply`].
@@ -159,11 +171,14 @@ impl SegmentHolder {
     }
 
     /// Unproxy all shard segments for [`proxy_all_segments_and_apply`].
+    ///
+    /// See [`Self::release_tmp_segment`] for `absorb_limits`.
     pub fn unproxy_all_segments(
         segments: &LockedSegmentHolder,
         segments_lock: RwLockUpgradableReadGuard<SegmentHolder>,
         proxy_ids: &[SegmentId],
         tmp_segment_id: SegmentId,
+        absorb_limits: TmpSegmentAbsorbLimits,
     ) -> OperationResult<()> {
         // Propagate all changes in the proxies into their wrapped segments and put the wrapped
         // segments back into the segment holder. On failure nothing is unwrapped: every proxy
@@ -178,8 +193,10 @@ impl SegmentHolder {
             "temp segment must exist",
         );
 
-        // Remove temporary appendable segment, if we don't need it anymore
-        write_segments.remove_segment_if_not_needed(tmp_segment_id)?;
+        // Move the points of the temp segment into another appendable segment, so the snapshot
+        // doesn't leave an extra segment behind, or remove it if it's empty. Updates are still
+        // blocked here, as required.
+        write_segments.release_tmp_segment(tmp_segment_id, absorb_limits);
 
         drop(updates_guard); // Release updates lock as soon as possible
 

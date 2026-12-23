@@ -57,7 +57,7 @@ impl FullTextIndexRead for FullTextIndex {
         }
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         match self {
             Self::Mutable(index) => index.values_count(point_id),
             Self::Immutable(index) => index.values_count(point_id),
@@ -88,7 +88,7 @@ impl FullTextIndexRead for FullTextIndex {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -115,7 +115,7 @@ impl FullTextIndexRead for FullTextIndex {
         }
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         match self {
             Self::Mutable(index) => index.values_is_empty(point_id),
             Self::Immutable(index) => index.values_is_empty(point_id),
@@ -360,22 +360,9 @@ pub fn estimate_cardinality<T: FullTextIndexRead>(
     index: &T,
     condition: &FieldCondition,
 ) -> OperationResult<Option<CardinalityEstimation>> {
-    let Some(r#match) = &condition.r#match else {
+    let Some(parsed_query_opt) = parse_condition_query(index, condition)? else {
         return Ok(None);
     };
-
-    let parsed_query_opt = match r#match {
-        Match::Text(MatchText { text }) => index.parse_text_query(text),
-        Match::Phrase(MatchPhrase { phrase }) => index.parse_phrase_query(phrase),
-        Match::TextAny(MatchTextAny { text_any }) => index.parse_text_any_query(text_any),
-        Match::Value(_)
-        | Match::Any(_)
-        | Match::Except(_)
-        | Match::Prefix(_)
-        | Match::Substring(_) => {
-            return Ok(None);
-        }
-    }?;
 
     let Some(parsed_query) = parsed_query_opt else {
         // Matches nothing, e.g. an unseen token. Keep the condition primary, so it is
@@ -459,6 +446,12 @@ pub fn condition_checker<'a, T: FullTextIndexRead>(
 pub struct FullTextConditionChecker<'a, T> {
     index: &'a T,
     parsed_query: ParsedQuery,
+}
+
+impl<'a, T> FullTextConditionChecker<'a, T> {
+    pub fn index(&self) -> &'a T {
+        self.index
+    }
 }
 
 impl<T: FullTextIndexRead> ConditionChecker for FullTextConditionChecker<'_, T> {

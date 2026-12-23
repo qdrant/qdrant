@@ -84,3 +84,26 @@ result = shard.query(QueryRequest(
 
 for point in result:
     print(point)
+
+# Prefetch scores: the score each point had in every prefetch, before fusion
+print("\n=== RRF Fusion with prefetch scores ===")
+result = shard.query(QueryRequest(
+    prefetches = [
+        Prefetch(
+            query=Query.Nearest([6.0, 9.0, 4.0, 2.0]),
+            limit=5,
+        ),
+        Prefetch(
+            query=Query.Nearest([1.0, -3.0, 2.0, 8.0]),
+            limit=5,
+        )
+    ],
+    query = Fusion.Rrf(k=2),
+    limit = 10,
+    with_prefetch_scores = True,
+))
+
+for point in result:
+    # `prefetch[i]` belongs to `prefetches[i]`, `None` if the point didn't come out of it
+    scores = [p.score if p is not None else None for p in point.prefetch]
+    print(f"id={point.id} fused={point.score:.4f} prefetch scores={scores}")

@@ -18,9 +18,7 @@ use crate::types::{Condition, FieldCondition};
 pub struct MaterializationHint<'h> {
     /// How many points the caller will check against the filter, and how.
     pub expected_checks: ExpectedChecks,
-    /// Estimation whose primary clauses produce the checked points, if any. Its primary
-    /// conditions are never read up front: that would read their posting lists a second
-    /// time just to confirm what the primary iterator already yielded.
+    /// Estimation whose primary clauses produce the checked points, if any.
     pub primary: Option<&'h CardinalityEstimation>,
 }
 

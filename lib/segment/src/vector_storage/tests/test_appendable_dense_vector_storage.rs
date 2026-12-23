@@ -364,9 +364,10 @@ fn test_score_quantized_points(storage: &mut VectorStorageEnum) {
     let quantization_files = quantized_vectors.files();
 
     // test save-load
-    let quantized_vectors = QuantizedVectors::load(&config, storage, dir.path(), &stopped)
-        .unwrap()
-        .unwrap();
+    let quantized_vectors =
+        QuantizedVectors::load(&config, storage, points[0].len(), dir.path(), &stopped)
+            .unwrap()
+            .unwrap();
     assert_eq!(files, storage.files());
     assert_eq!(quantization_files, quantized_vectors.files());
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use common::generic_consts::AccessPattern;
 use common::types::{DeferredBehavior, PointOffsetType, ScoreType, ScoredPointOffset};
 use serde_json::Value;
@@ -16,6 +16,7 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -29,6 +30,16 @@ pub enum BuildIndexResult {
     /// Field Index already exists, but incompatible schema
     /// Requires extra actions to remove the old index.
     IncompatibleSchema,
+}
+
+/// The points a filter's primary clauses select, deduplicated and visible, read from the
+/// field indexes alone: no candidate has been checked against the filter yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterCandidates {
+    /// The primary clauses are the whole filter: these are exactly its matches.
+    Matches(Vec<PointOffsetType>),
+    /// The filter has more conditions: a candidate still has to be checked against it.
+    Superset(Vec<PointOffsetType>),
 }
 
 /// Read-only trait for payload index.
@@ -48,6 +59,11 @@ pub trait PayloadIndexRead {
     /// Cost of materializing the filter of `estimation`, in filter checks of one point: the
     /// points its primary clauses yield, or every point without primary clauses.
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize>;
+
+    /// Disk IO of evaluating `filter`, matching about `estimation` points, on cold field
+    /// indexes (`memory: cold`), see [`FilterIo`]. `None` if no check of the filter reads a
+    /// cold field index.
+    fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo>;
 
     /// Estimate amount of points (min, max) which satisfies filtering of a nested condition.
     fn estimate_nested_cardinality(
@@ -120,7 +136,7 @@ pub trait PayloadIndexRead {
         terms: &[String],
         context: &TextQueryContext<'_>,
         params: Bm25Params,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
     ) -> OperationResult<Vec<ScoredPointOffset>>;
 
@@ -130,10 +146,17 @@ pub trait PayloadIndexRead {
     /// Build a per-query formula scorer that evaluates the given parsed
     /// formula against this index's payload, using the prefetch scores as
     /// extra inputs.
+    ///
+    /// `queried_points` is the complete set of points the scorer will be asked
+    /// to score. Variables on cold indexes and conditions reading cold indexes
+    /// are read for all of them up front, in batches, instead of one storage
+    /// round trip per point. Scoring a point outside `queried_points` is a bug:
+    /// it can panic or see a cold condition as not matching.
     fn formula_scorer<'q>(
         &'q self,
         parsed_formula: &'q ParsedFormula,
         prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<FormulaScorer<'q>>;
 
     /// Iterate point offsets that match the filter.
@@ -169,6 +192,20 @@ pub trait PayloadIndexRead {
         deferred_behavior: DeferredBehavior,
         first: Option<usize>,
     ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a>;
+
+    /// The candidates of the filter's primary clauses, without checking any of them against
+    /// the rest of the filter, which can read the payload of every candidate. `None` when
+    /// there are no primary clauses, one of them has no index to read it from, or they hold
+    /// more than `max_points` candidates: the estimate that chose the clauses can be far too
+    /// low, as for a text match of tokens that always appear together.
+    fn filter_candidates(
+        &self,
+        filter: &Filter,
+        query_cardinality: &CardinalityEstimation,
+        max_points: usize,
+        is_stopped: &AtomicBool,
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<Option<FilterCandidates>>;
 
     /// Iterate conditions for payload blocks with minimum size of `threshold`
     /// Required for building HNSW index
@@ -264,7 +301,7 @@ pub trait PayloadIndex {
     ) -> OperationResult<Vec<Value>>;
 
     /// Drop all payload of the point
-    fn clear_payload(&mut self, point_id: PointOffsetType) -> OperationResult<Option<Payload>>;
+    fn clear_payload(&mut self, point_id: PointOffsetType) -> OperationResult<()>;
 
     /// Return function that forces persistence of current storage state.
     fn flusher(&self) -> Flusher;

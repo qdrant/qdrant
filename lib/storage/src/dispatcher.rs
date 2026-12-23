@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use api::rest::models::HardwareUsage;
 use chrono::SubsecRound as _;
 use collection::common::fetch_vectors::CollectionName;
-use collection::config::ShardingMethod;
+use collection::config::{RescoringStrategy, ShardingMethod};
 use collection::operations::verification::VerificationPass;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use common::ambient::hw::HwSharedDrain;
@@ -81,11 +81,28 @@ impl Dispatcher {
         auth.check_collection_meta_operation(&operation)?;
 
         if let CollectionMetaOperations::CreateCollection(op) = &mut operation {
+            if let Some(shard_number) = op.create_collection.shard_number {
+                self.toc.check_shard_number_limit(shard_number)?;
+            }
+
+            let vector_count = op.create_collection.vectors.vectors_num()
+                + op.create_collection
+                    .sparse_vectors
+                    .as_ref()
+                    .map_or(0, |sparse| sparse.len());
+            self.toc.check_named_vector_limit(vector_count)?;
+
             // Keep an existing timestamp: collections re-created from a config
             // (snapshot recovery, cluster migration) retain their original creation time
             op.create_collection
                 .created_at
                 .get_or_insert_with(|| chrono::Utc::now().trunc_subsecs(3));
+
+            // Fix the default before the operation is proposed: a peer applying it later, or
+            // replaying it from the log, must not apply its own default
+            op.create_collection
+                .rescoring_strategy
+                .get_or_insert(RescoringStrategy::new_collection_default());
         }
 
         // if distributed deployment is enabled

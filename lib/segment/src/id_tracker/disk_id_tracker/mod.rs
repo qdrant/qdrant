@@ -10,6 +10,7 @@
 //!   via live-reload.
 
 pub mod compact_versions;
+mod deleted_set;
 mod id_tracker;
 mod id_tracker_read;
 mod lifecycle;
@@ -25,9 +26,9 @@ mod tests;
 
 use std::path::PathBuf;
 
-use common::bitvec::BitVec;
 use common::universal_io::UniversalWrite;
 
+use self::deleted_set::DeletedSet;
 pub use self::mappings::DiskMappingsSource;
 use self::on_disk_format::{e2i_path, i2e_path, is_uuid_path};
 pub use self::read_only::ReadOnlyDiskIdTracker;
@@ -47,7 +48,7 @@ pub struct DiskIdTracker<S: UniversalWrite> {
     reader: DiskMappingReader<S>,
 
     /// Resident deleted set (read source for lookups/search); persisted via the wrapper.
-    deleted: BitVec,
+    deleted: DeletedSet,
     /// The deletes made since the last flush, for the delete log or the mask. `deleted` is the
     /// union of the two.
     deleted_wrapper: BufferedDeletes<S>,
@@ -69,9 +70,7 @@ impl<S: UniversalWrite> DiskIdTracker<S> {
             internal_to_version,
             versions_file: _, // file-backed, accounted via files
         } = self;
-        internal_to_version.ram_usage_bytes()
-            + deleted.capacity().div_ceil(u8::BITS as usize)
-            + reader.ram_usage_bytes()
+        internal_to_version.ram_usage_bytes() + deleted.ram_usage_bytes() + reader.ram_usage_bytes()
     }
 
     fn mapping_files(&self) -> Vec<PathBuf> {

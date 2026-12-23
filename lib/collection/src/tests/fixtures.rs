@@ -54,6 +54,7 @@ pub fn create_collection_config_with_dim(dim: usize) -> CollectionConfigInternal
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     }
 }
 

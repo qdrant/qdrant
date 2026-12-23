@@ -64,7 +64,9 @@ impl<S: UniversalRead> ReadOnlyNullIndex<S> {
 mod tests {
     use common::ambient;
     use common::sorted_slice::SortedSlice;
-    use common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFs};
+    use common::universal_io::{
+        IsNotFound as _, MmapFile, ReadOnly, UniversalRead, UniversalReadFs,
+    };
     use itertools::Itertools as _;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -283,8 +285,10 @@ mod tests {
     }
 
     /// A partial on-disk layout — exactly one of the `has_values` / `is_null`
-    /// flag directories present — is corrupt storage: `open` surfaces an error
-    /// in either direction, rather than silently reporting a missing index.
+    /// flag directories present — fails `open` in either direction, rather than
+    /// silently reporting a missing index. The error is not-found (naming the
+    /// missing half): that is what a follower sees when the leader removes the
+    /// segment between the two opens, and it must be able to retry on it.
     #[test]
     fn open_inconsistent_storage_errors() {
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
@@ -303,11 +307,19 @@ mod tests {
         // `has_values` present, `is_null` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(IS_NULL_DIRNAME)).unwrap();
-        assert!(ReadOnlyNullIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), 1).is_err());
+        let Err(err) = ReadOnlyNullIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), 1) else {
+            panic!("half-present null index must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+        assert!(err.to_string().contains(IS_NULL_DIRNAME), "{err}");
 
         // `is_null` present, `has_values` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(HAS_VALUES_DIRNAME)).unwrap();
-        assert!(ReadOnlyNullIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), 1).is_err());
+        let Err(err) = ReadOnlyNullIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), 1) else {
+            panic!("half-present null index must not open");
+        };
+        assert!(err.is_not_found(), "{err}");
+        assert!(err.to_string().contains(HAS_VALUES_DIRNAME), "{err}");
     }
 }

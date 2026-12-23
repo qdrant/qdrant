@@ -11,12 +11,15 @@ use collection::shards::shard::PeerId;
 use common::flags::FeatureFlags;
 use config::{Config, ConfigError, Environment, File, FileFormat, Source};
 use serde::Deserialize;
+use storage::content_manager::errors::StorageError;
 use storage::types::StorageConfig;
+use url::Url;
 use validator::{Validate, ValidationError};
 
 use crate::common::audit::AuditConfig;
 use crate::common::debugger::DebuggerConfig;
 use crate::common::inference::config::InferenceConfig;
+use crate::common::snapshot_url_allowlist::SnapshotUrlAllowlist;
 use crate::tracing;
 
 const MAX_PEER_ID: u64 = (1 << 53) - 1;
@@ -65,6 +68,21 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub jwt_rbac: Option<bool>,
 
+    /// Reject JWTs that have no `access` claim.
+    ///
+    /// Disabled by default, a JWT without an `access` claim then gets manage access.
+    #[serde(default)]
+    pub jwt_require_access_claim: Option<bool>,
+
+    /// Secret that JWTs are signed with, instead of `api_key`.
+    ///
+    /// If neither this nor `alt_jwt_secret` is set, JWTs are signed with `api_key` or
+    /// `alt_api_key`. If either is set, the API keys no longer verify JWTs.
+    pub jwt_secret: Option<String>,
+
+    /// Same as `jwt_secret`, can be used for rolling secret rotation.
+    pub alt_jwt_secret: Option<String>,
+
     /// Enforce API key / JWT authentication on the internal (p2p) gRPC API.
     ///
     /// Enabled by default. Peers forward `api_key` (or `alt_api_key` if
@@ -107,6 +125,14 @@ pub struct ServiceConfig {
     #[serde(default = "default_snapshot_url_recovery")]
     pub enable_snapshot_url_recovery: bool,
 
+    /// Remote targets that snapshots may be recovered from, as `scheme://host[:port][/path]`.
+    /// The host and the path may contain `*` as wildcard.
+    /// If not set, snapshots can be recovered from any remote URL.
+    /// If set, a remote URL must match one of the entries, and redirects must stay within them.
+    /// Snapshot shard transfers between cluster peers keep working.
+    #[serde(default)]
+    pub snapshot_url_recovery_allowlist: Option<SnapshotUrlAllowlist>,
+
     /// Whether to enable `PATCH /cluster/consensus_state`, which changes consensus state
     /// of a single peer without going through consensus.
     /// Last resort tool to repair broken clusters. Disabled by default.
@@ -121,6 +147,73 @@ impl ServiceConfig {
 
     pub fn enforce_internal_auth(&self) -> bool {
         self.enforce_internal_auth.unwrap_or(true)
+    }
+
+    pub fn jwt_require_access_claim(&self) -> bool {
+        self.jwt_require_access_claim.unwrap_or(false)
+    }
+
+    /// Secrets that verify JWTs, with the name of their setting.
+    ///
+    /// `jwt_secret` and `alt_jwt_secret`, or `api_key` and `alt_api_key` if neither is set.
+    /// Empty values count as unset.
+    pub fn jwt_secrets(&self) -> [(&'static str, Option<&str>); 2] {
+        fn non_empty(value: &Option<String>) -> Option<&str> {
+            value.as_deref().filter(|v| !v.is_empty())
+        }
+
+        if self.has_separate_jwt_secret() {
+            [
+                ("jwt_secret", non_empty(&self.jwt_secret)),
+                ("alt_jwt_secret", non_empty(&self.alt_jwt_secret)),
+            ]
+        } else {
+            [
+                ("api_key", non_empty(&self.api_key)),
+                ("alt_api_key", non_empty(&self.alt_api_key)),
+            ]
+        }
+    }
+
+    /// Whether `jwt_secret` or `alt_jwt_secret` is set, so JWTs are not signed with the API keys.
+    pub fn has_separate_jwt_secret(&self) -> bool {
+        [&self.jwt_secret, &self.alt_jwt_secret]
+            .into_iter()
+            .any(|secret| secret.as_deref().is_some_and(|s| !s.is_empty()))
+    }
+
+    /// Whether the Web UI hides its JWT generator.
+    ///
+    /// Always hidden with a separate JWT secret: the Web UI signs tokens with the API key it
+    /// is given, so they would not be valid.
+    pub fn hide_jwt_dashboard(&self) -> Option<bool> {
+        if self.has_separate_jwt_secret() {
+            Some(true)
+        } else {
+            self.hide_jwt_dashboard
+        }
+    }
+
+    /// Check whether snapshots may be recovered from the given remote (http/https) URL.
+    ///
+    /// Must be checked before connecting to a URL a user provided.
+    pub fn check_snapshot_url_recovery(&self, url: &Url) -> Result<(), StorageError> {
+        if !self.enable_snapshot_url_recovery {
+            return Err(StorageError::forbidden(
+                "Snapshot recovery from remote URLs is disabled in the configuration",
+            ));
+        }
+
+        if let Some(allowlist) = &self.snapshot_url_recovery_allowlist
+            && !allowlist.is_allowed(url)
+        {
+            return Err(StorageError::forbidden(
+                "Snapshot recovery from this remote URL is not allowed, \
+                 it does not match service.snapshot_url_recovery_allowlist in the configuration",
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -522,6 +615,21 @@ impl Settings {
     }
 
     pub fn validate_and_warn(&self) {
+        for warning in self.config_warnings() {
+            log::warn!("{warning}");
+        }
+
+        // Print any load error messages we had
+        self.load_errors.iter().for_each(LogMsg::log);
+
+        if let Err(ref errs) = self.validate() {
+            validation::warn_validation_errors("Settings configuration file", errs);
+        }
+    }
+
+    fn config_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+
         //
         // API keys
         //
@@ -535,10 +643,10 @@ impl Settings {
             ("read_only_api_key", &self.service.read_only_api_key),
         ] {
             if key.as_deref().is_some_and(str::is_empty) {
-                log::warn!(
+                warnings.push(format!(
                     "Service {name} is set but empty, it is treated as unset and \
                      authentication may be disabled",
-                );
+                ));
             }
         }
 
@@ -561,27 +669,91 @@ impl Settings {
                 .unwrap_or_default()
                 .is_empty();
 
-        let min_length = [
-            self.service.api_key.as_ref(),
-            self.service.alt_api_key.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|key| key.len())
-        .min()
-        .unwrap_or_default();
+        for (name, secret) in [
+            ("jwt_secret", &self.service.jwt_secret),
+            ("alt_jwt_secret", &self.service.alt_jwt_secret),
+        ] {
+            if secret.as_deref().is_some_and(str::is_empty) {
+                warnings.push(format!(
+                    "Service {name} is set but empty, it is treated as unset",
+                ));
+            }
+        }
 
-        let any_api_key_is_short = min_length < JWT_RECOMMENDED_SECRET_LENGTH;
+        // Without any API key no authentication is set up, so JWTs are not checked either
+        let auth_is_disabled = all_keys_are_empty
+            && self
+                .service
+                .read_only_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty();
+        let jwt_secrets = self.service.jwt_secrets();
+        let no_jwt_secret = jwt_secrets.iter().all(|(_, secret)| secret.is_none());
+        let short_jwt_secret = jwt_secrets.iter().find(|(_, secret)| {
+            secret.is_some_and(|secret| secret.len() < JWT_RECOMMENDED_SECRET_LENGTH)
+        });
 
-        // Log if JWT RBAC is enabled but no API key is set
         if self.service.jwt_rbac.unwrap_or_default() {
-            if all_keys_are_empty {
-                log::warn!("JWT RBAC configured but no API key set, JWT RBAC is not enabled")
-            // Log if JWT RAC is enabled, API key is set but smaller than recommended size for JWT secret
-            } else if any_api_key_is_short {
-                log::warn!(
-                    "It is highly recommended to use an API key of {JWT_RECOMMENDED_SECRET_LENGTH} bytes when JWT RBAC is enabled",
-                )
+            // Log if JWT RBAC is enabled but no API key or JWT secret is set
+            if auth_is_disabled && self.service.has_separate_jwt_secret() {
+                warnings.push(String::from(
+                    "JWT RBAC and a JWT secret are configured, but no API key is set; \
+                     authentication is disabled and JWT RBAC is not enabled",
+                ));
+            } else if auth_is_disabled || no_jwt_secret {
+                warnings.push(String::from(
+                    "JWT RBAC configured but no API key set, JWT RBAC is not enabled",
+                ));
+            // Log if JWT RBAC is enabled, but a JWT secret is smaller than recommended
+            } else if let Some((name, _)) = short_jwt_secret {
+                warnings.push(format!(
+                    "It is highly recommended to make `{name}` at least {JWT_RECOMMENDED_SECRET_LENGTH} bytes long when JWT RBAC is enabled",
+                ));
+            }
+        } else {
+            if self.service.has_separate_jwt_secret() {
+                warnings.push(String::from(
+                    "Service JWT secret is configured, but `service.jwt_rbac` is not enabled, \
+                     so it is ignored",
+                ));
+            }
+            if self.service.jwt_require_access_claim == Some(true) {
+                warnings.push(String::from(
+                    "`service.jwt_require_access_claim` is enabled, but `service.jwt_rbac` is not \
+                     enabled, so it has no effect",
+                ));
+            }
+        }
+
+        //
+        // TLS client certificate verification
+        //
+        // `verify_https_client_certificate` only configures the Actix (HTTPS REST/metrics)
+        // server, and only when `service.enable_tls` is enabled. Warn when TLS is off or
+        // when the public gRPC listener is enabled (which does not verify client certificates).
+        if self.service.verify_https_client_certificate {
+            if !self.service.enable_tls {
+                warnings.push(String::from(
+                    "`service.verify_https_client_certificate` is enabled, but `service.enable_tls` \
+                     is disabled; client certificate verification has no effect and the service \
+                     will listen without TLS",
+                ));
+            } else if let Some(grpc_port) = self.service.grpc_port {
+                if auth_is_disabled {
+                    warnings.push(format!(
+                        "`service.verify_https_client_certificate` is enabled, but it only applies \
+                         to HTTPS (REST/metrics); the public gRPC API on port {grpc_port} does not \
+                         verify client certificates and no API key is set. Configure an API key or \
+                         disable `service.grpc_port`.",
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "`service.verify_https_client_certificate` is enabled, but it only applies \
+                         to HTTPS (REST/metrics); the public gRPC API on port {grpc_port} does not \
+                         verify client certificates.",
+                    ));
+                }
             }
         }
 
@@ -601,28 +773,38 @@ impl Settings {
         let enforce_internal_auth = self.service.enforce_internal_auth();
         if self.cluster.enabled {
             if all_keys_are_empty && enforce_internal_auth && read_only_key_set {
-                log::warn!(
+                warnings.push(String::from(
                     "`service.enforce_internal_auth` is enabled with only \
                      `read_only_api_key` configured. The internal (p2p) gRPC API \
                      accepts `api_key` or `alt_api_key` only, so peers will not be \
                      able to reach each other. Configure `api_key`, or disable \
                      `enforce_internal_auth`.",
-                );
+                ));
             } else if all_keys_are_empty {
-                log::warn!(
+                warnings.push(String::from(
                     "Running in distributed mode without an API key. The internal \
                      (p2p) gRPC API is not authenticated, and \
                      `service.enforce_internal_auth` has no effect without \
                      `service.api_key`. Restrict the internal port to cluster \
                      nodes and configure an API key.",
-                );
+                ));
             } else if !enforce_internal_auth {
-                log::warn!(
+                warnings.push(String::from(
                     "Running in distributed mode with an API key configured, but \
                      `service.enforce_internal_auth` is disabled. The internal \
                      (p2p) gRPC API is not authenticated. Enable \
                      `enforce_internal_auth`.",
-                );
+                ));
+            }
+
+            // TLS on the external API does not cover the internal (p2p) gRPC API,
+            // which only uses TLS with `cluster.p2p.enable_tls`
+            if self.service.enable_tls && !self.cluster.p2p.enable_tls {
+                warnings.push(String::from(
+                    "`service.enable_tls` is enabled, but `cluster.p2p.enable_tls` is \
+                     disabled. Traffic between peers, including the API key, is not \
+                     encrypted. Enable `cluster.p2p.enable_tls`.",
+                ));
             }
         }
 
@@ -651,19 +833,14 @@ impl Settings {
             ),
         ] {
             if present && selected != backend {
-                log::warn!(
+                warnings.push(format!(
                     "Snapshots {name} is set but snapshots_storage is {selected:?}, \
                      the block is ignored",
-                );
+                ));
             }
         }
 
-        // Print any load error messages we had
-        self.load_errors.iter().for_each(LogMsg::log);
-
-        if let Err(ref errs) = self.validate() {
-            validation::warn_validation_errors("Settings configuration file", errs);
-        }
+        warnings
     }
 }
 
@@ -796,47 +973,92 @@ mod tests {
 
     use super::*;
 
-    /// The commented `indexing_service` example in the default configuration parses, and its
-    /// values are the defaults it states.
-    #[test]
-    fn test_indexing_service_example() {
-        let start = DEFAULT_CONFIG.find("# indexing_service:").unwrap();
-        let example: String = DEFAULT_CONFIG[start..]
-            .lines()
-            .take_while(|line| line.starts_with('#'))
-            // Options that are commented out inside the example stay commented out
-            .filter_map(|line| line.strip_prefix("# ").or(line.strip_prefix('#')))
-            .map(|line| format!("{line}\n"))
+    fn settings_config(config: &str, env: &[(&str, &str)]) -> Result<Settings, ConfigError> {
+        let env = env
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        let config = Config::builder()
+        Config::builder()
             .add_source(File::from_str(DEFAULT_CONFIG, FileFormat::Yaml))
-            .add_source(File::from_str(&example, FileFormat::Yaml))
-            .build()
-            .unwrap()
+            .add_source(File::from_str(config, FileFormat::Yaml))
+            .add_source(
+                Environment::with_prefix("QDRANT")
+                    .separator("__")
+                    .source(Some(env)),
+            )
+            .build()?
             .try_deserialize::<Settings>()
-            .unwrap();
-        let service = config.indexing_service.unwrap();
-        assert_eq!(service.min_index_size_bytes, default_min_index_size_bytes());
-        assert_eq!(service.min_healing_coverage, default_min_healing_coverage());
+    }
+
+    fn service_config(config: &str, env: &[(&str, &str)]) -> Result<ServiceConfig, ConfigError> {
+        Ok(settings_config(config, env)?.service)
+    }
+
+    #[test]
+    fn test_snapshot_url_recovery_allowlist() {
+        let allowed = Url::parse("https://snapshots.example.com/a.snapshot").unwrap();
+        let wildcard = Url::parse("https://a.storage.example.com/a.snapshot").unwrap();
+        let denied = Url::parse("https://other.example.com/a.snapshot").unwrap();
+
+        // Not set by default, all URLs are allowed
+        let service = service_config("", &[]).unwrap();
+        assert_eq!(service.snapshot_url_recovery_allowlist, None);
+        for url in [&allowed, &wildcard, &denied] {
+            assert!(service.check_snapshot_url_recovery(url).is_ok());
+        }
+
+        // Set in the config file, or as comma separated list in the environment
+        let from_file = service_config(
+            "service:\n\
+             \x20 snapshot_url_recovery_allowlist:\n\
+             \x20   - https://snapshots.example.com\n\
+             \x20   - https://*.storage.example.com\n",
+            &[],
+        )
+        .unwrap();
+        let from_env = service_config(
+            "",
+            &[(
+                "QDRANT__SERVICE__SNAPSHOT_URL_RECOVERY_ALLOWLIST",
+                "https://snapshots.example.com,https://*.storage.example.com",
+            )],
+        )
+        .unwrap();
         assert_eq!(
-            service.heartbeat_timeout_sec,
-            default_heartbeat_timeout_sec()
+            from_file.snapshot_url_recovery_allowlist,
+            from_env.snapshot_url_recovery_allowlist,
         );
-        assert_eq!(service.queue_timeout_sec, default_queue_timeout_sec());
-        assert_eq!(service.on_failure, IndexingOnFailure::default());
-        assert_eq!(service.max_retries, default_indexing_max_retries());
-        assert_eq!(service.max_block_wait_sec, default_max_block_wait_sec());
-        assert_eq!(service.submit_timeout_sec, default_submit_timeout_sec());
-        assert_eq!(
-            service.is_enabled_by_default(),
-            DEFAULT_INDEXING_ENABLED_BY_DEFAULT
+        for service in [from_file, from_env] {
+            assert!(service.check_snapshot_url_recovery(&allowed).is_ok());
+            assert!(service.check_snapshot_url_recovery(&wildcard).is_ok());
+            assert!(matches!(
+                service.check_snapshot_url_recovery(&denied),
+                Err(StorageError::Forbidden { .. }),
+            ));
+        }
+
+        // Empty list allows nothing
+        let service =
+            service_config("service:\n  snapshot_url_recovery_allowlist: []\n", &[]).unwrap();
+        assert!(service.check_snapshot_url_recovery(&allowed).is_err());
+
+        // Disabled URL recovery wins over the allowlist
+        let service = service_config(
+            "service:\n\
+             \x20 enable_snapshot_url_recovery: false\n\
+             \x20 snapshot_url_recovery_allowlist:\n\
+             \x20   - https://snapshots.example.com\n",
+            &[],
+        )
+        .unwrap();
+        assert!(service.check_snapshot_url_recovery(&allowed).is_err());
+
+        // Invalid entry must fail to load, rather than be ignored
+        let result = service_config(
+            "service:\n  snapshot_url_recovery_allowlist: [snapshots.example.com]\n",
+            &[],
         );
-        // Not set at all: disabled
-        let unset = IndexingServiceConfig {
-            enabled_by_default: None,
-            ..service
-        };
-        assert!(!unset.is_enabled_by_default());
+        assert!(result.is_err());
     }
 
     /// Ensure we can successfully deserialize into [`Settings`] with just the default configuration.
@@ -997,5 +1219,90 @@ mod tests {
         fs::create_dir(dir.path().join("config")).unwrap();
         env::set_current_dir(dir.path()).unwrap();
         Some(dir)
+    }
+
+    #[test]
+    fn jwt_secrets_fall_back_to_api_keys() {
+        let config = service_config("service: { api_key: key, alt_api_key: alt }", &[]).unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("api_key", Some("key")), ("alt_api_key", Some("alt"))],
+        );
+        assert!(!config.has_separate_jwt_secret());
+        assert_eq!(config.hide_jwt_dashboard(), None);
+
+        // An empty JWT secret counts as unset
+        let config = service_config("service: { api_key: key, jwt_secret: '' }", &[]).unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("api_key", Some("key")), ("alt_api_key", None)],
+        );
+    }
+
+    #[test]
+    fn jwt_secrets_replace_api_keys() {
+        let config = service_config(
+            "service: { api_key: key, alt_api_key: alt, jwt_secret: jwt }",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("jwt_secret", Some("jwt")), ("alt_jwt_secret", None)],
+        );
+
+        // Setting only the alternative secret also replaces the API keys
+        let config = service_config(
+            "service: { api_key: key }",
+            &[("QDRANT__SERVICE__ALT_JWT_SECRET", "alt-jwt")],
+        )
+        .unwrap();
+        assert_eq!(
+            config.jwt_secrets(),
+            [("jwt_secret", None), ("alt_jwt_secret", Some("alt-jwt"))],
+        );
+    }
+
+    #[test]
+    fn separate_jwt_secret_hides_jwt_dashboard() {
+        let config = service_config(
+            "service: { api_key: key, jwt_secret: jwt, hide_jwt_dashboard: false }",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(config.hide_jwt_dashboard(), Some(true));
+
+        let config =
+            service_config("service: { api_key: key, hide_jwt_dashboard: false }", &[]).unwrap();
+        assert_eq!(config.hide_jwt_dashboard(), Some(false));
+    }
+
+    #[test]
+    fn config_warnings() {
+        let warnings = |yaml: &str| settings_config(yaml, &[]).unwrap().config_warnings();
+
+        assert!(warnings("").is_empty());
+        for yaml in [
+            "service: { verify_https_client_certificate: true }",
+            "service: { enable_tls: true, verify_https_client_certificate: true, api_key: key }",
+            "service: { api_key: key, jwt_secret: secret }",
+            "service: { api_key: key, jwt_require_access_claim: true }",
+            "{ service: { api_key: key, enable_tls: true }, cluster: { enabled: true } }",
+        ] {
+            assert_eq!(warnings(yaml).len(), 1, "{yaml}");
+        }
+        assert!(
+            warnings(
+                "service: { enable_tls: true, verify_https_client_certificate: true, grpc_port: null }"
+            )
+            .is_empty()
+        );
+        assert!(
+            warnings(
+                "{ service: { api_key: key, enable_tls: true }, \
+                 cluster: { enabled: true, p2p: { enable_tls: true } } }"
+            )
+            .is_empty()
+        );
     }
 }

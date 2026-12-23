@@ -100,17 +100,17 @@ pub enum ConversionError {
     ParseError(uuid::Error),
 }
 
-impl TryFrom<PseudoId> for PointIdType {
+impl TryFrom<&PseudoId> for PointIdType {
     type Error = ConversionError;
 
-    fn try_from(value: PseudoId) -> Result<Self, Self::Error> {
+    fn try_from(value: &PseudoId) -> Result<Self, Self::Error> {
         match value {
             PseudoId::String(s) => Ok(PointIdType::Uuid(
-                Uuid::try_parse(&s).map_err(ConversionError::ParseError)?,
+                Uuid::try_parse(s).map_err(ConversionError::ParseError)?,
             )),
-            PseudoId::NumberU64(n) => Ok(PointIdType::NumId(n)),
+            PseudoId::NumberU64(n) => Ok(PointIdType::NumId(*n)),
             PseudoId::NumberI64(n) => Ok(PointIdType::NumId(
-                u64::try_from(n).map_err(ConversionError::IntError)?,
+                u64::try_from(*n).map_err(ConversionError::IntError)?,
             )),
         }
     }

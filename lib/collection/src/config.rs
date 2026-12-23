@@ -3,7 +3,7 @@
 #![allow(deprecated)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write as _};
+use std::io::{BufReader, Write as _};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 
@@ -26,6 +26,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 use wal::WalOptions;
+
+/// Transitional per-collection choice of how rescoring is split across segments
+mod rescoring_strategy;
+
+pub use rescoring_strategy::RescoringStrategy;
 
 use crate::operations::config_diff::{DiffConfig, QuantizationConfigDiff};
 use crate::operations::types::{
@@ -388,6 +393,13 @@ pub struct CollectionConfigInternal {
     /// Absent for collections created before this field was introduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<DateTime<Utc>>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    ///
+    /// Stored here, not in `params`, so that collection info can leave out `auto`: the
+    /// stored config always has the field, and a config without it predates the setting
+    /// (`by_segment`). Read on every search; changing it rebuilds nothing.
+    #[serde(default = "RescoringStrategy::existing_collection_default")]
+    pub rescoring_strategy: RescoringStrategy,
 }
 
 impl CollectionConfigInternal {
@@ -410,6 +422,8 @@ impl CollectionConfigInternal {
             uuid: _,
             metadata: _,
             created_at: _,
+            // Read on every search, optimizers don't use it
+            rescoring_strategy: _,
         } = self;
 
         params != &other.params
@@ -443,10 +457,16 @@ impl CollectionConfigInternal {
 
     pub fn load(path: &Path) -> CollectionResult<Self> {
         let config_path = path.join(COLLECTION_CONFIG_FILE);
-        let mut contents = String::new();
-        let mut file = File::open(config_path)?;
-        file.read_to_string(&mut contents)?;
-        Ok(serde_json::from_str(&contents)?)
+        let file = File::open(config_path)?;
+        Ok(serde_json::from_reader(BufReader::new(file))?)
+    }
+
+    /// Load the config of an uploaded snapshot: a malformed file is bad input.
+    pub fn load_from_snapshot(path: &Path) -> CollectionResult<Self> {
+        let file = File::open(path.join(COLLECTION_CONFIG_FILE))?;
+        serde_json::from_reader(BufReader::new(file)).map_err(|err| {
+            CollectionError::bad_input(format!("Snapshot collection config is invalid: {err}"))
+        })
     }
 
     /// Check if collection config exists as a regular file
@@ -482,8 +502,8 @@ impl CollectionConfigInternal {
 }
 
 impl CollectionParams {
-    /// Returns `true` if any named dense vector uses a TurboQuant (`Turbo4`,
-    /// `Turbo8`, `Turbo16`) storage datatype.
+    /// Returns `true` if any named dense vector uses a TurboQuant (`Turbo1`,
+    /// `Turbo2`, `Turbo4`, `Turbo8`, `Turbo16`) storage datatype.
     ///
     /// Its primary vector storage keeps TurboQuant-encoded codes in-place, so
     /// reading storage-native bytes yields those codes. Relocating them verbatim
@@ -493,7 +513,13 @@ impl CollectionParams {
         self.vectors.params_iter().any(|(_, params)| {
             matches!(
                 params.datatype,
-                Some(Datatype::Turbo4 | Datatype::Turbo8 | Datatype::Turbo16)
+                Some(
+                    Datatype::Turbo1
+                        | Datatype::Turbo2
+                        | Datatype::Turbo4
+                        | Datatype::Turbo8
+                        | Datatype::Turbo16
+                )
             )
         })
     }
@@ -848,6 +874,11 @@ mod tests {
         let metadata = serde_json::Map::from_iter([("owner".to_string(), "test".into())]);
         metadata_changed.metadata = Some(Payload::from(metadata));
         assert!(!config.is_core_config_updated(&metadata_changed));
+
+        // Nor from the rescoring strategy, read on every search
+        let mut strategy_changed = config.clone();
+        strategy_changed.rescoring_strategy = RescoringStrategy::BySegment;
+        assert!(!config.is_core_config_updated(&strategy_changed));
     }
 
     #[test]

@@ -15,6 +15,8 @@ use crate::{
 };
 
 #[cfg(all(test, feature = "serverless"))]
+mod parallel_leaves_tests;
+#[cfg(all(test, feature = "serverless"))]
 mod tests;
 
 pub(super) mod sealed {

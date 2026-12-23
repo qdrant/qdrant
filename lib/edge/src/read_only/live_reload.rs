@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use common::universal_io::{IsNotFound as _, UniversalReadFsAsync};
 use parking_lot::RwLock;
 use segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use segment::data_types::load_profile::LoadProfile;
 use segment::id_tracker::delete_versions::DeleteGating;
 use segment::index::UniversalReadExt;
 use segment::segment::read_only::ReadOnlySegment;
@@ -27,28 +28,46 @@ pub enum LiveReloadOutcome {
     ManifestChanged,
 }
 
+/// Optional arguments of [`ReadOnlyEdgeShard::live_reload`]. The default is a plain live reload.
+#[derive(Debug, Clone, Default)]
+pub struct LiveReloadOptions {
+    /// Raise the delete-gating waterline to this version.
+    ///
+    /// Pass the updater's committed cursor, read before the call. Once every listed segment has
+    /// reloaded, deletes up to the waterline apply; newer deletes stay held.
+    ///
+    /// The waterline only goes up: a lower value, or `None`, keeps the highest one so far. Only
+    /// used by a shard opened with a
+    /// [`waterline`](crate::ReadOnlyOpenOptions::waterline); other shards apply deletes at once.
+    pub waterline: Option<SeqNumberType>,
+    /// Add this profile to the shard's load profile, warming the components it keeps warm.
+    ///
+    /// Open segments reload only the components that change and keep serving while they load.
+    /// Segments found later load with the merged profile. A segment that fails to upgrade keeps
+    /// its components and is retried on the next live reload.
+    ///
+    /// No effect on a shard opened without a load profile: it already loads everything per config.
+    ///
+    /// Only placement is upgraded in place. The deferred-points threshold is merged into the
+    /// shard's profile too, but open segments keep the visibility cutoff they were opened with:
+    /// a different threshold reaches only segments loaded later. Callers are expected to pass the
+    /// threshold the shard was opened with (the threshold is meant to leave `LoadProfile`).
+    pub upgrade_load_profile: Option<LoadProfile>,
+}
+
 impl<S: UniversalReadExt + 'static> Scoped<'_, ReadOnlyEdgeShard<S>> {
     /// [`ReadOnlyEdgeShard::live_reload`] in this scope.
     ///
     /// When cancelled, the shard keeps whatever state was reached: every swap is atomic and every
     /// segment reload is applied under its write lock, so reads stay consistent and the next
     /// live_reload continues from there.
-    pub fn live_reload(&self) -> OperationResult<LiveReloadOutcome>
-    where
-        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
-    {
-        let _scope = self.scope.handoff().into_scope();
-        self.shard.live_reload_impl(self.scope.is_stopped(), None)
-    }
-
-    /// [`ReadOnlyEdgeShard::live_reload_up_to`] in this scope.
-    pub fn live_reload_up_to(&self, waterline: SeqNumberType) -> OperationResult<LiveReloadOutcome>
+    pub fn live_reload(&self, options: LiveReloadOptions) -> OperationResult<LiveReloadOutcome>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
         let _scope = self.scope.handoff().into_scope();
         self.shard
-            .live_reload_impl(self.scope.is_stopped(), Some(waterline))
+            .live_reload_impl(self.scope.is_stopped(), options)
     }
 }
 
@@ -58,7 +77,8 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// Caller-driven (never self-triggered), mirroring `ReadOnlySegment::live_reload`: the host
     /// owns the cadence (a timer, an explicit call after a known leader flush, or an FS watch).
     /// Eventually consistent — a point becomes visible once the leader has flushed it to the
-    /// segment files and a subsequent `live_reload` has run.
+    /// segment files and a subsequent `live_reload` has run. See [`LiveReloadOptions`] for raising
+    /// the delete-gating waterline or the load profile along the way.
     ///
     /// Leader-side segment churn is absorbed: a segment whose files vanish while its live-reload
     /// runs is checked against a re-read manifest, and if the leader indeed removed it, the segment
@@ -72,43 +92,35 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     ///   applied reload;
     /// - a segment's essential files are missing while the manifest still lists it.
     /// - a newly listed segment failed to load for a reason other than missing files.
-    pub fn live_reload(&self) -> OperationResult<LiveReloadOutcome>
+    pub fn live_reload(&self, options: LiveReloadOptions) -> OperationResult<LiveReloadOutcome>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
-        self.with(&EdgeScope::new()).live_reload()
-    }
-
-    /// [`live_reload`](Self::live_reload) of a follower opened with a waterline
-    /// ([`open_with_waterline`](Self::open_with_waterline)), raising it to `waterline` first.
-    ///
-    /// `waterline` is the newest version whose writes are all durable and stored in segments the
-    /// manifest lists: the updater's committed cursor, taken before this call. Every segment file
-    /// the reload reads holds the writes up to it, so once the reload has held and reloaded every
-    /// listed segment, it applies the deletes up to it, as its last step. Newer deletes stay held.
-    /// A waterline lower than one passed before changes nothing, since waterlines can arrive out of
-    /// order. On a follower opened without one, the waterline is ignored and deletes apply at once.
-    ///
-    /// A plain [`live_reload`](Self::live_reload) of such a follower reuses the highest waterline
-    /// passed so far.
-    pub fn live_reload_up_to(&self, waterline: SeqNumberType) -> OperationResult<LiveReloadOutcome>
-    where
-        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
-    {
-        self.with(&EdgeScope::new()).live_reload_up_to(waterline)
+        self.with(&EdgeScope::new()).live_reload(options)
     }
 
     pub(super) fn live_reload_impl(
         &self,
         is_stopped: &AtomicBool,
-        waterline: Option<SeqNumberType>,
+        options: LiveReloadOptions,
     ) -> OperationResult<LiveReloadOutcome>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
+        let LiveReloadOptions {
+            waterline,
+            upgrade_load_profile: upgrade,
+        } = options;
         check_process_stopped(is_stopped)?;
-        let _live_reload_guard = self.live_reload_lock.lock();
+        let mut live_reload_guard = self.load_profile.lock();
         check_process_stopped(is_stopped)?;
+        if let (Some(held), Some(upgrade)) = (live_reload_guard.as_mut(), upgrade) {
+            // Known gap: a changed deferred-points threshold is recorded here, but nothing
+            // re-applies it to the id trackers of open segments (`ProfileChange` compares
+            // placements only). See `LiveReloadOptions::upgrade_load_profile`.
+            held.merge(upgrade);
+        }
+        let load_profile = live_reload_guard.as_ref();
 
         // The waterline is taken before anything is read: every file read from here on holds the
         // writes up to it
@@ -126,7 +138,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         let mut listed = None;
         let mut outcome = LiveReloadOutcome::ManifestChanged;
         for _ in 0..MAX_ATTEMPTS {
-            let attempt = self.live_reload_attempt(is_stopped)?;
+            let attempt = self.live_reload_attempt(is_stopped, load_profile)?;
             listed = Some(attempt.listed);
             outcome = attempt.outcome;
             match outcome {
@@ -265,7 +277,11 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// A follower that gates deletes keeps the segments the manifest no longer lists, and reloads
     /// them with the others, until a complete reload drops them, see
     /// [`finish_gated_reload`](Self::finish_gated_reload).
-    fn live_reload_attempt(&self, is_stopped: &AtomicBool) -> OperationResult<Attempt>
+    fn live_reload_attempt(
+        &self,
+        is_stopped: &AtomicBool,
+        load_profile: Option<&LoadProfile>,
+    ) -> OperationResult<Attempt>
     where
         S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
@@ -298,7 +314,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             &self.load_pool,
             &self.fs,
             new_segments,
-            self.load_profile.as_ref(),
+            load_profile,
             gating,
             is_stopped,
         )?;
@@ -344,7 +360,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             &self.load_pool,
             &self.fs,
             survivors,
-            self.load_profile.as_ref(),
+            load_profile,
             gating,
             is_stopped,
         )?;

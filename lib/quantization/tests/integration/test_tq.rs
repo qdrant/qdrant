@@ -13,6 +13,7 @@ mod tests {
         score_16bit_internal_scalar,
     };
     use quantization::turboquant::{TQBits, TQMode, TQRotation};
+    use rand::prelude::StdRng;
     use rand::{RngExt, SeedableRng};
 
     use crate::metrics::{dot_similarity, l1_similarity, l2_similarity};
@@ -1164,7 +1165,6 @@ mod tests {
     #[case::bits2(TQBits::Bits2)]
     #[case::bits4(TQBits::Bits4)]
     fn recall_skewed_data(#[case] bits: TQBits) {
-        use rand::prelude::StdRng;
         let dim = 256;
         let n = 1000;
         let n_queries = 50;
@@ -1252,7 +1252,6 @@ mod tests {
     #[case::bits2(TQBits::Bits2)]
     #[case::bits4(TQBits::Bits4)]
     fn recall_l2_internal_off_center(#[case] bits: TQBits) {
-        use rand::prelude::StdRng;
         let dim = 256;
         let n = 1000;
         let n_queries = 50;

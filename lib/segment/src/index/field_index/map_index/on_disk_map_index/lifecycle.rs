@@ -22,7 +22,17 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
+use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
+use crate::types::Memory;
+
+/// Files of an [`OnDiskMapIndex`] whose populate depends on the memory placement.
+#[derive(Debug, Clone, Copy)]
+enum MapIndexFile {
+    ValueToPoints,
+    PointToValues,
+    PrefixIndex,
+}
 
 impl<N, S> OnDiskMapIndex<N, S>
 where
@@ -38,11 +48,32 @@ where
         }
     }
 
+    /// What `memory` means for each file of this index.
+    fn file_load(file: MapIndexFile, memory: Memory) -> FileLoad {
+        match memory {
+            Memory::Cold => FileLoad::Lazy,
+            Memory::Cached => FileLoad::Populate,
+            // `ImmutableMapIndex::load_from_on_disk` only scans the value-to-points hashmap
+            // and rebuilds point-to-values and the sorted keys in RAM. Populating the other
+            // files would read them only to evict them right after; on slow disks that is
+            // about half of the bytes read to load a keyword index.
+            Memory::Pinned => match file {
+                MapIndexFile::ValueToPoints => FileLoad::Populate,
+                MapIndexFile::PointToValues | MapIndexFile::PrefixIndex => FileLoad::Lazy,
+            },
+        }
+    }
+
+    fn file_populate(file: MapIndexFile, memory: Memory, stage: OpenStage) -> Populate {
+        Self::file_load(file, memory).populate(stage)
+    }
+
     pub fn preopen(
         fs: &impl CachedReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
     ) -> OperationResult<bool> {
+        let stage = OpenStage::Preopen;
         // Config
         let config_path = path.join(CONFIG_PATH);
         if !fs.exists(&config_path)? {
@@ -56,14 +87,26 @@ where
         UniversalHashMap::<N, PointOffsetType, S>::preopen(
             fs,
             &hashmap_path,
-            Self::open_options(populate),
+            Self::open_options(Self::file_populate(
+                MapIndexFile::ValueToPoints,
+                memory,
+                stage,
+            )),
         );
 
         // Point to values
-        OnDiskPointToValues::<N, S>::preopen(fs, path, populate);
+        OnDiskPointToValues::<N, S>::preopen(
+            fs,
+            path,
+            Self::file_populate(MapIndexFile::PointToValues, memory, stage),
+        );
 
         // Prefix index
-        PrefixIndex::preopen(fs, path, populate)?;
+        PrefixIndex::preopen(
+            fs,
+            path,
+            Self::file_populate(MapIndexFile::PrefixIndex, memory, stage),
+        )?;
 
         // "No values" mask
         preopen_deleted_mask(
@@ -76,13 +119,17 @@ where
         Ok(true)
     }
 
-    /// Open and load mmap map index from the given path
+    /// Open and load mmap map index from the given path.
+    ///
+    /// `memory` is the placement the index is opened for; it decides which files are read
+    /// up front, see `file_load`.
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
     ) -> OperationResult<Option<Self>> {
+        let stage = OpenStage::Open;
         let hashmap_path = path.join(HASHMAP_PATH);
         let config_path = path.join(CONFIG_PATH);
 
@@ -96,11 +143,23 @@ where
         let value_to_points = UniversalHashMap::open(
             fs,
             &hashmap_path,
-            Self::open_options(populate),
+            Self::open_options(Self::file_populate(
+                MapIndexFile::ValueToPoints,
+                memory,
+                stage,
+            )),
             Default::default(),
         )?;
-        let point_to_values = OnDiskPointToValues::open(fs, path, populate)?;
-        let prefix_index = PrefixIndex::open(fs, path, populate)?;
+        let point_to_values = OnDiskPointToValues::open(
+            fs,
+            path,
+            Self::file_populate(MapIndexFile::PointToValues, memory, stage),
+        )?;
+        let prefix_index = PrefixIndex::open(
+            fs,
+            path,
+            Self::file_populate(MapIndexFile::PrefixIndex, memory, stage),
+        )?;
 
         let mut deleted = deleted_points.to_owned();
 
@@ -128,7 +187,7 @@ where
             },
             total_key_value_pairs: config.total_key_value_pairs,
             compact_deleted_mask,
-            cold: !populate.to_bool::<S>(),
+            cold: memory.is_cold(),
         }))
     }
 
@@ -221,7 +280,7 @@ where
         path: &Path,
         point_to_values: Vec<Vec<<N as MapIndexKey>::Owned>>,
         values_to_points: HashMap<<N as MapIndexKey>::Owned, Vec<PointOffsetType>>,
-        populate: Populate,
+        memory: Memory,
         deleted_points: &BitSlice,
         with_prefix_index: bool,
     ) -> OperationResult<Self> {
@@ -279,7 +338,7 @@ where
                 .map(|(idx, _)| idx as PointOffsetType),
         )?;
 
-        Self::open(fs, path, populate, deleted_points)?.ok_or_else(|| {
+        Self::open(fs, path, memory, deleted_points)?.ok_or_else(|| {
             OperationError::service_error("Failed to open UniversalMapIndex after building it")
         })
     }

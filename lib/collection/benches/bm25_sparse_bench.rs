@@ -227,6 +227,7 @@ fn shard_with(
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
     let payload_index_schema = Arc::new(

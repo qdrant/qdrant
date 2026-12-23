@@ -160,6 +160,22 @@ message LocalShardTelemetry {
   reserved 11;
   // Number of vectors excluded from search if `indexed_only` is used
   map<string, uint64> indexed_only_excluded_vectors = 12;
+  // History of the shard's data, as generations of updates
+  optional ShardHistory history = 13;
+}
+
+message ShardGeneration {
+  // Random id of the generation (UUID)
+  string id = 1;
+  // Version the generation starts at. It covers the versions above it.
+  uint64 start = 2;
+}
+
+message ShardHistory {
+  // Highest segment version of the shard
+  uint64 version = 1;
+  // Generations of the shard, oldest first, without an empty last generation
+  repeated ShardGeneration generations = 2;
 }
 
 enum ShardStatus {
@@ -186,6 +202,10 @@ message PartialSnapshotTelemetry {
   bool is_recovering = 2;
   // Last successful recovery timestamp
   uint64 recovery_timestamp = 3;
+  // Partial snapshots received and applied since the node started
+  uint64 recoveries_count = 4;
+  // Bytes of the partial snapshots counted in `recoveries_count`
+  uint64 recoveries_received_bytes = 5;
 }
 
 message ClusterTelemetry {

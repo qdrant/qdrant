@@ -60,6 +60,14 @@ impl QueryScorer for SparseMetricQueryScorer<'_> {
             })
     }
 
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.score_stored_batch(ids, scores)
+    }
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
         let v1 = self
             .vector_storage

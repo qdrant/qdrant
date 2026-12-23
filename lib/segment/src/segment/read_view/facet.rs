@@ -174,7 +174,7 @@ where
             match &filter_cardinality {
                 // Random sampling is too expensive with a restrictive filter,
                 // check if we should abort sampling
-                Some((_, cardinality)) => {
+                Some((filter, cardinality)) => {
                     // Expected number of draws from random id stream to reach `sample_target` values.
                     // Multiply before dividing: `points / uniques` truncates to 0 for
                     // multi-valued fields with more uniques than points, which would
@@ -182,7 +182,7 @@ where
                     let expected_draws = sample_target
                         .saturating_mul(available_points)
                         .div_ceil(unique_values_count.max(1));
-                    !self.should_pre_filter(cardinality, Some(expected_draws))
+                    !self.should_pre_filter(filter, cardinality, Some(expected_draws))
                 }
                 None => true,
             }
@@ -438,22 +438,32 @@ where
 
         let mut seen_streak: usize = 0;
         let is_finished = AtomicBool::new(false);
-        facet_index.for_points_values(
-            id_stream.stop_if(is_stopped).stop_if(&is_finished),
-            |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
-                for v in vals_iter {
-                    if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
-                        is_finished.store(true, Ordering::Relaxed);
-                        break;
+        // A batched index reads all its input before calling back: chunks let `is_finished` stop it.
+        // A chunk of `sample_target` points overshoots the sample by at most one sample.
+        let mut id_stream = id_stream
+            .stop_if(is_stopped)
+            .stop_if(&is_finished)
+            .peekable();
+        while id_stream.peek().is_some() {
+            facet_index.for_points_values(
+                id_stream
+                    .by_ref()
+                    .take(MAX_NO_NEW_POINTS.min(sample_target)),
+                |_point_id, vals_iter: &mut dyn Iterator<Item = FacetValueRef<'_>>| {
+                    for v in vals_iter {
+                        if seen_streak >= MAX_NO_NEW_POINTS || seen.len() >= sample_target {
+                            is_finished.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if seen.insert(v.to_owned()) {
+                            seen_streak = 0;
+                        } else {
+                            seen_streak += 1;
+                        }
                     }
-                    if seen.insert(v.to_owned()) {
-                        seen_streak = 0;
-                    } else {
-                        seen_streak += 1;
-                    }
-                }
-            },
-        )?;
+                },
+            )?;
+        }
 
         Ok(seen)
     }

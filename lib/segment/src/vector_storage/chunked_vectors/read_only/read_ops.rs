@@ -44,11 +44,6 @@ impl<'a, U, T: Clone> SplitRun<'a, U, T> {
 
 impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
     #[inline]
-    pub fn max_vector_size_bytes(&self) -> usize {
-        self.config.chunk_size_bytes
-    }
-
-    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -336,6 +331,7 @@ impl<T: bytemuck::Pod + Send, S: UniversalRead> ReadOnlyChunkedVectors<T, S> {
             directory: _,
             advice: _,
             populate: _,
+            watermark_staged: _,
         } = self;
 
         0

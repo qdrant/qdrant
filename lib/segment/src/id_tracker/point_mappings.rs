@@ -901,7 +901,10 @@ fn remove_if_at<K: Ord>(
 
 #[cfg(test)]
 mod set_link_shadow_tests {
+    use common::types::DeferredBehavior;
+
     use super::*;
+    use crate::id_tracker::PointMappingsRefEnum;
 
     fn fresh_mapping(cutoff: Option<PointOffsetType>) -> PointMappings {
         PointMappings::new(
@@ -1038,8 +1041,6 @@ mod set_link_shadow_tests {
 
     #[test]
     fn internal_id_with_behavior_prefers_deferred_on_include_all() {
-        use common::types::DeferredBehavior;
-
         let mut m = fresh_mapping(Some(5));
         m.set_link(ext(7), 2);
         m.set_link(ext(7), 7);
@@ -1058,8 +1059,6 @@ mod set_link_shadow_tests {
 
     #[test]
     fn internal_id_with_behavior_excludes_deferred_only_in_exclude() {
-        use common::types::DeferredBehavior;
-
         // Fresh insert above the cutoff — no active head.
         let mut m = fresh_mapping(Some(5));
         m.set_link(ext(7), 7);
@@ -1078,10 +1077,6 @@ mod set_link_shadow_tests {
 
     #[test]
     fn filter_deferred_and_deleted_skips_shadowed_on_include_all() {
-        use common::types::DeferredBehavior;
-
-        use crate::id_tracker::PointMappingsRefEnum;
-
         // Cutoff = 5. Three points:
         // - ext 7: active at 2, deferred at 7 (active shadowed)
         // - ext 8: active at 3 only (never crossed cutoff)
@@ -1119,10 +1114,6 @@ mod set_link_shadow_tests {
     /// through both forms.
     #[test]
     fn internal_scan_masks_match_iter_internal() {
-        use common::bitvec::BitSliceExt as _;
-
-        use crate::id_tracker::PointMappingsRefEnum;
-
         // Cutoff = 5: ext 7 has a shadowed active (2) plus a deferred head
         // (7), ext 9 is deferred-only (8), ext 10 is dropped (tombstoned 4),
         // and slots 0, 1, 5, 6 are never-linked holes.
@@ -1180,8 +1171,6 @@ mod set_link_shadow_tests {
     /// pre-mutation version.
     #[test]
     fn iter_from_with_behavior_with_deferred_yields_latest_head() {
-        use common::types::DeferredBehavior;
-
         // Cutoff = 5. ext 7: active@2, deferred@9 (active shadowed).
         let mut m = fresh_mapping(Some(5));
         m.set_link(ext(7), 2);

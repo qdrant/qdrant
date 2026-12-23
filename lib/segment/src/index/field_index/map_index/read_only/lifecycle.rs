@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use blobstore::Blob;
 use common::bitvec::BitSlice;
 use common::types::PointOffsetType;
-use common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use common::universal_io::{CachedReadFs, UniversalRead, UniversalReadFs};
 
 use super::super::MapIndexKey;
 use super::super::mutable_map_index::read_only::ReadOnlyAppendableMapIndex;
@@ -53,12 +53,7 @@ where
         dir: &Path,
         memory: Memory,
     ) -> OperationResult<bool> {
-        let populate = match memory.clamp_to_low_memory().populate_on_open() {
-            true => Populate::PreferBackground,
-            false => Populate::No,
-        };
-
-        OnDiskMapIndex::<N, S>::preopen(fs, dir, populate)
+        OnDiskMapIndex::<N, S>::preopen(fs, dir, memory.clamp_to_low_memory())
     }
 
     /// Read-only mirror of [`MapIndex::new_mmap`][1]: open the immutable
@@ -82,8 +77,7 @@ where
         // Low-memory mode degrades the placement, as the writable open does.
         let memory = memory.clamp_to_low_memory();
 
-        let populate = Populate::from(memory.populate_on_open());
-        let Some(on_disk_index) = OnDiskMapIndex::open(fs, path, populate, deleted_points)? else {
+        let Some(on_disk_index) = OnDiskMapIndex::open(fs, path, memory, deleted_points)? else {
             return Ok(None);
         };
 

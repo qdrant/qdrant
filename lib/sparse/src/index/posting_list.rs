@@ -337,6 +337,8 @@ impl<'a> PostingListIterator<'a> {
 #[cfg(test)]
 mod tests {
     use itertools::Itertools;
+    use rand::RngExt;
+    use rand::seq::SliceRandom;
 
     use super::*;
     use crate::index::posting_list_common::DEFAULT_MAX_NEXT_WEIGHT;
@@ -515,8 +517,6 @@ mod tests {
 
     #[test]
     fn test_random_delete() {
-        use rand::RngExt;
-        use rand::seq::SliceRandom;
         let mut rng = rand::rng();
         for _ in 0..1000 {
             let mut ids = Vec::new();
@@ -625,8 +625,6 @@ mod tests {
     /// rebuilds the index through the builder while an upload grows it through `upsert`.
     #[test]
     fn test_upsert_matches_builder() {
-        use rand::RngExt;
-        use rand::seq::SliceRandom;
         let mut rng = rand::rng();
         for _ in 0..100 {
             let mut ids = Vec::new();

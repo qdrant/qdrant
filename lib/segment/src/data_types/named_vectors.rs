@@ -316,7 +316,8 @@ impl<'a> NamedVectors<'a> {
             match vector {
                 CowVector::Dense(v) => {
                     let config = get_vector_data(name.as_ref());
-                    let preprocessed_vector = Self::preprocess_dense_vector(v.to_vec(), config);
+                    let preprocessed_vector =
+                        Self::preprocess_dense_vector(std::mem::take(v).into_owned(), config);
                     *vector = CowVector::Dense(Cow::Owned(preprocessed_vector))
                 }
                 CowVector::Sparse(v) => {
@@ -362,7 +363,9 @@ impl<'a> NamedVectors<'a> {
                 .distance
                 .preprocess_vector::<VectorElementTypeHalf>(dense_vector),
             Some(
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16,
             ) => config

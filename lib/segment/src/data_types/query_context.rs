@@ -518,7 +518,7 @@ impl TextQueryContext<'_> {
     pub fn avg_doc_len(&self) -> Option<DimWeight> {
         let total_tokens = self.stats.total_tokens?;
         (self.stats.documents > 0)
-            .then(|| total_tokens as DimWeight / self.stats.documents as DimWeight)
+            .then_some(total_tokens as DimWeight / self.stats.documents as DimWeight)
     }
 }
 

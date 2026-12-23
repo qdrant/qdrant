@@ -16,6 +16,7 @@ use common::budget::ResourceBudget;
 use rstest::rstest;
 use segment::data_types::facets::FacetParams;
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
     Distance, ExtendedPointId, Payload, PayloadFieldSchema, PayloadSchemaType,
     WithPayloadInterface, WithVector,
@@ -94,6 +95,7 @@ async fn fixture(path: &Path) -> Collection {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
 
     let collection_path = path.join("collection");
@@ -233,6 +235,7 @@ async fn read(collection: &Collection, op: ReadOp) -> CollectionResult<()> {
                 with_payload: WithPayloadInterface::Bool(false),
                 with_vector: WithVector::Bool(false),
                 score_threshold: None,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             };
             collection
                 .query(request, None, None, shard_selection, None)
@@ -305,4 +308,28 @@ async fn test_read_releases_shards_holder_lock(#[case] op: ReadOp) {
     // Unblock the shard, the read must complete
     drop(local_guard);
     read_task.await.unwrap().unwrap();
+}
+
+/// Recreating optimizers must not hold the `shards_holder` read lock while shards restart
+#[tokio::test(flavor = "multi_thread")]
+async fn test_recreate_optimizers_releases_shards_holder_lock() {
+    let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let collection = fixture(dir.path()).await;
+
+    // Park the recreation on the blocked local shard
+    let replica_set = Arc::clone(
+        collection
+            .shards_holder
+            .read()
+            .await
+            .get_shard(SHARD_ID)
+            .unwrap(),
+    );
+    let _local_guard = replica_set.lock_local_for_test().await;
+    collection.recreate_optimizers_background();
+    tokio::time::sleep(READ_SETTLE_TIME).await;
+
+    let _shards_holder_guard = tokio::time::timeout(LOCK_TIMEOUT, collection.shards_holder.write())
+        .await
+        .expect("optimizer recreation holds the shards holder lock while restarting shards");
 }

@@ -10,6 +10,8 @@ use std::hash::{self, Hash, Hasher};
 use std::mem;
 use std::num::NonZeroU32;
 use std::ops::Deref;
+#[cfg(any(test, feature = "testing"))]
+use std::ops::{Bound, RangeBounds};
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -426,6 +428,27 @@ pub struct ScoredPoint {
     /// Where the segment that scored this point holds it, if a search of
     /// this process found it there.
     pub location: Option<ScoredPointLocation>,
+    /// Results of this point in each prefetch of the query, if requested with `with_prefetch_scores`.
+    ///
+    /// Mirrors the request's prefetch tree: element `i` belongs to prefetch `i`.
+    pub prefetch: Option<PrefetchResults>,
+}
+
+/// Results of a point in each prefetch of one level of a query.
+///
+/// Element `i` belongs to prefetch `i` of the request at the same level.
+/// `None` means that the point did not come out of that prefetch.
+pub type PrefetchResults = Vec<Option<PrefetchResult>>;
+
+/// Result of a point in a single prefetch of a query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefetchResult {
+    /// Score the point had in this prefetch's own result.
+    /// `None` if the prefetch does not produce a score (scroll, order-by, sample).
+    pub score: Option<ScoreType>,
+    /// Results of this prefetch's inner prefetches, in request order.
+    /// `None` if this prefetch has no inner prefetches.
+    pub prefetch: Option<PrefetchResults>,
 }
 
 /// Where a segment holds a point its search returned: valid only in the
@@ -1248,6 +1271,24 @@ pub enum QuantizationConfig {
 }
 
 impl QuantizationConfig {
+    /// Whether searches over these quantized vectors rescore with the original vectors when the
+    /// request does not say (`quantization.rescore` unset). Mirrors
+    /// `QuantizedVectors::default_rescoring` for the built storage.
+    pub fn rescores_by_default(&self) -> bool {
+        match self {
+            QuantizationConfig::Scalar(_) | QuantizationConfig::Product(_) => false,
+            QuantizationConfig::Binary(_) => true,
+            QuantizationConfig::Turbo(TurboQuantization { turbo }) => {
+                match turbo.bits.unwrap_or_default() {
+                    TurboQuantBitSize::Bits1
+                    | TurboQuantBitSize::Bits1_5
+                    | TurboQuantBitSize::Bits2 => true,
+                    TurboQuantBitSize::Bits4 | TurboQuantBitSize::Bits8 => false,
+                }
+            }
+        }
+    }
+
     /// If appendable_quantization feature is enabled and config supports appendable segments,
     /// returns the config for use in appendable segment; otherwise `None`.
     pub fn for_appendable_segment(opt: Option<&Self>) -> Option<Self> {
@@ -1270,6 +1311,16 @@ impl QuantizationConfig {
             self,
             QuantizationConfig::Binary(_) | QuantizationConfig::Turbo(_)
         )
+    }
+
+    /// 🤖 Whether an HNSW build scores from the codes alone, without reading original vectors.
+    pub fn builds_from_codes(&self) -> bool {
+        match self {
+            QuantizationConfig::Scalar(_)
+            | QuantizationConfig::Binary(_)
+            | QuantizationConfig::Turbo(_) => true,
+            QuantizationConfig::Product(_) => false,
+        }
     }
 
     pub fn always_ram(&self) -> bool {
@@ -2080,6 +2131,9 @@ impl Memory {
 
     /// Whether the backing mmap should be populated on open: the cached placement primes the
     /// page cache, and the pinned placement reads the whole file into heap right after anyway.
+    ///
+    /// Components with several files decide per file instead: payload field indexes take the
+    /// placement itself and skip the files their in-RAM load doesn't read.
     pub fn populate_on_open(self) -> bool {
         match self {
             Self::Cold => false,
@@ -2207,6 +2261,10 @@ pub enum VectorStorageDatatype {
     Float16,
     // Unsigned 8-bit integer
     Uint8,
+    // TurboQuant 1-bit compressed storage
+    Turbo1,
+    // TurboQuant 2-bit compressed storage
+    Turbo2,
     // TurboQuant 4-bit compressed storage
     Turbo4,
     // TurboQuant 8-bit compressed storage
@@ -3162,7 +3220,7 @@ impl PayloadFieldSchema {
             PayloadFieldSchema::FieldParams(payload_schema_params) => match payload_schema_params {
                 PayloadSchemaParams::Keyword(_) => true,
                 PayloadSchemaParams::Integer(integer_index_params) => {
-                    integer_index_params.lookup == Some(true)
+                    integer_index_params.lookup.unwrap_or(true)
                 }
                 PayloadSchemaParams::Uuid(_) => true,
                 PayloadSchemaParams::Bool(_) => true,
@@ -3694,6 +3752,19 @@ pub struct Range<T> {
 }
 
 impl<T: Copy> Range<T> {
+    /// Construct [Range<T>] from Rust built-in range literal.
+    ///
+    /// Possible combinations:
+    /// `  ..      ` `  gte..      `
+    /// `  ..lt    ` `  gte..lt    `
+    /// `  ..=lte  ` `  gte..=lte  `
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_bounds<B: RangeBounds<T>>(range: B) -> Self {
+        let (gte, gt) = extract_bound(range.start_bound());
+        let (lte, lt) = extract_bound(range.end_bound());
+        Range { lt, gt, gte, lte }
+    }
+
     /// Convert range to a range of another type
     pub fn map<U, F: Fn(T) -> U>(&self, f: F) -> Range<U> {
         let Self { lt, gt, gte, lte } = self;
@@ -3703,6 +3774,14 @@ impl<T: Copy> Range<T> {
             gte: gte.map(&f),
             lte: lte.map(&f),
         }
+    }
+}
+
+impl Range<OrderedFloat<FloatPayloadType>> {
+    /// Construct [Range<OrderedFloat<f64>>] from Rust built-in range literal over `f64`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_bounds_float(range: impl RangeBounds<FloatPayloadType>) -> Self {
+        Range::from_bounds(range).map(OrderedFloat)
     }
 }
 
@@ -3731,6 +3810,14 @@ pub struct ValuesCount {
 }
 
 impl ValuesCount {
+    /// Similar to [Range::from_bounds].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_bounds(range: impl RangeBounds<usize>) -> Self {
+        let (gte, gt) = extract_bound(range.start_bound());
+        let (lte, lt) = extract_bound(range.end_bound());
+        ValuesCount { lt, gt, gte, lte }
+    }
+
     pub fn check_count(&self, count: usize) -> bool {
         let Self { lt, gt, gte, lte } = self;
         lt.is_none_or(|x| count < x)
@@ -3750,15 +3837,12 @@ impl ValuesCount {
     }
 }
 
-#[cfg(test)]
-impl From<std::ops::Range<usize>> for ValuesCount {
-    fn from(range: std::ops::Range<usize>) -> Self {
-        Self {
-            gte: Some(range.start),
-            lt: Some(range.end),
-            gt: None,
-            lte: None,
-        }
+#[cfg(any(test, feature = "testing"))]
+fn extract_bound<T: Copy>(bound: Bound<&T>) -> (Option<T>, Option<T>) {
+    match bound {
+        Bound::Included(&start) => (Some(start), None),
+        Bound::Excluded(&start) => (None, Some(start)),
+        Bound::Unbounded => (None, None),
     }
 }
 
@@ -5167,12 +5251,29 @@ mod tests {
     use std::assert_matches;
 
     use itertools::Itertools;
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use rstest::rstest;
     use serde_json;
     use validator::Validate;
 
     use super::test_utils::{build_polygon, build_polygon_with_interiors};
     use super::*;
+
+    #[test]
+    fn test_range_from_bounds() {
+        let range = |lt, gt, gte, lte| Range { lt, gt, gte, lte };
+        assert_eq!(
+            Range::from_bounds(1..2),
+            range(Some(2), None, Some(1), None)
+        );
+        assert_eq!(Range::from_bounds(..=2), range(None, None, None, Some(2)));
+        let after_1 = (Bound::Excluded(1), Bound::Unbounded);
+        assert_eq!(
+            Range::from_bounds(after_1),
+            range(None, Some(1), None, None)
+        );
+    }
 
     #[test]
     fn test_memory_legacy_mapping() {
@@ -5452,15 +5553,7 @@ mod tests {
             .validate()
             .unwrap();
         corpus_params(Filter::new_must(Condition::Field(
-            FieldCondition::new_range(
-                JsonPath::new("year"),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat(2024.0)),
-                    lte: None,
-                },
-            ),
+            FieldCondition::new_range(JsonPath::new("year"), Range::from_bounds_float(2024.0..)),
         )))
         .validate()
         .unwrap();
@@ -5581,12 +5674,7 @@ mod tests {
         let dt_gte = DateTimePayloadType::from_str("2024-01-01T00:00:00Z").unwrap();
         let dt_lte = DateTimePayloadType::from_str("2024-12-31T23:59:59Z").unwrap();
 
-        let range = RangeInterface::DateTime(Range {
-            lt: None,
-            gt: None,
-            gte: Some(dt_gte),
-            lte: Some(dt_lte),
-        });
+        let range = RangeInterface::DateTime(Range::from_bounds(dt_gte..=dt_lte));
 
         // serde_cbor uses non-human-readable format
         let binary = serde_cbor::to_vec(&range).expect("serialize");
@@ -5771,9 +5859,6 @@ mod tests {
     /// radius or of the polygon's bounding rectangle.
     #[test]
     fn test_geo_cheap_reject_matches_exact_check() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt as _, SeedableRng as _};
-
         let mut rng = StdRng::seed_from_u64(42);
         for _ in 0..200 {
             let center = GeoPoint::new_unchecked(

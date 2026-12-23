@@ -19,7 +19,7 @@ use posting_list::{CHUNK_LEN, PostingListView, PostingValue};
 use types::ZerocopyPostingValue;
 
 use self::create_postings::create_postings_file;
-use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, ON_DISK_BLOCK, score_top_k};
+use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, ON_DISK_BLOCK, score};
 use super::doc_len::decode_doc_len;
 use super::immutable_inverted_index::ImmutableInvertedIndex;
 use super::immutable_postings_enum::ImmutablePostings;
@@ -33,6 +33,7 @@ use super::term_frequencies::{OnDiskTermFrequencies, TermFrequencyList};
 use super::{InvertedIndex, ParsedQuery, TokenId, TokenSet};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::data_types::index::TextIndexParams;
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
@@ -41,6 +42,7 @@ use crate::index::field_index::full_text_index::inverted_index::postings_iterato
     check_compressed_postings_phrase, intersect_compressed_postings_phrase_iterator,
 };
 use crate::index::query_optimization::point_sink::PointSink;
+use crate::types::Memory;
 
 mod create_postings;
 pub(super) mod doc_len_sidecar;
@@ -522,7 +524,7 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.values_is_empty(point_id)? {
             return Ok(false);
         }
 
@@ -557,7 +559,7 @@ impl<S: UniversalRead> OnDiskInvertedIndex<S> {
         }
 
         // check presence of the document
-        if self.values_is_empty(point_id) {
+        if self.values_is_empty(point_id)? {
             return Ok(false);
         }
 
@@ -926,7 +928,37 @@ pub(in super::super) fn index_files(
     files
 }
 
+/// Check that the persisted posting lists of the full-text index at `path` are well-formed, see
+/// [`OnDiskPostings::validate`]. Does nothing if there are none, as in a mutable index.
+///
+/// Validates the posting lists as [`OnDiskInvertedIndex::open`] reads them with `config`.
+pub(crate) fn validate_postings(
+    path: &Path,
+    config: &TextIndexParams,
+    memory: Memory,
+) -> OperationResult<()> {
+    // As in `ImmutableFullTextIndex::open` and `OnDiskFullTextIndex::open`
+    let has_positions = config.phrase_matching == Some(true);
+    let options = open_options(Populate::No, AdviceSetting::Advice(Advice::Sequential));
+    let Some(postings) = open_postings(&MmapFs, path, has_positions, options)? else {
+        return Ok(());
+    };
+    postings.validate()?;
+
+    // Unpacking and validating pulled the postings into the page cache, drop them again if the
+    // index is meant to stay on disk
+    if memory.is_cold() {
+        postings.clear_cache()?;
+    }
+
+    Ok(())
+}
+
 /// `None` when the postings file is absent, which means there is no index.
+///
+/// Restoring a snapshot validates the postings opened here, see [`validate_postings`]. Every load
+/// of a full-text index must open its postings through this function, so that what is validated
+/// is what is read.
 pub(super) fn open_postings<S: UniversalRead>(
     fs: &impl UniversalReadFs<File = S>,
     path: &Path,
@@ -993,7 +1025,10 @@ pub(super) fn read_doc_len_codes<S: UniversalRead>(
     let Some(file) = OneshotFile::open(fs, &sidecar_path).ok_not_found()? else {
         return Ok(None);
     };
-    let bytes = file.read_whole::<u8>()?;
+    // An object store opens lazily: a missing sidecar only surfaces at the read.
+    let Some(bytes) = file.read_whole::<u8>().ok_not_found()? else {
+        return Ok(None);
+    };
     match doc_len_sidecar::read_codes(&bytes, total_count) {
         Ok(codes) => Ok(Some(codes)),
         Err(reason) => {
@@ -1137,7 +1172,7 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
     fn score_bm25(
         &self,
         query: &Bm25Query,
-        accept: &Bm25Accept<'_>,
+        accept: &Bm25Accept<'_, '_>,
         limit: usize,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPointOffset>> {
@@ -1186,7 +1221,7 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
         frequencies.with_terms(&token_ids, |frequencies| match &self.storage.postings {
             OnDiskPostingsEnum::Ids(postings) => {
                 postings.with_existing_postings(&token_ids, |views| {
-                    score_top_k::<_, ON_DISK_BLOCK>(
+                    score::<_, ON_DISK_BLOCK>(
                         query,
                         &mut cursors(&token_ids, views, frequencies),
                         doc_count,
@@ -1199,7 +1234,7 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
             }
             OnDiskPostingsEnum::WithPositions(postings) => {
                 postings.with_existing_postings(&token_ids, |views| {
-                    score_top_k::<_, ON_DISK_BLOCK>(
+                    score::<_, ON_DISK_BLOCK>(
                         query,
                         &mut cursors(&token_ids, views, frequencies),
                         doc_count,
@@ -1245,23 +1280,20 @@ impl<S: UniversalRead> InvertedIndex for OnDiskInvertedIndex<S> {
         }
     }
 
-    fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
+    fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool> {
         if !self.storage.deleted_points.is_active(point_id) {
-            return true;
+            return Ok(true);
         }
-        // If the read fails or the point does not exist, treat as empty.
-        read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id)
-            .map(|count| count == 0)
-            .unwrap_or(true)
+        let count = read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id)?;
+        Ok(count.is_none_or(|count| count == 0))
     }
 
-    fn values_count(&self, point_id: PointOffsetType) -> usize {
+    fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize> {
         if !self.storage.deleted_points.is_active(point_id) {
-            return 0;
+            return Ok(0);
         }
-
-        // If the read fails or the point does not exist, treat as 0.
-        read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id).unwrap_or(0)
+        let count = read_point_to_tokens_count(&self.storage.point_to_tokens_count, point_id)?;
+        Ok(count.unwrap_or(0))
     }
 
     fn points_count(&self) -> usize {
@@ -1339,13 +1371,15 @@ fn unwrap_token(token_ids: &[TokenId]) -> TokenId {
 }
 
 /// Read a single `usize` count for `point_id` from the storage-backed
-/// `point_to_tokens_count`. Returns `None` if the read fails or the offset is
-/// out of range — callers treat that as "point has no values".
+/// `point_to_tokens_count`. Returns `None` if the offset overflows; callers
+/// treat that as "point has no values". A failed read is an error.
 fn read_point_to_tokens_count<S: UniversalRead>(
     storage: &TypedStorage<S, usize>,
     point_id: PointOffsetType,
-) -> Option<usize> {
-    let byte_offset = u64::from(point_id).checked_mul(size_of::<usize>() as u64)?;
-    let cow = storage.read(ReadRange::one(byte_offset), Random).ok()?;
-    cow.first().copied()
+) -> OperationResult<Option<usize>> {
+    let Some(byte_offset) = u64::from(point_id).checked_mul(size_of::<usize>() as u64) else {
+        return Ok(None);
+    };
+    let cow = storage.read(ReadRange::one(byte_offset), Random)?;
+    Ok(cow.first().copied())
 }

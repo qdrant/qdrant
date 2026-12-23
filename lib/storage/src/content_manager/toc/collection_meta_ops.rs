@@ -173,9 +173,8 @@ impl TableOfContent {
         // under writes leaves an extra segment behind.
         //
         // Recreating also clears optimizer errors, and re-sending an unchanged config is how
-        // users restart failed optimizers, so keep doing it while an error is recorded.
-        let recreate_optimizers = config_before.is_core_config_updated(&config_after)
-            || collection.has_optimizer_errors().await;
+        // users restart failed optimizers, so keep doing it on shards that have an error.
+        let recreate_optimizers = config_before.is_core_config_updated(&config_after);
 
         let UpdateCollection {
             vectors,
@@ -186,6 +185,7 @@ impl TableOfContent {
             sparse_vectors,
             strict_mode_config: strict_mode,
             metadata,
+            rescoring_strategy,
         } = operation.update_collection;
         if let Some(diff) = optimizers_config {
             collection.update_optimizer_params_from_diff(diff).await?;
@@ -218,6 +218,10 @@ impl TableOfContent {
             collection.update_metadata(metadata).await?;
         }
 
+        if let Some(strategy) = rescoring_strategy {
+            collection.update_rescoring_strategy(strategy).await?;
+        }
+
         collection.print_warnings().await;
 
         // Recreate optimizers
@@ -227,11 +231,11 @@ impl TableOfContent {
         // awaited), which would otherwise stall the consensus loop and can take down a cluster.
         if recreate_optimizers {
             collection.recreate_optimizers_background();
+        } else {
+            // Also wakes up the optimizers. Re-sending an unchanged config is how users start
+            // optimizations that wait for a trigger, e.g. after a restart.
+            collection.recreate_failed_or_trigger_optimizers_background();
         }
-
-        // Wake up the optimizers, as any update does. Re-sending an unchanged config is how
-        // users start optimizations that wait for a trigger, e.g. after a restart.
-        collection.trigger_optimizers().await;
         Ok(true)
     }
 
@@ -444,6 +448,7 @@ impl TableOfContent {
                     shards,
                     transfers,
                     shards_key_mapping,
+                    resharding,
                     ..
                 } = collection.state().await;
                 let all_peers: HashSet<_> = self
@@ -478,6 +483,7 @@ impl TableOfContent {
                     destination_replicas,
                     &transfers,
                     &shards_key_mapping,
+                    resharding.as_ref().map(|resharding| resharding.direction),
                 )?;
 
                 let on_finish = {

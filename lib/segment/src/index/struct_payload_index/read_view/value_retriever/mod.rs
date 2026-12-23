@@ -2,6 +2,9 @@ mod helpers;
 
 use std::collections::{HashMap, HashSet};
 
+use ahash::AHashSet;
+use common::types::PointOffsetType;
+
 use self::helpers::variable_retriever;
 use super::StructPayloadIndexReadView;
 use crate::common::operation_error::OperationResult;
@@ -21,9 +24,13 @@ where
     F: FieldIndexRead,
 {
     /// Prepares optimized functions to extract each of the variables, given a point id.
+    ///
+    /// The functions may only be called with ids from `queried_points`; see
+    /// [`FieldIndexRead::value_retriever`].
     pub(crate) fn retrievers_map<'b, 'q>(
         &'b self,
         variables: HashSet<JsonPath>,
+        queried_points: &AHashSet<PointOffsetType>,
     ) -> OperationResult<HashMap<JsonPath, VariableRetrieverFn<'q>>>
     where
         'b: 'q,
@@ -35,7 +42,12 @@ where
         for key in variables {
             let payload_provider = payload_provider.clone();
 
-            let retriever = variable_retriever(self.field_indexes, &key, payload_provider.clone())?;
+            let retriever = variable_retriever(
+                self.field_indexes,
+                &key,
+                payload_provider.clone(),
+                queried_points,
+            )?;
 
             var_retrievers.insert(key, retriever);
         }

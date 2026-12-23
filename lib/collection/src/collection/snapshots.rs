@@ -211,12 +211,23 @@ impl Collection {
             ));
         }
 
-        let config = CollectionConfigInternal::load(target_dir)?;
+        let config = CollectionConfigInternal::load_from_snapshot(target_dir)?;
         config.validate_and_warn();
         let configured_shards = config.params.shard_number.get();
 
+        // The shard list comes from the archive and can be far longer than the shards in it. Check
+        // that each shard is in the archive before doing any work per shard, so the work is bounded
+        // by the archive's contents.
         let shard_ids_list: Vec<_> = match config.params.sharding_method.unwrap_or_default() {
-            ShardingMethod::Auto => (0..configured_shards).collect(),
+            ShardingMethod::Auto => {
+                // Don't collect the range upfront, the shard number can be up to `u32::MAX`
+                let mut shard_ids = Vec::new();
+                for shard_id in 0..configured_shards {
+                    ensure_snapshot_has_shard(target_dir, shard_id)?;
+                    shard_ids.push(shard_id);
+                }
+                shard_ids
+            }
             ShardingMethod::Custom => {
                 // Load shard mapping from disk
                 let mapping_path = target_dir.join(SHARD_KEY_MAPPING_FILE);
@@ -228,7 +239,11 @@ impl Collection {
                     Vec::new()
                 } else {
                     let shard_key_mapping: ShardKeyMapping = read_json(&mapping_path)?;
-                    shard_key_mapping.shard_ids()
+                    let shard_ids = shard_key_mapping.shard_ids();
+                    for &shard_id in &shard_ids {
+                        ensure_snapshot_has_shard(target_dir, shard_id)?;
+                    }
+                    shard_ids
                 }
             }
         };
@@ -314,6 +329,9 @@ impl Collection {
             )
             .await?;
 
+        // The recovered shard may be marked, and is no dummy anymore
+        self.trigger_marker_cleanup();
+
         Ok(res)
     }
 
@@ -387,7 +405,8 @@ impl Collection {
         temp_dir: &Path,
         recovery_progress: Option<RecoveryProgressHandle>,
         cancel: cancel::CancellationToken,
-    ) -> CollectionResult<impl Future<Output = CollectionResult<()>> + 'static> {
+    ) -> CollectionResult<impl Future<Output = CollectionResult<Arc<ShardReplicaSet>>> + 'static>
+    {
         let replica_set = self
             .shards_holder
             .read()
@@ -444,9 +463,15 @@ impl Collection {
         );
 
         // Flatten nested `Result<Result<()>>` into `Result<()>`
+        let marker_cleanup = self.marker_cleanup_trigger();
         let restore = async move {
-            restore.await.map_err(CollectionError::from)??;
-            Ok(())
+            let result = restore.await.map_err(CollectionError::from)?;
+            // The restored shard may be marked, and is no dummy anymore
+            marker_cleanup.trigger();
+            result?;
+            // The replica set checked with `Arc::ptr_eq` above, which the shard holder lock kept
+            // in place until the restore ended
+            Ok(replica_set)
         };
 
         Ok(restore)
@@ -555,5 +580,16 @@ impl Collection {
             .ok_or_else(|| shard_not_found_error(shard_id))?
             .get_partial_snapshot_manifest()
             .await
+    }
+}
+
+/// Error if the unpacked snapshot in `target_dir` has no config for the given shard
+fn ensure_snapshot_has_shard(target_dir: &Path, shard_id: ShardId) -> CollectionResult<()> {
+    if ShardConfig::get_config_path(&shard_path(target_dir, shard_id)).exists() {
+        Ok(())
+    } else {
+        Err(CollectionError::bad_input(format!(
+            "Snapshot archive does not contain shard {shard_id}",
+        )))
     }
 }

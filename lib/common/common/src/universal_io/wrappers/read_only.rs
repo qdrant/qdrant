@@ -127,6 +127,15 @@ where
     }
 
     #[inline]
+    fn live_preload_tail<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        unchanged_len: u64,
+        get_file_info: F,
+    ) -> UioResult<Option<impl Future<Output = UioResult<()>> + Send + 'static>> {
+        self.0.live_preload_tail(unchanged_len, get_file_info)
+    }
+
+    #[inline]
     fn read<P: AccessPattern, T: Item>(
         &self,
         range: ReadRange,
@@ -148,6 +157,16 @@ where
     #[inline]
     fn read_whole<T: Item>(&self) -> UioResult<Cow<'_, [T]>> {
         self.0.read_whole()
+    }
+
+    #[inline]
+    fn read_whole_into<Sink, I, W>(&self, init: I, write: W) -> UioResult<Sink>
+    where
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
+    {
+        self.0.read_whole_into(init, write)
     }
 
     #[inline]

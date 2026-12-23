@@ -54,7 +54,7 @@ use uuid::Uuid;
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use super::ClockTag;
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{CollectionConfigInternal, CollectionParams, RescoringStrategy, WalConfig};
 use crate::operations::cluster_ops::ReshardingDirection;
 use crate::operations::config_diff::{HnswConfigDiff, QuantizationConfigDiff};
 use crate::optimizers_builder::OptimizersConfig;
@@ -183,6 +183,10 @@ pub struct CollectionConfig {
     /// such as creation time, migration data, inference model info, etc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Payload>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Not shown if `auto`, the strategy recommended by this version (`by_shard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescoring_strategy: Option<RescoringStrategy>,
 }
 
 impl From<CollectionConfigInternal> for CollectionConfig {
@@ -199,6 +203,7 @@ impl From<CollectionConfigInternal> for CollectionConfig {
             // Reported on `CollectionInfo`
             created_at: _,
             metadata,
+            rescoring_strategy,
         } = config;
 
         CollectionConfig {
@@ -210,6 +215,7 @@ impl From<CollectionConfigInternal> for CollectionConfig {
             quantization_config,
             strict_mode_config: strict_mode_config.map(StrictModeConfigOutput::from),
             metadata,
+            rescoring_strategy: rescoring_strategy.shown_in_info(),
         }
     }
 }
@@ -1446,6 +1452,8 @@ pub enum Datatype {
     Float32,
     Uint8,
     Float16,
+    Turbo1,
+    Turbo2,
     Turbo4,
     Turbo8,
     Turbo16,
@@ -1457,6 +1465,8 @@ impl From<Datatype> for VectorStorageDatatype {
             Datatype::Float32 => VectorStorageDatatype::Float32,
             Datatype::Uint8 => VectorStorageDatatype::Uint8,
             Datatype::Float16 => VectorStorageDatatype::Float16,
+            Datatype::Turbo1 => VectorStorageDatatype::Turbo1,
+            Datatype::Turbo2 => VectorStorageDatatype::Turbo2,
             Datatype::Turbo4 => VectorStorageDatatype::Turbo4,
             Datatype::Turbo8 => VectorStorageDatatype::Turbo8,
             Datatype::Turbo16 => VectorStorageDatatype::Turbo16,
@@ -1536,6 +1546,8 @@ pub fn validate_nonzerou64_range_min_1_max_65536(
 /// `validator` unwraps `Option<Datatype>` before calling, so we receive `&Datatype`.
 fn validate_sparse_datatype(datatype: &Datatype) -> Result<(), ValidationError> {
     match datatype {
+        Datatype::Turbo1 => return Err(common::validation::sparse_turbo1_unsupported_error()),
+        Datatype::Turbo2 => return Err(common::validation::sparse_turbo2_unsupported_error()),
         Datatype::Turbo4 => return Err(common::validation::sparse_turbo4_unsupported_error()),
         Datatype::Turbo8 => return Err(common::validation::sparse_turbo8_unsupported_error()),
         Datatype::Turbo16 => return Err(common::validation::sparse_turbo16_unsupported_error()),

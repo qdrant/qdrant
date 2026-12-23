@@ -8,6 +8,7 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::query_context::FormulaContext;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::entry::ReadSegmentEntry;
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::types::{
@@ -16,6 +17,7 @@ use segment::types::{
 };
 use shard::query::mmr::mmr_from_points_with_vector;
 use shard::query::planned_query::*;
+use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 use shard::query::*;
 use shard::retrieve::record_internal::RecordInternal;
@@ -66,15 +68,20 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             texts,
         } = planned_query;
 
-        let mut search_results = self.search_batch(&searches)?;
-
-        let mut scroll_results = Vec::with_capacity(scrolls.len());
-        for scroll in &scrolls {
-            self.check_stopped()?;
-            scroll_results.push(self.query_scroll(scroll)?);
-        }
-
-        let mut text_results = self.text_search_batch(&texts)?;
+        // The leaves are independent: the vector searches, the scrolls and the BM25 searches run
+        // concurrently, so a leaf waiting on cold storage does not hold back the others.
+        let run_searches = || self.search_batch(&searches);
+        let run_scrolls = || self.par_map(&scrolls, |scroll| self.query_scroll(scroll));
+        let run_texts = || self.text_search_batch(&texts);
+        let (search_results, (scroll_results, text_results)) =
+            if scrolls.is_empty() && texts.is_empty() {
+                (run_searches(), (Ok(Vec::new()), Ok(Vec::new())))
+            } else {
+                self.par_join(run_searches, || self.par_join(run_scrolls, run_texts))
+            };
+        let mut search_results = search_results?;
+        let mut scroll_results = scroll_results?;
+        let mut text_results = text_results?;
 
         let mut scored_points_batch = Vec::with_capacity(root_plans.len());
         for (root_plan, offset) in root_plans.into_iter().zip(offsets) {
@@ -106,10 +113,17 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             merge_plan,
             with_payload,
             with_vector,
+            with_prefetch_scores,
         } = root_plan;
 
-        let mut results =
-            self.recurse_prefetch(merge_plan, search_results, scroll_results, text_results, 0)?;
+        let mut results = self.recurse_prefetch(
+            merge_plan,
+            search_results,
+            scroll_results,
+            text_results,
+            0,
+            with_prefetch_scores,
+        )?;
         results.drain(..offset.min(results.len()));
 
         let [result] = self
@@ -131,6 +145,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         scroll_results: &mut Vec<Vec<ScoredPoint>>,
         text_results: &mut Vec<Vec<ScoredPoint>>,
         depth: usize,
+        with_prefetch_scores: WithPrefetchScores,
     ) -> OperationResult<Vec<ScoredPoint>> {
         self.check_stopped()?;
         let MergePlan {
@@ -140,6 +155,15 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 
         let max_len = merge_plan_sources.len();
         let mut sources = Vec::with_capacity(max_len);
+
+        let sources_score: Vec<SourceScore> = if with_prefetch_scores.is_enabled() {
+            merge_plan_sources
+                .iter()
+                .map(Source::source_score)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // We need to preserve the order of the sources for some fusion strategies
         for source in merge_plan_sources {
@@ -162,6 +186,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                         scroll_results,
                         text_results,
                         depth + 1,
+                        with_prefetch_scores.clone(),
                     )?;
 
                     sources.push(merged);
@@ -175,14 +200,29 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 collection_level,
             } = rescore_stages;
 
+            // Record the results of the points in each source before the first stage
+            // rescores them. A collection-level stage after a shard-level one (root MMR)
+            // rescores a single list that already carries the results.
+            let mut prefetch_results = with_prefetch_scores
+                .is_enabled()
+                .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
+
             let shard_stage_result = if let Some(rescore_params) = shard_level {
-                vec![self.rescore(sources, rescore_params)?]
+                let mut rescored = self.rescore(sources, rescore_params)?;
+                if let Some(prefetch_results) = prefetch_results.take() {
+                    prefetch_results.attach(&mut rescored);
+                }
+                vec![rescored]
             } else {
                 sources
             };
 
             let collection_result = if let Some(rescore_params) = collection_level {
-                self.rescore(shard_stage_result, rescore_params)?
+                let mut rescored = self.rescore(shard_stage_result, rescore_params)?;
+                if let Some(prefetch_results) = prefetch_results.take() {
+                    prefetch_results.attach(&mut rescored);
+                }
+                rescored
             } else {
                 // Only one shard result is expected at this point.
                 shard_stage_result.into_iter().next().unwrap_or_default()
@@ -324,7 +364,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         let top_fused: Vec<_> = if let Some(score_threshold) = score_threshold {
             fused
                 .into_iter()
-                .take_while(|point| point.score >= score_threshold)
+                .take_while(|point| point.score > score_threshold)
                 .take(limit)
                 .collect()
         } else {
@@ -448,6 +488,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             self.check_stopped()?;
         }
 
+        // A point can be in several results, otherwise take the records without cloning
+        let points_count: usize = query_response.iter().map(Vec::len).sum();
+        let may_repeat = records_map.len() < points_count;
+
         // It might be possible, that we won't find all records,
         // so we need to re-collect the results
         let query_response: ShardQueryResponse = query_response
@@ -456,11 +500,14 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 points
                     .into_iter()
                     .filter_map(|mut point| {
-                        records_map.get(&point.id).map(|record| {
-                            point.payload.clone_from(&record.payload);
-                            point.vector.clone_from(&record.vector);
-                            point
-                        })
+                        let record = if may_repeat {
+                            records_map.get(&point.id).cloned()
+                        } else {
+                            records_map.remove(&point.id)
+                        }?;
+                        point.payload = record.payload;
+                        point.vector = record.vector;
+                        Some(point)
                     })
                     .collect()
             })
@@ -533,12 +580,15 @@ fn filter_by_point_ids(points: &[Vec<ScoredPoint>]) -> Filter {
 #[cfg(test)]
 mod tests {
     use segment::data_types::vectors::{NamedQuery, VectorInternal};
-    use segment::types::{Condition, SearchParams, WithPayloadInterface};
+    use segment::types::{Condition, PointIdType, SearchParams, WithPayloadInterface, WithVector};
     use shard::query::query_enum::QueryEnum;
 
     use super::*;
     use crate::test_helpers::{VECTOR_NAME, point, point_with_group, test_config, upsert};
-    use crate::{EdgeShard, PrefetchBuilder, QueryRequest, QueryRequestBuilder};
+    use crate::{
+        EdgeConfig, EdgeOptimizersConfig, EdgeShard, PrefetchBuilder, QueryRequest,
+        QueryRequestBuilder, RetrieveRequest,
+    };
 
     fn nearest_query(value: f32) -> ScoringQuery {
         ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery::new(
@@ -853,10 +903,6 @@ mod tests {
     /// fusion and MMR.
     #[test]
     fn query_payloads_match_retrieve() {
-        use segment::types::{PointIdType, WithVector};
-
-        use crate::{EdgeConfig, EdgeOptimizersConfig, RetrieveRequest};
-
         let dir = tempfile::tempdir().unwrap();
         let config = EdgeConfig {
             optimizers: Some(EdgeOptimizersConfig {

@@ -6,13 +6,30 @@
 /// without interference.
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use qdrant_edge_ffi::config::{Distance, EdgeConfig, VectorDataConfig};
+use qdrant_edge_ffi::config::{
+    BinaryQuantizationParams, CompressionRatio, Distance, EdgeConfig, HnswIndexConfig, Memory,
+    MultiVectorComparator, MultiVectorConfig, ProductQuantizationParams, QuantizationConfig,
+    ScalarQuantizationParams, ScalarType, SparseVectorDataConfig, TurboQuantBitSize,
+    TurboQuantizationParams, VectorDataConfig,
+};
 use qdrant_edge_ffi::error::EdgeError;
-use qdrant_edge_ffi::types::{NamedVector, Point, PointId, Vector, WithPayload, WithVector};
+use qdrant_edge_ffi::filter::{
+    Condition, FieldCondition, Filter, Match, RangeFloat, ValueVariants,
+};
+use qdrant_edge_ffi::types::{
+    NamedVector, OrderValue, Point, PointId, PointVectors, SparseVector, Vector, WithPayload,
+    WithPrefetchScores, WithVector,
+};
 use qdrant_edge_ffi::update::UpdateOperation;
 use qdrant_edge_ffi::{
-    CountRequest, EdgeShard, Query, RetrieveRequest, ScrollRequest, SearchRequest,
+    Bm25Params, ContextPair, CountRequest, DecayKind, Direction, EdgeShard, Expression,
+    FacetRequest, Fusion, GroupRequest, IntegerIndexParams, KeywordIndexParams, OptimizersConfig,
+    OrderBy, PayloadIndexParams, PayloadSchemaType, Prefetch, Query, QueryRequest,
+    RecommendStrategy, RetrieveRequest, ScoringQuery, ScrollRequest, SearchRequest, StartFrom,
+    Stopwords, TextIndexParams, TextQueryScoring, TextScoringParams, TextScoringType, UpdateMode,
+    unpack_snapshot,
 };
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
@@ -42,7 +59,6 @@ fn make_config() -> EdgeConfig {
 
 /// Build a `Vector::Named` with a 4-D dense vector under key "vec".
 fn named_vec(values: [f32; 4]) -> Vector {
-    use qdrant_edge_ffi::types::NamedVector;
     Vector::Named {
         map: HashMap::from([(
             "vec".to_string(),
@@ -351,10 +367,6 @@ fn retrieve_missing_ids_omitted() {
 /// this SDK rejects.
 #[test]
 fn scalar_quantization_accepted_at_load() {
-    use qdrant_edge_ffi::config::{
-        Memory, QuantizationConfig, ScalarQuantizationParams, ScalarType,
-    };
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
 
@@ -623,10 +635,6 @@ fn set_payload_visible_after_retrieve() {
 /// apply on its appendable segments).
 #[test]
 fn product_quantization_accepted_at_load() {
-    use qdrant_edge_ffi::config::{
-        CompressionRatio, Memory, ProductQuantizationParams, QuantizationConfig,
-    };
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
 
@@ -669,10 +677,6 @@ fn product_quantization_accepted_at_load() {
 /// `load` must accept it.
 #[test]
 fn turbo_quantization_accepted_at_load() {
-    use qdrant_edge_ffi::config::{
-        Memory, QuantizationConfig, TurboQuantBitSize, TurboQuantizationParams,
-    };
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
 
@@ -715,8 +719,6 @@ fn turbo_quantization_accepted_at_load() {
 /// (someone accidentally narrowing the allow-arm).
 #[test]
 fn binary_quantization_accepted_at_load() {
-    use qdrant_edge_ffi::config::{BinaryQuantizationParams, Memory, QuantizationConfig};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
 
@@ -795,8 +797,6 @@ fn zero_vector_size_rejected_at_load() {
 /// cap on one of these paths.
 #[test]
 fn oversized_search_and_query_limits_rejected() {
-    use qdrant_edge_ffi::{QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -845,6 +845,7 @@ fn oversized_search_and_query_limits_rejected() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: None,
         })
         .err()
         .expect("query with u64::MAX limit should be rejected");
@@ -863,8 +864,6 @@ fn oversized_search_and_query_limits_rejected() {
 /// `optimize()` works end-to-end.
 #[test]
 fn hnsw_config_optimize_and_search() {
-    use qdrant_edge_ffi::config::{HnswIndexConfig, Memory};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
 
@@ -959,8 +958,6 @@ fn hnsw_config_optimize_and_search() {
 /// Reaching the assertions at all is the proof (no abort).
 #[test]
 fn oversized_hnsw_params_rejected_not_allocated() {
-    use qdrant_edge_ffi::config::{HnswIndexConfig, Memory};
-
     // Build an EdgeConfig with a given HNSW config on the single "vec" field.
     let make = |hnsw: HnswIndexConfig| EdgeConfig {
         vector_data: HashMap::from([(
@@ -1169,7 +1166,6 @@ fn two_field_config() -> EdgeConfig {
 
 /// Build a `Vector::Named` populating both "vec" and "vec2".
 fn two_field_vector(a: [f32; 4], b: [f32; 4]) -> Vector {
-    use qdrant_edge_ffi::types::NamedVector;
     Vector::Named {
         map: HashMap::from([
             ("vec".to_string(), NamedVector::Dense { values: a.to_vec() }),
@@ -1183,7 +1179,6 @@ fn two_field_vector(a: [f32; 4], b: [f32; 4]) -> Vector {
 
 /// A filter that matches points whose payload `category` equals `value`.
 fn category_filter(value: &str) -> qdrant_edge_ffi::filter::Filter {
-    use qdrant_edge_ffi::filter::{Condition, FieldCondition, Filter, Match, ValueVariants};
     Filter {
         must: Some(vec![Condition::Field {
             condition: FieldCondition {
@@ -1211,7 +1206,6 @@ fn category_filter(value: &str) -> qdrant_edge_ffi::filter::Filter {
 /// innermost (deepest) filter is an empty match-all filter, so a legal-depth
 /// tree matches every point.
 fn nested_filter(depth: u32) -> qdrant_edge_ffi::filter::Filter {
-    use qdrant_edge_ffi::filter::{Condition, Filter};
     let mut f = Filter {
         must: None,
         should: None,
@@ -1231,7 +1225,6 @@ fn nested_filter(depth: u32) -> qdrant_edge_ffi::filter::Filter {
 
 /// Build a `Prefetch` nested `depth` levels deep via `Prefetch.prefetches`.
 fn nested_prefetch(depth: u32) -> qdrant_edge_ffi::Prefetch {
-    use qdrant_edge_ffi::Prefetch;
     let mut p = Prefetch {
         limit: 1,
         query: None,
@@ -1295,8 +1288,6 @@ fn dense_named_vector(vjson: &str, field: &str) -> Vec<f32> {
 /// `new_unchecked` would otherwise cause.
 #[test]
 fn multi_vector_invalid_matrices_rejected() {
-    use qdrant_edge_ffi::types::NamedVector;
-
     // Single-field multi-vector path.
     assert_vector_rejected(Vector::MultiDense { vectors: vec![] }); // empty outer
     assert_vector_rejected(Vector::MultiDense {
@@ -1331,8 +1322,6 @@ fn multi_vector_invalid_matrices_rejected() {
 /// serialized back to the host as JSON `null`.
 #[test]
 fn non_finite_vector_components_rejected() {
-    use qdrant_edge_ffi::types::{NamedVector, SparseVector};
-
     // Single dense — NaN and Infinity.
     assert_vector_rejected(Vector::Single {
         values: vec![f32::NAN, 0.0, 0.0, 0.0],
@@ -1465,8 +1454,6 @@ fn deeply_nested_filter_rejected_shallow_accepted() {
 /// before reaching the engine.
 #[test]
 fn deeply_nested_prefetch_rejected() {
-    use qdrant_edge_ffi::QueryRequest;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -1484,6 +1471,7 @@ fn deeply_nested_prefetch_rejected() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: None,
         })
         .err()
         .expect("a depth-65 prefetch tree must be rejected");
@@ -1606,8 +1594,6 @@ fn filter_restricts_count_scroll_and_search() {
 /// point count must equal the number of successful upserts.
 #[test]
 fn flush_under_concurrent_upserts() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -1966,8 +1952,6 @@ fn delete_points_by_filter_persists() {
 /// new content must be visible on retrieve after a flush.
 #[test]
 fn update_vectors_replaces_stored_vector() {
-    use qdrant_edge_ffi::types::PointVectors;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2211,9 +2195,6 @@ fn clear_payload_removes_all_keys() {
 /// externally-tagged as `{"mv":{"MultiDense":{"flattened_vectors":[..],"dim":N}}}`.
 #[test]
 fn multivector_round_trips() {
-    use qdrant_edge_ffi::config::{MultiVectorComparator, MultiVectorConfig};
-    use qdrant_edge_ffi::types::NamedVector;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let config = EdgeConfig {
@@ -2299,8 +2280,6 @@ fn multivector_round_trips() {
 /// exactly once, in descending score order.
 #[test]
 fn rrf_fusion_over_prefetches_returns_fused_set() {
-    use qdrant_edge_ffi::{Fusion, Prefetch, QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2339,6 +2318,7 @@ fn rrf_fusion_over_prefetches_returns_fused_set() {
             with_vector: None,
             with_payload: None,
             score_threshold: None,
+            with_prefetch_scores: None,
         })
         .expect("RRF fusion query failed");
 
@@ -2374,9 +2354,6 @@ fn rrf_fusion_over_prefetches_returns_fused_set() {
 /// `{"sp":{"Sparse":{"indices":[..],"values":[..]}}}`.
 #[test]
 fn sparse_vector_round_trips() {
-    use qdrant_edge_ffi::config::SparseVectorDataConfig;
-    use qdrant_edge_ffi::types::{NamedVector, SparseVector};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let config = EdgeConfig {
@@ -2461,8 +2438,6 @@ fn sparse_vector_round_trips() {
 /// to build one.
 #[test]
 fn create_field_index_enables_facet() {
-    use qdrant_edge_ffi::{FacetRequest, PayloadSchemaType};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2517,8 +2492,6 @@ fn create_field_index_enables_facet() {
 /// `update_mode: InsertOnly` must not overwrite an existing point.
 #[test]
 fn conditional_upsert_insert_only_preserves_existing() {
-    use qdrant_edge_ffi::UpdateMode;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2632,8 +2605,6 @@ fn clear_payload_by_filter_applies_to_matches() {
 /// Recommend / Discover / Context / MMR queries run end-to-end.
 #[test]
 fn advanced_vector_queries_return_results() {
-    use qdrant_edge_ffi::{ContextPair, QueryRequest, RecommendStrategy, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2685,6 +2656,7 @@ fn advanced_vector_queries_return_results() {
                 filter: None,
                 score_threshold: None,
                 params: None,
+                with_prefetch_scores: None,
             })
             .expect("advanced query failed");
         assert!(!hits.is_empty(), "advanced query returned no hits");
@@ -2707,6 +2679,7 @@ fn advanced_vector_queries_return_results() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("mmr query failed");
     assert!(!hits.is_empty(), "mmr query returned no hits");
@@ -2730,6 +2703,7 @@ fn advanced_vector_queries_return_results() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect_err("recommend without positives must fail");
     assert!(
@@ -2741,8 +2715,6 @@ fn advanced_vector_queries_return_results() {
 /// Formula re-scoring over a prefetch: `$score + popularity`.
 #[test]
 fn formula_rescoring_boosts_by_payload() {
-    use qdrant_edge_ffi::{Expression, Prefetch, QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2798,6 +2770,7 @@ fn formula_rescoring_boosts_by_payload() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("formula query failed");
     assert!(
@@ -2806,12 +2779,91 @@ fn formula_rescoring_boosts_by_payload() {
     );
 }
 
+/// `with_prefetch_scores` returns the score of each hit in every prefetch, in request order:
+/// `None` for a prefetch the hit didn't come out of, a result without a score for a prefetch
+/// without a query.
+#[test]
+fn query_returns_prefetch_scores() {
+    let dir = tempfile::tempdir().expect("tempdir failed");
+    let path = dir.path().to_string_lossy().into_owned();
+    let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
+    upsert_three(&shard);
+
+    let request = |with_prefetch_scores| QueryRequest {
+        limit: 3,
+        offset: None,
+        query: Some(ScoringQuery::Fusion {
+            fusion: Fusion::Rrf {
+                k: 60,
+                weights: None,
+            },
+        }),
+        prefetches: vec![
+            // Point 3 only: [0.5, 0.5, 0.5, 0.5] scores 0.5
+            Prefetch {
+                limit: 1,
+                query: Some(ScoringQuery::Vector {
+                    query: Query::Nearest {
+                        vector: NamedVector::Dense {
+                            values: vec![1.0, 0.0, 0.0, 0.0],
+                        },
+                        using: Some("vec".to_string()),
+                    },
+                }),
+                prefetches: vec![],
+                filter: None,
+                score_threshold: None,
+                params: None,
+            },
+            // All points, without a score
+            Prefetch {
+                limit: 3,
+                query: None,
+                prefetches: vec![],
+                filter: None,
+                score_threshold: None,
+                params: None,
+            },
+        ],
+        with_vector: None,
+        with_payload: None,
+        filter: None,
+        score_threshold: None,
+        params: None,
+        with_prefetch_scores: Some(WithPrefetchScores::Bool {
+            enable: with_prefetch_scores,
+        }),
+    };
+
+    let hits = shard.query(request(true)).expect("query failed");
+    assert_eq!(hits.len(), 3);
+    for hit in &hits {
+        let prefetch = hit.prefetch.as_ref().expect("prefetch scores requested");
+        assert_eq!(prefetch.len(), 2);
+
+        let nearest = prefetch[0].as_ref();
+        if matches!(hit.id, PointId::NumId { value: 3 }) {
+            let nearest = nearest.expect("point 3 came out of the nearest prefetch");
+            assert!((nearest.score.unwrap() - 0.5).abs() < 1e-6);
+            assert!(nearest.prefetch.is_none());
+        } else {
+            assert!(nearest.is_none(), "{hit:?} is not in the nearest prefetch");
+        }
+
+        let scroll = prefetch[1]
+            .as_ref()
+            .expect("every point is in the scroll prefetch");
+        assert!(scroll.score.is_none());
+    }
+
+    let hits = shard.query(request(false)).expect("query failed");
+    assert!(hits.iter().all(|hit| hit.prefetch.is_none()));
+}
+
 /// `max` against a dominating constant pins every score to that constant. Asserting the exact
 /// value distinguishes `max` from `sum`, which would instead add the constant to each score.
 #[test]
 fn formula_max_clamps_scores_to_a_floor() {
-    use qdrant_edge_ffi::{Expression, Prefetch, QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2867,6 +2919,7 @@ fn formula_max_clamps_scores_to_a_floor() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("formula query failed");
 
@@ -2883,8 +2936,6 @@ fn formula_max_clamps_scores_to_a_floor() {
 /// than score every point with -infinity.
 #[test]
 fn formula_empty_max_is_rejected() {
-    use qdrant_edge_ffi::Expression;
-
     let err = Expression::max(vec![]).expect_err("empty max must be rejected");
     assert!(
         matches!(err, EdgeError::InvalidArgument { .. }),
@@ -2897,8 +2948,6 @@ fn formula_empty_max_is_rejected() {
 /// subtract from each score.
 #[test]
 fn formula_min_clamps_scores_to_a_ceiling() {
-    use qdrant_edge_ffi::{Expression, Prefetch, QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -2954,6 +3003,7 @@ fn formula_min_clamps_scores_to_a_ceiling() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("formula query failed");
 
@@ -2970,8 +3020,6 @@ fn formula_min_clamps_scores_to_a_ceiling() {
 /// would otherwise score every point with +infinity.
 #[test]
 fn formula_empty_min_is_rejected() {
-    use qdrant_edge_ffi::Expression;
-
     let err = Expression::min(vec![]).expect_err("empty min must be rejected");
     assert!(
         matches!(err, EdgeError::InvalidArgument { .. }),
@@ -2982,8 +3030,6 @@ fn formula_empty_min_is_rejected() {
 /// Grouped query: one group per category, best hit each.
 #[test]
 fn query_groups_returns_one_group_per_key() {
-    use qdrant_edge_ffi::{GroupRequest, QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3027,6 +3073,7 @@ fn query_groups_returns_one_group_per_key() {
                 filter: None,
                 score_threshold: None,
                 params: None,
+                with_prefetch_scores: None,
             },
             group_by: "category".to_string(),
             groups: 10,
@@ -3042,9 +3089,6 @@ fn query_groups_returns_one_group_per_key() {
 /// Vector-name ops: add a dense field, write to it, then drop it.
 #[test]
 fn create_and_delete_named_vector_field() {
-    use qdrant_edge_ffi::config::Distance;
-    use qdrant_edge_ffi::types::NamedVector;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3102,9 +3146,6 @@ fn create_and_delete_named_vector_field() {
 /// an idempotent no-op.
 #[test]
 fn create_vector_name_conflict_is_rejected() {
-    use qdrant_edge_ffi::config::Distance;
-    use qdrant_edge_ffi::types::NamedVector;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3170,8 +3211,6 @@ fn create_vector_name_conflict_is_rejected() {
 /// not be compared.
 #[test]
 fn create_vector_name_identical_recreate_of_config_vector_is_idempotent() {
-    use qdrant_edge_ffi::config::Distance;
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     // `make_config` declares "vec" as size 4 / Dot.
@@ -3204,8 +3243,6 @@ fn create_vector_name_identical_recreate_of_config_vector_is_idempotent() {
 /// float-indexed field and silently truncates the scan on an integer one).
 #[test]
 fn order_by_start_from_non_finite_is_rejected() {
-    use qdrant_edge_ffi::{Direction, OrderBy, PayloadSchemaType, StartFrom};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3241,8 +3278,6 @@ fn order_by_start_from_non_finite_is_rejected() {
 /// silent all-zero rescore in release.
 #[test]
 fn formula_decay_and_div_reject_non_finite_params() {
-    use qdrant_edge_ffi::{DecayKind, Expression};
-
     let x = Expression::variable("$score".to_string());
 
     let midpoint_err = Expression::decay(DecayKind::Lin, x.clone(), None, Some(f32::NAN), None)
@@ -3262,9 +3297,6 @@ fn formula_decay_and_div_reject_non_finite_params() {
 /// setters are callable and validated.
 #[test]
 fn lifecycle_additions_work() {
-    use qdrant_edge_ffi::OptimizersConfig;
-    use qdrant_edge_ffi::config::{HnswIndexConfig, Memory};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path_string = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> =
@@ -3349,9 +3381,6 @@ fn lifecycle_additions_work() {
 /// disjoint and together cover every point.
 #[test]
 fn slice_condition_partitions_points() {
-    use qdrant_edge_ffi::CountRequest;
-    use qdrant_edge_ffi::filter::{Condition, Filter};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3434,8 +3463,6 @@ fn with_payload_exclude_drops_keys() {
 /// guard.
 #[test]
 fn formula_oversized_node_count_rejected() {
-    use qdrant_edge_ffi::Expression;
-
     let mut e = Expression::variable("$score".to_string());
     // 2^14 = 16384 > 10_000, so composing `sum([e, e])` at most 14 times must
     // trip the node-count cap; the depth cap (64) never comes into play.
@@ -3462,8 +3489,6 @@ fn formula_oversized_node_count_rejected() {
 /// construct successfully — the node-count cap must not reject ordinary use.
 #[test]
 fn formula_normal_expression_accepted() {
-    use qdrant_edge_ffi::Expression;
-
     let result = Expression::sum(vec![
         Expression::variable("$score".to_string()),
         Expression::variable("popularity".to_string()),
@@ -3486,8 +3511,6 @@ fn formula_normal_expression_accepted() {
 /// `x.inner.clone()` / `target.inner.clone()`.
 #[test]
 fn formula_decay_oversized_node_count_rejected() {
-    use qdrant_edge_ffi::{DecayKind, Expression};
-
     let mut big_x = Expression::variable("$score".to_string());
     for _ in 0..12u32 {
         big_x = Expression::sum(vec![big_x.clone(), big_x.clone()]).expect(
@@ -3518,8 +3541,6 @@ fn formula_decay_oversized_node_count_rejected() {
 /// still construct successfully.
 #[test]
 fn formula_decay_accepted() {
-    use qdrant_edge_ffi::{DecayKind, Expression};
-
     let result = Expression::decay(
         DecayKind::Gauss,
         Expression::variable("$score".to_string()),
@@ -3545,8 +3566,6 @@ fn formula_decay_accepted() {
 /// doubling (which `formula_oversized_node_count_rejected` already covers).
 #[test]
 fn formula_wide_fanout_rejected() {
-    use qdrant_edge_ffi::Expression;
-
     let mut e = Expression::variable("$score".to_string());
     for _ in 0..11u32 {
         e = Expression::sum(vec![e.clone(), e.clone()]).expect(
@@ -3572,8 +3591,6 @@ fn formula_wide_fanout_rejected() {
 /// — previously this reached an out-of-bounds index at insert/scoring time.
 #[test]
 fn sparse_length_mismatch_rejected() {
-    use qdrant_edge_ffi::types::{NamedVector, SparseVector};
-
     assert_vector_rejected(Vector::Named {
         map: HashMap::from([(
             "sp".to_string(),
@@ -3593,8 +3610,6 @@ fn sparse_length_mismatch_rejected() {
 /// `indices` being the longer side.
 #[test]
 fn sparse_values_longer_rejected() {
-    use qdrant_edge_ffi::types::{NamedVector, SparseVector};
-
     assert_vector_rejected(Vector::Named {
         map: HashMap::from([(
             "sp".to_string(),
@@ -3613,8 +3628,6 @@ fn sparse_values_longer_rejected() {
 /// previously they silently double-counted in scoring.
 #[test]
 fn sparse_duplicate_indices_rejected() {
-    use qdrant_edge_ffi::types::{NamedVector, SparseVector};
-
     assert_vector_rejected(Vector::Named {
         map: HashMap::from([(
             "sp".to_string(),
@@ -3645,9 +3658,6 @@ fn sparse_duplicate_indices_rejected() {
 /// sorting is by payload value, not by ID or insertion order.
 #[test]
 fn order_by_scroll_populates_order_value() {
-    use qdrant_edge_ffi::types::OrderValue;
-    use qdrant_edge_ffi::{Direction, OrderBy, PayloadSchemaType};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3741,9 +3751,6 @@ fn order_by_scroll_populates_order_value() {
 /// restart or skip.
 #[test]
 fn order_by_scroll_resumes_via_start_from() {
-    use qdrant_edge_ffi::types::OrderValue;
-    use qdrant_edge_ffi::{Direction, OrderBy, PayloadSchemaType, StartFrom};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3835,9 +3842,6 @@ fn order_by_scroll_resumes_via_start_from() {
 /// `query()` instead of `scroll()` — previously this path had zero coverage.
 #[test]
 fn query_order_by_populates_order_value() {
-    use qdrant_edge_ffi::types::OrderValue;
-    use qdrant_edge_ffi::{Direction, OrderBy, PayloadSchemaType, QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -3887,6 +3891,7 @@ fn query_order_by_populates_order_value() {
             filter: None,
             score_threshold: None,
             params: None,
+            with_prefetch_scores: None,
         })
         .expect("order-by query failed");
 
@@ -3937,9 +3942,6 @@ fn query_order_by_populates_order_value() {
 /// multi-page continuation, not a single-page degenerate case.
 #[test]
 fn order_by_scroll_multipage_continuation() {
-    use qdrant_edge_ffi::types::OrderValue;
-    use qdrant_edge_ffi::{Direction, OrderBy, PayloadSchemaType, StartFrom};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -4062,9 +4064,6 @@ fn order_by_scroll_multipage_continuation() {
 /// the integer coverage above.
 #[test]
 fn order_by_scroll_float_order_value() {
-    use qdrant_edge_ffi::types::OrderValue;
-    use qdrant_edge_ffi::{Direction, OrderBy, PayloadSchemaType};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -4240,8 +4239,6 @@ fn update_from_snapshot_after_unload_returns_error_not_panic() {
 /// be rejected cleanly as `OperationError`, not panic.
 #[test]
 fn unpack_snapshot_bad_path_errors() {
-    use qdrant_edge_ffi::unpack_snapshot;
-
     let target_dir = tempfile::tempdir().expect("tempdir failed");
     let target = target_dir.path().to_string_lossy().into_owned();
 
@@ -4260,8 +4257,6 @@ fn unpack_snapshot_bad_path_errors() {
 /// and 10_000 leaves is one over (rejected).
 #[test]
 fn formula_node_count_exact_boundary() {
-    use qdrant_edge_ffi::Expression;
-
     let v = Expression::variable("$score".to_string());
 
     // Exactly 10_000 nodes (1 sum node + 9_999 leaves) — accepted.
@@ -4318,8 +4313,6 @@ fn search_matrix_relates_samples() {
 /// what the same request returns on its own.
 #[test]
 fn query_batch_matches_individual_queries() {
-    use qdrant_edge_ffi::{QueryRequest, ScoringQuery};
-
     let dir = tempfile::tempdir().expect("tempdir failed");
     let path = dir.path().to_string_lossy().into_owned();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -4340,6 +4333,7 @@ fn query_batch_matches_individual_queries() {
         with_vector: None,
         with_payload: None,
         score_threshold: None,
+        with_prefetch_scores: None,
     };
 
     let requests = vec![
@@ -4399,8 +4393,6 @@ fn query_batch_empty_returns_empty() {
 /// `data_type` with no params, and the indexed point count.
 #[test]
 fn info_reports_payload_schema_for_bare_index() {
-    use qdrant_edge_ffi::PayloadSchemaType;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_str().unwrap().to_string();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -4432,9 +4424,6 @@ fn info_reports_payload_schema_for_bare_index() {
 /// the persisted index configuration, not session state).
 #[test]
 fn field_index_params_echo_in_info_and_survive_reload() {
-    use qdrant_edge_ffi::config::Memory;
-    use qdrant_edge_ffi::{KeywordIndexParams, PayloadIndexParams, PayloadSchemaType};
-
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_str().unwrap().to_string();
 
@@ -4491,9 +4480,6 @@ fn field_index_params_echo_in_info_and_survive_reload() {
 /// config): the tokenizer/stopwords options apply to matching.
 #[test]
 fn text_index_with_params_filters_with_stopwords() {
-    use qdrant_edge_ffi::filter::{Condition, FieldCondition, Match};
-    use qdrant_edge_ffi::{PayloadIndexParams, Stopwords, TextIndexParams};
-
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_str().unwrap().to_string();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -4566,11 +4552,6 @@ fn text_index_with_params_filters_with_stopwords() {
 /// `scoring`, and is refused on one created without it.
 #[test]
 fn text_query_ranks_by_bm25() {
-    use qdrant_edge_ffi::{
-        Bm25Params, PayloadIndexParams, QueryRequest, ScoringQuery, TextIndexParams,
-        TextQueryScoring, TextScoringParams, TextScoringType,
-    };
-
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_str().unwrap().to_string();
     let shard: Arc<EdgeShard> = EdgeShard::load(path, Some(make_config())).expect("load failed");
@@ -4616,6 +4597,7 @@ fn text_query_ranks_by_bm25() {
         filter: None,
         score_threshold: None,
         params: None,
+        with_prefetch_scores: None,
     };
 
     // Only "point two" holds "two"; "point" is in every title.
@@ -4681,11 +4663,6 @@ fn wal_less_shard_roundtrip() {
 /// element only, and a field outside the array is rejected.
 #[test]
 fn nested_field_index_through_ffi() {
-    use qdrant_edge_ffi::filter::{
-        Condition, FieldCondition, Filter, Match, RangeFloat, ValueVariants,
-    };
-    use qdrant_edge_ffi::{IntegerIndexParams, KeywordIndexParams, PayloadIndexParams};
-
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_str().unwrap().to_string();
 
@@ -4826,4 +4803,48 @@ fn nested_field_index_through_ffi() {
 
     let shard: Arc<EdgeShard> = EdgeShard::load(path, None).expect("reload failed");
     assert_nested(&shard);
+}
+
+/// Sparse vectors can't store TurboQuant datatypes: create and load must
+/// reject them up front instead of failing later in `optimize`.
+#[test]
+fn turbo_sparse_datatype_rejected() {
+    use qdrant_edge_ffi::config::{SparseVectorDataConfig, VectorStorageDatatype};
+
+    for datatype in [
+        VectorStorageDatatype::Turbo1,
+        VectorStorageDatatype::Turbo2,
+        VectorStorageDatatype::Turbo4,
+        VectorStorageDatatype::Turbo8,
+        VectorStorageDatatype::Turbo16,
+    ] {
+        let mut config = make_config();
+        config.sparse_vector_data.insert(
+            "sparse".to_string(),
+            SparseVectorDataConfig {
+                full_scan_threshold: None,
+                datatype: Some(datatype),
+                modifier: None,
+                memory: None,
+            },
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let path = dir.path().to_string_lossy().into_owned();
+        let err = EdgeShard::create(path.clone(), config.clone())
+            .err()
+            .expect("create with a turbo sparse datatype should be rejected");
+        assert!(
+            matches!(err, EdgeError::InvalidArgument { .. }),
+            "expected InvalidArgument for create with {datatype:?}, got {err:?}"
+        );
+
+        let err = EdgeShard::load(path, Some(config))
+            .err()
+            .expect("load with a turbo sparse datatype should be rejected");
+        assert!(
+            matches!(err, EdgeError::InvalidArgument { .. }),
+            "expected InvalidArgument for load with {datatype:?}, got {err:?}"
+        );
+    }
 }

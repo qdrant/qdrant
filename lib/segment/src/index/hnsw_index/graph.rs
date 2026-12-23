@@ -9,18 +9,21 @@ use common::flags::feature_flags;
 use common::types::{PointOffsetType, ScoredPointOffset};
 #[cfg(not(target_os = "linux"))]
 use common::universal_io::MmapFile;
-use common::universal_io::{CachedReadFs, UniversalKind, UniversalRead, UniversalReadFs};
+use common::universal_io::{CachedReadFs, Populate, UniversalKind, UniversalRead, UniversalReadFs};
 #[cfg(target_os = "linux")]
 use common::universal_io::{IoUringFile, IoUringFs};
 use itertools::Itertools as _;
 
-use super::GraphWithVectorsScorers;
 use super::entry_points::{EntryPoint, EntryPoints};
 use super::graph_layers::{GraphLayers, SearchAlgorithm, SearchEntry};
 use super::graph_layers_batched::GraphLayersBatched;
-use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksFormat, GraphLinksResidency};
+use super::graph_links::{
+    GraphLinks, GraphLinksFile, GraphLinksFormat, GraphLinksResidency, UpperReindexSource,
+    upper_reindex_path,
+};
 use super::hnsw::{LINK_COMPRESSION_CONVERT_EXISTING, graph_residency};
 use super::point_scorer::FilteredScorer;
+use super::{GraphWithVectorsScorers, streaming};
 use crate::common::io_uring::{IoUringFallback, use_io_uring};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::types::{IoBackend, Memory};
@@ -155,9 +158,18 @@ impl<S: UniversalRead> HnswGraph<S> {
             fs.schedule_open(&path, Some(GraphLinks::preopen_options(residency)), None);
             return Ok(());
         }
+        let upper_reindex_path = upper_reindex_path(dir);
+        let upper_reindex_source = if fs.exists(&upper_reindex_path)? {
+            let options =
+                GraphLinksFile::<S>::upper_reindex_open_options(Populate::PreferBackground);
+            fs.schedule_open(&upper_reindex_path, Some(options), None);
+            UpperReindexSource::Sidecar
+        } else {
+            UpperReindexSource::LinksFile
+        };
         let options = GraphLinksFile::<S>::preopen_options(residency);
         fs.schedule_open_with(&path, Some(options), None, move |file| {
-            GraphLinksFile::preload_offsets(file, format)
+            GraphLinksFile::preload_offsets(file, format, upper_reindex_source)
         });
         Ok(())
     }
@@ -207,13 +219,27 @@ impl<S: UniversalRead> HnswGraph<S> {
                 Ok(graph.search(top, ef, algorithm, scorer, &entry, is_stopped)?)
             }
             (HnswGraph::Direct(graph), SearchScorers::WithVectors(scorers)) => {
-                Ok(graph.search_with_vectors(top, ef, *scorers, &entry, is_stopped)?)
+                Ok(graph.search_with_vectors(top, ef, algorithm, *scorers, &entry, is_stopped)?)
             }
             (HnswGraph::Batched(graph), SearchScorers::Regular(scorer)) => {
                 graph.search(top, ef, algorithm, scorer, &entry, batch_size, is_stopped)
             }
             (HnswGraph::Batched(graph), SearchScorers::WithVectors(scorers)) => {
-                graph.search_with_vectors(top, ef, *scorers, &entry, batch_size, is_stopped)
+                if streaming::is_used_for(S::kind(), algorithm) {
+                    return streaming::search_with_vectors(
+                        graph,
+                        top,
+                        ef,
+                        algorithm,
+                        *scorers,
+                        &entry,
+                        streaming::WINDOW,
+                        is_stopped,
+                    );
+                }
+                graph.search_with_vectors(
+                    top, ef, algorithm, *scorers, &entry, batch_size, is_stopped,
+                )
             }
         }
     }
@@ -264,7 +290,9 @@ impl<S: UniversalRead> HnswGraph<S> {
                 return Ok(None);
             }
             let mut scores = vec![0.0; seed_ids.len()];
-            scorer.raw_scorer().score_points(&seed_ids, &mut scores)?;
+            scorer
+                .raw_scorer()
+                .score_points_scattered(&seed_ids, &mut scores)?;
             let seeds = std::iter::zip(seed_ids, scores)
                 .map(|(idx, score)| ScoredPointOffset { idx, score })
                 .collect();
@@ -399,10 +427,17 @@ impl<S: UniversalRead> HnswGraph<S> {
     pub fn files(&self, path: &Path) -> Vec<PathBuf> {
         match self {
             HnswGraph::Direct(graph) => graph.files(path),
-            HnswGraph::Batched(graph) => vec![
-                GraphLayers::get_path(path),
-                GraphLayers::get_links_path(path, graph.links.format()),
-            ],
+            HnswGraph::Batched(graph) => {
+                let mut files = vec![
+                    GraphLayers::get_path(path),
+                    GraphLayers::get_links_path(path, graph.links.format()),
+                ];
+                match graph.links.upper_reindex_source() {
+                    UpperReindexSource::Sidecar => files.push(upper_reindex_path(path)),
+                    UpperReindexSource::LinksFile => {}
+                }
+                files
+            }
         }
     }
 

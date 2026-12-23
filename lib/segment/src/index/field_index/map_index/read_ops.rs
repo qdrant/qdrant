@@ -2,12 +2,13 @@ use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher, Hash};
 
 use blobstore::Blob;
+use common::bitvec::BitVec;
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
 use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use fnv::FnvBuildHasher;
 use indexmap::IndexSet;
-use itertools::Itertools;
+use memchr::memmem::Finder;
 
 use super::key::MapIndexKey;
 use super::{IdIter, MapIndex};
@@ -17,6 +18,51 @@ use crate::index::field_index::stat_tools::number_of_selected_points;
 use crate::index::payload_config::{IndexMutability, StorageType};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
+
+/// How [`for_each_point_except`] reaches the points of the kept values.
+#[derive(Clone, Copy)]
+enum ExceptRead {
+    /// Walk every value together with its posting.
+    AllPostings,
+    /// Walk the values, then look up the kept ones in one batch.
+    KeptValues,
+}
+
+/// Calls `f` for every point of every value that is not in `excluded`.
+fn for_each_point_except<'a, N, I, K, A>(
+    index: &I,
+    excluded: &IndexSet<K, A>,
+    read: ExceptRead,
+    mut f: impl FnMut(PointOffsetType),
+) -> OperationResult<()>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    I: MapIndexRead<'a, N>,
+    A: BuildHasher,
+    K: Borrow<N> + Hash + Eq,
+{
+    match read {
+        ExceptRead::AllPostings => index.for_each_value_map(|key, points| {
+            if !excluded.contains(key.borrow()) {
+                points.for_each(&mut f);
+            }
+            Ok(())
+        }),
+        ExceptRead::KeptValues => {
+            let mut kept = Vec::new();
+            index.for_each_value(|key| {
+                if !excluded.contains(key.borrow()) {
+                    kept.push(MapIndexKey::to_owned(key));
+                }
+                Ok(())
+            })?;
+            index.for_values_map(kept.iter().map(Borrow::borrow), |_, points| {
+                points.for_each(&mut f);
+                Ok(())
+            })
+        }
+    }
+}
 
 /// Read-only operations supported by every map-index storage variant
 /// ([`super::mutable_map_index::MutableMapIndex`],
@@ -40,9 +86,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         on_match: impl FnMut(U, bool),
     ) -> OperationResult<()>;
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a>;
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>>;
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize>;
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>>;
 
     fn get_indexed_points(&self) -> usize;
 
@@ -50,11 +99,24 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
     fn get_unique_values_count(&self) -> usize;
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize>;
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>>;
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_>;
+    /// Batched counterpart of [`Self::get_count_for_value`].
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()>;
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>>;
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()>;
+
+    /// Whether [`Self::for_each_value`] reads the values without their postings.
+    /// If not, it reads as much as [`Self::for_each_value_map`].
+    fn for_each_value_skips_postings(&self) -> bool {
+        true
+    }
 
     /// Iterate `(value, count)` pairs.
     ///
@@ -100,8 +162,8 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         }
     }
 
-    fn values_is_empty(&self, idx: PointOffsetType) -> bool {
-        self.values_count(idx).unwrap_or(0) == 0
+    fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.values_count(idx)?.unwrap_or(0) == 0)
     }
 
     /// Use each value's posting of point ids, invoking `f` once per value.
@@ -114,7 +176,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     ) -> OperationResult<()> {
         for value in values {
             let value = value.borrow();
-            let mut ids = self.get_iterator(value);
+            let mut ids = self.get_iterator(value)?;
             f(value, &mut ids)?;
         }
         Ok(())
@@ -124,17 +186,11 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     fn iter_for_values<V: Borrow<N> + 'a>(
         &'a self,
         values: impl Iterator<Item = V> + 'a,
-    ) -> OperationResult<IdIter<'a>> {
-        Ok(Box::new(
-            values
-                .flat_map(move |value| self.get_iterator(value.borrow()))
-                .unique(),
-        ))
-    }
+    ) -> OperationResult<IdIter<'a>>;
 
-    fn match_cardinality(&self, value: &N) -> CardinalityEstimation {
-        let values_count = self.get_count_for_value(value).unwrap_or(0);
-        CardinalityEstimation::exact(values_count)
+    fn match_cardinality(&self, value: &N) -> OperationResult<CardinalityEstimation> {
+        let values_count = self.get_count_for_value(value)?.unwrap_or(0);
+        Ok(CardinalityEstimation::exact(values_count))
     }
 
     /// Estimates cardinality for `except` clause
@@ -146,7 +202,10 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     /// # Returns
     ///
     /// * `CardinalityEstimation` - estimation of cardinality
-    fn except_cardinality<K, A>(&self, excluded: &IndexSet<K, A>) -> CardinalityEstimation
+    fn except_cardinality<K, A>(
+        &self,
+        excluded: &IndexSet<K, A>,
+    ) -> OperationResult<CardinalityEstimation>
     where
         A: BuildHasher,
         K: Borrow<N> + Hash + Eq,
@@ -158,12 +217,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         // `excluded` is a set, so every value is counted at most once.
         let mut total_excluded_value_count = 0usize;
         let mut excluded_unique_values_count = 0usize;
-        for val in excluded {
-            if let Some(count) = self.get_count_for_value(val.borrow()) {
+        self.count_for_values_batch(excluded.iter().map(Borrow::borrow), |count| {
+            if let Some(count) = count {
                 excluded_unique_values_count += 1;
                 total_excluded_value_count += count;
             }
-        }
+        })?;
 
         debug_assert!(total_excluded_value_count <= self.get_values_count());
         debug_assert!(excluded_unique_values_count <= self.get_unique_values_count());
@@ -177,7 +236,7 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
 
         if non_excluded_values_count == 0 || max_values_per_point == 0 {
             debug_assert_eq!(non_excluded_values_count, 0);
-            return CardinalityEstimation::exact(0);
+            return Ok(CardinalityEstimation::exact(0));
         }
 
         let min_not_excluded_by_values = non_excluded_values_count.div_ceil(max_values_per_point);
@@ -193,31 +252,60 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
             .max(min)
             .min(max);
 
-        CardinalityEstimation {
+        Ok(CardinalityEstimation {
             primary_clauses: vec![],
             min,
             exp,
             max,
-        }
+        })
     }
 
     fn except_set<K, A>(
         &'a self,
-        excluded: &'a IndexSet<K, A>,
+        excluded: &IndexSet<K, A>,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>>
     where
         A: BuildHasher,
         K: Borrow<N> + Hash + Eq,
     {
-        let mut points = IndexSet::<PointOffsetType>::new();
-        self.for_each_value(|key| {
-            if !excluded.contains(key.borrow()) {
-                self.get_iterator(key.borrow()).for_each(|p| {
-                    points.insert(p);
-                });
-            }
-            Ok(())
+        // Same rule as `posting_prefers_bits`: a bitset over the indexed points is cheaper
+        // once the list of matching points would be as large.
+        let mut excluded_values = 0;
+        self.count_for_values_batch(excluded.iter().map(Borrow::borrow), |count| {
+            excluded_values += count.unwrap_or(0);
         })?;
+        let max_points = self.get_values_count().saturating_sub(excluded_values);
+        let bitset_bytes = self.get_indexed_points().div_ceil(8);
+        // Most postings are excluded: look the kept values up rather than read every posting,
+        // unless the walk over the values reads every posting anyway.
+        let read = if excluded_values > max_points && self.for_each_value_skips_postings() {
+            ExceptRead::KeptValues
+        } else {
+            ExceptRead::AllPostings
+        };
+
+        let mut points = Vec::new();
+        if max_points * size_of::<PointOffsetType>() >= bitset_bytes {
+            let mut seen = BitVec::new();
+            for_each_point_except(self, excluded, read, |point| {
+                let idx = point as usize;
+                if idx >= seen.len() {
+                    // Grow geometrically: points usually arrive in ascending order.
+                    seen.resize((idx + 1).max(2 * seen.len()), false);
+                }
+                if !seen.replace(idx, true) {
+                    points.push(point);
+                }
+            })?;
+        } else {
+            let mut seen =
+                ahash::HashSet::with_capacity_and_hasher(max_points, ahash::RandomState::new());
+            for_each_point_except(self, excluded, read, |point| {
+                if seen.insert(point) {
+                    points.push(point);
+                }
+            })?;
+        }
         Ok(Box::new(points.into_iter()))
     }
 
@@ -243,14 +331,12 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     }
 
     /// Condition checker for [`crate::types::Match::Substring`].
-    fn match_substring_checker(
-        &'a self,
-        substring: impl Borrow<N>,
-    ) -> MapConditionChecker<'a, N, Self> {
+    fn match_substring_checker(&'a self, substring: &str) -> MapConditionChecker<'a, N, Self> {
         MapConditionChecker {
             index: self,
 
-            predicate: MapPredicate::Substring(<N as MapIndexKey>::to_owned(substring.borrow())),
+            // Built once per condition, not once per checked value.
+            predicate: MapPredicate::Substring(Box::new(Finder::new(substring).into_owned())),
         }
     }
 
@@ -283,6 +369,22 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     }
 }
 
+/// Default implementation for [`MapIndexRead::count_for_values_batch`].
+pub(super) fn default_count_for_values_batch<'a, 'v, N, T>(
+    index: &T,
+    values: impl Iterator<Item = &'v N>,
+    mut f: impl FnMut(Option<usize>),
+) -> OperationResult<()>
+where
+    N: MapIndexKey + ?Sized + 'a,
+    T: MapIndexRead<'a, N>,
+{
+    for value in values {
+        f(index.get_count_for_value(value)?);
+    }
+    Ok(())
+}
+
 impl<'a, N: MapIndexKey + ?Sized + 'a> MapIndexRead<'a, N> for MapIndex<N>
 where
     Vec<<N as MapIndexKey>::Owned>: Blob + Send + Sync,
@@ -312,16 +414,21 @@ where
         }
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
-        let boxed: Box<dyn Iterator<Item = Cow<'a, N>> + 'a> = match self {
-            MapIndex::Mutable(index) => Box::new(index.get_values(idx)?),
-            MapIndex::Immutable(index) => Box::new(index.get_values(idx)?),
-            MapIndex::OnDisk(index) => Box::new(index.get_values(idx)?),
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
+        let values: Option<Box<dyn Iterator<Item = Cow<'a, N>> + 'a>> = match self {
+            MapIndex::Mutable(index) => index.get_values(idx)?.map(|values| Box::new(values) as _),
+            MapIndex::Immutable(index) => {
+                index.get_values(idx)?.map(|values| Box::new(values) as _)
+            }
+            MapIndex::OnDisk(index) => index.get_values(idx)?.map(|values| Box::new(values) as _),
         };
-        Some(boxed)
+        Ok(values)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             MapIndex::Mutable(index) => index.values_count(idx),
             MapIndex::Immutable(index) => index.values_count(idx),
@@ -353,7 +460,7 @@ where
         }
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         match self {
             MapIndex::Mutable(index) => index.get_count_for_value(value),
             MapIndex::Immutable(index) => index.get_count_for_value(value),
@@ -361,7 +468,19 @@ where
         }
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        match self {
+            MapIndex::Mutable(index) => index.count_for_values_batch(values, f),
+            MapIndex::Immutable(index) => index.count_for_values_batch(values, f),
+            MapIndex::OnDisk(index) => index.count_for_values_batch(values, f),
+        }
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         match self {
             MapIndex::Mutable(index) => index.get_iterator(value),
             MapIndex::Immutable(index) => index.get_iterator(value),
@@ -419,7 +538,6 @@ where
         }
     }
 
-    // Dispatch instead of using default impl, for on-disk impl to use batched reads
     fn iter_for_values<V: Borrow<N> + 'a>(
         &'a self,
         values: impl Iterator<Item = V> + 'a,
@@ -428,6 +546,14 @@ where
             MapIndex::Mutable(index) => index.iter_for_values(values),
             MapIndex::Immutable(index) => index.iter_for_values(values),
             MapIndex::OnDisk(index) => index.iter_for_values(values),
+        }
+    }
+
+    fn for_each_value_skips_postings(&self) -> bool {
+        match self {
+            MapIndex::Mutable(index) => index.for_each_value_skips_postings(),
+            MapIndex::Immutable(index) => index.for_each_value_skips_postings(),
+            MapIndex::OnDisk(index) => index.for_each_value_skips_postings(),
         }
     }
 
@@ -474,28 +600,26 @@ where
         }
     }
 
-    /// `usize`-returning convenience wrapper around
-    /// [`MapIndexRead::values_count`] for callers outside this module who
-    /// don't have the (`pub(super)`) trait in scope.
-    pub fn values_count(&self, idx: PointOffsetType) -> usize {
-        <Self as MapIndexRead<'_, N>>::values_count(self, idx).unwrap_or(0)
+    /// Convenience wrapper around [`MapIndexRead::values_count`] for callers
+    /// outside this module who don't have the (`pub(super)`) trait in scope.
+    pub fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        Ok(<Self as MapIndexRead<'_, N>>::values_count(self, idx)?.unwrap_or(0))
     }
 
-    /// `bool`-returning convenience wrapper around
-    /// [`MapIndexRead::values_is_empty`]; see [`Self::values_count`] for why.
-    pub fn values_is_empty(&self, idx: PointOffsetType) -> bool {
+    /// Convenience wrapper around [`MapIndexRead::values_is_empty`]; see
+    /// [`Self::values_count`] for why.
+    pub fn values_is_empty(&self, idx: PointOffsetType) -> OperationResult<bool> {
         <Self as MapIndexRead<'_, N>>::values_is_empty(self, idx)
     }
 
-    /// Convenience wrapper around [`MapIndexRead::get_values`] that boxes the
-    /// returned iterator into `dyn Iterator`. See [`Self::values_count`] for
-    /// why the wrapper exists.
+    /// Convenience wrapper around [`MapIndexRead::get_values`]; see
+    /// [`Self::values_count`] for why.
     pub fn get_values(
         &self,
         idx: PointOffsetType,
-    ) -> Option<Box<dyn Iterator<Item = Cow<'_, N>> + '_>> {
-        let iter = <Self as MapIndexRead<'_, N>>::get_values(self, idx)?;
-        Some(Box::new(iter))
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = Cow<'_, N>> + '_>>> {
+        let values = <Self as MapIndexRead<'_, N>>::get_values(self, idx)?;
+        Ok(values.map(|values| Box::new(values) as _))
     }
 
     /// Convenience wrapper around [`MapIndexRead::ram_usage_bytes`]; see
@@ -542,7 +666,8 @@ enum MapPredicate<N: MapIndexKey + ?Sized> {
     Prefix(<N as MapIndexKey>::Owned),
     /// For [`crate::types::Match::Substring`]; meaningful for string keys only
     /// ([`MapIndexKey::contains`] is constant `false` elsewhere).
-    Substring(<N as MapIndexKey>::Owned),
+    /// Boxed: a `Finder` is a few hundred bytes and would bloat every checker.
+    Substring(Box<Finder<'static>>),
     /// For [`crate::types::Match::Any`] and [`crate::types::Match::Except`],
     /// Linear scan version.
     AnyScan {
@@ -596,7 +721,7 @@ impl<'a, N: MapIndexKey + ?Sized + 'a, T> MapConditionChecker<'a, N, T> {
         match &self.predicate {
             MapPredicate::Value(expected) => value == expected.borrow(),
             MapPredicate::Prefix(prefix) => N::starts_with(value, prefix.borrow()),
-            MapPredicate::Substring(substring) => N::contains(value, substring.borrow()),
+            MapPredicate::Substring(finder) => N::contains(value, finder),
             MapPredicate::AnyScan { list, negate } => {
                 list.iter().any(|key| key.borrow() == value) != *negate
             }

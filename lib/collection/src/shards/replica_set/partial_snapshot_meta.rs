@@ -43,6 +43,13 @@ pub struct PartialSnapshotMeta {
 
     /// Timestamp of the last successful snapshot recovery.
     recovery_timestamp: AtomicU64,
+
+    /// Partial snapshots received and applied to this replica since the node started.
+    recoveries_count: AtomicU64,
+
+    /// Bytes of the partial snapshots counted in `recoveries_count`: the size of each snapshot
+    /// archive as uploaded or downloaded from the source peer.
+    recoveries_received_bytes: AtomicU64,
 }
 
 impl PartialSnapshotMeta {
@@ -92,6 +99,24 @@ impl PartialSnapshotMeta {
             .as_secs();
 
         self.recovery_timestamp.store(timestamp, Ordering::Relaxed);
+    }
+
+    pub fn recoveries_count(&self) -> u64 {
+        self.recoveries_count.load(Ordering::Relaxed)
+    }
+
+    pub fn recoveries_received_bytes(&self) -> u64 {
+        self.recoveries_received_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Count a partial snapshot of `received_bytes` that was received and applied.
+    ///
+    /// The two counters are separate atomics, so a reader may see a recovery in one of them
+    /// before the other.
+    pub fn count_recovery(&self, received_bytes: u64) {
+        self.recoveries_received_bytes
+            .fetch_add(received_bytes, Ordering::Relaxed);
+        self.recoveries_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 

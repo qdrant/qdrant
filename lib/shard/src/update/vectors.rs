@@ -62,7 +62,10 @@ fn update_vectors(
             op_num,
             batch,
             |id, write_segment| {
-                let vectors = points_map[&id].clone();
+                let mut vectors = NamedVectors::default();
+                for (vector_name, vector_ref) in points_map[&id].iter() {
+                    vectors.insert_ref(vector_name, vector_ref);
+                }
                 write_segment.update_vectors(op_num, id, vectors)
             },
             |id, _raw_vectors, updated_vectors, _| {

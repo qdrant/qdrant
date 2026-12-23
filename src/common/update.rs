@@ -1202,6 +1202,8 @@ pub async fn do_create_vector_name(
     shard::quota::global().check_update()?;
 
     let toc = dispatcher.toc(&auth, &pass).clone();
+    toc.check_named_vector_limit_for_new_vector(&collection_name, &vector_name)
+        .await?;
 
     dispatcher
         .submit_collection_meta_op(

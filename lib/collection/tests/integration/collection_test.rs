@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
 
 use ahash::AHashSet;
-use api::rest::SearchRequestInternal;
+use api::rest::{BatchErrorMode, SearchRequestInternal};
 use collection::operations::CollectionUpdateOperations;
 use collection::operations::payload_ops::{PayloadOps, SetPayloadOp};
 use collection::operations::point_ops::{
@@ -11,8 +11,11 @@ use collection::operations::point_ops::{
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use collection::operations::types::{
-    CountRequestInternal, PointRequestInternal, RecommendRequestInternal, ScrollRequestInternal,
-    ScrollResult, UpdateStatus,
+    CollectionError, CountRequestInternal, PointRequestInternal, RecommendRequestInternal,
+    ScrollRequestInternal, ScrollResult, UpdateStatus,
+};
+use collection::operations::universal_query::collection_query::{
+    CollectionPrefetch, CollectionQueryRequest, Query, VectorInputInternal, VectorQuery,
 };
 use collection::recommendations::recommend_by;
 use collection::shards::replica_set::replica_set_state::{ReplicaSetState, ReplicaState};
@@ -21,10 +24,11 @@ use fs_err::File;
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface};
-use segment::data_types::vectors::VectorStructInternal;
+use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal, VectorStructInternal};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
     Condition, ExtendedPointId, FieldCondition, Filter, HasIdCondition, Payload,
-    PayloadFieldSchema, PayloadSchemaType, PointIdType, WithPayloadInterface,
+    PayloadFieldSchema, PayloadSchemaType, PointIdType, WithPayloadInterface, WithVector,
 };
 use serde_json::Map;
 use shard::query::{MmrInternal, SampleInternal, ScoringQuery, ShardQueryRequest};
@@ -567,7 +571,7 @@ async fn test_ordered_scroll_api_with_shards(shard_number: u32) {
         payload_map.insert(PRICE_INT_KEY.to_string(), (value as i64).into());
         payload_map.insert(
             MULTI_VALUE_KEY.to_string(),
-            vec![value, value + 20.0].into(),
+            vec![value, value, value + 20.0].into(),
         );
         Some(Payload(payload_map))
     };
@@ -848,6 +852,30 @@ async fn test_ordered_scroll_api_with_shards(shard_number: u32) {
             .values()
             .all(|&x| x == 2),
     );
+
+    // A selective filter reads the matches from the index: a point is listed once per distinct value
+    let result_filtered = collection
+        .scroll_by(
+            ScrollRequestInternal {
+                offset: None,
+                limit: Some(6),
+                filter: Some(Filter::new_must(Condition::HasId(HasIdCondition::from(
+                    AHashSet::from([0, 1, 2].map(PointIdType::from)),
+                )))),
+                with_payload: Some(WithPayloadInterface::Bool(false)),
+                with_vector: false.into(),
+                order_by: Some(OrderByInterface::Key(MULTI_VALUE_KEY.parse().unwrap())),
+            },
+            None,
+            None,
+            &ShardSelectorInternal::All,
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    let ids = result_filtered.points.iter().map(|x| x.id).collect_vec();
+    assert_eq!(ids, [2, 1, 0, 2, 1, 0].map(u64::into));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1027,6 +1055,7 @@ async fn test_random_sample_huge_limit_does_not_abort() {
         params: None,
         with_vector: false.into(),
         with_payload: false.into(),
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let result = collection
@@ -1080,6 +1109,7 @@ async fn test_mmr_pagination_applies_offset_after_rescoring() {
         params: None,
         with_vector: false.into(),
         with_payload: false.into(),
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
 
     let full = collection
@@ -1130,14 +1160,6 @@ async fn test_query_batch_error_mode() {
 }
 
 async fn test_query_batch_error_mode_with_shards(shard_number: u32) {
-    use api::rest::BatchErrorMode;
-    use collection::operations::types::CollectionError;
-    use collection::operations::universal_query::collection_query::{
-        CollectionPrefetch, CollectionQueryRequest, Query, VectorInputInternal, VectorQuery,
-    };
-    use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal};
-    use segment::types::WithVector;
-
     let collection_dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = simple_collection_fixture(collection_dir.path(), shard_number).await;
 
@@ -1177,6 +1199,7 @@ async fn test_query_batch_error_mode_with_shards(shard_number: u32) {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         lookup_from: None,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
     let by_vector =
         |vector: Vec<f32>| nearest(VectorInputInternal::Vector(VectorInternal::from(vector)));
