@@ -405,7 +405,8 @@ impl Collection {
         temp_dir: &Path,
         recovery_progress: Option<RecoveryProgressHandle>,
         cancel: cancel::CancellationToken,
-    ) -> CollectionResult<impl Future<Output = CollectionResult<()>> + 'static> {
+    ) -> CollectionResult<impl Future<Output = CollectionResult<Arc<ShardReplicaSet>>> + 'static>
+    {
         let replica_set = self
             .shards_holder
             .read()
@@ -468,7 +469,9 @@ impl Collection {
             // The restored shard may be marked, and is no dummy anymore
             marker_cleanup.trigger();
             result?;
-            Ok(())
+            // The replica set checked with `Arc::ptr_eq` above, which the shard holder lock kept
+            // in place until the restore ended
+            Ok(replica_set)
         };
 
         Ok(restore)
