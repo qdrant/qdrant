@@ -363,6 +363,8 @@ fn auto_rescored(config: &SegmentConfig, segments: &[usize], limit: usize) -> us
         params: None,
     };
     let auto_params = auto_search_params(&request, &shard_quantization);
+    let shard_candidates = candidate_limit(limit, auto_params.as_ref());
+    let total_points = segments.iter().sum();
     let rescored = segments.iter().map(|&segment_points| {
         let search = plan_segment_search(&SegmentSearchInput {
             strategy: RescoringStrategy::Auto,
@@ -371,7 +373,7 @@ fn auto_rescored(config: &SegmentConfig, segments: &[usize], limit: usize) -> us
             segment_config: config,
             shard_quantization: &shard_quantization,
             segment_points,
-            total_points: segments.iter().sum(),
+            total_points,
         });
         match search {
             SegmentSearch::AsRequested { top, auto_params } => {
@@ -380,22 +382,32 @@ fn auto_rescored(config: &SegmentConfig, segments: &[usize], limit: usize) -> us
             SegmentSearch::RescoreShare { top, params } => {
                 assert_eq!(
                     top,
-                    sampling_limit(limit, Some(0), segment_points, segments.iter().sum())
+                    sampling_limit(limit, Some(0), segment_points, total_points)
                 );
                 let candidates = candidate_limit(top, Some(&params));
                 assert_eq!(params.hnsw_ef, Some(HNSW_EF.max(candidates)));
                 Some(candidates)
             }
-            SegmentSearch::Candidates { top: _, params } => {
-                assert!(params.hnsw_ef.unwrap() >= HNSW_EF);
+            SegmentSearch::Candidates { top, params } => {
+                // The segment fetches its share of the candidates that `auto` chose for the
+                // shard, not of `limit`, and leaves the rescoring to the shard
+                let share =
+                    |ef| sampling_limit(shard_candidates, Some(ef), segment_points, total_points);
+                assert_eq!(top, share(HNSW_EF));
+                assert_eq!(params.hnsw_ef, Some(HNSW_EF.max(share(0))));
+                let quantization = params.quantization.unwrap();
+                assert_eq!(quantization.rescore, Some(false));
+                assert_eq!(quantization.oversampling, None);
                 None
             }
         }
     });
-    let rescored: Option<Vec<usize>> = rescored.collect();
+    // Plan every segment before adding up: collecting into an `Option` stops at the first `None`
+    let rescored: Vec<Option<usize>> = rescored.collect();
+    let rescored: Option<Vec<usize>> = rescored.into_iter().collect();
     match rescored {
         Some(rescored) => rescored.into_iter().sum(),
-        None => candidate_limit(limit, auto_params.as_ref()),
+        None => shard_candidates,
     }
 }
 
