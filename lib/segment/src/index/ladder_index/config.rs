@@ -25,6 +25,9 @@ pub const LADDER_POINT_CODES_FILE: &str = "ladder_point_codes.bin";
 /// Own leaf of every point offset: what ranks the points of a scattered filter by their leaves.
 /// Read whole by the first search that needs it.
 pub const LADDER_POINT_LEAVES_FILE: &str = "ladder_point_leaves.bin";
+/// Table of the cells inside the leaves: an unfiltered search picks what it reads by them. Read
+/// whole at open. Absent when the index was built without cells.
+pub const LADDER_CELLS_FILE: &str = "ladder_cells.bin";
 /// Final codes, external id and version by point offset. Read by point at search.
 pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
 
@@ -57,6 +60,9 @@ pub struct LadderConfig {
     pub final_code_bytes: usize,
     /// Records of the final file: one per point offset of the storage at build.
     pub final_slots: usize,
+    /// Cells of all leaves; 0 for an index without them.
+    #[serde(default)]
+    pub cell_count: usize,
 }
 
 impl LadderConfig {
@@ -89,9 +95,9 @@ impl LadderConfig {
     }
 }
 
-/// Files of a ladder index in the vector index directory `path`.
-pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
-    vec![
+/// Files of the ladder index `config` in the vector index directory `path`.
+pub fn ladder_files(path: &Path, config: &LadderConfig) -> Vec<PathBuf> {
+    let mut files = vec![
         path.join(LADDER_CONFIG_FILE),
         path.join(LADDER_CODER_FILE),
         path.join(LADDER_LEAVES_FILE),
@@ -101,5 +107,9 @@ pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
         path.join(LADDER_POINT_CODES_FILE),
         path.join(LADDER_POINT_LEAVES_FILE),
         path.join(LADDER_FINAL_FILE),
-    ]
+    ];
+    if config.cell_count > 0 {
+        files.push(path.join(LADDER_CELLS_FILE));
+    }
+    files
 }

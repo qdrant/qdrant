@@ -218,7 +218,7 @@ impl VectorIndexRead for LadderIndex {
 
 impl VectorIndex for LadderIndex {
     fn files(&self) -> Vec<PathBuf> {
-        ladder_files(&self.path)
+        ladder_files(&self.path, self.data.config())
     }
 
     fn immutable_files(&self) -> Vec<PathBuf> {

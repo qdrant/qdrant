@@ -1,0 +1,241 @@
+//! Cells inside the leaves: groups of about [`CELL_RECORDS`] close records of a leaf that lie next
+//! to each other in the records file. A search without a filter scores the cells of more leaves than
+//! it reads, and reads the best range of cells of a leaf instead of the whole leaf.
+//!
+//! - [`divide`] splits the records of every leaf into cells at build and orders them by cell.
+//! - [`CellCodes`] holds the coded centers: 2 bits along each of the first principal directions, of
+//!   the center less the decoded code of its leaf.
+//! - [`Cells`] is the table a search keeps in RAM, and its file.
+//! - [`Cells::choose`] picks the records a query reads.
+//!
+//! The file is optional. The records of a leaf have no order of their own, so an index with cells
+//! can be searched by whole leaves too, as every filtered search does.
+
+mod choose;
+mod codes;
+mod divide;
+mod table;
+
+pub use self::choose::{Budget, CellQuery};
+pub use self::codes::cell_dirs;
+pub use self::divide::{Divided, divide};
+pub use self::table::Cells;
+
+/// Records of a cell on average, unless the build is told otherwise.
+///
+/// Smaller cells tell a little more and take RAM and a download at open in proportion to their
+/// number. At 1M points of 1,024 dimensions, for the price of 32 whole leaves (91.0 % of the 100
+/// nearest points in what is read), cells of 9, 18, 36 and 72 records find 94.9, 94.7, 94.4 and
+/// 94.3 %, with tables of 19, 10, 5 and 2 MB.
+pub const CELL_RECORDS: usize = 36;
+
+/// Edges of the groups of cells by score, in standard deviations of the leaf scores above their
+/// mean.
+const GROUP_EDGES: [f32; 8] = [0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0];
+const GROUPS: usize = GROUP_EDGES.len() + 1;
+
+fn group_of(z: f32) -> usize {
+    GROUP_EDGES.iter().take_while(|&&edge| z >= edge).count()
+}
+
+/// How widely the scores of the records of a cell are spread around the score of its center, for a
+/// query of length one: the variance of the cell times the factor of the group of its score. The
+/// cells near a query spread wider than the same cells do for a random one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spread {
+    pub variances: Vec<f32>,
+    pub factors: [f32; GROUPS],
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::super::codes::Coder;
+    use super::super::leaves::lay_out;
+    use super::super::leaves::tests::blobs;
+    use super::super::pca::{dot, pca};
+    use super::super::points::Matrix;
+    use super::super::rng::Rng;
+    use super::super::router::Router;
+    use super::*;
+
+    /// Cells of a small base: they keep the records of every leaf, do not depend on the threads,
+    /// and for the price of a few whole leaves hold more of the nearest points than those leaves.
+    #[test]
+    fn cells_find_more_than_whole_leaves() {
+        const PROBE: usize = 2;
+        const TOP: usize = 40;
+        let (dim, count, leaves) = (64usize, 8000usize, 60usize);
+        for length in [1.0f32, 12.0] {
+            let rows = blobs(dim, count + 40, 400, length, 21);
+            let (rows, queries) = rows.split_at(count * dim);
+            let points = Matrix { dim, rows };
+            let stopped = AtomicBool::new(false);
+            let pca = pca(&points, count, 1);
+            let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
+            let laid_out = lay_out(&points, leaves, 1.0, 7, &stopped).unwrap();
+            let mut whole = laid_out.own;
+            for (point, leaf) in laid_out.copies {
+                whole[leaf as usize].push(point);
+            }
+            let router =
+                Router::build(dim, &laid_out.centers, &pca.mean, &pca.dirs, coder.tree()).unwrap();
+            let by = Divided {
+                centers: &laid_out.centers,
+                router: &router,
+                mean: &pca.mean,
+                dirs: &pca.dirs,
+                coded: coder.coded(),
+                tree: coder.tree(),
+                cell_records: 12,
+            };
+            let in_pool = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let mut records = whole.clone();
+                let cells =
+                    pool.install(|| divide(&points, &mut records, &by, 3, &stopped).unwrap());
+                (records, cells)
+            };
+            let divided = in_pool(1);
+            assert!(divided == in_pool(5));
+            let (records, cells) = divided;
+            let sorted = |leaf: &[u32]| {
+                let mut leaf = leaf.to_vec();
+                leaf.sort_unstable();
+                leaf
+            };
+            for (divided, whole) in records.iter().zip(&whole) {
+                assert_eq!(sorted(divided), sorted(whole));
+            }
+            let mut offsets = vec![0u32];
+            for leaf in &records {
+                offsets.push(offsets.last().unwrap() + leaf.len() as u32);
+            }
+            let records = records.concat();
+            let read =
+                Cells::from_bytes(&cells.to_bytes(), cell_dirs(coder.coded()), &offsets).unwrap();
+            assert!(read == cells);
+
+            let (mut by_leaves, mut by_cells) = (0usize, 0usize);
+            for query in queries.chunks_exact(dim) {
+                let mut nearest: Vec<u32> = (0..count as u32).collect();
+                let score = |i: u32| dot(query, &rows[i as usize * dim..(i as usize + 1) * dim]);
+                nearest.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
+                let nearest = &nearest[..TOP];
+                let held = |ranges: &[(u32, u32)]| {
+                    let mut read = ranges
+                        .iter()
+                        .flat_map(|&(a, b)| &records[a as usize..b as usize]);
+                    let read: ahash::AHashSet<u32> = read.by_ref().copied().collect();
+                    nearest.iter().filter(|point| read.contains(point)).count()
+                };
+                let dots = coder.dots(query, coder.coded());
+                let query_mean_dot = dot(query, &pca.mean);
+                let best: Vec<(u32, u32)> = router
+                    .route(&dots, query_mean_dot, PROBE)
+                    .into_iter()
+                    .map(|leaf| (offsets[leaf as usize], offsets[leaf as usize + 1]))
+                    .collect();
+                let chosen = cells.choose(
+                    &CellQuery {
+                        dots: &dots,
+                        length: dot(query, query).sqrt(),
+                        leaf_scores: &router.scores(&dots, query_mean_dot),
+                        tree: coder.tree(),
+                    },
+                    Budget {
+                        leaves: PROBE,
+                        pool: 6 * PROBE,
+                        wanted: 2 * TOP,
+                    },
+                );
+                assert!(chosen.iter().all(|(first, end)| first < end));
+                assert!(chosen.windows(2).all(|pair| pair[0].1 < pair[1].0));
+                let cost = |ranges: &[(u32, u32)]| -> u32 {
+                    ranges.iter().map(|(first, end)| end - first + 100).sum()
+                };
+                assert!(cost(&chosen) <= cost(&best), "over the budget");
+                by_leaves += held(&best);
+                by_cells += held(&chosen);
+            }
+            assert!(by_leaves < queries.len() / dim * TOP, "too easy");
+            assert!(by_cells > by_leaves, "{by_cells} and {by_leaves}");
+        }
+    }
+
+    /// Bases with nothing to tell the points apart, or with values no base should hold: the build
+    /// ends, keeps every point, and a query gets ranges within the records.
+    #[test]
+    fn odd_bases_are_built() {
+        let count = 1200usize;
+        let mut rng = Rng::new(17);
+        let mut random = |dim: usize| -> Vec<f32> {
+            (0..count * dim).map(|_| rng.unit() as f32 - 0.5).collect()
+        };
+        let (mut not_a_number, mut infinite) = (random(6), random(6));
+        not_a_number[40] = f32::NAN;
+        infinite[41] = f32::INFINITY;
+        for (name, dim, rows) in [
+            ("one component", 1usize, random(1)),
+            ("three components", 3, random(3)),
+            ("equal points", 5, vec![0.25f32; count * 5]),
+            ("zeros", 4, vec![0.0; count * 4]),
+            ("huge", 6, random(6).iter().map(|x| x * 1e18).collect()),
+            ("too large", 6, random(6).iter().map(|x| x * 1e30).collect()),
+            ("tiny", 6, random(6).iter().map(|x| x * 1e-18).collect()),
+            ("NaN", 6, not_a_number),
+            ("infinity", 6, infinite),
+        ] {
+            let points = Matrix { dim, rows: &rows };
+            let stopped = AtomicBool::new(false);
+            let pca = pca(&points, count, 1);
+            let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
+            let laid_out = lay_out(&points, 8, 1.5, 7, &stopped).unwrap();
+            let mut records = laid_out.own;
+            assert_eq!(records.iter().map(Vec::len).sum::<usize>(), count, "{name}");
+            assert!(records.iter().all(|leaf| !leaf.is_empty()), "{name}");
+            for (point, leaf) in laid_out.copies {
+                records[leaf as usize].push(point);
+            }
+            let router =
+                Router::build(dim, &laid_out.centers, &pca.mean, &pca.dirs, coder.tree()).unwrap();
+            let by = Divided {
+                centers: &laid_out.centers,
+                router: &router,
+                mean: &pca.mean,
+                dirs: &pca.dirs,
+                coded: coder.coded(),
+                tree: coder.tree(),
+                cell_records: 9,
+            };
+            let cells = divide(&points, &mut records, &by, 3, &stopped).unwrap();
+            let total: usize = records.iter().map(Vec::len).sum();
+            let query = &rows[..dim];
+            let dots = coder.dots(query, coder.coded());
+            let ranges = cells.choose(
+                &CellQuery {
+                    dots: &dots,
+                    length: dot(query, query).sqrt(),
+                    leaf_scores: &router.scores(&dots, dot(query, &pca.mean)),
+                    tree: coder.tree(),
+                },
+                Budget {
+                    leaves: 2,
+                    pool: 6,
+                    wanted: 25,
+                },
+            );
+            assert!(
+                ranges
+                    .iter()
+                    .all(|&(first, end)| first < end && end as usize <= total),
+                "{name}"
+            );
+            println!("{name}: {} cells, {} ranges", cells.count(), ranges.len());
+        }
+    }
+}

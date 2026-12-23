@@ -35,7 +35,7 @@
 //! - `LADDER_QUERY_COUNT` (200) queries without a filter, `LADDER_FILTER_QUERIES` (50) per
 //!   filter case, `LADDER_TOPS` (`10,100`), `LADDER_FILTER_TOPS` (the same),
 //!   `LADDER_CASES` (`all`, `none`, or `;`-separated parts of case names).
-//! - `LADDER_SWEEP` (`probe:stage2:rescore,...`, the knobs of
+//! - `LADDER_SWEEP` (`probe:stage2:rescore[:cell_pool],...`, the knobs of
 //!   [`segment::index::ladder_index::env`]) for the ladder, with `LADDER_FILTER_LEAF_MIB`
 //!   (the default and `128`) as the leaf byte budgets of its filtered searches,
 //!   `LADDER_BUDGET_CASES` (`;`-separated parts of names: only these filter cases run with the
@@ -183,10 +183,14 @@ impl Knob {
                     probe_leaves,
                     stage2_factor,
                     rescore_factor,
+                    cell_pool,
                 },
                 filter,
             ) => {
-                let search = format!("{probe_leaves}:{stage2_factor}:{rescore_factor}");
+                let mut search = format!("{probe_leaves}:{stage2_factor}:{rescore_factor}");
+                if *cell_pool != search_knobs_default().cell_pool {
+                    search.push_str(&format!(":{cell_pool}"));
+                }
                 if *filter == filter_knobs_default() {
                     search
                 } else {
@@ -219,6 +223,7 @@ impl Knob {
                     probe_leaves,
                     stage2_factor,
                     rescore_factor,
+                    cell_pool,
                 },
                 LadderFilterKnobs {
                     narrow_bytes,
@@ -229,6 +234,7 @@ impl Knob {
                 "probe_leaves": probe_leaves,
                 "stage2_factor": stage2_factor,
                 "rescore_factor": rescore_factor,
+                "cell_pool": cell_pool,
                 "filter_narrow_bytes": narrow_bytes,
                 "filter_leaf_bytes": leaf_bytes,
                 "filter_point_requests": point_requests,
@@ -259,6 +265,12 @@ impl Knob {
 /// The filter knobs of the environment, read before any knob is applied.
 fn filter_knobs_default() -> LadderFilterKnobs {
     static DEFAULT: std::sync::LazyLock<LadderFilterKnobs> = std::sync::LazyLock::new(filter_knobs);
+    *DEFAULT
+}
+
+/// The search knobs of the environment, before a sweep changes them.
+fn search_knobs_default() -> LadderSearchKnobs {
+    static DEFAULT: std::sync::LazyLock<LadderSearchKnobs> = std::sync::LazyLock::new(search_knobs);
     *DEFAULT
 }
 
@@ -355,13 +367,22 @@ impl Config {
                         .map(|knobs| {
                             let parts: Vec<usize> =
                                 knobs.split(':').map(|p| p.parse().unwrap()).collect();
-                            let [probe_leaves, stage2_factor, rescore_factor] = parts[..] else {
-                                panic!("LADDER_SWEEP entry {knobs:?} is not probe:stage2:rescore");
+                            let (&[probe_leaves, stage2_factor, rescore_factor]
+                            | &[probe_leaves, stage2_factor, rescore_factor, _]) = &parts[..]
+                            else {
+                                panic!(
+                                    "LADDER_SWEEP entry {knobs:?} is not \
+                                     probe:stage2:rescore[:cell_pool]"
+                                );
                             };
                             LadderSearchKnobs {
                                 probe_leaves,
                                 stage2_factor,
                                 rescore_factor,
+                                cell_pool: parts
+                                    .get(3)
+                                    .copied()
+                                    .unwrap_or(search_knobs_default().cell_pool),
                             }
                         })
                         .collect(),
@@ -517,20 +538,8 @@ impl Config {
         if self.variant == Variant::HnswInline && inline_quant() != "int8" {
             key["inline_quantization"] = json!(inline_quant());
         }
-        if let Some(train_points) = kmeans_train_points() {
-            key["kmeans_train_points"] = json!(train_points);
-        }
         key
     }
-}
-
-/// `QDRANT_LADDER_KMEANS_TRAIN_POINTS` of the environment, the hidden switch of the ladder build
-/// (points per leaf its clustering learns the centers from); `None` when unset or `0`.
-fn kmeans_train_points() -> Option<usize> {
-    std::env::var("QDRANT_LADDER_KMEANS_TRAIN_POINTS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|&points: &usize| points > 0)
 }
 
 struct TestQuery {
@@ -1769,12 +1778,6 @@ fn main() {
     if let Ok(server) = std::env::var("LADDER_S3_SERVER") {
         // What answers at `LADDER_S3_ENDPOINT`, in words, for whoever reads the rows of mode `s3`
         base.insert("s3_server".to_owned(), json!(server));
-    }
-    if cfg.variant == Variant::Ladder {
-        base.insert(
-            "kmeans_train_points".to_owned(),
-            json!(kmeans_train_points().map_or("all".to_owned(), |points| points.to_string())),
-        );
     }
     base.insert(
         "payload_index".to_owned(),

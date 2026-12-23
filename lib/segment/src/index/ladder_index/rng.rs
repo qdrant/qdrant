@@ -37,6 +37,12 @@ impl Rng {
     }
 }
 
+/// A sample of the normal distribution.
+pub fn gaussian(rng: &mut Rng) -> f64 {
+    let (u, v) = (rng.unit(), rng.unit());
+    (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -164,23 +164,32 @@ impl FinalCoder {
         self.bits - usize::from(self.known[i])
     }
 
-    fn code(&self, value: f32) -> u32 {
+    /// The code of `value`, whose cell of the deepest level is `cell`.
+    fn code(&self, value: f32, cell: u8) -> u32 {
         let parts = 1u32 << (self.bits - LEVELS);
-        let cell = usize::from(self.tree.code(value));
+        let cell = usize::from(cell);
         let part = ((f64::from(value) - self.cell_low[cell]) / self.part_width[cell])
             .floor()
             .clamp(0.0, f64::from(parts - 1));
         cell as u32 * parts + part as u32
     }
 
-    /// Writes the stored bits of `x` to `out` of [`Self::code_bytes`] bytes.
-    pub fn encode(&self, x: &[f32], out: &mut [u8]) {
+    /// Writes the stored bits of `x` to `out` of [`Self::code_bytes`] bytes; `along` holds `x . d_i`
+    /// for all directions. Returns the cell of the codebook's deepest level of every direction.
+    pub fn encode(&self, along: &[f32], out: &mut [u8]) -> Vec<u8> {
+        let values: Vec<f32> = along
+            .iter()
+            .zip(&self.mean_proj)
+            .zip(&self.sd)
+            .map(|((x, mean), sd)| (x - mean) / sd)
+            .collect();
+        let mut cells = vec![0u8; self.dim];
+        self.tree.codes(&values, &mut cells);
         out.fill(0);
         let mut bit = 0usize;
-        for (i, d) in self.dirs.chunks_exact(self.dim).enumerate() {
+        for (i, (&value, &cell)) in values.iter().zip(&cells).enumerate() {
             let stored = self.stored(i);
-            let code =
-                self.code((dot(d, x) - self.mean_proj[i]) / self.sd[i]) & ((1u32 << stored) - 1);
+            let code = self.code(value, cell) & ((1u32 << stored) - 1);
             // A code of at most 16 bits starting at any bit of a byte spans three bytes
             let wide = code << (bit % 8);
             let byte = bit / 8;
@@ -193,6 +202,7 @@ impl FinalCoder {
             }
             bit += stored;
         }
+        cells
     }
 
     pub fn query(&self, q: &[f32]) -> FinalQuery {
@@ -232,6 +242,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{RngExt as _, SeedableRng};
 
+    use super::super::projection::Projection;
     use super::*;
 
     /// An orthonormal base: the axes, rotated in pairs.
@@ -268,7 +279,7 @@ mod tests {
         let tree = Tree::build();
         for step in -1000..=1000 {
             let value = step as f32 * 0.01;
-            let code = coder.code(value);
+            let code = coder.code(value, tree.code(value));
             assert!(code < 1 << 12);
             assert_eq!(coder.recs[code as usize], tree.fine_bits(value, 12));
         }
@@ -299,11 +310,13 @@ mod tests {
                     x.iter_mut().zip(d).for_each(|(x, d)| *x += along * d);
                 }
                 let q: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
-                coder.encode(&x, &mut codes);
+                let mut along = vec![0f32; dim];
+                Projection::new(&coder.dirs, dim).project(&x, &mut along);
+                coder.encode(&along, &mut codes);
                 let estimate = coder.estimate(&coder.query(&q), &[], &codes);
 
                 // Nested in the cells of the stage records, the estimate is the same
-                nested.encode(&x, &mut nested_codes);
+                nested.encode(&along, &mut nested_codes);
                 let prefixes: Vec<u8> = (dirs.chunks_exact(dim).zip(&levels).enumerate())
                     .map(|(i, (d, &level))| {
                         let value = (dot(d, &x) - nested.mean_proj[i]) / nested.sd[i];

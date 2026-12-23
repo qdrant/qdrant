@@ -180,6 +180,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         VectorIndexEnum::Ladder(index) => {
             assert_eq!(index.config().indexed_vector_count, POINTS);
             assert!(index.config().record_count > POINTS, "no copies");
+            assert!(index.config().cell_count > index.config().leaf_count);
         }
         other => panic!("expected a ladder index, got {other:?}"),
     }
@@ -293,6 +294,25 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
     }
 
+    // The cells of the leaves are picked in RAM: a search narrower than the index reads parts of the
+    // leaves in the same two rounds
+    let few_leaves = SearchParams {
+        hnsw_ef: Some(4),
+        ..Default::default()
+    };
+    let cold = ColdFs::new(&path);
+    let read_only =
+        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+    for (index, query) in queries.iter().enumerate() {
+        let expected = search(&segment, query, None, Some(&few_leaves));
+        let (found, cost) = cold.measure(|| search(&read_only, query, None, Some(&few_leaves)));
+        assert_eq!(found, expected);
+        // Later queries find some of their blocks read already
+        if index == 0 {
+            assert_eq!(cost.rounds, 2, "{cost}");
+        }
+    }
+
     // Filtered, every plan again
     for (knobs, expected) in plans.into_iter().zip(&filtered_by_plan) {
         set_filter_knobs_for_test(knobs);
@@ -318,6 +338,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         probe_leaves: 2,
         stage2_factor: default_search.stage2_factor,
         rescore_factor: default_search.rescore_factor,
+        cell_pool: default_search.cell_pool,
     });
     set_filter_knobs_for_test(LadderFilterKnobs {
         narrow_bytes: 0,

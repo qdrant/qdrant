@@ -5,7 +5,9 @@
 
 use rayon::prelude::*;
 
+use super::points::Points;
 use super::rng::Rng;
+use super::widest::widest;
 
 pub struct Pca {
     pub mean: Vec<f32>,
@@ -16,10 +18,15 @@ pub struct Pca {
 }
 
 /// Rows of a sample block for the covariance.
-const BLOCK: usize = 256;
+const BLOCK: usize = 768;
 
-/// Dot product. Sixteen independent accumulators so the compiler vectorizes the loop.
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+widest! {
+    /// Dot product. Sixteen independent accumulators so the compiler vectorizes the loop.
+    pub fn dot(a: &[f32], b: &[f32]) -> f32 = dot_body
+}
+
+#[inline(always)]
+fn dot_body(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let mut acc = [0f32; 16];
     let (ca, ra) = a.as_chunks::<16>();
@@ -55,79 +62,146 @@ pub fn sample_ids(n: usize, count: usize, seed: u64) -> Vec<u32> {
     ids
 }
 
-/// Mean and principal directions of a sample of `sample` of the `count` vectors of `dim`
-/// components; `vector(i, out)` writes vector `i` to `out`.
-pub fn pca(
-    dim: usize,
-    count: usize,
-    vector: &(impl Fn(usize, &mut [f32]) + Sync),
-    sample: usize,
-    seed: u64,
-) -> Pca {
-    let ids = sample_ids(count, sample, seed);
-    let m = ids.len();
-    // mean
-    let sums: Vec<f64> = ids
-        .par_chunks(BLOCK)
-        .fold(
-            || vec![0f64; dim],
-            |mut acc, chunk| {
-                let mut v = vec![0f32; dim];
-                for &id in chunk {
-                    vector(id as usize, &mut v);
-                    acc.iter_mut()
-                        .zip(&v)
-                        .for_each(|(a, &x)| *a += f64::from(x));
-                }
-                acc
-            },
-        )
-        .reduce(
-            || vec![0f64; dim],
-            |mut a, b| {
-                a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
-                a
-            },
-        );
-    let mean: Vec<f32> = sums.iter().map(|s| (s / m as f64) as f32).collect();
-    // covariance, lower triangle: per block, columns of the centered block, dot products of pairs
-    let cov: Vec<f64> = ids
-        .par_chunks(BLOCK)
-        .fold(
-            || vec![0f64; dim * dim],
-            |mut acc, chunk| {
-                let rows = chunk.len();
-                let mut cols = vec![0f32; dim * rows];
-                let mut v = vec![0f32; dim];
-                for (r, &id) in chunk.iter().enumerate() {
-                    vector(id as usize, &mut v);
-                    for c in 0..dim {
-                        cols[c * rows + r] = v[c] - mean[c];
+widest! {
+    /// Adds the products `x_i x_j`, `j <= i`, of every row `x` of `rows` to `out[i * dim + j]`. A
+    /// tile of rows stays in L2 and goes over `out` once; a row of `out` takes eight rows at a time.
+    fn add_products(rows: &[f32], dim: usize, out: &mut [f32]) = add_products_body
+}
+
+#[inline(always)]
+fn add_products_body(rows: &[f32], dim: usize, out: &mut [f32]) {
+    const TOGETHER: usize = 8;
+    const TILE: usize = 48;
+    for tile in rows.chunks(TILE * dim) {
+        for (i, out) in out.chunks_exact_mut(dim).enumerate() {
+            let out = &mut out[..=i];
+            for group in tile.chunks(TOGETHER * dim) {
+                if group.len() == TOGETHER * dim {
+                    let y: [&[f32]; TOGETHER] =
+                        std::array::from_fn(|k| &group[k * dim..=k * dim + i]);
+                    let x: [f32; TOGETHER] = std::array::from_fn(|k| y[k][i]);
+                    // Zipped slices and not a loop over `k`: the compiler vectorizes only this form
+                    let [y0, y1, y2, y3, y4, y5, y6, y7] = y;
+                    let first = y0.iter().zip(y1).zip(y2).zip(y3);
+                    let second = y4.iter().zip(y5).zip(y6).zip(y7);
+                    for ((o, (((a, b), c), d)), (((e, f), g), h)) in
+                        out.iter_mut().zip(first).zip(second)
+                    {
+                        *o = *o
+                            + x[0] * a
+                            + x[1] * b
+                            + x[2] * c
+                            + x[3] * d
+                            + x[4] * e
+                            + x[5] * f
+                            + x[6] * g
+                            + x[7] * h;
+                    }
+                } else {
+                    for row in group.chunks_exact(dim) {
+                        let x = row[i];
+                        out.iter_mut().zip(row).for_each(|(o, y)| *o += x * y);
                     }
                 }
-                for i in 0..dim {
-                    let ci = &cols[i * rows..(i + 1) * rows];
-                    for j in 0..=i {
-                        acc[i * dim + j] += f64::from(dot(ci, &cols[j * rows..(j + 1) * rows]));
-                    }
+            }
+        }
+    }
+}
+
+widest! {
+    fn add_f64(acc: &mut [f64], part: &[f32]) = add_f64_body
+}
+
+#[inline(always)]
+fn add_f64_body(acc: &mut [f64], part: &[f32]) {
+    acc.iter_mut()
+        .zip(part)
+        .for_each(|(a, &p)| *a += f64::from(p));
+}
+
+/// The sum of `part(i)` for `i` in `0..parts`, added in the order of `i`. Which thread adds what
+/// would change the last bits of a float sum, and a build has to give the same files every time.
+/// Holds one part per thread in memory at a time.
+pub fn sum_in_order(parts: usize, part: impl Fn(usize) -> Vec<f64> + Sync) -> Vec<f64> {
+    let mut sum: Vec<f64> = Vec::new();
+    let together = rayon::current_num_threads().max(1);
+    for first in (0..parts).step_by(together) {
+        let done: Vec<Vec<f64>> = (first..(first + together).min(parts))
+            .into_par_iter()
+            .map(&part)
+            .collect();
+        for part in done {
+            if sum.is_empty() {
+                sum = part;
+            } else {
+                sum.iter_mut().zip(&part).for_each(|(s, p)| *s += p);
+            }
+        }
+    }
+    sum
+}
+
+/// Reads a point; `false` for one with a value that is not a finite number.
+fn read_finite(points: &impl Points, id: u32, out: &mut [f32]) -> bool {
+    points.read(id as usize, out);
+    out.iter().all(|x| x.is_finite())
+}
+
+/// Mean and principal directions of a sample of `sample` of the points. Points with values that are
+/// not finite numbers are left out: one of them would spoil every direction.
+pub fn pca(points: &impl Points, sample: usize, seed: u64) -> Pca {
+    /// Parts of the sample with a sum of their own: a covariance of `f64` each.
+    const PARTS: usize = 32;
+    let dim = points.dim();
+    let ids = sample_ids(points.count(), sample, seed);
+    let parts: Vec<&[u32]> = ids
+        .chunks(ids.len().div_ceil(PARTS).next_multiple_of(BLOCK).max(1))
+        .collect();
+    let sums = sum_in_order(parts.len(), |part| {
+        // The sums of the components, then the number of points
+        let mut acc = vec![0f64; dim + 1];
+        let mut v = vec![0f32; dim];
+        for &id in parts[part] {
+            if read_finite(points, id, &mut v) {
+                add_f64(&mut acc[..dim], &v);
+                acc[dim] += 1.0;
+            }
+        }
+        acc
+    });
+    let count = sums[dim].max(1.0);
+    let mean: Vec<f32> = sums[..dim].iter().map(|s| (s / count) as f32).collect();
+    // Covariance, lower triangle: a block of centered rows adds its products to an f32 matrix
+    let cov = sum_in_order(parts.len(), |part| {
+        let mut acc = vec![0f64; dim * dim];
+        let mut products = vec![0f32; dim * dim];
+        let mut rows = vec![0f32; BLOCK * dim];
+        for ids in parts[part].chunks(BLOCK) {
+            for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(dim)) {
+                if read_finite(points, id, row) {
+                    row.iter_mut().zip(&mean).for_each(|(x, m)| *x -= m);
+                } else {
+                    row.fill(0.0);
                 }
-                acc
-            },
-        )
-        .reduce(
-            || vec![0f64; dim * dim],
-            |mut a, b| {
-                a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
-                a
-            },
-        );
+            }
+            products.fill(0.0);
+            add_products(&rows[..ids.len() * dim], dim, &mut products);
+            add_f64(&mut acc, &products);
+        }
+        acc
+    });
     let mut c = vec![0f64; dim * dim];
     for i in 0..dim {
         for j in 0..=i {
-            let v = cov[i * dim + j] / m as f64;
+            let v = cov[i * dim + j] / count;
             c[i * dim + j] = v;
             c[j * dim + i] = v;
         }
+    }
+    if c.iter().any(|x| !x.is_finite()) {
+        // The squares of the values do not fit f32. The axes are as good as any directions, and the
+        // iterations of `eigh` would not end
+        c.fill(0.0);
     }
     let (vals, vecs) = eigh(c, dim);
     let mut order: Vec<usize> = (0..dim).collect();
@@ -200,120 +274,120 @@ pub fn jacobi(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
     ((0..m).map(|i| a[i * m + i]).collect(), v)
 }
 
-/// Eigen-decomposition of a symmetric `n x n` matrix (row-major, consumed): (eigenvalues,
-/// eigenvectors as the columns of a row-major `n x n` matrix), in no particular order. EISPACK's
-/// `tred2` and `tql2` as in JAMA.
-#[allow(clippy::needless_range_loop)] // index form of the EISPACK code
-pub fn eigh(a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
+widest! {
+    /// Eigen-decomposition of a symmetric `n x n` matrix: (eigenvalues, unit eigenvectors as the
+    /// columns of a row-major `n x n` matrix). Householder reduction to tridiagonal form and the
+    /// implicit QL algorithm (EISPACK `tred2` / `tql2`). Both work on columns, so the matrix is held
+    /// transposed: column `j` is `w[j * n..(j + 1) * n]`.
+    pub fn eigh(a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) = eigh_body
+}
+
+/// Dot product with eight accumulators, so the compiler vectorizes the loop.
+#[inline(always)]
+fn dot64(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = [0f64; 8];
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f64>() + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f64>()
+}
+
+#[inline(always)]
+fn eigh_body(a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
     assert_eq!(a.len(), n * n);
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
-    let mut v = a;
+    // a symmetric matrix is its own transpose
+    let mut w = a;
     let mut d = vec![0f64; n];
     let mut e = vec![0f64; n];
     // tred2: Householder reduction to tridiagonal form
     for j in 0..n {
-        d[j] = v[(n - 1) * n + j];
+        d[j] = w[j * n + n - 1];
     }
     for i in (1..n).rev() {
-        let mut scale = 0f64;
         let mut h = 0f64;
-        for k in 0..i {
-            scale += d[k].abs();
-        }
+        let scale: f64 = d[..i].iter().map(|x| x.abs()).sum();
         if scale == 0.0 {
             e[i] = d[i - 1];
             for j in 0..i {
-                d[j] = v[(i - 1) * n + j];
-                v[i * n + j] = 0.0;
-                v[j * n + i] = 0.0;
+                d[j] = w[j * n + i - 1];
+                w[j * n + i] = 0.0;
+                w[i * n + j] = 0.0;
             }
         } else {
-            for k in 0..i {
-                d[k] /= scale;
-                h += d[k] * d[k];
+            for x in &mut d[..i] {
+                *x /= scale;
+                h += *x * *x;
             }
-            let mut f = d[i - 1];
-            let mut g = h.sqrt();
-            if f > 0.0 {
-                g = -g;
-            }
+            let f = d[i - 1];
+            let g = if f > 0.0 { -h.sqrt() } else { h.sqrt() };
             e[i] = scale * g;
             h -= f * g;
             d[i - 1] = f - g;
-            for x in e.iter_mut().take(i) {
-                *x = 0.0;
-            }
+            e[..i].fill(0.0);
             for j in 0..i {
-                f = d[j];
-                v[j * n + i] = f;
-                g = e[j] + v[j * n + j] * f;
-                for k in j + 1..i {
-                    g += v[k * n + j] * d[k];
-                    e[k] += v[k * n + j] * f;
+                let f = d[j];
+                w[i * n + j] = f;
+                let col = &w[j * n + j + 1..j * n + i];
+                e[j] += w[j * n + j] * f + dot64(col, &d[j + 1..i]);
+                e[j + 1..i]
+                    .iter_mut()
+                    .zip(col)
+                    .for_each(|(e, c)| *e += c * f);
+            }
+            for x in &mut e[..i] {
+                *x /= h;
+            }
+            let hh = dot64(&e[..i], &d[..i]) / (h + h);
+            e[..i]
+                .iter_mut()
+                .zip(&d[..i])
+                .for_each(|(e, d)| *e -= hh * d);
+            for j in 0..i {
+                let (f, g) = (d[j], e[j]);
+                let col = &mut w[j * n + j..j * n + i];
+                for ((c, e), d) in col.iter_mut().zip(&e[j..i]).zip(&d[j..i]) {
+                    *c -= f * e + g * d;
                 }
-                e[j] = g;
-            }
-            f = 0.0;
-            for j in 0..i {
-                e[j] /= h;
-                f += e[j] * d[j];
-            }
-            let hh = f / (h + h);
-            for j in 0..i {
-                e[j] -= hh * d[j];
-            }
-            for j in 0..i {
-                f = d[j];
-                g = e[j];
-                for k in j..i {
-                    v[k * n + j] -= f * e[k] + g * d[k];
-                }
-                d[j] = v[(i - 1) * n + j];
-                v[i * n + j] = 0.0;
+                d[j] = w[j * n + i - 1];
+                w[j * n + i] = 0.0;
             }
         }
         d[i] = h;
     }
     for i in 0..n - 1 {
-        v[(n - 1) * n + i] = v[i * n + i];
-        v[i * n + i] = 1.0;
+        w[i * n + n - 1] = w[i * n + i];
+        w[i * n + i] = 1.0;
         let h = d[i + 1];
+        let (done, rest) = w.split_at_mut((i + 1) * n);
+        let next = &mut rest[..=i];
         if h != 0.0 {
-            for k in 0..=i {
-                d[k] = v[k * n + i + 1] / h;
-            }
-            for j in 0..=i {
-                let mut g = 0f64;
-                for k in 0..=i {
-                    g += v[k * n + i + 1] * v[k * n + j];
-                }
-                for k in 0..=i {
-                    v[k * n + j] -= g * d[k];
-                }
+            d[..=i]
+                .iter_mut()
+                .zip(next.iter())
+                .for_each(|(d, x)| *d = x / h);
+            for col in done.chunks_exact_mut(n) {
+                let col = &mut col[..=i];
+                let g = dot64(next, col);
+                col.iter_mut().zip(&d[..=i]).for_each(|(c, d)| *c -= g * d);
             }
         }
-        for k in 0..=i {
-            v[k * n + i + 1] = 0.0;
-        }
+        next.fill(0.0);
     }
     for j in 0..n {
-        d[j] = v[(n - 1) * n + j];
-        v[(n - 1) * n + j] = 0.0;
+        d[j] = w[j * n + n - 1];
+        w[j * n + n - 1] = 0.0;
     }
-    v[(n - 1) * n + n - 1] = 1.0;
+    w[n * n - 1] = 1.0;
     e[0] = 0.0;
 
-    // tql2: implicit QL on the tridiagonal matrix; the rotations act on the columns of `v`, so they
-    // run on its transpose `w` (row `i` = column `i`), contiguous in memory
-    let mut w = vec![0f64; n * n];
-    for i in 0..n {
-        for k in 0..n {
-            w[i * n + k] = v[k * n + i];
-        }
-    }
-    drop(v);
+    // tql2: implicit QL on the tridiagonal matrix; the rotations act on the columns
     for i in 1..n {
         e[i - 1] = e[i];
     }
@@ -395,11 +469,27 @@ pub fn eigh(a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::points::Matrix;
+    use super::super::rng::gaussian;
     use super::*;
 
-    fn gaussian(rng: &mut Rng) -> f32 {
-        let (u, v) = (rng.unit(), rng.unit());
-        ((-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
+    #[test]
+    fn products_of_rows_are_the_covariance_sums() {
+        let (dim, n) = (40, 61);
+        let mut rng = Rng::new(2);
+        let rows: Vec<f32> = (0..n * dim).map(|_| rng.unit() as f32 - 0.5).collect();
+        let mut out = vec![0f32; dim * dim];
+        add_products(&rows, dim, &mut out);
+        for i in 0..dim {
+            for j in 0..dim {
+                let want: f32 = if j <= i {
+                    rows.chunks_exact(dim).map(|r| r[i] * r[j]).sum()
+                } else {
+                    0.0
+                };
+                assert!((out[i * dim + j] - want).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]
@@ -421,14 +511,14 @@ mod tests {
     fn pca_finds_the_axes() {
         let (dim, count) = (8usize, 4000usize);
         let mut rng = Rng::new(21);
-        let center: Vec<f32> = (0..dim).map(|_| gaussian(&mut rng)).collect();
+        let center: Vec<f32> = (0..dim).map(|_| gaussian(&mut rng) as f32).collect();
         let sd: Vec<f32> = (0..dim).map(|c| 1.0 / (1.0 + c as f32)).collect();
         let data: Vec<f32> = (0..count * dim)
-            .map(|j| center[j % dim] + sd[j % dim] * gaussian(&mut rng))
+            .map(|j| center[j % dim] + sd[j % dim] * gaussian(&mut rng) as f32)
             .collect();
-        let vector = |i: usize, out: &mut [f32]| out.copy_from_slice(&data[i * dim..(i + 1) * dim]);
+        let points = Matrix { dim, rows: &data };
         for sample in [count, 1500] {
-            let found = pca(dim, count, &vector, sample, 3);
+            let found = pca(&points, sample, 3);
             assert_eq!(
                 (found.mean.len(), found.dirs.len(), found.eig.len()),
                 (dim, dim * dim, dim)

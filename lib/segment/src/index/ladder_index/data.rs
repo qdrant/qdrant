@@ -8,11 +8,12 @@ use common::universal_io::{
     CachedReadFs, OpenOptions, Populate, ReadRange, UniversalRead, UniversalReadFs, read_whole_via,
 };
 
+use super::cells::{Cells, cell_dirs};
 use super::codes::Coder;
 use super::config::{
-    LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
-    LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE,
-    LadderConfig,
+    LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
+    LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE, LADDER_RECORDS_FILE,
+    LADDER_ROUTER_FILE, LadderConfig,
 };
 use super::env::FinalNesting;
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
@@ -28,6 +29,8 @@ pub struct LadderData<S: UniversalRead> {
     pub(super) leaf_offsets: Vec<u32>,
     /// Coded leaf centroids: what a search ranks the leaves by.
     pub(super) router: Router,
+    /// The cells inside the leaves, if the index has them.
+    pub(super) cells: Option<Cells>,
     /// Stage records by leaf.
     pub(super) records: S,
     /// Stage codes by point offset.
@@ -47,6 +50,7 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             final_coder: _,
             leaf_offsets: _,
             router: _,
+            cells: _,
             records: _,
             point_codes: _,
             point_leaves_file: _,
@@ -91,6 +95,8 @@ impl<S: UniversalRead> LadderData<S> {
         fs.schedule_open(&path.join(LADDER_CODER_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_ROUTER_FILE), None, None);
+        // Optional: an index without cells does not open it
+        fs.schedule_open(&path.join(LADDER_CELLS_FILE), None, None);
         for file in [
             LADDER_RECORDS_FILE,
             LADDER_POINT_CODES_FILE,
@@ -125,6 +131,7 @@ impl<S: UniversalRead> LadderData<S> {
             final_nesting,
             final_code_bytes,
             final_slots,
+            cell_count,
         } = config;
 
         let corrupted = |file: &str| {
@@ -194,6 +201,23 @@ impl<S: UniversalRead> LadderData<S> {
             return Err(corrupted(LADDER_LEAVES_FILE));
         }
 
+        let cells = if cell_count > 0 {
+            let cells = read_whole_via(fs, path.join(LADDER_CELLS_FILE), |bytes| {
+                Ok(Cells::from_bytes(
+                    &bytes,
+                    cell_dirs(coder.coded()),
+                    &leaf_offsets,
+                ))
+            })?;
+            Some(
+                cells
+                    .filter(|cells| cells.count() == cell_count)
+                    .ok_or_else(|| corrupted(LADDER_CELLS_FILE))?,
+            )
+        } else {
+            None
+        };
+
         let open = |file: &str, bytes: usize| -> OperationResult<S> {
             let opened = fs.open(path.join(file), records_open_options(), Default::default())?;
             if opened.len::<u8>()? != bytes as u64 {
@@ -215,6 +239,7 @@ impl<S: UniversalRead> LadderData<S> {
             final_coder,
             leaf_offsets,
             router,
+            cells,
             records,
             point_codes,
             point_leaves_file,
@@ -260,6 +285,7 @@ impl<S: UniversalRead> LadderData<S> {
         (self.config.dim + self.coder.coded()) * self.config.dim * size_of::<f32>()
             + self.leaf_offsets.len() * size_of::<u32>()
             + self.router.ram_bytes()
+            + self.cells.as_ref().map_or(0, Cells::ram_bytes)
             + self.point_leaves.get().map_or(0, Vec::len) * size_of::<u32>()
     }
 }

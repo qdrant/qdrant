@@ -267,6 +267,20 @@ impl Router {
         self.dirs
     }
 
+    /// The decoded centroid of a leaf: its projections less those of the mean of the base, along
+    /// [`Router::dirs`] principal directions.
+    pub fn decode(&self, leaf: usize) -> Vec<f32> {
+        let code = &self.codes[leaf * self.code_bytes..(leaf + 1) * self.code_bytes];
+        self.scales
+            .iter()
+            .enumerate()
+            .map(|(j, scale)| {
+                let cell = usize::from(code[j / 2] >> (DIR_BITS * (j % 2))) % DIR_CELLS;
+                scale * self.cents[cell]
+            })
+            .collect()
+    }
+
     /// Bytes held in RAM.
     pub fn ram_bytes(&self) -> usize {
         size_of::<Self>() + self.scales.capacity() * size_of::<f32>() + self.codes.capacity()

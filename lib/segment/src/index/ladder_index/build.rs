@@ -1,24 +1,29 @@
-use std::io::{self, Write as _};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use common::bitvec::BitSliceExt as _;
+use common::bitvec::{BitSliceExt as _, BitVec};
 use common::fs::atomic_save;
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use rayon::prelude::*;
 
+use super::cells::{Divided, divide};
 use super::codes::Coder;
 use super::config::{
-    FINAL_TAIL_BYTES, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
+    LADDER_CELLS_FILE, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
     LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE,
-    LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, RECORD_STAGES,
+    LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, RECORD_ID_BYTES, RECORD_STAGES,
 };
-use super::env::{FinalNesting, final_bits, final_nested, kmeans_training};
-use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS, write_tail};
+use super::encode::Encoder;
+use super::env::{FinalNesting, cell_records, final_bits, final_nested};
+use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
+use super::leaves::{Leaves, lay_out};
+use super::pca::pca;
+use super::points::StoragePoints;
+use super::projection::Projection;
 use super::router::Router;
-use super::{kmeans, pca};
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::named_vectors::CowVector;
 use crate::id_tracker::IdTrackerRead;
@@ -26,18 +31,16 @@ use crate::vector_storage::VectorStorageRead;
 
 /// Own points of a leaf, on average.
 const LEAF_POINTS: f64 = 150.0;
-/// Lloyd iterations of the flat k-means, before the pass that only assigns.
-const KMEANS_ITERATIONS: usize = 8;
 /// SOAR copies per point, on average.
 const COPIES_PER_POINT: f64 = 1.5;
 /// Points the mean and the principal directions are taken from.
 const PCA_SAMPLE: usize = 300_000;
 const SEED: u64 = 20_261_214;
-/// Point offsets whose final records are coded at once.
-const FINAL_CHUNK: usize = 1024;
+/// Leaves whose records are put together before they are written.
+const WRITE_LEAVES: usize = 1024;
 
 /// Builds the ladder index of the vectors of `vector_storage` that are not deleted into the
-/// directory `path`. Runs on the current rayon pool.
+/// directory `path`. Runs on the current rayon pool; the files do not depend on its size.
 pub(super) fn build_ladder<V, I>(
     path: &Path,
     vector_storage: &V,
@@ -50,14 +53,17 @@ where
 {
     let started = Instant::now();
     let point_deleted = id_tracker.deleted_point_bitslice();
-    let is_indexed = |id: PointOffsetType| {
-        !vector_storage.is_deleted_vector(id)
-            && !point_deleted.get_bit(id as usize).unwrap_or(false)
-    };
     let final_slots = vector_storage.total_vector_count();
-    let ids: Vec<PointOffsetType> = (0..final_slots as PointOffsetType)
-        .filter(|&id| is_indexed(id))
-        .collect();
+    let mut indexed = BitVec::repeat(false, final_slots);
+    let mut ids: Vec<PointOffsetType> = Vec::with_capacity(final_slots);
+    for id in 0..final_slots as PointOffsetType {
+        if !vector_storage.is_deleted_vector(id)
+            && !point_deleted.get_bit(id as usize).unwrap_or(false)
+        {
+            indexed.set(id as usize, true);
+            ids.push(id);
+        }
+    }
     let count = ids.len();
     let Some(&first) = ids.first() else {
         return Err(OperationError::service_error(
@@ -72,19 +78,11 @@ where
             ));
         }
     };
-    let vector = |index: usize, out: &mut [f32]| {
-        match vector_storage.get_vector::<Random>(ids[index]) {
-            CowVector::Dense(vector) => out.copy_from_slice(&vector),
-            // Checked on the first vector, a storage holds one kind
-            CowVector::Sparse(_) | CowVector::MultiDense(_) => out.fill(0.0),
-        }
-    };
+    let points = StoragePoints::new(vector_storage, &ids, dim);
 
-    // Mean and principal directions, then the coder over them
-    let pca = pca::pca(dim, count, &vector, PCA_SAMPLE, SEED);
+    // Mean and principal directions, then the coders over them
+    let pca = pca(&points, PCA_SAMPLE, SEED);
     let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
-    // All of them: the final codes take every direction
-    let stored_dirs = dim;
     let final_bits = final_bits().clamp(MIN_FINAL_BITS, MAX_FINAL_BITS);
     let final_nesting = final_nested();
     let final_coder = FinalCoder::new(
@@ -99,200 +97,160 @@ where
     );
     let stage_bytes: [usize; RECORD_STAGES] = std::array::from_fn(|stage| coder.bytes(stage));
     log::debug!(
-        "ladder build of {count} vectors: pca in {:.1} s, {} directions in the stage codes",
+        "ladder build of {count} vectors: principal directions in {:.1} s, {} of them in the \
+         stage codes",
         started.elapsed().as_secs_f64(),
         coder.coded(),
     );
     check_process_stopped(stopped)?;
 
-    // Leaves: flat k-means, empty leaves refilled, leaves in the order of a recursive bisection
+    // The leaves and the records in them: the own points of a leaf, then the copies
     let leaf_count = ((count as f64 / LEAF_POINTS).round() as usize).clamp(1, count);
-    let clusters = kmeans::flat_kmeans(
-        dim,
-        count,
-        &vector,
-        leaf_count,
-        KMEANS_ITERATIONS,
-        SEED,
-        kmeans_training(),
-    );
-    let mut assign = clusters.assign;
-    kmeans::split_empty(dim, &vector, &mut assign, leaf_count, SEED);
-    let members = kmeans::members(&assign, leaf_count);
-    drop(assign);
-    let cluster_means = kmeans::means(dim, &vector, &members);
-    let order = kmeans::bisect_order(&cluster_means, dim, SEED);
-    let mut centroids = vec![0f32; leaf_count * dim];
-    let mut leaf_of = vec![0u32; count];
-    let mut lists: Vec<Vec<u32>> = Vec::with_capacity(leaf_count);
-    for (leaf, &cluster) in order.iter().enumerate() {
-        let cluster = cluster as usize;
-        centroids[leaf * dim..(leaf + 1) * dim]
-            .copy_from_slice(&cluster_means[cluster * dim..(cluster + 1) * dim]);
-        for &point in &members[cluster] {
-            leaf_of[point as usize] = leaf as u32;
+    let Leaves {
+        own,
+        centers,
+        copies,
+    } = lay_out(&points, leaf_count, COPIES_PER_POINT, SEED, stopped)?;
+    let mut leaf_of_slot = vec![u32::MAX; final_slots];
+    for (leaf, points) in (0u32..).zip(&own) {
+        for &point in points {
+            leaf_of_slot[ids[point as usize] as usize] = leaf;
         }
-        lists.push(members[cluster].clone());
-    }
-    drop(members);
-    drop(cluster_means);
-    log::debug!(
-        "ladder build of {count} vectors: {leaf_count} leaves at {:.1} s",
-        started.elapsed().as_secs_f64(),
-    );
-    check_process_stopped(stopped)?;
-
-    // SOAR copies, after the own points of their leaf
-    let (copies, _stats) =
-        kmeans::soar_copies(dim, count, &vector, &leaf_of, &centroids, COPIES_PER_POINT);
-    for &(point, leaf) in &copies {
-        lists[leaf as usize].push(point);
     }
     let record_count = count + copies.len();
-    drop(copies);
     if u32::try_from(record_count).is_err() {
         return Err(OperationError::service_error(format!(
             "ladder index of {record_count} records does not fit u32 offsets"
         )));
     }
-    check_process_stopped(stopped)?;
+    let mut records = own;
+    for (point, leaf) in copies {
+        records[leaf as usize].push(point);
+    }
 
-    // Stage codes of every point, once
-    let code_bytes: usize = stage_bytes.iter().sum();
-    let mut codes = vec![0u8; count * code_bytes];
-    codes.par_chunks_mut(code_bytes).enumerate().for_each_init(
-        || vec![0f32; dim],
-        |buffer, (index, out)| {
-            vector(index, buffer);
-            let (stage0, stage1) = out.split_at_mut(stage_bytes[0]);
-            coder.encode(buffer, &mut [stage0, stage1]);
-        },
-    );
-    check_process_stopped(stopped)?;
+    let router = Router::build(dim, &centers, &pca.mean, &pca.dirs, coder.tree())
+        .map_err(OperationError::service_error)?;
+    let cells = match cell_records() {
+        Some(cell_records) => {
+            let cells_started = Instant::now();
+            let by = Divided {
+                centers: &centers,
+                router: &router,
+                mean: &pca.mean,
+                dirs: &pca.dirs,
+                coded: coder.coded(),
+                tree: coder.tree(),
+                cell_records,
+            };
+            let cells = divide(&points, &mut records, &by, SEED, stopped)?;
+            log::debug!(
+                "ladder build: {} cells in {:.1} s",
+                cells.count(),
+                cells_started.elapsed().as_secs_f64()
+            );
+            Some(cells)
+        }
+        None => None,
+    };
 
     fs_err::create_dir_all(path)?;
 
+    let write_started = Instant::now();
     atomic_save(&path.join(LADDER_CODER_FILE), |writer| -> io::Result<()> {
         for value in &pca.eig {
             writer.write_all(&value.to_le_bytes())?;
         }
-        for value in &pca.mean {
-            writer.write_all(&value.to_le_bytes())?;
-        }
-        for value in &pca.dirs[..stored_dirs * dim] {
-            writer.write_all(&value.to_le_bytes())?;
-        }
-        Ok(())
+        write_f32s(writer, &pca.mean)?;
+        write_f32s(writer, &pca.dirs)
     })?;
-
     atomic_save(&path.join(LADDER_LEAVES_FILE), |writer| -> io::Result<()> {
         let mut offset = 0u32;
         writer.write_all(&offset.to_le_bytes())?;
-        for list in &lists {
-            offset += list.len() as u32;
+        for leaf in &records {
+            offset += leaf.len() as u32;
             writer.write_all(&offset.to_le_bytes())?;
         }
         Ok(())
     })?;
-    let router = Router::build(dim, &centroids, &pca.mean, &pca.dirs, coder.tree())
-        .map_err(OperationError::service_error)?;
     atomic_save(&path.join(LADDER_ROUTER_FILE), |writer| {
         writer.write_all(&router.to_hot_bytes())
     })?;
+    if let Some(cells) = &cells {
+        atomic_save(&path.join(LADDER_CELLS_FILE), |writer| {
+            writer.write_all(&cells.to_bytes())
+        })?;
+    }
+    atomic_save(&path.join(LADDER_CENTROIDS_FILE), |writer| {
+        write_f32s(writer, &centers)
+    })?;
+    drop(centers);
+    // The own leaf of every point offset
     atomic_save(
-        &path.join(LADDER_CENTROIDS_FILE),
+        &path.join(LADDER_POINT_LEAVES_FILE),
         |writer| -> io::Result<()> {
-            for value in &centroids {
-                writer.write_all(&value.to_le_bytes())?;
+            for leaf in &leaf_of_slot {
+                writer.write_all(&leaf.to_le_bytes())?;
             }
             Ok(())
         },
     )?;
+    drop(leaf_of_slot);
+    check_process_stopped(stopped)?;
 
+    // Final codes, external id and version of every point offset. A search reads them instead
+    // of the vector storage and the id tracker.
+    let encoder = Encoder {
+        vector_storage,
+        id_tracker,
+        indexed: &indexed,
+        coder: &coder,
+        final_coder: &final_coder,
+        projection: Projection::new(&pca.dirs, dim),
+        stage_bytes,
+    };
+    let mut codes = Vec::new();
+    atomic_save(&path.join(LADDER_FINAL_FILE), |writer| -> io::Result<()> {
+        codes = encoder.write_finals(writer)?;
+        Ok(())
+    })?;
+    check_process_stopped(stopped)?;
+
+    // The stage codes by point offset, and in the records of the leaves
+    let code_bytes: usize = stage_bytes.iter().sum();
+    atomic_save(&path.join(LADDER_POINT_CODES_FILE), |writer| {
+        writer.write_all(&codes)
+    })?;
     atomic_save(
         &path.join(LADDER_RECORDS_FILE),
         |writer| -> io::Result<()> {
-            for list in &lists {
-                for &point in list {
-                    let point = point as usize;
-                    writer.write_all(&ids[point].to_le_bytes())?;
-                    writer.write_all(&codes[point * code_bytes..(point + 1) * code_bytes])?;
-                }
-            }
-            Ok(())
-        },
-    )?;
-
-    // The same stage codes by point offset
-    atomic_save(
-        &path.join(LADDER_POINT_CODES_FILE),
-        |writer| -> io::Result<()> {
-            let empty = vec![0u8; code_bytes];
-            let mut indexed = ids.iter().copied().enumerate().peekable();
-            for slot in 0..final_slots as PointOffsetType {
-                match indexed.next_if(|&(_, id)| id == slot) {
-                    Some((index, _)) => {
-                        writer.write_all(&codes[index * code_bytes..(index + 1) * code_bytes])?;
-                    }
-                    None => writer.write_all(&empty)?,
+            for leaves in records.chunks(WRITE_LEAVES) {
+                let bytes: Vec<Vec<u8>> = leaves
+                    .par_iter()
+                    .map(|leaf| {
+                        let mut out =
+                            Vec::with_capacity(leaf.len() * (RECORD_ID_BYTES + code_bytes));
+                        for &point in leaf {
+                            let slot = ids[point as usize];
+                            out.extend_from_slice(&slot.to_le_bytes());
+                            let codes = &codes[slot as usize * code_bytes..][..code_bytes];
+                            out.extend_from_slice(codes);
+                        }
+                        out
+                    })
+                    .collect();
+                for leaf in bytes {
+                    writer.write_all(&leaf)?;
                 }
             }
             Ok(())
         },
     )?;
     drop(codes);
-
-    // The own leaf of every point offset
-    atomic_save(
-        &path.join(LADDER_POINT_LEAVES_FILE),
-        |writer| -> io::Result<()> {
-            let mut indexed = ids.iter().copied().enumerate().peekable();
-            for slot in 0..final_slots as PointOffsetType {
-                let leaf = match indexed.next_if(|&(_, id)| id == slot) {
-                    Some((index, _)) => leaf_of[index],
-                    None => u32::MAX,
-                };
-                writer.write_all(&leaf.to_le_bytes())?;
-            }
-            Ok(())
-        },
-    )?;
-    drop(leaf_of);
-
-    // Final codes, external id and version of every point offset. A search reads them instead
-    // of the vector storage and the id tracker.
-    let final_code_bytes = final_coder.code_bytes();
-    let final_record_bytes = final_code_bytes + FINAL_TAIL_BYTES;
-    atomic_save(&path.join(LADDER_FINAL_FILE), |writer| -> io::Result<()> {
-        let mut chunk = vec![0u8; FINAL_CHUNK * final_record_bytes];
-        for start in (0..final_slots).step_by(FINAL_CHUNK) {
-            let end = (start + FINAL_CHUNK).min(final_slots);
-            let chunk = &mut chunk[..(end - start) * final_record_bytes];
-            chunk
-                .par_chunks_mut(final_record_bytes)
-                .enumerate()
-                .for_each(|(index, record)| {
-                    let id = (start + index) as PointOffsetType;
-                    let (codes, tail) = record.split_at_mut(final_code_bytes);
-                    let point = match vector_storage.get_vector::<Random>(id) {
-                        CowVector::Dense(vector) if is_indexed(id) => {
-                            final_coder.encode(&vector, codes);
-                            id_tracker
-                                .external_id(id)
-                                .zip(id_tracker.internal_version(id))
-                        }
-                        CowVector::Dense(_) | CowVector::Sparse(_) | CowVector::MultiDense(_) => {
-                            codes.fill(0);
-                            None
-                        }
-                    };
-                    write_tail(point, tail);
-                });
-            writer.write_all(chunk)?;
-        }
-        Ok(())
-    })?;
     check_process_stopped(stopped)?;
+    log::debug!(
+        "ladder build: codes and files in {:.1} s",
+        write_started.elapsed().as_secs_f64()
+    );
 
     // The config last: it marks the index as complete
     let config = LadderConfig {
@@ -301,12 +259,14 @@ where
         indexed_vector_count: count,
         leaf_count,
         record_count,
-        stored_dirs,
+        // All of them: the final codes take every direction
+        stored_dirs: dim,
         stage_bytes,
         final_bits,
         final_nesting,
-        final_code_bytes,
+        final_code_bytes: final_coder.code_bytes(),
         final_slots,
+        cell_count: cells.as_ref().map_or(0, |cells| cells.count()),
     };
     config.save(&LadderConfig::get_config_path(path))?;
     log::info!(
@@ -314,4 +274,11 @@ where
         started.elapsed().as_secs_f64(),
     );
     Ok(config)
+}
+
+fn write_f32s(writer: &mut impl Write, values: &[f32]) -> io::Result<()> {
+    for value in values {
+        writer.write_all(&value.to_le_bytes())?;
+    }
+    Ok(())
 }

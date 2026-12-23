@@ -240,12 +240,26 @@ impl Coder {
 
     /// Writes the records of `x` (zeroed first), one slice per stage.
     pub fn encode(&self, x: &[f32], out: &mut [&mut [u8]]) {
-        let cells: Vec<u8> = self
-            .dirs
-            .chunks_exact(self.dim)
-            .enumerate()
-            .map(|(i, d)| self.tree.code((dot(d, x) - self.mean_proj[i]) / self.sd[i]))
+        let mut cells = vec![0u8; self.coded()];
+        self.cells(&self.dots(x, self.coded()), &mut cells);
+        self.encode_cells(&cells, out);
+    }
+
+    /// The cell of the codebook's deepest level of every coded direction; `along` holds `x . d_i`
+    /// for at least those.
+    pub fn cells(&self, along: &[f32], cells: &mut [u8]) {
+        let scaled: Vec<f32> = along
+            .iter()
+            .zip(&self.mean_proj)
+            .zip(&self.sd)
+            .map(|((x, mean), sd)| (x - mean) / sd)
             .collect();
+        self.tree.codes(&scaled, cells);
+    }
+
+    /// Writes the records of a point from the [`Self::cells`] of its coded directions, one slice
+    /// per stage.
+    pub fn encode_cells(&self, cells: &[u8], out: &mut [&mut [u8]]) {
         for (s, rec) in out.iter_mut().enumerate() {
             rec.fill(0);
             for f in &self.stages[s].fields {
@@ -444,6 +458,7 @@ pub fn exact_score(q: &[f32], f16_bytes: &[u8], buf: &mut [f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::super::pca::pca;
+    use super::super::points::Matrix;
     use super::super::rng::Rng;
     use super::*;
 
@@ -651,13 +666,7 @@ mod tests {
             }
         }
         let row = |i: usize| &data[i * dim..(i + 1) * dim];
-        let found = pca(
-            dim,
-            count,
-            &|i: usize, out: &mut [f32]| out.copy_from_slice(row(i)),
-            count,
-            1,
-        );
+        let found = pca(&Matrix { dim, rows: &data }, count, 1);
         let coder = Coder::new(found.mean.clone(), &found.dirs, &found.eig);
         assert_eq!(coder.coded(), dim);
         assert!(

@@ -4,6 +4,8 @@
 
 use std::f64::consts::{PI, SQRT_2};
 
+use super::widest::widest;
+
 pub const LEVELS: usize = 8;
 
 /// Complementary error function, fractional error below 1.2e-7 (Chebyshev fit, Numerical
@@ -91,9 +93,72 @@ fn split_cell(a: f64, b: f64) -> f64 {
     (left + right) / 2.0
 }
 
+/// Half the range of the grid of [`Grid`], in standard deviations.
+const GRID_HALF: f32 = 8.0;
+/// Steps of the grid per standard deviation.
+const GRID_STEPS: f32 = 256.0;
+const GRID: usize = 4096;
+
+/// The thresholds of the deepest level behind a uniform grid: a value finds its cell without a
+/// branch, so the compiler vectorizes the loop over the values.
+struct Grid {
+    /// The first cell a value of a grid step can be in.
+    start: [i32; GRID],
+    /// The thresholds, and a NaN, which no value reaches, that ends them.
+    thresholds: [f32; 1 << LEVELS],
+    /// The most thresholds between the start of a step and a value in it.
+    within: usize,
+}
+
+impl Grid {
+    fn new(sorted: &[f32]) -> Box<Self> {
+        let below = |v: f32| sorted.partition_point(|&t| t <= v) as i32;
+        let end = |step: usize| step as f32 / GRID_STEPS - GRID_HALF;
+        // The start is that of the step before, so the rounding of the step number cannot start
+        // too high; below the grid it is the first cell
+        let start: [i32; GRID] =
+            std::array::from_fn(|step| step.checked_sub(1).map_or(0, |before| below(end(before))));
+        let within = (0..GRID)
+            .map(|step| {
+                let highest = if step + 1 == GRID {
+                    f32::MAX
+                } else {
+                    end(step + 2)
+                };
+                below(highest) - start[step]
+            })
+            .max()
+            .unwrap_or(0) as usize;
+        let thresholds = std::array::from_fn(|i| sorted.get(i).copied().unwrap_or(f32::NAN));
+        Box::new(Self {
+            start,
+            thresholds,
+            within,
+        })
+    }
+}
+
+widest! {
+    fn codes(grid: &Grid, values: &[f32], out: &mut [u8]) = codes_body
+}
+
+#[inline(always)]
+fn codes_body(grid: &Grid, values: &[f32], out: &mut [u8]) {
+    for (&v, o) in values.iter().zip(out) {
+        let step = ((v + GRID_HALF) * GRID_STEPS).clamp(0.0, (GRID - 1) as f32);
+        // A NaN is step 0 and below every threshold
+        let mut code = grid.start[step as i32 as usize & (GRID - 1)];
+        for _ in 0..grid.within {
+            code += i32::from(grid.thresholds[code as usize & 255] <= v);
+        }
+        *o = code as u8;
+    }
+}
+
 pub struct Tree {
     /// 255 sorted thresholds of the deepest level.
     pub thresholds: Vec<f32>,
+    grid: Box<Grid>,
     /// `cents[L - 1]` has `2^L` reconstruction values.
     pub cents: Vec<Vec<f32>>,
     /// `mse[L - 1]` is the distortion at level `L` for unit variance.
@@ -136,11 +201,19 @@ impl Tree {
             cents.push(level_cents);
             mse.push(level_mse);
         }
+        let thresholds: Vec<f32> = thresholds.iter().map(|&t| t as f32).collect();
         Self {
-            thresholds: thresholds.iter().map(|&t| t as f32).collect(),
+            grid: Grid::new(&thresholds),
+            thresholds,
             cents,
             mse,
         }
+    }
+
+    /// [`Self::code`] of every value.
+    pub fn codes(&self, values: &[f32], out: &mut [u8]) {
+        assert_eq!(values.len(), out.len());
+        codes(&self.grid, values, out);
     }
 
     /// Cell index at the deepest level.
@@ -297,6 +370,29 @@ mod tests {
         assert!(t.code(-1e-6) < 128 && t.code(0.0) >= 128);
         // mse decreases with the level
         assert!(t.mse.windows(2).all(|w| w[1] < w[0]));
+    }
+
+    #[test]
+    fn codes_of_many_values_are_the_codes_of_each() {
+        let tree = Tree::build();
+        let mut values: Vec<f32> = (-120_000..=120_000).map(|i| i as f32 * 1e-4).collect();
+        // The thresholds and their neighbors
+        for &t in &tree.thresholds {
+            values.extend([t, t.next_down(), t.next_up()]);
+        }
+        values.extend([
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+            -1e30,
+            1e30,
+            -0.0,
+        ]);
+        let mut got = vec![0u8; values.len()];
+        tree.codes(&values, &mut got);
+        for (&value, got) in values.iter().zip(got) {
+            assert_eq!(got, tree.code(value), "{value}");
+        }
     }
 
     #[test]

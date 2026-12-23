@@ -13,6 +13,7 @@ const ENABLED_ENV: &str = "QDRANT_LADDER_INDEX";
 const PROBE_LEAVES_ENV: &str = "QDRANT_LADDER_PROBE_LEAVES";
 const STAGE2_FACTOR_ENV: &str = "QDRANT_LADDER_STAGE2_FACTOR";
 const RESCORE_FACTOR_ENV: &str = "QDRANT_LADDER_RESCORE_FACTOR";
+const CELL_POOL_ENV: &str = "QDRANT_LADDER_CELL_POOL";
 /// Bits of a direction in the final codes of an index built from now on.
 const FINAL_BITS_ENV: &str = "QDRANT_LADDER_FINAL_BITS";
 
@@ -25,6 +26,10 @@ pub struct LadderSearchKnobs {
     pub stage2_factor: usize,
     /// Points scored from their final codes, per requested result.
     pub rescore_factor: usize,
+    /// Leaves whose cells an unfiltered search scores, per leaf of `probe_leaves`. It then reads
+    /// the best cells of them, for the price of `probe_leaves` whole leaves. With `0` it reads
+    /// whole leaves, as an index without cells does.
+    pub cell_pool: usize,
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -52,6 +57,7 @@ static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
         probe_leaves: env_usize(PROBE_LEAVES_ENV, 32),
         stage2_factor: env_usize(STAGE2_FACTOR_ENV, 16),
         rescore_factor: env_usize(RESCORE_FACTOR_ENV, 4),
+        cell_pool: env_usize(CELL_POOL_ENV, 8),
     })
 });
 
@@ -120,28 +126,15 @@ pub enum FinalNesting {
 
 static FINAL_BITS: LazyLock<usize> = LazyLock::new(|| env_usize(FINAL_BITS_ENV, 12));
 
-/// Points per leaf the clustering of a build learns the leaf centers from; `0` learns from all
-/// points. With a sample, the passes that move the centers read only the sample, and one pass
-/// then assigns every point.
-const KMEANS_TRAIN_POINTS_ENV: &str = "QDRANT_LADDER_KMEANS_TRAIN_POINTS";
+/// Records of a cell of an index built from now on, on average; `0` builds no cells.
+const CELL_RECORDS_ENV: &str = "QDRANT_LADDER_CELL_RECORDS";
 
-static KMEANS_TRAIN_POINTS: LazyLock<usize> =
-    LazyLock::new(|| env_usize(KMEANS_TRAIN_POINTS_ENV, 0));
+static CELL_RECORDS: LazyLock<usize> =
+    LazyLock::new(|| env_usize(CELL_RECORDS_ENV, super::cells::CELL_RECORDS));
 
-/// The points a build learns the leaf centers from.
-pub fn kmeans_training() -> TrainingSet {
-    match *KMEANS_TRAIN_POINTS {
-        0 => TrainingSet::AllPoints,
-        per_leaf => TrainingSet::PointsPerCluster(per_leaf),
-    }
-}
-
-/// The points the flat k-means learns its centers from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrainingSet {
-    AllPoints,
-    /// A random sample of this many points for every cluster.
-    PointsPerCluster(usize),
+/// Records of a cell in the leaves a build writes; `None` for leaves without cells.
+pub fn cell_records() -> Option<usize> {
+    Some(*CELL_RECORDS).filter(|&records| records > 0)
 }
 
 /// Bits of a direction in the final codes a build writes.

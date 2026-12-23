@@ -6,6 +6,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
+use super::cells::{Budget, CellQuery};
 use super::config::RECORD_ID_BYTES;
 use super::data::LadderData;
 use super::env::{FinalNesting, LadderSearchKnobs, filter_knobs};
@@ -127,6 +128,9 @@ struct ListedPoints {
 enum LeafChoice {
     /// The best this many by the router.
     Best(usize),
+    /// The best cells of more leaves, for the price of reading this many whole leaves. The leaves
+    /// as with [`Self::Best`] if the index has no cells.
+    Cells(usize),
     /// These.
     These(Vec<u32>),
 }
@@ -141,7 +145,7 @@ struct Found {
 impl<S: UniversalRead> LadderData<S> {
     /// Points to score from their final codes for the `top` nearest to `query`, in no order.
     ///
-    /// One read round: the records of the `probe` best leaves. Estimates are dot products, so
+    /// One read round: the records of the leaves or of their best cells. Estimates are dot products, so
     /// the scale of `query` does not change the order. With a `filter`, only points that pass
     /// it get past the first stage.
     fn candidates(
@@ -167,22 +171,30 @@ impl<S: UniversalRead> LadderData<S> {
         let dots = self
             .coder
             .dots(query, self.coder.coded().max(self.router.dirs()));
-        let mut leaves = match leaves {
-            LeafChoice::Best(probe) => self.router.route(
+        let best = |probe: usize| {
+            self.router.route(
                 &dots,
                 dot(query, self.coder.mean()),
                 probe.clamp(1, leaf_count),
-            ),
-            LeafChoice::These(leaves) => leaves,
+            )
         };
-        leaves.sort_unstable();
+        let read = match leaves {
+            LeafChoice::Best(probe) => self.records_of_leaves(best(probe)),
+            LeafChoice::These(leaves) => self.records_of_leaves(leaves),
+            LeafChoice::Cells(probe) => {
+                let cells = self.best_cells(query, &dots, top, probe, knobs);
+                if cells.is_empty() {
+                    self.records_of_leaves(best(probe))
+                } else {
+                    cells
+                }
+            }
+        };
 
-        // Their records, neighbouring leaves in one range
+        // Neighboring records in one range
         let record_bytes = self.config.record_bytes();
-        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(leaves.len());
-        for &leaf in &leaves {
-            let start = self.leaf_offsets[leaf as usize];
-            let end = self.leaf_offsets[leaf as usize + 1];
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(read.len());
+        for (start, end) in read {
             if start == end {
                 continue;
             }
@@ -286,6 +298,53 @@ impl<S: UniversalRead> LadderData<S> {
             skip: RECORD_ID_BYTES,
             picked,
         })
+    }
+
+    /// The records `(first, end)` of every one of `leaves`, ascending.
+    fn records_of_leaves(&self, mut leaves: Vec<u32>) -> Vec<(u32, u32)> {
+        leaves.sort_unstable();
+        leaves
+            .into_iter()
+            .map(|leaf| {
+                let leaf = leaf as usize;
+                (self.leaf_offsets[leaf], self.leaf_offsets[leaf + 1])
+            })
+            .collect()
+    }
+
+    /// The records `(first, end)` of the cells worth reading for the `top` nearest to `query`, at
+    /// the price of `probe` whole leaves, ascending. Empty when there are no cells, when the knobs
+    /// or the number of leaves ask for whole leaves, or when no cell is worth it.
+    fn best_cells(
+        &self,
+        query: &[f32],
+        dots: &[f32],
+        top: usize,
+        probe: usize,
+        knobs: &LadderSearchKnobs,
+    ) -> Vec<(u32, u32)> {
+        let Some(cells) = &self.cells else {
+            return Vec::new();
+        };
+        if knobs.cell_pool == 0 || probe >= self.config.leaf_count {
+            return Vec::new();
+        }
+        let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
+        let copies_and_own =
+            self.config.record_count as f64 / self.config.indexed_vector_count.max(1) as f64;
+        cells.choose(
+            &CellQuery {
+                dots,
+                length: dot(query, query).sqrt(),
+                leaf_scores: &leaf_scores,
+                tree: self.coder.tree(),
+            },
+            Budget {
+                leaves: probe,
+                pool: probe.saturating_mul(knobs.cell_pool),
+                wanted: (top as f64 * copies_and_own) as usize,
+            },
+        )
     }
 
     /// The leaves that hold points of a filter, the best for `query` first: as many as hold
@@ -696,7 +755,7 @@ where
                     data.candidates(
                         dense,
                         top,
-                        LeafChoice::Best(base_probe),
+                        LeafChoice::Cells(base_probe),
                         knobs,
                         is_deleted,
                         LeafFilter::Everything,
