@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 
 use super::config::RECORD_ID_BYTES;
 use super::data::LadderData;
-use super::env::{FinalNesting, LadderSearchKnobs};
+use super::env::{FinalNesting, LadderSearchKnobs, filter_knobs};
 use super::final_code::read_tail;
 use super::pca::dot;
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -18,6 +18,7 @@ use crate::data_types::vectors::{QueryVector, VectorInternal};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::plain_vector_index::read_view::PlainVectorIndexReadView;
+use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::types::{Distance, Filter, PointIdType, SearchParams, SeqNumberType};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::vector_storage::{RawScorerBuilder, VectorStorageRead};
@@ -43,6 +44,17 @@ struct Candidates {
     picked: Vec<(PointOffsetType, u32)>,
 }
 
+/// How a search honours its filter.
+enum FilterPlan<'a> {
+    /// No filter.
+    Unfiltered,
+    /// The filter leaves few points: their final records are read, whatever their leaves.
+    Points(Vec<PointOffsetType>),
+    /// The points of the filter are known before the leaves are read. More leaves are probed,
+    /// as many times as the filter thins the points out, within the byte budget.
+    Leaves { filter: &'a Filter, probe: usize },
+}
+
 /// A point scored from its final record.
 struct Found {
     scored: ScoredPointOffset,
@@ -53,16 +65,18 @@ struct Found {
 impl<S: UniversalRead> LadderData<S> {
     /// Points to score from their final codes for the `top` nearest to `query`, in no order.
     ///
-    /// One read round: the records of the probed leaves. Estimates are dot products, so the
-    /// scale of `query` does not change the order.
+    /// One read round: the records of the `probe` best leaves. Estimates are dot products, so
+    /// the scale of `query` does not change the order. With a `filter`, only points that pass
+    /// it get past the first stage.
     fn candidates(
         &self,
         query: &[f32],
         top: usize,
+        probe: usize,
         knobs: &LadderSearchKnobs,
         is_deleted: impl Fn(PointOffsetType) -> bool,
+        filter: Option<OptimizedFilter<'_>>,
     ) -> OperationResult<Candidates> {
-        let dim = self.config.dim;
         let leaf_count = self.config.leaf_count;
         if leaf_count == 0 || self.config.record_count == 0 {
             return Ok(Candidates {
@@ -71,24 +85,21 @@ impl<S: UniversalRead> LadderData<S> {
             });
         }
 
-        // Leaves by the dot product with their centroid
-        let mut leaves: Vec<(f32, u32)> = self
-            .centroids
-            .chunks_exact(dim)
-            .enumerate()
-            .map(|(leaf, centroid)| (dot(query, centroid), leaf as u32))
-            .collect();
-        let probe = knobs.probe_leaves.clamp(1, leaf_count);
-        if probe < leaves.len() {
-            leaves.select_nth_unstable_by(probe - 1, |a, b| b.0.total_cmp(&a.0));
-            leaves.truncate(probe);
-        }
-        leaves.sort_unstable_by_key(|&(_, leaf)| leaf);
+        // Leaves by the dot product with their coded centroid
+        let dots = self
+            .coder
+            .dots(query, self.coder.coded().max(self.router.dirs()));
+        let mut leaves = self.router.route(
+            &dots,
+            dot(query, self.coder.mean()),
+            probe.clamp(1, leaf_count),
+        );
+        leaves.sort_unstable();
 
         // Their records, neighbouring leaves in one range
         let record_bytes = self.config.record_bytes();
         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(leaves.len());
-        for &(_, leaf) in &leaves {
+        for &leaf in &leaves {
             let start = self.leaf_offsets[leaf as usize];
             let end = self.leaf_offsets[leaf as usize + 1];
             if start == end {
@@ -118,7 +129,6 @@ impl<S: UniversalRead> LadderData<S> {
 
         // First stage: every record read
         let [stage0_bytes, stage1_bytes] = self.config.stage_bytes;
-        let dots = self.coder.dots(query, self.coder.coded());
         let mut codes = self.coder.query(query, &dots);
         let mut first: Vec<(f32, PointOffsetType, u32)> = Vec::with_capacity(total_records);
         for (index, record) in arena.chunks_exact(record_bytes).enumerate() {
@@ -134,16 +144,34 @@ impl<S: UniversalRead> LadderData<S> {
         // the same codes, so the best `n` points are among the best `MAX_RECORDS_PER_POINT * n`
         // records.
         let second_count = knobs.stage2_factor.saturating_mul(top).max(top);
-        let keep = second_count.saturating_mul(MAX_RECORDS_PER_POINT);
-        if keep < first.len() {
-            first.select_nth_unstable_by(keep - 1, |a, b| b.0.total_cmp(&a.0));
-            first.truncate(keep);
-        }
-        first.sort_unstable_by_key(|&(_, id, _)| id);
-        first.dedup_by_key(|&mut (_, id, _)| id);
-        if second_count < first.len() {
-            first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
-            first.truncate(second_count);
+        match filter {
+            None => {
+                let keep = second_count.saturating_mul(MAX_RECORDS_PER_POINT);
+                if keep < first.len() {
+                    first.select_nth_unstable_by(keep - 1, |a, b| b.0.total_cmp(&a.0));
+                    first.truncate(keep);
+                }
+                first.sort_unstable_by_key(|&(_, id, _)| id);
+                first.dedup_by_key(|&mut (_, id, _)| id);
+                if second_count < first.len() {
+                    first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
+                    first.truncate(second_count);
+                }
+            }
+            Some(filter) => {
+                // One record per point, the best first: the filter is asked in that order
+                // until enough points pass
+                first.sort_unstable_by_key(|&(_, id, _)| id);
+                first.dedup_by_key(|&mut (_, id, _)| id);
+                first.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let passing: Vec<PointOffsetType> = filter
+                    .into_matches(first.iter().map(|&(_, id, _)| id), Some(second_count))?
+                    .take(second_count)
+                    .collect();
+                // The points that pass come back in the order they were asked in
+                let mut passing = passing.into_iter().peekable();
+                first.retain(|&(_, id, _)| passing.next_if_eq(&id).is_some());
+            }
         }
         let mut second: Vec<(f32, PointOffsetType, u32)> = first
             .iter()
@@ -168,10 +196,17 @@ impl<S: UniversalRead> LadderData<S> {
         Ok(Candidates { arena, picked })
     }
 
-    /// Scores `candidates` from their final records and the stage records already read, which
-    /// hold the top bits of the final codes. One read round, a range per candidate.
-    fn score_final(&self, query: &[f32], candidates: Candidates) -> OperationResult<Vec<Found>> {
-        let Candidates { arena, mut picked } = candidates;
+    /// Scores the points `picked` from their final records. One read round: a range per run of
+    /// consecutive point offsets.
+    ///
+    /// With nested final codes, a point comes with the place of its stage record in `arena`,
+    /// the records of the probed leaves: they hold the top bits of its final codes.
+    fn score_final(
+        &self,
+        query: &[f32],
+        arena: &[u8],
+        mut picked: Vec<(PointOffsetType, u32)>,
+    ) -> OperationResult<Vec<Found>> {
         let stage_record_bytes = self.config.record_bytes();
         let [stage0_bytes, stage1_bytes] = self.config.stage_bytes;
         let record_bytes = self.config.final_record_bytes();
@@ -179,41 +214,64 @@ impl<S: UniversalRead> LadderData<S> {
         let final_query = self.final_coder.query(query);
         picked.retain(|&(id, _)| (id as usize) < self.config.final_slots);
         picked.sort_unstable();
+        picked.dedup_by_key(|&mut (id, _)| id);
+        // (first place in `picked`, points) of every run of consecutive offsets
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (place, &(id, _)) in picked.iter().enumerate() {
+            match runs.last_mut() {
+                Some((start, count)) if picked[*start].0 as usize + *count == id as usize => {
+                    *count += 1;
+                }
+                Some(_) | None => runs.push((place, 1)),
+            }
+        }
         let mut prefixes = match self.config.final_nesting {
             FinalNesting::InStageRecords => vec![0u8; self.coder.coded()],
             FinalNesting::SelfContained => Vec::new(),
         };
         let mut found = Vec::with_capacity(picked.len());
         self.finals
-            .read_batch::<Random, u8, (PointOffsetType, u32), OperationError>(
-                picked.iter().map(|&(id, index)| {
-                    let range =
-                        ReadRange::new(u64::from(id) * record_bytes as u64, record_bytes as u64);
-                    ((id, index), range)
+            .read_batch::<Random, u8, (usize, usize), OperationError>(
+                runs.iter().map(|&(start, count)| {
+                    let range = ReadRange::new(
+                        u64::from(picked[start].0) * record_bytes as u64,
+                        (count * record_bytes) as u64,
+                    );
+                    ((start, count), range)
                 }),
                 Random,
-                |(idx, index), record| {
-                    let stages = &arena[index as usize * stage_record_bytes + RECORD_ID_BYTES..]
-                        [..stage0_bytes + stage1_bytes];
-                    let (stage0, stage1) = stages.split_at(stage0_bytes);
-                    match self.config.final_nesting {
-                        FinalNesting::InStageRecords => {
-                            self.coder.prefixes(&[stage0, stage1], &mut prefixes);
+                |(start, count), records| {
+                    let points = &picked[start..start + count];
+                    for (record, &(idx, index)) in records.chunks_exact(record_bytes).zip(points) {
+                        match self.config.final_nesting {
+                            FinalNesting::InStageRecords => {
+                                let stages = arena
+                                    .get(index as usize * stage_record_bytes + RECORD_ID_BYTES..)
+                                    .and_then(|rest| rest.get(..stage0_bytes + stage1_bytes))
+                                    .ok_or_else(|| {
+                                        OperationError::service_error(
+                                            "nested final codes need the leaf record of the point",
+                                        )
+                                    })?;
+                                let (stage0, stage1) = stages.split_at(stage0_bytes);
+                                self.coder.prefixes(&[stage0, stage1], &mut prefixes);
+                            }
+                            FinalNesting::SelfContained => {}
                         }
-                        FinalNesting::SelfContained => {}
+                        let (codes, tail) = record.split_at(code_bytes);
+                        // A leaf record or a payload index points at an offset without a
+                        // point only if the files disagree
+                        let point = read_tail(tail).ok_or_else(|| {
+                            OperationError::service_error(format!(
+                                "ladder index has no final record for point offset {idx}"
+                            ))
+                        })?;
+                        let score = self.final_coder.estimate(&final_query, &prefixes, codes);
+                        found.push(Found {
+                            scored: ScoredPointOffset { idx, score },
+                            point,
+                        });
                     }
-                    let (codes, tail) = record.split_at(code_bytes);
-                    // A leaf record points at an offset without a point only if the files disagree
-                    let point = read_tail(tail).ok_or_else(|| {
-                        OperationError::service_error(format!(
-                            "ladder index has no final record for point offset {idx}"
-                        ))
-                    })?;
-                    let score = self.final_coder.estimate(&final_query, &prefixes, codes);
-                    found.push(Found {
-                        scored: ScoredPointOffset { idx, score },
-                        point,
-                    });
                     Ok(())
                 },
             )?;
@@ -221,11 +279,15 @@ impl<S: UniversalRead> LadderData<S> {
     }
 }
 
-/// Search of a segment with a ladder index: nearest dense queries without a filter go through
-/// the ladder, everything else through the plain scan of `view`.
+/// Search of a segment with a ladder index: nearest dense queries go through the ladder, exact
+/// and other queries through the plain scan of `view`.
 ///
-/// The ladder reads its own files only. Its scores are estimates from the final codes, as a
-/// quantized search without rescoring gives.
+/// The ladder reads its own files and, for a filter, the payload index. Its scores are
+/// estimates from the final codes, as a quantized search without rescoring gives.
+///
+/// A filter is planned from its expected cardinality, see [`FilterPlan`]. The points it leaves
+/// are known before any point is scored: the postings of the payload index are read once, and
+/// no point is checked against the index on its own.
 ///
 /// The plain scan honours `indexed_only` as on a segment without an index: it returns nothing
 /// for a segment over the threshold.
@@ -250,7 +312,7 @@ where
     P: PayloadIndexRead,
 {
     let exact = params.is_some_and(|params| params.exact);
-    if filter.is_some() || exact || top == 0 {
+    if exact || top == 0 {
         return view.search(vectors, filter, top, params, query_context);
     }
 
@@ -264,6 +326,38 @@ where
     };
     let distance = view.vector_storage.distance();
     let dim = data.config.dim;
+
+    let plan = match filter {
+        None => FilterPlan::Unfiltered,
+        Some(filter) => {
+            let filter_knobs = filter_knobs();
+            let cardinality = view.payload_index.estimate_cardinality(filter)?;
+            let narrow_points = filter_knobs.narrow_bytes / data.config.final_record_bytes();
+            let narrow = match data.config.final_nesting {
+                FinalNesting::SelfContained => cardinality.exp <= narrow_points,
+                // A final record cannot be scored without the leaf record of its point
+                FinalNesting::InStageRecords => false,
+            };
+            if narrow {
+                let is_stopped = query_context.is_stopped();
+                let mut points = view.payload_index.query_points(filter, &is_stopped)?;
+                points.retain(|&id| !is_deleted(id));
+                FilterPlan::Points(points)
+            } else {
+                // As many more leaves as the filter thins the points out
+                let indexed = data.config.indexed_vector_count.max(1);
+                let thinning = indexed.div_ceil(cardinality.exp.max(1));
+                let leaf_bytes = (data.config.record_count * data.config.record_bytes())
+                    .div_ceil(data.config.leaf_count.max(1))
+                    .max(1);
+                let budget = (filter_knobs.leaf_bytes / leaf_bytes).max(knobs.probe_leaves);
+                FilterPlan::Leaves {
+                    filter,
+                    probe: knobs.probe_leaves.saturating_mul(thinning).min(budget),
+                }
+            }
+        }
+    };
 
     vectors
         .iter()
@@ -308,8 +402,26 @@ where
                 }
             };
 
-            let candidates = data.candidates(dense, top, knobs, is_deleted)?;
-            let mut found = data.score_final(dense, candidates)?;
+            let mut found = match &plan {
+                FilterPlan::Unfiltered => {
+                    let Candidates { arena, picked } =
+                        data.candidates(dense, top, knobs.probe_leaves, knobs, is_deleted, None)?;
+                    data.score_final(dense, &arena, picked)?
+                }
+                FilterPlan::Points(points) => {
+                    // No leaf records: the final codes of this plan are self-contained
+                    let picked = points.iter().map(|&id| (id, u32::MAX)).collect();
+                    data.score_final(dense, &[], picked)?
+                }
+                FilterPlan::Leaves { filter, probe } => {
+                    let passes = view
+                        .payload_index
+                        .filter_context_for_serial_checks(filter)?;
+                    let Candidates { arena, picked } =
+                        data.candidates(dense, top, *probe, knobs, is_deleted, Some(passes))?;
+                    data.score_final(dense, &arena, picked)?
+                }
+            };
             found.sort_unstable_by_key(|found| std::cmp::Reverse(found.scored));
             found.truncate(top);
 

@@ -4,7 +4,7 @@
 //! [`env`]). Points are grouped in leaves by a flat k-means; a leaf holds one record per point:
 //! its offset and the first two stages of nested codes along principal directions. A file of
 //! final codes holds, by point offset, every direction of a point at more bits, then its
-//! external id and version. A search ranks the leaves by their centroids in RAM, reads the
+//! external id and version. A search ranks the leaves by a table of coded centroids in RAM, reads the
 //! records of the best leaves in one round, estimates the scores from the codes and scores the
 //! best candidates from their final codes in a second round. It reads neither the vector
 //! storage nor, on a read-only segment, the id tracker.
@@ -22,6 +22,7 @@ pub mod kmeans;
 pub mod pca;
 pub mod read_only;
 pub mod rng;
+pub mod router;
 mod search;
 #[cfg(test)]
 mod tests;

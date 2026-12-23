@@ -11,14 +11,18 @@ use crate::common::operation_error::OperationResult;
 pub const LADDER_CONFIG_FILE: &str = "ladder_config.json";
 /// Variances, mean and the coded directions of the stage codes.
 pub const LADDER_CODER_FILE: &str = "ladder_coder.bin";
-/// Leaf table: record offsets and centroids. Read whole at open.
+/// First record of every leaf. Read whole at open.
 pub const LADDER_LEAVES_FILE: &str = "ladder_leaves.bin";
+/// Table of coded leaf centroids a search ranks the leaves by. Read whole at open.
+pub const LADDER_ROUTER_FILE: &str = "ladder_router.bin";
+/// Leaf centroids as the build computed them. Kept for diagnostics, not read by a search.
+pub const LADDER_CENTROIDS_FILE: &str = "ladder_centroids.bin";
 /// Stage records by leaf. Read by leaf at search.
 pub const LADDER_RECORDS_FILE: &str = "ladder_records.bin";
 /// Final codes, external id and version by point offset. Read by point at search.
 pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
 
-pub const LADDER_FORMAT_VERSION: u32 = 4;
+pub const LADDER_FORMAT_VERSION: u32 = 5;
 
 /// Stages of the coder a record holds.
 pub const RECORD_STAGES: usize = 2;
@@ -80,6 +84,8 @@ pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
         path.join(LADDER_CONFIG_FILE),
         path.join(LADDER_CODER_FILE),
         path.join(LADDER_LEAVES_FILE),
+        path.join(LADDER_ROUTER_FILE),
+        path.join(LADDER_CENTROIDS_FILE),
         path.join(LADDER_RECORDS_FILE),
         path.join(LADDER_FINAL_FILE),
     ]

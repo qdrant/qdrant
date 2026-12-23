@@ -9,10 +9,11 @@ use common::universal_io::{
 use super::codes::Coder;
 use super::config::{
     LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
-    LADDER_RECORDS_FILE, LadderConfig,
+    LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig,
 };
 use super::env::FinalNesting;
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
+use super::router::Router;
 use crate::common::operation_error::{OperationError, OperationResult};
 
 /// An opened ladder index: the coders and the leaf table in RAM, the records in `S`.
@@ -22,8 +23,8 @@ pub struct LadderData<S: UniversalRead> {
     pub(super) final_coder: FinalCoder,
     /// First record of every leaf, and the record count after the last one.
     pub(super) leaf_offsets: Vec<u32>,
-    /// `leaf_count x dim`.
-    pub(super) centroids: Vec<f32>,
+    /// Coded leaf centroids: what a search ranks the leaves by.
+    pub(super) router: Router,
     /// Stage records by leaf.
     pub(super) records: S,
     /// Final records by point offset.
@@ -37,7 +38,7 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             coder: _,
             final_coder: _,
             leaf_offsets: _,
-            centroids: _,
+            router: _,
             records: _,
             finals: _,
         } = self;
@@ -78,6 +79,7 @@ impl<S: UniversalRead> LadderData<S> {
         fs.schedule_open(&LadderConfig::get_config_path(path), None, None);
         fs.schedule_open(&path.join(LADDER_CODER_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
+        fs.schedule_open(&path.join(LADDER_ROUTER_FILE), None, None);
         for file in [LADDER_RECORDS_FILE, LADDER_FINAL_FILE] {
             fs.schedule_open(&path.join(file), Some(records_open_options()), None);
         }
@@ -151,12 +153,18 @@ impl<S: UniversalRead> LadderData<S> {
             return Err(corrupted(LADDER_CODER_FILE));
         }
 
-        // Leaf table: `leaf_count + 1` record offsets (u32), `leaf_count` centroids (f32)
+        let router = read_whole_via(fs, path.join(LADDER_ROUTER_FILE), |bytes| {
+            Ok(bytes.into_owned())
+        })?;
+        let router = Router::from_hot_bytes(&router, dim, leaf_count, coder.tree())
+            .map_err(OperationError::service_error)?;
+
+        // Leaf table: `leaf_count + 1` record offsets (u32)
         let leaves = read_whole_via(fs, path.join(LADDER_LEAVES_FILE), |bytes| {
             Ok(bytes.into_owned())
         })?;
         let offsets_bytes = (leaf_count + 1) * size_of::<u32>();
-        if leaves.len() != offsets_bytes + leaf_count * dim * size_of::<f32>() {
+        if leaves.len() != offsets_bytes {
             return Err(corrupted(LADDER_LEAVES_FILE));
         }
         let leaf_offsets: Vec<u32> = leaves[..offsets_bytes]
@@ -165,7 +173,6 @@ impl<S: UniversalRead> LadderData<S> {
             .iter()
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
-        let centroids = f32s(&leaves[offsets_bytes..]);
         drop(leaves);
         if !leaf_offsets.is_sorted() || leaf_offsets.last().copied() != Some(record_count as u32) {
             return Err(corrupted(LADDER_LEAVES_FILE));
@@ -186,7 +193,7 @@ impl<S: UniversalRead> LadderData<S> {
             coder,
             final_coder,
             leaf_offsets,
-            centroids,
+            router,
             records,
             finals,
         })
@@ -202,6 +209,6 @@ impl<S: UniversalRead> LadderData<S> {
         // coded ones for the stages
         (self.config.dim + self.coder.coded()) * self.config.dim * size_of::<f32>()
             + self.leaf_offsets.len() * size_of::<u32>()
-            + self.centroids.len() * size_of::<f32>()
+            + self.router.ram_bytes()
     }
 }

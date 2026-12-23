@@ -53,6 +53,37 @@ static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
     })
 });
 
+/// What a filtered search may read, in bytes. Byte budgets and not shares of the index, so
+/// they mean the same for any index size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LadderFilterKnobs {
+    /// A filter expected to leave at most this many bytes of final records is answered by
+    /// reading the final records of all its points.
+    pub narrow_bytes: usize,
+    /// Leaf records a filtered search reads at most. The leaves grow in number as the filter
+    /// leaves fewer points, up to this.
+    pub leaf_bytes: usize,
+}
+
+const NARROW_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_NARROW_BYTES";
+const FILTER_LEAF_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_LEAF_BYTES";
+
+static FILTER_KNOBS: LazyLock<RwLock<LadderFilterKnobs>> = LazyLock::new(|| {
+    RwLock::new(LadderFilterKnobs {
+        narrow_bytes: env_usize(NARROW_BYTES_ENV, 4 << 20),
+        leaf_bytes: env_usize(FILTER_LEAF_BYTES_ENV, 32 << 20),
+    })
+});
+
+pub fn filter_knobs() -> LadderFilterKnobs {
+    *FILTER_KNOBS.read()
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn set_filter_knobs_for_test(knobs: LadderFilterKnobs) {
+    *FILTER_KNOBS.write() = knobs;
+}
+
 /// `1` nests the final codes of an index built from now on in the stage records of the leaves.
 /// The final records get shorter, but a point can then be scored only with its leaf record.
 const FINAL_NESTED_ENV: &str = "QDRANT_LADDER_FINAL_NESTED";

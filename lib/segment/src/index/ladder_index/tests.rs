@@ -7,31 +7,35 @@ use common::ambient;
 use common::flags::FeatureFlags;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng};
+use serde_json::json;
 use tempfile::Builder;
 use uuid::Uuid;
 
 use super::config::LadderConfig;
-use super::env::with_ladder_enabled;
+use super::env::{LadderFilterKnobs, filter_knobs, set_filter_knobs_for_test, with_ladder_enabled};
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal};
 use crate::entry::entry_point::{ReadSegmentEntry, SegmentEntry as _, StorageSegmentEntry as _};
 use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::index::VectorIndexEnum;
+use crate::json_path::JsonPath;
 use crate::segment::Segment;
 use crate::segment::read_only::ReadOnlySegment;
 use crate::segment_constructor::build_segment;
 use crate::segment_constructor::segment_builder::SegmentBuilder;
 use crate::types::{
-    Condition, Distance, Filter, HasIdCondition, HnswConfig, HnswGlobalConfig, Indexes,
-    PointIdType, SearchParams, SegmentConfig, SeqNumberType, VectorDataConfig, VectorStorageType,
-    WithPayload,
+    Condition, Distance, FieldCondition, Filter, HasIdCondition, HnswConfig, HnswGlobalConfig,
+    Indexes, PayloadFieldSchema, PointIdType, Range, SearchParams, SegmentConfig, SeqNumberType,
+    VectorDataConfig, VectorStorageType, WithPayload,
 };
 
 const DIM: usize = 128;
 const POINTS: usize = 3_000;
 const CENTERS: usize = 30;
 const TOP: usize = 10;
+/// Values of the `group` payload field, each on an equal share of the points.
+const GROUPS: usize = 5;
 
 /// Points around `CENTERS` random centers.
 fn clustered(rng: &mut StdRng, count: usize, centers: &[Vec<f32>]) -> Vec<Vec<f32>> {
@@ -75,8 +79,12 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
     .unwrap();
     for (row, vector) in vectors.iter().enumerate() {
         let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, vector.as_slice().into());
+        let op_num = row as u64 + 1;
+        source.upsert_point(op_num, point_id(row), vectors).unwrap();
+        let payload = json!({"group": format!("g{}", row % GROUPS), "rank": row});
+        let payload = serde_json::from_value(payload).unwrap();
         source
-            .upsert_point(row as u64 + 1, point_id(row), vectors)
+            .set_full_payload(op_num, point_id(row), &payload)
             .unwrap();
     }
 
@@ -91,6 +99,19 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
         FeatureFlags::default(),
     )
     .unwrap();
+    // Field indexes read from their files on demand, as on an object store
+    for (field, schema) in [
+        ("group", json!({"type": "keyword", "memory": "cold"})),
+        (
+            "rank",
+            json!({"type": "integer", "lookup": false, "range": true, "memory": "cold"}),
+        ),
+    ] {
+        builder.add_indexed_field(
+            JsonPath::new(field),
+            PayloadFieldSchema::FieldParams(serde_json::from_value(schema).unwrap()),
+        );
+    }
     builder.update(&[&source], &AtomicBool::new(false)).unwrap();
     let segment = builder.build_for_test(segments_path);
     segment.flush(true).unwrap();
@@ -181,12 +202,53 @@ fn ladder_replaces_hnsw_behind_the_switch() {
     let recall = hits as f64 / (queries.len() * TOP) as f64;
     assert!(recall >= 0.9, "recall {recall}");
 
-    // A filtered query is served by the plain scan
+    // A filter on a few points: their final records are read, whatever their leaves
     let allowed: AHashSet<PointIdType> = (0..50).map(point_id).collect();
-    let filter = Filter::new_must(Condition::HasId(HasIdCondition::from(allowed.clone())));
-    let found = search(&segment, &queries[0], Some(&filter), None);
+    let has_id = Filter::new_must(Condition::HasId(HasIdCondition::from(allowed.clone())));
+    let found = search(&segment, &queries[0], Some(&has_id), None);
     assert_eq!(found.len(), TOP);
     assert!(found.iter().all(|(id, _)| allowed.contains(id)));
+
+    // Filters on a fifth of the points and on a tenth, once narrow and once sent through
+    // the leaves by a budget no filter fits in
+    let group = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("group"),
+        "g3".to_owned().into(),
+    )));
+    let rank = Filter::new_must(Condition::Field(FieldCondition::new_range(
+        JsonPath::new("rank"),
+        Range {
+            lt: Some(((POINTS / 10) as f64).into()),
+            gt: None,
+            gte: None,
+            lte: None,
+        },
+    )));
+    let default_knobs = filter_knobs();
+    let mut filtered_by_plan = Vec::new();
+    for narrow_bytes in [default_knobs.narrow_bytes, 0] {
+        set_filter_knobs_for_test(LadderFilterKnobs {
+            narrow_bytes,
+            leaf_bytes: default_knobs.leaf_bytes,
+        });
+        let mut filtered = Vec::new();
+        for filter in [&group, &rank] {
+            let mut hits = 0;
+            for query in &queries {
+                let expected = search(&segment, query, Some(filter), Some(&exact));
+                let found = search(&segment, query, Some(filter), None);
+                assert_eq!(found.len(), TOP);
+                hits += found.iter().filter(|id| expected.contains(id)).count();
+                filtered.push(found);
+            }
+            let recall = hits as f64 / (queries.len() * TOP) as f64;
+            assert!(
+                recall >= 0.9,
+                "filtered recall {recall}, narrow {narrow_bytes}"
+            );
+        }
+        filtered_by_plan.push(filtered);
+    }
 
     // The same answers from a read-only segment read as from an object store: the records of
     // the leaves in one round, the final records of the candidates in another. Ids and
@@ -201,4 +263,29 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             assert_eq!(cost.rounds, 2, "{cost}");
         }
     }
+
+    // Filtered, through the leaves (the budget of the last pass is still set) and narrow
+    for (narrow_bytes, expected) in [0, default_knobs.narrow_bytes]
+        .into_iter()
+        .zip(filtered_by_plan.iter().rev())
+    {
+        set_filter_knobs_for_test(LadderFilterKnobs {
+            narrow_bytes,
+            leaf_bytes: default_knobs.leaf_bytes,
+        });
+        let cold = ColdFs::new(&path);
+        let read_only =
+            ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+        let mut expected = expected.iter();
+        for filter in [&group, &rank] {
+            for (index, query) in queries.iter().enumerate() {
+                let (found, cost) = cold.measure(|| search(&read_only, query, Some(filter), None));
+                assert_eq!(Some(&found), expected.next());
+                if index == 0 {
+                    println!("narrow budget {narrow_bytes}: first filtered query {cost}");
+                }
+            }
+        }
+    }
+    set_filter_knobs_for_test(default_knobs);
 }

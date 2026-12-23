@@ -11,11 +11,13 @@ use rayon::prelude::*;
 
 use super::codes::Coder;
 use super::config::{
-    FINAL_TAIL_BYTES, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
-    LADDER_LEAVES_FILE, LADDER_RECORDS_FILE, LadderConfig, RECORD_STAGES,
+    FINAL_TAIL_BYTES, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
+    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE,
+    LadderConfig, RECORD_STAGES,
 };
 use super::env::{FinalNesting, final_bits, final_nested};
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS, write_tail};
+use super::router::Router;
 use super::{kmeans, pca};
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::named_vectors::CowVector;
@@ -183,11 +185,22 @@ where
             offset += list.len() as u32;
             writer.write_all(&offset.to_le_bytes())?;
         }
-        for value in &centroids {
-            writer.write_all(&value.to_le_bytes())?;
-        }
         Ok(())
     })?;
+    let router = Router::build(dim, &centroids, &pca.mean, &pca.dirs, coder.tree())
+        .map_err(OperationError::service_error)?;
+    atomic_save(&path.join(LADDER_ROUTER_FILE), |writer| {
+        writer.write_all(&router.to_hot_bytes())
+    })?;
+    atomic_save(
+        &path.join(LADDER_CENTROIDS_FILE),
+        |writer| -> io::Result<()> {
+            for value in &centroids {
+                writer.write_all(&value.to_le_bytes())?;
+            }
+            Ok(())
+        },
+    )?;
 
     atomic_save(
         &path.join(LADDER_RECORDS_FILE),
