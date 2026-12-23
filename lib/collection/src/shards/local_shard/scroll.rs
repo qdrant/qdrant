@@ -601,3 +601,94 @@ impl LocalShard {
         .map_err(|_| CollectionError::timeout(timeout, "retrieve"))?
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use common::ambient::AmbientFutureExt as _;
+    use common::budget::ResourceBudget;
+    use common::reason::reason;
+    use common::save_on_disk::SaveOnDisk;
+    use segment::data_types::order_by::OrderByInterface;
+    use shard::scroll::ScrollRequestInternal;
+    use tempfile::Builder;
+    use tokio::runtime::Handle;
+    use tokio::sync::RwLock;
+
+    use super::*;
+    use crate::operations::shared_storage_config::SharedStorageConfig;
+    use crate::shards::shard_trait::ShardOperation;
+    use crate::tests::fixtures::create_collection_config;
+
+    /// Scroll requests time out while an update operation is running, internal scrolls without a
+    /// timeout keep waiting
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_scroll_timeout_during_update_operation() {
+        const SEARCH_TIMEOUT: Duration = Duration::from_millis(100);
+        const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let schema_dir = Builder::new().prefix("test_schema").tempdir().unwrap();
+        let config = create_collection_config();
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+        let shard = LocalShard::build(
+            0,
+            "test".to_string(),
+            dir.path(),
+            Arc::new(RwLock::new(config.clone())),
+            Arc::new(SharedStorageConfig {
+                search_timeout: SEARCH_TIMEOUT,
+                ..Default::default()
+            }),
+            Arc::new(
+                SaveOnDisk::load_or_init_default(schema_dir.path().join("schema.json")).unwrap(),
+            ),
+            Handle::current(),
+            search_runtime.clone(),
+            ResourceBudget::default(),
+            config.optimizer_config.clone(),
+        )
+        .await
+        .unwrap();
+
+        let running_update = shard.update_operation_lock.write().await;
+
+        for order_by in [None, Some(OrderByInterface::Key("key".parse().unwrap()))] {
+            let request = Arc::new(ScrollRequestInternal {
+                order_by,
+                ..Default::default()
+            });
+            let scroll = shard
+                .scroll_by(request, &search_runtime, None)
+                .unmeasured(reason("test"));
+            let result = tokio::time::timeout(TEST_TIMEOUT, scroll)
+                .await
+                .expect("scroll ignores its timeout");
+            assert!(matches!(result, Err(CollectionError::Timeout { .. })));
+        }
+
+        let transfer_scroll = shard
+            .local_scroll_by_id(
+                None,
+                10,
+                &WithPayloadInterface::Bool(true),
+                &WithVector::Bool(true),
+                None,
+                &search_runtime,
+                None,
+                DeferredBehavior::WithDeferred,
+            )
+            .unmeasured(reason("test"));
+        let mut transfer_scroll = Box::pin(transfer_scroll);
+        tokio::time::timeout(SEARCH_TIMEOUT * 5, &mut transfer_scroll)
+            .await
+            .expect_err("scroll without a timeout must wait for the update operation");
+
+        drop(running_update);
+        tokio::time::timeout(TEST_TIMEOUT, transfer_scroll)
+            .await
+            .unwrap()
+            .unwrap();
+
+        shard.stop_gracefully().await;
+    }
+}
