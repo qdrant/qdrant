@@ -407,9 +407,8 @@ impl Collection {
         state: ReplicaState,
         timeout: Duration,
     ) -> CollectionResult<()> {
-        let shard_holder_read = self.shards_holder.read().await;
-
-        let shard = shard_holder_read.get_shard(shard_id);
+        // Don't hold the shards holder lock while waiting, consensus needs the write lock
+        let shard = self.shards_holder.read().await.get_shard(shard_id).cloned();
         let replica_set =
             shard.ok_or_else(|| CollectionError::not_found(format!("Shard {shard_id}")))?;
 
