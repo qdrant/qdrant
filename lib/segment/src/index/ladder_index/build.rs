@@ -301,8 +301,8 @@ where
         final_slots,
     };
     config.save(&LadderConfig::get_config_path(path))?;
-    log::debug!(
-        "ladder build of {count} vectors: {record_count} records in {leaf_count} leaves, {:.1} s",
+    log::info!(
+        "ladder index of {count} vectors built: {record_count} records in {leaf_count} leaves, {:.1} s",
         started.elapsed().as_secs_f64(),
     );
     Ok(config)

@@ -203,6 +203,21 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         hits += found.iter().filter(|id| expected.contains(id)).count();
         found_by_query.push(found);
     }
+
+    // `hnsw_ef` of a request is the number of leaves to probe: with all the leaves the answer is
+    // that of the default width, which is wider than this index
+    let all_leaves = SearchParams {
+        hnsw_ef: Some(POINTS),
+        ..Default::default()
+    };
+    let one_leaf = SearchParams {
+        hnsw_ef: Some(1),
+        ..Default::default()
+    };
+    for (query, expected) in queries.iter().zip(&found_by_query) {
+        assert_eq!(&search(&segment, query, None, Some(&all_leaves)), expected);
+        assert_eq!(search(&segment, query, None, Some(&one_leaf)).len(), TOP);
+    }
     let recall = hits as f64 / (queries.len() * TOP) as f64;
     assert!(recall >= 0.9, "recall {recall}");
 

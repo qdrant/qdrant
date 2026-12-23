@@ -564,7 +564,13 @@ where
 
     let indexed = data.config.indexed_vector_count.max(1);
     let leaf_points_mean = indexed.div_ceil(data.config.leaf_count.max(1)).max(1);
-    let base_probe = knobs.probe_leaves.max(
+    // `hnsw_ef` of a request stands in for the number of leaves to probe: the index answers
+    // where an HNSW would, and this is the knob of that request for the search width
+    let probe_leaves = params
+        .and_then(|params| params.hnsw_ef)
+        .unwrap_or(knobs.probe_leaves)
+        .max(1);
+    let base_probe = probe_leaves.max(
         top.saturating_mul(LEAF_POINTS_PER_RESULT)
             .div_ceil(leaf_points_mean),
     );
