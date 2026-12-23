@@ -8,12 +8,15 @@ use common::ambient::AmbientContext;
 use common::ambient::Handoff;
 use common::bitvec::BitSlice;
 use common::cow::SimpleCow;
-use common::types::ScoreType;
+use common::types::{PointOffsetType, ScoreType};
+use parking_lot::Mutex;
 use sparse::common::types::{DimId, DimWeight};
 
 use crate::data_types::tiny_map;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
-use crate::types::{Filter, PayloadKeyType, ScoredPoint, VectorName, VectorNameBuf};
+use crate::types::{
+    Filter, PayloadKeyType, PointIdType, ScoredPoint, SeqNumberType, VectorName, VectorNameBuf,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct QueryIdfStats {
@@ -353,6 +356,7 @@ impl<'a> SegmentQueryContext<'a> {
                 .copied(),
             deleted_points: self.deleted_points,
             max_sparse_dims: None,
+            resolved_points: None,
         }
     }
 
@@ -390,6 +394,10 @@ impl<'a> SegmentQueryContext<'a> {
     }
 }
 
+/// External id and version of points a vector index found, for an index that stores them
+/// with its own data: the search then need not read them from the id tracker.
+pub type ResolvedPoints = AHashMap<PointOffsetType, (PointIdType, SeqNumberType)>;
+
 /// Query context related to a specific vector
 #[derive(Debug)]
 pub struct VectorQueryContext<'a> {
@@ -408,9 +416,23 @@ pub struct VectorQueryContext<'a> {
     /// Sparse vectors only: keep just this many query dimensions, those with the largest
     /// absolute weight, when searching. `None` searches with the full query.
     max_sparse_dims: Option<usize>,
+
+    /// Where an index may leave the [`ResolvedPoints`] of what it returns.
+    resolved_points: Option<&'a Mutex<ResolvedPoints>>,
 }
 
-impl VectorQueryContext<'_> {
+impl<'a> VectorQueryContext<'a> {
+    /// Let the index report the external id and version of the points it returns.
+    #[must_use]
+    pub fn with_resolved_points(mut self, resolved_points: &'a Mutex<ResolvedPoints>) -> Self {
+        self.resolved_points = Some(resolved_points);
+        self
+    }
+
+    pub fn resolved_points(&self) -> Option<&'a Mutex<ResolvedPoints>> {
+        self.resolved_points
+    }
+
     /// Set the number of query dimensions to keep in sparse search.
     #[must_use]
     pub fn with_max_sparse_dims(mut self, max_sparse_dims: Option<usize>) -> Self {
@@ -470,6 +492,7 @@ impl Default for VectorQueryContext<'_> {
             indexed_vectors: None,
             deleted_points: None,
             max_sparse_dims: None,
+            resolved_points: None,
         }
     }
 }

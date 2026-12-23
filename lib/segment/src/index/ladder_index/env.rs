@@ -1,0 +1,115 @@
+//! Hidden switches of the ladder index prototype. Not part of any public configuration.
+
+#[cfg(any(test, feature = "testing"))]
+use std::cell::Cell;
+use std::sync::LazyLock;
+
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+
+/// Builds a ladder index where the segment config asks for HNSW, if set to `1` or `true`.
+const ENABLED_ENV: &str = "QDRANT_LADDER_INDEX";
+const PROBE_LEAVES_ENV: &str = "QDRANT_LADDER_PROBE_LEAVES";
+const STAGE2_FACTOR_ENV: &str = "QDRANT_LADDER_STAGE2_FACTOR";
+const RESCORE_FACTOR_ENV: &str = "QDRANT_LADDER_RESCORE_FACTOR";
+/// Bits of a direction in the final codes of an index built from now on.
+const FINAL_BITS_ENV: &str = "QDRANT_LADDER_FINAL_BITS";
+
+/// How wide a search goes. Fixed counts: the prototype has no stop rule yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LadderSearchKnobs {
+    /// Leaves whose records are read.
+    pub probe_leaves: usize,
+    /// Points estimated at the second stage, per requested result.
+    pub stage2_factor: usize,
+    /// Points scored from their final codes, per requested result.
+    pub rescore_factor: usize,
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    match std::env::var(name) {
+        Ok(value) => value.parse().unwrap_or_else(|err| {
+            log::warn!("ignoring {name}={value:?}: {err}");
+            default
+        }),
+        Err(_) => default,
+    }
+}
+
+static ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var(ENABLED_ENV).is_ok_and(|value| value == "1" || value == "true"));
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// Set while [`with_ladder_enabled`] runs on this thread.
+    static FORCED: Cell<bool> = const { Cell::new(false) };
+}
+
+static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
+    RwLock::new(LadderSearchKnobs {
+        probe_leaves: env_usize(PROBE_LEAVES_ENV, 32),
+        stage2_factor: env_usize(STAGE2_FACTOR_ENV, 16),
+        rescore_factor: env_usize(RESCORE_FACTOR_ENV, 4),
+    })
+});
+
+/// `1` nests the final codes of an index built from now on in the stage records of the leaves.
+/// The final records get shorter, but a point can then be scored only with its leaf record.
+const FINAL_NESTED_ENV: &str = "QDRANT_LADDER_FINAL_NESTED";
+
+static FINAL_NESTED: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var(FINAL_NESTED_ENV).is_ok_and(|value| value == "1" || value == "true")
+});
+
+/// Whether a build nests the final codes in the stage records.
+pub fn final_nested() -> FinalNesting {
+    if *FINAL_NESTED {
+        FinalNesting::InStageRecords
+    } else {
+        FinalNesting::SelfContained
+    }
+}
+
+/// Where the top bits of the final codes of a point are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalNesting {
+    /// In the final record: it can be scored on its own.
+    SelfContained,
+    /// In the stage records of the leaves: the final record holds only the bits below them.
+    InStageRecords,
+}
+
+static FINAL_BITS: LazyLock<usize> = LazyLock::new(|| env_usize(FINAL_BITS_ENV, 12));
+
+/// Bits of a direction in the final codes a build writes.
+pub fn final_bits() -> usize {
+    *FINAL_BITS
+}
+
+pub fn ladder_enabled() -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    if FORCED.get() {
+        return true;
+    }
+    *ENABLED
+}
+
+pub fn search_knobs() -> LadderSearchKnobs {
+    *KNOBS.read()
+}
+
+/// Index builds started by `f` on this thread make ladder indexes, whatever the environment
+/// says.
+#[cfg(any(test, feature = "testing"))]
+pub fn with_ladder_enabled<T>(f: impl FnOnce() -> T) -> T {
+    let before = FORCED.replace(true);
+    let result = f();
+    FORCED.set(before);
+    result
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn set_search_knobs_for_test(knobs: LadderSearchKnobs) {
+    *KNOBS.write() = knobs;
+}

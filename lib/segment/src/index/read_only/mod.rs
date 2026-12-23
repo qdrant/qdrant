@@ -25,6 +25,7 @@ use crate::id_tracker::read_only_tracker_enum::ReadOnlyIdTrackerEnum;
 use crate::index::UniversalReadExt;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::hnsw_index::hnsw::read_only::ReadOnlyHNSWIndex;
+use crate::index::ladder_index::read_only::ReadOnlyLadderIndex;
 use crate::index::plain_vector_index::read_only::ReadOnlyPlainVectorIndex;
 use crate::index::query_optimization::filter_checks::FilterChecks;
 use crate::index::sparse_index::indices_tracker::IndicesTracker;
@@ -50,6 +51,7 @@ use crate::vector_storage::read_only::VectorStorageReadEnum;
 pub enum VectorIndexReadEnum<S: UniversalReadExt + 'static> {
     Plain(Box<ReadOnlyPlainVectorIndex<S>>),
     Hnsw(Box<ReadOnlyHNSWIndex<S>>),
+    Ladder(Box<ReadOnlyLadderIndex<S>>),
     SparseMutableRam(Box<ReadOnlySparseVectorIndex<S, InvertedIndexRam>>),
     SparseCompressedImmutableRamF32(
         Box<ReadOnlySparseVectorIndex<S, InvertedIndexCompressedImmutableRam<f32>>>,
@@ -101,7 +103,13 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
         match &vector_config.index {
             Indexes::Plain {} => Ok(()),
             Indexes::Hnsw(hnsw_config) => {
-                ReadOnlyHNSWIndex::<S>::preopen(fs, path, hnsw_config, populate_override)
+                // A ladder index is built where the config asks for HNSW, see `open`
+                if ReadOnlyLadderIndex::<S>::exists(fs, path)? {
+                    ReadOnlyLadderIndex::<S>::preopen(fs, path);
+                    Ok(())
+                } else {
+                    ReadOnlyHNSWIndex::<S>::preopen(fs, path, hnsw_config, populate_override)
+                }
             }
         }
     }
@@ -201,6 +209,18 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
                 quantized_vectors,
                 payload_index,
             )?)),
+            // A ladder index is built where the config asks for HNSW, behind a hidden
+            // switch, so it is recognized by its own files
+            Indexes::Hnsw(_) if ReadOnlyLadderIndex::<S>::exists(fs, path)? => {
+                Self::Ladder(Box::new(ReadOnlyLadderIndex::open(
+                    fs,
+                    path,
+                    id_tracker,
+                    vector_storage,
+                    quantized_vectors,
+                    payload_index,
+                )?))
+            }
             Indexes::Hnsw(hnsw_config) => Self::Hnsw(Box::new(ReadOnlyHNSWIndex::open(
                 fs,
                 raw_fs,
@@ -339,6 +359,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
         match self {
             Self::Plain(_) => false,
             Self::Hnsw(index) => index.is_cold(),
+            Self::Ladder(_) => true,
             Self::SparseMutableRam(index) => index.inverted_index().is_cold(),
             Self::SparseCompressedImmutableRamF32(index) => index.inverted_index().is_cold(),
             Self::SparseCompressedImmutableRamF16(index) => index.inverted_index().is_cold(),
@@ -353,6 +374,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
         match self {
             Self::Plain(_) => {}
             Self::Hnsw(index) => index.populate()?,
+            Self::Ladder(_) => {}
             Self::SparseMutableRam(_) => {}
             Self::SparseCompressedImmutableRamF32(_) => {}
             Self::SparseCompressedImmutableRamF16(_) => {}
@@ -368,6 +390,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
         match self {
             Self::Plain(_) => {}
             Self::Hnsw(index) => index.clear_cache()?,
+            Self::Ladder(_) => {}
             Self::SparseMutableRam(_) => {}
             Self::SparseCompressedImmutableRamF32(_) => {}
             Self::SparseCompressedImmutableRamF16(_) => {}
@@ -392,6 +415,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.search(vectors, filter, top, params, query_context),
             Self::Hnsw(index) => index.search(vectors, filter, top, params, query_context),
+            Self::Ladder(index) => index.search(vectors, filter, top, params, query_context),
             Self::SparseMutableRam(index) => {
                 index.search(vectors, filter, top, params, query_context)
             }
@@ -426,6 +450,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.filter_checks(query_vectors, cardinality, top, params),
             Self::Hnsw(index) => index.filter_checks(query_vectors, cardinality, top, params),
+            Self::Ladder(index) => index.filter_checks(query_vectors, cardinality, top, params),
             Self::SparseMutableRam(index) => {
                 index.filter_checks(query_vectors, cardinality, top, params)
             }
@@ -454,6 +479,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.get_telemetry_data(detail),
             Self::Hnsw(index) => index.get_telemetry_data(detail),
+            Self::Ladder(index) => index.get_telemetry_data(detail),
             Self::SparseMutableRam(index) => index.get_telemetry_data(detail),
             Self::SparseCompressedImmutableRamF32(index) => index.get_telemetry_data(detail),
             Self::SparseCompressedImmutableRamF16(index) => index.get_telemetry_data(detail),
@@ -468,6 +494,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.indexed_vector_count(),
             Self::Hnsw(index) => index.indexed_vector_count(),
+            Self::Ladder(index) => index.indexed_vector_count(),
             Self::SparseMutableRam(index) => index.indexed_vector_count(),
             Self::SparseCompressedImmutableRamF32(index) => index.indexed_vector_count(),
             Self::SparseCompressedImmutableRamF16(index) => index.indexed_vector_count(),
@@ -482,6 +509,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.size_of_searchable_vectors_in_bytes(),
             Self::Hnsw(index) => index.size_of_searchable_vectors_in_bytes(),
+            Self::Ladder(index) => index.size_of_searchable_vectors_in_bytes(),
             Self::SparseMutableRam(index) => index.size_of_searchable_vectors_in_bytes(),
             Self::SparseCompressedImmutableRamF32(index) => {
                 index.size_of_searchable_vectors_in_bytes()
@@ -507,6 +535,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.fill_idf_statistics(idf, corpus, is_stopped),
             Self::Hnsw(index) => index.fill_idf_statistics(idf, corpus, is_stopped),
+            Self::Ladder(index) => index.fill_idf_statistics(idf, corpus, is_stopped),
             Self::SparseMutableRam(index) => index.fill_idf_statistics(idf, corpus, is_stopped),
             Self::SparseCompressedImmutableRamF32(index) => {
                 index.fill_idf_statistics(idf, corpus, is_stopped)
@@ -533,6 +562,7 @@ impl<S: UniversalReadExt + 'static> VectorIndexRead for VectorIndexReadEnum<S> {
         match self {
             Self::Plain(index) => index.is_index(),
             Self::Hnsw(index) => index.is_index(),
+            Self::Ladder(index) => index.is_index(),
             Self::SparseMutableRam(index) => index.is_index(),
             Self::SparseCompressedImmutableRamF32(index) => index.is_index(),
             Self::SparseCompressedImmutableRamF16(index) => index.is_index(),

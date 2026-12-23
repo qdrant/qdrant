@@ -31,6 +31,14 @@ impl MemoryReporter for VectorIndexEnum {
                 }
             }
 
+            // Ladder: the coder and the leaf table are on the heap, the records are read
+            // by leaf from disk
+            VectorIndexEnum::Ladder(index) => ComponentMemoryUsage::from_files_and_ram(
+                index.files(),
+                FileStorageIntent::OnDisk,
+                index.ram_bytes() as u64,
+            ),
+
             // Sparse RAM variants: inverted index is deserialized into heap.
             // Files are persistence only (OnDisk), actual RAM is extra_ram_bytes.
             VectorIndexEnum::SparseRam(index) => ComponentMemoryUsage::from_files_and_ram(

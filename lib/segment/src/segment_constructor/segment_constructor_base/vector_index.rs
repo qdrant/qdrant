@@ -13,11 +13,12 @@ use crate::id_tracker::IdTrackerEnum;
 use crate::index::VectorIndexEnum;
 use crate::index::hnsw_index::gpu::gpu_devices_manager::LockedGpuDevice;
 use crate::index::hnsw_index::hnsw::{HNSWIndex, HnswIndexOpenArgs};
+use crate::index::ladder_index::{LadderIndex, LadderIndexOpenArgs, ladder_build_wanted};
 use crate::index::plain_vector_index::PlainVectorIndex;
 use crate::index::struct_payload_index::StructPayloadIndex;
 use crate::types::{HnswGlobalConfig, Indexes, VectorDataConfig};
-use crate::vector_storage::VectorStorageEnum;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
+use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 
 pub(crate) struct VectorIndexOpenArgs<'a> {
     pub path: &'a Path,
@@ -63,6 +64,17 @@ pub(crate) fn open_vector_index(
             quantized_vectors,
             payload_index,
         )),
+        // A ladder index is built where the config asks for HNSW, behind a hidden switch, so
+        // it is recognized by its own files
+        Indexes::Hnsw(_) if LadderIndex::exists(path) => {
+            VectorIndexEnum::Ladder(LadderIndex::open(LadderIndexOpenArgs {
+                path,
+                id_tracker,
+                vector_storage,
+                quantized_vectors,
+                payload_index,
+            })?)
+        }
         Indexes::Hnsw(hnsw_config) => VectorIndexEnum::Hnsw(HNSWIndex::open(HnswIndexOpenArgs {
             path,
             id_tracker,
@@ -93,6 +105,36 @@ pub(crate) fn build_vector_index<R: Rng + ?Sized>(
             quantized_vectors,
             payload_index,
         )),
+        Indexes::Hnsw(_)
+            if !build_args.inline_vectors
+                && ladder_build_wanted(
+                    vector_config,
+                    vector_storage.borrow().available_vector_count(),
+                ) =>
+        {
+            let VectorIndexBuildArgs {
+                permit,
+                old_indices: _,
+                gpu_device: _,
+                rng: _,
+                stopped,
+                hnsw_global_config: _,
+                feature_flags: _,
+                inline_vectors: _,
+                progress: _,
+            } = build_args;
+            VectorIndexEnum::Ladder(LadderIndex::build(
+                LadderIndexOpenArgs {
+                    path,
+                    id_tracker,
+                    vector_storage,
+                    quantized_vectors,
+                    payload_index,
+                },
+                permit.num_cpus as usize,
+                stopped,
+            )?)
+        }
         Indexes::Hnsw(hnsw_config) => VectorIndexEnum::Hnsw(HNSWIndex::build(
             HnswIndexOpenArgs {
                 path,

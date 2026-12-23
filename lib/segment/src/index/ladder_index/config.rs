@@ -1,0 +1,86 @@
+use std::path::{Path, PathBuf};
+
+use common::fs::atomic_save_json;
+use common::universal_io::{OkNotFound, UniversalReadFs, read_json_via};
+use serde::{Deserialize, Serialize};
+
+use super::env::FinalNesting;
+use crate::common::operation_error::OperationResult;
+
+/// Written last by a build, so its presence marks a complete ladder index.
+pub const LADDER_CONFIG_FILE: &str = "ladder_config.json";
+/// Variances, mean and the coded directions of the stage codes.
+pub const LADDER_CODER_FILE: &str = "ladder_coder.bin";
+/// Leaf table: record offsets and centroids. Read whole at open.
+pub const LADDER_LEAVES_FILE: &str = "ladder_leaves.bin";
+/// Stage records by leaf. Read by leaf at search.
+pub const LADDER_RECORDS_FILE: &str = "ladder_records.bin";
+/// Final codes, external id and version by point offset. Read by point at search.
+pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
+
+pub const LADDER_FORMAT_VERSION: u32 = 4;
+
+/// Stages of the coder a record holds.
+pub const RECORD_STAGES: usize = 2;
+/// Bytes of the point offset a record starts with.
+pub const RECORD_ID_BYTES: usize = size_of::<u32>();
+/// Bytes after the codes of a final record: the kind of the external id, the id, the version.
+pub const FINAL_TAIL_BYTES: usize = 1 + size_of::<u128>() + size_of::<u64>();
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct LadderConfig {
+    pub version: u32,
+    pub dim: usize,
+    /// Points with records, not counting their copies.
+    pub indexed_vector_count: usize,
+    pub leaf_count: usize,
+    /// Records of all leaves, copies included.
+    pub record_count: usize,
+    /// Directions stored in the coder file.
+    pub stored_dirs: usize,
+    /// Bytes of each stage in a record.
+    pub stage_bytes: [usize; RECORD_STAGES],
+    /// Bits of a direction in the final codes, those the stage records hold included.
+    pub final_bits: usize,
+    pub final_nesting: FinalNesting,
+    /// Bytes of the bits of a point the final file stores.
+    pub final_code_bytes: usize,
+    /// Records of the final file: one per point offset of the storage at build.
+    pub final_slots: usize,
+}
+
+impl LadderConfig {
+    pub fn get_config_path(path: &Path) -> PathBuf {
+        path.join(LADDER_CONFIG_FILE)
+    }
+
+    pub fn record_bytes(&self) -> usize {
+        RECORD_ID_BYTES + self.stage_bytes.iter().sum::<usize>()
+    }
+
+    pub fn final_record_bytes(&self) -> usize {
+        self.final_code_bytes + FINAL_TAIL_BYTES
+    }
+
+    pub fn load_universal<Fs: UniversalReadFs>(
+        fs: &Fs,
+        path: &Path,
+    ) -> OperationResult<Option<Self>> {
+        Ok(read_json_via(fs, path).ok_not_found()?)
+    }
+
+    pub fn save(&self, path: &Path) -> OperationResult<()> {
+        Ok(atomic_save_json(path, self)?)
+    }
+}
+
+/// Files of a ladder index in the vector index directory `path`.
+pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
+    vec![
+        path.join(LADDER_CONFIG_FILE),
+        path.join(LADDER_CODER_FILE),
+        path.join(LADDER_LEAVES_FILE),
+        path.join(LADDER_RECORDS_FILE),
+        path.join(LADDER_FINAL_FILE),
+    ]
+}

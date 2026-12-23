@@ -5,12 +5,13 @@ use common::bitvec::BitSliceExt as _;
 use common::generic_consts::Random;
 use common::iterator_ext::IteratorExt;
 use common::types::{DeferredBehavior, PointOffsetType, ScoredPointOffset};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::{check_query_vectors, check_stopped};
 use crate::data_types::query_context::{
-    IdfScopeStats, QueryContext, QueryIdfStats, SegmentQueryContext,
+    IdfScopeStats, QueryContext, QueryIdfStats, ResolvedPoints, SegmentQueryContext,
 };
 use crate::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use crate::data_types::vectors::{QueryVector, VectorStructInternal};
@@ -309,17 +310,32 @@ where
     pub fn process_search_result(
         &self,
         internal_result: Vec<ScoredPointOffset>,
+        resolved_points: &ResolvedPoints,
         with_payload: &WithPayload,
         with_vector: &WithVector,
         is_stopped: &AtomicBool,
     ) -> OperationResult<Vec<ScoredPoint>> {
+        // What the index already told about its points is not read from the id tracker
         let mut external_ids = AHashMap::with_capacity(internal_result.len());
-        self.id_tracker.external_ids_batch(
-            internal_result.iter().map(|scored| scored.idx),
-            |internal_id, external_id| {
-                external_ids.insert(internal_id, external_id);
-            },
-        )?;
+        let mut versions = AHashMap::with_capacity(internal_result.len());
+        let mut unresolved = Vec::new();
+        for scored in &internal_result {
+            match resolved_points.get(&scored.idx) {
+                Some(&(external_id, version)) => {
+                    external_ids.insert(scored.idx, external_id);
+                    versions.insert(scored.idx, version);
+                }
+                None => unresolved.push(scored.idx),
+            }
+        }
+        if !unresolved.is_empty() {
+            self.id_tracker.external_ids_batch(
+                unresolved.iter().copied(),
+                |internal_id, external_id| {
+                    external_ids.insert(internal_id, external_id);
+                },
+            )?;
+        }
 
         // Deferred versions never reach post-processing — they are excluded in the
         // search path itself — so the offsets the index reports are read as they are.
@@ -359,13 +375,14 @@ where
             is_stopped,
         )?;
 
-        let mut versions = AHashMap::with_capacity(scored_offsets.len());
-        self.id_tracker.internal_versions_batch(
-            scored_offsets.iter().map(|scored| scored.idx),
-            |internal_id, version| {
-                versions.insert(internal_id, version);
-            },
-        )?;
+        if !unresolved.is_empty() {
+            self.id_tracker.internal_versions_batch(
+                unresolved.iter().copied(),
+                |internal_id, version| {
+                    versions.insert(internal_id, version);
+                },
+            )?;
+        }
 
         let mut results = Vec::with_capacity(point_ids.len());
 
@@ -443,9 +460,11 @@ where
         let idf_corpus = params
             .and_then(|params| params.idf.as_ref())
             .and_then(|idf| idf.corpus());
+        let resolved_points = Mutex::new(ResolvedPoints::default());
         let vector_query_context = query_context
             .get_vector_context(vector_name, idf_corpus)
-            .with_max_sparse_dims(params.and_then(|params| params.max_sparse_dims));
+            .with_max_sparse_dims(params.and_then(|params| params.max_sparse_dims))
+            .with_resolved_points(&resolved_points);
         let internal_results = vector_data.vector_index().search(
             query_vectors,
             filter,
@@ -456,11 +475,13 @@ where
 
         check_stopped(&vector_query_context.is_stopped())?;
 
+        let resolved_points = resolved_points.lock();
         internal_results
             .into_iter()
             .map(|internal_result| {
                 self.process_search_result(
                     internal_result,
+                    &resolved_points,
                     with_payload,
                     with_vector,
                     &vector_query_context.is_stopped(),
@@ -542,6 +563,7 @@ where
 
         self.process_search_result(
             internal_result,
+            &ResolvedPoints::default(),
             with_payload,
             with_vector,
             context.is_stopped(),

@@ -7,7 +7,7 @@ use common::types::{DeferredBehavior, ScoreType, ScoredPointOffset};
 use itertools::{Either, Itertools};
 
 use crate::common::operation_error::OperationResult;
-use crate::data_types::query_context::FormulaContext;
+use crate::data_types::query_context::{FormulaContext, ResolvedPoints};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
@@ -131,7 +131,13 @@ where
             is_stopped,
         )?;
 
-        self.process_search_result(internal_results, &false.into(), &false.into(), is_stopped)
+        self.process_search_result(
+            internal_results,
+            &ResolvedPoints::default(),
+            &false.into(),
+            &false.into(),
+            is_stopped,
+        )
     }
 }
 

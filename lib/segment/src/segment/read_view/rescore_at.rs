@@ -2,7 +2,7 @@ use common::types::{DeferredBehavior, ScoredPointOffset};
 
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::{check_query_vectors, check_stopped};
-use crate::data_types::query_context::SegmentQueryContext;
+use crate::data_types::query_context::{ResolvedPoints, SegmentQueryContext};
 use crate::data_types::vectors::QueryVector;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -84,6 +84,12 @@ where
 
         scored.sort_unstable_by(|a, b| b.cmp(a));
         scored.truncate(top);
-        self.process_search_result(scored, with_payload, with_vector, is_stopped)
+        self.process_search_result(
+            scored,
+            &ResolvedPoints::default(),
+            with_payload,
+            with_vector,
+            is_stopped,
+        )
     }
 }

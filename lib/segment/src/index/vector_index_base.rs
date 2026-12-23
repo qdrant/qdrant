@@ -12,6 +12,7 @@ use sparse::index::inverted_index::inverted_index_compressed_mmap::InvertedIndex
 use sparse::index::inverted_index::inverted_index_ram::InvertedIndexRam;
 
 use super::hnsw_index::hnsw::HNSWIndex;
+use super::ladder_index::LadderIndex;
 use super::plain_vector_index::PlainVectorIndex;
 use super::sparse_index::sparse_vector_index::SparseVectorIndex;
 use crate::common::operation_error::OperationResult;
@@ -128,6 +129,7 @@ pub trait VectorIndex: VectorIndexRead {
 pub enum VectorIndexEnum {
     Plain(PlainVectorIndex),
     Hnsw(HNSWIndex),
+    Ladder(LadderIndex),
     SparseRam(SparseVectorIndex<InvertedIndexRam>),
     SparseCompressedImmutableRamF32(SparseVectorIndex<InvertedIndexCompressedImmutableRam<f32>>),
     SparseCompressedImmutableRamF16(SparseVectorIndex<InvertedIndexCompressedImmutableRam<f16>>),
@@ -146,6 +148,7 @@ impl VectorIndexEnum {
         match self {
             Self::Plain(_) => false,
             Self::Hnsw(index) => index.is_cold(),
+            Self::Ladder(_) => true,
             Self::SparseRam(index) => index.inverted_index().is_cold(),
             Self::SparseCompressedImmutableRamF32(index) => index.inverted_index().is_cold(),
             Self::SparseCompressedImmutableRamF16(index) => index.inverted_index().is_cold(),
@@ -160,6 +163,7 @@ impl VectorIndexEnum {
         match self {
             Self::Plain(_) => {}
             Self::Hnsw(index) => index.populate()?,
+            Self::Ladder(_) => {}
             Self::SparseRam(_) => {}
             Self::SparseCompressedImmutableRamF32(_) => {}
             Self::SparseCompressedImmutableRamF16(_) => {}
@@ -175,6 +179,7 @@ impl VectorIndexEnum {
         match self {
             Self::Plain(_) => {}
             Self::Hnsw(index) => index.clear_cache()?,
+            Self::Ladder(_) => {}
             Self::SparseRam(_) => {}
             Self::SparseCompressedImmutableRamF32(_) => {}
             Self::SparseCompressedImmutableRamF16(_) => {}
@@ -190,7 +195,7 @@ impl VectorIndexEnum {
     /// point's elements until it is rebuilt.
     pub fn sparse_element_count(&self) -> OperationResult<Option<usize>> {
         let count = match self {
-            Self::Plain(_) | Self::Hnsw(_) => return Ok(None),
+            Self::Plain(_) | Self::Hnsw(_) | Self::Ladder(_) => return Ok(None),
             Self::SparseRam(index) => index.inverted_index().total_element_count()?,
             Self::SparseCompressedImmutableRamF32(index) => {
                 index.inverted_index().total_element_count()?
@@ -212,6 +217,7 @@ impl VectorIndexEnum {
         match self {
             VectorIndexEnum::Plain(_) => None,
             VectorIndexEnum::Hnsw(index) => Some(index),
+            VectorIndexEnum::Ladder(_) => None,
             VectorIndexEnum::SparseRam(_) => None,
             VectorIndexEnum::SparseCompressedImmutableRamF32(_) => None,
             VectorIndexEnum::SparseCompressedImmutableRamF16(_) => None,
@@ -237,6 +243,9 @@ impl VectorIndexRead for VectorIndexEnum {
                 index.search(vectors, filter, top, params, query_context)
             }
             VectorIndexEnum::Hnsw(index) => {
+                index.search(vectors, filter, top, params, query_context)
+            }
+            VectorIndexEnum::Ladder(index) => {
                 index.search(vectors, filter, top, params, query_context)
             }
             VectorIndexEnum::SparseRam(index) => {
@@ -273,6 +282,7 @@ impl VectorIndexRead for VectorIndexEnum {
         match self {
             Self::Plain(index) => index.filter_checks(query_vectors, cardinality, top, params),
             Self::Hnsw(index) => index.filter_checks(query_vectors, cardinality, top, params),
+            Self::Ladder(index) => index.filter_checks(query_vectors, cardinality, top, params),
             Self::SparseRam(index) => index.filter_checks(query_vectors, cardinality, top, params),
             Self::SparseCompressedImmutableRamF32(index) => {
                 index.filter_checks(query_vectors, cardinality, top, params)
@@ -299,6 +309,7 @@ impl VectorIndexRead for VectorIndexEnum {
         match self {
             VectorIndexEnum::Plain(index) => index.get_telemetry_data(detail),
             VectorIndexEnum::Hnsw(index) => index.get_telemetry_data(detail),
+            VectorIndexEnum::Ladder(index) => index.get_telemetry_data(detail),
             VectorIndexEnum::SparseRam(index) => index.get_telemetry_data(detail),
             VectorIndexEnum::SparseCompressedImmutableRamF32(index) => {
                 index.get_telemetry_data(detail)
@@ -319,6 +330,7 @@ impl VectorIndexRead for VectorIndexEnum {
         match self {
             Self::Plain(index) => index.indexed_vector_count(),
             Self::Hnsw(index) => index.indexed_vector_count(),
+            Self::Ladder(index) => index.indexed_vector_count(),
             Self::SparseRam(index) => index.indexed_vector_count(),
             Self::SparseCompressedImmutableRamF32(index) => index.indexed_vector_count(),
             Self::SparseCompressedImmutableRamF16(index) => index.indexed_vector_count(),
@@ -333,6 +345,7 @@ impl VectorIndexRead for VectorIndexEnum {
         match self {
             Self::Plain(index) => index.size_of_searchable_vectors_in_bytes(),
             Self::Hnsw(index) => index.size_of_searchable_vectors_in_bytes(),
+            Self::Ladder(index) => index.size_of_searchable_vectors_in_bytes(),
             Self::SparseRam(index) => index.size_of_searchable_vectors_in_bytes(),
             Self::SparseCompressedImmutableRamF32(index) => {
                 index.size_of_searchable_vectors_in_bytes()
@@ -353,6 +366,7 @@ impl VectorIndexRead for VectorIndexEnum {
         match self {
             Self::Plain(_) => false,
             Self::Hnsw(_) => true,
+            Self::Ladder(_) => true,
             Self::SparseRam(_) => true,
             Self::SparseCompressedImmutableRamF32(_) => true,
             Self::SparseCompressedImmutableRamF16(_) => true,
@@ -377,6 +391,10 @@ impl VectorIndexRead for VectorIndexEnum {
                 Some(_) => 0,
             }),
             Self::Hnsw(index) => Ok(match corpus {
+                None => index.indexed_vector_count(),
+                Some(_) => 0,
+            }),
+            Self::Ladder(index) => Ok(match corpus {
                 None => index.indexed_vector_count(),
                 Some(_) => 0,
             }),
@@ -408,6 +426,7 @@ impl VectorIndex for VectorIndexEnum {
         match self {
             VectorIndexEnum::Plain(index) => index.files(),
             VectorIndexEnum::Hnsw(index) => index.files(),
+            VectorIndexEnum::Ladder(index) => index.files(),
             VectorIndexEnum::SparseRam(index) => index.files(),
             VectorIndexEnum::SparseCompressedImmutableRamF32(index) => index.files(),
             VectorIndexEnum::SparseCompressedImmutableRamF16(index) => index.files(),
@@ -422,6 +441,7 @@ impl VectorIndex for VectorIndexEnum {
         match self {
             VectorIndexEnum::Plain(index) => index.immutable_files(),
             VectorIndexEnum::Hnsw(index) => index.immutable_files(),
+            VectorIndexEnum::Ladder(index) => index.immutable_files(),
             VectorIndexEnum::SparseRam(index) => index.immutable_files(),
             VectorIndexEnum::SparseCompressedImmutableRamF32(index) => index.immutable_files(),
             VectorIndexEnum::SparseCompressedImmutableRamF16(index) => index.immutable_files(),
@@ -440,6 +460,7 @@ impl VectorIndex for VectorIndexEnum {
         match self {
             Self::Plain(index) => index.update_vector(id, vector),
             Self::Hnsw(index) => index.update_vector(id, vector),
+            Self::Ladder(index) => index.update_vector(id, vector),
             Self::SparseRam(index) => index.update_vector(id, vector),
             Self::SparseCompressedImmutableRamF32(index) => index.update_vector(id, vector),
             Self::SparseCompressedImmutableRamF16(index) => index.update_vector(id, vector),
@@ -454,6 +475,7 @@ impl VectorIndex for VectorIndexEnum {
         match self {
             Self::Plain(index) => index.delete_vector(id),
             Self::Hnsw(index) => index.delete_vector(id),
+            Self::Ladder(index) => index.delete_vector(id),
             Self::SparseRam(index) => index.delete_vector(id),
             Self::SparseCompressedImmutableRamF32(index) => index.delete_vector(id),
             Self::SparseCompressedImmutableRamF16(index) => index.delete_vector(id),
@@ -472,6 +494,7 @@ impl VectorIndex for VectorIndexEnum {
         match self {
             Self::Plain(index) => index.update_vector_raw(id, vector),
             Self::Hnsw(index) => index.update_vector_raw(id, vector),
+            Self::Ladder(index) => index.update_vector_raw(id, vector),
             Self::SparseRam(index) => index.update_vector_raw(id, vector),
             Self::SparseCompressedImmutableRamF32(index) => index.update_vector_raw(id, vector),
             Self::SparseCompressedImmutableRamF16(index) => index.update_vector_raw(id, vector),

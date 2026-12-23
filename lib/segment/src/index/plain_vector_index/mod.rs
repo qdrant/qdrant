@@ -2,7 +2,7 @@ mod lifecycle;
 mod read;
 
 pub mod read_only;
-mod read_view;
+pub(crate) mod read_view;
 
 use std::sync::Arc;
 

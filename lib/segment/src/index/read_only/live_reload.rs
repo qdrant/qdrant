@@ -49,6 +49,7 @@ impl<S: UniversalReadExt> LiveReload for VectorIndexReadEnum<S> {
             Self::SparseMutableRam(index) => index.live_reload(new_points),
             Self::Plain(_)
             | Self::Hnsw(_)
+            | Self::Ladder(_)
             | Self::SparseCompressedImmutableRamF32(_)
             | Self::SparseCompressedImmutableRamF16(_)
             | Self::SparseCompressedImmutableRamU8(_)

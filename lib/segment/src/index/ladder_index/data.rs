@@ -1,0 +1,207 @@
+use std::fmt;
+use std::path::Path;
+
+use common::mmap::{Advice, AdviceSetting};
+use common::universal_io::{
+    CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs, read_whole_via,
+};
+
+use super::codes::Coder;
+use super::config::{
+    LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
+    LADDER_RECORDS_FILE, LadderConfig,
+};
+use super::env::FinalNesting;
+use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
+use crate::common::operation_error::{OperationError, OperationResult};
+
+/// An opened ladder index: the coders and the leaf table in RAM, the records in `S`.
+pub struct LadderData<S: UniversalRead> {
+    pub(super) config: LadderConfig,
+    pub(super) coder: Coder,
+    pub(super) final_coder: FinalCoder,
+    /// First record of every leaf, and the record count after the last one.
+    pub(super) leaf_offsets: Vec<u32>,
+    /// `leaf_count x dim`.
+    pub(super) centroids: Vec<f32>,
+    /// Stage records by leaf.
+    pub(super) records: S,
+    /// Final records by point offset.
+    pub(super) finals: S,
+}
+
+impl<S: UniversalRead> fmt::Debug for LadderData<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            config,
+            coder: _,
+            final_coder: _,
+            leaf_offsets: _,
+            centroids: _,
+            records: _,
+            finals: _,
+        } = self;
+        f.debug_struct("LadderData")
+            .field("config", config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Files read in pieces at search: opened cold.
+fn records_open_options() -> OpenOptions {
+    OpenOptions {
+        writeable: false,
+        need_sequential: false,
+        populate: Populate::No,
+        advice: AdviceSetting::Advice(Advice::Random),
+    }
+}
+
+fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+impl<S: UniversalRead> LadderData<S> {
+    /// Whether the vector index directory `path` holds a complete ladder index.
+    pub fn exists(fs: &impl UniversalReadFs<File = S>, path: &Path) -> OperationResult<bool> {
+        Ok(fs.exists(&LadderConfig::get_config_path(path))?)
+    }
+
+    /// Schedule background prefetch of the files [`Self::open`] reads whole. The records are
+    /// opened cold and read in pieces.
+    pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path) {
+        fs.schedule_open(&LadderConfig::get_config_path(path), None, None);
+        fs.schedule_open(&path.join(LADDER_CODER_FILE), None, None);
+        fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
+        for file in [LADDER_RECORDS_FILE, LADDER_FINAL_FILE] {
+            fs.schedule_open(&path.join(file), Some(records_open_options()), None);
+        }
+    }
+
+    pub fn open(fs: &impl UniversalReadFs<File = S>, path: &Path) -> OperationResult<Self> {
+        let config_path = LadderConfig::get_config_path(path);
+        let config = LadderConfig::load_universal(fs, &config_path)?.ok_or_else(|| {
+            OperationError::service_error(format!("no ladder index at {}", path.display()))
+        })?;
+        if config.version != LADDER_FORMAT_VERSION {
+            return Err(OperationError::service_error(format!(
+                "ladder index at {} has format version {}, expected {LADDER_FORMAT_VERSION}",
+                path.display(),
+                config.version,
+            )));
+        }
+        let LadderConfig {
+            version: _,
+            dim,
+            indexed_vector_count: _,
+            leaf_count,
+            record_count,
+            stored_dirs,
+            stage_bytes,
+            final_bits,
+            final_nesting,
+            final_code_bytes,
+            final_slots,
+        } = config;
+
+        let corrupted = |file: &str| {
+            OperationError::service_error(format!(
+                "ladder index file {file} at {} does not match its config",
+                path.display(),
+            ))
+        };
+        if stored_dirs != dim || !(MIN_FINAL_BITS..=MAX_FINAL_BITS).contains(&final_bits) {
+            return Err(corrupted(LADDER_CODER_FILE));
+        }
+
+        // Coder: `dim` variances (f64), the mean, all `dim` directions (f32)
+        let coder = read_whole_via(fs, path.join(LADDER_CODER_FILE), |bytes| {
+            Ok(bytes.into_owned())
+        })?;
+        let eig_bytes = dim * size_of::<f64>();
+        let mean_bytes = dim * size_of::<f32>();
+        let dirs_bytes = stored_dirs * dim * size_of::<f32>();
+        if coder.len() != eig_bytes + mean_bytes + dirs_bytes {
+            return Err(corrupted(LADDER_CODER_FILE));
+        }
+        let eig: Vec<f64> = coder[..eig_bytes]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| f64::from_le_bytes(*chunk))
+            .collect();
+        let mean = f32s(&coder[eig_bytes..eig_bytes + mean_bytes]);
+        let dirs = f32s(&coder[eig_bytes + mean_bytes..]);
+        drop(coder);
+        let coder = Coder::new(mean.clone(), &dirs, &eig);
+        if (0..stage_bytes.len()).any(|stage| coder.bytes(stage) != stage_bytes[stage]) {
+            return Err(corrupted(LADDER_CODER_FILE));
+        }
+        let stage_levels = match final_nesting {
+            FinalNesting::InStageRecords => coder.levels(stage_bytes.len() - 1),
+            FinalNesting::SelfContained => &[],
+        };
+        let final_coder = FinalCoder::new(mean, dirs, &eig, final_bits, stage_levels);
+        if final_coder.code_bytes() != final_code_bytes {
+            return Err(corrupted(LADDER_CODER_FILE));
+        }
+
+        // Leaf table: `leaf_count + 1` record offsets (u32), `leaf_count` centroids (f32)
+        let leaves = read_whole_via(fs, path.join(LADDER_LEAVES_FILE), |bytes| {
+            Ok(bytes.into_owned())
+        })?;
+        let offsets_bytes = (leaf_count + 1) * size_of::<u32>();
+        if leaves.len() != offsets_bytes + leaf_count * dim * size_of::<f32>() {
+            return Err(corrupted(LADDER_LEAVES_FILE));
+        }
+        let leaf_offsets: Vec<u32> = leaves[..offsets_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        let centroids = f32s(&leaves[offsets_bytes..]);
+        drop(leaves);
+        if !leaf_offsets.is_sorted() || leaf_offsets.last().copied() != Some(record_count as u32) {
+            return Err(corrupted(LADDER_LEAVES_FILE));
+        }
+
+        let open = |file: &str, bytes: usize| -> OperationResult<S> {
+            let opened = fs.open(path.join(file), records_open_options(), Default::default())?;
+            if opened.len::<u8>()? != bytes as u64 {
+                return Err(corrupted(file));
+            }
+            Ok(opened)
+        };
+        let records = open(LADDER_RECORDS_FILE, record_count * config.record_bytes())?;
+        let finals = open(LADDER_FINAL_FILE, final_slots * config.final_record_bytes())?;
+
+        Ok(Self {
+            config,
+            coder,
+            final_coder,
+            leaf_offsets,
+            centroids,
+            records,
+            finals,
+        })
+    }
+
+    pub fn config(&self) -> &LadderConfig {
+        &self.config
+    }
+
+    /// Heap bytes of the parts kept in RAM.
+    pub fn ram_bytes(&self) -> usize {
+        // The coders keep the directions, which dominate them: all for the final codes, the
+        // coded ones for the stages
+        (self.config.dim + self.coder.coded()) * self.config.dim * size_of::<f32>()
+            + self.leaf_offsets.len() * size_of::<u32>()
+            + self.centroids.len() * size_of::<f32>()
+    }
+}
