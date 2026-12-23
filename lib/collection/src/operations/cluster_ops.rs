@@ -222,16 +222,28 @@ pub struct ReplicatePoints {
 
 impl Validate for ReplicatePoints {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        if self.from_shard_key != self.to_shard_key {
-            return Ok(());
-        }
+        let ReplicatePoints {
+            from_shard_key,
+            to_shard_key,
+            filter,
+        } = self;
 
         let mut errors = ValidationErrors::new();
-        errors.add(
-            "to_shard_key",
-            validator::ValidationError::new("must be different from from_shard_key"),
-        );
-        Err(errors)
+        if from_shard_key == to_shard_key {
+            errors.add(
+                "to_shard_key",
+                validator::ValidationError::new("must be different from from_shard_key"),
+            );
+        }
+        if let Some(filter) = filter {
+            errors.merge_self("filter", filter.validate());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 }
 
@@ -382,3 +394,28 @@ pub struct AbortResharding {}
 pub use super::staging::{
     TestSlowDown, TestSlowDownOperation, TestTransientError, TestTransientErrorOperation,
 };
+
+#[cfg(test)]
+mod tests {
+    use segment::types::{Condition, MinShould};
+
+    use super::*;
+
+    #[test]
+    fn test_replicate_points_validates_filter() {
+        let op = |to: &str, min_count: Option<usize>| ReplicatePoints {
+            from_shard_key: ShardKey::from("default"),
+            to_shard_key: ShardKey::from(to),
+            filter: min_count.map(|min_count| {
+                Filter::new_min_should(MinShould {
+                    conditions: Vec::<Condition>::new(),
+                    min_count,
+                })
+            }),
+        };
+        assert!(op("tenant1", None).validate().is_ok());
+        assert!(op("tenant1", Some(1)).validate().is_ok());
+        assert!(op("tenant1", Some(0)).validate().is_err());
+        assert!(op("default", None).validate().is_err());
+    }
+}
