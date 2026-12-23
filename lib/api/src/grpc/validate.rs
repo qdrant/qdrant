@@ -754,10 +754,11 @@ mod tests {
         FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox, GeoDistance,
         GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
         NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, PointsUpdateOperation, Query,
-        QueryPoints, RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector,
-        SumExpression, TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput,
-        VectorsSelector, create_vector_name_request, expression, feedback_strategy,
-        payload_index_params, points_selector, query, vector, vector_input,
+        QueryPoints, RecommendBatchPoints, RecommendPoints, RelevanceFeedbackInput, SearchParams,
+        SearchPoints, SparseVector, SumExpression, TextIndexParams, UpdateBatchPoints,
+        UpdateCollection, Vector, VectorInput, VectorsSelector, create_vector_name_request,
+        expression, feedback_strategy, payload_index_params, points_selector, query, vector,
+        vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -1051,6 +1052,54 @@ mod tests {
         assert!(
             bad_request.validate().is_err(),
             "bad search request should error on validation"
+        );
+    }
+
+    #[test]
+    fn test_recommend_points_rejects_zero_limit() {
+        let request = |limit| RecommendPoints {
+            collection_name: "test".into(),
+            limit,
+            ..Default::default()
+        };
+
+        let errors = request(0)
+            .validate()
+            .expect_err("RecommendPoints with limit 0 should fail validation");
+        let field_errors = errors.field_errors();
+        let limit_errors = field_errors
+            .get("limit")
+            .expect("limit 0 should produce a field error on `limit`");
+        assert!(
+            limit_errors.iter().any(|error| error.code == "range"),
+            "expected range validation error on limit, got: {limit_errors:?}"
+        );
+
+        assert!(
+            request(1).validate().is_ok(),
+            "RecommendPoints with limit >= 1 should pass validation"
+        );
+    }
+
+    #[test]
+    fn test_recommend_batch_rejects_zero_limit() {
+        let batch = |limit| RecommendBatchPoints {
+            collection_name: "test".into(),
+            recommend_points: vec![RecommendPoints {
+                collection_name: "test".into(),
+                limit,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(
+            batch(0).validate().is_err(),
+            "RecommendBatchPoints with nested limit 0 should fail validation"
+        );
+        assert!(
+            batch(1).validate().is_ok(),
+            "RecommendBatchPoints with nested limit >= 1 should pass validation"
         );
     }
 

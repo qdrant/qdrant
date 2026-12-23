@@ -35,6 +35,7 @@ fn validate_and_log(request: &impl Validate) {
 
 #[cfg(test)]
 mod tests {
+    use api::grpc::qdrant::RecommendPoints;
     use tonic::Code;
     use validator::Validate;
 
@@ -65,5 +66,24 @@ mod tests {
             validation.message(),
             "Validation error in body: [things[0].idx: value 0 invalid, must be 1 or larger]"
         )
+    }
+
+    #[test]
+    fn test_recommend_points_zero_limit_is_invalid_argument() {
+        let request = |limit| RecommendPoints {
+            collection_name: "test".into(),
+            limit,
+            ..Default::default()
+        };
+
+        let validation = validate(&request(0))
+            .expect_err("RecommendPoints with limit 0 should fail gRPC validation");
+        assert_eq!(validation.code(), Code::InvalidArgument);
+        assert_eq!(
+            validation.message(),
+            "Validation error in body: [limit: value 0 invalid, must be 1 or larger]"
+        );
+
+        validate(&request(1)).expect("RecommendPoints with limit >= 1 should pass gRPC validation");
     }
 }
