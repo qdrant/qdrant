@@ -333,3 +333,28 @@ async fn test_recreate_optimizers_releases_shards_holder_lock() {
         .await
         .expect("optimizer recreation holds the shards holder lock while restarting shards");
 }
+
+/// Waiting for a replica state must not hold the `shards_holder` read lock
+#[tokio::test(flavor = "multi_thread")]
+async fn test_wait_replica_state_releases_shards_holder_lock() {
+    let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let collection = fixture(dir.path()).await;
+
+    // The replica never gets into this state
+    let wait = collection.wait_local_shard_replica_state(
+        SHARD_ID,
+        ReplicaState::Dead,
+        LOCK_TIMEOUT + READ_SETTLE_TIME * 10,
+    );
+    let lock = async {
+        tokio::time::sleep(READ_SETTLE_TIME).await;
+        let _shards_holder_guard =
+            tokio::time::timeout(LOCK_TIMEOUT, collection.shards_holder.write())
+                .await
+                .expect("waiting for a replica state holds the shards holder lock");
+    };
+    tokio::select! {
+        _ = wait => unreachable!(),
+        () = lock => {}
+    }
+}
