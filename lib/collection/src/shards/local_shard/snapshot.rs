@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::mem::DropGuard;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use common::save_on_disk::SaveOnDisk;
 use common::tar_ext;
 use common::types::PointOffsetType;
 use fs_err as fs;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
@@ -18,7 +19,7 @@ use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
 use shard::segment_holder::locked::LockedSegmentHolder;
-use shard::segment_holder::{FlushMode, SegmentHolder, TmpSegmentAbsorbLimits};
+use shard::segment_holder::{FlushMode, SegmentHolder, SegmentId, TmpSegmentAbsorbLimits};
 use shard::snapshots::snapshot_manifest::{self, SnapshotManifest};
 use shard::snapshots::snapshot_utils::SnapshotUtils;
 use shard::wal::SerdeWal;
@@ -28,7 +29,6 @@ use wal::{Wal, WalOptions};
 
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::optimizers_trigger::TriggerOptimizersOnDrop;
-use crate::shards::local_shard::unproxy_on_drop::UnproxyOnDrop;
 use crate::shards::local_shard::{LocalShard, LocalShardClocks};
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 
@@ -483,6 +483,13 @@ pub fn snapshot_all_segments(
     Ok(max_version)
 }
 
+/// Segments proxied by [`SegmentHolder::proxy_all_segments`] that still have to be unproxied
+struct ProxiedSegments<'a> {
+    segments_lock: RwLockUpgradableReadGuard<'a, SegmentHolder>,
+    /// Proxies not unproxied yet
+    proxy_ids: Vec<SegmentId>,
+}
+
 /// Temporarily proxify all segments and apply function `f` to it.
 ///
 /// Intended to smoothly accept writes while performing long-running read operations on each
@@ -536,15 +543,36 @@ where
         deferred_internal_id,
     )?;
 
+    let unproxy_all = |proxied: ProxiedSegments| {
+        let ProxiedSegments {
+            segments_lock,
+            proxy_ids,
+        } = proxied;
+        log::trace!("Unproxying all shard segments");
+        SegmentHolder::unproxy_all_segments(
+            &segments,
+            segments_lock,
+            &proxy_ids,
+            tmp_segment_id,
+            absorb_limits,
+        )
+    };
+    let unproxy_on_drop = |proxied: ProxiedSegments| {
+        let proxy_ids = proxied.proxy_ids.clone();
+        if let Err(err) = unproxy_all(proxied) {
+            log::error!(
+                "Failed to unproxy shard segments, proxy segments {proxy_ids:?} may be left behind: {err}",
+            );
+        }
+    };
+
     // Unproxy all segments on every exit, including early returns below, so proxy segments are
     // never left behind
-    let mut unproxy_guard = UnproxyOnDrop::new(
-        &segments,
+    let proxied = ProxiedSegments {
         segments_lock,
-        &proxies,
-        tmp_segment_id,
-        absorb_limits,
-    );
+        proxy_ids: proxies.iter().map(|(segment_id, _)| *segment_id).collect(),
+    };
+    let mut guard = DropGuard::new(proxied, unproxy_on_drop);
 
     // Flush all pending changes of each segment, now wrapped segments won't change anymore.
     // Segment snapshots rely on this: they don't pack the pending changes logs of unwrapped
@@ -559,8 +587,8 @@ where
     // partial snapshots record file observations, after this flush. Other segment manifests may be
     // built while pages are dirty, so they only look observations up.
     // See <https://github.com/qdrant/qdrant/pull/11894>.
-    unproxy_guard
-        .segments_lock()?
+    guard
+        .segments_lock
         .flush_all_up_to(FlushMode::Sync, true, applied_up_to)
         .inspect_err(|err| log::error!("Failed to flush proxied shard segments: {err}"))?;
 
@@ -598,13 +626,28 @@ where
         // Unproxying now lets us release the segment earlier, prevent unnecessary writes to the temporary segment.
         // Make sure to keep at least one proxy segment to maintain access to the points in the shared write segment.
         // The last proxy and the shared write segment will be promoted into the segment_holder atomically
-        // by `UnproxyOnDrop::unproxy` afterwards to maintain the read consistency.
-        if unproxy_guard.remaining_proxies() > 1 {
-            unproxy_guard.try_unproxy_segment(*segment_id)?;
+        // by `unproxy_all` afterwards to maintain the read consistency.
+        if guard.proxy_ids.len() > 1 {
+            // Unproxying takes the lock by value, so disarm the guard and arm it again after
+            let ProxiedSegments {
+                segments_lock,
+                mut proxy_ids,
+            } = DropGuard::dismiss(guard);
+            let result = SegmentHolder::try_unproxy_segment(&segments, segments_lock, *segment_id);
+            if result.is_ok() {
+                proxy_ids.retain(|proxy_id| proxy_id != segment_id);
+            }
+            // Both sides hold the lock, `Err` means the segment stays proxied
+            let (Ok(segments_lock) | Err(segments_lock)) = result;
+            let proxied = ProxiedSegments {
+                segments_lock,
+                proxy_ids,
+            };
+            guard = DropGuard::new(proxied, unproxy_on_drop);
         }
     }
     log::trace!("Function was applied to all proxied shard segments");
 
     // Unproxy the remaining segments here rather than on drop, to return the error
-    unproxy_guard.unproxy()
+    unproxy_all(DropGuard::dismiss(guard))
 }
