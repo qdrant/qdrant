@@ -49,10 +49,7 @@ where
             CollectionError::not_found(format!("Collection {}", request.collection_name))
         })?;
 
-    let ids = values
-        .into_iter()
-        .filter_map(|v| PointIdType::try_from(v).ok())
-        .collect_vec();
+    let ids = parse_unique_ids(values);
 
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -78,4 +75,34 @@ where
         .collect();
 
     Ok(result)
+}
+
+/// Parses the values that are point IDs, each ID once. Two spellings of one UUID
+/// must not be retrieved twice: replica resolution counts every returned copy.
+fn parse_unique_ids(values: Vec<PseudoId>) -> Vec<PointIdType> {
+    values
+        .into_iter()
+        .filter_map(|v| PointIdType::try_from(v).ok())
+        .unique()
+        .collect_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spellings_of_one_uuid_are_looked_up_once() {
+        let values = [
+            "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+            "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
+            "a1b2c3d4e5f67890abcdef1234567890",
+            "urn:uuid:a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+            "not-a-point-id",
+        ]
+        .map(|value| PseudoId::String(value.to_string()))
+        .to_vec();
+
+        assert_eq!(parse_unique_ids(values).len(), 1);
+    }
 }
