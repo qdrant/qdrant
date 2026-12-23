@@ -476,10 +476,8 @@ fn short_read(file: &IoUringFile, range: Range<u64>, bytes_read: u32) -> io::Res
 
     let read = Read {
         file,
-        offset: range.start,
+        range,
         buffer,
-        kernel_length,
-        expected_length,
     };
 
     let result = read.finalize(bytes_read)?;
