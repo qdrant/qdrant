@@ -8,7 +8,7 @@ use slab::Slab;
 use super::*;
 
 pub type IoUringReadRuntime<'file, U> = IoUringRuntime<Read<'file>, U>;
-pub type IoUringWriteRuntime<'data, U> = IoUringRuntime<Write<'data>, U>;
+pub type IoUringWriteRuntime<'a, U> = IoUringRuntime<Write<'a>, U>;
 
 pub struct IoUringRuntime<Req, U> {
     io_uring: IoUringGuard,
@@ -234,13 +234,13 @@ impl<'file, U> IoUringState<Read<'file>, U> {
     }
 }
 
-impl<'data, U> IoUringState<Write<'data>, U> {
+impl<'a, U> IoUringState<Write<'a>, U> {
     pub fn write(
         &mut self,
         user_data: U,
-        file: &'data IoUringFile,
+        file: &'a IoUringFile,
         offset: u64,
-        bytes: &'data [u8],
+        bytes: &'a [u8],
     ) -> squeue::Entry {
         let length = u32::try_from(bytes.len()).expect("write length fit within u32");
         let write = Write {
@@ -381,17 +381,19 @@ fn read_rest(
 }
 
 #[derive(Copy, Clone, Debug)]
-pub struct Write<'data> {
-    file: &'data IoUringFile,
+pub struct Write<'a> {
+    file: &'a IoUringFile,
     offset: u64,
-    bytes: &'data [u8],
+    bytes: &'a [u8],
 }
 
-impl<'data> Finalize for Write<'data> {
+impl<'a> Finalize for Write<'a> {
     type Resp = ();
 
-    /// Like `write(2)`, a successful io_uring write may be short, most notably when the disk
-    /// fills up halfway through. Write the rest synchronously: this either completes the write,
+    /// Like `write(2)`, a successful io_uring write may be short,
+    /// most notably when the disk fills up halfway through.
+    ///
+    /// Write the rest synchronously: this either completes the write,
     /// or returns the actual error (e.g. `ENOSPC`), which a short write does not carry.
     fn finalize(self, bytes_written: u32) -> io::Result<()> {
         let Self {
@@ -400,10 +402,8 @@ impl<'data> Finalize for Write<'data> {
             bytes,
         } = self;
 
+        // Does nothing if there are no bytes remaining
         let remaining = &bytes[bytes_written as usize..];
-        if remaining.is_empty() {
-            return Ok(());
-        }
 
         file.file
             .write_all_at(remaining, offset + u64::from(bytes_written))
