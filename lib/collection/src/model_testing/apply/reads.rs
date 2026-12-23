@@ -6,6 +6,7 @@ use api::rest::RecommendStrategy;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use segment::data_types::facets::{FacetParams, FacetValue};
+use segment::data_types::modifier::Modifier;
 use segment::data_types::order_by::{Direction, OrderBy, OrderByInterface, OrderValue};
 use segment::data_types::vectors::{
     MultiDenseVectorInternal, NamedQuery, VectorInternal, VectorStructInternal,
@@ -522,7 +523,12 @@ async fn assert_nearest_size_invariant(
 /// a multiple of 1/16 and representable in f32: the sum is exact in any order. This catches
 /// stale postings left in the sparse index, which add to a point's score or make a point with
 /// no overlap a hit.
-fn assert_sparse_scores_exact(
+///
+/// With the IDF modifier each term also has a weight that depends on the postings of the whole
+/// shard, which the model does not track. The weights are positive, so what remains is that a
+/// score is above zero exactly when the vectors share a term.
+async fn assert_sparse_scores(
+    collection: &Collection,
     returned: &[(PointIdType, f32)],
     model: &Model,
     vector_name: &str,
@@ -532,6 +538,16 @@ fn assert_sparse_scores_exact(
     let VectorValue::Sparse(query) = query else {
         return;
     };
+    // Not the setting drawn for the run: a recreated vector name comes back without IDF.
+    let idf = collection
+        .collection_config
+        .read()
+        .await
+        .params
+        .sparse_vectors
+        .as_ref()
+        .and_then(|params| params.get(vector_name))
+        .is_some_and(|params| params.modifier == Some(Modifier::Idf));
     for &(id, score) in returned {
         // Membership is checked by `assert_nearest_results_valid`.
         let Some(VectorValue::Sparse(stored)) = model
@@ -541,6 +557,14 @@ fn assert_sparse_scores_exact(
             continue;
         };
         let expected = sparse_dot(query, stored);
+        if idf {
+            assert!(
+                score.is_finite() && score >= 0.0 && (score > 0.0) == (expected > 0.0),
+                "{label}(sparse with IDF, name={vector_name}) id {id:?} scored {score}, model dot \
+                 product is {expected}; query: {query:?}; stored: {stored:?}",
+            );
+            continue;
+        }
         assert_eq!(
             score, expected,
             "{label}(sparse, name={vector_name}) id {id:?} scored {score}, model dot product is \
@@ -646,15 +670,15 @@ pub(super) async fn apply_search(
         filter_url_prefix,
         "search",
     );
-    assert_sparse_scores_exact(&returned, model, vector_name, query, "search");
+    assert_sparse_scores(collection, &returned, model, vector_name, query, "search").await;
 }
 
 /// Basic coverage of the Query API. Issues a plain Nearest query (no prefetch/fusion) via
 /// `collection.query`. Shares the exact same invariant checks as [`apply_search`] (candidate set,
 /// strict top-k vs. upper bound, per-result membership, and the diagnostic probes on failure) — the
 /// only difference is the request goes through the unified query entrypoint. Dense scores are
-/// float-flaky so we never compare them; sparse scores are exact (see
-/// [`assert_sparse_scores_exact`]).
+/// float-flaky so we never compare them; sparse scores are exact without IDF (see
+/// [`assert_sparse_scores`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_query(
     collection: &Collection,
@@ -731,7 +755,7 @@ pub(super) async fn apply_query(
         filter_url_prefix,
         "query",
     );
-    assert_sparse_scores_exact(&returned, model, vector_name, query, "query");
+    assert_sparse_scores(collection, &returned, model, vector_name, query, "query").await;
 }
 
 /// Coverage of the Query API's `prefetch` + fusion path (the plain `Query` op only does a top-level

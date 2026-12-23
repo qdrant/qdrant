@@ -139,7 +139,8 @@ pub(super) struct FixtureVariation {
     hnsw_full_scan_threshold: Option<usize>,
     /// Sparse index on disk (mmap) instead of in memory, `None` for the engine default.
     sparse_index_on_disk: Option<bool>,
-    /// IDF modifier on the sparse vectors.
+    /// IDF modifier on the sparse vectors. Drawn less often than not: the exact check of sparse
+    /// scores does not apply with it.
     sparse_idf: bool,
     /// The always-on payload indexes (`num`, `f`, `b`, `d`, `g`) on disk instead of in memory.
     payload_index_on_disk: bool,
@@ -161,17 +162,9 @@ impl FixtureVariation {
             wal_capacity_mb: rng.random_bool(0.5).then_some(1),
             hnsw_full_scan_threshold: *[None, Some(1), Some(10)].choose(rng).unwrap(),
             sparse_index_on_disk: *[None, Some(false), Some(true)].choose(rng).unwrap(),
-            sparse_idf: rng.random_bool(0.5),
+            sparse_idf: rng.random_bool(0.25),
             payload_index_on_disk: rng.random_bool(0.5),
         }
-    }
-
-    /// Back to the default full scan threshold. With append-only mutations, a search through
-    /// the HNSW graph can return the same point twice from one segment, which trips a
-    /// `debug_assert` in the search result processing (`segment/read_view/search.rs`).
-    /// TODO(model tester): drop once that is fixed.
-    pub(super) fn keep_searches_on_plain_scan(&mut self) {
-        self.hnsw_full_scan_threshold = None;
     }
 }
 
