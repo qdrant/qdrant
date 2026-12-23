@@ -587,9 +587,14 @@ where
             let budget = (filter_knobs.leaf_bytes / leaf_bytes).max(base_probe);
             let wanted_for =
                 |points: usize| base_probe.saturating_mul(indexed.div_ceil(points.max(1)));
-            // The points are listed if their stage codes fit the budget of the leaves
-            let listed = filter_knobs.leaf_bytes / data.config.point_code_bytes().max(1);
-            if cardinality.exp <= listed {
+            // The points are listed if their stage codes fit the budget of the leaves, or if
+            // the leaves the filter wants do not fit it and the list itself does: the search
+            // then needs to know which leaves hold points of the filter
+            let by_codes = filter_knobs.leaf_bytes / data.config.point_code_bytes().max(1);
+            let by_list = filter_knobs.leaf_bytes / size_of::<PointOffsetType>();
+            let listed = cardinality.exp <= by_codes
+                || (wanted_for(cardinality.exp) > budget && cardinality.exp <= by_list);
+            if listed {
                 let is_stopped = query_context.is_stopped();
                 let mut points = view.payload_index.query_points(filter, &is_stopped)?;
                 points.retain(|&id| !is_deleted(id) && (id as usize) < data.config.final_slots);
@@ -604,7 +609,9 @@ where
                 let probe = wanted_for(points.len()).min(budget);
                 if narrow {
                     FilterPlan::Points(points)
-                } else if runs(&points).len() <= probe.max(filter_knobs.point_requests) {
+                } else if points.len() <= by_codes
+                    && runs(&points).len() <= probe.max(filter_knobs.point_requests)
+                {
                     FilterPlan::PointCodes(points)
                 } else {
                     let leaves = data.point_leaves()?;
