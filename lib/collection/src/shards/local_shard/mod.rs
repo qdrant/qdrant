@@ -2,6 +2,7 @@ pub(super) mod bm25;
 pub mod clock_map;
 pub mod disk_usage_watcher;
 pub(super) mod facet;
+pub(super) mod filter_update_limit;
 pub(super) mod formula_rescore;
 pub(super) mod query;
 pub(super) mod resolve_submit;

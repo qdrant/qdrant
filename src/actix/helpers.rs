@@ -244,6 +244,7 @@ impl HttpError {
             StorageError::ShardUnavailable { .. } => {}
             StorageError::EmptyPartialSnapshot { .. } => {}
             StorageError::InsufficientStorage { .. } => {}
+            StorageError::FilterUpdateLimitExceeded { .. } => {}
         }
         headers
     }
@@ -268,6 +269,7 @@ impl ResponseError for HttpError {
             StorageError::ShardUnavailable { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
             StorageError::EmptyPartialSnapshot { .. } => http::StatusCode::NOT_MODIFIED,
             StorageError::InsufficientStorage { .. } => http::StatusCode::INSUFFICIENT_STORAGE,
+            StorageError::FilterUpdateLimitExceeded { .. } => http::StatusCode::BAD_REQUEST,
         }
     }
 

@@ -555,6 +555,11 @@ message StrictModeConfig {
   // Applies only when the collection has a payload index with `is_tenant: true`: the top-level `must`
   // of the request filter must then contain a `match` (`value` or `any`) condition on one of the tenant keys.
   optional bool require_tenant_filter = 23;
+  // Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard.
+  // Every shard checks this on its own before it applies the update, so other shards may have applied their part
+  // when the request is refused. Split larger updates with a `slice` filter condition.
+  // Updates by point id are not affected.
+  optional uint64 max_filter_update_points = 24;
 }
 
 message StrictModeSparseConfig {

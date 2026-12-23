@@ -963,6 +963,12 @@ pub enum CollectionError {
     ObjectStoreError { what: String },
     #[error("Strict mode error: {description}")]
     StrictMode { description: String },
+    /// A shard refused an update by filter, because it affects more points than strict mode allows.
+    ///
+    /// Separate from [`Self::StrictMode`], because a replica set must recognize it: the replica
+    /// didn't apply the update, but it is healthy.
+    #[error("{description}")]
+    FilterUpdateLimitExceeded { description: String },
     #[error("{description}")]
     InferenceError { description: String },
     #[error("Rate limiting exceeded: {description}")]
@@ -1120,6 +1126,7 @@ impl CollectionError {
             Self::ForwardProxyError { .. } => false,
             Self::ObjectStoreError { .. } => false,
             Self::StrictMode { .. } => false,
+            Self::FilterUpdateLimitExceeded { .. } => false,
             Self::InferenceError { .. } => false,
             Self::RateLimitExceeded { .. } => false,
         }
@@ -1127,6 +1134,16 @@ impl CollectionError {
 
     pub fn is_pre_condition_failed(&self) -> bool {
         matches!(self, Self::PreConditionFailed { .. })
+    }
+
+    /// Whether a shard refused the update because of `max_filter_update_points`.
+    pub fn is_filter_update_limit_exceeded(&self) -> bool {
+        #[expect(clippy::wildcard_enum_match_arm, reason = "error handling")]
+        match self {
+            Self::FilterUpdateLimitExceeded { .. } => true,
+            Self::ForwardProxyError { error, .. } => error.is_filter_update_limit_exceeded(),
+            _ => false,
+        }
     }
 
     pub fn is_missing_point(&self) -> bool {
@@ -1161,6 +1178,7 @@ impl From<CollectionError> for api::rest::QueryBatchError {
             | CollectionError::PreConditionFailed { .. }
             | CollectionError::ObjectStoreError { .. }
             | CollectionError::StrictMode { .. }
+            | CollectionError::FilterUpdateLimitExceeded { .. }
             | CollectionError::InferenceError { .. }
             | CollectionError::RateLimitExceeded { .. }
             | CollectionError::ShardUnavailable { .. }
@@ -1331,9 +1349,22 @@ impl From<InvalidUri> for CollectionError {
 /// of the set. Set on the way out, read on the way back in.
 pub const INSUFFICIENT_STORAGE_METADATA_KEY: &str = "qdrant-insufficient-storage";
 
+/// Marks an `InvalidArgument` status as [`CollectionError::FilterUpdateLimitExceeded`], so a peer
+/// can tell it from a malformed request.
+pub const FILTER_UPDATE_LIMIT_METADATA_KEY: &str = "qdrant-filter-update-limit";
+
 impl From<tonic::Status> for CollectionError {
     fn from(err: tonic::Status) -> Self {
         match err.code() {
+            tonic::Code::InvalidArgument
+                if err
+                    .metadata()
+                    .contains_key(FILTER_UPDATE_LIMIT_METADATA_KEY) =>
+            {
+                Self::FilterUpdateLimitExceeded {
+                    description: err.message().to_string(),
+                }
+            }
             tonic::Code::InvalidArgument => Self::bad_input(format!("InvalidArgument: {err}")),
             tonic::Code::AlreadyExists => Self::bad_input(format!("AlreadyExists: {err}")),
             tonic::Code::NotFound => Self::not_found(err.to_string()),

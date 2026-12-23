@@ -1539,6 +1539,14 @@ pub struct StrictModeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upsert_max_batchsize: Option<usize>,
 
+    /// Max number of points an update by filter (e.g. delete or set payload by filter) may affect
+    /// in one shard. Every shard checks this on its own before it applies the update, so other
+    /// shards may have applied their part when the request is refused. Split larger updates with
+    /// a `slice` filter condition. Updates by point id are not affected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[validate(range(min = 1))]
+    pub max_filter_update_points: Option<usize>,
+
     /// Max batchsize when searching
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_max_batchsize: Option<usize>,
@@ -1623,6 +1631,7 @@ impl Hash for StrictModeConfig {
             // We skip hashing this field because we cannot reliably hash a float
             search_max_oversampling: _,
             upsert_max_batchsize,
+            max_filter_update_points,
             search_max_batchsize,
             max_collection_vector_size_bytes,
             read_rate_limit,
@@ -1645,6 +1654,7 @@ impl Hash for StrictModeConfig {
         search_max_hnsw_ef.hash(state);
         search_allow_exact.hash(state);
         upsert_max_batchsize.hash(state);
+        max_filter_update_points.hash(state);
         search_max_batchsize.hash(state);
         max_collection_vector_size_bytes.hash(state);
         read_rate_limit.hash(state);
@@ -1713,6 +1723,15 @@ pub struct StrictModeConfigOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(false)]
     pub upsert_max_batchsize: Option<usize>,
+
+    /// Max number of points an update by filter (e.g. delete or set payload by filter) may affect
+    /// in one shard. Every shard checks this on its own before it applies the update, so other
+    /// shards may have applied their part when the request is refused. Split larger updates with
+    /// a `slice` filter condition. Updates by point id are not affected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[anonymize(false)]
+    pub max_filter_update_points: Option<usize>,
+
     /// Max batchsize when searching
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(false)]
@@ -1787,6 +1806,7 @@ impl From<StrictModeConfig> for StrictModeConfigOutput {
             search_allow_exact,
             search_max_oversampling,
             upsert_max_batchsize,
+            max_filter_update_points,
             search_max_batchsize,
             max_collection_vector_size_bytes,
             read_rate_limit,
@@ -1812,6 +1832,7 @@ impl From<StrictModeConfig> for StrictModeConfigOutput {
             search_allow_exact,
             search_max_oversampling,
             upsert_max_batchsize,
+            max_filter_update_points,
             search_max_batchsize,
             max_collection_vector_size_bytes,
             read_rate_limit,

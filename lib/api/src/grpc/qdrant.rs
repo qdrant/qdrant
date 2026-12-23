@@ -1226,6 +1226,13 @@ pub struct StrictModeConfig {
     /// of the request filter must then contain a `match` (`value` or `any`) condition on one of the tenant keys.
     #[prost(bool, optional, tag = "23")]
     pub require_tenant_filter: ::core::option::Option<bool>,
+    /// Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard.
+    /// Every shard checks this on its own before it applies the update, so other shards may have applied their part
+    /// when the request is refused. Split larger updates with a `slice` filter condition.
+    /// Updates by point id are not affected.
+    #[prost(uint64, optional, tag = "24")]
+    #[validate(range(min = 1))]
+    pub max_filter_update_points: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]

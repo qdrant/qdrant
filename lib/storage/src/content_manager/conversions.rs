@@ -15,7 +15,8 @@ use collection::operations::conversions::{
     rescoring_strategy_from_proto, sharding_method_from_proto,
 };
 use collection::operations::types::{
-    INSUFFICIENT_STORAGE_METADATA_KEY, SparseVectorsConfig, VectorsConfigDiff,
+    FILTER_UPDATE_LIMIT_METADATA_KEY, INSUFFICIENT_STORAGE_METADATA_KEY, SparseVectorsConfig,
+    VectorsConfigDiff,
 };
 use segment::types::{StrictModeConfig, StrictModeMultivectorConfig, StrictModeSparseConfig};
 use tonic::Status;
@@ -66,6 +67,10 @@ impl From<StorageError> for Status {
                 // back into an error.
                 metadata_headers.insert(INSUFFICIENT_STORAGE_METADATA_KEY, "1".to_string());
                 tonic::Code::ResourceExhausted
+            }
+            StorageError::FilterUpdateLimitExceeded { .. } => {
+                metadata_headers.insert(FILTER_UPDATE_LIMIT_METADATA_KEY, "1".to_string());
+                tonic::Code::InvalidArgument
             }
         };
         let mut status = Status::new(error_code, error.to_string());
@@ -161,6 +166,7 @@ pub fn strict_mode_from_api(value: grpc::StrictModeConfig) -> StrictModeConfig {
         search_allow_exact,
         search_max_oversampling,
         upsert_max_batchsize,
+        max_filter_update_points,
         search_max_batchsize,
         max_collection_vector_size_bytes,
         read_rate_limit,
@@ -185,6 +191,7 @@ pub fn strict_mode_from_api(value: grpc::StrictModeConfig) -> StrictModeConfig {
         search_allow_exact,
         search_max_oversampling: search_max_oversampling.map(f64::from),
         upsert_max_batchsize: upsert_max_batchsize.map(|i| i as usize),
+        max_filter_update_points: max_filter_update_points.map(|i| i as usize),
         search_max_batchsize: search_max_batchsize.map(|i| i as usize),
         max_collection_vector_size_bytes: max_collection_vector_size_bytes.map(|i| i as usize),
         read_rate_limit: read_rate_limit.map(|i| i as usize),
@@ -413,6 +420,33 @@ impl From<ConsensusThreadStatus> for grpc::ConsensusThreadStatus {
 
 #[cfg(test)]
 mod tests {
+    /// The replica set must recognize a refusal of a remote replica
+    #[test]
+    fn filter_update_limit_error_grpc_roundtrip() {
+        use collection::operations::types::CollectionError;
+
+        let err = CollectionError::FilterUpdateLimitExceeded {
+            description: "too many points".to_string(),
+        };
+        let status = tonic::Status::from(StorageError::from(err));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let err = CollectionError::from(status);
+        assert!(err.is_filter_update_limit_exceeded());
+        assert_eq!(err.to_string(), "too many points");
+
+        // Partial failures must be reported as such
+        let err = StorageError::from(CollectionError::InconsistentShardFailure {
+            shards_total: 2,
+            shards_failed: 1,
+            first_err: Box::new(err),
+        });
+        assert!(err.to_string().contains("1 out of 2 shards"), "{err}");
+        assert!(err.to_string().contains("too many points"), "{err}");
+
+        let status = tonic::Status::from(StorageError::bad_request("other"));
+        assert!(!CollectionError::from(status).is_filter_update_limit_exceeded());
+    }
+
     use super::*;
 
     fn create_request(

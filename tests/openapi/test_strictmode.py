@@ -2709,3 +2709,95 @@ def test_strict_mode_payload_index_count(collection_name):
             }
         }
     ).raise_for_status()
+
+def test_strict_mode_max_filter_update_points(collection_name):
+    n_points = 100
+    max_points = 20
+    red = {"key": "color", "match": {"value": "red"}}
+
+    def request(path, body, method="POST"):
+        return request_with_validation(
+            api=f"/collections/{{collection_name}}/points{path}",
+            method=method,
+            path_params={"collection_name": collection_name},
+            query_params={"wait": "true"} if path not in ("/count", "/scroll") else None,
+            body=body,
+        )
+
+    def count(*must):
+        response = request("/count", {"filter": {"must": list(must)}})
+        response.raise_for_status()
+        return response.json()["result"]["count"]
+
+    def assert_rejected(response, matched=n_points):
+        assert response.status_code == 400, response.text
+        error = response.json()["status"]["error"]
+        assert f"too many points in one shard ({matched} > {max_points})" in error
+        assert "`slice`" in error
+        return error
+
+    request("", {
+        "points": [
+            {"id": i, "vector": [0.1, 0.2, 0.3, 0.4], "payload": {"color": "red"}}
+            for i in range(1000, 1000 + n_points)
+        ],
+    }, method="PUT").raise_for_status()
+
+    # Limit must be positive
+    assert not request_with_validation(
+        api="/collections/{collection_name}",
+        method="PATCH",
+        path_params={"collection_name": collection_name},
+        body={"strict_mode_config": {"max_filter_update_points": 0}},
+    ).ok
+
+    # Not enforced if strict mode is disabled
+    set_strict_mode(collection_name, {"enabled": False, "max_filter_update_points": max_points})
+    request("/payload", {"payload": {"a": 1}, "filter": {"must": [red]}}).raise_for_status()
+
+    set_strict_mode(collection_name, {"enabled": True})
+    assert get_strict_mode(collection_name)["max_filter_update_points"] == max_points
+
+    # All kinds of filtered updates are rejected
+    by_filter = {"filter": {"must": [red]}}
+    assert_rejected(request("/delete", by_filter))
+    assert_rejected(request("/payload", {"payload": {"b": 1}, **by_filter}))
+    assert_rejected(request("/payload", {"payload": {"b": 1}, **by_filter}, method="PUT"))
+    assert_rejected(request("/payload/delete", {"keys": ["color"], **by_filter}))
+    assert_rejected(request("/payload/clear", by_filter))
+    assert_rejected(request("/vectors/delete", {"vector": [""], **by_filter}))
+
+    # Nothing was applied
+    assert count(red) == n_points
+    assert count({"is_empty": {"key": "b"}}, red) == n_points
+
+    # Operations of a batch are applied one by one, also the ones before the refused one
+    assert_rejected(request("/batch", {
+        "operations": [
+            {"set_payload": {"payload": {"d": 1}, "points": [1000]}},
+            {"delete": by_filter},
+        ],
+    }))
+    assert count(red) == n_points
+    assert count({"is_empty": {"key": "d"}}, red) == n_points - 1
+
+    # Updates by id are not affected, also if there is an (ignored) filter
+    ids = list(range(1000, 1000 + n_points))
+    request("/payload", {"payload": {"c": 1}, "points": ids}).raise_for_status()
+    request("/payload", {"payload": {"c": 1}, "points": ids, **by_filter}).raise_for_status()
+
+    # A slice that is still too large suggests a larger total
+    slice_of_2 = {"slice": {"total": 2, "index": 0}}
+    matched = count(red, slice_of_2)
+    error = assert_rejected(request("/delete", {"filter": {"must": [red, slice_of_2]}}), matched)
+    suggested_total = 2 * -(-2 * matched // max_points)
+    assert f'"total": {suggested_total}' in error
+
+    # Following the suggestion of the error applies the whole update
+    error = assert_rejected(request("/delete", by_filter))
+    assert '"total": 10' in error
+    for index in range(10):
+        request("/delete", {
+            "filter": {"must": [red, {"slice": {"total": 10, "index": index}}]},
+        }).raise_for_status()
+    assert count(red) == 0
