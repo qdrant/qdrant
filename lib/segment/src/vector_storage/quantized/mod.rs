@@ -8,4 +8,5 @@ pub(crate) mod quantized_ram_storage;
 mod quantized_scorer_builder;
 pub mod quantized_storage;
 pub mod quantized_vectors;
+mod query_preprocessor;
 pub(crate) mod update_only;

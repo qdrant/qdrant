@@ -1,19 +1,14 @@
-use std::borrow::Cow;
-
 use common::ambient::hw::{self, HwScale};
 use common::typelevel::False;
 use common::types::{PointOffsetType, ScoreType};
 use quantization::EncodedVectors;
 
 use crate::common::operation_error::OperationResult;
-use crate::data_types::named_vectors::CowMultiVector;
-use crate::data_types::primitive::PrimitiveVectorElement;
-use crate::data_types::vectors::{MultiDenseVectorInternal, TypedMultiDenseVector};
-use crate::spaces::metric::Metric;
-use crate::types::QuantizationConfig;
+use crate::data_types::vectors::MultiDenseVectorInternal;
 use crate::vector_storage::quantized::quantized_multivector_storage::{
     MultivectorOffset, MultivectorOffsetsStorage, QuantizedMultivectorStorage,
 };
+use crate::vector_storage::quantized::query_preprocessor::QueryPreprocessor;
 use crate::vector_storage::query::{Query, TransformInto};
 use crate::vector_storage::query_scorer::QueryScorer;
 
@@ -35,54 +30,27 @@ where
     OffsetStorage: MultivectorOffsetsStorage,
     TQuery: Query<Vec<QuantizedStorage::EncodedQuery>>,
 {
-    pub fn new_multi<TElement, TMetric, TOriginalQuery, TInputQuery>(
+    pub fn new_multi<TInputQuery>(
         raw_query: TInputQuery,
         quantized_multivector_storage: &'a QuantizedMultivectorStorage<
             QuantizedStorage,
             OffsetStorage,
         >,
-        quantization_config: &QuantizationConfig,
+        preprocessor: &QueryPreprocessor<'_>,
     ) -> Self
     where
-        TElement: PrimitiveVectorElement,
-        TMetric: Metric<TElement>,
-        TOriginalQuery: Query<TypedMultiDenseVector<TElement>>
-            + TransformInto<
-                TQuery,
-                TypedMultiDenseVector<TElement>,
-                Vec<QuantizedStorage::EncodedQuery>,
-            > + Clone,
-        TInputQuery: Query<MultiDenseVectorInternal>
-            + TransformInto<TOriginalQuery, MultiDenseVectorInternal, TypedMultiDenseVector<TElement>>,
+        TInputQuery:
+            TransformInto<TQuery, MultiDenseVectorInternal, Vec<QuantizedStorage::EncodedQuery>>,
     {
-        let original_query: TOriginalQuery = raw_query
+        let query = raw_query
             .transform(&|vector| {
-                let mut preprocessed = Vec::new();
-                for slice in vector.multi_vectors() {
-                    preprocessed.extend_from_slice(&TMetric::preprocess(slice.to_vec()));
-                }
-                let preprocessed = MultiDenseVectorInternal::new(preprocessed, vector.dim);
-                let converted =
-                    TElement::from_float_multivector(CowMultiVector::Owned(preprocessed))
-                        .to_owned();
-                Ok(converted)
-            })
-            .unwrap();
-
-        let query: TQuery = original_query
-            .transform(&|original_vector| {
-                let original_vector_prequantized = TElement::quantization_preprocess(
-                    quantization_config,
-                    TMetric::distance(),
-                    Cow::Borrowed(&original_vector.flattened_vectors),
-                );
-                Ok(quantized_multivector_storage.encode_query(&original_vector_prequantized))
+                Ok(quantized_multivector_storage.encode_query(&preprocessor.multi_dense(vector)))
             })
             .unwrap();
 
         Self {
             hw: HwScale {
-                cpu: size_of::<TElement>(),
+                cpu: preprocessor.element_size(),
                 vector_io_read: usize::from(quantized_multivector_storage.is_cold()),
             },
             query,
