@@ -60,6 +60,7 @@
 //! (`ladder-bench`) and queried from there: `LADDER_S3_REGION`, `LADDER_S3_ENDPOINT` (for an
 //! S3-compatible server), `LADDER_S3_EXPRESS=1` for a directory bucket, credentials from the
 //! AWS default chain. The uploaded objects are deleted at the end unless `LADDER_S3_KEEP=1`.
+//! `LADDER_S3_SERVER` is a free-text name of the server, copied into the result rows.
 
 #[path = "ladder_cold/npy.rs"]
 mod npy;
@@ -850,8 +851,11 @@ struct PassStats {
     queries: usize,
     recall: f64,
     requests: f64,
-    /// Bytes the remote returned.
+    /// Bytes the remote returned: as the local files were read, or the counters of the remote
+    /// when the remote is not the local files (the object store).
     bytes: f64,
+    /// Bytes by the request counters of the remote.
+    bytes_counted: f64,
     rounds: f64,
     rounds_max: usize,
     ms_p50: f64,
@@ -947,6 +951,7 @@ impl Bench<'_> {
             hits += query_hits;
             expected += query_expected;
             out.requests += cost.requests.total().started as f64;
+            out.bytes_counted += cost.requests.total().bytes as f64;
             let io = take_file_io();
             out.files.add(&GroupBytes::of(&self.path, &io));
             for (path, file) in &io {
@@ -971,7 +976,12 @@ impl Bench<'_> {
             entry.0 /= n;
             entry.1 /= n;
         }
-        out.bytes = out.files.total();
+        out.bytes_counted /= n;
+        out.bytes = if out.per_file.is_empty() {
+            out.bytes_counted
+        } else {
+            out.files.total()
+        };
         out.rounds /= n;
         out.ms_p50 = percentile(&millis, 50);
         out.ms_p99 = percentile(&millis, 99);
@@ -1082,6 +1092,7 @@ impl Bench<'_> {
                 "recall": pass.recall,
                 "requests": pass.requests,
                 "bytes": pass.bytes,
+                "bytes_counted": pass.bytes_counted,
                 "bytes_by_files": pass.files.json(),
                 "files_mean": pass
                     .per_file
@@ -1096,7 +1107,11 @@ impl Bench<'_> {
                 "rounds_max": pass.rounds_max,
                 "ms_p50": pass.ms_p50,
                 "ms_p99": pass.ms_p99,
-                "ms_note": MS_NOTE,
+                "ms_note": if mode_name == "s3" {
+                    "object store over HTTP, no cache; wall times are those of this endpoint"
+                } else {
+                    MS_NOTE
+                },
             }),
         );
     }
@@ -1108,13 +1123,14 @@ impl Bench<'_> {
         segment: &ReadOnlySegment<S>,
         stats: &RemoteIoStats,
         report: &mut Report,
+        mode_name: &str,
     ) {
         Self::print_pass_header();
         for (case_index, knob, top) in self.combinations("nocache") {
             let params = knob.apply();
             let all = self.cases[case_index].queries.len();
             let pass = self.pass(segment, stats, case_index, top, params.as_ref(), all);
-            self.emit_pass(report, "no_cache", (case_index, knob, top), &pass);
+            self.emit_pass(report, mode_name, (case_index, knob, top), &pass);
         }
     }
 
@@ -1721,6 +1737,10 @@ fn main() {
     base.insert("dim".to_owned(), json!(dim));
     base.insert("distance".to_owned(), json!(cfg.distance_name()));
     base.insert("variant".to_owned(), json!(cfg.variant.name()));
+    if let Ok(server) = std::env::var("LADDER_S3_SERVER") {
+        // What answers at `LADDER_S3_ENDPOINT`, in words, for whoever reads the rows of mode `s3`
+        base.insert("s3_server".to_owned(), json!(server));
+    }
     if cfg.variant == Variant::Ladder {
         base.insert(
             "kmeans_train_points".to_owned(),
@@ -1821,7 +1841,7 @@ fn main() {
     if cfg.has_phase("nocache") {
         println!("# local files as the remote, no cache: every read is a request");
         let (remote, stats) = bench.open_no_cache(&mut report);
-        bench.sweep(&remote, &stats, &mut report);
+        bench.sweep(&remote, &stats, &mut report, "no_cache");
         drop(remote);
         println!("{}", memory_line());
     }
@@ -1895,11 +1915,53 @@ fn run_s3(bench: &Bench<'_>, bucket: String, report: &mut Report) {
         )
         .expect("read-only open over S3")
     });
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    println!("open: {open_cost}; {open_ms:.0} ms");
+    let s3_note = "object store over HTTP, no cache; wall times are those of this endpoint";
+    let mut fields = cost_json(&open_cost);
+    fields["mode"] = json!("s3");
+    fields["ms"] = json!(open_ms);
+    fields["ms_note"] = json!(s3_note);
+    report.emit("open", fields);
+
+    // The first query after the open, before anything else is read
+    let (case_index, knob, top) = bench.combinations("nocache")[0];
+    let params = knob.apply();
+    let (query, _) = bench.cases[case_index].queries[0];
+    let filter = bench.filters[case_index][0].as_ref();
+    let started = Instant::now();
+    let (found, cost) = measure(&stats, || {
+        search(
+            &remote,
+            &bench.queries[query].vector,
+            filter,
+            top,
+            params.as_ref(),
+        )
+    });
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (hits, expected) = bench.hits(case_index, 0, top, &found);
     println!(
-        "open: {open_cost}; {:.0} ms",
-        started.elapsed().as_secs_f64() * 1000.0,
+        "first query | {} | {} | {top} | {hits} of {expected} exact | {cost} | {ms:.1} ms",
+        bench.cases[case_index].name,
+        knob.label(),
     );
-    bench.sweep(&remote, &stats, report);
+    let mut fields = cost_json(&cost);
+    fields["mode"] = json!("s3");
+    fields["case"] = json!(bench.cases[case_index].name);
+    fields["knobs"] = knob.json();
+    fields["knobs_label"] = json!(knob.label());
+    fields["top"] = json!(top);
+    fields["query"] = json!(0);
+    fields["found"] = json!(found.len());
+    fields["hits"] = json!(hits);
+    fields["expected"] = json!(expected);
+    fields["ms"] = json!(ms);
+    fields["open_ms"] = json!(open_ms);
+    fields["ms_note"] = json!(s3_note);
+    report.emit("first_query", fields);
+
+    bench.sweep(&remote, &stats, report, "s3");
     drop(remote);
 
     if std::env::var("LADDER_S3_KEEP").as_deref() != Ok("1") {
