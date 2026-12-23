@@ -173,9 +173,8 @@ impl TableOfContent {
         // under writes leaves an extra segment behind.
         //
         // Recreating also clears optimizer errors, and re-sending an unchanged config is how
-        // users restart failed optimizers, so keep doing it while an error is recorded.
-        let recreate_optimizers = config_before.is_core_config_updated(&config_after)
-            || collection.has_optimizer_errors().await;
+        // users restart failed optimizers, so keep doing it on shards that have an error.
+        let recreate_optimizers = config_before.is_core_config_updated(&config_after);
 
         let UpdateCollection {
             vectors,
@@ -232,11 +231,11 @@ impl TableOfContent {
         // awaited), which would otherwise stall the consensus loop and can take down a cluster.
         if recreate_optimizers {
             collection.recreate_optimizers_background();
+        } else {
+            // Also wakes up the optimizers. Re-sending an unchanged config is how users start
+            // optimizations that wait for a trigger, e.g. after a restart.
+            collection.recreate_failed_or_trigger_optimizers_background();
         }
-
-        // Wake up the optimizers, as any update does. Re-sending an unchanged config is how
-        // users start optimizations that wait for a trigger, e.g. after a restart.
-        collection.trigger_optimizers().await;
         Ok(true)
     }
 

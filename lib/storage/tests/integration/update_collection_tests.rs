@@ -183,6 +183,61 @@ fn check_update_after_restart(send_update: impl FnOnce(&Handle, &Dispatcher)) {
     assert_eq!(status, CollectionStatus::Yellow);
 }
 
+/// A busy shard must not block a config update, because that would block consensus
+#[test]
+fn update_does_not_wait_for_busy_shard() {
+    let (_storage_dir, handle, dispatcher) = new_dispatcher();
+    create_collection(&handle, &dispatcher, "test", None);
+    let shards_holder = get_collection(&handle, &dispatcher, "test").shards_holder();
+    let replica_set = handle.block_on(async { shards_holder.read().await.get_shard(0).cloned() });
+    let replica_set = replica_set.unwrap();
+
+    let local_optimizers = || {
+        handle
+            .block_on(replica_set.local_optimizers_for_test())
+            .unwrap()
+    };
+    let optimizers_before = local_optimizers();
+
+    let local_guard = handle.block_on(replica_set.lock_local_for_test());
+    let (done_sender, done_receiver) = std::sync::mpsc::channel();
+    let update_handle = handle.clone();
+    std::thread::spawn(move || {
+        // Unchanged config first, then a changed one. Both in consensus and standalone mode.
+        for segment_number in [2, 3] {
+            let diff = OptimizersConfigDiff {
+                default_segment_number: Some(segment_number),
+                ..unchanged_optimizers()
+            };
+            let action = Action::UpdateCollectionConfig {
+                collection: "test".into(),
+                diff: Box::new(CollectionConfigDiff::Optimizers(diff.clone())),
+            };
+            let pass = new_unchecked_verification_pass();
+            let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+            toc.apply_action(action).unwrap();
+
+            let update = UpdateCollection {
+                optimizers_config: Some(diff),
+                ..empty_update()
+            };
+            submit_update(&update_handle, &dispatcher, update);
+        }
+        // Return the dispatcher, dropping it stops the background tasks
+        let _ = done_sender.send(dispatcher);
+    });
+    let result = done_receiver.recv_timeout(Duration::from_secs(10));
+    drop(local_guard);
+    let _dispatcher = result.expect("config update must not wait for a busy shard");
+
+    // The requests are merged, the changed config must still recreate the optimizers
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::ptr_eq(&optimizers_before, &local_optimizers()) {
+        assert!(Instant::now() < deadline, "optimizers must be recreated");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// An update with no diffs: `{}`.
 fn empty_update() -> UpdateCollection {
     UpdateCollection {

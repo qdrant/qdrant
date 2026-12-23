@@ -1,5 +1,6 @@
 use std::cmp;
 use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use common::ambient::AmbientFutureExt;
@@ -11,8 +12,8 @@ use semver::Version;
 use shard::count::CountRequestInternal;
 use shard::operations::optimization::{OptimizationsRequestOptions, OptimizationsResponse};
 
-use super::Collection;
 use super::shard_transfer::AbortShardTransferScope;
+use super::{Collection, RecreateOptimizersState};
 use crate::config::{CollectionParams, RescoringStrategy};
 use crate::operations::config_diff::*;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
@@ -407,6 +408,18 @@ impl Collection {
     }
 
     pub fn recreate_optimizers_background(&self) {
+        self.recreate_optimizers_state
+            .recreate_all
+            .store(true, Ordering::Release);
+        self.recreate_failed_or_trigger_optimizers_background();
+    }
+
+    /// Like [`Self::recreate_optimizers_background`], but only recreate failed optimizers, and
+    /// trigger all others.
+    ///
+    /// Both wait for the local shard, which can be busy for a long time, so it must not block
+    /// consensus either.
+    pub fn recreate_failed_or_trigger_optimizers_background(&self) {
         // Single-flight: only spawn a task if none is running. Otherwise the request is coalesced
         // into a queued re-run handled by the task that is already running.
         if !self.recreate_optimizers_state.request() {
@@ -421,7 +434,12 @@ impl Collection {
                 // Run the recreation as a child task, so a panic is contained (surfaced as a
                 // `JoinError`) and never unwinds the coordinator loop below - which would otherwise
                 // leave `running` stuck and wedge all future recreations.
-                match tokio::task::spawn(Self::recreate_optimizers(shards_holder.clone())).await {
+                match tokio::task::spawn(Self::recreate_optimizers(
+                    shards_holder.clone(),
+                    recreate_state.clone(),
+                ))
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => log::error!(
                         "Failed to recreate optimizers for collection {collection_id} in background: {err}",
@@ -450,7 +468,12 @@ impl Collection {
     /// # Cancel safety
     ///
     /// This method is not cancel safe and must be run to completion. Early cancellation may result in dead workers.
-    async fn recreate_optimizers(shards_holder: SharedShardHolder) -> CollectionResult<()> {
+    async fn recreate_optimizers(
+        shards_holder: SharedShardHolder,
+        recreate_state: Arc<RecreateOptimizersState>,
+    ) -> CollectionResult<()> {
+        let recreate_all = recreate_state.recreate_all.swap(false, Ordering::AcqRel);
+
         // Don't hold the shards holder lock while shards stop their optimizations. That can take a
         // while, and blocks changes that need the write lock, such as creating a shard key.
         //
@@ -458,9 +481,13 @@ impl Collection {
         // config that is already updated. Shards removed after this point are stopped first,
         // which takes their local shard, so the restart doesn't start their workers again.
         let replica_sets: Vec<_> = shards_holder.read().await.all_shards().cloned().collect();
-        let updates = replica_sets
-            .iter()
-            .map(|replica_set| replica_set.on_optimizer_config_update());
+        let updates = replica_sets.iter().map(|replica_set| async move {
+            if recreate_all {
+                replica_set.on_optimizer_config_update().await
+            } else {
+                replica_set.recreate_failed_or_trigger_optimizers().await
+            }
+        });
 
         // `on_optimizer_config_update` is *not* cancel safe: once a shard has stopped its update
         // workers it must reach `run_workers` before the future is dropped. `try_join_all` cancels
