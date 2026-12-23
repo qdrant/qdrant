@@ -1136,7 +1136,7 @@ impl CollectionError {
         matches!(self, Self::PreConditionFailed { .. })
     }
 
-    /// Whether a shard refused the update because of `max_filter_update_points_per_shard`.
+    /// Whether a shard refused the update because of `max_filter_update_points`.
     pub fn is_filter_update_limit_exceeded(&self) -> bool {
         #[expect(clippy::wildcard_enum_match_arm, reason = "error handling")]
         match self {

@@ -2710,7 +2710,7 @@ def test_strict_mode_payload_index_count(collection_name):
         }
     ).raise_for_status()
 
-def test_strict_mode_max_filter_update_points_per_shard(collection_name):
+def test_strict_mode_max_filter_update_points(collection_name):
     n_points = 100
     max_points = 20
     red = {"key": "color", "match": {"value": "red"}}
@@ -2748,15 +2748,15 @@ def test_strict_mode_max_filter_update_points_per_shard(collection_name):
         api="/collections/{collection_name}",
         method="PATCH",
         path_params={"collection_name": collection_name},
-        body={"strict_mode_config": {"max_filter_update_points_per_shard": 0}},
+        body={"strict_mode_config": {"max_filter_update_points": 0}},
     ).ok
 
     # Not enforced if strict mode is disabled
-    set_strict_mode(collection_name, {"enabled": False, "max_filter_update_points_per_shard": max_points})
+    set_strict_mode(collection_name, {"enabled": False, "max_filter_update_points": max_points})
     request("/payload", {"payload": {"a": 1}, "filter": {"must": [red]}}).raise_for_status()
 
     set_strict_mode(collection_name, {"enabled": True})
-    assert get_strict_mode(collection_name)["max_filter_update_points_per_shard"] == max_points
+    assert get_strict_mode(collection_name)["max_filter_update_points"] == max_points
 
     # All kinds of filtered updates are rejected
     by_filter = {"filter": {"must": [red]}}

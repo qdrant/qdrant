@@ -341,7 +341,7 @@ storage:
 
       # Max number of points an update by filter (eg. delete by filter) may affect in one shard.
       # Larger updates are refused and must be split with a `slice` filter condition.
-      #max_filter_update_points_per_shard: null
+      #max_filter_update_points: null
 
       # Require filter-based reads (eg. search, scroll) to have a top-level `must` match condition
       # on a tenant key, if the collection has a payload index with `is_tenant: true`.

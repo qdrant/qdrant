@@ -559,7 +559,7 @@ message StrictModeConfig {
   // Every shard checks this on its own before it applies the update, so other shards may have applied their part
   // when the request is refused. Split larger updates with a `slice` filter condition.
   // Updates by point id are not affected.
-  optional uint64 max_filter_update_points_per_shard = 24;
+  optional uint64 max_filter_update_points = 24;
 }
 
 message StrictModeSparseConfig {

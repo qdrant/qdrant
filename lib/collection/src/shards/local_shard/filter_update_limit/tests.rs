@@ -43,7 +43,7 @@ async fn fixture(enabled: bool, limit: Option<usize>) -> (LocalShard, TempDir) {
     let mut config = create_collection_config();
     config.strict_mode_config = Some(StrictModeConfig {
         enabled: Some(enabled),
-        max_filter_update_points_per_shard: limit,
+        max_filter_update_points: limit,
         ..Default::default()
     });
 

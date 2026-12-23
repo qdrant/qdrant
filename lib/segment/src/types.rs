@@ -1545,7 +1545,7 @@ pub struct StrictModeConfig {
     /// a `slice` filter condition. Updates by point id are not affected.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[validate(range(min = 1))]
-    pub max_filter_update_points_per_shard: Option<usize>,
+    pub max_filter_update_points: Option<usize>,
 
     /// Max batchsize when searching
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1631,7 +1631,7 @@ impl Hash for StrictModeConfig {
             // We skip hashing this field because we cannot reliably hash a float
             search_max_oversampling: _,
             upsert_max_batchsize,
-            max_filter_update_points_per_shard,
+            max_filter_update_points,
             search_max_batchsize,
             max_collection_vector_size_bytes,
             read_rate_limit,
@@ -1654,7 +1654,7 @@ impl Hash for StrictModeConfig {
         search_max_hnsw_ef.hash(state);
         search_allow_exact.hash(state);
         upsert_max_batchsize.hash(state);
-        max_filter_update_points_per_shard.hash(state);
+        max_filter_update_points.hash(state);
         search_max_batchsize.hash(state);
         max_collection_vector_size_bytes.hash(state);
         read_rate_limit.hash(state);
@@ -1730,7 +1730,7 @@ pub struct StrictModeConfigOutput {
     /// a `slice` filter condition. Updates by point id are not affected.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(false)]
-    pub max_filter_update_points_per_shard: Option<usize>,
+    pub max_filter_update_points: Option<usize>,
 
     /// Max batchsize when searching
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1806,7 +1806,7 @@ impl From<StrictModeConfig> for StrictModeConfigOutput {
             search_allow_exact,
             search_max_oversampling,
             upsert_max_batchsize,
-            max_filter_update_points_per_shard,
+            max_filter_update_points,
             search_max_batchsize,
             max_collection_vector_size_bytes,
             read_rate_limit,
@@ -1832,7 +1832,7 @@ impl From<StrictModeConfig> for StrictModeConfigOutput {
             search_allow_exact,
             search_max_oversampling,
             upsert_max_batchsize,
-            max_filter_update_points_per_shard,
+            max_filter_update_points,
             search_max_batchsize,
             max_collection_vector_size_bytes,
             read_rate_limit,

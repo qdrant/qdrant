@@ -1,5 +1,5 @@
 //! Strict mode limit on the number of points an update by filter may affect in one shard
-//! (`max_filter_update_points_per_shard`).
+//! (`max_filter_update_points`).
 //!
 //! The filter is resolved into a list of point ids that is written as a single WAL record and
 //! applied at once. A large list is a large WAL record, and a burst of points moved into
@@ -24,7 +24,7 @@ use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 
-/// Whether a replica checks `max_filter_update_points_per_shard`.
+/// Whether a replica checks `max_filter_update_points`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterUpdateLimitCheck {
     Enforce,
@@ -75,7 +75,7 @@ impl LocalShard {
             .strict_mode_config
             .as_ref()
             .filter(|config| config.enabled == Some(true))
-            .and_then(|config| config.max_filter_update_points_per_shard)?;
+            .and_then(|config| config.max_filter_update_points)?;
 
         match operation.estimate_effect_area() {
             OperationEffectArea::Filter(filter) => Some(FilterUpdateLimit {

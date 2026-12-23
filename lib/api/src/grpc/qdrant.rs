@@ -1229,7 +1229,7 @@ pub struct StrictModeConfig {
     /// Updates by point id are not affected.
     #[prost(uint64, optional, tag = "24")]
     #[validate(range(min = 1))]
-    pub max_filter_update_points_per_shard: ::core::option::Option<u64>,
+    pub max_filter_update_points: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]

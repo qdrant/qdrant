@@ -63,7 +63,7 @@ impl LocalShard {
     /// can be awaited via [`await_update_result`] after dropping any outer
     /// read guards on the replica set.
     ///
-    /// `limit_check` decides if `max_filter_update_points_per_shard` applies to this replica.
+    /// `limit_check` decides if `max_filter_update_points` applies to this replica.
     pub async fn submit_update(
         &self,
         operation: OperationWithClockTag,

@@ -247,7 +247,7 @@ def test_write_rate_limiting_across_node(tmp_path: pathlib.Path):
     raise AssertionError("rate limiter was never triggered")
 
 
-def test_strict_mode_max_filter_update_points_per_shard(tmp_path: pathlib.Path):
+def test_strict_mode_max_filter_update_points(tmp_path: pathlib.Path):
     """
     Every replica checks the points that match in its shard. A refusal must reach the client from
     any peer, also if the peer has no replica of the shard, and must not deactivate replicas.
@@ -262,7 +262,7 @@ def test_strict_mode_max_filter_update_points_per_shard(tmp_path: pathlib.Path):
         shard_number=1,
         replication_factor=2,
         sharding_method="custom",
-        strict_mode={"enabled": True, "max_filter_update_points_per_shard": 100},
+        strict_mode={"enabled": True, "max_filter_update_points": 100},
     )
     wait_collection_exists_and_active_on_all_peers(
         collection_name=COLLECTION_NAME, peer_api_uris=peer_api_uris
@@ -337,7 +337,7 @@ def test_strict_mode_max_filter_update_points_partially_applied(tmp_path: pathli
         collection=COLLECTION_NAME,
         shard_number=2,
         replication_factor=1,
-        strict_mode={"enabled": True, "max_filter_update_points_per_shard": 1000},
+        strict_mode={"enabled": True, "max_filter_update_points": 1000},
     )
     wait_collection_exists_and_active_on_all_peers(
         collection_name=COLLECTION_NAME, peer_api_uris=peer_api_uris
@@ -354,7 +354,7 @@ def test_strict_mode_max_filter_update_points_partially_applied(tmp_path: pathli
     assert small < large
     assert_http_ok(requests.patch(
         f"{peer_api_uris[0]}/collections/{COLLECTION_NAME}",
-        json={"strict_mode_config": {"max_filter_update_points_per_shard": small}},
+        json={"strict_mode_config": {"max_filter_update_points": small}},
     ))
     wait_for_same_commit(peer_api_uris)
 
