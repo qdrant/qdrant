@@ -97,25 +97,41 @@ enum FilterPlan<'a> {
     /// The points of the filter lie in fewer runs of offsets than there are leaves to probe:
     /// their stage codes are read by offset, then the final records of the best.
     PointCodes(Vec<PointOffsetType>),
-    /// The points of the filter are scattered, too many to read the stage codes of all, and the
-    /// leaves that hold enough of them do not fit the budget: the points are ranked by their own
-    /// leaf, and the stage codes of the best are read by offset, within the request budget.
-    RankedPoints(Vec<PointOffsetType>),
-    /// More leaves are probed, as many times as the filter thins the points out, within the
-    /// byte budget. The points of the filter are known before the leaves are read.
-    Leaves {
-        passes: LeafPasses<'a>,
-        probe: usize,
-    },
+    /// The points of the filter are listed and scattered. Every query probes the leaves that
+    /// hold them, or reads the stage codes of the points of the best leaves by offset.
+    Listed(ListedPoints),
+    /// The points are not listed: more leaves are probed, as many times as the filter thins
+    /// the points out, within the byte budget. The postings of the payload index are read when
+    /// the leaves are.
+    Leaves { filter: &'a Filter, probe: usize },
 }
 
-/// How the leaves plan knows the points of its filter.
-enum LeafPasses<'a> {
-    /// From the postings of the payload index, read when the leaves are.
-    Filter(&'a Filter),
-    /// Listed already.
-    Points(BitVec),
+/// The points of a filter, and where they are among the leaves.
+struct ListedPoints {
+    /// Ascending offsets.
+    points: Vec<PointOffsetType>,
+    /// The same by offset.
+    bits: BitVec,
+    /// Points of the filter in every leaf, by their own leaf.
+    leaf_points: Vec<u32>,
+    /// Points of the filter a query wants in the leaves it probes, and the most leaves it probes.
+    target: usize,
+    max_leaves: usize,
+    /// Stage codes of single points a query reads at most.
+    point_requests: usize,
 }
+
+/// The leaves a search reads.
+enum LeafChoice {
+    /// The best this many by the router.
+    Best(usize),
+    /// These.
+    These(Vec<u32>),
+}
+
+/// Records of a point of a filter in the probed leaves per point whose own leaf is probed, about:
+/// the copies of the points of other leaves come on top.
+const RECORDS_PER_OWN_POINT: usize = 3;
 
 /// A point scored from its final record.
 struct Found {
@@ -134,7 +150,7 @@ impl<S: UniversalRead> LadderData<S> {
         &self,
         query: &[f32],
         top: usize,
-        probe: usize,
+        leaves: LeafChoice,
         knobs: &LadderSearchKnobs,
         is_deleted: impl Fn(PointOffsetType) -> bool,
         filter: LeafFilter<'_>,
@@ -153,11 +169,14 @@ impl<S: UniversalRead> LadderData<S> {
         let dots = self
             .coder
             .dots(query, self.coder.coded().max(self.router.dirs()));
-        let mut leaves = self.router.route(
-            &dots,
-            dot(query, self.coder.mean()),
-            probe.clamp(1, leaf_count),
-        );
+        let mut leaves = match leaves {
+            LeafChoice::Best(probe) => self.router.route(
+                &dots,
+                dot(query, self.coder.mean()),
+                probe.clamp(1, leaf_count),
+            ),
+            LeafChoice::These(leaves) => leaves,
+        };
         leaves.sort_unstable();
 
         // Their records, neighbouring leaves in one range
@@ -269,6 +288,44 @@ impl<S: UniversalRead> LadderData<S> {
             skip: RECORD_ID_BYTES,
             picked,
         })
+    }
+
+    /// The leaves that hold points of a filter, the best for `query` first: as many as hold
+    /// `target` of the points, `max_leaves` at most. `leaf_points` counts the points of the
+    /// filter in every leaf. Returns the leaves and the points of the filter they hold. Reads
+    /// nothing.
+    fn leaves_with_points(
+        &self,
+        query: &[f32],
+        leaf_points: &[u32],
+        target: usize,
+        max_leaves: usize,
+    ) -> (Vec<u32>, usize) {
+        let max_leaves = max_leaves.max(1);
+        let dots = self.coder.dots(query, self.router.dirs());
+        let scores = self.router.scores(&dots, dot(query, self.coder.mean()));
+        let mut ranked: Vec<(f32, u32)> = leaf_points
+            .iter()
+            .zip(&scores)
+            .enumerate()
+            .filter(|&(_, (&points, _))| points > 0)
+            .map(|(leaf, (_, &score))| (score, leaf as u32))
+            .collect();
+        if max_leaves < ranked.len() {
+            ranked.select_nth_unstable_by(max_leaves - 1, |a, b| b.0.total_cmp(&a.0));
+            ranked.truncate(max_leaves);
+        }
+        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let mut leaves = Vec::new();
+        let mut covered = 0usize;
+        for (_, leaf) in ranked {
+            leaves.push(leaf);
+            covered += leaf_points[leaf as usize] as usize;
+            if covered >= target {
+                break;
+            }
+        }
+        (leaves, covered)
     }
 
     /// The `count` of `points` whose own leaves rank best for `query`, by ascending offset.
@@ -506,10 +563,10 @@ where
     let dim = data.config.dim;
 
     let indexed = data.config.indexed_vector_count.max(1);
-    let leaf_points = indexed.div_ceil(data.config.leaf_count.max(1)).max(1);
+    let leaf_points_mean = indexed.div_ceil(data.config.leaf_count.max(1)).max(1);
     let base_probe = knobs.probe_leaves.max(
         top.saturating_mul(LEAF_POINTS_PER_RESULT)
-            .div_ceil(leaf_points),
+            .div_ceil(leaf_points_mean),
     );
 
     let plan = match filter {
@@ -538,32 +595,37 @@ where
                     // A final record cannot be scored without the stage codes of its point
                     FinalNesting::InStageRecords => false,
                 };
-                let wanted = wanted_for(points.len());
-                let probe = wanted.min(budget);
-                // Leaves that hold as many points of the filter as the request budget lets read
-                let ranked_leaves = filter_knobs
-                    .point_requests
-                    .saturating_mul(data.config.leaf_count)
-                    / points.len().max(1);
+                let probe = wanted_for(points.len()).min(budget);
                 if narrow {
                     FilterPlan::Points(points)
                 } else if runs(&points).len() <= probe.max(filter_knobs.point_requests) {
                     FilterPlan::PointCodes(points)
-                } else if wanted > budget && ranked_leaves > budget {
-                    FilterPlan::RankedPoints(points)
                 } else {
+                    let leaves = data.point_leaves()?;
                     let mut bits = BitVec::repeat(false, data.config.final_slots);
+                    let mut leaf_points = vec![0u32; data.config.leaf_count];
                     for &id in &points {
                         bits.set(id as usize, true);
+                        let leaf = leaves.get(id as usize).copied();
+                        if let Some(count) =
+                            leaf.and_then(|leaf| leaf_points.get_mut(leaf as usize))
+                        {
+                            *count += 1;
+                        }
                     }
-                    FilterPlan::Leaves {
-                        passes: LeafPasses::Points(bits),
-                        probe,
-                    }
+                    FilterPlan::Listed(ListedPoints {
+                        points,
+                        bits,
+                        leaf_points,
+                        // As many points of the filter as a search without one sees points
+                        target: base_probe.saturating_mul(leaf_points_mean),
+                        max_leaves: budget,
+                        point_requests: filter_knobs.point_requests,
+                    })
                 }
             } else {
                 FilterPlan::Leaves {
-                    passes: LeafPasses::Filter(filter),
+                    filter,
                     probe: wanted_for(cardinality.exp).min(budget),
                 }
             }
@@ -613,52 +675,77 @@ where
                 }
             };
 
-            let kind = match &plan {
-                FilterPlan::Unfiltered => FilterPlanKind::Unfiltered,
-                FilterPlan::Points(_) => FilterPlanKind::Points,
-                FilterPlan::PointCodes(_) => FilterPlanKind::PointCodes,
-                FilterPlan::RankedPoints(_) => FilterPlanKind::RankedPoints,
-                FilterPlan::Leaves {
-                    passes: _,
-                    probe: _,
-                } => FilterPlanKind::Leaves,
-            };
-            PLAN_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
-            let candidates = match &plan {
-                FilterPlan::Unfiltered => data.candidates(
-                    dense,
-                    top,
-                    base_probe,
-                    knobs,
-                    is_deleted,
-                    LeafFilter::Everything,
-                )?,
+            let (kind, candidates) = match &plan {
+                FilterPlan::Unfiltered => (
+                    FilterPlanKind::Unfiltered,
+                    data.candidates(
+                        dense,
+                        top,
+                        LeafChoice::Best(base_probe),
+                        knobs,
+                        is_deleted,
+                        LeafFilter::Everything,
+                    )?,
+                ),
                 // No stage codes: the final codes of this plan are self-contained
-                FilterPlan::Points(points) => Candidates {
-                    arena: Vec::new(),
-                    stride: 0,
-                    skip: 0,
-                    picked: points.iter().map(|&id| (id, u32::MAX)).collect(),
-                },
-                FilterPlan::PointCodes(points) => {
-                    data.point_candidates(dense, top, knobs, points)?
+                FilterPlan::Points(points) => (
+                    FilterPlanKind::Points,
+                    Candidates {
+                        arena: Vec::new(),
+                        stride: 0,
+                        skip: 0,
+                        picked: points.iter().map(|&id| (id, u32::MAX)).collect(),
+                    },
+                ),
+                FilterPlan::PointCodes(points) => (
+                    FilterPlanKind::PointCodes,
+                    data.point_candidates(dense, top, knobs, points)?,
+                ),
+                FilterPlan::Listed(listed) => {
+                    let (leaves, covered) = data.leaves_with_points(
+                        dense,
+                        &listed.leaf_points,
+                        listed.target,
+                        listed.max_leaves,
+                    );
+                    let by_offset = listed.point_requests.min(listed.points.len());
+                    if covered.saturating_mul(RECORDS_PER_OWN_POINT) < by_offset {
+                        // The leaves within the budget hold too few of the points
+                        let best = data.points_of_best_leaves(dense, &listed.points, by_offset)?;
+                        (
+                            FilterPlanKind::RankedPoints,
+                            data.point_candidates(dense, top, knobs, &best)?,
+                        )
+                    } else {
+                        (
+                            FilterPlanKind::Leaves,
+                            data.candidates(
+                                dense,
+                                top,
+                                LeafChoice::These(leaves),
+                                knobs,
+                                is_deleted,
+                                LeafFilter::Points(&listed.bits),
+                            )?,
+                        )
+                    }
                 }
-                FilterPlan::RankedPoints(points) => {
-                    let requests = filter_knobs().point_requests;
-                    let best = data.points_of_best_leaves(dense, points, requests)?;
-                    data.point_candidates(dense, top, knobs, &best)?
-                }
-                FilterPlan::Leaves { passes, probe } => {
-                    let filter = match passes {
-                        LeafPasses::Filter(filter) => LeafFilter::Checker(
+                FilterPlan::Leaves { filter, probe } => (
+                    FilterPlanKind::Leaves,
+                    data.candidates(
+                        dense,
+                        top,
+                        LeafChoice::Best(*probe),
+                        knobs,
+                        is_deleted,
+                        LeafFilter::Checker(
                             view.payload_index
                                 .filter_context_for_serial_checks(filter)?,
                         ),
-                        LeafPasses::Points(points) => LeafFilter::Points(points),
-                    };
-                    data.candidates(dense, top, *probe, knobs, is_deleted, filter)?
-                }
+                    )?,
+                ),
             };
+            PLAN_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
             let mut found = data.score_final(dense, candidates)?;
             found.sort_unstable_by_key(|found| std::cmp::Reverse(found.scored));
             found.truncate(top);
