@@ -459,29 +459,29 @@ fn test_io_uring_short_write_returns_error() -> UioResult<()> {
     Ok(())
 }
 
-/// Finalize a read of `range` as if the kernel only read the first `bytes_read` bytes of it.
-fn short_read(file: &IoUringFile, range: Range<u64>, bytes_read: u32) -> io::Result<Vec<u8>> {
-    let expected_length = (range.end - range.start) as u32;
-    let (align, kernel_length) = if file.direct_io {
-        let kernel_length = expected_length.next_multiple_of(KERNEL_PAGE_SIZE as u32);
-        (KERNEL_PAGE_SIZE, kernel_length)
-    } else {
-        (1, expected_length)
-    };
+/// Read `range`, but have the kernel read only the first `bytes_read` bytes of it,
+/// so that the read completes short.
+fn short_read(file: &IoUringFile, range: Range<u64>, bytes_read: u64) -> UioResult<Vec<u8>> {
+    let path = file.file.path();
+    let content = fs_err::read(path)?;
 
-    let content = fs_err::read(file.file.path())?;
-    let mut buffer = avec_rt!([align] | 0u8; kernel_length as usize);
-    buffer[..bytes_read as usize]
-        .copy_from_slice(&content[range.start as usize..][..bytes_read as usize]);
+    // Truncate the file, so that the kernel reaches the end of the file early
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(range.start + bytes_read)?;
 
-    let read = Read {
-        file,
-        range,
-        buffer,
-    };
+    let mut rt = IoUringReadRuntime::new()?;
+    let entry = rt.state().read((), file, range, 1);
+    rt.enqueue(entry)?;
+    rt.submit_and_wait(1)?;
 
-    let result = read.finalize(bytes_read)?;
-    Ok(result.to_vec())
+    // The read is finalized only when it is taken from `completed`,
+    // so restore the file before that, to let the rest be read
+    fs_err::write(path, content)?;
+
+    let ((), bytes) = rt.completed().next().expect("read is completed")?;
+    Ok(bytes.to_vec())
 }
 
 /// Read a single range through the pipeline, which always goes through io_uring.
@@ -516,8 +516,8 @@ fn test_io_uring_short_read_is_completed() -> UioResult<()> {
             let expected = &data[PAGE as usize..end as usize];
 
             // Cut short at a block boundary, and within a block
-            for bytes_read in [0, 1, 512, PAGE as u32, PAGE as u32 + 1] {
-                if bytes_read as usize > expected.len() {
+            for bytes_read in [0, 1, 512, PAGE, PAGE + 1] {
+                if bytes_read > end - PAGE {
                     continue;
                 }
                 let bytes = short_read(&file, PAGE..end, bytes_read)?;
