@@ -446,9 +446,8 @@ impl Validate for super::qdrant::query::Variant {
             grpc::query::Variant::Dbsf(_) => Ok(()),
             grpc::query::Variant::RelevanceFeedback(q) => q.validate(),
             grpc::query::Variant::Text(q) => q.validate(),
-            grpc::query::Variant::Sample(_)
-            | grpc::query::Variant::Fusion(_)
-            | grpc::query::Variant::OrderBy(_) => Ok(()),
+            grpc::query::Variant::Sample(_) | grpc::query::Variant::Fusion(_) => Ok(()),
+            grpc::query::Variant::OrderBy(q) => q.validate(),
         }
     }
 }
@@ -771,6 +770,21 @@ impl Validate for grpc::Range {
     }
 }
 
+/// Reject a NaN `start_from`, it would panic in the numeric index. Infinity is a valid open start.
+impl Validate for grpc::start_from::Value {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        use grpc::start_from::Value;
+        match self {
+            Value::Float(float) => validate_not_nan(float).map_err(|err| {
+                let mut errors = ValidationErrors::new();
+                errors.add("float", err);
+                errors
+            }),
+            Value::Integer(_) | Value::Timestamp(_) | Value::Datetime(_) => Ok(()),
+        }
+    }
+}
+
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
@@ -792,12 +806,12 @@ mod tests {
         DeletePointVectors, DeletePoints, DenseVector, DenseVectorCreationConfig, Expression,
         FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox,
         GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
-        NaiveFeedbackStrategy, OptimizersConfigDiff, PayloadIndexParams, PointsSelector,
+        NaiveFeedbackStrategy, OptimizersConfigDiff, OrderBy, PayloadIndexParams, PointsSelector,
         PointsUpdateOperation, Query, QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints,
-        SearchParams, SearchPoints, ShardKey, SparseVector, SumExpression, TextIndexParams,
-        UpdateBatchPoints, UpdateCollection, Vector, VectorInput, VectorsSelector, condition,
-        create_vector_name_request, expression, feedback_strategy, payload_index_params,
-        points_selector, query, shard_key, vector, vector_input,
+        ScrollPoints, SearchParams, SearchPoints, ShardKey, SparseVector, StartFrom, SumExpression,
+        TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput, VectorsSelector,
+        condition, create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        points_selector, query, shard_key, start_from, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -1588,6 +1602,42 @@ mod tests {
         for good in [0.0, 0.2, 1.0] {
             assert!(create(good).validate().is_ok(), "create {good}");
             assert!(update(good).validate().is_ok(), "update {good}");
+        }
+    }
+
+    #[test]
+    fn test_order_by_rejects_nan_start_from() {
+        let order_by = |value| OrderBy {
+            key: "price".into(),
+            direction: None,
+            start_from: Some(StartFrom { value: Some(value) }),
+        };
+        let scroll = |value| ScrollPoints {
+            collection_name: "test".into(),
+            order_by: Some(order_by(value)),
+            ..Default::default()
+        };
+        let query = |value| QueryPoints {
+            collection_name: "test".into(),
+            query: Some(Query {
+                variant: Some(query::Variant::OrderBy(order_by(value))),
+            }),
+            ..Default::default()
+        };
+
+        let nan = start_from::Value::Float(f64::NAN);
+        assert!(scroll(nan.clone()).validate().is_err());
+        assert!(query(nan).validate().is_err());
+
+        for good in [
+            start_from::Value::Float(1.5),
+            start_from::Value::Float(f64::MAX),
+            start_from::Value::Float(f64::INFINITY),
+            start_from::Value::Float(f64::NEG_INFINITY),
+            start_from::Value::Integer(42),
+        ] {
+            assert!(scroll(good.clone()).validate().is_ok(), "scroll {good:?}");
+            assert!(query(good.clone()).validate().is_ok(), "query {good:?}");
         }
     }
 }
