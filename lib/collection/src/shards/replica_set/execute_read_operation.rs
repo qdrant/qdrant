@@ -1,5 +1,6 @@
 use std::cmp;
 use std::ops::Deref as _;
+use std::sync::Arc;
 
 use futures::future::{self, BoxFuture};
 use futures::stream::FuturesUnordered;
@@ -66,7 +67,7 @@ impl ShardReplicaSet {
         let active_local_count = usize::from(self.peer_is_readable(self.this_peer_id()));
         let initializing_local_count = usize::from(self.peer_is_initializing(self.this_peer_id()));
 
-        let remotes = self.remotes.read().await;
+        let remotes = self.remotes.read().await.clone();
 
         let remotes_count = remotes.len();
 
@@ -168,14 +169,14 @@ impl ShardReplicaSet {
         read_operation: F,
         required_successful_results: usize,
         routing_token: Option<RoutingToken>,
-        remotes: Option<tokio::sync::RwLockReadGuard<'_, Vec<RemoteShard>>>,
+        remotes: Option<Arc<Vec<RemoteShard>>>,
     ) -> CollectionResult<Vec<Res>>
     where
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
     {
         let remotes = match remotes {
             Some(remotes) => remotes,
-            None => self.remotes.read().await,
+            None => self.remotes.read().await.clone(),
         };
 
         // We don't need to explicitly check partial snapshot recovery lock, because

@@ -13,6 +13,7 @@ use std::time::Duration;
 use ahash::AHashMap;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
+use futures::{FutureExt as _, future};
 use rstest::rstest;
 use segment::data_types::facets::FacetParams;
 use segment::data_types::vectors::NamedQuery;
@@ -24,7 +25,9 @@ use segment::types::{
 use serde_json::{Map, Value};
 use shard::count::CountRequestInternal;
 use shard::query::query_enum::QueryEnum;
+use shard::retrieve::record_internal::RecordInternal;
 use tempfile::Builder;
+use tokio::sync::Notify;
 
 use crate::collection::Collection;
 use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
@@ -332,4 +335,46 @@ async fn test_recreate_optimizers_releases_shards_holder_lock() {
     let _shards_holder_guard = tokio::time::timeout(LOCK_TIMEOUT, collection.shards_holder.write())
         .await
         .expect("optimizer recreation holds the shards holder lock while restarting shards");
+}
+
+/// A slow read must not block removing a remote replica, because that would block consensus
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_releases_remotes_lock() {
+    const REMOTE_PEER_ID: PeerId = 2;
+
+    let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let collection = fixture(dir.path()).await;
+    let replica_set = Arc::clone(
+        collection
+            .shards_holder
+            .read()
+            .await
+            .get_shard(SHARD_ID)
+            .unwrap(),
+    );
+    replica_set
+        .add_remote(REMOTE_PEER_ID, ReplicaState::Active)
+        .await
+        .unwrap();
+
+    let read_started = Notify::new();
+    let never_ending_read = replica_set.execute_read_operation::<Vec<RecordInternal>, _>(
+        |_shard| {
+            read_started.notify_one();
+            future::pending().boxed()
+        },
+        None,
+        false,
+    );
+    let remove_remote = async {
+        read_started.notified().await;
+        tokio::time::timeout(LOCK_TIMEOUT, replica_set.remove_remote(REMOTE_PEER_ID))
+            .await
+            .expect("read holds the remotes lock while awaiting the shard")
+            .unwrap();
+    };
+    tokio::select! {
+        _ = never_ending_read => unreachable!(),
+        () = remove_remote => {}
+    }
 }

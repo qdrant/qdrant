@@ -103,7 +103,9 @@ use crate::update_handler::Optimizer;
 ///
 pub struct ShardReplicaSet {
     local: RwLock<Option<Shard>>, // Abstract Shard to be able to use a Proxy during replication
-    remotes: RwLock<Vec<RemoteShard>>,
+    /// Clone the `Arc` instead of holding the lock while waiting for a shard. Consensus needs the
+    /// write lock to add and remove remotes.
+    remotes: RwLock<Arc<Vec<RemoteShard>>>,
     replica_state: Arc<SaveOnDisk<ReplicaSetState>>,
     /// List of peers that are marked as dead locally, but are not yet submitted to the consensus.
     /// List is checked on each consensus round and submitted to the consensus.
@@ -219,7 +221,7 @@ impl ShardReplicaSet {
             shard_id,
             shard_key: parking_lot::RwLock::new(shard_key),
             local: RwLock::new(local),
-            remotes: RwLock::new(remote_shards),
+            remotes: RwLock::new(Arc::new(remote_shards)),
             replica_state: replica_state.into(),
             locally_disabled_peers: Default::default(),
             shard_path,
@@ -352,7 +354,7 @@ impl ShardReplicaSet {
             shard_id,
             shard_key: parking_lot::RwLock::new(shard_key),
             local: RwLock::new(local),
-            remotes: RwLock::new(remote_shards),
+            remotes: RwLock::new(Arc::new(remote_shards)),
             replica_state: replica_state.into(),
             // TODO: move to collection config
             locally_disabled_peers: Default::default(),
@@ -871,7 +873,7 @@ impl ShardReplicaSet {
             return Ok(());
         }
 
-        remotes.push(RemoteShard::new(
+        Arc::make_mut(&mut remotes).push(RemoteShard::new(
             self.shard_id,
             self.collection_id.clone(),
             peer_id,
@@ -889,7 +891,7 @@ impl ShardReplicaSet {
         self.update_locally_disabled(peer_id);
 
         let mut remotes = self.remotes.write().await;
-        remotes.retain(|remote| remote.peer_id != peer_id);
+        Arc::make_mut(&mut remotes).retain(|remote| remote.peer_id != peer_id);
         Ok(())
     }
 
@@ -1086,7 +1088,7 @@ impl ShardReplicaSet {
                 peer_id,
                 self.channel_service.clone(),
             );
-            self.remotes.write().await.push(new_remote);
+            Arc::make_mut(&mut *self.remotes.write().await).push(new_remote);
         }
 
         // Apply shard key
@@ -1179,7 +1181,7 @@ impl ShardReplicaSet {
     }
 
     pub(crate) async fn health_check(&self, peer_id: PeerId) -> CollectionResult<()> {
-        let remotes = self.remotes.read().await;
+        let remotes = self.remotes.read().await.clone();
 
         let Some(remote) = remotes.iter().find(|remote| remote.peer_id == peer_id) else {
             return Err(CollectionError::not_found(format!(
@@ -1199,7 +1201,7 @@ impl ShardReplicaSet {
         &self,
         peer_id: PeerId,
     ) -> CollectionResult<RemoteRecoveryPoint> {
-        let remotes = self.remotes.read().await;
+        let remotes = self.remotes.read().await.clone();
 
         let Some(remote) = remotes.iter().find(|remote| remote.peer_id == peer_id) else {
             return Err(CollectionError::not_found(format!(
@@ -1506,7 +1508,7 @@ impl ShardReplicaSet {
         // Collect from local and remote shards concurrently
         let local_future = self.local_optimizations(options);
         let remote_futures = async {
-            let remotes = self.remotes.read().await;
+            let remotes = self.remotes.read().await.clone();
             let futures: Vec<_> = remotes
                 .iter()
                 .filter(|remote| self.peer_is_updatable(remote.peer_id))
@@ -1563,7 +1565,7 @@ impl ShardReplicaSet {
 
         let local_future = self.local_memory_report();
         let remote_futures = async {
-            let remotes = self.remotes.read().await;
+            let remotes = self.remotes.read().await.clone();
             let futures: Vec<_> = remotes
                 .iter()
                 .map(|remote| remote.memory_report())
