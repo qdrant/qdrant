@@ -97,7 +97,7 @@ where
         // Handle score threshold.
         let rescored = match score_threshold {
             Some(threshold) => {
-                Either::Left(rescored_iter.filter(move |point| point.score >= threshold))
+                Either::Left(rescored_iter.filter(move |point| point.score > threshold))
             }
             None => Either::Right(rescored_iter),
         }
