@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use collection::collection::Collection;
 use collection::collection_state;
@@ -7,6 +8,8 @@ use collection::shards::collection_shard_distribution::CollectionShardDistributi
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::transfer::driver::revert_proxy_shard_to_local;
 use common::ambient::{AmbientContext, AmbientFutureExt};
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::TableOfContent;
 use crate::content_manager::consensus_ops::ConsensusOperations;
@@ -15,11 +18,23 @@ use crate::content_manager::consensus_state_machine::{
 };
 use crate::content_manager::errors::{StorageError, StorageResult};
 
+/// Warn if an action still blocks the consensus thread after this time, then at doubling intervals
+const BLOCKED_ACTION_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
 impl TableOfContent {
     /// Apply one planned action, returning runtime failures as service errors for replay.
     ///
     /// The consensus manager adds the action to the error description.
     pub(super) fn apply_action_sync(&self, action: Action) -> StorageResult<()> {
+        // Runs on another thread of the runtime, this one can't report anything while it's blocked
+        let description = action.to_string();
+        let _report_guard =
+            AbortOnDropHandle::new(self.general_runtime.spawn(report_blocked(move |elapsed| {
+                log::warn!(
+                    "Consensus thread blocked for {elapsed:?} and still applying {description}"
+                );
+            })));
+
         self.general_runtime
             .block_on(self.apply_action(&action))
             .map_err(|error| {
@@ -637,5 +652,38 @@ impl TableOfContent {
         }
 
         Ok(())
+    }
+}
+
+/// Keep calling `report` with the elapsed time, first after [`BLOCKED_ACTION_WARN_INTERVAL`], then
+/// at doubling intervals
+async fn report_blocked(report: impl Fn(Duration)) {
+    let started = Instant::now();
+    let mut interval = BLOCKED_ACTION_WARN_INTERVAL;
+    loop {
+        tokio::time::sleep(interval).await;
+        report(started.elapsed());
+        interval *= 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_blocked_at_doubling_intervals() {
+        let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let task = AbortOnDropHandle::new(tokio::spawn(report_blocked(move |elapsed| {
+            sender.send(elapsed.as_secs()).unwrap();
+        })));
+
+        for expected in [10, 30, 70] {
+            assert_eq!(reports.recv().await, Some(expected));
+        }
+
+        // Stops once the action is applied
+        drop(task);
+        assert_eq!(reports.recv().await, None);
     }
 }

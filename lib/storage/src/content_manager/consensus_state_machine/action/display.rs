@@ -2,6 +2,8 @@
 //!
 //! The summary names the action and the identifiers it changes. It omits payloads that the
 //! operation already carries, such as configs and schemas, so a whole plan fits on one line.
+//!
+//! Shard keys are omitted too. They often identify a tenant or user, which must not end up in logs.
 
 use std::fmt;
 
@@ -72,15 +74,14 @@ impl fmt::Display for Action {
 
             Action::CreateAndRegisterShards {
                 collection,
-                shard_key,
+                shard_key: _,
                 shards,
             } => {
-                write!(f, "CreateAndRegisterShards(collection={collection}")?;
-                if let Some(shard_key) = shard_key {
-                    write!(f, ", shard_key={shard_key}")?;
-                }
-                // (shard ID, replica peers, initial state)
-                write!(f, ", shards={shards:?})")
+                // Shards are (shard ID, replica peers, initial state)
+                write!(
+                    f,
+                    "CreateAndRegisterShards(collection={collection}, shards={shards:?})",
+                )
             }
 
             Action::InvalidateCleanLocalShards {
@@ -93,11 +94,8 @@ impl fmt::Display for Action {
 
             Action::RemoveShardKey {
                 collection,
-                shard_key,
-            } => write!(
-                f,
-                "RemoveShardKey(collection={collection}, shard_key={shard_key})",
-            ),
+                shard_key: _,
+            } => write!(f, "RemoveShardKey(collection={collection})"),
 
             Action::DropShard {
                 collection,
@@ -115,11 +113,10 @@ impl fmt::Display for Action {
             Action::RemoveShardFromKeyMapping {
                 collection,
                 shard_id,
-                shard_key,
+                shard_key: _,
             } => write!(
                 f,
-                "RemoveShardFromKeyMapping(collection={collection}, shard={shard_id}, \
-                 shard_key={shard_key})",
+                "RemoveShardFromKeyMapping(collection={collection}, shard={shard_id})",
             ),
 
             Action::SetReplicaState {
@@ -351,18 +348,13 @@ impl fmt::Display for ReshardKeyDisplay<'_> {
             direction,
             peer_id,
             shard_id,
-            shard_key,
+            shard_key: _,
         } = self.0;
 
         write!(
             f,
             "resharding={uuid}, direction={direction:?}, peer={peer_id}, shard={shard_id}",
-        )?;
-        if let Some(shard_key) = shard_key {
-            write!(f, ", shard_key={shard_key}")?;
-        }
-
-        Ok(())
+        )
     }
 }
 
