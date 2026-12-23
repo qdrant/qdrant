@@ -1431,7 +1431,7 @@ fn push_grouped_condition<'f>(
     false
 }
 
-/// Iteratively flattens conjunctive `Condition::Filter` wrappers (no non-empty `should` and no
+/// Iteratively flattens conjunctive `Condition::Filter` wrappers (no `should` and no
 /// `min_should`) from `must` into flat `must` and `must_not` lists, preserving original order.
 #[must_use]
 fn flatten_conjunctive_clauses<'a>(
@@ -1451,8 +1451,7 @@ fn flatten_conjunctive_clauses<'a>(
                     must: inner_must,
                     must_not: inner_must_not,
                 } = inner;
-                let has_should = should.as_deref().is_some_and(|s| !s.is_empty());
-                if !has_should && min_should.is_none() {
+                if should.is_none() && min_should.is_none() {
                     if let Some(inner_must_not) = inner_must_not {
                         flat_must_not.extend(inner_must_not.iter());
                     }
@@ -1625,6 +1624,9 @@ where
         must,
         must_not,
     } = filter;
+    if should.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(empty_contradiction_estimation());
+    }
     let raw_must = must.as_deref().unwrap_or(&[]);
     let raw_should = should.as_deref().unwrap_or(&[]);
     let raw_must_not = must_not.as_deref().unwrap_or(&[]);
@@ -4287,6 +4289,76 @@ mod tests {
         let (est, _) = run_with_mocks(&[("k", idx)], &non_conj, 500);
         // Inner `should` yields 400 independently; combined with `a` (100): 80.
         assert_eq!(est.exp, 80);
+    }
+
+    #[test]
+    fn empty_should_filter_is_preserved_as_contradiction() {
+        let idx = MockExactIndex::keyword(ValueMultiplicity::SingleValued, &[("a", 50), ("b", 50)]);
+
+        // Empty `should` (`Some([])`) matches no points and must not be flattened away.
+        let nested_empty_should = Filter {
+            must: Some(vec![
+                match_str("k", "a"),
+                Condition::Filter(Filter {
+                    should: Some(vec![]),
+                    min_should: None,
+                    must: Some(vec![match_str("k", "a")]),
+                    must_not: None,
+                }),
+            ]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", idx.clone())], &nested_empty_should, 100);
+        assert_empty_contradiction(&est);
+
+        // Standalone empty `should` (including alongside `min_should`) is also a contradiction.
+        let standalone_empty_should = Filter {
+            should: Some(vec![]),
+            min_should: Some(MinShould {
+                conditions: vec![match_str("k", "a")],
+                min_count: 1,
+            }),
+            must: Some(vec![match_str("k", "a")]),
+            must_not: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", idx.clone())], &standalone_empty_should, 100);
+        assert_empty_contradiction(&est);
+
+        // Negating an empty-`should` filter matches all points.
+        let negated_empty_should = Filter {
+            should: None,
+            min_should: None,
+            must: None,
+            must_not: Some(vec![Condition::Filter(Filter {
+                should: Some(vec![]),
+                min_should: None,
+                must: Some(vec![match_str("k", "a")]),
+                must_not: None,
+            })]),
+        };
+        let (est, _) = run_with_mocks(&[("k", idx.clone())], &negated_empty_should, 100);
+        assert_eq!((est.min, est.exp, est.max), (100, 100, 100));
+        assert!(est.primary_clauses.is_empty());
+
+        // Wrapper with `should: None` still flattens so duplicate `k=a` merges to exact 50.
+        let nested_none_should = Filter {
+            must: Some(vec![
+                match_str("k", "a"),
+                Condition::Filter(Filter {
+                    should: None,
+                    min_should: None,
+                    must: Some(vec![match_str("k", "a")]),
+                    must_not: None,
+                }),
+            ]),
+            must_not: None,
+            should: None,
+            min_should: None,
+        };
+        let (est, _) = run_with_mocks(&[("k", idx)], &nested_none_should, 100);
+        assert_eq!((est.min, est.exp, est.max), (50, 50, 50));
     }
 
     #[test]
