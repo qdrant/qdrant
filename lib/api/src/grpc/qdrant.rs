@@ -14204,6 +14204,8 @@ pub struct GetPointsInternal {
     pub get_points: ::core::option::Option<GetPoints>,
     #[prost(uint32, optional, tag = "2")]
     pub shard_id: ::core::option::Option<u32>,
+    #[prost(bool, optional, tag = "3")]
+    pub payload_from_index: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]

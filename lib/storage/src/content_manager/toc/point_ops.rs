@@ -222,16 +222,42 @@ impl TableOfContent {
         shard_selection: ShardSelectorInternal,
         auth: Auth,
     ) -> StorageResult<Vec<RecordInternal>> {
+        self.retrieve_with_payload_from_index(
+            collection_name,
+            request,
+            read_consistency,
+            routing_token,
+            timeout,
+            shard_selection,
+            auth,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retrieve_with_payload_from_index(
+        &self,
+        collection_name: &str,
+        request: PointRequestInternal,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        timeout: Option<Duration>,
+        shard_selection: ShardSelectorInternal,
+        auth: Auth,
+        payload_from_index: bool,
+    ) -> StorageResult<Vec<RecordInternal>> {
         let collection_pass = auth.check_point_op(collection_name, &request, "retrieve")?;
 
         let collection = self.get_collection(&collection_pass).await?;
         collection
-            .retrieve(
+            .retrieve_with_payload_from_index(
                 request,
                 read_consistency,
                 routing_token,
                 &shard_selection,
                 timeout,
+                payload_from_index,
             )
             .await
             .map_err(|err| err.into())

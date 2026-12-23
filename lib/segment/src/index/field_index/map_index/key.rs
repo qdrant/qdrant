@@ -18,6 +18,10 @@ pub trait MapIndexKey: Key + StoredValue + Eq + Display + Debug + 'static {
     fn to_owned(&self) -> <Self as MapIndexKey>::Owned;
 
     /// Whether this key type supports reading exact `group_by` values from the index.
+    ///
+    /// Integer map keys store integral `f64` values (e.g. `1.0`) and
+    /// out-of-range `u64` values that saturate through `f64` to `i64::MAX`
+    /// (such as `9223372036854775808`) as `i64`.
     const SUPPORTS_GROUP_KEYS: bool = false;
 
     /// Whether this key type supports the prefix index; gates writing its

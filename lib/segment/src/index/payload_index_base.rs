@@ -124,6 +124,7 @@ pub trait PayloadIndexRead {
         &self,
         key: &JsonPath,
         points: &[PointOffsetType],
+        is_stopped: &AtomicBool,
     ) -> OperationResult<Option<AHashMap<PointOffsetType, Vec<FacetValue>>>>;
 
     /// Add this segment's contribution to the corpus statistics of a text

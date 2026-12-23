@@ -1145,6 +1145,16 @@ mod text_grpc_roundtrip_tests {
                 .chain([request.query.clone()])
                 .collect::<Vec<_>>()
         };
+        let indexed_request = ShardQueryRequest {
+            payload_from_index: true,
+            with_payload: WithPayloadInterface::Fields(vec!["tag".parse().unwrap()]),
+            ..at_root.clone()
+        };
+        let grpc = grpc::QueryShardPoints::from(indexed_request);
+        assert_eq!(grpc.payload_from_index, Some(true));
+        let back = ShardQueryRequest::try_from(grpc).unwrap();
+        assert!(back.payload_from_index);
+
         for request in [request, at_root] {
             let grpc = grpc::QueryShardPoints::from(request.clone());
             let back = ShardQueryRequest::try_from(grpc).unwrap();

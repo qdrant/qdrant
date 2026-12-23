@@ -234,7 +234,8 @@ pub async fn do_get_points(
     shard_selection: ShardSelectorInternal,
     auth: Auth,
 ) -> Result<Vec<RecordInternal>, StorageError> {
-    toc.retrieve(
+    do_get_points_with_payload_from_index(
+        toc,
         collection_name,
         request,
         read_consistency,
@@ -242,6 +243,32 @@ pub async fn do_get_points(
         timeout,
         shard_selection,
         auth,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn do_get_points_with_payload_from_index(
+    toc: &TableOfContent,
+    collection_name: &str,
+    request: PointRequestInternal,
+    read_consistency: Option<ReadConsistency>,
+    routing_token: Option<RoutingToken>,
+    timeout: Option<Duration>,
+    shard_selection: ShardSelectorInternal,
+    auth: Auth,
+    payload_from_index: bool,
+) -> Result<Vec<RecordInternal>, StorageError> {
+    toc.retrieve_with_payload_from_index(
+        collection_name,
+        request,
+        read_consistency,
+        routing_token,
+        timeout,
+        shard_selection,
+        auth,
+        payload_from_index,
     )
     .await
 }

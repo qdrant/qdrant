@@ -742,6 +742,27 @@ pub async fn get(
     routing_token: Option<RoutingToken>,
     request_hw_counter: RequestHwCounter,
 ) -> Result<Response<GetResponse>, Status> {
+    get_with_payload_from_index(
+        toc_provider,
+        get_points,
+        shard_selection,
+        auth,
+        routing_token,
+        request_hw_counter,
+        false,
+    )
+    .await
+}
+
+pub async fn get_with_payload_from_index(
+    toc_provider: impl CheckedTocProvider,
+    get_points: GetPoints,
+    shard_selection: Option<ShardId>,
+    auth: Auth,
+    routing_token: Option<RoutingToken>,
+    request_hw_counter: RequestHwCounter,
+    payload_from_index: bool,
+) -> Result<Response<GetResponse>, Status> {
     let GetPoints {
         collection_name,
         ids,
@@ -779,7 +800,7 @@ pub async fn get(
 
     let timeout = timeout.map(Duration::from_secs);
 
-    let records = do_get_points(
+    let records = do_get_points_with_payload_from_index(
         toc,
         &collection_name,
         point_request,
@@ -788,6 +809,7 @@ pub async fn get(
         timeout,
         shard_selector,
         auth,
+        payload_from_index,
     )
     .measured(request_hw_counter.get_counter())
     .await?;

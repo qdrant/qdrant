@@ -24,9 +24,9 @@ use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{
-    ExtendedPointId, Filter, Payload, PayloadContainer, PayloadKeyTypeRef, PayloadSelector,
-    PointAtOffset, PointIdType, RawPayload, ScoredPoint, ScoredPointLocation, SearchParams,
-    VectorName, VectorNameBuf, WithPayload, WithVector,
+    ExtendedPointId, Filter, Payload, PayloadKeyTypeRef, PayloadSelector, PointAtOffset,
+    PointIdType, RawPayload, ScoredPoint, ScoredPointLocation, SearchParams, VectorName,
+    VectorNameBuf, WithPayload, WithVector,
 };
 
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
@@ -270,8 +270,6 @@ where
             return Ok(payloads);
         }
 
-        let group_by_key = single_wildcard_group_key(with_payload);
-
         let mut payloads = Vec::with_capacity(resolved_ids.len());
         let point_offsets = resolved_keys(resolved_ids, resolved_offsets, is_stopped);
 
@@ -280,10 +278,6 @@ where
 
             let payload = match &with_payload.payload_selector {
                 Some(selector) => selector.process(payload),
-                None => payload,
-            };
-            let payload = match group_by_key {
-                Some(key) => canonicalize_group_payload(key, payload),
                 None => payload,
             };
 
@@ -298,6 +292,11 @@ where
     /// Attempts to satisfy a single-key `from_index` payload request from compatible
     /// keyword/integer field indexes, falling back to payload storage for points
     /// without indexed values on that key.
+    ///
+    /// Points with an explicit `null` element in a mixed array (e.g. `["alpha", null]`)
+    /// fall back via `NullIndex`. Other mixed-array element types (such as booleans,
+    /// floats, or objects) only trigger fallback when an index covering those types
+    /// exists on the field; otherwise only the indexed keyword/integer values are returned.
     fn try_read_payloads_from_index(
         &self,
         resolved_ids: &[ExtendedPointId],
@@ -311,9 +310,9 @@ where
         let Some(payload_selector) = &with_payload.payload_selector else {
             return Ok(None);
         };
-        let Some(values_by_point) = self
-            .payload_index
-            .read_facet_values(key, resolved_offsets)?
+        let Some(mut values_by_point) =
+            self.payload_index
+                .read_facet_values(key, resolved_offsets, is_stopped)?
         else {
             return Ok(None);
         };
@@ -322,10 +321,10 @@ where
         let mut fallback = Vec::new();
         for (point_id, offset) in resolved_keys(resolved_ids, resolved_offsets, is_stopped) {
             if let Some(values) = values_by_point
-                .get(&offset)
+                .remove(&offset)
                 .filter(|values| !values.is_empty())
             {
-                payloads.push((point_id, build_payload_for_path(key, values.clone())));
+                payloads.push((point_id, build_payload_for_path(key, values)));
             } else {
                 fallback.push((point_id, offset));
             }
@@ -335,9 +334,7 @@ where
                 fallback.into_iter().stop_if(is_stopped),
                 |point_id, payload| {
                     check_stopped(is_stopped)?;
-                    let payload =
-                        canonicalize_group_payload(key, payload_selector.process(payload));
-                    payloads.push((point_id, payload));
+                    payloads.push((point_id, payload_selector.process(payload)));
                     Ok(())
                 },
             )?;
@@ -683,45 +680,6 @@ fn single_wildcard_group_key(with_payload: &WithPayload) -> Option<&JsonPath> {
     (*key == key.wildcard_indices()).then_some(key)
 }
 
-fn json_value_to_group_facet(value: &serde_json::Value) -> Option<FacetValue> {
-    match value {
-        serde_json::Value::String(s) => Some(FacetValue::Keyword(s.clone())),
-        serde_json::Value::Number(n) => n.as_i64().map(FacetValue::Int),
-        serde_json::Value::Null
-        | serde_json::Value::Bool(_)
-        | serde_json::Value::Array(_)
-        | serde_json::Value::Object(_) => None,
-    }
-}
-
-fn extract_group_facets(key: &JsonPath, payload: &Payload) -> Option<Vec<FacetValue>> {
-    let mut values = Vec::new();
-    for raw_value in payload.get_value(key) {
-        match raw_value {
-            serde_json::Value::Array(arr) => {
-                for item in arr {
-                    values.push(json_value_to_group_facet(item)?);
-                }
-            }
-            other @ (serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::String(_)
-            | serde_json::Value::Object(_)) => values.push(json_value_to_group_facet(other)?),
-        }
-    }
-    (!values.is_empty()).then_some(values)
-}
-
-/// Normalizes a storage-read `group_by` candidate payload to match [`build_payload_for_path`]
-/// so indexed and unindexed replicas return identical payloads under `read_consistency: All`.
-fn canonicalize_group_payload(key: &JsonPath, payload: Payload) -> Payload {
-    match extract_group_facets(key, &payload) {
-        Some(values) => build_payload_for_path(key, values),
-        None => payload,
-    }
-}
-
 fn facet_value_to_json(value: &FacetValue) -> serde_json::Value {
     match value {
         FacetValue::Keyword(s) => serde_json::Value::String(s.clone()),
@@ -912,6 +870,7 @@ mod tests {
             WithVector::Bool(true) | WithVector::Selector(_) => true,
             WithVector::Bool(false) => false,
         };
+
         let is_stopped = AtomicBool::new(false);
 
         let records = segment
@@ -1005,6 +964,7 @@ mod tests {
     fn test_retrieve_and_retrieve_raw_unknown_vector_name_error() {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let (segment, _payload) = build_two_point_segment(dir.path());
+
         let is_stopped = AtomicBool::new(false);
 
         let point_ids = [1.into()];
@@ -1048,6 +1008,7 @@ mod tests {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let (mut segment, _payload) = build_two_point_segment(dir.path());
         let _scope = ambient::test_guard();
+
         let is_stopped = AtomicBool::new(false);
 
         assert!(segment.delete_vector(103, 1.into(), DENSE_NAME).unwrap());
@@ -1231,8 +1192,9 @@ mod tests {
                 &self,
                 key: &JsonPath,
                 points: &[PointOffsetType],
+                is_stopped: &AtomicBool,
             ) -> OperationResult<Option<AHashMap<PointOffsetType, Vec<FacetValue>>>> {
-                self.0.read_facet_values(key, points)
+                self.0.read_facet_values(key, points, is_stopped)
             }
 
             fn fill_text_statistics(
@@ -1382,7 +1344,7 @@ mod tests {
     #[test]
     fn test_retrieve_from_index_avoids_payload_storage_for_keyword_and_int() {
         use crate::data_types::index::IntegerIndexParams;
-        use crate::types::{PayloadContainer, PayloadSchemaParams};
+        use crate::types::{PayloadContainer as _, PayloadSchemaParams};
 
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let (mut segment, _) = build_two_point_segment(dir.path());
@@ -1633,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn test_retrieve_from_index_matches_unindexed_payload_shape_and_mixed_facet_fallback() {
+    fn test_retrieve_from_index_matches_unindexed_group_keys_and_mixed_facet_fallback() {
         let indexed_dir = Builder::new().prefix("indexed").tempdir().unwrap();
         let bool_dir = Builder::new().prefix("bool_helper").tempdir().unwrap();
         let unindexed_dir = Builder::new().prefix("unindexed").tempdir().unwrap();
@@ -1646,7 +1608,9 @@ mod tests {
             r#"{
                 "tag": ["alpha"],
                 "arr": ["b", "a", "b"],
-                "mixed_idx": ["a", true]
+                "mixed_idx": ["a", true],
+                "mixed_null": ["alpha", null],
+                "mixed_bool": ["alpha", true]
             }"#,
         )
         .unwrap();
@@ -1654,7 +1618,9 @@ mod tests {
             r#"{
                 "tag": "beta",
                 "arr": ["c"],
-                "mixed_idx": "only_kw"
+                "mixed_idx": "only_kw",
+                "mixed_null": "only_kw",
+                "mixed_bool": "only_kw"
             }"#,
         )
         .unwrap();
@@ -1667,30 +1633,24 @@ mod tests {
             seg.set_full_payload(200, 1.into(), p1).unwrap();
             seg.set_full_payload(201, 2.into(), p2).unwrap();
         }
-        indexed_seg
-            .create_field_index(
-                202,
-                &JsonPath::new("tag"),
-                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
-            )
-            .unwrap();
-        indexed_seg
-            .create_field_index(
-                203,
-                &JsonPath::new("arr"),
-                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
-            )
-            .unwrap();
-        indexed_seg
-            .create_field_index(
-                204,
-                &JsonPath::new("mixed_idx"),
-                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
-            )
-            .unwrap();
+        for (op, field) in [
+            (202, "tag"),
+            (203, "arr"),
+            (204, "mixed_idx"),
+            (205, "mixed_null"),
+            (206, "mixed_bool"),
+        ] {
+            indexed_seg
+                .create_field_index(
+                    op,
+                    &JsonPath::new(field),
+                    Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+                )
+                .unwrap();
+        }
         bool_seg
             .create_field_index(
-                205,
+                207,
                 &JsonPath::new("mixed_idx"),
                 Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)),
             )
@@ -1711,14 +1671,20 @@ mod tests {
             .unwrap()
             .extend(bool_indexes);
 
+        use crate::types::PayloadContainer as _;
+
         let is_stopped = AtomicBool::new(false);
-        for (field, expect_storage_reads) in
-            [("tag", 0usize), ("arr", 0usize), ("mixed_idx", 1usize)]
-        {
+        for (field, expect_storage_reads) in [
+            ("tag", 0usize),
+            ("arr", 0usize),
+            ("mixed_idx", 1usize),
+            ("mixed_null", 1usize),
+        ] {
+            let key = JsonPath::new(field);
             let with_payload = WithPayload {
                 enable: true,
                 payload_selector: Some(PayloadSelector::Include(PayloadSelectorInclude::new(
-                    vec![JsonPath::new(field)],
+                    vec![key.clone()],
                 ))),
                 from_index: true,
             };
@@ -1737,12 +1703,115 @@ mod tests {
                     DeferredBehavior::VisibleOnly,
                 )
                 .unwrap();
-            for pid in [1.into(), 2.into()] {
+            if field == "arr" {
+                // Unindexed storage reads preserve the original payload without sorting/deduping.
                 assert_eq!(
-                    indexed_res[&pid].payload, unindexed_res[&pid].payload,
-                    "replica payload shape mismatch for field {field} point {pid:?}"
+                    unindexed_res[&1.into()].payload.as_ref().unwrap().0["arr"],
+                    serde_json::json!(["b", "a", "b"]),
+                );
+            }
+            for pid in [1.into(), 2.into()] {
+                let mut indexed_vals = indexed_res[&pid]
+                    .payload
+                    .as_ref()
+                    .unwrap()
+                    .get_value(&key)
+                    .into_iter()
+                    .flat_map(|v| match v {
+                        serde_json::Value::Array(arr) => arr.clone(),
+                        other => vec![other.clone()],
+                    })
+                    .collect::<Vec<_>>();
+                let mut unindexed_vals = unindexed_res[&pid]
+                    .payload
+                    .as_ref()
+                    .unwrap()
+                    .get_value(&key)
+                    .into_iter()
+                    .flat_map(|v| match v {
+                        serde_json::Value::Array(arr) => arr.clone(),
+                        other => vec![other.clone()],
+                    })
+                    .collect::<Vec<_>>();
+                indexed_vals.sort_by_key(|v| v.to_string());
+                indexed_vals.dedup();
+                unindexed_vals.sort_by_key(|v| v.to_string());
+                unindexed_vals.dedup();
+                assert_eq!(
+                    indexed_vals, unindexed_vals,
+                    "group key mismatch for field {field} point {pid:?}"
                 );
             }
         }
+
+        // Mixed array without a bool index reads only the indexed keyword value.
+        let mixed_bool_payload = WithPayload {
+            enable: true,
+            payload_selector: Some(PayloadSelector::Include(PayloadSelectorInclude::new(vec![
+                JsonPath::new("mixed_bool"),
+            ]))),
+            from_index: true,
+        };
+        let (mixed_bool_res, mixed_bool_reads) = retrieve_counting_payload_reads(
+            &indexed_seg,
+            &[1.into(), 2.into()],
+            &mixed_bool_payload,
+        );
+        assert_eq!(mixed_bool_reads, 0);
+        assert_eq!(
+            mixed_bool_res[&1.into()].payload.as_ref().unwrap().0["mixed_bool"],
+            serde_json::json!("alpha"),
+        );
+    }
+
+    #[test]
+    fn test_read_facet_values_respects_is_stopped() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::index::PayloadIndexRead;
+        use crate::index::field_index::FacetIndex as _;
+
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let (mut segment, _) = build_two_point_segment(dir.path());
+        let _scope = ambient::test_guard();
+
+        let p1: Payload = serde_json::from_str(r#"{"tag": "alpha"}"#).unwrap();
+        let p2: Payload = serde_json::from_str(r#"{"tag": "beta"}"#).unwrap();
+        segment.set_full_payload(200, 1.into(), &p1).unwrap();
+        segment.set_full_payload(201, 2.into(), &p2).unwrap();
+        segment
+            .create_field_index(
+                202,
+                &JsonPath::new("tag"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+            )
+            .unwrap();
+
+        let payload_index = segment.payload_index.borrow();
+        let key = JsonPath::new("tag");
+        let stopped = AtomicBool::new(true);
+        payload_index.with_view(|view| {
+            let map = view
+                .read_facet_values(&key, &[0, 1], &stopped)
+                .unwrap()
+                .unwrap();
+            assert!(map.is_empty());
+        });
+
+        // Also check mid-iteration stopping through FacetIndex::for_points_values + stop_if.
+        let active = AtomicBool::new(false);
+        let visited = AtomicUsize::new(0);
+        payload_index.with_view(|view| {
+            use common::iterator_ext::IteratorExt as _;
+
+            let facet_idx = view.facet_index_for(&key).unwrap();
+            facet_idx
+                .for_points_values([0, 1].into_iter().stop_if(&active), |_offset, _vals| {
+                    visited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    active.store(true, std::sync::atomic::Ordering::Relaxed);
+                })
+                .unwrap();
+        });
+        assert_eq!(visited.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

@@ -139,7 +139,6 @@ impl LocalShard {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn internal_scroll_by_id(
         &self,
         offset: Option<ExtendedPointId>,

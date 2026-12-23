@@ -644,6 +644,148 @@ mod group_by {
             );
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_by_with_index_and_many_shards_avoids_payload_storage_reads() {
+        use collection::operations::shard_selector_internal::ShardSelectorInternal;
+        use common::ambient::hw::HwMetric;
+        use segment::types::{PayloadFieldSchema, PayloadSchemaType};
+
+        let mut rng = rand::rng();
+        let indexed_dir = tempfile::Builder::new()
+            .prefix("collection_indexed_io")
+            .tempdir()
+            .unwrap();
+        let unindexed_dir = tempfile::Builder::new()
+            .prefix("collection_unindexed_io")
+            .tempdir()
+            .unwrap();
+        let many_shards_dir = tempfile::Builder::new()
+            .prefix("collection_many_shards_io")
+            .tempdir()
+            .unwrap();
+
+        let indexed_collection = simple_collection_fixture(indexed_dir.path(), 1).await;
+        let unindexed_collection = simple_collection_fixture(unindexed_dir.path(), 1).await;
+        // 12 shards exceeds PAYLOAD_TRANSFERS_FACTOR_THRESHOLD (10), forcing the
+        // two-phase query -> fill_search_result_with_payload path even at offset 0.
+        let many_shards_collection = simple_collection_fixture(many_shards_dir.path(), 12).await;
+
+        let vectors = (0..24)
+            .map(|_| rand_dense_vector(&mut rng, 4))
+            .collect_vec();
+        let payloads = (0..24)
+            .map(|i| {
+                Some(payload_json! {
+                    "kw": format!("tag_{}", i % 4),
+                    "extra": format!("pad_{i}"),
+                })
+            })
+            .collect_vec();
+
+        for coll in [
+            &indexed_collection,
+            &unindexed_collection,
+            &many_shards_collection,
+        ] {
+            let batch = BatchPersisted {
+                ids: (0..24u64).map(u64::into).collect_vec(),
+                vectors: BatchVectorStructPersisted::Single(vectors.clone()),
+                payloads: payloads.clone().into(),
+            };
+            let insert_points = CollectionUpdateOperations::PointOperation(
+                PointOperations::UpsertPoints(PointInsertOperationsInternal::from(batch)),
+            );
+            let res = coll
+                .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
+            assert_eq!(res.status, UpdateStatus::Completed);
+        }
+
+        for coll in [&indexed_collection, &many_shards_collection] {
+            coll.create_payload_index_with_wait(
+                JsonPath::new("kw"),
+                PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+                true,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        }
+
+        let make_group_request = || {
+            let source = SourceRequest::Search(SearchRequestInternal {
+                vector: vec![0.5, 0.5, 0.5, 0.5].into(),
+                filter: None,
+                params: None,
+                limit: 4,
+                offset: None,
+                with_payload: Some(WithPayloadInterface::Bool(false)),
+                with_vector: None,
+                score_threshold: None,
+            });
+            GroupRequest::with_limit_from_request(source, JsonPath::new("kw"), 2)
+        };
+
+        let indexed_ctx = AmbientContext::new();
+        let indexed_res = GroupBy::new(make_group_request(), &indexed_collection, |_| async {
+            unreachable!()
+        })
+        .execute()
+        .measured(AmbientContext::clone(&indexed_ctx))
+        .await
+        .unwrap();
+        assert_eq!(indexed_res.len(), 4);
+        assert_eq!(
+            indexed_ctx.hw_data()[HwMetric::PayloadIoRead],
+            0,
+            "indexed group_by with_payload=false should not read payload storage",
+        );
+
+        let unindexed_ctx = AmbientContext::new();
+        let unindexed_res = GroupBy::new(make_group_request(), &unindexed_collection, |_| async {
+            unreachable!()
+        })
+        .execute()
+        .measured(AmbientContext::clone(&unindexed_ctx))
+        .await
+        .unwrap();
+        assert_eq!(unindexed_res.len(), 4);
+        assert!(unindexed_ctx.hw_data()[HwMetric::PayloadIoRead] > 0);
+
+        let many_shards_ctx = AmbientContext::new();
+        let many_shards_res =
+            GroupBy::new(make_group_request(), &many_shards_collection, |_| async {
+                unreachable!()
+            })
+            .execute()
+            .measured(AmbientContext::clone(&many_shards_ctx))
+            .await
+            .unwrap();
+        assert_eq!(many_shards_res.len(), 4);
+        assert_eq!(
+            many_shards_ctx.hw_data()[HwMetric::PayloadIoRead],
+            0,
+            ">10 shard collection must still propagate payload_from_index through fill_search_result_with_payload",
+        );
+
+        // Also verify single-shard routing on the 12-shard collection, which still enters
+        // `fill_search_result_with_payload` because `shards_holder.len() > 10`.
+        let single_shard_ctx = AmbientContext::new();
+        let single_shard_res =
+            GroupBy::new(make_group_request(), &many_shards_collection, |_| async {
+                unreachable!()
+            })
+            .set_shard_selection(ShardSelectorInternal::ShardId(0))
+            .execute()
+            .measured(AmbientContext::clone(&single_shard_ctx))
+            .await
+            .unwrap();
+        assert!(!single_shard_res.is_empty());
+        assert_eq!(single_shard_ctx.hw_data()[HwMetric::PayloadIoRead], 0);
+    }
 }
 
 /// Tests out the different features working together. The individual features are already tested in other places.

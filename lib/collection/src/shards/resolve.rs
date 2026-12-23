@@ -6,7 +6,12 @@ use common::math::is_close;
 use common::types::ScoreType;
 use itertools::Itertools;
 use segment::data_types::facets::{FacetResponse, FacetValue, FacetValueHit};
-use segment::types::{Payload, ScoredPoint};
+use segment::data_types::groups::GroupId;
+use segment::json_path::JsonPath;
+use segment::types::{
+    Payload, PayloadContainer as _, PayloadSelector, ScoredPoint, WithPayload, WithPayloadInterface,
+};
+use shard::query::ShardQueryRequest;
 use shard::retrieve::record_internal::RecordInternal;
 use tinyvec::TinyVec;
 
@@ -160,11 +165,94 @@ impl Resolve for Vec<ShardQueryResponse> {
     }
 }
 
+pub fn resolve_records(
+    records: Vec<Vec<RecordInternal>>,
+    condition: ResolveCondition,
+    with_payload: &WithPayload,
+) -> Vec<RecordInternal> {
+    if let Some(key) = single_wildcard_group_key(with_payload) {
+        Resolver::resolve(
+            records,
+            |record| record.id,
+            |this, other| record_eq_group(this, other, key),
+            condition,
+        )
+    } else {
+        Resolve::resolve(records, condition)
+    }
+}
+
+pub fn resolve_query_batches(
+    batches: Vec<Vec<ShardQueryResponse>>,
+    condition: ResolveCondition,
+    requests: &[ShardQueryRequest],
+) -> Vec<ShardQueryResponse> {
+    transposed_iter(batches)
+        .zip(requests)
+        .map(|(shard_responses, request)| {
+            let group_key = request
+                .payload_from_index
+                .then(|| single_wildcard_group_key_from_interface(&request.with_payload))
+                .flatten();
+            if let Some(key) = group_key {
+                transposed_iter(shard_responses)
+                    .map(|points| {
+                        Resolver::resolve(
+                            points,
+                            |point| point.id,
+                            |this, other| scored_point_eq_group(this, other, key),
+                            condition,
+                        )
+                    })
+                    .collect()
+            } else {
+                Resolve::resolve(shard_responses, condition)
+            }
+        })
+        .collect()
+}
+
+fn single_wildcard_group_key(with_payload: &WithPayload) -> Option<&JsonPath> {
+    if !with_payload.from_index {
+        return None;
+    }
+    let Some(PayloadSelector::Include(include)) = &with_payload.payload_selector else {
+        return None;
+    };
+    let [key] = include.include.as_slice() else {
+        return None;
+    };
+    (*key == key.wildcard_indices()).then_some(key)
+}
+
+fn single_wildcard_group_key_from_interface(
+    with_payload: &WithPayloadInterface,
+) -> Option<&JsonPath> {
+    let fields = match with_payload {
+        WithPayloadInterface::Fields(fields) => fields.as_slice(),
+        WithPayloadInterface::Selector(PayloadSelector::Include(include)) => {
+            include.include.as_slice()
+        }
+        WithPayloadInterface::Bool(_) | WithPayloadInterface::Selector(_) => return None,
+    };
+    let [key] = fields else {
+        return None;
+    };
+    (*key == key.wildcard_indices()).then_some(key)
+}
+
 fn record_eq(this: &RecordInternal, other: &RecordInternal) -> bool {
     this.id == other.id
         && this.order_value == other.order_value
         && this.vector == other.vector
         && payload_eq(&this.payload, &other.payload)
+}
+
+fn record_eq_group(this: &RecordInternal, other: &RecordInternal, key: &JsonPath) -> bool {
+    this.id == other.id
+        && this.order_value == other.order_value
+        && this.vector == other.vector
+        && payload_eq_group(&this.payload, &other.payload, key)
 }
 
 fn scored_point_eq(this: &ScoredPoint, other: &ScoredPoint) -> bool {
@@ -184,10 +272,50 @@ fn score_eq(this: ScoreType, other: ScoreType) -> bool {
     this == other || is_close(f64::from(this), f64::from(other))
 }
 
+fn scored_point_eq_group(this: &ScoredPoint, other: &ScoredPoint, key: &JsonPath) -> bool {
+    this.id == other.id
+        && score_eq(this.score, other.score)
+        && this.order_value == other.order_value
+        && this.vector == other.vector
+        && payload_eq_group(&this.payload, &other.payload, key)
+}
+
 fn payload_eq(this: &Option<Payload>, other: &Option<Payload>) -> bool {
     match (this, other) {
         (Some(payload), None) | (None, Some(payload)) => payload.is_empty(),
         (this, other) => this == other,
+    }
+}
+
+fn group_keys_from_payload(key: &JsonPath, payload: &Payload) -> Option<HashSet<GroupId>> {
+    let mut keys = HashSet::new();
+    for raw_value in payload.get_value(key) {
+        match raw_value {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    keys.insert(GroupId::try_from(item).ok()?);
+                }
+            }
+            other => {
+                keys.insert(GroupId::try_from(other).ok()?);
+            }
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
+fn payload_eq_group(this: &Option<Payload>, other: &Option<Payload>, key: &JsonPath) -> bool {
+    if payload_eq(this, other) {
+        return true;
+    }
+    match (this, other) {
+        (Some(a), Some(b)) => {
+            matches!(
+                (group_keys_from_payload(key, a), group_keys_from_payload(key, b)),
+                (Some(ka), Some(kb)) if ka == kb
+            )
+        }
+        _ => false,
     }
 }
 
@@ -1061,5 +1189,84 @@ mod test {
             ResolveCondition::All,
         );
         assert_eq!(tied.hits, vec![facet_hit("x", 2), facet_hit("y", 2)]);
+    }
+
+    #[test]
+    fn resolve_group_payload_matches_indexed_and_unindexed_replicas() {
+        let key = JsonPath::new("arr");
+        let indexed_point = ScoredPoint {
+            id: 1.into(),
+            version: 0,
+            score: 1.0,
+            payload: Some(segment::payload_json! { "arr": ["a", "b"] }),
+            vector: None,
+            shard_key: None,
+            order_value: None,
+            location: None,
+            prefetch: None,
+        };
+        let unindexed_point = ScoredPoint {
+            id: 1.into(),
+            version: 0,
+            score: 1.0,
+            payload: Some(segment::payload_json! { "arr": ["b", "a", "b"] }),
+            vector: None,
+            shard_key: None,
+            order_value: None,
+            location: None,
+            prefetch: None,
+        };
+        let request = ShardQueryRequest {
+            prefetches: Vec::new(),
+            query: None,
+            filter: None,
+            score_threshold: None,
+            limit: 10,
+            offset: 0,
+            params: None,
+            with_vector: segment::types::WithVector::Bool(false),
+            with_payload: WithPayloadInterface::Fields(vec![key.clone()]),
+            with_prefetch_scores:
+                segment::data_types::with_prefetch_scores::WithPrefetchScores::DISABLED,
+            payload_from_index: true,
+        };
+        let resolved = resolve_query_batches(
+            vec![
+                vec![vec![vec![indexed_point.clone()]]],
+                vec![vec![vec![unindexed_point.clone()]]],
+            ],
+            ResolveCondition::All,
+            &[request],
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0][0].len(), 1);
+
+        let indexed_rec = RecordInternal {
+            id: 1.into(),
+            payload: indexed_point.payload.clone(),
+            vector: None,
+            shard_key: None,
+            order_value: None,
+        };
+        let unindexed_rec = RecordInternal {
+            id: 1.into(),
+            payload: unindexed_point.payload,
+            vector: None,
+            shard_key: None,
+            order_value: None,
+        };
+        let with_payload = WithPayload {
+            enable: true,
+            payload_selector: Some(PayloadSelector::Include(
+                segment::types::PayloadSelectorInclude::new(vec![key]),
+            )),
+            from_index: true,
+        };
+        let resolved_recs = resolve_records(
+            vec![vec![indexed_rec], vec![unindexed_rec]],
+            ResolveCondition::All,
+            &with_payload,
+        );
+        assert_eq!(resolved_recs.len(), 1);
     }
 }

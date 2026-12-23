@@ -270,6 +270,7 @@ impl Collection {
                         without_payload_result,
                         Some(req.with_payload),
                         req.with_vector,
+                        req.payload_from_index,
                         read_consistency,
                         routing_token,
                         &shard_selection,

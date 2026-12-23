@@ -165,6 +165,7 @@ where
         &self,
         key: &JsonPath,
         points: &[PointOffsetType],
+        is_stopped: &AtomicBool,
     ) -> OperationResult<
         Option<AHashMap<PointOffsetType, Vec<crate::data_types::facets::FacetValue>>>,
     > {
@@ -192,19 +193,34 @@ where
             Vec<crate::data_types::facets::FacetValue>,
         > = AHashMap::with_capacity(points.len());
         for facet_index in supported_indexes {
-            facet_index.for_points_values(points.iter().copied(), |point_id, values| {
-                let entry = values_by_point.entry(point_id).or_default();
-                for value in values {
-                    entry.push(value.to_owned());
-                }
-            })?;
+            facet_index.for_points_values(
+                points.iter().copied().stop_if(is_stopped),
+                |point_id, values| {
+                    let entry = values_by_point.entry(point_id).or_default();
+                    for value in values {
+                        entry.push(value.to_owned());
+                    }
+                },
+            )?;
         }
         for facet_index in unsupported_indexes {
-            facet_index.for_points_values(points.iter().copied(), |point_id, values| {
-                if values.next().is_some() {
+            facet_index.for_points_values(
+                points.iter().copied().stop_if(is_stopped),
+                |point_id, values| {
+                    if values.next().is_some() {
+                        values_by_point.remove(&point_id);
+                    }
+                },
+            )?;
+        }
+        // Points with an explicit `null` in a mixed array (e.g. `["alpha", null]`) must fall
+        // back to storage so grouping skips them just like unindexed collections.
+        for index in indexes {
+            for point_id in points.iter().copied().stop_if(is_stopped) {
+                if values_by_point.contains_key(&point_id) && index.values_is_null(point_id)? {
                     values_by_point.remove(&point_id);
                 }
-            })?;
+            }
         }
         Ok(Some(values_by_point))
     }

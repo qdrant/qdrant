@@ -55,13 +55,12 @@ impl<F: FacetIndex, M: ElementMapRead> FacetIndex for NestedFacetView<'_, F, M> 
                 self.element_map.point_elements(point),
                 |_element, element_values| {
                     for value in element_values {
-                        let value = value.to_owned();
-                        if !values.contains(&value) {
-                            values.push(value);
-                        }
+                        values.push(value.to_owned());
                     }
                 },
             )?;
+            values.sort_unstable();
+            values.dedup();
             f(point, &mut values.iter().map(facet_value_ref));
         }
         Ok(())

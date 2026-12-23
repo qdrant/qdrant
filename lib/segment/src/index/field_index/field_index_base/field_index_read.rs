@@ -58,6 +58,9 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     /// True if `point_id` has zero values in this index.
     fn values_is_empty(&self, point_id: PointOffsetType) -> OperationResult<bool>;
 
+    /// True if `point_id` has an explicit `null` value recorded in this index.
+    fn values_is_null(&self, point_id: PointOffsetType) -> OperationResult<bool>;
+
     /// Build a closure that extracts this index's values for a given
     /// point as a [`MultiValue<Value>`](crate::common::utils::MultiValue).
     ///

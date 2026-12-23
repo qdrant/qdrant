@@ -13,6 +13,10 @@ use crate::types::{IntPayloadType, UuidIntType};
 pub trait FacetIndex {
     /// Whether this index stores exact payload values usable for `group_by`
     /// reconstruction without normalizing or coercing non-string/int types.
+    ///
+    /// Note: integer map indexes coerce integral floats (e.g. `1.0`) and
+    /// `u64` values rounded into `i64::MAX` via `f64` (such as `9223372036854775808`)
+    /// to `i64` at index time.
     fn supports_group_keys(&self) -> bool {
         false
     }

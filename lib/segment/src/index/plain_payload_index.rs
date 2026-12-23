@@ -201,6 +201,7 @@ impl PayloadIndexRead for PlainPayloadIndex {
         &self,
         _key: &JsonPath,
         _points: &[PointOffsetType],
+        _is_stopped: &AtomicBool,
     ) -> OperationResult<
         Option<AHashMap<PointOffsetType, Vec<crate::data_types::facets::FacetValue>>>,
     > {
