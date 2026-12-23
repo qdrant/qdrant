@@ -298,7 +298,8 @@ impl ShardOperation for LocalShard {
                 cost += filter_rate_cost(filter);
             }
             cost
-        })?;
+        })
+        .await?;
         let start_time = Instant::now();
         let cpu_utilization = hw::cpu_utilization();
 
@@ -385,7 +386,8 @@ impl ShardOperation for LocalShard {
         // Check read rate limiter before proceeding
         self.check_read_rate_limiter("core_search", || {
             request.searches.iter().map(|s| s.search_rate_cost()).sum()
-        })?;
+        })
+        .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
         self.do_search(request, search_runtime_handle, timeout)
             .await
@@ -406,7 +408,8 @@ impl ShardOperation for LocalShard {
                 cost += filter_rate_cost(filter);
             }
             cost
-        })?;
+        })
+        .await?;
         let start_time = Instant::now();
         let cpu_utilization = hw::cpu_utilization();
         let result: CollectionResult<usize> = if request.exact {
@@ -453,7 +456,8 @@ impl ShardOperation for LocalShard {
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
         // Check read rate limiter before proceeding
-        self.check_read_rate_limiter("retrieve", || request.ids.len())?;
+        self.check_read_rate_limiter("retrieve", || request.ids.len())
+            .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
 
         let start_time = Instant::now();
@@ -524,7 +528,8 @@ impl ShardOperation for LocalShard {
                 .chain(planned_query.scrolls.iter().map(|s| s.scroll_rate_cost()))
                 .chain(planned_query.texts.iter().map(|t| t.text_rate_cost()))
                 .sum()
-        })?;
+        })
+        .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
         let cpu_utilization = hw::cpu_utilization();
         let result = self
@@ -559,7 +564,8 @@ impl ShardOperation for LocalShard {
                 cost += filter_rate_cost(filter);
             }
             cost
-        })?;
+        })
+        .await?;
 
         let start_time = Instant::now();
         let timeout = self.timeout_or_default_search_timeout(timeout);

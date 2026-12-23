@@ -24,7 +24,7 @@ use common::fs::sync_parent_dir_async;
 use common::save_on_disk::SaveOnDisk;
 use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
-use segment::types::{SeqNumberType, ShardKey, StrictModeConfig};
+use segment::types::{SeqNumberType, ShardKey};
 use serde::{Deserialize, Serialize};
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
@@ -1133,20 +1133,6 @@ impl ShardReplicaSet {
             Some(local_shard) => local_shard.has_optimizer_errors().await,
             None => false,
         }
-    }
-
-    /// Apply shard's strict mode configuration update
-    ///
-    /// The actual rate limiters live on `LocalShard`, so this just delegates
-    /// while we hold the local-shard write lock.
-    pub(crate) async fn on_strict_mode_config_update(
-        &self,
-        new_strict_mode: &StrictModeConfig,
-    ) -> CollectionResult<()> {
-        if let Some(shard) = self.local.write().await.as_mut() {
-            shard.on_strict_mode_config_update(new_strict_mode);
-        }
-        Ok(())
     }
 
     /// Check if there are any locally disabled peers

@@ -13,7 +13,7 @@ use parking_lot::Mutex as ParkingMutex;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::index::field_index::CardinalityEstimation;
 use segment::types::{
-    ExtendedPointId, Filter, ScoredPoint, SizeStats, SnapshotFormat, StrictModeConfig, WithPayload,
+    ExtendedPointId, Filter, ScoredPoint, SizeStats, SnapshotFormat, WithPayload,
     WithPayloadInterface, WithVector,
 };
 use shard::count::CountRequestInternal;
@@ -173,10 +173,6 @@ impl QueueProxyShard {
         self.inner.as_ref().expect("Queue proxy has been finalized")
     }
 
-    fn inner_mut_unchecked(&mut self) -> &mut Inner {
-        self.inner.as_mut().expect("Queue proxy has been finalized")
-    }
-
     pub async fn get_snapshot_creator(
         &self,
         temp_path: &Path,
@@ -236,12 +232,6 @@ impl QueueProxyShard {
             .wrapped_shard
             .on_optimizer_config_update()
             .await
-    }
-
-    pub fn on_strict_mode_config_update(&mut self, new_strict_mode: &StrictModeConfig) {
-        self.inner_mut_unchecked()
-            .wrapped_shard
-            .on_strict_mode_config_update(new_strict_mode)
     }
 
     pub fn trigger_optimizers(&self) {

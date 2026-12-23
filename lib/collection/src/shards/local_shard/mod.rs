@@ -12,6 +12,7 @@ pub(super) mod shard_ops;
 
 mod generations;
 mod optimizers_trigger;
+mod rate_limiter;
 mod snapshot;
 mod telemetry;
 pub(super) mod updaters;
@@ -40,7 +41,6 @@ use arc_swap::ArcSwap;
 use common::ambient::{self, Handoff, hw};
 use common::budget::ResourceBudget;
 use common::defaults::log_load_timing;
-use common::rate_limiting::RateLimiter;
 use common::reason::reason;
 use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
@@ -76,6 +76,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use self::clock_map::{ClockMap, RecoveryPoint};
 use self::disk_usage_watcher::DiskUsageWatcher;
+use self::rate_limiter::StrictModeRateLimiter;
 use super::update_tracker::UpdateTracker;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::collection_manager::collection_updater::CollectionUpdater;
@@ -135,8 +136,8 @@ pub struct LocalShard {
     pub(super) total_optimized_points: Arc<AtomicUsize>,
     pub(super) search_runtime: AdaptiveSearchHandle,
     disk_usage_watcher: DiskUsageWatcher,
-    read_rate_limiter: Option<ParkingMutex<RateLimiter>>,
-    write_rate_limiter: Option<ParkingMutex<RateLimiter>>,
+    read_rate_limiter: StrictModeRateLimiter,
+    write_rate_limiter: StrictModeRateLimiter,
 
     is_gracefully_stopped: bool,
 
@@ -355,19 +356,6 @@ impl LocalShard {
             mpsc::channel(shared_storage_config.update_queue_size);
         update_handler.run_workers(update_receiver);
 
-        let read_rate_limiter = config.strict_mode_config.as_ref().and_then(|strict_mode| {
-            strict_mode
-                .read_rate_limit
-                .map(RateLimiter::new_per_minute)
-                .map(ParkingMutex::new)
-        });
-        let write_rate_limiter = config.strict_mode_config.as_ref().and_then(|strict_mode| {
-            strict_mode
-                .write_rate_limit
-                .map(RateLimiter::new_per_minute)
-                .map(ParkingMutex::new)
-        });
-
         drop(config); // release `shared_config` from borrow checker
 
         Self {
@@ -392,8 +380,8 @@ impl LocalShard {
             optimizers_log,
             total_optimized_points,
             disk_usage_watcher,
-            read_rate_limiter,
-            write_rate_limiter,
+            read_rate_limiter: Default::default(),
+            write_rate_limiter: Default::default(),
             is_gracefully_stopped: false,
             update_operation_lock: scroll_read_lock,
             applied_seq_handler,
@@ -1173,28 +1161,6 @@ impl LocalShard {
         Ok(())
     }
 
-    /// Apply shard's strict mode configuration update
-    /// - Update read and write rate limiters
-    ///
-    /// The new strict-mode config is passed in explicitly rather than read from
-    /// `self.collection_config` so the caller can apply rate-limiter changes
-    /// before publishing the new config to readers of `self.collection_config`.
-    /// That order ensures `info()` never reports the new strict-mode state
-    /// while the rate limiters are still on the old one.
-    pub fn on_strict_mode_config_update(&mut self, new_strict_mode: &StrictModeConfig) {
-        let strict_mode = Some(new_strict_mode).filter(|cfg| cfg.enabled == Some(true));
-
-        let read_rate_limit_per_min = strict_mode.and_then(|cfg| cfg.read_rate_limit);
-        let write_rate_limit_per_min = strict_mode.and_then(|cfg| cfg.write_rate_limit);
-
-        self.read_rate_limiter = read_rate_limit_per_min
-            .map(RateLimiter::new_per_minute)
-            .map(ParkingMutex::new);
-        self.write_rate_limiter = write_rate_limit_per_min
-            .map(RateLimiter::new_per_minute)
-            .map(ParkingMutex::new);
-    }
-
     pub async fn estimate_cardinality<'a>(
         &'a self,
         filter: Option<&'a Filter>,
@@ -1579,7 +1545,7 @@ impl LocalShard {
     /// - cost_fn: the cost of the operation called lazily
     ///
     /// Returns an error if the rate limit is exceeded.
-    fn check_read_rate_limiter<F>(&self, context: &str, cost_fn: F) -> CollectionResult<()>
+    async fn check_read_rate_limiter<F>(&self, context: &str, cost_fn: F) -> CollectionResult<()>
     where
         F: FnOnce() -> usize,
     {
@@ -1587,11 +1553,10 @@ impl LocalShard {
         if !hw::is_measured() {
             return Ok(());
         }
-        if let Some(rate_limiter) = &self.read_rate_limiter {
+        if let Some(limit) = self.rate_limit(|config| config.read_rate_limit).await {
             let cost = cost_fn();
-            rate_limiter
-                .lock()
-                .try_consume(cost as f64)
+            self.read_rate_limiter
+                .try_consume(limit, cost)
                 .map_err(|err| {
                     log::debug!("Read rate limit error on {context} with {err:?}");
                     CollectionError::rate_limit_error(err, cost, RateLimiterKind::Read)
@@ -1613,16 +1578,29 @@ impl LocalShard {
         if !hw::is_measured() {
             return Ok(());
         }
-        if let Some(rate_limiter) = &self.write_rate_limiter {
+        if let Some(limit) = self.rate_limit(|config| config.write_rate_limit).await {
             let cost = cost_fn().await;
-            rate_limiter
-                .lock()
-                .try_consume(cost as f64)
+            self.write_rate_limiter
+                .try_consume(limit, cost)
                 .map_err(|err| {
                     CollectionError::rate_limit_error(err, cost, RateLimiterKind::Write)
                 })?;
         }
         Ok(())
+    }
+
+    /// Get a rate limit from the current strict mode config, `None` if strict mode is disabled
+    async fn rate_limit(
+        &self,
+        get_limit: impl FnOnce(&StrictModeConfig) -> Option<usize>,
+    ) -> Option<usize> {
+        self.collection_config
+            .read()
+            .await
+            .strict_mode_config
+            .as_ref()
+            .filter(|config| config.enabled == Some(true))
+            .and_then(get_limit)
     }
 
     // Returns configured default search timeout if timeout is None

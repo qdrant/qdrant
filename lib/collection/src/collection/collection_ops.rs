@@ -236,56 +236,18 @@ impl Collection {
 
     /// Updates the strict mode configuration and saves it to disk.
     ///
-    /// Order matters: rate limiters on each shard are updated *before* the new
-    /// `strict_mode_config` is published to `self.collection_config`. Otherwise
-    /// readers of `info()` could observe `enabled=false` while a search arriving
-    /// on the same peer is still rejected by a not-yet-cleared rate limiter
-    /// (or vice versa for an enable).
+    /// Shards read their rate limits from this config, so they apply immediately. Don't wait for
+    /// shards here, a busy shard would block consensus.
     pub async fn update_strict_mode_config(
         &self,
         strict_mode_diff: StrictModeConfig,
     ) -> CollectionResult<()> {
-        // Compute the new strict-mode config without yet exposing it.
-        let new_strict_mode_config = {
-            let config = self.collection_config.read().await;
-            if let Some(current) = config.strict_mode_config.as_ref() {
-                current.update(&strict_mode_diff)
-            } else {
-                strict_mode_diff
-            }
-        };
-
-        // Apply rate-limiter changes to every shard first, so the visible config
-        // never lies about the active rate limit.
-        {
-            let shard_holder = self.shards_holder.write().await;
-            let updates = shard_holder.all_shards().map(|replica_set| {
-                replica_set.on_strict_mode_config_update(&new_strict_mode_config)
-            });
-            // Drive every shard update to completion even if a sibling fails, so a single
-            // shard error does not skip rate-limiter updates on the remaining shards.
-            let results = future::join_all(updates).await;
-
-            let mut first_err = None;
-            for result in results {
-                if let Err(err) = result {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    } else {
-                        log::error!("Additional shard strict mode update failure: {err}");
-                    }
-                }
-            }
-
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        }
-
-        // Publish the new config and persist it.
         {
             let mut config = self.collection_config.write().await;
-            config.strict_mode_config = Some(new_strict_mode_config);
+            config.strict_mode_config = Some(match &config.strict_mode_config {
+                Some(current) => current.update(&strict_mode_diff),
+                None => strict_mode_diff,
+            });
         }
         self.collection_config.read().await.save(&self.path)?;
         Ok(())
