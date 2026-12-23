@@ -27,7 +27,9 @@ mod search;
 #[cfg(test)]
 mod tests;
 pub mod tree;
+mod upgrade;
 
 pub use self::config::LadderConfig;
 pub use self::data::LadderData;
 pub use self::index::{LadderIndex, LadderIndexOpenArgs, ladder_build_wanted};
+pub use self::upgrade::upgrade_ladder_index;

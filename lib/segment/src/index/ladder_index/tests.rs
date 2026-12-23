@@ -11,8 +11,12 @@ use serde_json::json;
 use tempfile::Builder;
 use uuid::Uuid;
 
-use super::config::LadderConfig;
+use super::config::{
+    LADDER_CENTROIDS_FILE, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_ROUTER_FILE,
+    LadderConfig, ladder_files,
+};
 use super::env::{LadderFilterKnobs, filter_knobs, set_filter_knobs_for_test, with_ladder_enabled};
+use super::upgrade::upgrade_ladder_index;
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal};
@@ -290,4 +294,37 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
     }
     set_filter_knobs_for_test(default_knobs);
+
+    // The upgrade tool derives the files a newer format added from those of format version 4:
+    // put the index back in that format and compare what the tool writes with the build
+    let built = path.join("vector_index");
+    let old = Builder::new().prefix("ladder_upgrade").tempdir().unwrap();
+    let derived = [
+        LADDER_ROUTER_FILE,
+        LADDER_CENTROIDS_FILE,
+        LADDER_POINT_CODES_FILE,
+    ];
+    for file in fs_err::read_dir(&built).unwrap() {
+        let file = file.unwrap().file_name();
+        if !derived.iter().any(|derived| file == *derived) {
+            fs_err::copy(built.join(&file), old.path().join(&file)).unwrap();
+        }
+    }
+    let mut leaves = fs_err::read(built.join(LADDER_LEAVES_FILE)).unwrap();
+    leaves.extend(fs_err::read(built.join(LADDER_CENTROIDS_FILE)).unwrap());
+    fs_err::write(old.path().join(LADDER_LEAVES_FILE), leaves).unwrap();
+    let config_path = LadderConfig::get_config_path(old.path());
+    let mut config: LadderConfig =
+        serde_json::from_slice(&fs_err::read(&config_path).unwrap()).unwrap();
+    config.version = 4;
+    fs_err::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    upgrade_ladder_index(old.path()).unwrap();
+    for file in ladder_files(&built) {
+        let name = file.file_name().unwrap();
+        assert_eq!(
+            fs_err::read(old.path().join(name)).unwrap(),
+            fs_err::read(&file).unwrap(),
+            "{name:?}",
+        );
+    }
 }
