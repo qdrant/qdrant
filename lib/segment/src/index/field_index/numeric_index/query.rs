@@ -138,22 +138,39 @@ where
     };
 
     const MICROS_PER_SECOND: i64 = 1_000_000;
-    for bound in [range.gt, range.gte, range.lt, range.lte]
-        .into_iter()
-        .flatten()
-    {
-        let second = bound.timestamp().div_euclid(MICROS_PER_SECOND);
+    for (bound, split_after_bound) in [
+        (range.gt, true),
+        (range.gte, false),
+        (range.lt, false),
+        (range.lte, true),
+    ] {
+        let Some(bound) = bound else { continue };
+        let timestamp = bound.timestamp();
+        let second = timestamp.div_euclid(MICROS_PER_SECOND);
         if second.rem_euclid(60) != 0 {
             continue;
         }
 
-        let start = second * MICROS_PER_SECOND;
-        let end = start + MICROS_PER_SECOND - 1;
+        let second_start = second * MICROS_PER_SECOND;
+        let second_end = second_start + MICROS_PER_SECOND;
+        let cutoff = timestamp + i64::from(split_after_bound);
+        // Leap-second values sort before all ordinary values in the shared
+        // second. Only one side of the encoded cutoff can disagree with that
+        // ordering, depending on which kind of value the bound represents.
+        let (start, end) = if bound.0.timestamp_subsec_micros() >= MICROS_PER_SECOND as u32 {
+            (second_start, cutoff)
+        } else {
+            (cutoff, second_end)
+        };
+        if start >= end {
+            continue;
+        }
+
         let start = Included(Point::new(
             T::from_u128(start as u128),
             PointOffsetType::MIN,
         ));
-        let end = Included(Point::new(T::from_u128(end as u128), PointOffsetType::MAX));
+        let end = Excluded(Point::new(T::from_u128(end as u128), PointOffsetType::MIN));
         if index
             .orderable_values_range(start, end)?
             .next()

@@ -35,7 +35,8 @@ use crate::index::query_optimization::rescore_formula::parsed_formula::{
 };
 use crate::json_path::JsonPath;
 use crate::types::{
-    FieldCondition, FloatPayloadType, IntPayloadType, Memory, Range, RangeInterface,
+    DateTimePayloadType, FieldCondition, FloatPayloadType, IntPayloadType, Memory, Range,
+    RangeInterface,
 };
 
 /// Generous default size for the deleted-points bitslice used in tests.
@@ -44,6 +45,64 @@ use crate::types::{
 /// file (which is sized to the highest point id, rounded up to a `u64`
 /// boundary). 4096 bits comfortably covers all current tests.
 const TEST_DELETED_BITS: usize = 4096;
+
+#[rstest]
+#[case(
+    "lt",
+    "2017-01-01T00:00:00.5Z",
+    "2017-01-01T00:00:00.499999Z",
+    Some(true)
+)]
+#[case(
+    "gte",
+    "2017-01-01T00:00:00.5Z",
+    "2017-01-01T00:00:00.499999Z",
+    Some(false)
+)]
+#[case("lte", "2017-01-01T00:00:00.5Z", "2017-01-01T00:00:00.5Z", Some(true))]
+#[case("gt", "2017-01-01T00:00:00.5Z", "2017-01-01T00:00:00.5Z", Some(false))]
+#[case("lt", "2016-12-31T23:59:60.5Z", "2017-01-01T00:00:00.5Z", Some(false))]
+#[case("gte", "2016-12-31T23:59:60.5Z", "2017-01-01T00:00:00.5Z", Some(true))]
+#[case(
+    "lte",
+    "2016-12-31T23:59:60.5Z",
+    "2017-01-01T00:00:00.500001Z",
+    Some(false)
+)]
+#[case(
+    "gt",
+    "2016-12-31T23:59:60.5Z",
+    "2017-01-01T00:00:00.500001Z",
+    Some(true)
+)]
+#[case("lt", "2017-01-01T00:00:00.5Z", "2016-12-31T23:59:60.5Z", None)]
+#[case("lte", "2016-12-31T23:59:60.5Z", "2017-01-01T00:00:00.5Z", None)]
+fn datetime_index_falls_back_only_for_ambiguous_keys(
+    #[case] operator: &str,
+    #[case] bound: &str,
+    #[case] value: &str,
+    #[case] expected: Option<bool>,
+) {
+    let _scope = ambient::test_guard();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut builder = NumericIndex::<IntPayloadType, DateTimePayloadType>::builder_gridstore(
+        temp_dir.path().to_path_buf(),
+    );
+    builder.init().unwrap();
+    builder
+        .add_point(0, &[&Value::String(value.to_owned())])
+        .unwrap();
+    let index = builder.finalize().unwrap();
+    let range = serde_json::from_value(serde_json::json!({ (operator): bound })).unwrap();
+    let condition = FieldCondition::new_datetime_range(JsonPath::new("timestamp"), range);
+
+    let result = index
+        .inner()
+        .filter(&condition)
+        .unwrap()
+        .map(|mut points| points.any(|point| point == 0));
+    assert_eq!(result, expected);
+}
 
 /// All-zero deletion bitslice for tests that don't care about deletions.
 fn empty_deleted() -> BitVec {
