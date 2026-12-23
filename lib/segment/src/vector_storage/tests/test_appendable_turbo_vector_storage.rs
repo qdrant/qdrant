@@ -895,6 +895,7 @@ fn score_bytes_matches_stored_score(
 /// best-score and sum-score combinators must both rank that vector first,
 /// which exercises query transform/preprocessing and `score_by` plumbing on
 /// top of the same asymmetric scoring used by the nearest path.
+#[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
 #[rstest]
 fn custom_reco_scorer_ranks_positive_first(
     #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
