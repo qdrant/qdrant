@@ -119,6 +119,8 @@ struct ListedPoints {
     max_leaves: usize,
     /// Stage codes of single points a query reads at most.
     point_requests: usize,
+    /// Copies of points of the filter that a leaf holds on top of its own points, on average.
+    copies_per_leaf: f64,
 }
 
 /// The leaves a search reads.
@@ -128,10 +130,6 @@ enum LeafChoice {
     /// These.
     These(Vec<u32>),
 }
-
-/// Records of a point of a filter in the probed leaves per point whose own leaf is probed, about:
-/// the copies of the points of other leaves come on top.
-const RECORDS_PER_OWN_POINT: usize = 3;
 
 /// A point scored from its final record.
 struct Found {
@@ -626,6 +624,9 @@ where
                             *count += 1;
                         }
                     }
+                    let copies = data.config.record_count.saturating_sub(indexed);
+                    let copies_per_leaf = copies as f64 / data.config.leaf_count.max(1) as f64
+                        * (points.len() as f64 / indexed as f64);
                     FilterPlan::Listed(ListedPoints {
                         points,
                         bits,
@@ -634,6 +635,7 @@ where
                         target: base_probe.saturating_mul(leaf_points_mean),
                         max_leaves: budget,
                         point_requests: filter_knobs.point_requests,
+                        copies_per_leaf,
                     })
                 }
             } else {
@@ -722,8 +724,12 @@ where
                         listed.max_leaves,
                     );
                     let by_offset = listed.point_requests.min(listed.points.len());
-                    if covered.saturating_mul(RECORDS_PER_OWN_POINT) < by_offset {
-                        // The leaves within the budget hold too few of the points
+                    // Points of the filter in these leaves: their own and, about, copies of others
+                    let in_leaves =
+                        covered + (leaves.len() as f64 * listed.copies_per_leaf) as usize;
+                    if covered < listed.target && in_leaves < by_offset {
+                        // The leaves within the budget hold fewer of the points than a read by
+                        // offset reaches
                         let best = data.points_of_best_leaves(dense, &listed.points, by_offset)?;
                         (
                             FilterPlanKind::RankedPoints,
