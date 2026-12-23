@@ -1,4 +1,3 @@
-use std::marker::PhantomData;
 use std::ops::Range;
 
 use super::{IoUringFile, IoUringReadRuntime};
@@ -12,8 +11,7 @@ pub struct IoUringPipeline<'file, U>
 where
     U: UserData,
 {
-    runtime: IoUringReadRuntime<U>,
-    _phantom: PhantomData<&'file ()>,
+    runtime: IoUringReadRuntime<'file, U>,
 }
 
 impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
@@ -22,7 +20,6 @@ impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
     fn new() -> UioResult<Self> {
         let pipeline = Self {
             runtime: IoUringReadRuntime::new()?,
-            _phantom: PhantomData,
         };
 
         Ok(pipeline)
@@ -46,10 +43,7 @@ impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
             return Err(UniversalIoError::QueueIsFull);
         }
 
-        let entry = self
-            .runtime
-            .state()
-            .read(user_data, file.fd(), file.direct_io, range, align);
+        let entry = self.runtime.state().read(user_data, file, range, align);
 
         self.runtime.enqueue(entry)?;
 
