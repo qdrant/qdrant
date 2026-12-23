@@ -1107,6 +1107,20 @@ impl ShardReplicaSet {
         }
     }
 
+    /// Recreate the optimizers of the local shard if they failed, otherwise only trigger them
+    ///
+    /// ## Cancel safety
+    ///
+    /// This function is **not** cancel safe.
+    pub(crate) async fn recreate_failed_or_trigger_optimizers(&self) -> CollectionResult<()> {
+        if self.has_local_optimizer_errors().await {
+            self.on_optimizer_config_update().await
+        } else {
+            self.trigger_optimizers().await;
+            Ok(())
+        }
+    }
+
     /// Whether the local shard, if any, has an optimizer error recorded.
     pub(crate) async fn has_local_optimizer_errors(&self) -> bool {
         match self
