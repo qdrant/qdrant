@@ -265,7 +265,7 @@ impl TransportChannelPool {
                     // Current healthcheck timed out, but maybe we received data of other
                     // responses in a given time window.
                     // If so, we can continue watching.
-                    if channel.last_success_age() > HEALTH_CHECK_TIMEOUT {
+                    if channel.last_activity_age() > HEALTH_CHECK_TIMEOUT {
                         return HealthCheckError::RequestError(Status::deadline_exceeded(format!("Healthcheck timeout {}ms exceeded", HEALTH_CHECK_TIMEOUT.as_millis())))
                     } else {
                         continue;
@@ -296,7 +296,7 @@ impl TransportChannelPool {
         };
 
         let intercepted_channel = InterceptedService::new(
-            TrackedChannel::new(channel.item().clone(), channel.success_reporter()),
+            TrackedChannel::new(channel.item().clone(), channel.activity_reporter()),
             PoolInterceptor::new(timeout, self.api_key.clone()),
         );
 

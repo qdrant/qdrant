@@ -6,20 +6,20 @@ use tonic::body::Body;
 use tonic::codegen::{Body as HttpBody, Bytes, Service, http};
 use tonic::transport::{Channel, Error as TonicError};
 
-use crate::grpc::dynamic_pool::SuccessReporter;
+use crate::grpc::dynamic_pool::ActivityReporter;
 
-/// Channel that reports any received response data as a success of its connection.
+/// Channel that reports any received response data as activity of its connection.
 ///
 /// Large responses can take long, and delay health checks that share the connection with them. As
 /// long as data keeps coming, the connection is alive, even if neither of them has completed yet.
 #[derive(Clone)]
 pub struct TrackedChannel {
     channel: Channel,
-    reporter: SuccessReporter<Channel>,
+    reporter: ActivityReporter<Channel>,
 }
 
 impl TrackedChannel {
-    pub fn new(channel: Channel, reporter: SuccessReporter<Channel>) -> Self {
+    pub fn new(channel: Channel, reporter: ActivityReporter<Channel>) -> Self {
         Self { channel, reporter }
     }
 }
@@ -38,7 +38,7 @@ impl Service<http::Request<Body>> for TrackedChannel {
         let reporter = self.reporter.clone();
         Box::pin(async move {
             let response = response.await?;
-            reporter.report_success();
+            reporter.report_activity();
             Ok(response.map(|body| Body::new(TrackedBody { body, reporter })))
         })
     }
@@ -47,7 +47,7 @@ impl Service<http::Request<Body>> for TrackedChannel {
 /// Response body that reports each received frame.
 struct TrackedBody {
     body: Body,
-    reporter: SuccessReporter<Channel>,
+    reporter: ActivityReporter<Channel>,
 }
 
 impl HttpBody for TrackedBody {
@@ -60,7 +60,7 @@ impl HttpBody for TrackedBody {
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         if let Poll::Ready(Some(Ok(_))) = &frame {
-            self.reporter.report_success();
+            self.reporter.report_activity();
         }
         frame
     }
