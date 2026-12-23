@@ -23,6 +23,7 @@ proptest = { workspace = true }
 mockito = { workspace = true }
 env_logger = { workspace = true }
 slog = "2.8.2"
+tokio = { workspace = true, features = ["test-util"] }
 
 [dependencies]
 ahash = { workspace = true }

@@ -667,3 +667,24 @@ async fn report_blocked(report: impl Fn(Duration)) {
         interval *= 2;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_blocked_at_doubling_intervals() {
+        let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let task = AbortOnDropHandle::new(tokio::spawn(report_blocked(move |elapsed| {
+            sender.send(elapsed.as_secs()).unwrap();
+        })));
+
+        for expected in [10, 30, 70] {
+            assert_eq!(reports.recv().await, Some(expected));
+        }
+
+        // Stops once the action is applied
+        drop(task);
+        assert_eq!(reports.recv().await, None);
+    }
+}
