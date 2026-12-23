@@ -15,7 +15,7 @@ use super::config::{
     LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE,
     LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, RECORD_STAGES,
 };
-use super::env::{FinalNesting, final_bits, final_nested};
+use super::env::{FinalNesting, final_bits, final_nested, kmeans_training};
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS, write_tail};
 use super::router::Router;
 use super::{kmeans, pca};
@@ -107,7 +107,15 @@ where
 
     // Leaves: flat k-means, empty leaves refilled, leaves in the order of a recursive bisection
     let leaf_count = ((count as f64 / LEAF_POINTS).round() as usize).clamp(1, count);
-    let clusters = kmeans::flat_kmeans(dim, count, &vector, leaf_count, KMEANS_ITERATIONS, SEED);
+    let clusters = kmeans::flat_kmeans(
+        dim,
+        count,
+        &vector,
+        leaf_count,
+        KMEANS_ITERATIONS,
+        SEED,
+        kmeans_training(),
+    );
     let mut assign = clusters.assign;
     kmeans::split_empty(dim, &vector, &mut assign, leaf_count, SEED);
     let members = kmeans::members(&assign, leaf_count);

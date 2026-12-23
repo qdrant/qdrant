@@ -23,6 +23,7 @@
 use rayon::prelude::*;
 
 use self::graph::{Graph, build_graph};
+use super::env::TrainingSet;
 use super::pca::{dot, sample_ids};
 use super::rng::{Rng, splitmix64};
 
@@ -151,6 +152,8 @@ pub fn means(
 
 /// Flat k-means of `count` points of `dim` components, `vector(i, out)` writes point `i` to
 /// `out`: the cluster of every point, the centroids of the last pass and per-pass statistics.
+/// With a training sample the iterations read only the sample, and the last pass assigns every
+/// point to the centers they found.
 pub fn flat_kmeans(
     dim: usize,
     count: usize,
@@ -158,6 +161,7 @@ pub fn flat_kmeans(
     clusters: usize,
     iterations: usize,
     seed: u64,
+    training: TrainingSet,
 ) -> KMeans {
     let n = count;
     assert!(
@@ -170,7 +174,26 @@ pub fn flat_kmeans(
         .par_chunks_mut(dim)
         .zip(&init)
         .for_each(|(c, &id)| vector(id as usize, c));
-    lloyd(dim, count, vector, centroids, iterations, seed)
+    let train_count = match training {
+        TrainingSet::AllPoints => n,
+        TrainingSet::PointsPerCluster(per_cluster) => {
+            clusters.saturating_mul(per_cluster).clamp(clusters, n)
+        }
+    };
+    if train_count == n {
+        return lloyd(dim, count, vector, centroids, iterations, seed);
+    }
+    let ids = sample_ids(n, train_count, seed ^ 0x7A11);
+    let sampled = |i: usize, out: &mut [f32]| vector(ids[i] as usize, out);
+    let trained = lloyd(dim, train_count, &sampled, centroids, iterations, seed);
+    let mut passes = trained.passes;
+    let assigned = lloyd(dim, count, vector, trained.centroids, 0, seed);
+    passes.extend(assigned.passes);
+    KMeans {
+        assign: assigned.assign,
+        centroids: assigned.centroids,
+        passes,
+    }
 }
 
 /// Lloyd iterations from the given centroids (`clusters x dim`), then the pass that only assigns.
@@ -590,7 +613,15 @@ mod tests {
         let (dim, count, clusters, iterations) = (16usize, 3000usize, 24usize, 5usize);
         let data = blobs(dim, count, clusters, 4);
         let vector = |i: usize, out: &mut [f32]| out.copy_from_slice(&data[i * dim..(i + 1) * dim]);
-        let found = flat_kmeans(dim, count, &vector, clusters, iterations, 11);
+        let found = flat_kmeans(
+            dim,
+            count,
+            &vector,
+            clusters,
+            iterations,
+            11,
+            TrainingSet::AllPoints,
+        );
         assert_eq!(
             (
                 found.assign.len(),
@@ -629,13 +660,43 @@ mod tests {
             sizes.iter().map(Vec::len).max().unwrap()
         );
         // the same seed, the same answer (the graph of so few centroids is built in order)
-        let again = flat_kmeans(dim, count, &vector, clusters, iterations, 11);
+        let again = flat_kmeans(
+            dim,
+            count,
+            &vector,
+            clusters,
+            iterations,
+            11,
+            TrainingSet::AllPoints,
+        );
         assert_eq!(found.assign, again.assign);
         assert_eq!(found.centroids, again.centroids);
         // no iterations: one assignment to the given centers
         let given = lloyd(dim, count, &vector, found.centroids.clone(), 0, 11);
         assert_eq!(given.assign, found.assign);
         assert_eq!(given.centroids, found.centroids);
+        // centers learned on a sample: one more pass assigns every point to its nearest center
+        let sampled = flat_kmeans(
+            dim,
+            count,
+            &vector,
+            clusters,
+            iterations,
+            11,
+            TrainingSet::PointsPerCluster(count / clusters / 3),
+        );
+        assert_eq!(
+            (sampled.assign.len(), sampled.passes.len()),
+            (count, iterations + 2)
+        );
+        let norms = norms_of(&sampled.centroids, dim);
+        for (i, &a) in sampled.assign.iter().enumerate() {
+            let x = &data[i * dim..(i + 1) * dim];
+            let score =
+                |c: usize| 2.0 * dot(x, &sampled.centroids[c * dim..(c + 1) * dim]) - norms[c];
+            let best = (0..clusters).map(score).fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(score(a as usize), best, "point {i}");
+        }
     }
 
     #[test]
@@ -677,7 +738,8 @@ mod tests {
         let (dim, count, clusters) = (16usize, 2000usize, 40usize);
         let data = blobs(dim, count, 10, 12);
         let vector = |i: usize, out: &mut [f32]| out.copy_from_slice(&data[i * dim..(i + 1) * dim]);
-        let mut assign = flat_kmeans(dim, count, &vector, clusters, 3, 1).assign;
+        let mut assign =
+            flat_kmeans(dim, count, &vector, clusters, 3, 1, TrainingSet::AllPoints).assign;
         split_empty(dim, &vector, &mut assign, clusters, 1);
         let centroids = means(dim, &vector, &members(&assign, clusters));
         for per_point in [0.0, 0.5, 1.5, 2.0] {

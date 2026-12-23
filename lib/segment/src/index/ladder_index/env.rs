@@ -118,6 +118,30 @@ pub enum FinalNesting {
 
 static FINAL_BITS: LazyLock<usize> = LazyLock::new(|| env_usize(FINAL_BITS_ENV, 12));
 
+/// Points per leaf the clustering of a build learns the leaf centers from; `0` learns from all
+/// points. With a sample, the passes that move the centers read only the sample, and one pass
+/// then assigns every point.
+const KMEANS_TRAIN_POINTS_ENV: &str = "QDRANT_LADDER_KMEANS_TRAIN_POINTS";
+
+static KMEANS_TRAIN_POINTS: LazyLock<usize> =
+    LazyLock::new(|| env_usize(KMEANS_TRAIN_POINTS_ENV, 0));
+
+/// The points a build learns the leaf centers from.
+pub fn kmeans_training() -> TrainingSet {
+    match *KMEANS_TRAIN_POINTS {
+        0 => TrainingSet::AllPoints,
+        per_leaf => TrainingSet::PointsPerCluster(per_leaf),
+    }
+}
+
+/// The points the flat k-means learns its centers from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingSet {
+    AllPoints,
+    /// A random sample of this many points for every cluster.
+    PointsPerCluster(usize),
+}
+
 /// Bits of a direction in the final codes a build writes.
 pub fn final_bits() -> usize {
     *FINAL_BITS
