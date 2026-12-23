@@ -1,8 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::{fmt, thread};
+use std::fmt;
 
 use collection::shards::CollectionId;
 use parking_lot::MutexGuard;
@@ -14,9 +13,6 @@ use super::{validation, *};
 use crate::content_manager::consensus_state_machine::{
     Action, ClusterState, ConsensusStateMachine, Plan,
 };
-
-/// Warn if an action still blocks the consensus thread after this time, then at doubling intervals
-const BLOCKED_ACTION_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 impl<C: CollectionContainer> ConsensusManager<C> {
     pub(super) fn apply_with_state_machine(
@@ -43,7 +39,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             ActionList(&plan.actions),
         );
 
-        if let Err(error) = self.execute_actions(index, &plan.actions) {
+        if let Err(error) = self.execute_actions(&plan.actions) {
             // An action may have persisted only part of its work. Retry from applied state.
             self.invalidate_state_machine(Invalidation::EntryFailed);
             return Err(error);
@@ -67,18 +63,10 @@ impl<C: CollectionContainer> ConsensusManager<C> {
     }
 
     /// Execute planned actions in order, naming the failed action and its position in the error
-    fn execute_actions(&self, index: u64, actions: &[Action]) -> StorageResult<()> {
+    fn execute_actions(&self, actions: &[Action]) -> StorageResult<()> {
         let count = actions.len();
 
         for (position, action) in actions.iter().enumerate() {
-            let description = format!("{}/{count} {action}", position + 1);
-            let _guard = report_until_dropped(BLOCKED_ACTION_WARN_INTERVAL, move |elapsed| {
-                log::warn!(
-                    "Consensus thread blocked for {elapsed:?} and still applying \
-                     consensus entry index={index} action {description}",
-                );
-            });
-
             self.apply_action(action.clone()).map_err(|error| {
                 let context = format!("Failed to apply action {}/{count} {action}", position + 1);
 
@@ -320,7 +308,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             .write()
             .apply_state_update(|state| state.conf_state = conf_state)?;
 
-        self.execute_actions(entry.index, &actions)?;
+        self.execute_actions(&actions)?;
 
         let stop_consensus = operations.iter().any(|operation| {
             matches!(operation, ConsensusOperations::RemovePeer(peer_id) if *peer_id == self.this_peer_id())
@@ -486,33 +474,6 @@ fn apply_raft_conf_change<T: Storage>(
     }
 
     Ok(raw_node.apply_conf_change(change)?)
-}
-
-/// Call `report` with the elapsed time after `interval`, then at doubling intervals, until the
-/// returned guard is dropped
-///
-/// Uses its own thread, because the consensus thread can't report anything while it is blocked.
-#[must_use = "reporting stops once the guard is dropped"]
-fn report_until_dropped(
-    mut interval: Duration,
-    report: impl Fn(Duration) + Send + 'static,
-) -> mpsc::Sender<()> {
-    let started = Instant::now();
-    let (guard, dropped) = mpsc::channel();
-
-    let result = thread::Builder::new()
-        .name("consensus-watch".into())
-        .spawn(move || {
-            while dropped.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
-                report(started.elapsed());
-                interval *= 2;
-            }
-        });
-    if let Err(err) = result {
-        log::error!("Failed to spawn thread to report blocked consensus: {err}");
-    }
-
-    guard
 }
 
 /// Result of comparing the cached state with applied state after an entry, for entry logs
