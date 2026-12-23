@@ -770,20 +770,20 @@ impl Validate for grpc::Range {
     }
 }
 
-/// Reject a NaN or infinite `start_from`, a NaN would panic in the numeric index.
+/// Reject a NaN `start_from`, it would panic in the numeric index. Infinity is a valid open start.
 impl Validate for grpc::start_from::Value {
     fn validate(&self) -> Result<(), ValidationErrors> {
         use grpc::start_from::Value;
         match self {
             Value::Float(float) => {
-                if float.is_finite() {
+                if !float.is_nan() {
                     return Ok(());
                 }
                 let mut errors = ValidationErrors::new();
                 errors.add(
                     "float",
-                    ValidationError::new("start_from_not_finite")
-                        .with_message(Cow::Borrowed("must be a finite number")),
+                    ValidationError::new("start_from_nan")
+                        .with_message(Cow::Borrowed("must not be NaN")),
                 );
                 Err(errors)
             }
@@ -1613,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn test_order_by_rejects_non_finite_start_from() {
+    fn test_order_by_rejects_nan_start_from() {
         let order_by = |value| OrderBy {
             key: "price".into(),
             direction: None,
@@ -1632,15 +1632,15 @@ mod tests {
             ..Default::default()
         };
 
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let value = start_from::Value::Float(bad);
-            assert!(scroll(value.clone()).validate().is_err(), "scroll {bad}");
-            assert!(query(value).validate().is_err(), "query {bad}");
-        }
+        let nan = start_from::Value::Float(f64::NAN);
+        assert!(scroll(nan.clone()).validate().is_err());
+        assert!(query(nan).validate().is_err());
 
         for good in [
             start_from::Value::Float(1.5),
             start_from::Value::Float(f64::MAX),
+            start_from::Value::Float(f64::INFINITY),
+            start_from::Value::Float(f64::NEG_INFINITY),
             start_from::Value::Integer(42),
         ] {
             assert!(scroll(good.clone()).validate().is_ok(), "scroll {good:?}");
