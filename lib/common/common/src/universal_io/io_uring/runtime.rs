@@ -135,7 +135,7 @@ impl<Req, U> IoUringRuntime<Req, U> {
     {
         self.completions().map(|result| {
             let (user_data, request, length) = result?;
-            let response = request.finalize(length);
+            let response = request.finalize(length)?;
             Ok((user_data, response))
         })
     }
@@ -243,13 +243,18 @@ impl<'data, U> IoUringState<Write<'data>, U> {
     pub fn write(
         &mut self,
         user_data: U,
-        fd: Fd,
+        file: &'data IoUringFile,
         offset: u64,
         bytes: &'data [u8],
     ) -> squeue::Entry {
         let length = u32::try_from(bytes.len()).expect("write length fit within u32");
-        let (slot, _) = self.init(user_data, Write { bytes });
-        opcode::Write::new(fd, bytes.as_ptr(), length)
+        let write = Write {
+            file,
+            offset,
+            bytes,
+        };
+        let (slot, _) = self.init(user_data, write);
+        opcode::Write::new(file.fd(), bytes.as_ptr(), length)
             .offset(offset)
             .build()
             .user_data(slot as u64)
@@ -286,7 +291,7 @@ impl<Req, U> Drop for IoUringState<Req, U> {
 /// Validate that io_uring request completed successfully and extract response to return
 pub trait Finalize {
     type Resp;
-    fn finalize(self, result: u32) -> Self::Resp;
+    fn finalize(self, result: u32) -> io::Result<Self::Resp>;
 }
 
 #[derive(Clone, Debug)]
@@ -298,7 +303,7 @@ pub struct Read {
 impl Finalize for Read {
     type Resp = AVec<u8, RuntimeAlign>;
 
-    fn finalize(self, bytes_read: u32) -> Self::Resp {
+    fn finalize(self, bytes_read: u32) -> io::Result<Self::Resp> {
         let Self {
             mut buffer,
             expected_length,
@@ -308,20 +313,36 @@ impl Finalize for Read {
 
         assert!(buffer.capacity() >= bytes_read as _);
         unsafe { buffer.set_len(bytes_read as _) };
-        buffer
+        Ok(buffer)
     }
 }
 
 #[derive(Copy, Clone, Debug)]
 pub struct Write<'data> {
+    file: &'data IoUringFile,
+    offset: u64,
     bytes: &'data [u8],
 }
 
 impl<'data> Finalize for Write<'data> {
     type Resp = ();
 
-    fn finalize(self, bytes_written: u32) {
-        let Self { bytes } = self;
-        assert_eq!(bytes.len(), bytes_written as usize);
+    /// Like `write(2)`, a successful io_uring write may be short, most notably when the disk
+    /// fills up halfway through. Write the rest synchronously: this either completes the write,
+    /// or returns the actual error (e.g. `ENOSPC`), which a short write does not carry.
+    fn finalize(self, bytes_written: u32) -> io::Result<()> {
+        let Self {
+            file,
+            offset,
+            bytes,
+        } = self;
+
+        let remaining = &bytes[bytes_written as usize..];
+        if remaining.is_empty() {
+            return Ok(());
+        }
+
+        file.file
+            .write_all_at(remaining, offset + u64::from(bytes_written))
     }
 }

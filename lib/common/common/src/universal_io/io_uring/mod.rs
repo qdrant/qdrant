@@ -282,7 +282,8 @@ impl UniversalWrite for IoUringFile {
         &mut self,
         items: impl IntoIterator<Item = (ByteOffset, &'a [T])>,
     ) -> UioResult<()> {
-        let file_len = self.file.metadata()?.len();
+        let file = &*self;
+        let file_len = file.file.metadata()?.len();
 
         let mut rt = IoUringWriteRuntime::new()?;
         let mut items = items.into_iter().peekable();
@@ -296,7 +297,7 @@ impl UniversalWrite for IoUringFile {
                 let bytes = bytemuck::cast_slice(items);
                 check_write_bounds::<T>(file_len, byte_offset, bytes)?;
 
-                let entry = state.write((), self.fd(), byte_offset, bytes);
+                let entry = state.write((), file, byte_offset, bytes);
                 Ok(Some(entry))
             })?;
 
@@ -314,6 +315,7 @@ impl UniversalWrite for IoUringFile {
         files: &mut [Self],
         writes: impl IntoIterator<Item = (FileIndex, ByteOffset, &'a [T])>,
     ) -> UioResult<()> {
+        let files = &*files;
         let file_lens = files
             .iter()
             .map(|file| Ok(file.file.metadata()?.len()))
@@ -338,7 +340,7 @@ impl UniversalWrite for IoUringFile {
                 let bytes = bytemuck::cast_slice(items);
                 check_write_bounds::<T>(file_lens[file_index], byte_offset, bytes)?;
 
-                let entry = state.write((), file.fd(), byte_offset, bytes);
+                let entry = state.write((), file, byte_offset, bytes);
                 Ok(Some(entry))
             })?;
 
