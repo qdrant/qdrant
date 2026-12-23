@@ -307,8 +307,14 @@ impl TransportChannelPool {
         };
 
         // After this point the request is not successful, but we can try to recover
+        // A failed probe on this very channel is direct evidence it is dead, so don't wait
+        // for the TTL: otherwise the retry may pick the same stalled channel again.
+        let probe_failed = matches!(
+            result,
+            RequestFailure::HealthCheck(HealthCheckError::RequestError(_))
+        );
         let last_success_age = channel.last_success_age();
-        if last_success_age > CHANNEL_TTL {
+        if probe_failed || last_success_age > CHANNEL_TTL {
             // There were no successful requests for a long time, we can try to reconnect
             // It might be possible that server died and changed its ip address
             self.drop_channel(uri, channel).await;

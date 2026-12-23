@@ -126,6 +126,7 @@ async fn test_health_check_detects_stalled_channel() {
         .await
     };
 
+    let started = std::time::Instant::now();
     let results = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             request(pool.clone(), uri.clone()),
@@ -137,4 +138,9 @@ async fn test_health_check_detects_stalled_channel() {
 
     assert!(results.0.is_ok(), "{:?}", results.0.err());
     assert!(results.1.is_ok(), "{:?}", results.1.err());
+    // Guards against a vacuous pass where neither request landed on the broken connection.
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "no request was stuck on the broken connection"
+    );
 }
