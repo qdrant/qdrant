@@ -1,11 +1,11 @@
 use std::borrow::Cow;
-use std::cmp;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::{cmp, iter};
 
 use ahash::AHasher;
 use atomic_refcell::AtomicRefCell;
@@ -13,6 +13,7 @@ use bitvec::macros::internal::funty::Integral;
 use common::ambient;
 use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
+use common::generic_consts::Sequential;
 use common::progress_tracker::ProgressTracker;
 use common::reason::reason;
 use common::small_uint::U24;
@@ -65,6 +66,9 @@ use crate::vector_storage::{VectorStorage, VectorStorageEnum, VectorStorageRead,
 /// Seed of the random number generator of the index builds. Fixed, so that building the same
 /// segment again gives the same graph wherever the builder is deterministic, as PiPNN is.
 pub const INDEX_BUILD_SEED: u64 = 42;
+
+/// An empty payload in its stored encoding.
+const EMPTY_PAYLOAD_JSON: &[u8] = b"{}";
 
 /// Structure for constructing segment out of several other segments
 pub struct SegmentBuilder {
@@ -499,8 +503,19 @@ impl SegmentBuilder {
 
             let old_internal_id = point_data.internal_id;
 
-            let other_payload = payloads[point_data.segment_index.get() as usize]
-                .with_view(|v| v.get_payload_sequential(old_internal_id))?;
+            // Copied as stored, there is no need to parse it
+            let mut other_payload = None;
+            payloads[point_data.segment_index.get() as usize].with_view(|v| {
+                v.read_payloads_raw::<Sequential, _>(
+                    iter::once(((), old_internal_id)),
+                    |(), payload| {
+                        other_payload = payload
+                            .filter(|&payload| payload != EMPTY_PAYLOAD_JSON)
+                            .map(<[u8]>::to_vec);
+                        Ok(())
+                    },
+                )
+            })?;
 
             match self.id_tracker.internal_id_with_behavior(
                 ExtendedPointId::from(point_data.external_id),
@@ -552,9 +567,10 @@ impl SegmentBuilder {
             }
 
             // Propagate payload to new segment
-            if !other_payload.is_empty() {
+            if let Some(other_payload) = other_payload {
                 ambient::unmeasured(reason("Internal operation"), || {
-                    self.payload_storage.set(new_internal_id, &other_payload)
+                    self.payload_storage
+                        .overwrite_raw(new_internal_id, other_payload)
                 })?;
             }
         }

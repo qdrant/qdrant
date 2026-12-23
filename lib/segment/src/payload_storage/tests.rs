@@ -1,6 +1,8 @@
+use std::iter;
 use std::path::Path;
 
 use common::ambient;
+use common::generic_consts::Random;
 use common::universal_io::MmapFile;
 use rstest::rstest;
 
@@ -79,6 +81,30 @@ fn test_trait_impl<S: PayloadStorage>(open: impl Fn(&Path) -> S) {
     storage.overwrite(0, &new_payload).unwrap();
     let stored = storage.get(0).unwrap();
     assert_eq!(stored, new_payload);
+
+    // copy as stored
+    let mut raw = None;
+    storage
+        .read_payloads_raw::<Random, _>(iter::once(((), 0)), |(), payload| {
+            raw = payload.map(<[u8]>::to_vec);
+            Ok(())
+        })
+        .unwrap();
+    storage.overwrite(0, &payload).unwrap();
+    storage.overwrite_raw(0, raw.unwrap()).unwrap();
+    assert_eq!(storage.get(0).unwrap(), new_payload);
+
+    // iterate over a single field
+    for field in ["new", "other_new", "missing"] {
+        let mut values = Vec::new();
+        storage
+            .iter_field(field, |point_id, payload| {
+                values.push((point_id, payload.get(field).cloned()));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(values, [(0, new_payload.0.get(field).cloned())]);
+    }
 
     storage.clear(0).unwrap();
     assert_eq!(storage.get(0).unwrap(), payload_json! {});
