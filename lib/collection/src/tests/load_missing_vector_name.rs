@@ -77,6 +77,7 @@ async fn load_creates_vector_missing_from_segment() {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
 
     let shards: AHashMap<ShardId, HashSet<PeerId>> =

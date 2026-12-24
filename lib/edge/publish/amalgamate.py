@@ -26,7 +26,7 @@ from pathlib import Path
 
 import tomlkit
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 # Assume this script is in <root>/lib/edge/publish/.
 REPO_ROOT = Path(__file__).parent.parent.parent.parent
@@ -151,7 +151,7 @@ def main() -> None:
         # Make it callable from the main build.rs.
         (r"^fn main\(\)", "pub fn main()"),
         # Fix paths to C sources.
-        (r'"src/', r'"src/segment/'),
+        (r'(["=])src/', r'\1src/segment/'),
         # Resolve C library name conflict.
         (
             r'builder\.compile\("simd_utils"\);',

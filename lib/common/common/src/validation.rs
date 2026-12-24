@@ -76,6 +76,24 @@ pub fn sparse_turbo4_unsupported_error() -> ValidationError {
     err
 }
 
+/// [`sparse_turbo4_unsupported_error`] for the `Turbo1` datatype.
+pub fn sparse_turbo1_unsupported_error() -> ValidationError {
+    let mut err = ValidationError::new("unsupported_sparse_datatype");
+    err.message = Some(Cow::Borrowed(
+        "sparse vectors do not support the `turbo1` datatype",
+    ));
+    err
+}
+
+/// [`sparse_turbo4_unsupported_error`] for the `Turbo2` datatype.
+pub fn sparse_turbo2_unsupported_error() -> ValidationError {
+    let mut err = ValidationError::new("unsupported_sparse_datatype");
+    err.message = Some(Cow::Borrowed(
+        "sparse vectors do not support the `turbo2` datatype",
+    ));
+    err
+}
+
 /// [`sparse_turbo4_unsupported_error`] for the `Turbo8` datatype.
 pub fn sparse_turbo8_unsupported_error() -> ValidationError {
     let mut err = ValidationError::new("unsupported_sparse_datatype");

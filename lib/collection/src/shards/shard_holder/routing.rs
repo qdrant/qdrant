@@ -228,10 +228,8 @@ impl ShardHolder {
         &self,
         key: &'a ShardKeyWithFallback,
     ) -> CollectionResult<(HashSet<ShardId>, &'a ShardKey)> {
-        let mut shard_key_to_ids_mapping = self.get_shard_key_to_ids_mapping();
-
-        let target_shard_ids = shard_key_to_ids_mapping.remove(&key.target);
-        let fallback_shard_ids = shard_key_to_ids_mapping.remove(&key.fallback);
+        let ShardKeyWithFallback { target, fallback } = key;
+        let (target_shard_ids, fallback_shard_ids) = self.target_and_fallback_ids(target, fallback);
 
         if let Some(target_shard_ids) = target_shard_ids {
             let target_replicas = target_shard_ids
@@ -264,6 +262,21 @@ impl ShardHolder {
         }
     }
 
+    /// Shard ids of the target and the fallback shard key, if they exist.
+    fn target_and_fallback_ids(
+        &self,
+        target: &ShardKey,
+        fallback: &ShardKey,
+    ) -> (Option<HashSet<ShardId>>, Option<HashSet<ShardId>>) {
+        let key_mapping = self.key_mapping.read();
+        let target_shard_ids = key_mapping.get(target).cloned();
+        // No distinct fallback if it is the same as the target
+        let fallback_shard_ids = (fallback != target)
+            .then(|| key_mapping.get(fallback).cloned())
+            .flatten();
+        (target_shard_ids, fallback_shard_ids)
+    }
+
     /// Common routing logic for writes when using ShardKeyWithFallback
     ///
     /// Similar to read routing, but in case if target shard exists, but is in Partial state, we still want
@@ -274,15 +287,8 @@ impl ShardHolder {
     ) -> CollectionResult<Vec<(HashSet<ShardId>, ShardKey)>> {
         let ShardKeyWithFallback { target, fallback } = key;
 
-        let (target_shard_ids, fallback_shard_ids) = {
-            let key_mapping = self.key_mapping.read();
-            let target_shard_ids = key_mapping.get(&target).cloned();
-            // No distinct fallback if it is the same as the target
-            let fallback_shard_ids = (fallback != target)
-                .then(|| key_mapping.get(&fallback).cloned())
-                .flatten();
-            (target_shard_ids, fallback_shard_ids)
-        };
+        let (target_shard_ids, fallback_shard_ids) =
+            self.target_and_fallback_ids(&target, &fallback);
 
         if let Some(target_shard_ids) = target_shard_ids {
             let target_replicas = target_shard_ids

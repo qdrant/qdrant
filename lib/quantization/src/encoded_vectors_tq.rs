@@ -25,6 +25,7 @@ use crate::symmetric_vectors::{DuplicateKey, SymmetricVectors};
 use crate::turboquant::math::std_normal_cdf;
 use crate::turboquant::matrix::{StorageSource, TurboMatrixOperands, codes_in_f32};
 use crate::turboquant::quantization::{ErrorCorrection, TurboQuantizer};
+use crate::turboquant::rows::TurboRows;
 use crate::turboquant::{EncodedQueryTQ, TQBits, TQMode, TQRotation};
 
 pub struct EncodedVectorsTQ<TStorage: EncodedStorage> {
@@ -471,6 +472,19 @@ impl<TStorage: EncodedStorage> EncodedVectorsTQ<TStorage> {
             StorageSource(&self.encoded_vectors),
             self.metadata.vector_parameters.invert,
             codes_in_f32,
+        )
+    }
+
+    /// The vectors as rows for a scorer that multiplies them itself, scoring as
+    /// [`EncodedVectors::score_internal`]. `None` where [`TurboRows::new`] has none.
+    pub fn rows(&self) -> Option<TurboRows<'_, StorageSource<'_, TStorage>>>
+    where
+        TStorage: Sync,
+    {
+        TurboRows::new(
+            &self.quantizer,
+            StorageSource(&self.encoded_vectors),
+            self.metadata.vector_parameters.invert,
         )
     }
 

@@ -455,25 +455,32 @@ mod test {
     use std::sync::Arc;
 
     use api::rest::{
-        BaseGroupRequest, PointInsertOperations, PointStruct, PointsList, SearchRequestInternal,
+        BaseGroupRequest, PointInsertOperations, PointStruct, PointsList,
+        SearchMatrixRequestInternal, SearchRequestInternal,
     };
     use common::ambient::{AmbientContext, AmbientFutureExt};
     use common::budget::ResourceBudget;
+    use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
     use segment::types::{
         Condition, FieldCondition, Filter, Match, PayloadFieldSchema, PayloadSchemaType,
-        SearchParams, StrictModeConfig, ValueVariants,
+        SearchParams, StrictModeConfig, ValueVariants, WithPayloadInterface, WithVector,
     };
+    use shard::scroll::ScrollRequestInternal;
     use tempfile::Builder;
 
     use super::StrictModeVerification;
+    use crate::collection::distance_matrix::CollectionSearchMatrixRequest;
     use crate::collection::{Collection, RequestShardTransfer};
     use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+    use crate::operations::payload_ops::{DeletePayload, SetPayload};
     use crate::operations::point_ops::{FilterSelector, PointsSelector};
     use crate::operations::shared_storage_config::SharedStorageConfig;
     use crate::operations::types::{
         CollectionError, CountRequestInternal, DiscoverRequestInternal,
         RecommendGroupsRequestInternal, SearchRequest, SearchRequestBatch,
     };
+    use crate::operations::universal_query::collection_query::CollectionQueryGroupsRequest;
+    use crate::operations::vector_ops::DeleteVectors;
     use crate::optimizers_builder::OptimizersConfig;
     use crate::shards::channel_service::ChannelService;
     use crate::shards::collection_shard_distribution::CollectionShardDistribution;
@@ -487,6 +494,7 @@ mod test {
         let collection = fixture().await;
 
         test_query_limit(&collection).await;
+        test_query_limit_overflow(&collection).await;
         test_scroll_query_limit(&collection).await;
         test_search_params(&collection).await;
         test_filter_read(&collection).await;
@@ -503,9 +511,48 @@ mod test {
         assert_strict_mode_success(discover_fixture(Some(4), None, None), collection).await;
     }
 
-    async fn test_scroll_query_limit(collection: &Collection) {
-        use shard::scroll::ScrollRequestInternal;
+    async fn test_query_limit_overflow(collection: &Collection) {
+        let overflow_limit = 1usize << (usize::BITS - 2);
+        let group_size = 4;
 
+        let query_groups = CollectionQueryGroupsRequest {
+            prefetch: vec![],
+            query: None,
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+            filter: None,
+            params: None,
+            score_threshold: None,
+            with_vector: WithVector::Bool(false),
+            with_payload: WithPayloadInterface::Bool(false),
+            lookup_from: None,
+            group_by: INDEXED_KEY.parse().unwrap(),
+            group_size,
+            limit: overflow_limit,
+            with_lookup: None,
+        };
+        assert_eq!(query_groups.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(query_groups, collection).await;
+
+        let matrix_internal = SearchMatrixRequestInternal {
+            filter: None,
+            sample: Some(group_size),
+            limit: Some(overflow_limit),
+            using: None,
+        };
+        assert_eq!(matrix_internal.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(matrix_internal, collection).await;
+
+        let matrix_collection = CollectionSearchMatrixRequest {
+            sample_size: group_size,
+            limit_per_sample: overflow_limit,
+            filter: None,
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+        };
+        assert_eq!(matrix_collection.query_limit(), Some(usize::MAX));
+        assert_strict_mode_error(matrix_collection, collection).await;
+    }
+
+    async fn test_scroll_query_limit(collection: &Collection) {
         // Default limit (10) exceeds max_query_limit (4), so omitted limit should error
         let request_omitted_limit = ScrollRequestInternal {
             offset: None,
@@ -687,12 +734,6 @@ mod test {
 
     #[test]
     fn test_consumes_memory_flags() {
-        use api::rest::{PointInsertOperations, PointsList};
-
-        use crate::operations::payload_ops::{DeletePayload, SetPayload};
-        use crate::operations::point_ops::{FilterSelector, PointsSelector};
-        use crate::operations::vector_ops::DeleteVectors;
-
         // Insert-type ops consume memory.
         let insert = PointInsertOperations::PointsList(PointsList {
             points: vec![],
@@ -909,6 +950,7 @@ mod test {
             uuid: None,
             metadata: None,
             created_at: None,
+            rescoring_strategy: crate::config::RescoringStrategy::Auto,
         };
 
         let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();

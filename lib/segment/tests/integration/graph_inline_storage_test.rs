@@ -92,6 +92,8 @@ fn random_vectors(count: usize, datatype: Option<VectorStorageDatatype>) -> Vec<
         | Some(
             VectorStorageDatatype::Float32
             | VectorStorageDatatype::Float16
+            | VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
             | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16,

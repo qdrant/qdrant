@@ -16,8 +16,9 @@ use common::budget::ResourceBudget;
 use rstest::rstest;
 use segment::data_types::facets::FacetParams;
 use segment::data_types::vectors::NamedQuery;
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{
-    Distance, ExtendedPointId, Payload, PayloadFieldSchema, PayloadSchemaType,
+    Distance, ExtendedPointId, Payload, PayloadFieldSchema, PayloadSchemaType, StrictModeConfig,
     WithPayloadInterface, WithVector,
 };
 use serde_json::{Map, Value};
@@ -35,7 +36,8 @@ use crate::operations::point_ops::{
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{
-    CollectionResult, CoreSearchRequest, PointRequestInternal, ScrollRequestInternal, VectorsConfig,
+    CollectionError, CollectionResult, CoreSearchRequest, PointRequestInternal,
+    ScrollRequestInternal, VectorsConfig,
 };
 use crate::operations::universal_query::shard_query::{ScoringQuery, ShardQueryRequest};
 use crate::operations::vector_params_builder::VectorParamsBuilder;
@@ -94,6 +96,7 @@ async fn fixture(path: &Path) -> Collection {
         uuid: None,
         metadata: None,
         created_at: None,
+        rescoring_strategy: crate::config::RescoringStrategy::Auto,
     };
 
     let collection_path = path.join("collection");
@@ -233,6 +236,7 @@ async fn read(collection: &Collection, op: ReadOp) -> CollectionResult<()> {
                 with_payload: WithPayloadInterface::Bool(false),
                 with_vector: WithVector::Bool(false),
                 score_threshold: None,
+                with_prefetch_scores: WithPrefetchScores::DISABLED,
             };
             collection
                 .query(request, None, None, shard_selection, None)
@@ -305,4 +309,68 @@ async fn test_read_releases_shards_holder_lock(#[case] op: ReadOp) {
     // Unblock the shard, the read must complete
     drop(local_guard);
     read_task.await.unwrap().unwrap();
+}
+
+/// Recreating optimizers must not hold the `shards_holder` read lock while shards restart
+#[tokio::test(flavor = "multi_thread")]
+async fn test_recreate_optimizers_releases_shards_holder_lock() {
+    let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let collection = fixture(dir.path()).await;
+
+    // Park the recreation on the blocked local shard
+    let replica_set = Arc::clone(
+        collection
+            .shards_holder
+            .read()
+            .await
+            .get_shard(SHARD_ID)
+            .unwrap(),
+    );
+    let _local_guard = replica_set.lock_local_for_test().await;
+    collection.recreate_optimizers_background();
+    tokio::time::sleep(READ_SETTLE_TIME).await;
+
+    let _shards_holder_guard = tokio::time::timeout(LOCK_TIMEOUT, collection.shards_holder.write())
+        .await
+        .expect("optimizer recreation holds the shards holder lock while restarting shards");
+}
+
+/// A busy shard must not block a strict mode update, because that would block consensus. New rate
+/// limits must apply immediately.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_strict_mode_update_does_not_wait_for_busy_shard() {
+    let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let collection = fixture(dir.path()).await;
+    let replica_set = Arc::clone(
+        collection
+            .shards_holder
+            .read()
+            .await
+            .get_shard(SHARD_ID)
+            .unwrap(),
+    );
+    let read = || read(&collection, ReadOp::Retrieve).measured(AmbientContext::new());
+    let update = async |enabled| {
+        let config = StrictModeConfig {
+            enabled: Some(enabled),
+            read_rate_limit: Some(1),
+            ..Default::default()
+        };
+        let _local_guard = replica_set.lock_local_for_test().await;
+        tokio::time::timeout(LOCK_TIMEOUT, collection.update_strict_mode_config(config))
+            .await
+            .expect("strict mode update waits for a busy shard")
+            .unwrap();
+    };
+
+    update(true).await;
+    read().await.unwrap();
+    let err = read().await.unwrap_err();
+    assert!(
+        matches!(err, CollectionError::RateLimitExceeded { .. }),
+        "{err}",
+    );
+
+    update(false).await;
+    read().await.unwrap();
 }

@@ -14,7 +14,7 @@ use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::index::field_index::CardinalityEstimation;
 use segment::types::{
     Condition, ExtendedPointId, Filter, HasIdCondition, PointIdType, ScoredPoint, SizeStats,
-    SnapshotFormat, StrictModeConfig, WithPayload, WithPayloadInterface, WithVector,
+    SnapshotFormat, WithPayload, WithPayloadInterface, WithVector,
 };
 use shard::count::CountRequestInternal;
 use shard::retrieve::record_internal::RecordInternal;
@@ -676,11 +676,6 @@ impl ForwardProxyShard {
 
     pub async fn on_optimizer_config_update(&self) -> CollectionResult<()> {
         self.wrapped_shard.on_optimizer_config_update().await
-    }
-
-    pub fn on_strict_mode_config_update(&mut self, new_strict_mode: &StrictModeConfig) {
-        self.wrapped_shard
-            .on_strict_mode_config_update(new_strict_mode)
     }
 
     pub fn trigger_optimizers(&self) {

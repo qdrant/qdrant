@@ -32,7 +32,6 @@ impl ProcFsMetrics {
     pub(super) fn collect() -> Result<Self, procfs::ProcError> {
         let current_process = Process::myself()?;
 
-        let thread_count = current_process.tasks()?.flatten().count();
         let stat = current_process.stat()?;
         let limits = current_process.limits()?;
 
@@ -40,7 +39,7 @@ impl ProcFsMetrics {
             faults_for_all_children(current_process.pid)?;
 
         Ok(Self {
-            thread_count,
+            thread_count: stat.num_threads as usize,
             mmap_count: current_process.maps()?.len(),
             system_mmap_limit: procfs::sys::vm::max_map_count()?,
             open_fds: current_process.fd_count()?,

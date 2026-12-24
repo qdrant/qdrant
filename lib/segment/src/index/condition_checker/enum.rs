@@ -7,11 +7,13 @@ use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::condition_checker::ConditionCheckerDynCold;
 #[cfg(feature = "testing")]
 use crate::index::condition_checker::TestBitOfId;
 use crate::index::field_index::bool_index::{
     BoolConditionChecker, ImmutableBoolIndex, MutableBoolIndex, ReadOnlyBoolIndex,
 };
+use crate::index::field_index::full_text_index::full_text_index_read::FullTextIndexRead as _;
 use crate::index::field_index::full_text_index::{
     FullTextConditionChecker, FullTextIndex, ReadOnlyFullTextIndex,
 };
@@ -48,6 +50,7 @@ type MapRoCC<'a, S, T> = MapConditionChecker<'a, T, ReadOnlyMapIndex<T, S>>;
 pub enum ConditionCheckerEnum<'a> {
     Constant(ConstantConditionChecker<OperationError>),
     Dyn(Box<dyn ConditionChecker<Error = OperationError> + 'a>),
+    DynCold(ConditionCheckerDynCold<'a>),
     Filter(OptimizedFilter<'a>),
     Ids(IdsConditionChecker),
     /// Read for this filter, or resolved once and shared by several searches, see
@@ -104,18 +107,21 @@ pub enum ConditionCheckerEnum<'a> {
 impl ConditionCheckerEnum<'_> {
     /// Whether checking a point reads its values from a cold on-disk index.
     ///
-    /// Such indexes pay one synchronous page fault per point when checked one by
-    /// one; [`ConditionChecker::check_batched`] lets them prefetch a whole batch.
+    /// Such indexes pay synchronous disk reads per point when checked one by one;
+    /// [`ConditionChecker::check_batched`] lets them amortize those reads over a
+    /// whole batch, by prefetching or skipping them.
     /// Every other checker answers from memory, so batching it gains nothing.
     pub fn reads_cold_index(&self) -> bool {
         match self {
             Self::Filter(c) => c.reads_cold_index(),
+            Self::DynCold(_) => true,
             Self::Constant(_) | Self::Dyn(_) | Self::Ids(_) | Self::Points(_) => false,
             #[cfg(feature = "testing")]
             Self::Plain(_) | Self::TestBitOfId(_) => false,
             Self::BoolImmutable(_) | Self::BoolMutable(_) | Self::BoolRoMmap(_) => false,
             Self::NullImmutable(_) | Self::NullMutable(_) | Self::NullRoMmap(_) => false,
-            Self::FullTextWritable(_) | Self::FullTextRoMmap(_) => false,
+            Self::FullTextWritable(c) => c.index().is_cold(),
+            Self::FullTextRoMmap(c) => c.index().is_cold(),
             Self::GeoRadiusWritable(c) => c.index().is_cold(),
             Self::GeoBoundingBoxWritable(c) => c.index().is_cold(),
             Self::GeoPolygonWritable(c) => c.index().is_cold(),
@@ -149,6 +155,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
     ) -> OperationResult<usize> {
         match self {
             Self::Dyn(c) => default_check_batched(ids, select, rest, |id| c.check(id)),
+            Self::DynCold(c) => c.check_batched(ids, select, rest),
             Self::Constant(c) => c.check_batched(ids, select, rest),
             Self::Filter(c) => c.check_batched(ids, select, rest),
             Self::Ids(c) => c.check_batched(ids, select, rest),
@@ -190,6 +197,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
         match self {
             Self::Constant(c) => c.check(point_id),
             Self::Dyn(c) => c.check(point_id),
+            Self::DynCold(c) => c.check(point_id),
             Self::Filter(c) => c.check(point_id),
             Self::Ids(c) => c.check(point_id),
             Self::Points(c) => c.check(point_id),
@@ -230,6 +238,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
         match self {
             Self::Constant(c) => c.check_infallible(point_id),
             Self::Dyn(c) => c.check_infallible(point_id),
+            Self::DynCold(c) => c.check_infallible(point_id),
             Self::Filter(c) => c.check_infallible(point_id),
             Self::Ids(c) => c.check_infallible(point_id),
             Self::Points(c) => c.check_infallible(point_id),

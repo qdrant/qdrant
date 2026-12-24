@@ -10,6 +10,7 @@ use segment::common::utils::MaybeOneOrMany;
 use segment::data_types::index::{StemmingAlgorithm, StopwordsInterface, TokenizerType};
 use segment::data_types::order_by::OrderByInterface;
 use segment::data_types::vectors::{DenseVector, MultiDenseVector};
+use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::json_path::JsonPath;
 use segment::types::{
     Condition, Filter, GeoPoint, IntPayloadType, Payload, PointIdType, SearchParams, ShardKey,
@@ -38,6 +39,25 @@ pub(crate) fn validate_non_empty_dense(vector: &[f32]) -> Result<(), ValidationE
     Ok(())
 }
 
+/// Reject NaN and infinite values in a vector given for storage.
+///
+/// Every score with such a vector is meaningless. Over REST, a number too large for an f32, such
+/// as `1e39`, is parsed as an infinity.
+pub(crate) fn validate_finite_vector<'a>(
+    values: impl IntoIterator<Item = &'a f32>,
+) -> Result<(), ValidationErrors> {
+    if values.into_iter().all(|value| value.is_finite()) {
+        return Ok(());
+    }
+    let mut err = ValidationError::new("non_finite_vector");
+    err.message = Some(Cow::Borrowed(
+        "vector values must be finite numbers within the f32 range",
+    ));
+    let mut errors = ValidationErrors::new();
+    errors.add("vector", err);
+    Err(errors)
+}
+
 /// Vector Data
 /// Vectors can be described directly with values
 /// Or specified with source "objects" for inference
@@ -64,9 +84,18 @@ pub enum VectorOutput {
 impl Validate for Vector {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
         match self {
-            Vector::Dense(v) => validate_non_empty_dense(v),
-            Vector::Sparse(v) => v.validate(),
-            Vector::MultiDense(m) => validate_multi_vector(m),
+            Vector::Dense(v) => {
+                validate_non_empty_dense(v)?;
+                validate_finite_vector(v)
+            }
+            Vector::Sparse(v) => {
+                v.validate()?;
+                validate_finite_vector(&v.values)
+            }
+            Vector::MultiDense(m) => {
+                validate_multi_vector(m)?;
+                validate_finite_vector(m.iter().flatten())
+            }
             Vector::Document(_) => Ok(()),
             Vector::Image(_) => Ok(()),
             Vector::Object(_) => Ok(()),
@@ -146,8 +175,14 @@ impl VectorStruct {
 impl Validate for VectorStruct {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
         match self {
-            VectorStruct::Single(v) => validate_non_empty_dense(v),
-            VectorStruct::MultiDense(v) => validate_multi_vector(v),
+            VectorStruct::Single(v) => {
+                validate_non_empty_dense(v)?;
+                validate_finite_vector(v)
+            }
+            VectorStruct::MultiDense(v) => {
+                validate_multi_vector(v)?;
+                validate_finite_vector(v.iter().flatten())
+            }
             VectorStruct::Named(v) => common::validation::validate_iter(v.values()),
             VectorStruct::Document(_) => Ok(()),
             VectorStruct::Image(_) => Ok(()),
@@ -293,25 +328,6 @@ pub enum DocumentOptions {
     Bm25(Bm25Config),
 }
 
-#[cfg(test)]
-mod tests {
-    use std::assert_matches;
-
-    use super::*;
-
-    #[test]
-    fn test_document_options_should_deserialize_into_common() {
-        let json = Bm25Config {
-            tokenizer: TokenizerType::Word,
-            ..Default::default()
-        };
-        let valid_bm25_config = serde_json::to_string(&json).unwrap();
-        let options: DocumentOptions = serde_json::from_str(&valid_bm25_config).unwrap();
-        // Bm25 option is used only for schema, actual deserialization will happen in specialized code
-        assert_matches!(options, DocumentOptions::Common(_));
-    }
-}
-
 impl DocumentOptions {
     pub fn into_options(self) -> HashMap<String, JsonValue> {
         match self {
@@ -338,9 +354,10 @@ impl Hash for DocumentOptions {
     }
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Text document to be embedded into a vector by the specified model.
 ///
-/// Text document for embedding. Requires inference infrastructure, unimplemented.
+/// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
+/// Other models require Qdrant Cloud Inference.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, Hash, Validate)]
 pub struct Document {
     /// Text of the document.
@@ -352,15 +369,16 @@ pub struct Document {
     #[validate(length(min = 1))]
     #[schemars(length(min = 1), example = "model_example")]
     pub model: String,
-    /// Additional options for the model, will be passed to the inference service as-is.
-    /// See model cards for available options.
+    /// Additional options for the model.
+    /// For the `qdrant/bm25` model, these are the BM25 parameters.
+    /// For other models, they are passed to the inference service as-is; see model cards for available options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<DocumentOptions>,
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Image to be embedded into a vector by the specified model.
 ///
-/// Image object for embedding. Requires inference infrastructure, unimplemented.
+/// Requires Qdrant Cloud Inference.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Validate, Hash)]
 pub struct Image {
     /// Image data: base64 encoded image or an URL
@@ -377,9 +395,9 @@ pub struct Image {
     pub options: Options,
 }
 
-/// WARN: Work-in-progress, unimplemented
+/// Custom object to be embedded into a vector by the specified model.
 ///
-/// Custom object for embedding. Requires inference infrastructure, unimplemented.
+/// Requires Qdrant Cloud Inference.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Hash, Validate)]
 pub struct InferenceObject {
     /// Arbitrary data, used as input for the embedding model.
@@ -479,6 +497,45 @@ pub struct ScoredPoint {
     /// Order-by value
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_value: Option<segment::data_types::order_by::OrderValue>,
+    /// Results of the point in each prefetch of the request, returned if `with_prefetch_scores` is enabled.
+    /// Element `i` belongs to the prefetch `i` of the request.
+    /// `null` if the point did not come out of that prefetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+/// Result of a point in a single prefetch of a query
+#[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct PrefetchResult {
+    /// Score the point had in this prefetch, before it was rescored by the parent query.
+    /// `null` if this prefetch does not produce a score (order by, sample, no query).
+    pub score: Option<ScoreType>,
+    /// Results of the inner prefetches of this prefetch, in request order.
+    /// Absent if this prefetch has no inner prefetches.
+    /// `null` if the point did not come out of that inner prefetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<Vec<Option<PrefetchResult>>>,
+}
+
+impl From<segment::types::PrefetchResult> for PrefetchResult {
+    fn from(result: segment::types::PrefetchResult) -> Self {
+        let segment::types::PrefetchResult { score, prefetch } = result;
+        Self {
+            score,
+            prefetch: prefetch_results_from_internal(prefetch),
+        }
+    }
+}
+
+pub fn prefetch_results_from_internal(
+    results: Option<segment::types::PrefetchResults>,
+) -> Option<Vec<Option<PrefetchResult>>> {
+    results.map(|results| {
+        results
+            .into_iter()
+            .map(|result| result.map(PrefetchResult::from))
+            .collect()
+    })
 }
 
 /// Point data
@@ -623,6 +680,10 @@ pub struct QueryRequestInternal {
     /// Note: the other collection vectors should have the same vector size as the 'using' vector in the current collection
     #[serde(default)]
     pub lookup_from: Option<LookupLocation>,
+
+    /// Options for returning the score of each point in every prefetch of the request. Default is false.
+    /// The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.
+    pub with_prefetch_scores: Option<WithPrefetchScores>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Validate)]
@@ -1752,5 +1813,24 @@ impl From<MaxOptimizationThreads> for Option<usize> {
             MaxOptimizationThreads::Setting(MaxOptimizationThreadsSetting::Auto) => None,
             MaxOptimizationThreads::Threads(threads) => Some(threads),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[test]
+    fn test_document_options_should_deserialize_into_common() {
+        let json = Bm25Config {
+            tokenizer: TokenizerType::Word,
+            ..Default::default()
+        };
+        let valid_bm25_config = serde_json::to_string(&json).unwrap();
+        let options: DocumentOptions = serde_json::from_str(&valid_bm25_config).unwrap();
+        // Bm25 option is used only for schema, actual deserialization will happen in specialized code
+        assert_matches!(options, DocumentOptions::Common(_));
     }
 }

@@ -7,11 +7,13 @@ use collection::operations::snapshot_ops::{
     ShardSnapshotLocation, SnapshotDescription, SnapshotPriority,
 };
 use collection::operations::verification::VerificationPass;
+use collection::shards::replica_set::ShardReplicaSet;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
 use collection::shards::shard_holder::shard_not_found_error;
 use collection::shards::transfer::RecoveryStage;
+use shard::generations::SyncKind;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::StorageError;
@@ -79,14 +81,29 @@ pub async fn stream_shard_snapshot(
     if let Some(old_manifest) = &manifest {
         let current_manifest = collection.get_partial_snapshot_manifest(shard_id).await?;
 
-        // If `old_manifest` is *exactly* the same, as `current_manifest`, return specialized error
-        // instead of creating partial snapshot.
+        // If the reader's manifest, prepared the same way as for the snapshot below, is *exactly*
+        // the same as `current_manifest`, return specialized error instead of creating partial
+        // snapshot.
         //
         // Snapshot manifest format is flexible, so it *might* be possible that manifests are *not*
         // exactly the same, but resulting partial snapshot will still be "empty", but:
         // - it should *not* happen in practice currently
         // - we intentionally use exact equality as the most "conservative" comparison, just in case
-        if old_manifest == &current_manifest {
+        let (sync_kind, filtered_manifest) = old_manifest
+            .clone()
+            .for_partial_snapshot(&current_manifest.history());
+
+        // Only a forward sync, or a reader with unknown history, can be up to date.
+        // On a rewind or a full sync, the reader has data this shard doesn't,
+        // either data above the fork point or the whole shard.
+        // The reader drops that data when it recovers a snapshot,
+        // so it needs one even if its filtered manifest matches this shard's.
+        let may_be_up_to_date = match sync_kind {
+            Some(SyncKind::Forward { fork_point: _ }) | None => true,
+            Some(SyncKind::Rewind { fork_point: _ } | SyncKind::Full) => false,
+        };
+
+        if may_be_up_to_date && filtered_manifest.same_segments(&current_manifest) {
             return Err(StorageError::EmptyPartialSnapshot { shard_id });
         }
     }
@@ -302,7 +319,8 @@ pub async fn recover_shard_snapshot(
             Some(recovery_guard.progress_handle()),
             cancel,
         )
-        .await;
+        .await
+        .map(|_replica_set| ());
 
         // `recovery_guard` is dropped here (and on every early return above), releasing
         // the shard for the next queued recovery and stopping progress tracking.
@@ -328,7 +346,7 @@ pub async fn recover_shard_snapshot_impl(
     recovery_type: RecoveryType,
     recovery_progress: Option<RecoveryProgressHandle>,
     cancel: cancel::CancellationToken,
-) -> Result<(), StorageError> {
+) -> Result<Arc<ShardReplicaSet>, StorageError> {
     let _recover_tracker_guard = toc
         .snapshot_telemetry_collector(collection.name())
         .running_snapshot_recovery
@@ -340,7 +358,7 @@ pub async fn recover_shard_snapshot_impl(
     // It is *possible* to make this function to be cancel safe, but it is *extremely tedious* to do so
 
     // TODO: `Collection::restore_shard_snapshot` *is* cancel-safe, but `recover_shard_snapshot_impl` is *not* cancel-safe (yet)
-    collection
+    let replica_set = collection
         .restore_shard_snapshot(
             shard,
             snapshot_data,
@@ -426,7 +444,7 @@ pub async fn recover_shard_snapshot_impl(
         }
     }
 
-    Ok(())
+    Ok(replica_set)
 }
 
 pub async fn try_take_partial_snapshot_recovery_lock(

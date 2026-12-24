@@ -39,7 +39,6 @@ use collection::shards::transfer::{
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use parking_lot::Mutex;
 use rstest::rstest;
-use segment::types::StrictModeConfig;
 use semver::Version;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -178,20 +177,13 @@ async fn test_sender_releases_shard_holder(
         .await
         .expect("sender must reach the transfer checkpoint");
 
-    let strict_mode_config = StrictModeConfig {
-        enabled: Some(true),
-        ..Default::default()
-    };
-    let (writer_result, _) = tokio::time::timeout(TEST_TIMEOUT, async {
-        tokio::join!(
-            collection.update_strict_mode_config(strict_mode_config),
-            collection.state(),
-        )
+    let holder = collection.shards_holder();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(async { drop(holder.write().await) }, collection.state())
     })
     .await
-    .expect("collection writer and reader must complete while the transfer is paused");
+    .expect("shards holder writer and reader must complete while the transfer is paused");
 
-    writer_result.unwrap();
     assert!(
         !transfer_task.is_finished(),
         "transfer must still be paused"
@@ -257,6 +249,7 @@ impl CollectionsInternal for MockPeer {
         Ok(Response::new(GetShardRecoveryPointResponse {
             recovery_point: Some(self.recovery_point.clone()),
             time: 0.0,
+            tagged_records: None,
         }))
     }
 

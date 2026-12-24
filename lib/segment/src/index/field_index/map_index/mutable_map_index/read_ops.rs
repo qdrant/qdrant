@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -32,11 +32,14 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
         self.in_memory_index.get_values(idx)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         self.in_memory_index.values_count(idx)
     }
 
@@ -52,12 +55,27 @@ where
         self.in_memory_index.get_unique_values_count()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
         self.in_memory_index.get_count_for_value(value)
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        self.in_memory_index.count_for_values_batch(values, f)
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
         self.in_memory_index.get_iterator(value)
+    }
+
+    fn iter_for_values<V: Borrow<N> + 'a>(
+        &'a self,
+        values: impl Iterator<Item = V> + 'a,
+    ) -> OperationResult<IdIter<'a>> {
+        self.in_memory_index.iter_for_values(values)
     }
 
     fn for_each_value(&self, f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()> {

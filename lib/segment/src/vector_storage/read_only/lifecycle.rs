@@ -112,7 +112,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                         fs, path, advice, populate,
                     )
                 }
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16 => {
                     ReadOnlyChunkedMultiTurboVectorStorage::<S>::preopen(fs, path, advice, populate)
@@ -138,7 +140,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                         fs, path, advice, populate,
                     )
                 }
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16 => {
                     ReadOnlyChunkedTurboVectorStorage::<S>::preopen(fs, path, populate)
@@ -155,7 +159,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                 VectorStorageDatatype::Float16 => ReadOnlyImmutableDenseVectorStorage::<
                     ImmutableDenseVectorData<VectorElementTypeHalf, S>,
                 >::preopen(fs, path, populate),
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16 => {
                     ReadOnlyImmutableTurboVectorStorage::preopen(fs, path, populate)
@@ -204,7 +210,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                             fs, path, graph, dim, distance,
                         )?,
                     )),
-                    VectorStorageDatatype::Turbo4
+                    VectorStorageDatatype::Turbo1
+                    | VectorStorageDatatype::Turbo2
+                    | VectorStorageDatatype::Turbo4
                     | VectorStorageDatatype::Turbo8
                     | VectorStorageDatatype::Turbo16 => Self::DenseTurboGraphInline(Box::new(
                         ReadOnlyImmutableTurboVectorStorage::open_graph(
@@ -262,7 +270,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                         populate,
                     )?,
                 )),
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16 => {
                     Self::MultiDenseTurbo(Box::new(ReadOnlyChunkedMultiTurboVectorStorage::open(
@@ -297,7 +307,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                         fs, path, dim, distance, advice, populate,
                     )?))
                 }
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16 => {
                     Self::DenseTurboChunked(Box::new(ReadOnlyChunkedTurboVectorStorage::open(
@@ -321,7 +333,9 @@ impl<S: UniversalRead + 'static> VectorStorageReadEnum<S> {
                 VectorStorageDatatype::Float16 => Self::DenseHalf(Box::new(
                     ReadOnlyImmutableDenseVectorStorage::open(fs, path, dim, distance, populate)?,
                 )),
-                VectorStorageDatatype::Turbo4
+                VectorStorageDatatype::Turbo1
+                | VectorStorageDatatype::Turbo2
+                | VectorStorageDatatype::Turbo4
                 | VectorStorageDatatype::Turbo8
                 | VectorStorageDatatype::Turbo16 => {
                     Self::DenseTurbo(Box::new(ReadOnlyImmutableTurboVectorStorage::open(

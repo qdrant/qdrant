@@ -79,6 +79,7 @@ pub async fn handle_existing_collections(
             uuid,
             metadata,
             created_at,
+            rescoring_strategy,
         } = config;
 
         // A collection created in standalone mode has no UUID. Assign it before proposing the
@@ -96,7 +97,7 @@ pub async fn handle_existing_collections(
         let shards_number = params.shard_number.get();
         let sharding_method = params.sharding_method;
 
-        let mut collection_create_operation = CreateCollectionOperation::new(
+        let mut collection_create_operation = CreateCollectionOperation::for_existing_collection(
             collection_name.clone(),
             CreateCollection {
                 vectors: params.vectors,
@@ -108,6 +109,7 @@ pub async fn handle_existing_collections(
                 on_disk_payload: params.on_disk_payload,
                 payload: params.payload,
                 id_tracker: params.id_tracker,
+                rescoring_strategy: Some(rescoring_strategy),
                 hnsw_config: Some(hnsw_config.into()),
                 wal_config: Some(wal_config.into()),
                 optimizers_config: Some(optimizer_config.into()),

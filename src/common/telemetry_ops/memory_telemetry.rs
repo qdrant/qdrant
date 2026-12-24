@@ -1,3 +1,5 @@
+#[cfg(jemalloc)]
+use common::mmap::huge_mapped_bytes;
 use schemars::JsonSchema;
 use segment::common::anonymize::Anonymize;
 use serde::Serialize;
@@ -32,11 +34,13 @@ impl MemoryTelemetry {
                 .check_global_access(required_access)
                 .is_ok()
         {
+            // mappings made past jemalloc are allocated, active and resident as well
+            let mapped_bytes = huge_mapped_bytes();
             Some(MemoryTelemetry {
-                active_bytes: stats::active::read().unwrap_or_default(),
-                allocated_bytes: stats::allocated::read().unwrap_or_default(),
+                active_bytes: stats::active::read().unwrap_or_default() + mapped_bytes,
+                allocated_bytes: stats::allocated::read().unwrap_or_default() + mapped_bytes,
                 metadata_bytes: stats::metadata::read().unwrap_or_default(),
-                resident_bytes: stats::resident::read().unwrap_or_default(),
+                resident_bytes: stats::resident::read().unwrap_or_default() + mapped_bytes,
                 retained_bytes: stats::retained::read().unwrap_or_default(),
             })
         } else {

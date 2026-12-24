@@ -40,23 +40,6 @@ pub fn check_vector_name(
     Ok(())
 }
 
-/// Check that the given vector name and elements are compatible with the given segment config.
-///
-/// Returns an error if incompatible.
-pub fn check_vector(
-    vector_name: &VectorName,
-    query_vector: &QueryVector,
-    segment_config: &SegmentConfig,
-) -> OperationResult<()> {
-    let vector_config = get_vector_config_or_error(vector_name, segment_config);
-    if vector_config.is_ok() {
-        check_query_vector(query_vector, vector_config?)
-    } else {
-        let sparse_vector_config = get_sparse_vector_config_or_error(vector_name, segment_config)?;
-        check_query_sparse_vector(query_vector, sparse_vector_config)
-    }
-}
-
 fn check_query_vector(
     query_vector: &QueryVector,
     vector_config: &VectorDataConfig,
@@ -154,8 +137,14 @@ pub fn check_named_vectors(
     vectors: &NamedVectors,
     segment_config: &SegmentConfig,
 ) -> OperationResult<()> {
-    for (vector_name, vector_data) in vectors.iter() {
-        check_vector(vector_name, &vector_data.into(), segment_config)?;
+    for (vector_name, vector) in vectors.iter() {
+        if let Ok(vector_config) = get_vector_config_or_error(vector_name, segment_config) {
+            check_vector_against_config(vector, vector_config)?;
+        } else {
+            let sparse_vector_config =
+                get_sparse_vector_config_or_error(vector_name, segment_config)?;
+            check_sparse_vector_against_config(vector, sparse_vector_config)?;
+        }
     }
     Ok(())
 }

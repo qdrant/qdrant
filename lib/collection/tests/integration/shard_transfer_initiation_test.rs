@@ -4,8 +4,8 @@ use std::time::Duration;
 use collection::collection::Collection;
 use collection::operations::types::CollectionError;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
+use collection::shards::shard_holder::cleanup_marker::TransferCleanup;
 use collection::shards::transfer::{ShardTransfer, ShardTransferMethod};
-use segment::types::StrictModeConfig;
 use tempfile::Builder;
 
 use crate::common::simple_collection_fixture;
@@ -43,29 +43,26 @@ fn transfer() -> ShardTransfer {
 }
 
 #[tokio::test]
-async fn initiation_allows_config_updates_and_readers_before_transfer_registration() {
+async fn initiation_allows_writers_and_readers_before_transfer_registration() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = receiving_collection(dir.path()).await;
-    let mut initiate = Box::pin(collection.initiate_shard_transfer(0, Some(1)));
+    let mut initiate =
+        Box::pin(collection.initiate_shard_transfer(0, Some(1), TransferCleanup::NotRequired));
     assert!(futures::poll!(initiate.as_mut()).is_pending());
 
-    let strict_mode = StrictModeConfig {
-        enabled: Some(true),
-        ..Default::default()
-    };
-
-    // Apply the same writer as a consensus configuration entry while driving initiation.
-    // It must finish before the transfer entry, otherwise consensus cannot register it.
+    // Take the shards holder write lock, like consensus entries do, while driving initiation.
+    // It must be available before the transfer entry, otherwise consensus cannot register it.
+    let holder = collection.shards_holder();
     tokio::time::timeout(WAIT_TIMEOUT, async {
         tokio::select! {
             biased;
             result = &mut initiate => panic!("initiation finished before registration: {result:?}"),
-            result = collection.update_strict_mode_config(strict_mode) => result.unwrap(),
+            guard = holder.write() => drop(guard),
         }
         collection.state().await;
     })
     .await
-    .expect("configuration updates and readers must progress while initiation waits");
+    .expect("shards holder writers and readers must progress while initiation waits");
 
     collection
         .shards_holder()
@@ -97,7 +94,8 @@ async fn initiation_allows_writers_before_local_shard_initialization() {
         .await
         .unwrap();
 
-    let mut initiate = Box::pin(collection.initiate_shard_transfer(0, Some(1)));
+    let mut initiate =
+        Box::pin(collection.initiate_shard_transfer(0, Some(1), TransferCleanup::NotRequired));
     assert!(futures::poll!(initiate.as_mut()).is_pending());
 
     // Applying shard information needs the registry write lock and recreates the local shard.
@@ -118,7 +116,7 @@ async fn initiation_allows_writers_before_local_shard_initialization() {
 }
 
 #[tokio::test]
-async fn initiation_allows_config_updates_before_replica_state_transition() {
+async fn initiation_allows_writers_before_replica_state_transition() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = simple_collection_fixture(dir.path(), 1).await;
     collection
@@ -137,24 +135,21 @@ async fn initiation_allows_config_updates_before_replica_state_transition() {
         .register_start_shard_transfer(transfer())
         .unwrap();
 
-    let mut initiate = Box::pin(collection.initiate_shard_transfer(0, Some(1)));
+    let mut initiate =
+        Box::pin(collection.initiate_shard_transfer(0, Some(1), TransferCleanup::NotRequired));
     assert!(futures::poll!(initiate.as_mut()).is_pending());
 
-    let strict_mode = StrictModeConfig {
-        enabled: Some(true),
-        ..Default::default()
-    };
-
+    let holder = collection.shards_holder();
     tokio::time::timeout(WAIT_TIMEOUT, async {
         tokio::select! {
             biased;
             result = &mut initiate => panic!("initiation accepted an active replica: {result:?}"),
-            result = collection.update_strict_mode_config(strict_mode) => result.unwrap(),
+            guard = holder.write() => drop(guard),
         }
         collection.state().await;
     })
     .await
-    .expect("configuration updates must progress before the replica state transition");
+    .expect("shards holder writers must progress before the replica state transition");
 
     collection
         .set_shard_replica_state(0, 0, ReplicaState::Recovery, None)
@@ -171,7 +166,8 @@ async fn initiation_allows_config_updates_before_replica_state_transition() {
 async fn initiation_rejects_a_shard_removed_while_waiting() {
     let dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection = receiving_collection(dir.path()).await;
-    let mut initiate = Box::pin(collection.initiate_shard_transfer(0, Some(1)));
+    let mut initiate =
+        Box::pin(collection.initiate_shard_transfer(0, Some(1), TransferCleanup::NotRequired));
     assert!(futures::poll!(initiate.as_mut()).is_pending());
 
     // Keep initiation suspended until removal finishes. The retained replica state still
@@ -199,7 +195,8 @@ async fn initiation_rejects_a_shard_replaced_while_waiting() {
     let mut state = collection.state().await;
     state.transfers.insert(transfer());
 
-    let mut initiate = Box::pin(collection.initiate_shard_transfer(0, Some(1)));
+    let mut initiate =
+        Box::pin(collection.initiate_shard_transfer(0, Some(1), TransferCleanup::NotRequired));
     assert!(futures::poll!(initiate.as_mut()).is_pending());
 
     let holder = collection.shards_holder();

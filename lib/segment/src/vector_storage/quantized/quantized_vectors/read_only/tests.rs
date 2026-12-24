@@ -142,6 +142,7 @@ fn read_only_matches_read_write(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
         storage.total_vector_count(),
@@ -203,6 +204,7 @@ fn score_point_reports_a_failed_read(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         storage.is_cold(),
         storage.total_vector_count(),
@@ -255,6 +257,7 @@ fn cold_override_demotes_pinned_to_mmap(#[case] config: QuantizationConfig) {
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
         storage.total_vector_count(),
@@ -340,6 +343,7 @@ fn read_only_matches_read_write_multivector(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         on_disk,
         storage.total_vector_count(),
@@ -401,6 +405,7 @@ fn multivector_score_point_reports_a_failed_read(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         // Cold, so the scalar storage is mapped rather than loaded into RAM:
         // a read past offsets held in RAM is an index panic, not a failed read.
@@ -515,6 +520,7 @@ fn preopen_then_open_through_cached_fs(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
         storage.total_vector_count(),
@@ -577,6 +583,7 @@ fn preopen_then_open_multivector_through_cached_fs(
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         Some(&multivector_config),
         on_disk,
         storage.total_vector_count(),
@@ -641,8 +648,6 @@ fn live_preload_then_reload_chunked_preserves_scores() {
 }
 
 fn reload_chunked_preserves_scores(preload: bool) {
-    use common::universal_io::{CachedFs, CachedReadFs};
-
     let dir = tempfile::Builder::new().prefix("src").tempdir().unwrap();
     let quant_dir = tempfile::Builder::new().prefix("quant").tempdir().unwrap();
     let mut rng = StdRng::seed_from_u64(SEED);
@@ -667,6 +672,7 @@ fn reload_chunked_preserves_scores(preload: bool) {
         quant_dir.path(),
         storage.distance(),
         storage.datatype(),
+        DIMS,
         None,
         on_disk,
         storage.total_vector_count(),

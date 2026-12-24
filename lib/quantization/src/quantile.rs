@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use crate::EncodingError;
 use crate::p_square::P2Quantile;
+use crate::{EncodingError, training_rng};
 
 pub const SAMPLE_SIZE: usize = 5_000;
 /// P-square marker count. Original Jain & Chlamtac (1985) algorithm uses
@@ -15,11 +15,16 @@ pub const SAMPLE_SIZE: usize = 5_000;
 /// what keeps the estimator stable at the chosen `sample_size`.
 pub const P2_MARKERS: usize = 7;
 
+/// Min and max of all values, skipping NaN and infinities. `(f32::MAX, f32::MIN)` if there is no
+/// finite value.
 pub(crate) fn find_min_max_from_iter<'a>(
     iter: impl Iterator<Item = impl AsRef<[f32]> + 'a> + Clone,
 ) -> (f32, f32) {
     iter.fold((f32::MAX, f32::MIN), |(mut min, mut max), vector| {
         for &value in vector.as_ref() {
+            if !value.is_finite() {
+                continue;
+            }
             if value < min {
                 min = value;
             }
@@ -50,7 +55,14 @@ pub(crate) fn find_quantile_interval<'a>(
             return Err(EncodingError::Stopped);
         }
 
-        data_slice.extend_from_slice(vector.as_ref());
+        // NaN has no order, and an infinity would become a bound of the interval
+        data_slice.extend(
+            vector
+                .as_ref()
+                .iter()
+                .copied()
+                .filter(|value| value.is_finite()),
+        );
     }
 
     let data_slice_len = data_slice.len();
@@ -156,11 +168,10 @@ where
 
     // Random sample of `R` indices in `[0, count)`, sorted ascending so
     // the iterator can step through them with monotonic `nth(skip)`
-    // calls. Seeded from the thread RNG, so the sample differs between
-    // runs.
+    // calls.
     let actual_sample = sample_size.min(count);
     let mut indices: Vec<usize> =
-        rand::seq::index::sample(&mut rand::rng(), count, actual_sample).into_vec();
+        rand::seq::index::sample(&mut training_rng(), count, actual_sample).into_vec();
     indices.sort_unstable();
 
     // One pair of P-square estimators per coord. The interleaved
@@ -287,7 +298,7 @@ fn take_random_vectors<'a>(
 ) -> Result<Vec<impl AsRef<[f32]> + 'a>, EncodingError> {
     let slice_size = std::cmp::min(count, sample_size);
     let mut selected_vectors: Vec<usize> =
-        rand::seq::index::sample(&mut rand::rng(), count, slice_size).into_vec();
+        rand::seq::index::sample(&mut training_rng(), count, slice_size).into_vec();
     selected_vectors.sort_unstable();
 
     let mut data_slice = Vec::with_capacity(slice_size);

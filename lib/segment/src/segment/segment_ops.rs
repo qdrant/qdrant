@@ -92,15 +92,15 @@ impl Segment {
         &mut self,
         internal_id: PointOffsetType,
         op_num: SeqNumberType,
-        vectors: NamedVectors,
+        vectors: &NamedVectors,
     ) -> OperationResult<()> {
         debug_assert!(self.is_appendable());
-        check_named_vectors(&vectors, &self.segment_config)?;
-        for (vector_name, new_vector) in vectors {
-            let vector_data = &self.vector_data[vector_name.as_ref()];
+        check_named_vectors(vectors, &self.segment_config)?;
+        for (vector_name, new_vector) in vectors.iter() {
+            let vector_data = &self.vector_data[vector_name];
             let mut vector_index = vector_data.vector_index.borrow_mut();
-            vector_index.update_vector(internal_id, Some(new_vector.as_vec_ref()))?;
-            self.version_tracker.set_vector(&vector_name, Some(op_num));
+            vector_index.update_vector(internal_id, Some(new_vector))?;
+            self.version_tracker.set_vector(vector_name, Some(op_num));
         }
         Ok(())
     }

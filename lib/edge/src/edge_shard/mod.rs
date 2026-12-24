@@ -63,6 +63,7 @@ impl EdgeShard {
     /// when unset).
     pub fn new(path: &Path, config: EdgeConfig) -> OperationResult<Self> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        config.validate()?;
         if has_existing_segments(path) {
             return Err(OperationError::service_error(
                 "cannot create edge shard: path already contains segment data",
@@ -160,7 +161,11 @@ impl EdgeShard {
                     })?;
                 merged
             }
-            (Some(resolved), None) => resolved,
+            // No segments yet: this load creates the shard
+            (Some(resolved), None) => {
+                resolved.validate()?;
+                resolved
+            }
             (None, Some(derived)) => derived,
             (None, None) => {
                 return Err(OperationError::service_error(

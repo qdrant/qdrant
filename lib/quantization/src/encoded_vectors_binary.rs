@@ -960,7 +960,14 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage> EncodedVectors
     }
 
     fn encode_query(&self, query: &[f32]) -> EncodedQueryBQ<TBitsStoreType> {
-        debug_assert!(query.len() == self.metadata.vector_parameters.dim);
+        // Scoring reads the encoded query as far as a stored vector reaches, so the query must
+        // have the dimension the vectors were encoded with. Check once per query rather than on
+        // every score.
+        assert_eq!(
+            query.len(),
+            self.metadata.vector_parameters.dim,
+            "query dimension does not match the binary quantized vectors",
+        );
         Self::encode_query_vector(
             query,
             &self.metadata.vector_stats,
@@ -1477,5 +1484,130 @@ mod tests {
     #[test]
     fn test_encode_matches_reference_u128() {
         check_matches_reference::<u128>();
+    }
+
+    fn reference_xor_popcnt_scalar_u128(
+        vector: &[u128],
+        query: &[u128],
+        query_bits_count: usize,
+    ) -> usize {
+        let mut result = 0usize;
+        for (&b1, b2_chunk) in vector.iter().zip(query.chunks_exact(query_bits_count)) {
+            for (i, &b2) in b2_chunk.iter().enumerate() {
+                result += ((b1 ^ b2).count_ones() as usize) << i;
+            }
+        }
+        result
+    }
+
+    fn reference_xor_popcnt_scalar_u8(
+        vector: &[u8],
+        query: &[u8],
+        query_bits_count: usize,
+    ) -> usize {
+        let mut result = 0usize;
+        for (&b1, b2_chunk) in vector.iter().zip(query.chunks_exact(query_bits_count)) {
+            for (i, &b2) in b2_chunk.iter().enumerate() {
+                result += ((b1 ^ b2).count_ones() as usize) << i;
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn test_xor_popcnt_scalar_long_vectors_u128() {
+        let mut rng = StdRng::seed_from_u64(42);
+        // 512 words = 65,536 bits: the threshold where 16-bit horizontal reduction wraps.
+        for count in [511, 512, 1024] {
+            for query_bits_count in [4, 8] {
+                let zeros = vec![0u128; count];
+                let ones = vec![u128::MAX; count * query_bits_count];
+                let expected = reference_xor_popcnt_scalar_u128(&zeros, &ones, query_bits_count);
+                let actual = u128::xor_popcnt_scalar(&zeros, &ones, query_bits_count);
+                assert_eq!(
+                    actual, expected,
+                    "all-ones mismatch for u128 count={count}, bits={query_bits_count}",
+                );
+
+                for trial in 0..8 {
+                    let vector: Vec<u128> = (0..count).map(|_| rng.random::<u128>()).collect();
+                    let query: Vec<u128> = (0..count * query_bits_count)
+                        .map(|_| rng.random::<u128>())
+                        .collect();
+                    let expected =
+                        reference_xor_popcnt_scalar_u128(&vector, &query, query_bits_count);
+                    let actual = u128::xor_popcnt_scalar(&vector, &query, query_bits_count);
+                    assert_eq!(
+                        actual, expected,
+                        "random mismatch for u128 count={count}, bits={query_bits_count}, trial={trial}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_xor_popcnt_scalar_long_vectors_u8() {
+        let mut rng = StdRng::seed_from_u64(42);
+        // 8,192 bytes = 65,536 bits: the threshold where 16-bit horizontal reduction wraps.
+        // 8,195 also exercises the non-multiple-of-8 scalar tail alongside the wrap.
+        for count in [8176, 8192, 8195, 16384] {
+            for query_bits_count in [4, 8] {
+                let zeros = vec![0u8; count];
+                let ones = vec![u8::MAX; count * query_bits_count];
+                let expected = reference_xor_popcnt_scalar_u8(&zeros, &ones, query_bits_count);
+                let actual = u8::xor_popcnt_scalar(&zeros, &ones, query_bits_count);
+                assert_eq!(
+                    actual, expected,
+                    "all-ones mismatch for u8 count={count}, bits={query_bits_count}",
+                );
+
+                for trial in 0..4 {
+                    let vector: Vec<u8> = (0..count).map(|_| rng.random::<u8>()).collect();
+                    let query: Vec<u8> = (0..count * query_bits_count)
+                        .map(|_| rng.random::<u8>())
+                        .collect();
+                    let expected =
+                        reference_xor_popcnt_scalar_u8(&vector, &query, query_bits_count);
+                    let actual = u8::xor_popcnt_scalar(&vector, &query, query_bits_count);
+                    assert_eq!(
+                        actual, expected,
+                        "random mismatch for u8 count={count}, bits={query_bits_count}, trial={trial}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn test_impl_xor_popcnt_neon_uint64_long_vectors() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(42);
+        // 1,024 8-byte words = 65,536 bits.
+        for count in [1023usize, 1024, 2048] {
+            let bytes = count * 8;
+            let zeros = vec![0u8; bytes];
+            let ones = vec![u8::MAX; bytes];
+            let expected = (bytes * 8) as u32;
+            let actual =
+                unsafe { impl_xor_popcnt_neon_uint64(ones.as_ptr(), zeros.as_ptr(), count as u32) };
+            assert_eq!(
+                actual, expected,
+                "all-ones mismatch for neon uint64 count={count}",
+            );
+
+            let v: Vec<u8> = (0..bytes).map(|_| rng.random::<u8>()).collect();
+            let q: Vec<u8> = (0..bytes).map(|_| rng.random::<u8>()).collect();
+            let expected: u32 = v.iter().zip(&q).map(|(&a, &b)| (a ^ b).count_ones()).sum();
+            let actual =
+                unsafe { impl_xor_popcnt_neon_uint64(q.as_ptr(), v.as_ptr(), count as u32) };
+            assert_eq!(
+                actual, expected,
+                "random mismatch for neon uint64 count={count}",
+            );
+        }
     }
 }

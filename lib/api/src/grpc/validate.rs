@@ -10,7 +10,7 @@ use segment::data_types::index::{validate_integer_index_params, validate_text_in
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use super::qdrant as grpc;
-use crate::rest::schema::validate_non_empty_dense;
+use crate::rest::schema::{validate_finite_vector, validate_non_empty_dense};
 
 const TIMESTAMP_MIN_SECONDS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
 const TIMESTAMP_MAX_SECONDS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
@@ -206,16 +206,26 @@ impl Validate for grpc::RestartTransfer {
 
 impl Validate for grpc::ReplicatePoints {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        if self.from_shard_key != self.to_shard_key {
-            return Ok(());
-        }
+        let grpc::ReplicatePoints {
+            from_shard_key,
+            to_shard_key,
+            filter,
+        } = self;
 
         let mut errors = ValidationErrors::new();
-        errors.add(
-            "to_shard_key",
-            validator::ValidationError::new("must be different from from_shard_key"),
-        );
-        Err(errors)
+        if from_shard_key == to_shard_key {
+            errors.add(
+                "to_shard_key",
+                validator::ValidationError::new("must be different from from_shard_key"),
+            );
+        }
+        errors.merge_self("filter", filter.validate());
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 }
 
@@ -306,7 +316,7 @@ impl Validate for grpc::FieldCondition {
         let grpc::FieldCondition {
             key: _,
             r#match: _,
-            range: _,
+            range,
             datetime_range: _,
             geo_bounding_box,
             geo_radius,
@@ -316,6 +326,7 @@ impl Validate for grpc::FieldCondition {
             is_null: _,
         } = self;
 
+        errors.merge_self("range", range.validate());
         errors.merge_self("geo_bounding_box", geo_bounding_box.validate());
         errors.merge_self("geo_radius", geo_radius.validate());
         errors.merge_self("geo_polygon", geo_polygon.validate());
@@ -342,6 +353,8 @@ impl Validate for grpc::Vector {
             vector.validate()?;
         }
 
+        validate_finite_vector(data)?;
+
         match (indices, vectors_count) {
             (Some(_), Some(_)) => {
                 let mut errors = ValidationErrors::new();
@@ -365,9 +378,18 @@ impl Validate for grpc::Vector {
 impl Validate for grpc::vector::Vector {
     fn validate(&self) -> Result<(), ValidationErrors> {
         match self {
-            grpc::vector::Vector::Dense(dense) => validate_non_empty_dense(&dense.data),
-            grpc::vector::Vector::Sparse(sparse) => sparse.validate(),
-            grpc::vector::Vector::MultiDense(multi) => multi.validate(),
+            grpc::vector::Vector::Dense(dense) => {
+                validate_non_empty_dense(&dense.data)?;
+                validate_finite_vector(&dense.data)
+            }
+            grpc::vector::Vector::Sparse(sparse) => {
+                sparse.validate()?;
+                validate_finite_vector(&sparse.values)
+            }
+            grpc::vector::Vector::MultiDense(multi) => {
+                multi.validate()?;
+                validate_finite_vector(multi.vectors.iter().flat_map(|vector| &vector.data))
+            }
             grpc::vector::Vector::Document(_document) => Ok(()),
             grpc::vector::Vector::Image(_image) => Ok(()),
             grpc::vector::Vector::Object(_obj) => Ok(()),
@@ -424,9 +446,8 @@ impl Validate for super::qdrant::query::Variant {
             grpc::query::Variant::Dbsf(_) => Ok(()),
             grpc::query::Variant::RelevanceFeedback(q) => q.validate(),
             grpc::query::Variant::Text(q) => q.validate(),
-            grpc::query::Variant::Sample(_)
-            | grpc::query::Variant::Fusion(_)
-            | grpc::query::Variant::OrderBy(_) => Ok(()),
+            grpc::query::Variant::Sample(_) | grpc::query::Variant::Fusion(_) => Ok(()),
+            grpc::query::Variant::OrderBy(q) => q.validate(),
         }
     }
 }
@@ -453,7 +474,7 @@ impl Validate for super::qdrant::expression::Variant {
             grpc::expression::Variant::Constant(_) => Ok(()),
             grpc::expression::Variant::Variable(_) => Ok(()),
             grpc::expression::Variant::Condition(condition) => condition.validate(),
-            grpc::expression::Variant::GeoDistance(_) => Ok(()),
+            grpc::expression::Variant::GeoDistance(geo_distance) => geo_distance.validate(),
             grpc::expression::Variant::Datetime(_) => Ok(()),
             grpc::expression::Variant::DatetimeKey(_) => Ok(()),
             grpc::expression::Variant::Mult(mult_expression) => mult_expression.validate(),
@@ -521,6 +542,16 @@ pub fn validate_search_params(params: &grpc::SearchParams) -> Result<(), Validat
     Ok(())
 }
 
+/// Require at least one vector name to delete, as the REST API does.
+pub fn validate_vectors_to_delete(vectors: &grpc::VectorsSelector) -> Result<(), ValidationError> {
+    let grpc::VectorsSelector { names } = vectors;
+    if names.is_empty() {
+        return Err(ValidationError::new("length")
+            .with_message(Cow::Borrowed("must specify vector names to delete")));
+    }
+    Ok(())
+}
+
 /// Validate that GeoLineString has at least 4 points and is closed.
 pub fn validate_geo_polygon_line_helper(line: &grpc::GeoLineString) -> Result<(), ValidationError> {
     let points = &line.points;
@@ -560,17 +591,22 @@ pub fn validate_geo_polygon_interiors(
 
 /// Reject the TurboQuant datatypes on sparse vector configs.
 /// `validator` unwraps `Option<i32>` before calling, so we receive `&i32`.
+/// Unknown values pass here; the datatype conversion rejects them.
 pub fn validate_sparse_datatype(datatype: &i32) -> Result<(), ValidationError> {
-    if *datatype == grpc::Datatype::Turbo4 as i32 {
-        return Err(common::validation::sparse_turbo4_unsupported_error());
+    let Ok(datatype) = grpc::Datatype::try_from(*datatype) else {
+        return Ok(());
+    };
+    match datatype {
+        grpc::Datatype::Turbo1 => Err(common::validation::sparse_turbo1_unsupported_error()),
+        grpc::Datatype::Turbo2 => Err(common::validation::sparse_turbo2_unsupported_error()),
+        grpc::Datatype::Turbo4 => Err(common::validation::sparse_turbo4_unsupported_error()),
+        grpc::Datatype::Turbo8 => Err(common::validation::sparse_turbo8_unsupported_error()),
+        grpc::Datatype::Turbo16 => Err(common::validation::sparse_turbo16_unsupported_error()),
+        grpc::Datatype::Default
+        | grpc::Datatype::Float32
+        | grpc::Datatype::Uint8
+        | grpc::Datatype::Float16 => Ok(()),
     }
-    if *datatype == grpc::Datatype::Turbo8 as i32 {
-        return Err(common::validation::sparse_turbo8_unsupported_error());
-    }
-    if *datatype == grpc::Datatype::Turbo16 as i32 {
-        return Err(common::validation::sparse_turbo16_unsupported_error());
-    }
-    Ok(())
 }
 
 /// Validate that the timestamp is within the range specified in the protobuf docs.
@@ -649,6 +685,106 @@ impl Validate for super::qdrant::points_selector::PointsSelectorOneOf {
     }
 }
 
+/// Validate point selectors and filters in a batch operation, like the single operation
+/// endpoints do. Points and vectors are not validated here, which would be expensive.
+impl Validate for grpc::points_update_operation::Operation {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        use grpc::points_update_operation::{
+            ClearPayload, DeletePayload, DeletePoints, DeleteVectors, Operation, OverwritePayload,
+            PointStructList, SetPayload, UpdateVectors,
+        };
+
+        match self {
+            Operation::Upsert(PointStructList {
+                points: _,
+                shard_key_selector: _,
+                update_filter,
+                update_mode: _,
+            }) => update_filter.validate(),
+            Operation::DeleteDeprecated(points_selector) => points_selector.validate(),
+            Operation::SetPayload(SetPayload {
+                payload: _,
+                points_selector,
+                shard_key_selector: _,
+                key: _,
+            }) => points_selector.validate(),
+            Operation::OverwritePayload(OverwritePayload {
+                payload: _,
+                points_selector,
+                shard_key_selector: _,
+                key: _,
+            }) => points_selector.validate(),
+            Operation::DeletePayload(DeletePayload {
+                keys: _,
+                points_selector,
+                shard_key_selector: _,
+            }) => points_selector.validate(),
+            Operation::ClearPayloadDeprecated(points_selector) => points_selector.validate(),
+            Operation::UpdateVectors(UpdateVectors {
+                points: _,
+                shard_key_selector: _,
+                update_filter,
+            }) => update_filter.validate(),
+            Operation::DeleteVectors(DeleteVectors {
+                points_selector,
+                vectors: _,
+                shard_key_selector: _,
+            }) => points_selector.validate(),
+            Operation::DeletePoints(DeletePoints {
+                points,
+                shard_key_selector: _,
+            }) => points.validate(),
+            Operation::ClearPayload(ClearPayload {
+                points,
+                shard_key_selector: _,
+            }) => points.validate(),
+        }
+    }
+}
+
+/// Reject NaN. The `range` validator lets it through, because every comparison with NaN is false.
+pub fn validate_not_nan(value: &f64) -> Result<(), ValidationError> {
+    if value.is_nan() {
+        return Err(ValidationError::new("nan").with_message(Cow::Borrowed("must not be NaN")));
+    }
+    Ok(())
+}
+
+/// Reject NaN bounds, they would panic in the numeric index. Infinity is a valid open bound.
+impl Validate for grpc::Range {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let grpc::Range { lt, gt, gte, lte } = self;
+        let mut errors = ValidationErrors::new();
+        for (field, bound) in [("lt", lt), ("gt", gt), ("gte", gte), ("lte", lte)] {
+            if let Some(bound) = bound
+                && let Err(err) = validate_not_nan(bound)
+            {
+                errors.add(field, err);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Reject a NaN `start_from`, it would panic in the numeric index. Infinity is a valid open start.
+impl Validate for grpc::start_from::Value {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        use grpc::start_from::Value;
+        match self {
+            Value::Float(float) => validate_not_nan(float).map_err(|err| {
+                let mut errors = ValidationErrors::new();
+                errors.add("float", err);
+                errors
+            }),
+            Value::Integer(_) | Value::Timestamp(_) | Value::Datetime(_) => Ok(()),
+        }
+    }
+}
+
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
@@ -666,11 +802,18 @@ mod tests {
     use validator::Validate;
 
     use crate::grpc::qdrant::{
-        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DenseVector,
-        DenseVectorCreationConfig, FieldCondition, GeoBoundingBox, GeoLineString, GeoPoint,
-        GeoPolygon, GeoRadius, PayloadIndexParams, SearchParams, SearchPoints, TextIndexParams,
-        UpdateCollection, create_vector_name_request, payload_index_params, vector,
+        Condition, CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest,
+        DeletePointVectors, DeletePoints, DenseVector, DenseVectorCreationConfig, Expression,
+        FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox,
+        GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
+        NaiveFeedbackStrategy, OptimizersConfigDiff, OrderBy, PayloadIndexParams, PointsSelector,
+        PointsUpdateOperation, Query, QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints,
+        ScrollPoints, SearchParams, SearchPoints, ShardKey, SparseVector, StartFrom, SumExpression,
+        TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput, VectorsSelector,
+        condition, create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        points_selector, query, shard_key, start_from, vector, vector_input,
     };
+    use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
     #[test]
     fn test_dense_vector_rejects_empty_data() {
@@ -685,6 +828,50 @@ mod tests {
         // that assumes non-zero length (see qdrant/qdrant#9045, #7967).
         let empty = vector::Vector::Dense(DenseVector { data: vec![] });
         assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn test_vector_rejects_non_finite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let dense = vector::Vector::Dense(DenseVector {
+                data: vec![1.0, bad],
+            });
+            assert!(dense.validate().is_err(), "dense with {bad}");
+
+            let sparse = vector::Vector::Sparse(SparseVector {
+                indices: vec![1, 2],
+                values: vec![1.0, bad],
+            });
+            assert!(sparse.validate().is_err(), "sparse with {bad}");
+
+            let multi = vector::Vector::MultiDense(MultiDenseVector {
+                vectors: vec![
+                    DenseVector {
+                        data: vec![1.0, 2.0],
+                    },
+                    DenseVector {
+                        data: vec![1.0, bad],
+                    },
+                ],
+            });
+            assert!(multi.validate().is_err(), "multi-dense with {bad}");
+
+            // Deprecated layout: values in `data`
+            #[expect(deprecated)]
+            let legacy = Vector {
+                data: vec![1.0, bad],
+                indices: None,
+                vectors_count: None,
+                vector: None,
+            };
+            assert!(legacy.validate().is_err(), "deprecated data with {bad}");
+        }
+
+        // Large finite values are allowed
+        let large = vector::Vector::Dense(DenseVector {
+            data: vec![f32::MAX, f32::MIN],
+        });
+        assert!(large.validate().is_ok());
     }
 
     #[test]
@@ -879,6 +1066,17 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_vectors_requires_vector_names() {
+        let request = |names: Vec<String>| DeletePointVectors {
+            collection_name: "test".into(),
+            vectors: Some(VectorsSelector { names }),
+            ..Default::default()
+        };
+        assert!(request(vec![]).validate().is_err());
+        assert!(request(vec!["image".into()]).validate().is_ok());
+    }
+
+    #[test]
     fn test_bad_search_request() {
         let bad_request = SearchPoints {
             collection_name: "".into(),
@@ -908,6 +1106,79 @@ mod tests {
             bad_request.validate().is_err(),
             "bad search request should error on validation"
         );
+    }
+
+    #[test]
+    fn test_update_batch_validates_filters() {
+        use crate::grpc::qdrant::points_update_operation::*;
+
+        // An empty `min_should` with `min_count: 0` matches every point, see #11860
+        let filter = |min_count| Filter {
+            min_should: Some(MinShould {
+                conditions: vec![],
+                min_count,
+            }),
+            ..Default::default()
+        };
+        let selector = |min_count| PointsSelector {
+            points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(filter(
+                min_count,
+            ))),
+        };
+
+        let operations = |min_count| {
+            vec![
+                Operation::Upsert(PointStructList {
+                    update_filter: Some(filter(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeleteDeprecated(selector(min_count)),
+                Operation::SetPayload(SetPayload {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::OverwritePayload(OverwritePayload {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeletePayload(DeletePayload {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::ClearPayloadDeprecated(selector(min_count)),
+                Operation::UpdateVectors(UpdateVectors {
+                    update_filter: Some(filter(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeleteVectors(DeleteVectors {
+                    points_selector: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::DeletePoints(DeletePoints {
+                    points: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+                Operation::ClearPayload(ClearPayload {
+                    points: Some(selector(min_count)),
+                    ..Default::default()
+                }),
+            ]
+        };
+
+        let batch = |operation| UpdateBatchPoints {
+            collection_name: "test".into(),
+            operations: vec![PointsUpdateOperation {
+                operation: Some(operation),
+            }],
+            ..Default::default()
+        };
+
+        for operation in operations(0) {
+            assert!(batch(operation).validate().is_err());
+        }
+        for operation in operations(1) {
+            assert!(batch(operation).validate().is_ok());
+        }
     }
 
     #[test]
@@ -996,8 +1267,6 @@ mod tests {
 
     #[test]
     fn test_field_condition_validates_geo_polygon() {
-        use crate::grpc::qdrant::FieldCondition;
-
         // FieldCondition::validate only checks that at least one field is set; it
         // must also reject a malformed geo polygon, otherwise the invalid shape
         // reaches the geo index and panics. An empty exterior is invalid.
@@ -1103,6 +1372,272 @@ mod tests {
             },
         ] {
             assert!(params.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_formula_geo_distance_rejects_out_of_range_coordinates() {
+        let make_query = |lon: f64, lat: f64| QueryPoints {
+            collection_name: "geof".into(),
+            query: Some(Query {
+                variant: Some(query::Variant::Formula(Formula {
+                    expression: Some(Expression {
+                        variant: Some(expression::Variant::Sum(SumExpression {
+                            sum: vec![
+                                Expression {
+                                    variant: Some(expression::Variant::Variable("$score".into())),
+                                },
+                                Expression {
+                                    variant: Some(expression::Variant::GeoDistance(GeoDistance {
+                                        origin: Some(GeoPoint { lon, lat }),
+                                        to: "loc".into(),
+                                    })),
+                                },
+                            ],
+                        })),
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+
+        assert!(make_query(1.0, 2.0).validate().is_ok());
+        assert!(make_query(180.0, -90.0).validate().is_ok());
+        assert!(make_query(-180.0, 90.0).validate().is_ok());
+
+        for (lon, lat) in [
+            (1000.0, 1000.0),
+            (180.1, 0.0),
+            (-180.1, 0.0),
+            (0.0, 90.1),
+            (0.0, -90.1),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let err = make_query(lon, lat).validate().unwrap_err().to_string();
+            assert!(
+                err.contains("[-90;90]") && err.contains("[-180;180]"),
+                "expected coordinate range error for ({lon}, {lat}), got: {err}"
+            );
+        }
+    }
+
+    fn dense_input() -> VectorInput {
+        VectorInput {
+            variant: Some(vector_input::Variant::Dense(DenseVector {
+                data: vec![1.0, 2.0, 3.0],
+            })),
+        }
+    }
+
+    fn feedback_query(feedback: Vec<FeedbackItem>) -> Query {
+        Query {
+            variant: Some(query::Variant::RelevanceFeedback(RelevanceFeedbackInput {
+                target: Some(dense_input()),
+                feedback,
+                strategy: Some(FeedbackStrategy {
+                    variant: Some(feedback_strategy::Variant::Naive(NaiveFeedbackStrategy {
+                        a: 1.0,
+                        b: 1.0,
+                        c: 1.0,
+                    })),
+                }),
+            })),
+        }
+    }
+
+    #[test]
+    fn test_relevance_feedback_item_count() {
+        let item = FeedbackItem {
+            example: Some(dense_input()),
+            score: 1.0,
+        };
+
+        assert!(feedback_query(vec![]).validate().is_err());
+        assert!(
+            feedback_query(vec![item.clone(); MAX_FEEDBACK_ITEMS])
+                .validate()
+                .is_ok(),
+        );
+        assert!(
+            feedback_query(vec![item; MAX_FEEDBACK_ITEMS + 1])
+                .validate()
+                .is_err(),
+        );
+    }
+
+    #[test]
+    fn test_relevance_feedback_items_are_validated() {
+        // A sparse vector with more indices than values is invalid.
+        let invalid = FeedbackItem {
+            example: Some(VectorInput {
+                variant: Some(vector_input::Variant::Sparse(SparseVector {
+                    values: vec![1.0],
+                    indices: vec![1, 2],
+                })),
+            }),
+            score: 1.0,
+        };
+
+        assert!(feedback_query(vec![invalid]).validate().is_err());
+    }
+
+    #[test]
+    fn test_delete_points_validates_filter() {
+        // An empty `min_should` with `min_count: 0` matches every point, see #11860
+        let delete = |min_count| DeletePoints {
+            collection_name: "test".into(),
+            points: Some(PointsSelector {
+                points_selector_one_of: Some(points_selector::PointsSelectorOneOf::Filter(
+                    Filter {
+                        min_should: Some(MinShould {
+                            conditions: vec![],
+                            min_count,
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+        assert!(delete(0).validate().is_err());
+        assert!(delete(1).validate().is_ok());
+    }
+
+    #[test]
+    fn test_replicate_points_validates_filter() {
+        let key = |k: &str| {
+            Some(ShardKey {
+                key: Some(shard_key::Key::Keyword(k.into())),
+            })
+        };
+        let op = |to: &str, bound: Option<f64>| ReplicatePoints {
+            from_shard_key: key("default"),
+            to_shard_key: key(to),
+            filter: bound.map(|b| Filter {
+                must: vec![Condition {
+                    condition_one_of: Some(condition::ConditionOneOf::Field(FieldCondition {
+                        key: "score".into(),
+                        range: Some(Range {
+                            lt: Some(b),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+        };
+        assert!(op("tenant1", None).validate().is_ok());
+        assert!(op("tenant1", Some(1.0)).validate().is_ok());
+        assert!(op("tenant1", Some(f64::NAN)).validate().is_err());
+        assert!(op("default", Some(1.0)).validate().is_err());
+    }
+
+    #[test]
+    fn test_range_rejects_nan_bounds() {
+        let validate = |range| {
+            FieldCondition {
+                key: "price".into(),
+                range: Some(range),
+                ..Default::default()
+            }
+            .validate()
+        };
+        let ranges = |bound| {
+            [
+                Range {
+                    lt: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    gt: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    gte: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    lte: Some(bound),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        for range in ranges(f64::NAN) {
+            assert!(validate(range).is_err(), "{range:?}");
+        }
+        for bound in [1.5, -0.0, 1e20, -1e20, f64::INFINITY, f64::NEG_INFINITY] {
+            for range in ranges(bound) {
+                assert!(validate(range).is_ok(), "{range:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_optimizers_config_rejects_nan_deleted_threshold() {
+        let config = |deleted_threshold| {
+            Some(OptimizersConfigDiff {
+                deleted_threshold: Some(deleted_threshold),
+                ..Default::default()
+            })
+        };
+        let create = |deleted_threshold| CreateCollection {
+            collection_name: "test".into(),
+            optimizers_config: config(deleted_threshold),
+            ..Default::default()
+        };
+        let update = |deleted_threshold| UpdateCollection {
+            collection_name: "test".into(),
+            optimizers_config: config(deleted_threshold),
+            ..Default::default()
+        };
+
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert!(create(bad).validate().is_err(), "create {bad}");
+            assert!(update(bad).validate().is_err(), "update {bad}");
+        }
+        for good in [0.0, 0.2, 1.0] {
+            assert!(create(good).validate().is_ok(), "create {good}");
+            assert!(update(good).validate().is_ok(), "update {good}");
+        }
+    }
+
+    #[test]
+    fn test_order_by_rejects_nan_start_from() {
+        let order_by = |value| OrderBy {
+            key: "price".into(),
+            direction: None,
+            start_from: Some(StartFrom { value: Some(value) }),
+        };
+        let scroll = |value| ScrollPoints {
+            collection_name: "test".into(),
+            order_by: Some(order_by(value)),
+            ..Default::default()
+        };
+        let query = |value| QueryPoints {
+            collection_name: "test".into(),
+            query: Some(Query {
+                variant: Some(query::Variant::OrderBy(order_by(value))),
+            }),
+            ..Default::default()
+        };
+
+        let nan = start_from::Value::Float(f64::NAN);
+        assert!(scroll(nan.clone()).validate().is_err());
+        assert!(query(nan).validate().is_err());
+
+        for good in [
+            start_from::Value::Float(1.5),
+            start_from::Value::Float(f64::MAX),
+            start_from::Value::Float(f64::INFINITY),
+            start_from::Value::Float(f64::NEG_INFINITY),
+            start_from::Value::Integer(42),
+        ] {
+            assert!(scroll(good.clone()).validate().is_ok(), "scroll {good:?}");
+            assert!(query(good.clone()).validate().is_ok(), "query {good:?}");
         }
     }
 }

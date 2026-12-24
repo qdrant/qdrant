@@ -2,29 +2,50 @@
 // handled here for backward compatibility with the new `memory` parameter
 #![allow(deprecated)]
 
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ahash::AHashSet;
+use atomic_refcell::AtomicRefCell;
 use common::ambient;
-use common::condition_checker::ConditionChecker as _;
+use common::condition_checker::{ConditionChecker, assert_congruence};
+use common::types::DeferredBehavior;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use serde_json::{Value, json};
 use tempfile::Builder;
 use uuid::Uuid;
 
+use super::{IndexLoadMode, MaterializationHint, StorageType, StructPayloadIndex};
+use crate::common::utils::IndexesMap;
+use crate::data_types::index::IntegerIndexParams;
 use crate::data_types::vectors::only_default_vector;
 use crate::entry::{NonAppendableSegmentEntry, SegmentEntry, StorageSegmentEntry};
-use crate::fixtures::payload_context_fixture::create_struct_payload_index;
-use crate::index::PayloadIndexRead;
+use crate::fixtures::payload_context_fixture::{
+    create_id_tracker_fixture, create_payload_storage_fixture, create_struct_payload_index,
+};
+use crate::fixtures::payload_fixtures::INT_KEY;
+use crate::index::field_index::{FieldIndexRead as _, PayloadFieldIndexRead};
 use crate::index::payload_config::{
     FullPayloadIndexType, IndexMutability, PayloadConfig, PayloadIndexType,
 };
+use crate::index::query_optimization::expected_checks::ExpectedChecks;
+use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
 use crate::json_path::JsonPath;
+use crate::payload_storage::PayloadStorageRead;
+use crate::payload_storage::payload_storage_enum::PayloadStorageEnum;
+use crate::payload_storage::query_checker::check_payload;
 use crate::segment::Segment;
 use crate::segment_constructor::load_segment;
-use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
+use crate::segment_constructor::simple_segment_constructor::{
+    build_simple_segment, build_simple_segment_with_payload_storage,
+};
 use crate::types::{
-    Condition, Distance, FieldCondition, Filter, HasIdCondition, Match, Payload,
-    PayloadFieldSchema, PayloadSchemaType, PointIdType, ValueVariants,
+    Condition, Distance, FieldCondition, Filter, HasIdCondition, Match, OwnedPayloadRef, Payload,
+    PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType, PayloadStorageType, PointIdType,
+    ValueVariants,
 };
 
 #[test]
@@ -249,20 +270,6 @@ fn switch_incompatible_index_type_survives_crash() {
 
 #[test]
 fn drop_index_if_incompatible_keeps_non_appendable_index_on_on_disk_only_change() {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use atomic_refcell::AtomicRefCell;
-
-    use super::{IndexLoadMode, StorageType, StructPayloadIndex};
-    use crate::data_types::index::IntegerIndexParams;
-    use crate::fixtures::payload_context_fixture::{
-        create_id_tracker_fixture, create_payload_storage_fixture,
-    };
-    use crate::fixtures::payload_fixtures::INT_KEY;
-    use crate::index::PayloadIndex;
-    use crate::types::PayloadSchemaParams;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let payload_storage = Arc::new(AtomicRefCell::new(
         create_payload_storage_fixture(100, 42).into(),
@@ -307,12 +314,6 @@ fn drop_index_if_incompatible_keeps_non_appendable_index_on_on_disk_only_change(
 
 #[test]
 fn drop_index_if_incompatible_drops_appendable_index_on_on_disk_only_change() {
-    use crate::data_types::index::IntegerIndexParams;
-    use crate::fixtures::payload_context_fixture::create_struct_payload_index;
-    use crate::fixtures::payload_fixtures::INT_KEY;
-    use crate::index::PayloadIndex;
-    use crate::types::PayloadSchemaParams;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     // Appendable Gridstore: `on_disk` has no storage-layer effect, so an
     // on_disk-only change falls back to the drop-and-rebuild path (optimizing
@@ -342,12 +343,6 @@ fn drop_index_if_incompatible_drops_appendable_index_on_on_disk_only_change() {
 
 #[test]
 fn drop_index_if_incompatible_keeps_index_on_enable_hnsw_only_change() {
-    use crate::data_types::index::IntegerIndexParams;
-    use crate::fixtures::payload_context_fixture::create_struct_payload_index;
-    use crate::fixtures::payload_fixtures::INT_KEY;
-    use crate::index::PayloadIndex;
-    use crate::types::PayloadSchemaParams;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     // Appendable: enable_hnsw does not affect index format, so the index must
     // be kept (unlike on_disk, which still drops on appendable segments).
@@ -374,13 +369,6 @@ fn drop_index_if_incompatible_keeps_index_on_enable_hnsw_only_change() {
 
 #[test]
 fn set_indexed_updates_schema_in_place_on_enable_hnsw_change() {
-    use crate::data_types::index::IntegerIndexParams;
-    use crate::fixtures::payload_context_fixture::create_struct_payload_index;
-    use crate::fixtures::payload_fixtures::INT_KEY;
-    use crate::index::PayloadIndex;
-    use crate::index::field_index::PayloadFieldIndexRead;
-    use crate::types::PayloadSchemaParams;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let mut index = create_struct_payload_index(dir.path(), 100, 42);
     let field = JsonPath::from_str(INT_KEY).unwrap();
@@ -430,12 +418,6 @@ fn set_indexed_updates_schema_in_place_on_enable_hnsw_change() {
 
 #[test]
 fn set_indexed_enable_hnsw_change_keeps_unflushed_appendable_updates() {
-    use crate::data_types::index::IntegerIndexParams;
-    use crate::fixtures::payload_context_fixture::create_struct_payload_index;
-    use crate::fixtures::payload_fixtures::INT_KEY;
-    use crate::index::PayloadIndex;
-    use crate::types::PayloadSchemaParams;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let mut index = create_struct_payload_index(dir.path(), 100, 42);
     let field = JsonPath::from_str(INT_KEY).unwrap();
@@ -468,21 +450,6 @@ fn set_indexed_enable_hnsw_change_keeps_unflushed_appendable_updates() {
 
 #[test]
 fn build_index_reloads_in_new_mode_on_on_disk_change() {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use atomic_refcell::AtomicRefCell;
-
-    use super::{IndexLoadMode, StorageType, StructPayloadIndex};
-    use crate::data_types::index::IntegerIndexParams;
-    use crate::fixtures::payload_context_fixture::{
-        create_id_tracker_fixture, create_payload_storage_fixture,
-    };
-    use crate::fixtures::payload_fixtures::INT_KEY;
-    use crate::index::field_index::{FieldIndexRead as _, PayloadFieldIndexRead};
-    use crate::index::{BuildIndexResult, PayloadIndex};
-    use crate::types::PayloadSchemaParams;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let payload_storage = Arc::new(AtomicRefCell::new(
         create_payload_storage_fixture(100, 42).into(),
@@ -683,12 +650,6 @@ fn test_build_field_index_without_journal() {
 /// clauses excluded, and the plain path built on them must return the brute-force matches.
 #[test]
 fn materialized_conditions_match_per_point_checks() {
-    use common::condition_checker::ConditionChecker;
-    use common::types::DeferredBehavior;
-
-    use crate::index::query_optimization::expected_checks::ExpectedChecks;
-    use crate::index::struct_payload_index::MaterializationHint;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
@@ -817,16 +778,6 @@ fn materialized_conditions_match_per_point_checks() {
 /// and payloads where the path is missing, null, empty or has another shape.
 #[test]
 fn unindexed_conditions_on_mmap_match_full_payload_checks() {
-    use common::condition_checker::ConditionChecker;
-    use common::types::DeferredBehavior;
-    use serde_json::{Value, json};
-
-    use crate::common::utils::IndexesMap;
-    use crate::payload_storage::PayloadStorageRead;
-    use crate::payload_storage::payload_storage_enum::PayloadStorageEnum;
-    use crate::payload_storage::query_checker::check_payload;
-    use crate::types::OwnedPayloadRef;
-
     let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
@@ -1015,4 +966,74 @@ fn must_not_checks_most_probable_condition_first() {
         // Point 10 is only in the larger set.
         assert!(filter.must_not()[0].check(10).unwrap());
     });
+}
+
+/// Conditions that fall back to the payload check a batch with one pipelined read.
+/// The batched check must agree with checking each point on its own, for a single
+/// field (`match`, `is_empty`, `values_count`), the whole payload (`nested`), and
+/// points the storage doesn't have.
+#[test]
+fn payload_checks_batched_agree_with_single() {
+    let _scope = ambient::test_guard();
+    let num_points = 3000;
+
+    for storage_type in [PayloadStorageType::Mmap, PayloadStorageType::InRamMmap] {
+        let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
+        let mut segment =
+            build_simple_segment_with_payload_storage(dir.path(), 2, Distance::Dot, storage_type)
+                .unwrap();
+        for i in 0..num_points as u64 {
+            segment
+                .upsert_point(0, i.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            // Every 7th point has no payload at all
+            if i % 7 == 0 {
+                continue;
+            }
+            let color = ["red", "green", "blue"][i as usize % 3];
+            let tags: Vec<_> = (0..i % 4).map(|t| format!("t{t}")).collect();
+            let payload: Payload = serde_json::from_value(json!({
+                "color": color,
+                "tags": tags,
+                "items": [{"n": i % 5}, {"n": i % 11}],
+                "filler": "x".repeat(i as usize % 200),
+            }))
+            .unwrap();
+            segment.set_full_payload(0, i.into(), &payload).unwrap();
+        }
+
+        let filters = [
+            json!({"must": [{"key": "color", "match": {"value": "red"}}]}),
+            json!({"must_not": [{"key": "color", "match": {"value": "red"}}]}),
+            json!({"must": [{"is_empty": {"key": "tags"}}]}),
+            json!({"must": [{"key": "tags", "values_count": {"gte": 2}}]}),
+            json!({"should": [
+                {"key": "color", "match": {"value": "green"}},
+                {"key": "tags", "values_count": {"lt": 1}}
+            ]}),
+            json!({"must": [{"nested": {"key": "items", "filter": {
+                "must": [{"key": "n", "match": {"value": 3}}]
+            }}}]}),
+        ];
+
+        // Only a cold payload takes the batched path
+        let is_cold = segment.payload_storage.borrow().is_cold();
+        assert_eq!(is_cold, storage_type == PayloadStorageType::Mmap);
+
+        let mut rng = StdRng::seed_from_u64(42);
+        segment.payload_index.borrow().with_view(|view| {
+            for filter in &filters {
+                let filter: Filter = serde_json::from_value(filter.clone()).unwrap();
+                let checker = view
+                    .optimized_filter(&filter, DeferredBehavior::VisibleOnly, None)
+                    .unwrap();
+                assert_congruence(&checker, num_points, &mut rng);
+
+                let matched = (0..num_points as u32)
+                    .filter(|&point| checker.check(point).unwrap())
+                    .count();
+                assert!(0 < matched && matched < num_points, "{filter:?}");
+            }
+        });
+    }
 }

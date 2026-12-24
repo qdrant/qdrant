@@ -101,10 +101,7 @@ async fn test_payload_missing_index_check() {
         JsonPath::new("location"),
         Filter::new_must(Condition::Field(FieldCondition::new_range(
             JsonPath::new("lat"),
-            Range {
-                gt: Some(12.into()),
-                ..Default::default()
-            },
+            Range::from_bounds_float(12.0..),
         ))),
     );
     let num_filter = Filter::new_must(condition);

@@ -77,6 +77,8 @@ pub struct IsAliveGuard(#[expect(dead_code)] ArcMutexGuard<RawMutex, bool>);
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -110,8 +112,6 @@ mod tests {
 
     #[test]
     fn test_parent_waits_for_guard() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let lock = IsAliveLock::new();
         let handle = lock.handle();
 

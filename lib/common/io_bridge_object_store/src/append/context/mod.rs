@@ -49,6 +49,31 @@ fn extract_xml_tag<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     Some(content[..content.find(&close)?].trim())
 }
 
+/// The append strategy of the configured store: one object per strategy,
+/// each implementing its own append logic. The backend picks the variant
+/// from its config (see [`BlobBackend::append_context`]).
+///
+/// [`BlobBackend::append_context`]: crate::BlobBackend::append_context
+#[derive(Debug, Clone)]
+pub enum AppendContext {
+    /// The store honors native single-request write-offset appends
+    /// (`PutObject` + `x-amz-write-offset-bytes`): S3 Express One Zone,
+    /// MinIO AiStor.
+    Native(NativeAppend),
+    /// Plain S3: appends land as whole-object multipart rewrites whose
+    /// prefix parts are server-side `UploadPartCopy` requests.
+    PartCopy(PartCopyAppend),
+    /// GCS: appends land as server-side `compose` requests — the new data
+    /// uploaded as a temporary object, then composed onto the existing one.
+    Compose(ComposeAppend),
+    /// GCS through its S3-compatible XML API (the S3 backend pointed at
+    /// `storage.googleapis.com` or `{bucket}.storage.googleapis.com` with
+    /// HMAC keys): the same compose, issued
+    /// over the XML API. Part-copy cannot run there, GCS does not implement
+    /// `UploadPartCopy`.
+    XmlCompose(XmlComposeAppend),
+}
+
 #[cfg(test)]
 mod tests {
     use super::extract_xml_tag;
@@ -80,29 +105,4 @@ mod tests {
         assert_eq!(extract_xml_tag("<Code>NoSuchKey", "Code"), None);
         assert_eq!(extract_xml_tag("no xml at all", "Code"), None);
     }
-}
-
-/// The append strategy of the configured store: one object per strategy,
-/// each implementing its own append logic. The backend picks the variant
-/// from its config (see [`BlobBackend::append_context`]).
-///
-/// [`BlobBackend::append_context`]: crate::BlobBackend::append_context
-#[derive(Debug, Clone)]
-pub enum AppendContext {
-    /// The store honors native single-request write-offset appends
-    /// (`PutObject` + `x-amz-write-offset-bytes`): S3 Express One Zone,
-    /// MinIO AiStor.
-    Native(NativeAppend),
-    /// Plain S3: appends land as whole-object multipart rewrites whose
-    /// prefix parts are server-side `UploadPartCopy` requests.
-    PartCopy(PartCopyAppend),
-    /// GCS: appends land as server-side `compose` requests — the new data
-    /// uploaded as a temporary object, then composed onto the existing one.
-    Compose(ComposeAppend),
-    /// GCS through its S3-compatible XML API (the S3 backend pointed at
-    /// `storage.googleapis.com` or `{bucket}.storage.googleapis.com` with
-    /// HMAC keys): the same compose, issued
-    /// over the XML API. Part-copy cannot run there, GCS does not implement
-    /// `UploadPartCopy`.
-    XmlCompose(XmlComposeAppend),
 }

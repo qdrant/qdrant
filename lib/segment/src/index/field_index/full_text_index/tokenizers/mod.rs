@@ -325,10 +325,11 @@ mod tests {
 
     use itertools::Itertools;
 
+    use super::tokens_processor::MAX_TOKEN_CHARS;
     use super::*;
     use crate::data_types::index::{
         Language, Snowball, SnowballLanguage, SnowballParams, StemmingAlgorithm,
-        StopwordsInterface, TextIndexType,
+        StopwordsInterface, TextIndexType, TokenizerType,
     };
 
     fn make_stemmer(language: SnowballLanguage) -> Stemmer {
@@ -556,7 +557,6 @@ mod tests {
 
     #[test]
     fn test_tokenizer_with_language_stopwords() {
-        use crate::data_types::index::Language;
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
         let params = TextIndexParams {
@@ -596,7 +596,6 @@ mod tests {
 
     #[test]
     fn test_tokenizer_can_handle_apostrophes_parametrized() {
-        use crate::data_types::index::TokenizerType;
         let text = "you'll be in town";
         let tokenizer_types = [
             TokenizerType::Word,
@@ -641,8 +640,6 @@ mod tests {
     fn test_tokenizer_with_mixed_stopwords() {
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
-
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -728,7 +725,6 @@ mod tests {
     fn test_tokenizer_with_english_stopwords_string() {
         let text = "The quick brown fox jumps over the lazy dog";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -768,7 +764,6 @@ mod tests {
     fn test_tokenizer_with_languages_english_spanish_custom_aaa() {
         let text = "The quick brown fox jumps over the lazy dog I'd y de";
         let mut tokens = Vec::new();
-        use crate::data_types::index::Language;
         let params = TextIndexParams {
             memory: None,
             r#type: TextIndexType::Text,
@@ -980,10 +975,47 @@ mod tests {
         assert_eq!(out, vec!["int", "inte", "pro", "proc", "liv", "live"]);
     }
 
+    /// Greek words that qdrant-rust-stemmers before 1.3.0 stemmed wrong, without panicking.
+    /// Expected stems match the upstream Snowball Greek stemmer.
+    #[test]
+    fn test_stemming_snowball_greek() {
+        let cases = [
+            // `or` tails in steps 4, 5b and 5c used to run after the first alternative matched
+            ("πιάνε", "πιαν"),   // was "πιαανν"
+            ("αλαικα", "αλαικ"), // was "αλαιικκ"
+            // Used to stem to the empty string
+            ("ίσα", "ισ"),
+            // step5a used to replace a stale slice
+            ("αγαμεισεσ", "αγαμ"), // was "αγαμεαγαμ"
+        ];
+
+        let stemmer = make_stemmer(SnowballLanguage::Greek);
+        for (word, expected) in cases {
+            assert_eq!(
+                stemmer.stem(Cow::Borrowed(word)),
+                expected,
+                "stem of {word:?}"
+            );
+        }
+
+        // The same stems come out of the tokenizer, which lowercases before stemming
+        let tokens_processor = TokensProcessor::new(
+            true,
+            false,
+            Default::default(),
+            Some(make_stemmer(SnowballLanguage::Greek)),
+            None,
+            None,
+        );
+        let input = cases.iter().map(|(word, _)| word.to_uppercase()).join(" ");
+        let mut out = Vec::new();
+        WordTokenizer::tokenize(&input, &tokens_processor, |t| out.push(t.into_owned()));
+        let expected = cases.iter().map(|(_, stem)| *stem).collect_vec();
+        assert_eq!(out, expected);
+    }
+
     #[test]
     fn test_prefix_tokenizer_max_token_chars() {
-        use tokens_processor::MAX_TOKEN_CHARS;
-
         // Counted in characters, not bytes: `β` takes two
         let cut = "β".repeat(MAX_TOKEN_CHARS);
         let text = format!("{cut}βββ");

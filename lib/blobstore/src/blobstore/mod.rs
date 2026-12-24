@@ -218,11 +218,10 @@ where
 
     /// Delete a value from the storage.
     ///
-    /// Returns None if the point_offset, page, or value was not found.
-    /// Returns the deleted value otherwise.
+    /// Returns whether there was a value.
     ///
     /// Not supported in append-only mode, returns an error.
-    pub fn delete_value(&mut self, point_offset: PointOffset) -> Result<Option<V>> {
+    pub fn delete_value(&mut self, point_offset: PointOffset) -> Result<bool> {
         match &mut self.inner {
             BlobstoreInner::Gridstore(storage) => storage.delete_value(point_offset),
             BlobstoreInner::Logstore(storage) => storage.delete_value(point_offset),
@@ -439,7 +438,7 @@ impl<V, S: UniversalWrite + UniversalAppend + 'static> Blobstore<V, S> {
     /// Create flusher that durably persists all pending changes when invoked.
     pub fn flusher(&self) -> Flusher {
         match &self.inner {
-            BlobstoreInner::Gridstore(storage) => storage.flusher(),
+            BlobstoreInner::Gridstore(storage) => storage.flusher(&self.fs),
             BlobstoreInner::Logstore(storage) => storage.flusher(),
         }
     }

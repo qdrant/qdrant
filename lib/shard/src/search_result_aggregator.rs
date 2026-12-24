@@ -2,7 +2,6 @@ use std::cmp::max;
 
 use ahash::{AHashMap, AHashSet};
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
-use common::types::ScoreType;
 use segment::types::{PointIdType, ScoredPoint, SeqNumberType};
 
 /// Avoid excessive memory allocation and allocation failures on huge limits
@@ -36,9 +35,25 @@ impl SearchResultAggregator {
         }
     }
 
+    /// Whether the aggregator would not keep `point`, nor any point that is not better: it is
+    /// full of points that are not worse.
+    pub fn rejects(&self, point: &ScoredPoint) -> bool {
+        match &self.queue {
+            Some(queue) => queue.is_full() && queue.top().is_some_and(|lowest| lowest >= point),
+            None => true,
+        }
+    }
+
     pub fn into_vec(self) -> Vec<ScoredPoint> {
         self.queue
             .map(|queue| queue.into_sorted_vec())
+            .unwrap_or_default()
+    }
+
+    /// The points in arbitrary order, without the cost of sorting them.
+    pub fn into_unsorted_vec(self) -> Vec<ScoredPoint> {
+        self.queue
+            .map(|queue| queue.into_unsorted_vec())
             .unwrap_or_default()
     }
 
@@ -100,12 +115,6 @@ impl BatchResultAggregator {
                 aggregator.push(scored_point);
             }
         }
-    }
-
-    /// Return lowest acceptable score for given batch id
-    pub fn batch_lowest_scores(&self, batch_id: usize) -> Option<ScoreType> {
-        let batch_scores = &self.batch_aggregators[batch_id];
-        batch_scores.lowest().map(|x| x.score)
     }
 
     pub fn into_topk(self) -> Vec<Vec<ScoredPoint>> {

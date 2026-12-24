@@ -98,6 +98,7 @@ impl<'de> Visitor<'de> for KeyVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json_path::JsonPath;
 
     #[test]
     fn keeps_only_the_field() {
@@ -114,8 +115,6 @@ mod tests {
     /// Quoted path keys and escaped JSON keys resolve like on the full payload.
     #[test]
     fn quoted_and_escaped_keys() {
-        use crate::json_path::JsonPath;
-
         // `a.b` appears twice, the second time with an escaped dot: the last one wins
         let json = r#"{
             "a.b": {"c": 1},
@@ -160,8 +159,6 @@ mod tests {
     /// Deep paths resolve like on the full payload: only their first key is parsed.
     #[test]
     fn deep_paths() {
-        use crate::json_path::JsonPath;
-
         // `b` mirrors the shape of `a`, so a path that leaked into it would see other values
         let json = br#"{
             "a": {

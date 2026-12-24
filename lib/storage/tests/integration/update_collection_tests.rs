@@ -39,7 +39,7 @@ use storage::content_manager::errors::StorageError;
 use storage::content_manager::toc::TableOfContent;
 use storage::dispatcher::Dispatcher;
 use storage::rbac::{Access, AccessRequirements, Auth};
-use storage::types::{PerformanceConfig, StorageConfig};
+use storage::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 
@@ -75,6 +75,7 @@ fn update_collection_reject_mid_operation() {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     };
 
     let error = handle
@@ -182,6 +183,61 @@ fn check_update_after_restart(send_update: impl FnOnce(&Handle, &Dispatcher)) {
     assert_eq!(status, CollectionStatus::Yellow);
 }
 
+/// A busy shard must not block a config update, because that would block consensus
+#[test]
+fn update_does_not_wait_for_busy_shard() {
+    let (_storage_dir, handle, dispatcher) = new_dispatcher();
+    create_collection(&handle, &dispatcher, "test", None);
+    let shards_holder = get_collection(&handle, &dispatcher, "test").shards_holder();
+    let replica_set = handle.block_on(async { shards_holder.read().await.get_shard(0).cloned() });
+    let replica_set = replica_set.unwrap();
+
+    let local_optimizers = || {
+        handle
+            .block_on(replica_set.local_optimizers_for_test())
+            .unwrap()
+    };
+    let optimizers_before = local_optimizers();
+
+    let local_guard = handle.block_on(replica_set.lock_local_for_test());
+    let (done_sender, done_receiver) = std::sync::mpsc::channel();
+    let update_handle = handle.clone();
+    std::thread::spawn(move || {
+        // Unchanged config first, then a changed one. Both in consensus and standalone mode.
+        for segment_number in [2, 3] {
+            let diff = OptimizersConfigDiff {
+                default_segment_number: Some(segment_number),
+                ..unchanged_optimizers()
+            };
+            let action = Action::UpdateCollectionConfig {
+                collection: "test".into(),
+                diff: Box::new(CollectionConfigDiff::Optimizers(diff.clone())),
+            };
+            let pass = new_unchecked_verification_pass();
+            let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+            toc.apply_action(action).unwrap();
+
+            let update = UpdateCollection {
+                optimizers_config: Some(diff),
+                ..empty_update()
+            };
+            submit_update(&update_handle, &dispatcher, update);
+        }
+        // Return the dispatcher, dropping it stops the background tasks
+        let _ = done_sender.send(dispatcher);
+    });
+    let result = done_receiver.recv_timeout(Duration::from_secs(10));
+    drop(local_guard);
+    let _dispatcher = result.expect("config update must not wait for a busy shard");
+
+    // The requests are merged, the changed config must still recreate the optimizers
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::ptr_eq(&optimizers_before, &local_optimizers()) {
+        assert!(Instant::now() < deadline, "optimizers must be recreated");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// An update with no diffs: `{}`.
 fn empty_update() -> UpdateCollection {
     UpdateCollection {
@@ -193,6 +249,7 @@ fn empty_update() -> UpdateCollection {
         sparse_vectors: None,
         strict_mode_config: None,
         metadata: None,
+        rescoring_strategy: None,
     }
 }
 
@@ -249,6 +306,7 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
             async_scorer: None,
             io_uring: None,
             load_concurrency: LoadConcurrencyConfig::default(),
+            temp_segment_absorb_max_points: None,
         },
         hnsw_index: Default::default(),
         hnsw_global_config: Default::default(),
@@ -262,6 +320,10 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
         shard_transfer_method: None,
         collection: None,
         max_collections: None,
+        limits: LimitsConfig {
+            max_shard_number: None,
+            max_named_vectors: None,
+        },
         quotas: Default::default(),
     };
 
@@ -307,6 +369,7 @@ fn create_collection(
                             on_disk_payload: None,
                             payload: None,
                             id_tracker: None,
+                            rescoring_strategy: None,
                             replication_factor: None,
                             write_consistency_factor: None,
                             quantization_config: None,

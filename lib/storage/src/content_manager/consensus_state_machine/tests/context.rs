@@ -8,7 +8,7 @@ use common::mmap;
 use segment::data_types::collection_defaults::CollectionConfigDefaults;
 
 use super::*;
-use crate::types::{PerformanceConfig, StorageConfig};
+use crate::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 
 #[test]
 fn from_storage_config() {
@@ -62,6 +62,7 @@ fn storage_config() -> StorageConfig {
             async_scorer: None,
             io_uring: None,
             load_concurrency: Default::default(),
+            temp_segment_absorb_max_points: None,
         },
         hnsw_global_config: Default::default(),
         mmap_advice: mmap::Advice::Random,
@@ -72,6 +73,10 @@ fn storage_config() -> StorageConfig {
         recovery_mode: None,
         update_concurrency: NonZeroUsize::new(3),
         quotas: None,
+        limits: LimitsConfig {
+            max_shard_number: Some(11),
+            max_named_vectors: Some(13),
+        },
     }
 }
 

@@ -62,7 +62,13 @@ runs:
         done
 
         mkdir -p "$install_dir"
-        unzip -q -o "$zip" -d "$install_dir"
+        # Windows runner images from 20261207 no longer have `unzip` in Git Bash,
+        # but every Windows image ships 7-Zip.
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          7z x -y -bd -o"$install_dir" "$zip" > /dev/null
+        else
+          unzip -q -o "$zip" -d "$install_dir"
+        fi
         rm -f "$zip"
 
         chmod +x "$install_dir/bin/"* 2>/dev/null || true

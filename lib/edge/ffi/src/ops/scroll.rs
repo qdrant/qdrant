@@ -49,7 +49,7 @@ pub struct ScrollRequest {
     /// from the beginning.
     #[uniffi(default = None)]
     pub offset: Option<PointId>,
-    /// Maximum points per page. Defaults to a server-side value when unset.
+    /// Maximum points per page. Must be at least 1. Defaults to 10.
     #[uniffi(default = None)]
     pub limit: Option<u64>,
     /// Optional filter applied to the iteration.

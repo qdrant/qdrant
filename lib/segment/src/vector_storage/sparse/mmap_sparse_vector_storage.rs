@@ -428,8 +428,10 @@ pub(crate) fn find_storage_files(vector_storage_path: &Path) -> OperationResult<
 mod test {
     #![expect(clippy::wildcard_enum_match_arm, reason = "test code")]
 
+    use std::borrow::Cow;
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
 
     use common::generic_consts::Random;
     use rand::rngs::StdRng;
@@ -483,9 +485,6 @@ mod test {
     #[test]
     fn test_reload_counts_trailing_deleted_offset() {
         let _scope = ambient::test_guard();
-        use std::borrow::Cow;
-        use std::sync::atomic::AtomicBool;
-
         let temp_dir = tempfile::Builder::new()
             .prefix("test_storage_trailing_deleted")
             .tempdir()

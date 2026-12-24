@@ -20,7 +20,9 @@ use crate::operations::routing::RoutingToken;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::*;
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
+use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::ShardId;
+use crate::shards::shard_holder::OperationsByMode;
 use crate::shards::shard_trait::WaitUntil;
 
 impl Collection {
@@ -129,6 +131,7 @@ impl Collection {
     ) -> CollectionResult<UpdateResult> {
         check_quota(&operation.operation)?;
 
+        let shards_holder = self.shards_holder.clone();
         let shard = self
             .shards_holder
             .clone()
@@ -153,8 +156,13 @@ impl Collection {
                         );
                     }
 
-                    shard
-                        .update_with_consistency(operation.operation, wait, timeout, ordering, false)
+                    // Split with this peer's resharding state, as for an update from a client
+                    let operations = shards_holder
+                        .read()
+                        .await
+                        .split_by_mode(shard_selection, operation.operation);
+
+                    update_by_mode(&shard, operations, wait, timeout, ordering)
                         .await
                         .map(Some)
                 }
@@ -200,33 +208,7 @@ impl Collection {
                 let shard = shard.clone();
 
                 updates.push(async move {
-                    let mut result = UpdateResult {
-                        operation_id: None,
-                        status: UpdateStatus::Acknowledged,
-                        clock_tag: None,
-                    };
-
-                    for operation in operation.update_all {
-                        result = shard
-                            .update_with_consistency(operation, wait, timeout, ordering, false)
-                            .await?;
-                    }
-
-                    for operation in operation.update_only_existing {
-                        let res = shard
-                            .update_with_consistency(operation, wait, timeout, ordering, true)
-                            .await;
-
-                        if let Err(err) = &res
-                            && err.is_missing_point()
-                        {
-                            continue;
-                        }
-
-                        result = res?;
-                    }
-
-                    CollectionResult::Ok(result)
+                    update_by_mode(&shard, operation, wait, timeout, ordering).await
                 });
             }
         }
@@ -549,4 +531,45 @@ fn check_quota(operation: &CollectionUpdateOperations) -> CollectionResult<()> {
     }
 
     Ok(shard::quota::global().check_update()?)
+}
+
+/// Apply an update split by resharding mode; missing points are fine in the update-only-existing part.
+///
+/// # Cancel safety
+///
+/// This function is *not* cancel safe.
+async fn update_by_mode(
+    shard: &ShardReplicaSet,
+    operations: OperationsByMode,
+    wait: WaitUntil,
+    timeout: Option<Duration>,
+    ordering: WriteOrdering,
+) -> CollectionResult<UpdateResult> {
+    let mut result = UpdateResult {
+        operation_id: None,
+        status: UpdateStatus::Acknowledged,
+        clock_tag: None,
+    };
+
+    for operation in operations.update_all {
+        result = shard
+            .update_with_consistency(operation, wait, timeout, ordering, false)
+            .await?;
+    }
+
+    for operation in operations.update_only_existing {
+        let res = shard
+            .update_with_consistency(operation, wait, timeout, ordering, true)
+            .await;
+
+        if let Err(err) = &res
+            && err.is_missing_point()
+        {
+            continue;
+        }
+
+        result = res?;
+    }
+
+    Ok(result)
 }

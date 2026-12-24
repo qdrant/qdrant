@@ -1,23 +1,41 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::sync::Arc;
+use std::time::Duration;
 
-use common::ambient::AmbientFutureExt;
+use common::ambient::{AmbientContext, AmbientFutureExt};
+use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::tar_ext;
 use fs_err::File;
+use segment::data_types::vectors::VectorStructInternal;
 use segment::entry::ReadSegmentEntry as _;
+use segment::segment::SEGMENT_STATE_FILE;
 use segment::types::SnapshotFormat;
-use shard::files::{SEGMENT_MANIFEST_FILE, SEGMENTS_PATH};
+use shard::files::{NEWEST_CLOCKS_PATH, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH};
 use shard::fixtures::{build_segment_1, build_segment_2};
+use shard::locked_segment::LockedSegment;
+use shard::operations::point_ops::{
+    PointInsertOperationsInternal, PointOperations, PointStructPersisted,
+};
+use shard::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
 use shard::payload_index_schema::PayloadIndexSchema;
-use shard::segment_holder::SegmentHolder;
 use shard::segment_holder::locked::LockedSegmentHolder;
+use shard::segment_holder::{FlushMode, SegmentHolder, TmpSegmentAbsorbLimits};
 use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 use tempfile::Builder;
+use tokio::runtime::Handle;
+use tokio::sync::RwLock;
 
-use crate::shards::local_shard::snapshot::snapshot_all_segments;
-use crate::tests::fixtures::init_test_feature_flags;
+use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::shards::local_shard::LocalShard;
+use crate::shards::local_shard::snapshot::{proxy_all_segments_and_apply, snapshot_all_segments};
+use crate::shards::shard_trait::{ShardOperation, WaitUntil};
+use crate::tests::fixtures::{
+    create_collection_config, delete_point_operation, init_test_feature_flags,
+};
+use crate::update_workers::UpdateWorkers;
+use crate::update_workers::flush_workers::wal_ack_version;
 
 #[test]
 fn test_snapshot_all() {
@@ -59,6 +77,7 @@ fn test_snapshot_all() {
         SnapshotFormat::Regular,
         None,
         None,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -77,6 +96,70 @@ fn test_snapshot_all() {
     let archive_count = tar.entries_with_seek().unwrap().count();
     // one archive produced per concrete segment in the SegmentHolder
     assert_eq!(archive_count, 2);
+}
+
+/// A failed flush must fail the snapshot, but still unproxy all segments. Otherwise the proxies
+/// stay installed, every later write goes into the temporary segment, and the optimizers, which
+/// skip proxy segments, can't clean it up.
+#[test]
+fn test_snapshot_flush_error_still_unproxies_segments() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let segment1 = build_segment_1(dir.path());
+    let segment2 = build_segment_2(dir.path());
+
+    // Make flushing segment 1 fail: its state file is atomically replaced on flush, which fails
+    // when a non-empty directory is in its place
+    let state_path = segment1.segment_path.join(SEGMENT_STATE_FILE);
+    fs_err::remove_file(&state_path).unwrap();
+    fs_err::create_dir(&state_path).unwrap();
+    File::create(state_path.join("blocker")).unwrap();
+
+    let mut holder = SegmentHolder::default();
+    holder.add_new(segment1);
+    holder.add_new(segment2);
+    let holder = LockedSegmentHolder::new(holder);
+
+    let before_ids = holder
+        .read()
+        .iter()
+        .map(|(id, _)| id)
+        .collect::<HashSet<_>>();
+
+    let segments_dir = Builder::new().prefix("segments_dir").tempdir().unwrap();
+    let payload_schema_file = dir.path().join("payload.schema");
+    let schema: Arc<SaveOnDisk<PayloadIndexSchema>> =
+        Arc::new(SaveOnDisk::load_or_init_default(payload_schema_file).unwrap());
+
+    let mut applied = 0;
+    let result = proxy_all_segments_and_apply(
+        holder.clone(),
+        None,
+        segments_dir.path(),
+        None,
+        schema,
+        None,
+        TmpSegmentAbsorbLimits::DISABLED,
+        |_segment| {
+            applied += 1;
+            Ok(())
+        },
+    );
+
+    assert!(result.is_err(), "a failed flush must fail the snapshot");
+    assert_eq!(applied, 0, "nothing may be snapshotted without the flush");
+
+    let segments = holder.read();
+    for (segment_id, segment) in segments.iter() {
+        match segment {
+            LockedSegment::Original(_) => {}
+            LockedSegment::Proxy(_) => panic!("segment {segment_id} must not stay proxied"),
+        }
+    }
+    let after_ids = segments.iter().map(|(id, _)| id).collect::<HashSet<_>>();
+    assert_eq!(
+        before_ids, after_ids,
+        "segment holder IDs before and after the failed snapshot must be equal",
+    );
 }
 
 /// With the `write_segment_manifest` flag enabled, a shard snapshot includes the segment manifest
@@ -139,6 +222,7 @@ fn test_snapshot_includes_segment_manifest() {
         SnapshotFormat::Regular,
         None,
         None,
+        TmpSegmentAbsorbLimits::DISABLED,
     )
     .unwrap();
 
@@ -185,23 +269,6 @@ fn test_snapshot_includes_segment_manifest() {
 /// flush worker would acknowledge.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_wal_snapshot_pin_keeps_changes_made_during_copy_replayable() {
-    use common::ambient::AmbientContext;
-    use common::budget::ResourceBudget;
-    use segment::data_types::vectors::VectorStructInternal;
-    use shard::operations::CollectionUpdateOperations;
-    use shard::operations::point_ops::{
-        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
-    };
-    use shard::segment_holder::FlushMode;
-    use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
-
-    use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
-    use crate::tests::fixtures::{create_collection_config, delete_point_operation};
-    use crate::update_workers::flush_workers::wal_ack_version;
-
     init_test_feature_flags();
 
     let collection_dir = Builder::new().prefix("wal_snapshot_pin").tempdir().unwrap();
@@ -299,23 +366,6 @@ async fn test_wal_snapshot_pin_keeps_changes_made_during_copy_replayable() {
 /// that never acknowledged, and it is held for the entire snapshot.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_wal_ack_pin_at_zero_does_not_suppress_clock_persistence() {
-    use common::ambient::AmbientContext;
-    use common::budget::ResourceBudget;
-    use segment::data_types::vectors::VectorStructInternal;
-    use shard::files::NEWEST_CLOCKS_PATH;
-    use shard::operations::point_ops::{
-        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
-    };
-    use shard::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
-    use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
-
-    use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
-    use crate::tests::fixtures::create_collection_config;
-    use crate::update_workers::UpdateWorkers;
-
     init_test_feature_flags();
 
     let collection_dir = Builder::new()
@@ -441,25 +491,6 @@ async fn test_wal_ack_pin_at_zero_does_not_suppress_clock_persistence() {
 /// the WAL was acknowledged past it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_flush_pass_respects_wal_ack_pin_taken_while_it_runs() {
-    use std::time::Duration;
-
-    use common::ambient::AmbientContext;
-    use common::budget::ResourceBudget;
-    use segment::data_types::vectors::VectorStructInternal;
-    use shard::operations::CollectionUpdateOperations;
-    use shard::operations::point_ops::{
-        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
-    };
-    use shard::segment_holder::FlushMode;
-    use tokio::runtime::Handle;
-    use tokio::sync::RwLock;
-
-    use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
-    use crate::tests::fixtures::create_collection_config;
-    use crate::update_workers::UpdateWorkers;
-
     /// How long to give the flush pass to reach the next lock.
     const WAIT: Duration = Duration::from_millis(100);
 

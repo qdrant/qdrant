@@ -121,7 +121,7 @@ impl GroupsAggregator {
                         *other_score = point.clone();
                     }
                 })
-                .or_insert(point.clone());
+                .or_insert_with(|| point.clone());
         }
         Ok(())
     }
@@ -236,6 +236,7 @@ mod unit_tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch: None,
         }
     }
 
@@ -249,6 +250,7 @@ mod unit_tests {
             shard_key: None,
             order_value: None,
             location: None,
+            prefetch: None,
         }
     }
 

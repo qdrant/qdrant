@@ -13,7 +13,10 @@ use crate::index::field_index::CardinalityEstimation;
 use crate::index::hnsw_index::graph_layers::SearchAlgorithm;
 use crate::index::query_estimator::adjust_to_available_vectors;
 use crate::index::query_optimization::filter_checks::FilterChecks;
-use crate::index::query_optimization::resolve_filter::resolve_for_query_vectors;
+use crate::index::query_optimization::point_set::PointSetContext;
+use crate::index::query_optimization::resolve_filter::{
+    resolve_for_query_vectors, substitute_resolved_has_ids,
+};
 use crate::index::sample_estimation::sample_check_cardinality;
 use crate::types::{ACORN_MAX_SELECTIVITY_DEFAULT, Filter, QuantizationSearchParams, SearchParams};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
@@ -163,9 +166,16 @@ where
                 let use_graph = {
                     // Samples are checked one at a time, so conditions on cold indexes are
                     // read up front: a few sequential reads instead of a random read per sample.
-                    let filter_context = self
-                        .payload_index
-                        .filter_context_for_serial_checks(query_filter)?;
+                    let substituted = self.substitute_resolved_has_ids(
+                        query_filter,
+                        &query_cardinality,
+                        1,
+                        top,
+                        params,
+                    );
+                    let filter_context = self.payload_index.filter_context_for_serial_checks(
+                        substituted.as_ref().unwrap_or(query_filter),
+                    )?;
                     sample_check_cardinality(
                         self.id_tracker
                             .sample_ids(Some(self.vector_storage.deleted_vector_bitslice())),
@@ -218,17 +228,45 @@ where
             SearchAlgorithm::Acorn => &self.searches_telemetry.acorn,
         });
 
-        let resolved = self.resolve_for_query_vectors(
-            vectors.len(),
-            filter,
-            query_cardinality,
-            top,
-            params,
-            query_context,
-        )?;
+        let resolved = self
+            .resolve_for_query_vectors(
+                vectors.len(),
+                filter,
+                query_cardinality,
+                top,
+                params,
+                query_context,
+            )?
+            .or_else(|| {
+                self.substitute_resolved_has_ids(
+                    filter,
+                    query_cardinality,
+                    vectors.len(),
+                    top,
+                    params,
+                )
+            });
         let filter = resolved.as_ref().unwrap_or(filter);
 
         self.search_vectors_with_graph(vectors, Some(filter), top, params, algorithm, query_context)
+    }
+
+    /// `filter` with the `has_id` conditions `query_cardinality` already resolved replaced by
+    /// their offsets, for a graph search of `query_vectors` (see
+    /// [`substitute_resolved_has_ids`]).
+    fn substitute_resolved_has_ids(
+        &self,
+        filter: &Filter,
+        query_cardinality: &CardinalityEstimation,
+        query_vectors: usize,
+        top: usize,
+        params: Option<&SearchParams>,
+    ) -> Option<Filter> {
+        let context = PointSetContext {
+            total_points: self.id_tracker.total_point_count(),
+            expected_checks: self.graph_filter_checks(query_vectors, top, params),
+        };
+        substitute_resolved_has_ids(filter, query_cardinality, context)
     }
 
     /// The graph search checks the filter for every query vector on its own: with several of

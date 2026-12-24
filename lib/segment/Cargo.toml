@@ -13,8 +13,8 @@ workspace = true
 
 [features]
 default = []
-testing = ["common/testing", "sparse/testing", "gpu/testing", "quantization/testing", "dep:exhaustive"]
-gpu = ["gpu/gpu"]
+testing = ["common/testing", "sparse/testing", "gpu?/testing", "quantization/testing", "io_bridge/testing", "dep:exhaustive"]
+gpu = ["dep:gpu", "gpu/gpu"]
 # Build HNSW graphs on a remote indexing service. Off for Edge.
 remote-indexing = []
 
@@ -22,12 +22,12 @@ remote-indexing = []
 cc = { workspace = true }
 
 [dev-dependencies]
+duplicate = { workspace = true }
 clap = { workspace = true }
 criterion = { workspace = true }
 dataset = { path = "../common/dataset" }
 env_logger = { workspace = true }
 fs-err = { workspace = true, features = ["debug"] }
-humantime = { workspace = true }
 indicatif = { workspace = true }
 ndarray = "0.17.2"
 ndarray-npy = { version = "0.11.0", default-features = false }
@@ -74,7 +74,7 @@ memchr = { workspace = true }
 memmap2 = { workspace = true }
 schemars = { workspace = true }
 log = { workspace = true }
-geo = { version = "0.33.1", default-features = false }
+geo = { version = "0.34.0", default-features = false }
 geohash = "0.13.2"
 num-traits = { workspace = true }
 num-derive = "0.5.1"
@@ -95,14 +95,13 @@ sha2 = { workspace = true }
 siphasher = "1.0.3"
 smallvec = { workspace = true }
 strum = { workspace = true }
-tokio = { workspace = true }
 byteorder = { workspace = true }
 crc32c = "0.6.8"
 stumpalo = { workspace = true }
 zerocopy = { workspace = true }
 zstd = { workspace = true }
 vaporetto = { version = "0.7.0" }
-rust-stemmers = { package = "qdrant-rust-stemmers", version = "~1.2.3" }
+rust-stemmers = { package = "qdrant-rust-stemmers", version = "~1.3.0" }
 # Memory only; disable `user` so macOS does not pull objc2 via open-directory
 # (objc2::Retained's IntoIterator blanket impl overflows trait resolution).
 sysinfo = { workspace = true }
@@ -123,14 +122,13 @@ posting_list = { path = "../posting_list" }
 quantization = { path = "../quantization" }
 bm25 = { path = "../bm25" }
 sparse = { path = "../sparse" }
-gpu = { path = "../gpu" }
+gpu = { path = "../gpu", optional = true }
 
 tracing = { workspace = true, optional = true }
 macro_rules_attribute = "0.2.2"
 nom = "8.0.0"
 half = { workspace = true }
 roaring = { workspace = true }
-duplicate = { workspace = true }
 exhaustive = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -246,4 +244,8 @@ harness = false
 
 [[bench]]
 name = "tokenizers"
+harness = false
+
+[[bench]]
+name = "cold_io"
 harness = false

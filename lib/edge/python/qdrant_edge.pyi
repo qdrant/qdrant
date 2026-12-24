@@ -18,6 +18,8 @@ Payload = Dict[str, Any]
 JsonPath = str
 WithPayloadType = Union[bool, List[str], "PayloadSelector"]
 WithVectorType = Union[bool, List[str]]
+# Only a bool for now, more options may be added later
+WithPrefetchScoresType = bool
 ScoringQueryType = Union["Query", "Fusion", "OrderBy", "Formula", "Sample", "Mmr", "TextQuery"]
 ConditionType = Union[
     "FieldCondition",
@@ -275,7 +277,8 @@ class EdgeShard:
         Get the snapshot manifest.
 
         Returns:
-            Snapshot manifest as a JSON-like value.
+            Snapshot manifest as a JSON-like value, shaped as `{"segments": {...}}`. It's the
+            body of `POST .../snapshot/partial/create` on the leader.
         """
         ...
 
@@ -499,7 +502,8 @@ class EdgeSparseVectorParams:
             on_disk: Deprecated, use memory instead. If True, sparse index on disk;
                      otherwise in RAM.
             modifier: Optional modifier (e.g., IDF).
-            datatype: Storage datatype.
+            datatype: Storage datatype. Turbo1, Turbo2, Turbo4, Turbo8 and Turbo16
+                      are not supported; creating a shard with them fails.
             memory: Memory placement of the sparse index. Overrides the deprecated
                     on_disk flag if both are set. Defaults to Pinned.
         """
@@ -872,6 +876,8 @@ class VectorStorageDatatype(Enum):
     Float32 = ...
     Float16 = ...
     Uint8 = ...
+    Turbo1 = ...
+    Turbo2 = ...
     Turbo8 = ...
     Turbo16 = ...
 
@@ -1181,6 +1187,34 @@ class ScoredPoint:
     @property
     def order_value(self) -> Optional[Union[int, float]]:
         """Order value for order_by queries."""
+        ...
+
+    @property
+    def prefetch(self) -> Optional[List[Optional["PrefetchResult"]]]:
+        """
+        Results of the point in each prefetch of the request, if the query set
+        `with_prefetch_scores`. Element `i` belongs to `prefetches[i]` of the request,
+        `None` if the point did not come out of that prefetch.
+        """
+        ...
+
+class PrefetchResult:
+    """Result of a point in a single prefetch of a query."""
+
+    @property
+    def score(self) -> Optional[float]:
+        """
+        Score the point had in this prefetch, before its parent fused or rescored it.
+        `None` if the prefetch does not produce a score (no query, order by, sample).
+        """
+        ...
+
+    @property
+    def prefetch(self) -> Optional[List[Optional["PrefetchResult"]]]:
+        """
+        Results of this prefetch's inner prefetches, in request order.
+        `None` if this prefetch has no inner prefetches.
+        """
         ...
 
 class Record:
@@ -1923,6 +1957,7 @@ class QueryRequest:
         filter: Optional["Filter"] = None,
         score_threshold: Optional[float] = None,
         params: Optional["SearchParams"] = None,
+        with_prefetch_scores: Optional[WithPrefetchScoresType] = None,
     ) -> None:
         """
         Create a QueryRequest.
@@ -1937,6 +1972,8 @@ class QueryRequest:
             filter: Filter conditions.
             score_threshold: Minimum score threshold.
             params: Search parameters.
+            with_prefetch_scores: Return the score of each point in every prefetch,
+                in `ScoredPoint.prefetch`. Default is False.
         """
         ...
 
@@ -1983,6 +2020,11 @@ class QueryRequest:
     @property
     def with_payload(self) -> WithPayloadType:
         """With payload flag."""
+        ...
+
+    @property
+    def with_prefetch_scores(self) -> WithPrefetchScoresType:
+        """Whether to return the score of each point in every prefetch."""
         ...
 
 class Prefetch:
@@ -2126,7 +2168,7 @@ class ScrollRequest:
 
         Args:
             offset: Starting point ID.
-            limit: Maximum number of results.
+            limit: Maximum points per page. Must be at least 1. Defaults to 10.
             filter: Filter conditions.
             with_payload: Whether to include payload.
             with_vector: Whether to include vectors.

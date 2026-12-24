@@ -57,7 +57,9 @@ fn open_mmap_vector_storage(
                 vector_config.distance,
                 memory,
             ),
-            VectorStorageDatatype::Turbo4
+            VectorStorageDatatype::Turbo1
+            | VectorStorageDatatype::Turbo2
+            | VectorStorageDatatype::Turbo4
             | VectorStorageDatatype::Turbo8
             | VectorStorageDatatype::Turbo16 => open_turbo_vector_storage(
                 vector_storage_path,

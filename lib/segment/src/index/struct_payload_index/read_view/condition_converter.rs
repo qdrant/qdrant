@@ -4,7 +4,8 @@ use std::sync::Arc;
 use ahash::{AHashMap, AHashSet};
 use atomic_refcell::AtomicRefCell;
 use common::condition_checker::{
-    CheckItem, ConditionChecker, ConstantConditionChecker, Rest, Select, default_check_batched,
+    CheckItem, ConditionChecker, ConstantConditionChecker, Partitioner, Rest, Select,
+    default_check_batched,
 };
 use common::types::{DeferredBehavior, PointOffsetType};
 use serde_json::Value;
@@ -12,7 +13,7 @@ use serde_json::Value;
 use super::StructPayloadIndexReadView;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::id_tracker::IdTrackerRead;
-use crate::index::condition_checker::ConditionCheckerEnum;
+use crate::index::condition_checker::{ConditionCheckerDynCold, ConditionCheckerEnum};
 use crate::index::field_index::FieldIndexRead;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::json_path::JsonPath;
@@ -127,9 +128,10 @@ where
 
                 let nested_indexes = select_nested_indexes(&nested_path, field_indexes);
 
-                ConditionCheckerEnum::Dyn(Box::new(PayloadConditionChecker {
+                PayloadConditionChecker {
                     payload_provider,
-                    field: None,
+                    // The filter only reads the elements of this array
+                    field: nested_path.first_key.clone(),
                     check: move |payload, point_id| {
                         let field_values = payload.get_value(&nested_path);
 
@@ -154,7 +156,8 @@ where
                         }
                         Ok(false)
                     },
-                }))
+                }
+                .into_enum()
             }
             Condition::Slice(slice_condition) => {
                 ConditionCheckerEnum::Dyn(Box::new(SliceConditionChecker {
@@ -200,14 +203,13 @@ fn field_condition_checker<'a>(
     }
 
     // 2. None found => fallback to payload check.
-    Ok(ConditionCheckerEnum::Dyn(Box::new(
-        PayloadConditionChecker {
-            payload_provider,
-            // The condition only reads `key`, which lives under its first key
-            field: Some(key.first_key.clone()),
-            check: move |payload, _| check(payload),
-        },
-    )))
+    Ok(PayloadConditionChecker {
+        payload_provider,
+        // The condition only reads `key`, which lives under its first key
+        field: key.first_key.clone(),
+        check: move |payload, _| check(payload),
+    }
+    .into_enum())
 }
 
 /// For [`field_condition_checker`] and [`Condition::Nested`].
@@ -217,8 +219,8 @@ where
     F: Fn(OwnedPayloadRef, PointOffsetType) -> OperationResult<bool>,
 {
     payload_provider: PayloadProvider<S>,
-    /// Top-level field the check reads, if it reads only one: parse just that field.
-    field: Option<String>,
+    /// Top-level field the check reads: only that field is parsed.
+    field: String,
     check: F,
 }
 
@@ -230,25 +232,53 @@ where
     type Error = OperationError;
 
     fn check(&self, point_id: PointOffsetType) -> OperationResult<bool> {
-        let check = |payload: OwnedPayloadRef| (self.check)(payload, point_id);
-        match &self.field {
-            Some(field) => self
-                .payload_provider
-                .with_payload_field(point_id, field, check),
-            None => self.payload_provider.with_payload(point_id, check),
-        }
+        self.payload_provider
+            .with_payload_field(point_id, &self.field, |payload| {
+                (self.check)(payload, point_id)
+            })
     }
 
-    fn check_batched<K>(&self, ids: &mut [K], select: Select, rest: Rest) -> OperationResult<usize>
+    /// Reads the payloads of the whole batch in one pipelined read: on cold storage
+    /// (e.g. object storage) checking each point on its own waits for one round trip
+    /// per point.
+    fn check_batched<K>(&self, ids: &mut [K], select: Select, _rest: Rest) -> OperationResult<usize>
     where
         K: CheckItem,
     {
-        default_check_batched(ids, select, rest, |id| self.check(id))
+        let p = Partitioner::new(ids);
+        let points = p.iter().map(|item| (item, item.point_id()));
+        let on_payload = |item: K, payload: OwnedPayloadRef| {
+            let matched = (self.check)(payload, item.point_id())?;
+            p.write(item, matched == select.is_match());
+            Ok(())
+        };
+        self.payload_provider
+            .read_payload_fields(points, &self.field, on_payload)?;
+        Ok(p.finish())
+    }
+}
+
+impl<'a, S, F> PayloadConditionChecker<S, F>
+where
+    S: PayloadStorageRead + 'a,
+    F: Fn(OwnedPayloadRef, PointOffsetType) -> OperationResult<bool> + 'a,
+{
+    /// Batches reach [`Self::check_batched`] only through
+    /// [`ConditionCheckerEnum::DynCold`]; [`ConditionCheckerEnum::Dyn`] checks point by
+    /// point. Batch when the payload is cold, like the field indexes do (see
+    /// `index::universal_io`): a warm payload is read from memory either way.
+    fn into_enum(self) -> ConditionCheckerEnum<'a> {
+        if self.payload_provider.is_cold() {
+            ConditionCheckerEnum::DynCold(ConditionCheckerDynCold::new(self))
+        } else {
+            ConditionCheckerEnum::Dyn(Box::new(self))
+        }
     }
 }
 
 /// For [`Condition::HasId`] and [`Condition::CustomIdChecker`].
-pub struct IdsConditionChecker(AHashSet<PointOffsetType>);
+/// Also holds the matches of a condition checked up front.
+pub struct IdsConditionChecker(pub(crate) AHashSet<PointOffsetType>);
 
 impl ConditionChecker for IdsConditionChecker {
     type Error = OperationError;

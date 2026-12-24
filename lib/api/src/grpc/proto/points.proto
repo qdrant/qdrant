@@ -57,6 +57,9 @@ message SparseIndices {
   repeated uint32 data = 1;
 }
 
+// Text document to be embedded into a vector by the specified model.
+// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
+// Other models require Qdrant Cloud Inference.
 message Document {
   // Text of the document
   string text = 1;
@@ -66,6 +69,8 @@ message Document {
   map<string, Value> options = 4;
 }
 
+// Image to be embedded into a vector by the specified model.
+// Requires Qdrant Cloud Inference.
 message Image {
   // Image data, either base64 encoded or URL
   Value image = 1;
@@ -75,6 +80,8 @@ message Image {
   map<string, Value> options = 3;
 }
 
+// Custom object to be embedded into a vector by the specified model.
+// Requires Qdrant Cloud Inference.
 message InferenceObject {
   // Object to infer
   Value object = 1;
@@ -362,7 +369,7 @@ message DenseVectorCreationConfig {
   Distance distance = 2;
   // Configuration for multi-vector search (e.g., ColBERT)
   optional MultiVectorConfig multivector_config = 3;
-  // Data type of the vectors (Float32, Float16, Uint8, Turbo4, Turbo8, Turbo16)
+  // Data type of the vectors (Float32, Float16, Uint8, Turbo1, Turbo2, Turbo4, Turbo8, Turbo16)
   optional Datatype datatype = 4;
 }
 
@@ -460,6 +467,13 @@ message WithVectorsSelector {
     bool enable = 1;
     // List of vectors to include into result
     VectorsSelector include = 2;
+  }
+}
+
+message WithPrefetchScoresSelector {
+  oneof selector_options {
+    // If `true` - return the score of each point in every prefetch, if `false` - none
+    bool enable = 1;
   }
 }
 
@@ -1201,6 +1215,8 @@ message QueryPoints {
   optional LookupLocation lookup_from = 14;
   // If set, overrides global timeout setting for this request. Unit is seconds.
   optional uint64 timeout = 15;
+  // Options for returning the score of each point in every prefetch of the request. Default is false.
+  optional WithPrefetchScoresSelector with_prefetch_scores = 16;
 }
 
 // Defines how an error in one of the queries of a batch affects the whole batch
@@ -1495,7 +1511,26 @@ message ScoredPoint {
   optional ShardKey shard_key = 7;
   // Order by value
   optional OrderValue order_value = 8;
+  // Results of the point in each prefetch of the request, set if `with_prefetch_scores` is enabled.
+  // Element `i` belongs to the prefetch `i` of the request.
+  repeated PrefetchResult prefetch = 9;
 }
+
+// Result of a point in a single prefetch of a query.
+// If `kind` is unset, the point did not come out of this prefetch.
+message PrefetchResult {
+  oneof kind {
+    // The point came out of this prefetch with this score, before it was rescored by the parent query.
+    float score = 1;
+    // The point came out of this prefetch, which does not produce a score (order by, sample, no query).
+    PrefetchResultUnscored unscored = 3;
+  }
+  // Results of the inner prefetches of this prefetch, in the same order as `PrefetchQuery.prefetch`.
+  repeated PrefetchResult prefetch = 2;
+}
+
+// Marks a point that came out of a prefetch without a score.
+message PrefetchResultUnscored {}
 
 message GroupId {
   oneof kind {

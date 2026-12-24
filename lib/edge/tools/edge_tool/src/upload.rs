@@ -17,14 +17,17 @@ use walkdir::WalkDir;
 
 use crate::args::UploadArgs;
 
-/// Chunk size for `WriteMultipart`: every non-final part must be at least
-/// 5 MiB on S3/GCS, so this stays comfortably above that.
-const MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+/// Smallest chunk size for `WriteMultipart`: every non-final part must be at
+/// least 5 MiB on S3/GCS, so this stays comfortably above that.
+const MIN_MULTIPART_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
+/// S3 and GCS accept at most this many parts in one multipart upload.
+const MAX_MULTIPART_PARTS: u64 = 10_000;
 
 /// Parts of one file in flight at once. `WriteMultipart::write` starts an
 /// upload the moment a chunk fills, however many are already running, so
 /// without this a whole file is resident as spawned parts.
-const MAX_PARTS_IN_FLIGHT: usize = 4;
+const MAX_PARTS_IN_FLIGHT: usize = 32;
 
 pub fn run(args: UploadArgs) -> Result<()> {
     if !args.source.is_dir() {
@@ -164,15 +167,21 @@ async fn upload_file<O: ObjectStore>(
         .with_context(|| format!("{} is not under {}", file.display(), source.display()))?;
     let key = object_key(destination, relative)?;
 
+    let mut reader =
+        fs_err::File::open(file).with_context(|| format!("failed to open {}", file.display()))?;
+    let len = reader
+        .metadata()
+        .with_context(|| format!("failed to read metadata of {}", file.display()))?
+        .len();
+    let chunk_size = multipart_chunk_size(len)?;
+
     let upload = store
         .put_multipart(&key)
         .await
         .with_context(|| format!("failed to start upload of {}", file.display()))?;
-    let mut write = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK_SIZE);
+    let mut write = WriteMultipart::new_with_chunk_size(upload, chunk_size);
 
-    let mut reader =
-        fs_err::File::open(file).with_context(|| format!("failed to open {}", file.display()))?;
-    let mut buffer = vec![0u8; MULTIPART_CHUNK_SIZE];
+    let mut buffer = vec![0u8; chunk_size];
     loop {
         let bytes_read = reader
             .read(&mut buffer)
@@ -193,6 +202,15 @@ async fn upload_file<O: ObjectStore>(
 
     log::debug!("uploaded {} -> {key}", file.display());
     Ok(())
+}
+
+/// Chunk size for a file of `len` bytes: the minimum, or larger when the file
+/// would need more than `MAX_MULTIPART_PARTS` parts.
+fn multipart_chunk_size(len: u64) -> Result<usize> {
+    let size = len
+        .div_ceil(MAX_MULTIPART_PARTS)
+        .max(MIN_MULTIPART_CHUNK_SIZE);
+    usize::try_from(size).with_context(|| format!("chunk size {size} does not fit in usize"))
 }
 
 fn destination_prefix(destination: &str) -> object_store::path::Path {

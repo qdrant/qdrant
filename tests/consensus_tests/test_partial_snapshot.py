@@ -111,8 +111,19 @@ def test_partial_snapshot(
         # another optimization; wait so the partial snapshot is not mid-opt.
         wait_collection_green(write_peer, COLLECTION)
 
-    recover_partial_snapshot_from(read_peer, write_peer)
+    before = partial_snapshot_telemetry(read_peer)
+    recovered = recover_partial_snapshot_from(read_peer, write_peer)
     assert_consistency(read_peer, write_peer)
+
+    # Every applied partial snapshot is counted, with the bytes downloaded from the write peer.
+    # An empty one (nothing changed on the write peer) is not.
+    after = partial_snapshot_telemetry(read_peer)
+    if recovered:
+        assert after['recoveries_count'] == before['recoveries_count'] + 1
+        assert after['recoveries_received_bytes'] > before['recoveries_received_bytes']
+    else:
+        assert after['recoveries_count'] == before['recoveries_count']
+        assert after['recoveries_received_bytes'] == before['recoveries_received_bytes']
 
 @pytest.mark.parametrize("wait", [True, False])
 def test_partial_snapshot_recovery_lock(tmp_path: pathlib.Path, wait: bool):
@@ -168,9 +179,20 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
     assert recovery_ts == 0
 
+    # The read peer was recovered from a collection snapshot of the write peer, and applied no
+    # updates of its own since: it shares the write peer's visible generations
+    read_manifest = get_snapshot_manifest(read_peer)
+    write_manifest = get_snapshot_manifest(write_peer)
+    assert len(read_manifest["generations"]) == 1
+    assert read_manifest["generations"] == write_manifest["generations"]
+
     # Ensure that both replicas are in sync (because of collection snapshot) and new partial snapshots are empty
-    resp = create_partial_snapshot(write_peer, shard = 0, manifest = get_snapshot_manifest(read_peer))
-    assert resp.status_code == 304
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest)
+    assert_http_not_modified(resp)
+
+    # The manifest format before generations, a bare map of segments, isn't accepted
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = read_manifest["segments"])
+    assert resp.status_code == 400
 
     recovered = recover_partial_snapshot_from(read_peer, write_peer, shard = 0)
     assert not recovered
@@ -178,6 +200,38 @@ def test_partial_snapshot_empty(tmp_path: pathlib.Path):
     # recovery ts should be updated despite empty partial snapshot
     recovery_ts = get_telemetry_collections(read_peer)[0]['shards'][0]['partial_snapshot']['recovery_timestamp']
     assert recovery_ts > 0
+
+    # but nothing was received and applied, so it isn't counted
+    telemetry = partial_snapshot_telemetry(read_peer)
+    assert telemetry['recoveries_count'] == 0
+    assert telemetry['recoveries_received_bytes'] == 0
+
+def test_partial_snapshot_upload_counted(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    write_peer, read_peer = bootstrap_peers(tmp_path, bootstrap_points = 100, recover_read = True, wait_for_green = True)
+    wait_collection_green(read_peer, COLLECTION)
+
+    upsert(write_peer, 100, offset = 100)
+    wait_collection_green(write_peer, COLLECTION)
+
+    resp = create_partial_snapshot(write_peer, shard = 0, manifest = get_snapshot_manifest(read_peer))
+    assert_http_ok(resp)
+    snapshot = resp.content
+    assert len(snapshot) > 0
+
+    resp = requests.post(
+        f"{read_peer}/collections/{COLLECTION}/shards/0/snapshot/partial/recover",
+        params = { "wait": "true" },
+        files = { "snapshot": ("partial.snapshot", snapshot, "application/octet-stream") },
+    )
+    assert_http_ok(resp)
+    assert_consistency(read_peer, write_peer)
+
+    # An uploaded partial snapshot counts with its size as received
+    telemetry = partial_snapshot_telemetry(read_peer)
+    assert telemetry['recoveries_count'] == 1
+    assert telemetry['recoveries_received_bytes'] == len(snapshot)
 
 def test_partial_snapshot_update_payload_index_schema(tmp_path: pathlib.Path):
     assert_project_root()
@@ -240,6 +294,75 @@ def test_partial_snapshot_recreate_payload_field_index(tmp_path: pathlib.Path):
     recover_partial_snapshot_from(read_peer, write_peer)
     resp = try_query_by_range(read_peer, "magic", 42, 69)
     assert_http_ok(resp)
+
+
+def test_partial_snapshot_from_diverged_writer(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    # W1 and W2 are separate write clusters. W2 is created from a shard snapshot of W1, and the
+    # reader starts from a collection snapshot of W1.
+    w1 = bootstrap_write_peer(tmp_path, bootstrap_points = 100, wait_for_green = True)
+
+    w2 = bootstrap_peer(tmp_path / "write2", 36331, "write2_")
+    bootstrap_collection(w2)
+    recover_shard_snapshot(w2, create_shard_snapshot(w1))
+    wait_collection_green(w2, COLLECTION)
+    assert_point_consistency(w1, w2)
+
+    read_peer = bootstrap_read_peer(tmp_path, recover_from_url = w1)
+    wait_collection_green(read_peer, COLLECTION)
+
+    # Keep the indexed segment from before the fork on every peer, so that a rewind has files to
+    # keep: optimizations would rewrite all segments after the fork
+    for peer in [w1, w2, read_peer]:
+        update_collection_parameters(peer, { "optimizers_config": { "max_optimization_threads": 0 } })
+
+    # The writers diverge: both add different points to the appendable segment they share. W1
+    # applies more updates, so a plain version comparison would treat the reader's files from W1
+    # as newer than W2's.
+    upsert(w2, 10, offset = 1000)
+    upsert(w1, 30, offset = 2000)
+    assert scroll_points(w1) != scroll_points(w2)
+
+    # The reader follows W1, past the point where W2 was created
+    recover_partial_snapshot_from(read_peer, w1)
+    assert_consistency(w1, read_peer)
+
+    # Then it switches to W2. It rewinds to where W2 was created, which is still less than a full
+    # copy.
+    manifest = get_snapshot_manifest(read_peer)
+    partial_size = partial_snapshot_size(w2, manifest)
+    full_size = partial_snapshot_size(w2, EMPTY_MANIFEST)
+    assert 0 < partial_size < full_size
+
+    recover_partial_snapshot_from(read_peer, w2)
+    assert_consistency(w2, read_peer)
+
+    # The reader now shares W2's history
+    assert get_snapshot_manifest(read_peer)["generations"] == get_snapshot_manifest(w2)["generations"]
+
+def test_partial_snapshot_after_full_snapshot(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    write_peer = bootstrap_write_peer(tmp_path, bootstrap_points = 100, wait_for_green = True)
+
+    # The reader is restored from a full shard snapshot of the writer, so it shares the writer's
+    # history up to the snapshot
+    read_peer = bootstrap_peer(tmp_path / "read", 63331, "read_")
+    bootstrap_collection(read_peer)
+    recover_shard_snapshot(read_peer, create_shard_snapshot(write_peer))
+    wait_collection_green(read_peer, COLLECTION)
+    assert get_snapshot_manifest(read_peer)["generations"] == get_snapshot_manifest(write_peer)["generations"]
+
+    # Its next sync is forward: only the changes since the snapshot are sent
+    upsert(write_peer, 5, offset = 100)
+    wait_collection_green(write_peer, COLLECTION)
+
+    manifest = get_snapshot_manifest(read_peer)
+    assert 0 < partial_snapshot_size(write_peer, manifest) < partial_snapshot_size(write_peer, EMPTY_MANIFEST)
+
+    recover_partial_snapshot_from(read_peer, write_peer)
+    assert_consistency(write_peer, read_peer)
 
 
 def bootstrap_peers(tmp: pathlib.Path, shards = 1, bootstrap_points = 0, recover_read = False, wait_for_green = False, write_env = None, read_env = None):
@@ -328,6 +451,38 @@ def try_recover_partial_snapshot_from(peer_url: str, recover_peer_url: str, shar
 
     return resp
 
+def test_partial_snapshot_metrics(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    flag = { "QDRANT__FEATURE_FLAGS__CROSS_REGION_READ_WRITE_SEGREGATION": "true" }
+    # The development config enables all feature flags, this one included
+    no_flags = { "QDRANT__FEATURE_FLAGS__ALL": "false" }
+    write_peer, read_peer = bootstrap_peers(tmp_path, bootstrap_points = 100, recover_read = True, wait_for_green = True, write_env = no_flags, read_env = flag)
+    wait_collection_green(read_peer, COLLECTION)
+
+    upsert(write_peer, 100, offset = 100)
+    wait_collection_green(write_peer, COLLECTION)
+    assert recover_partial_snapshot_from(read_peer, write_peer)
+
+    telemetry = partial_snapshot_telemetry(read_peer)
+    labels = f'{{id="{COLLECTION}",shard="0"}}'
+    metrics = get_metrics_lines(read_peer)
+    assert f"collection_partial_snapshot_recoveries_total{labels} 1" in metrics
+    assert f"collection_partial_snapshot_recovered_bytes_total{labels} {telemetry['recoveries_received_bytes']}" in metrics
+    assert f"collection_partial_snapshot_last_recovery_timestamp_seconds{labels} {telemetry['recovery_timestamp']}" in metrics
+
+    # Without the flag, the write peer reports none of them
+    assert not any("collection_partial_snapshot_" in line for line in get_metrics_lines(write_peer))
+
+def get_metrics_lines(peer_url: str) -> list[str]:
+    resp = requests.get(f"{peer_url}/metrics")
+    assert_http_ok(resp)
+    return resp.text.splitlines()
+
+def partial_snapshot_telemetry(peer_url: str, shard = 0) -> dict:
+    shards = get_telemetry_collections(peer_url)[0]['shards']
+    return next(s for s in shards if s['id'] == shard)['partial_snapshot']
+
 def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any):
     resp = requests.post(
         f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/create",
@@ -335,6 +490,30 @@ def create_partial_snapshot(peer_url: str, shard = 0, manifest = Any):
     )
 
     return resp
+
+# Manifest of a reader without segments: the writer sends everything
+EMPTY_MANIFEST = { "segments": {} }
+
+def partial_snapshot_size(peer_url: str, manifest: Any, shard = 0) -> int:
+    """Size of the partial snapshot `peer_url` creates for `manifest`. An empty manifest gets everything."""
+    resp = create_partial_snapshot(peer_url, shard = shard, manifest = manifest)
+    assert_http_ok(resp)
+
+    return len(resp.content)
+
+def create_shard_snapshot(peer_url: str, shard = 0):
+    resp = requests.post(f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshots")
+    assert_http_ok(resp)
+
+    snapshot_name = resp.json()["result"]["name"]
+    return f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshots/{snapshot_name}"
+
+def recover_shard_snapshot(peer_url: str, snapshot_url: str, shard = 0):
+    resp = requests.put(
+        f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshots/recover",
+        json = { "location": snapshot_url },
+    )
+    assert_http_ok(resp)
 
 def get_snapshot_manifest(peer_url: str, shard = 0):
     resp = requests.get(f"{peer_url}/collections/{COLLECTION}/shards/{shard}/snapshot/partial/manifest")
@@ -362,10 +541,13 @@ def assert_files_consistency(write_peer: str, read_peer: str):
     assert discard_file_versions(get_snapshot_manifest(write_peer)) == discard_file_versions(get_snapshot_manifest(read_peer))
 
 def discard_file_versions(snapshot_manifest: Any):
-    for _, segment_manifest in snapshot_manifest.items():
+    # Generations may differ between the replicas: compare segments only
+    segments = snapshot_manifest['segments']
+
+    for _, segment_manifest in segments.items():
         segment_manifest['files'] = set(segment_manifest.pop('file_versions').keys())
 
-    return snapshot_manifest
+    return segments
 
 def assert_point_consistency(write_peer: str, read_peer: str):
     assert scroll_points(write_peer) == scroll_points(read_peer)

@@ -9,7 +9,7 @@ use common::types::TelemetryDetail;
 use futures::future::Either;
 use parking_lot::Mutex as ParkingMutex;
 use segment::index::field_index::CardinalityEstimation;
-use segment::types::{Filter, SeqNumberType, SizeStats, SnapshotFormat, StrictModeConfig};
+use segment::types::{Filter, SeqNumberType, SizeStats, SnapshotFormat};
 use shard::snapshots::snapshot_manifest::SnapshotManifest;
 use tokio::sync::oneshot;
 
@@ -190,19 +190,6 @@ impl Shard {
         }
     }
 
-    pub fn on_strict_mode_config_update(&mut self, new_strict_mode: &StrictModeConfig) {
-        match self {
-            Shard::Local(local_shard) => local_shard.on_strict_mode_config_update(new_strict_mode),
-            Shard::ForwardProxy(proxy_shard) => {
-                proxy_shard.on_strict_mode_config_update(new_strict_mode)
-            }
-            Shard::QueueProxy(proxy_shard) => {
-                proxy_shard.on_strict_mode_config_update(new_strict_mode)
-            }
-            Shard::Dummy(dummy_shard) => dummy_shard.on_strict_mode_config_update(new_strict_mode),
-        }
-    }
-
     pub fn trigger_optimizers(&self) {
         match self {
             Shard::Local(local_shard) => local_shard.trigger_optimizers(),
@@ -285,6 +272,18 @@ impl Shard {
 
             Self::QueueProxy(_) | Self::Dummy(_) => Err(CollectionError::service_error(format!(
                 "Recovery point not supported on {}",
+                self.variant_name(),
+            ))),
+        }
+    }
+
+    pub async fn tagged_records(&self) -> CollectionResult<u64> {
+        match self {
+            Self::Local(local_shard) => Ok(local_shard.tagged_records().await),
+            Self::ForwardProxy(proxy_shard) => Ok(proxy_shard.wrapped_shard.tagged_records().await),
+
+            Self::QueueProxy(_) | Self::Dummy(_) => Err(CollectionError::service_error(format!(
+                "Tagged records not supported on {}",
                 self.variant_name(),
             ))),
         }

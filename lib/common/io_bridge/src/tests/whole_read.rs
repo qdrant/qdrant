@@ -10,9 +10,10 @@ use bytes::Bytes;
 use common::ambient;
 use common::generic_consts::Sequential;
 use common::universal_io::{
-    ChunkSink, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, ListedFile, MmapFs,
-    OpenExtra as _, OpenOptions, OwnedPipeline, Populate, ReadRange, UioResult, UniversalIoError,
-    UniversalKind, UniversalRead, UniversalReadFs, UniversalReadFsAsync,
+    CachedFs, CachedReadFs as _, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, ListedFile,
+    MirrorMode, MmapFs, OpenExtra as _, OpenOptions, OwnedPipeline, Populate, ReadRange, UioResult,
+    UniversalIoError, UniversalKind, UniversalRead, UniversalReadAsync, UniversalReadFs,
+    UniversalReadFsAsync,
 };
 use futures::stream::{BoxStream, StreamExt};
 
@@ -81,7 +82,12 @@ impl AsyncRead for CountingSource {
         &self,
         _dir: &Path,
     ) -> impl Future<Output = UioResult<Vec<ListedFile>>> + Send + 'static {
-        std::future::ready(Ok(vec![]))
+        std::future::ready(Ok(vec![ListedFile {
+            path: PathBuf::from("bucket/data.bin"),
+            size: self.data.len() as u64,
+            last_modified: None,
+            etag: Some("v1".to_string()),
+        }]))
     }
 
     fn prefix_list_files(
@@ -172,6 +178,29 @@ fn blob_file_read_whole_uses_single_get_without_head() {
 }
 
 #[test]
+fn blob_file_read_whole_into_uses_single_get_without_head() {
+    let _scope = ambient::test_guard();
+    let source = CountingSource::new(DATA);
+    let counters = source.counters.clone();
+    let file = BlobFile::new(source, BridgeRuntime::global(), "obj");
+
+    let bytes = file
+        .read_whole_into(
+            |len| Ok(vec![0u8; len as usize]),
+            |bytes, offset, chunk| {
+                bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert_eq!(bytes, DATA);
+    assert_eq!(counters.whole.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.len.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.range.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn owned_pipeline_tail_read_uses_single_get_without_head() {
     let _scope = ambient::test_guard();
     let source = CountingSource::new(DATA);
@@ -241,17 +270,16 @@ fn disk_cache_read_whole_skips_remote_len() {
     })
     .unwrap();
 
-    let file = fs
-        .open(
-            Path::new("bucket/data.bin"),
-            OpenOptions {
-                writeable: false,
-                populate: Populate::No,
-                ..OpenOptions::new_for_test()
-            },
-            Default::default(),
-        )
-        .unwrap();
+    let open = || {
+        let options = OpenOptions {
+            writeable: false,
+            populate: Populate::No,
+            ..OpenOptions::new_for_test()
+        };
+        fs.open(Path::new("bucket/data.bin"), options, Default::default())
+            .unwrap()
+    };
+    let file = open();
 
     let bytes = file.read_whole::<u8>().expect("read_whole");
     assert_eq!(&bytes[..], DATA);
@@ -271,6 +299,22 @@ fn disk_cache_read_whole_skips_remote_len() {
         .expect("local read");
     assert_eq!(&again[..], DATA);
     assert_eq!(counters.whole.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.range.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.len.load(Ordering::Relaxed), 0);
+
+    // `read_whole_into` on another cold mirror: likewise a single GET, no HEAD.
+    let file = open();
+    let bytes = file
+        .read_whole_into(
+            |len| Ok(vec![0u8; len as usize]),
+            |bytes, offset, chunk| {
+                bytes[offset as usize..][..chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes, DATA);
+    assert_eq!(counters.whole.load(Ordering::Relaxed), 2);
     assert_eq!(counters.range.load(Ordering::Relaxed), 0);
     assert_eq!(counters.len.load(Ordering::Relaxed), 0);
 }
@@ -412,29 +456,66 @@ fn disk_cache_failed_async_prefill_removes_the_mirror() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+#[test]
+fn cached_fs_reopen_reads_a_persistent_mirror() {
+    let _scope = ambient::test_guard();
+    let tmp = tempfile::Builder::new()
+        .prefix("uio_whole_read")
+        .tempdir()
+        .unwrap();
+    let source = CountingSource::new(DATA);
+    let counters = source.counters.clone();
+    let config = DiskCacheConfig::new(PathBuf::from("bucket"), tmp.path().to_path_buf())
+        .unwrap()
+        .with_mirror_mode(MirrorMode::Persistent);
+    let fs = DiskCacheFs::<BlobFile<CountingSource>>::from_context(DiskCacheFsContext {
+        config: Arc::new(config),
+        remote: source.config(),
+    })
+    .unwrap();
+
+    let open_and_read = || {
+        let mut cached = CachedFs::new(fs.clone(), Path::new("bucket")).unwrap();
+        cached.cache_file_info().unwrap();
+        let options = OpenOptions {
+            writeable: false,
+            populate: Populate::No,
+            ..OpenOptions::new_for_test()
+        };
+        let file = cached
+            .open(Path::new("bucket/data.bin"), options, Default::default())
+            .unwrap();
+        file.read::<_, u8>(ReadRange::new(0, DATA.len() as u64), Sequential)
+            .unwrap()
+            .to_vec()
+    };
+    let remote_reads =
+        || counters.range.load(Ordering::Relaxed) + counters.whole.load(Ordering::Relaxed);
+
+    assert_eq!(open_and_read(), DATA);
+    let first = remote_reads();
+    assert_eq!(open_and_read(), DATA);
+    assert_eq!(remote_reads(), first);
+}
+
 #[derive(Default)]
 struct TestSink(Vec<(u64, Vec<u8>)>);
-
-impl ChunkSink for TestSink {
-    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
-        self.0.push((offset, bytes.to_vec()));
-        Ok(())
-    }
-}
 
 #[tokio::test]
 async fn blob_file_read_from_into_async_tail_and_empty() {
     let _scope = ambient::async_test_guard();
-    use common::universal_io::UniversalReadAsync;
-
     let source = CountingSource::new(DATA);
     let counters = source.counters.clone();
     let file = BlobFile::new(source, BridgeRuntime::global(), "obj");
+    let write = |sink: &mut TestSink, offset: u64, bytes: &[u8]| {
+        sink.0.push((offset, bytes.to_vec()));
+        UioResult::Ok(())
+    };
 
     // Tail read from a positive offset
     let from = 10u64;
     let sink = file
-        .read_from_into_async(from, |_| Ok(TestSink::default()))
+        .read_from_into_async(from, |_| Ok(TestSink::default()), write)
         .await
         .unwrap();
 
@@ -445,7 +526,7 @@ async fn blob_file_read_from_into_async_tail_and_empty() {
 
     // Empty tail at EOF
     let sink = file
-        .read_from_into_async(DATA.len() as u64, |_| Ok(TestSink::default()))
+        .read_from_into_async(DATA.len() as u64, |_| Ok(TestSink::default()), write)
         .await
         .unwrap();
 

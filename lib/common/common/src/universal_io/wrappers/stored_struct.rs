@@ -5,7 +5,8 @@ use parking_lot::Mutex;
 
 use crate::is_alive_lock::IsAliveLock;
 use crate::universal_io::{
-    Flusher, OpenOptions, TypedStorage, UioResult, UniversalReadFs, UniversalWrite,
+    Flusher, OpenOptions, TypedStorage, UioResult, UniversalIoError, UniversalReadFs,
+    UniversalWrite,
 };
 
 /// A generic-storage wrapper for a type that should be possible to `read_whole` fairly cheaply.
@@ -31,7 +32,14 @@ where
         extra: Fs::OpenExtra,
     ) -> UioResult<Self> {
         let storage = TypedStorage::<S, T>::open(fs, path, options, extra)?;
-        let inner = storage.read_whole()?[0];
+        let Some(&inner) = storage.read_whole()?.first() else {
+            // A file shorter than the struct, for example a truncated one, has no element
+            return Err(UniversalIoError::OutOfBounds {
+                start: 0,
+                end: 1,
+                elements: 0,
+            });
+        };
         Ok(Self {
             inner,
             storage: Arc::new(Mutex::new(storage)),

@@ -8,7 +8,7 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 use itertools::Itertools;
 
-use super::super::read_ops::GeoIndexRead;
+use super::super::read_ops::{GeoIndexRead, default_counts_of_hashes_batch};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::geo_hash::{GeoHash, encode_max_precision};
 use crate::index::field_index::utils::check_each_sequential;
@@ -248,6 +248,14 @@ impl GeoIndexRead for InMemoryGeoIndex {
         Ok(self.values_per_hash.get(&hash).copied().unwrap_or(0))
     }
 
+    fn counts_of_hashes_batch<U: UserData>(
+        &self,
+        hashes: impl Iterator<Item = (U, GeoHash)>,
+        f: impl FnMut(U, usize, usize),
+    ) -> OperationResult<()> {
+        default_counts_of_hashes_batch(self, hashes, f)
+    }
+
     fn check_values_any(
         &self,
         idx: PointOffsetType,
@@ -269,17 +277,22 @@ impl GeoIndexRead for InMemoryGeoIndex {
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> usize {
-        self.point_to_values
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<usize> {
+        Ok(self
+            .point_to_values
             .get(idx as usize)
             .map(Vec::len)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = GeoPoint> + '_>> {
-        self.point_to_values
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = GeoPoint> + '_>>> {
+        Ok(self
+            .point_to_values
             .get(idx as usize)
-            .map(|v| Box::new(v.iter().copied()) as Box<dyn Iterator<Item = GeoPoint> + '_>)
+            .map(|v| Box::new(v.iter().copied()) as Box<dyn Iterator<Item = GeoPoint> + '_>))
     }
 
     fn iterator(
@@ -290,7 +303,7 @@ impl GeoIndexRead for InMemoryGeoIndex {
             values
                 .into_iter()
                 .flat_map(|top_geo_hash| self.stored_sub_regions(top_geo_hash))
-                .unique(),
+                .unique_with_hasher(ahash::RandomState::new()),
         ))
     }
 

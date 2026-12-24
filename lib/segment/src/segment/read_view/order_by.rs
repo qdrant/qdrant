@@ -1,12 +1,11 @@
-use std::cmp::Reverse;
 use std::sync::atomic::AtomicBool;
 
 use common::condition_checker::ConditionChecker;
-use common::iterator_ext::IteratorExt;
+use common::iterator_ext::{FallibleIteratorExt, IteratorExt};
 use common::types::{DeferredBehavior, PointOffsetType};
 use itertools::{Either, Itertools};
 
-use crate::common::operation_error::{OperationError, OperationResult};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::order_by::{Direction, OrderBy, OrderValue};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -15,7 +14,6 @@ use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
-use crate::spaces::tools::{peek_top_largest_iterable, peek_top_smallest_iterable};
 use crate::types::{Filter, PointIdType};
 
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
@@ -43,49 +41,48 @@ where
 
         let start_from = order_by.start_from();
 
-        let values_ids_iterator = self
-            .payload_index
-            .iter_filtered_points(
-                condition,
-                cardinality_estimation,
-                is_stopped,
-                deferred_behavior,
-            )?
-            .flat_map(|internal_id| {
-                // Repeat a point for as many values as it has.
-                numeric_index
-                    .get_ordering_values(internal_id)
-                    // But only those which start from `start_from`.
-                    .filter(|value| match order_by.direction() {
-                        Direction::Asc => value >= &start_from,
-                        Direction::Desc => value <= &start_from,
-                    })
-                    .map(move |ordering_value| (ordering_value, internal_id))
-            })
-            .filter_map(|(value, internal_id)| {
-                self.id_tracker
-                    .external_id(internal_id)
-                    .map(|external_id| (value, external_id))
-            });
+        let internal_ids = self.payload_index.iter_filtered_points(
+            condition,
+            cardinality_estimation,
+            is_stopped,
+            deferred_behavior,
+        )?;
 
-        Ok(match order_by.direction() {
-            Direction::Asc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| *value);
-                page
+        let mut points = Vec::new();
+        self.id_tracker
+            .external_ids_batch(internal_ids, |internal_id, external_id| {
+                points.push((external_id, internal_id));
+            })?;
+        check_process_stopped(is_stopped)?;
+
+        let page_order = |a: &(OrderValue, PointIdType), b: &_| match order_by.direction() {
+            Direction::Asc => a.cmp(b),
+            Direction::Desc => b.cmp(a),
+        };
+        // Repeat a point for as many distinct values as it has.
+        let list_page = |values_ids: &mut Vec<_>| {
+            values_ids.sort_unstable_by(page_order);
+            values_ids.dedup();
+            values_ids.truncate(limit.unwrap_or(usize::MAX));
+        };
+        let mut values_ids = Vec::new();
+        let on_value = |external_id, value| {
+            let starts_from = match order_by.direction() {
+                Direction::Asc => value >= start_from,
+                Direction::Desc => value <= start_from,
+            };
+            if starts_from {
+                values_ids.push((value, external_id));
+                if let Some(limit) = limit
+                    && values_ids.len() >= limit.max(1).saturating_mul(2)
+                {
+                    list_page(&mut values_ids);
+                }
             }
-            Direction::Desc => {
-                let mut page = match limit {
-                    Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
-                    None => values_ids_iterator.collect(),
-                };
-                page.sort_unstable_by_key(|(value, _)| Reverse(*value));
-                page
-            }
-        })
+        };
+        numeric_index.for_each_ordering_value(points.into_iter(), is_stopped, on_value)?;
+        list_page(&mut values_ids);
+        Ok(values_ids)
     }
 
     pub fn filtered_read_by_value_stream(
@@ -107,7 +104,7 @@ where
             .stream_range(&order_by.as_range())?
             // We can't early-stop the iterator for deferred points because the items are sorted
             // lexicographically by type `(T, internalID)`.
-            .filter(|&(_, internal_id)| {
+            .filter_ok(|&(_, internal_id)| {
                 deferred_behavior.with_deferred_points()
                     || internal_id < self.deferred_internal_id().unwrap_or(PointOffsetType::MAX)
             });
@@ -118,13 +115,13 @@ where
         };
 
         let filtered_iter = match filter {
-            None => Either::Left(directed_range_iter.map(Ok)),
+            None => Either::Left(directed_range_iter),
             Some(filter) => {
                 let filter_context = self.payload_index.filter_context(filter)?;
 
                 Either::Right(
                     directed_range_iter
-                        .try_filter(move |(_, internal_id)| filter_context.check(*internal_id)),
+                        .try_filter_ok(move |(_, internal_id)| filter_context.check(*internal_id)),
                 )
             }
         };
@@ -158,7 +155,7 @@ where
             ),
             Some(filter) => {
                 let cardinality_estimation = self.payload_index.estimate_cardinality(filter)?;
-                if self.should_pre_filter(&cardinality_estimation, limit) {
+                if self.should_pre_filter(filter, &cardinality_estimation, limit) {
                     self.filtered_read_by_index_ordered(
                         order_by,
                         limit,

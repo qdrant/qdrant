@@ -50,6 +50,8 @@ pub(in crate::index::hnsw_index) struct OldIndex<'a> {
     pub new_to_old: Vec<Option<PointOffsetType>>,
     /// Count of points of the new index found in the old graph.
     reused_points: usize,
+    /// Count of points of the old graph missing in the new index: deleted, or updated since.
+    missing_points: usize,
 }
 
 impl<'a> OldIndexCandidate<'a> {
@@ -236,6 +238,7 @@ impl<'a> OldIndexCandidate<'a> {
             old_to_new: self.old_to_new,
             new_to_old,
             reused_points: self.valid_points,
+            missing_points: self.missing_points,
         }
     }
 }
@@ -248,6 +251,16 @@ impl OldIndex<'_> {
             return 0.0;
         }
         self.reused_points as f64 / point_count as f64
+    }
+
+    /// Count of points of the new index found in the old graph.
+    pub fn reused_points(&self) -> usize {
+        self.reused_points
+    }
+
+    /// Count of points of the old graph missing in the new index: deleted, or updated since.
+    pub fn missing_points(&self) -> usize {
+        self.missing_points
     }
 
     /// Read the links of the old graph into the page cache, the first time it is called. Call it

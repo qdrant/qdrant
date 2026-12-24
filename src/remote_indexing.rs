@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn https_entry_point_is_called_over_tls() {
         // As `main` does; another test may have installed it already
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_tests/test_data/cert");
         let read = |name: &str| fs_err::read_to_string(cert_dir.join(name)).unwrap();
         let identity = Identity::from_pem(read("cert.pem"), read("key.pem"));

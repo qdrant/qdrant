@@ -11,6 +11,7 @@ use segment::common::score_fusion::{ScoreFusion, score_fusion};
 use segment::data_types::vectors::VectorStructInternal;
 use segment::types::{Order, ScoredPoint, WithPayloadInterface, WithVector};
 use segment::utils::scored_point_ties::ScoredPointTies;
+use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use tokio::time::Instant;
 
 use super::Collection;
@@ -352,7 +353,7 @@ impl Collection {
         timeout: Option<Duration>,
     ) -> CollectionResult<Vec<ScoredPoint>> {
         let ShardQueryRequest {
-            prefetches: _,
+            prefetches,
             query,
             filter: _,
             score_threshold,
@@ -361,11 +362,22 @@ impl Collection {
             params: _,
             with_vector,
             with_payload: _,
+            with_prefetch_scores,
         } = request;
 
         let result = match query.as_ref() {
             Some(ScoringQuery::Fusion(fusion)) => {
                 // If the root query is a Fusion, the returned results correspond to each the prefetches.
+
+                // Record the results of the points in each prefetch before fusing them
+                let prefetch_results = with_prefetch_scores.is_enabled().then(|| {
+                    let sources_score: Vec<_> = prefetches
+                        .iter()
+                        .map(|prefetch| SourceScore::from_scoring_query(prefetch.query.as_ref()))
+                        .collect();
+                    PrefetchResultsCollector::collect(&mut intermediates, &sources_score)
+                });
+
                 let mut fused = match fusion {
                     FusionInternal::Rrf { k, weights } => {
                         let weights_slice = weights
@@ -385,8 +397,13 @@ impl Collection {
                 if let Some(&score_threshold) = score_threshold.as_ref() {
                     fused = fused
                         .into_iter()
-                        .take_while(|point| point.score >= score_threshold.0)
+                        .take_while(|point| point.score > score_threshold.0)
                         .collect();
+                }
+                if let Some(prefetch_results) = prefetch_results {
+                    // Only the returned page needs the results
+                    fused.truncate(limit.saturating_add(*offset));
+                    prefetch_results.attach(&mut fused);
                 }
                 fused
             }
@@ -691,18 +708,22 @@ impl Collection {
     /// Find best result across last results of all shards.
     /// Presence of the worst result in final result means that there could be other results
     /// of that shard that could be included in the final result.
-    /// Used to check undersampling.
+    /// Used to check undersampling. `None` for a single shard, as there is nothing to merge.
     fn get_best_last_shard_result(
         shard_results: &[Vec<ScoredPoint>],
         order: Order,
     ) -> Option<ScoredPoint> {
+        if shard_results.len() <= 1 {
+            return None;
+        }
         shard_results
             .iter()
-            .filter_map(|shard_result| shard_result.last().cloned())
+            .filter_map(|shard_result| shard_result.last())
             .max_by(|a, b| match order {
                 Order::LargeBetter => ScoredPointTies(a).cmp(&ScoredPointTies(b)),
                 Order::SmallBetter => ScoredPointTies(a).cmp(&ScoredPointTies(b)).reverse(),
             })
+            .cloned()
     }
 
     /// Check that worst result of the shard in not present in the final result.
@@ -764,7 +785,6 @@ impl Collection {
             // `shards_results` shape: [num_shards, num_scored_points]
             let order =
                 shard_query::query_result_order(query_info.scoring_query, &collection_params)?;
-            let number_of_shards = shards_results.len();
 
             // Equivalent to:
             //
@@ -803,7 +823,6 @@ impl Collection {
                 let is_enough = merged.len() == query_info.take;
 
                 if let Some(best_last_result) = best_last_result
-                    && number_of_shards > 1
                     && is_enough
                 {
                     let worst_merged_point = merged.last();

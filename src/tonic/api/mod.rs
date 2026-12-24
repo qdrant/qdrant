@@ -35,6 +35,7 @@ fn validate_and_log(request: &impl Validate) {
 
 #[cfg(test)]
 mod tests {
+    use tonic::Code;
     use validator::Validate;
 
     use super::*;
@@ -53,8 +54,6 @@ mod tests {
 
     #[test]
     fn test_validation() {
-        use tonic::Code;
-
         let bad_config = OtherThing {
             things: vec![SomeThing { idx: 0 }],
         };

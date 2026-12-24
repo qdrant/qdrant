@@ -23,20 +23,17 @@ use shard::optimizers::segment_optimizer::{
 use shard::optimizers::vacuum_optimizer::VacuumOptimizer;
 use uuid::Uuid;
 
-use crate::EdgeShard;
+use crate::{EdgeScope, EdgeShard, Scoped};
 
 impl EdgeShard {
     /// Run shard optimizers in-process and blocking until no more optimization plans are produced.
     ///
     /// This is synchronous and does not spawn background optimization workers.
     /// Each optimization gets the full number of indexing threads it asks for.
+    ///
+    /// To make it cancellable, call it in a scope: `shard.with(&scope).optimize()`.
     pub fn optimize(&self) -> OperationResult<bool> {
-        let num_indexing_threads =
-            max_num_indexing_threads(&self.config().segment_optimizer_config());
-        self.optimize_with_budget(ResourceBudget::new(
-            num_indexing_threads,
-            num_indexing_threads,
-        ))
+        self.with(&EdgeScope::new()).optimize()
     }
 
     /// Like [`optimize`](Self::optimize), but takes CPU/IO for each optimization from `budget`.
@@ -44,7 +41,7 @@ impl EdgeShard {
     /// Blocks until `budget` has a permit available, so a clone of one budget shared between
     /// concurrent calls (e.g. across shards) caps their combined resource usage.
     pub fn optimize_with_budget(&self, budget: ResourceBudget) -> OperationResult<bool> {
-        self.optimize_with(budget, None)
+        self.with(&EdgeScope::new()).optimize_with_budget(budget)
     }
 
     /// The optimize loop; `payload_schema`, when set, gives every segment it builds exactly those
@@ -53,11 +50,33 @@ impl EdgeShard {
         &self,
         budget: ResourceBudget,
         payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
+        stopped: &AtomicBool,
     ) -> OperationResult<bool> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let optimizers = self.build_blocking_optimizers(payload_schema.clone());
-        let stopped = AtomicBool::new(false);
         let mut optimized_any = false;
+
+        let run = |optimizer: &Arc<Optimizer>, segment_ids| -> OperationResult<usize> {
+            let desired_io = optimizer.num_indexing_threads();
+            let permit = budget.acquire(0, desired_io, stopped).ok_or_else(|| {
+                OperationError::cancelled(format!(
+                    "{} optimizer cancelled while waiting for a resource permit",
+                    optimizer.name(),
+                ))
+            })?;
+
+            let (_, progress) = new_progress_tracker();
+            optimizer.as_ref().optimize(
+                self.segments.clone(),
+                segment_ids,
+                Uuid::new_v4(),
+                permit,
+                budget.clone(),
+                stopped,
+                progress,
+                Box::new(|| ()),
+            )
+        };
 
         loop {
             let planned = {
@@ -72,25 +91,15 @@ impl EdgeShard {
             let mut optimized_in_iteration = false;
 
             for (optimizer, segment_ids) in planned {
-                let desired_io = optimizer.num_indexing_threads();
-                let permit = budget.acquire(0, desired_io, &stopped).ok_or_else(|| {
-                    OperationError::service_error(format!(
-                        "failed to acquire resource permit for {} optimizer",
-                        optimizer.name(),
-                    ))
-                })?;
-
-                let (_, progress) = new_progress_tracker();
-                let points_optimized = optimizer.as_ref().optimize(
-                    self.segments.clone(),
-                    segment_ids,
-                    Uuid::new_v4(),
-                    permit,
-                    budget.clone(),
-                    &stopped,
-                    progress,
-                    Box::new(|| ()),
-                )?;
+                let points_optimized = match run(&optimizer, segment_ids) {
+                    Ok(points_optimized) => points_optimized,
+                    Err(err) => {
+                        // A failed optimization can leave its CoW segment in the holder, and
+                        // earlier ones of this iteration may have swapped segments
+                        self.update_segment_manifest()?;
+                        return Err(err);
+                    }
+                };
 
                 if points_optimized > 0 {
                     optimized_in_iteration = true;
@@ -180,6 +189,28 @@ impl EdgeShard {
     }
 }
 
+impl Scoped<'_, EdgeShard> {
+    /// [`EdgeShard::optimize`] in this scope.
+    ///
+    /// When the scope is cancelled, returns [`OperationError::Cancelled`]. The optimization that
+    /// was running is rolled back: its source segments stay in place and its partially built
+    /// segment is removed. Optimizations that finished before it stay applied.
+    pub fn optimize(&self) -> OperationResult<bool> {
+        let num_indexing_threads =
+            max_num_indexing_threads(&self.shard.config().segment_optimizer_config());
+        self.optimize_with_budget(ResourceBudget::new(
+            num_indexing_threads,
+            num_indexing_threads,
+        ))
+    }
+
+    /// [`EdgeShard::optimize_with_budget`] in this scope, see [`optimize`](Self::optimize).
+    pub fn optimize_with_budget(&self, budget: ResourceBudget) -> OperationResult<bool> {
+        self.shard
+            .optimize_with(budget, None, self.scope.is_stopped())
+    }
+}
+
 // Tests in this module exercise platform-agnostic optimizer logic but run
 // 5-25x slower on Windows due to filesystem IO. They are marked
 // `#[ignore]` on Windows; Linux and macOS jobs provide full coverage.
@@ -191,6 +222,9 @@ mod tests {
 
     use std::collections::HashMap;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use fs_err as fs;
     use segment::data_types::vectors::{VectorInternal, VectorStructInternal};
@@ -207,12 +241,14 @@ mod tests {
     use shard::operations::point_ops::{PointStructPersisted, VectorStructPersisted};
     use shard::operations::vector_name_ops::DeleteVectorName;
     use shard::operations::{CreateIndex, FieldIndexOperations, VectorNameOperations};
-    use shard::optimizers::config::default_segment_number;
+    use shard::optimizers::config::{TEMP_SEGMENTS_PATH, default_segment_number};
+    use shard::segment_manifest::SegmentsManifest;
     use uuid::Uuid;
 
     use crate::config::vectors::EdgeVectorParams;
     use crate::{
-        CountRequest, EdgeConfig, EdgeOptimizersConfig, EdgeShard, RetrieveRequestBuilder,
+        CountRequest, EdgeConfig, EdgeOptimizersConfig, EdgeScope, EdgeShard, NamedQuery,
+        OperationError, QueryEnum, RetrieveRequestBuilder, SearchRequest,
     };
 
     const VECTOR_NAME: &str = "edge-test-vector";
@@ -736,6 +772,146 @@ mod tests {
 
         // Verify specific points survive reload with correct vectors
         assert_points_retrievable_with_vectors(&reopened, &[251, 500, 750, 1000]);
+    }
+
+    /// Cancelling a scoped optimize stops the graph build, leaves the shard as it was, and a later
+    /// plain optimize still completes.
+    #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+    #[test]
+    fn cancelled_optimize_leaves_shard_intact() {
+        cancel_optimize_during_graph_build();
+    }
+
+    /// Like [`cancelled_optimize_leaves_shard_intact`], with the segment manifest written: the
+    /// CoW segment left by the cancelled optimization must be listed in it.
+    #[cfg(feature = "serverless")]
+    #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+    #[test]
+    fn cancelled_optimize_keeps_segment_manifest_in_sync() {
+        crate::read_only::tests::init_serverless_feature_flags();
+        assert!(common::flags::feature_flags().write_segment_manifest);
+        cancel_optimize_during_graph_build();
+    }
+
+    fn cancel_optimize_during_graph_build() {
+        const DIM: usize = 32;
+        const NUM_POINTS: u64 = 20_000;
+
+        let dir = tempfile::Builder::new()
+            .prefix("edge-opt-cancel")
+            .tempdir()
+            .unwrap();
+        let mut config = test_config();
+        config.vectors.get_mut(VECTOR_NAME).unwrap().size = DIM;
+        config.optimizers = Some(EdgeOptimizersConfig {
+            indexing_threshold: Some(10),
+            ..Default::default()
+        });
+
+        let shard = EdgeShard::new(dir.path(), config).unwrap();
+        let vector = |id: u64| -> Vec<f32> {
+            (0..DIM as u64)
+                .map(|i| ((id * 31 + i * 17) % 97) as f32 / 97.0)
+                .collect()
+        };
+        for ids in (1..=NUM_POINTS).collect::<Vec<_>>().chunks(1_000) {
+            let points = ids
+                .iter()
+                .map(|&id| PointStructPersisted {
+                    id: ExtendedPointId::NumId(id),
+                    vector: VectorStructPersisted::from(VectorStructInternal::Named(
+                        HashMap::from([(
+                            VECTOR_NAME.to_string(),
+                            VectorInternal::from(vector(id)),
+                        )]),
+                    )),
+                    payload: None,
+                })
+                .collect();
+            shard
+                .update(PointOperation(UpsertPoints(PointsList(points))))
+                .unwrap();
+        }
+
+        let temp_segments = dir.path().join(TEMP_SEGMENTS_PATH);
+        let temp_segments_empty = || {
+            fs::read_dir(&temp_segments)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true)
+        };
+        // The HNSW build creates its index directory in the segment builder's temp directory
+        let graph_build_started = || {
+            fs::read_dir(&temp_segments).is_ok_and(|builders| {
+                builders.filter_map(Result::ok).any(|builder| {
+                    fs::read_dir(builder.path()).is_ok_and(|mut files| {
+                        files.any(|file| {
+                            file.is_ok_and(|file| {
+                                file.file_name()
+                                    .to_string_lossy()
+                                    .starts_with("vector_index")
+                            })
+                        })
+                    })
+                })
+            })
+        };
+        let segments_before = shard.segments.read().len();
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (result, elapsed) = std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let scope = EdgeScope::new().with_cancellation(stopped.clone());
+                shard.with(&scope).optimize()
+            });
+            while !graph_build_started() && !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !handle.is_finished(),
+                "optimize finished before the graph build"
+            );
+            stopped.store(true, Ordering::Relaxed);
+            let cancelled_at = Instant::now();
+            let result = handle.join().unwrap();
+            (result, cancelled_at.elapsed())
+        });
+        assert!(
+            matches!(result, Err(OperationError::Cancelled { .. })),
+            "{result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "took {elapsed:?} to stop"
+        );
+        assert_eq!(shard.segments.read().len(), segments_before); // the empty cow segment is removed
+        if let Some(manifest) = &shard.segment_manifest {
+            let manifest = manifest.read();
+            let holder = shard.segments.read();
+            for (uuid, _) in SegmentsManifest::from_segment_holder(&holder).iter() {
+                assert!(
+                    manifest.get(uuid).is_some(),
+                    "segment {uuid} not in manifest"
+                );
+            }
+        }
+        drop(shard);
+
+        let reopened = EdgeShard::load(dir.path(), None).unwrap();
+        assert!(temp_segments_empty(), "temp segments left behind");
+        let query = QueryEnum::Nearest(NamedQuery::new(
+            VectorInternal::from(vector(1)),
+            VECTOR_NAME.to_string(),
+        ));
+        let found = reopened
+            .search(SearchRequest::new(query, NUM_POINTS as usize))
+            .unwrap();
+        assert_eq!(found.len(), NUM_POINTS as usize);
+
+        assert!(reopened.optimize().unwrap());
+        assert_eq!(
+            reopened.count(CountRequest::new()).unwrap(),
+            NUM_POINTS as usize
+        );
     }
 
     /// Regression test for the deleted-vector optimizer deadlock on edge.

@@ -4,12 +4,14 @@ use std::time::Duration;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use segment::index::field_index::full_text_index::bm25_embedder::{
     Bm25Embedder, Bm25EmbedderConfig, UnknownLanguage,
 };
 use serde_json::{Value, json};
 use shard::operations::point_ops::VectorPersisted;
 
+use crate::local_model::MAX_CACHED_BM25_EMBEDDERS;
 use crate::*;
 
 const BM25_LOCAL_MODEL_NAME: &str = "bm25";
@@ -51,6 +53,35 @@ async fn test_bm25_end_to_end() {
         .collect();
     let res = run_inference_with_mocked_remote(only_bm25_inputs.clone()).await;
     check_inference_response(only_bm25_inputs, res);
+
+    // Test BM25 with more configs in one request than the embedder cache holds
+    let configs: Vec<_> = [
+        None,
+        Some(json!({"language": "german"})),
+        Some(json!({"language": "french"})),
+        Some(json!({"k": 1.5, "b": 0.5, "avg_len": 8.0})),
+    ]
+    .into_iter()
+    .chain(
+        (4u32..)
+            .take(MAX_CACHED_BM25_EMBEDDERS)
+            .map(|avg_len| Some(json!({"avg_len": f64::from(avg_len)}))),
+    )
+    .collect();
+    let mut bm25_configs_inputs: Vec<_> = (0..rng.random_range(configs.len()..3 * configs.len()))
+        .map(|i| InferenceInput {
+            options: configs[i % configs.len()]
+                .clone()
+                .map(|config| serde_json::from_value(config).unwrap()),
+            ..text_input(
+                &format!("the dogs were running {i} times"),
+                BM25_LOCAL_MODEL_NAME,
+            )
+        })
+        .collect();
+    bm25_configs_inputs.shuffle(&mut rng);
+    let res = run_inference_with_mocked_remote(bm25_configs_inputs.clone()).await;
+    check_inference_response(bm25_configs_inputs, res);
 
     // Test BM25 and inference mixed.
     let mut inputs: Vec<InferenceInput> = vec![];
@@ -156,4 +187,52 @@ async fn run_inference_with_mocked_remote(
         .await;
 
     res
+}
+
+/// Redirects must not be followed: the target would receive provider API keys, the inference
+/// token and the input.
+#[tokio::test]
+async fn test_redirect_not_followed() {
+    for status in [307, 308] {
+        let mut target = mockito::Server::new_async().await;
+        let target_mock = target
+            .mock("POST", "/")
+            .with_body(r#"{"embeddings":[[0.5]]}"#)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let mut origin = mockito::Server::new_async().await;
+        let origin_mock = origin
+            .mock("POST", "/")
+            .match_header("openai-api-key", "provider-key")
+            .with_status(status)
+            .with_header("location", &target.url())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let params = RequestParams {
+            token: Some("token".to_string()),
+            headers: HeaderMap::from_iter([(
+                HeaderName::from_static("openai-api-key"),
+                HeaderValue::from_static("provider-key"),
+            )]),
+            timeout: None,
+        };
+        let result = client(Some(origin.url()))
+            .infer(
+                vec![text_input("some input", "anyModel")],
+                InferenceType::Update,
+                params,
+            )
+            .await;
+
+        origin_mock.assert_async().await;
+        target_mock.assert_async().await;
+        let Err(InferenceError::Rejected(rejection)) = result else {
+            panic!("expected the redirect to be rejected, got {result:?}");
+        };
+        assert_eq!(usize::from(rejection.status.as_u16()), status);
+    }
 }

@@ -719,7 +719,7 @@ pub fn segment_overhead() -> usize {
 
 #[cfg(test)]
 mod test {
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Seek, SeekFrom, Write};
     use std::path::Path;
 
     use rand::Rng;
@@ -889,6 +889,36 @@ mod test {
         for (index, entry) in entries.iter().enumerate() {
             assert_eq!(*entry, &*segment.entry(index).unwrap());
         }
+    }
+
+    /// A torn last entry is dropped on open; earlier entries survive and appends resume.
+    #[test]
+    fn test_open_drops_torn_last_entry() {
+        let (mut segment, dir) = create_segment(4096);
+        for entry in [b"0", b"1", b"2"] {
+            segment.append(&entry.as_slice()).unwrap();
+        }
+        segment.flush().unwrap();
+        let path = segment.path().to_path_buf();
+        drop(segment);
+
+        // Damage the data of the last entry, keeping its stored CRC
+        let last_data = HEADER_LEN + entry_size_disk(1) * 2 + HEADER_LEN;
+        let mut file = fs_err::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(last_data as u64)).unwrap();
+        file.write_all(b"X").unwrap();
+        drop(file);
+
+        let mut segment = load_segment(&dir);
+        assert_eq!(segment.len(), 2);
+        assert_eq!(&*segment.entry(0).unwrap(), b"0");
+        assert_eq!(&*segment.entry(1).unwrap(), b"1");
+
+        assert_eq!(segment.append(&b"3".as_slice()), Some(2));
+        segment.flush().unwrap();
+        let segment = load_segment(&dir);
+        assert_eq!(segment.len(), 3);
+        assert_eq!(&*segment.entry(2).unwrap(), b"3");
     }
 
     #[test]

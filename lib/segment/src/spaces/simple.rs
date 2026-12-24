@@ -1,13 +1,14 @@
 use common::types::ScoreType;
 
-use super::metric::{Metric, MetricPostProcessing};
+use super::dot_batch::dot_similarity_batch;
+use super::metric::{Metric, MetricPostProcessing, default_similarity_batch};
 #[cfg(target_arch = "x86_64")]
 use super::simple_avx::*;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use super::simple_neon::*;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::simple_sse::*;
-use super::tools::is_length_zero_or_normalized;
+use super::tools::{is_length_zero_or_normalized, normalize_with_f64};
 use crate::data_types::vectors::{DenseVector, VectorElementType};
 use crate::types::Distance;
 
@@ -66,6 +67,14 @@ impl Metric<VectorElementType> for EuclidMetric {
         euclid_similarity(v1, v2)
     }
 
+    fn similarity_batch(
+        query: &[VectorElementType],
+        vectors: &[impl AsRef<[VectorElementType]>],
+        scores: &mut [ScoreType],
+    ) {
+        default_similarity_batch::<_, Self>(query, vectors, scores);
+    }
+
     fn preprocess(vector: DenseVector) -> DenseVector {
         vector
     }
@@ -108,6 +117,14 @@ impl Metric<VectorElementType> for ManhattanMetric {
         }
 
         manhattan_similarity(v1, v2)
+    }
+
+    fn similarity_batch(
+        query: &[VectorElementType],
+        vectors: &[impl AsRef<[VectorElementType]>],
+        scores: &mut [ScoreType],
+    ) {
+        default_similarity_batch::<_, Self>(query, vectors, scores);
     }
 
     fn preprocess(vector: DenseVector) -> DenseVector {
@@ -154,6 +171,14 @@ impl Metric<VectorElementType> for DotProductMetric {
         dot_similarity(v1, v2)
     }
 
+    fn similarity_batch(
+        query: &[VectorElementType],
+        vectors: &[impl AsRef<[VectorElementType]>],
+        scores: &mut [ScoreType],
+    ) {
+        dot_similarity_batch(query, vectors, scores);
+    }
+
     fn preprocess(vector: DenseVector) -> DenseVector {
         vector
     }
@@ -173,6 +198,14 @@ impl Metric<VectorElementType> for CosineMetric {
 
     fn similarity(v1: &[VectorElementType], v2: &[VectorElementType]) -> ScoreType {
         DotProductMetric::similarity(v1, v2)
+    }
+
+    fn similarity_batch(
+        query: &[VectorElementType],
+        vectors: &[impl AsRef<[VectorElementType]>],
+        scores: &mut [ScoreType],
+    ) {
+        DotProductMetric::similarity_batch(query, vectors, scores);
     }
 
     fn preprocess(vector: DenseVector) -> DenseVector {
@@ -227,6 +260,9 @@ pub fn manhattan_similarity(v1: &[VectorElementType], v2: &[VectorElementType]) 
 
 pub fn cosine_preprocess(vector: DenseVector) -> DenseVector {
     let mut length: f32 = vector.iter().map(|x| x * x).sum();
+    if length.is_infinite() {
+        return normalize_with_f64(vector);
+    }
     if is_length_zero_or_normalized(length) {
         return vector;
     }
@@ -248,6 +284,21 @@ mod tests {
     fn test_cosine_preprocessing() {
         let res = <CosineMetric as Metric<VectorElementType>>::preprocess(vec![0.0, 0.0, 0.0, 0.0]);
         assert_eq!(res, vec![0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Cosine similarity is invariant to positive scaling of the query, but squaring the
+    /// components of a very large vector can overflow `f32` and collapse the normalized
+    /// vector to zero. Cover the scalar, SSE and AVX preprocessing paths.
+    #[test]
+    fn test_cosine_preprocessing_with_overflow() {
+        for dim in [4, 16, 32] {
+            let base = [1.0, -2.0, 3.0, -4.0].repeat(dim / 4);
+            let scaled = base.iter().map(|x| x * 9.669_448e24).collect();
+            let base = <CosineMetric as Metric<VectorElementType>>::preprocess(base);
+            let scaled = <CosineMetric as Metric<VectorElementType>>::preprocess(scaled);
+            let score = <CosineMetric as Metric<VectorElementType>>::similarity(&base, &scaled);
+            assert!((score - 1.0).abs() < 1e-6, "dimension {dim}: {score}");
+        }
     }
 
     /// If we preprocess a vector multiple times, we expect the same result.

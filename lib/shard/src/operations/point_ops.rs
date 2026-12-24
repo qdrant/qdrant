@@ -1047,10 +1047,6 @@ impl VectorPersisted {
     pub fn new_sparse(indices: Vec<DimId>, values: Vec<DimWeight>) -> Self {
         Self::Sparse(sparse::common::sparse_vector::SparseVector { indices, values })
     }
-
-    pub fn empty_sparse() -> Self {
-        Self::new_sparse(vec![], vec![])
-    }
 }
 
 impl Debug for VectorPersisted {

@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::atomic::AtomicBool;
 
-use common::ambient;
 use common::flags::FeatureFlags;
+use common::tar_unpack::tar_unpack_file;
 use common::types::DeferredBehavior;
-use ordered_float::OrderedFloat;
+use common::{ambient, tar_ext};
+use fs_err::File;
 use serde_json::json;
 use tempfile::Builder;
 
@@ -25,6 +26,7 @@ use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
     StorageSegmentEntry as _,
 };
+use crate::entry::snapshot_entry::SnapshotEntry as _;
 use crate::json_path::JsonPath;
 use crate::segment::Segment;
 use crate::segment_constructor::segment_builder::SegmentBuilder;
@@ -263,12 +265,7 @@ fn indexed_queries() -> Vec<IndexedQuery> {
             label: "float_field in [3.0, 7.5] (numeric range)",
             filter: must(FieldCondition::new_range(
                 JsonPath::new("float_field"),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(OrderedFloat(3.0)),
-                    lte: Some(OrderedFloat(7.5)),
-                },
+                Range::from_bounds_float(3.0..=7.5),
             )),
             matches: |i| {
                 let v = (i as f64) * 1.5;
@@ -312,12 +309,10 @@ fn indexed_queries() -> Vec<IndexedQuery> {
             label: "dt_field in [00:05, 00:10] (datetime range)",
             filter: must(FieldCondition::new_datetime_range(
                 JsonPath::new("dt_field"),
-                Range {
-                    lt: None,
-                    gt: None,
-                    gte: Some(DateTimePayloadType::from_str("2026-01-01T00:00:05Z").unwrap()),
-                    lte: Some(DateTimePayloadType::from_str("2026-01-01T00:00:10Z").unwrap()),
-                },
+                Range::from_bounds(
+                    DateTimePayloadType::from_str("2026-01-01T00:00:05Z").unwrap()
+                        ..=DateTimePayloadType::from_str("2026-01-01T00:00:10Z").unwrap(),
+                ),
             )),
             matches: |i| (5..=10).contains(&(i % 60)),
         },
@@ -492,12 +487,6 @@ fn payload_index_files_are_immutable_after_build() {
 #[case::regular(crate::types::SnapshotFormat::Regular)]
 #[case::streamable(crate::types::SnapshotFormat::Streamable)]
 fn snapshot_roundtrip_recovers_block_index_sidecars(#[case] format: crate::types::SnapshotFormat) {
-    use common::tar_ext;
-    use common::tar_unpack::tar_unpack_file;
-    use fs_err::File;
-
-    use crate::entry::snapshot_entry::SnapshotEntry as _;
-
     fn block_index_sidecars(payload_index_dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         snapshot_dir(payload_index_dir)
             .into_iter()

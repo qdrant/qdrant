@@ -102,8 +102,14 @@ pub struct FeatureFlags {
     /// from, and whose vectors support it. Only changes how graphs are built: the resulting
     /// graph has the same format either way.
     ///
-    /// Disabled by default.
+    /// Enabled by default.
     pub pipnn_graph_building: bool,
+
+    /// The node is part of a cross-region deployment with read-write segregation: a write
+    /// cluster takes updates, and read clusters are kept in sync with partial snapshots.
+    /// Enables metrics about partial snapshot recoveries in `/metrics`. Partial snapshot
+    /// endpoints and their telemetry work regardless.
+    pub cross_region_read_write_segregation: bool,
 
     /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],
     /// [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`],
@@ -131,7 +137,8 @@ impl Default for FeatureFlags {
             transfer_raw_payloads: true,
             combined_vector_storage: true,
             versioned_deletes: false,
-            pipnn_graph_building: false,
+            pipnn_graph_building: true,
+            cross_region_read_write_segregation: false,
             serverless_compatible: false,
         }
     }
@@ -176,6 +183,7 @@ impl FeatureFlags {
             // Deliberately not enabled by `all`: it changes the persisted storage format.
             versioned_deletes: false,
             pipnn_graph_building: true,
+            cross_region_read_write_segregation: true,
             serverless_compatible: false,
         }
     }

@@ -106,12 +106,22 @@ impl StructPayloadIndex {
         let mut indices = std::mem::take(&mut self.config.indices);
         let mut is_dirty = false;
 
-        for (field, payload_schema) in indices.iter_mut() {
-            let started = Instant::now();
-            let (field_index, dirty) =
-                self.load_from_db(field, payload_schema, create_if_missing)?;
-            log_load_timing(&self.path, &format!("field `{field}`"), started);
-            field_indexes.insert(field.clone(), field_index);
+        let threads = payload_index_load_threads().min(indices.len());
+        let loaded = if threads <= 1 {
+            let mut loaded = Vec::with_capacity(indices.len());
+            for (field, payload_schema) in indices.iter_mut() {
+                let started = Instant::now();
+                let result = self.load_from_db(field, payload_schema, create_if_missing);
+                log_load_timing(&self.path, &format!("field `{field}`"), started);
+                loaded.push((field.clone(), result?));
+            }
+            loaded
+        } else {
+            self.load_fields_parallel(&mut indices, create_if_missing, threads)?
+        };
+
+        for (field, (field_index, dirty)) in loaded {
+            field_indexes.insert(field, field_index);
             is_dirty |= dirty;
         }
 
@@ -124,6 +134,67 @@ impl StructPayloadIndex {
 
         self.field_indexes = field_indexes;
         Ok(())
+    }
+
+    /// Load field indexes on `threads` threads.
+    ///
+    /// Each field index is opened independently. On a high-latency disk, opening one is mostly
+    /// waiting on reads, so loading several at once keeps more reads in flight.
+    #[expect(clippy::type_complexity)]
+    fn load_fields_parallel(
+        &self,
+        indices: &mut super::payload_config::PayloadIndices,
+        create_if_missing: bool,
+        threads: usize,
+    ) -> OperationResult<Vec<(PayloadKeyType, (Vec<FieldIndex>, bool))>> {
+        let handoff = ambient::current();
+        let queue = parking_lot::Mutex::new(indices.iter_mut());
+        let results: Vec<(PayloadKeyType, OperationResult<(Vec<FieldIndex>, bool)>)> =
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|i| {
+                        let handoff = handoff.clone();
+                        let queue = &queue;
+                        std::thread::Builder::new()
+                            .name(format!("load-field-{i}"))
+                            .spawn_scoped(scope, move || {
+                                let _scope = handoff.into_scope();
+                                let mut out = Vec::new();
+                                loop {
+                                    let Some((field, payload_schema)) = queue.lock().next() else {
+                                        break;
+                                    };
+                                    let started = Instant::now();
+                                    let result =
+                                        self.load_from_db(field, payload_schema, create_if_missing);
+                                    log_load_timing(
+                                        &self.path,
+                                        &format!("field `{field}`"),
+                                        started,
+                                    );
+                                    let failed = result.is_err();
+                                    out.push((field.clone(), result));
+                                    if failed {
+                                        break;
+                                    }
+                                }
+                                out
+                            })
+                    })
+                    .collect::<Result<_, _>>()?;
+                let mut results = Vec::new();
+                for worker in workers {
+                    match worker.join() {
+                        Ok(out) => results.extend(out),
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    }
+                }
+                Ok::<_, std::io::Error>(results)
+            })?;
+        results
+            .into_iter()
+            .map(|(field, result)| result.map(|loaded| (field, loaded)))
+            .collect()
     }
 
     fn load_from_db(
@@ -424,4 +495,17 @@ impl StructPayloadIndex {
         };
         f(view)
     }
+}
+
+/// Number of threads to open the field indexes of one segment with.
+///
+/// Prototype knob: `QDRANT_PAYLOAD_INDEX_LOAD_THREADS`, `1` restores serial loading.
+fn payload_index_load_threads() -> usize {
+    static THREADS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("QDRANT_PAYLOAD_INDEX_LOAD_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    });
+    *THREADS
 }

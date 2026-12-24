@@ -6,6 +6,7 @@ use segment::common::operation_time_statistics::OperationDurationStatistics;
 use segment::telemetry::SegmentTelemetry;
 use segment::types::ShardKey;
 use serde::Serialize;
+use shard::generations::ShardHistory;
 
 use crate::collection_manager::optimizers::TrackerTelemetry;
 use crate::operations::types::{OptimizersStatus, ShardStatus, ShardUpdateQueueInfo};
@@ -75,6 +76,12 @@ pub struct LocalShardTelemetry {
     /// Update queue status
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_queue: Option<ShardUpdateQueueInfo>,
+    /// History of the shard's data, as generations of updates. Replicas that share a generation
+    /// have the same data up to where it ends on either of them, so they can be synced with
+    /// partial snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[anonymize(false)]
+    pub history: Option<ShardHistory>,
 }
 
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize, Default)]
@@ -93,6 +100,12 @@ pub struct PartialSnapshotTelemetry {
     pub is_recovering: bool,
     #[anonymize(false)]
     pub recovery_timestamp: u64,
+    /// Partial snapshots received and applied to this replica since the node started
+    #[anonymize(false)]
+    pub recoveries_count: u64,
+    /// Bytes of the partial snapshots counted in `recoveries_count`
+    #[anonymize(false)]
+    pub recoveries_received_bytes: u64,
 }
 
 impl PartialSnapshotTelemetry {
@@ -101,6 +114,8 @@ impl PartialSnapshotTelemetry {
             ongoing_create_snapshot_requests: 0,
             is_recovering: false,
             recovery_timestamp: 0,
+            recoveries_count: 0,
+            recoveries_received_bytes: 0,
         }
     }
 }

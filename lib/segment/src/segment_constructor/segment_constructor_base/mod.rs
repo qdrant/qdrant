@@ -9,7 +9,6 @@
 //! - [`sparse_vector_index`] — sparse vector index open/build (per weight type)
 //! - [`create_segment`] — assembling a whole [`Segment`] from the above
 //! - [`segment`] — public load/build/normalize entry points
-//! - [`legacy_state`] — migration of pre-v0.6 on-disk segment state
 //!
 //! [`Segment`]: crate::segment::Segment
 
@@ -19,7 +18,6 @@ use atomic_refcell::AtomicRefCell;
 
 mod create_segment;
 mod id_tracker;
-mod legacy_state;
 mod paths;
 mod payload_storage;
 mod segment;

@@ -356,15 +356,15 @@ pub(super) fn value_retriever<'a, N: BoolIndexRead + ?Sized + 'a>(
     let falses = idx.falses_flags().get_bitmap()?;
 
     Ok(Box::new(
-        move |point_id: PointOffsetType| -> MultiValue<Value> {
-            [
+        move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
+            Ok([
                 trues.contains(point_id).then_some(true),
                 falses.contains(point_id).then_some(false),
             ]
             .into_iter()
             .flatten()
             .map(Value::Bool)
-            .collect()
+            .collect())
         },
     ))
 }

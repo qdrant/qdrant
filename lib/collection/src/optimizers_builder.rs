@@ -262,6 +262,7 @@ pub fn build_segment_optimizer_config(
         live_vector_names: None,
         payload_schema: None,
         cache_after_build: CacheAfterBuild::Drop,
+        temp_segment_absorb_max_points: 0,
     }
 }
 
@@ -276,6 +277,7 @@ fn live_vector_names_provider(
     LiveVectorNamesProvider::new(move || collection_config.blocking_read().params.vector_names())
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn build_optimizers(
     shard_path: &Path,
     collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
@@ -284,12 +286,14 @@ pub fn build_optimizers(
     hnsw_config: &HnswConfig,
     hnsw_global_config: &HnswGlobalConfig,
     quantization_config: &Option<QuantizationConfig>,
+    temp_segment_absorb_max_points: usize,
 ) -> Arc<Vec<Arc<Optimizer>>> {
     let segments_path = shard_path.join(SEGMENTS_PATH);
     let temp_segments_path = shard_path.join(TEMP_SEGMENTS_PATH);
     let segment_config =
         build_segment_optimizer_config(collection_params, hnsw_config, quantization_config)
-            .with_live_vector_names(live_vector_names_provider(collection_config));
+            .with_live_vector_names(live_vector_names_provider(collection_config))
+            .with_temp_segment_absorb_max_points(temp_segment_absorb_max_points);
     let num_indexing_threads = max_num_indexing_threads(&segment_config);
     let threshold_config = optimizers_config.optimizer_thresholds(
         num_indexing_threads,

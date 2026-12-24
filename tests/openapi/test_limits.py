@@ -1,4 +1,4 @@
-import jsonschema
+import jsonschema_rs
 import pytest
 
 from .helpers.collection_setup import drop_collection
@@ -34,7 +34,7 @@ def test_vector_dimension_limit(collection_name):
 
     # An oversized dimension must be rejected by the documented schema
     # (see #9942): request_with_validation raises before sending.
-    with pytest.raises(jsonschema.exceptions.ValidationError):
+    with pytest.raises(jsonschema_rs.ValidationError):
         request_with_validation(
             api='/collections/{collection_name}',
             method="PUT",

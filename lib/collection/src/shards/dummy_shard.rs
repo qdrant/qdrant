@@ -6,8 +6,7 @@ use common::types::DeferredBehavior;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::index::field_index::CardinalityEstimation;
 use segment::types::{
-    ExtendedPointId, Filter, ScoredPoint, SizeStats, StrictModeConfig, WithPayload,
-    WithPayloadInterface, WithVector,
+    ExtendedPointId, Filter, ScoredPoint, SizeStats, WithPayload, WithPayloadInterface, WithVector,
 };
 use shard::count::CountRequestInternal;
 use shard::operations::CollectionUpdateOperations;
@@ -49,8 +48,6 @@ impl DummyShard {
         Ok(())
     }
 
-    pub fn on_strict_mode_config_update(&mut self, _new_strict_mode: &StrictModeConfig) {}
-
     pub fn get_telemetry_data(&self) -> LocalShardTelemetry {
         LocalShardTelemetry {
             variant_name: Some("dummy shard".into()),
@@ -66,6 +63,7 @@ impl DummyShard {
             async_scorer: None,
             indexed_only_excluded_vectors: None,
             update_queue: None,
+            history: None,
         }
     }
 

@@ -149,7 +149,7 @@ fn build_index_with(
                 hnsw_config,
             },
             VectorIndexBuildArgs {
-                permit: Arc::new(ResourcePermit::dummy(threads)),
+                permit: &mut ResourcePermit::dummy(threads),
                 old_indices,
                 gpu_device: None,
                 rng: &mut rng,
@@ -419,10 +419,14 @@ fn deleted_points_unlinked() {
     }
 }
 
-/// A PiPNN graph is healed like any other: after deleting a fifth of the points, the next
-/// build heals it instead of building a new one, and keeps its recall.
-#[test]
-fn heals_a_pipnn_graph() {
+/// A PiPNN graph is healed like any other, if it lost few points: after deleting a twentieth of
+/// the points, the next build heals it instead of building a new one, and keeps its recall.
+/// After deleting a fifth, it builds a new one with PiPNN: replacing the links to that many
+/// points takes longer.
+#[rstest]
+#[case::a_twentieth_deleted(20, true)]
+#[case::a_fifth_deleted(5, false)]
+fn heals_a_pipnn_graph_that_lost_few_points(#[case] delete_every: usize, #[case] heals: bool) {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let mut segment = make_segment(dir.path(), Distance::Cosine, 42);
@@ -432,26 +436,159 @@ fn heals_a_pipnn_graph() {
     assert_eq!(method_of(&main_graph, POINTS), Method::Pipnn);
     let pipnn_recall = recall(&pipnn, 7);
 
-    for id in (0..POINTS as u64).step_by(5) {
+    for id in (0..POINTS as u64).step_by(delete_every) {
         segment
             .delete_point(POINTS as SeqNumberType, id.into())
             .unwrap();
     }
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(pipnn)))];
-    let healed_dir = Builder::new().prefix("healed_dir").tempdir().unwrap();
-    // PiPNN would apply, but healing wins
-    let (healed, progress) =
-        build_index_from(&segment, healed_dir.path(), ANY_SIZE, 4, 1, &old_indices);
-    let migrate = find_progress(&progress, "migrate").expect("migrate progress");
-    assert!(
-        migrate.started_at.is_some(),
-        "the old graph wasn't healed: {progress:?}"
-    );
+    let next_dir = Builder::new().prefix("next_dir").tempdir().unwrap();
+    let (next, progress) =
+        build_index_from(&segment, next_dir.path(), ANY_SIZE, 4, 1, &old_indices);
+    let remaining = POINTS - POINTS.div_ceil(delete_every);
+    assert_eq!(healed(&progress, remaining), heals, "{progress:?}");
 
-    let healed_recall = recall(&healed, 7);
+    let next_recall = recall(&next, 7);
     assert!(
-        healed_recall >= pipnn_recall - 0.05,
-        "healed recall {healed_recall}, PiPNN {pipnn_recall}",
+        next_recall >= pipnn_recall - 0.05,
+        "recall {next_recall} after the next build, PiPNN {pipnn_recall}",
+    );
+}
+
+/// After a merge, an old graph is healed only if it holds most of the points: healing one that
+/// lacks many of them takes longer than building a new one with PiPNN. Payload blocks don't
+/// change that: PiPNN starts them from the links of the old graph too.
+#[rstest]
+#[case::half_of_the_points(POINTS / 2, false, false)]
+#[case::almost_all_points(POINTS - POINTS / 20, false, true)]
+#[case::most_points_with_payload_blocks(POINTS * 3 / 5, true, false)]
+#[case::almost_all_points_with_payload_blocks(POINTS - POINTS / 20, true, true)]
+fn heals_only_an_old_graph_holding_most_points(
+    #[case] old_points: usize,
+    #[case] payload_blocks: bool,
+    #[case] heals: bool,
+) {
+    let _scope = ambient::test_guard();
+    // The first points of the new segment, as an indexed segment it was merged from
+    let old_dir = Builder::new().prefix("old_segment_dir").tempdir().unwrap();
+    let mut old_segment = make_segment_of(old_dir.path(), Distance::Cosine, 42, old_points);
+    if payload_blocks {
+        index_colors(&mut old_segment, old_points);
+    }
+    let old_hnsw_dir = Builder::new().prefix("old_hnsw_dir").tempdir().unwrap();
+    let (old_index, _) = build_index(&old_segment, old_hnsw_dir.path(), ANY_SIZE, 4, 1);
+    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
+        old_index,
+    )))];
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut segment = make_segment(dir.path(), Distance::Cosine, 42);
+    if payload_blocks {
+        index_colors(&mut segment, POINTS);
+    }
+    let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
+    let (index, progress) =
+        build_index_from(&segment, hnsw_dir.path(), ANY_SIZE, 4, 1, &old_indices);
+
+    assert_eq!(healed(&progress, POINTS), heals, "{progress:?}");
+    assert!(recall(&index, 7) >= 0.9);
+}
+
+/// Whether a build of `points` points healed an old graph, from its progress: healing counts
+/// the points it heals, and a build that doesn't heal drops the phase unused. Otherwise, PiPNN
+/// built the main graph.
+fn healed(progress: &ProgressTree, points: usize) -> bool {
+    let migrate = find_progress(progress, "migrate").expect("migrate progress");
+    let healed = migrate.total.is_some();
+    if !healed {
+        let main_graph = find_progress(progress, "main_graph").expect("main graph progress");
+        assert_eq!(method_of(main_graph, points), Method::Pipnn);
+    }
+    healed
+}
+
+/// Gives the first `points` points of `segment` one of 8 colors, and indexes them: blocks of at
+/// least 187 points, above the full scan threshold, for up to [`POINTS`] points.
+fn index_colors(segment: &mut Segment, points: usize) {
+    for n in 0..points as u64 {
+        let payload = payload_json! {"color": format!("c{}", n % 8)};
+        segment
+            .set_full_payload(n as SeqNumberType, n.into(), &payload)
+            .unwrap();
+    }
+    segment
+        .payload_index
+        .borrow_mut()
+        .set_indexed(&JsonPath::new("color"), PayloadSchemaType::Keyword)
+        .unwrap();
+}
+
+/// A PiPNN build that replaces an old graph instead of healing it starts the payload blocks
+/// from the old links: points the old graph holds keep many more of their old links than in a
+/// build without it, and filtered search keeps its recall.
+#[test]
+fn pipnn_seeds_payload_blocks_from_an_old_graph() {
+    let _scope = ambient::test_guard();
+    // Lacks 30% of the points: not worth healing
+    let old_points = POINTS * 7 / 10;
+    let old_dir = Builder::new().prefix("old_segment_dir").tempdir().unwrap();
+    let mut old_segment = make_segment_of(old_dir.path(), Distance::Cosine, 42, old_points);
+    index_colors(&mut old_segment, old_points);
+    let old_hnsw_dir = Builder::new().prefix("old_hnsw_dir").tempdir().unwrap();
+    let (old_index, _) = build_index(&old_segment, old_hnsw_dir.path(), ANY_SIZE, 4, 1);
+    let (old_links, _) = graph_links(&old_index);
+    let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
+        old_index,
+    )))];
+
+    // The old segment's points come first, at the same offsets
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut segment = make_segment(dir.path(), Distance::Cosine, 42);
+    index_colors(&mut segment, POINTS);
+    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("color"),
+        Match::from("c3".to_string()),
+    )));
+
+    // Share of the level 0 links of the old graph's points that the old graph has too
+    let kept_old_links = |index: &HNSWIndex| {
+        let (links, _) = graph_links(index);
+        let (mut kept, mut total) = (0usize, 0usize);
+        for (point, old) in old_links.iter().enumerate().take(old_points) {
+            for link in &links[point][0] {
+                total += 1;
+                kept += usize::from(old[0].contains(link));
+            }
+        }
+        kept as f64 / total as f64
+    };
+
+    let seeded_dir = Builder::new().prefix("seeded_dir").tempdir().unwrap();
+    let (seeded, progress) =
+        build_index_from(&segment, seeded_dir.path(), ANY_SIZE, 4, 1, &old_indices);
+    assert!(!healed(&progress, POINTS), "{progress:?}");
+
+    let fresh_dir = Builder::new().prefix("fresh_dir").tempdir().unwrap();
+    let (fresh, progress) = build_index_from(&segment, fresh_dir.path(), ANY_SIZE, 4, 1, &[]);
+    let main_graph = find_progress(&progress, "main_graph").unwrap();
+    assert_eq!(method_of(main_graph, POINTS), Method::Pipnn);
+
+    let (seeded_kept, fresh_kept) = (kept_old_links(&seeded), kept_old_links(&fresh));
+    let (seeded_recall, fresh_recall) = (
+        filtered_recall(&seeded, Some(&filter), 11),
+        filtered_recall(&fresh, Some(&filter), 11),
+    );
+    println!(
+        "old links kept: seeded {seeded_kept:.3}, fresh {fresh_kept:.3}; \
+         filtered recall: seeded {seeded_recall:.3}, fresh {fresh_recall:.3}"
+    );
+    assert!(
+        seeded_kept >= fresh_kept + 0.1,
+        "old links kept: seeded {seeded_kept}, fresh {fresh_kept}",
+    );
+    assert!(
+        seeded_recall >= fresh_recall - 0.05,
+        "filtered recall: seeded {seeded_recall}, fresh {fresh_recall}",
     );
 }
 

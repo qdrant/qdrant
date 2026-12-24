@@ -1,6 +1,6 @@
 [package]
 name = "qdrant"
-version = "1.20.4-dev"
+version = "1.21.1-dev"
 description = "Qdrant - Vector Search engine"
 authors = [
     "Andrey Vasnetsov <andrey@vasnetsov.com>",
@@ -11,7 +11,7 @@ homepage = "https://qdrant.tech/"
 repository = "https://github.com/qdrant/qdrant"
 license = "Apache-2.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 default-run = "qdrant"
 
 [lints]
@@ -77,6 +77,7 @@ uuid = { workspace = true }
 sysinfo = { workspace = true }
 ordered-float = { workspace = true }
 ahash = { workspace = true }
+url = { workspace = true }
 urlencoding = { workspace = true }
 
 config = { version = "0.15.22", default-features = false, features = ["yaml"] }
@@ -99,14 +100,14 @@ rustls = { version = "0.23.37", default-features = false, features = [
     "logging",
     "std",
     "tls12",
-    "ring",
+    "aws_lc_rs",
 ] }
 rustls-pki-types = "1.14.0"
 rustls-pemfile = "2.2.0"
 nix = { workspace = true }
 prometheus = { version = "0.14.0", default-features = false }
 validator = { workspace = true }
-jsonwebtoken = { version = "11.0", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto"] }
 tempfile = { workspace = true }
 
 # Consensus related crates
@@ -147,7 +148,6 @@ tracing-log = { version = "0.2", default-features = false, features = [
     "std",
 ] }
 tracing-tracy = { version = "0.12.0", features = ["ondemand"], optional = true }
-actix-web-extras = "0.1.0"
 
 # Only usable with `--cfg tokio_unstable`, see `src/tracing/mod.rs`
 [target.'cfg(tokio_unstable)'.dependencies]
@@ -205,8 +205,20 @@ private_intra_doc_links = "allow"
 
 [workspace.dependencies]
 actix-web-validator = "7.0.0"
-actix-web = { version = "4.13.0", features = ["rustls-0_23", "actix-tls"] }
-actix-files = "0.7.0"
+# All default features except `cookies`, which we don't use
+actix-web = { version = "4.13.0", default-features = false, features = [
+    "macros",
+    "compress-brotli",
+    "compress-gzip",
+    "compress-zstd",
+    "http2",
+    "unicode",
+    "compat",
+    "ws",
+    "rustls-0_23",
+    "actix-tls",
+] }
+actix-files = "0.7.7"
 ahash = { version = "0.8.12", features = ["serde"] }
 anyhow = "1.0.102"
 arc-swap = "1.9.1"
@@ -260,13 +272,13 @@ memchr = "2.8.0"
 memmap2 = "0.9.10"
 mockito = "1.7"
 murmur3_32 = "0.1"
-nix = { version = "0.32", features = ["feature", "fs", "resource"] }
+nix = { version = "0.32", features = ["feature", "fs", "mman", "resource"] }
 num-traits = "0.2.19"
 num_cpus = "1.17"
 object_store = { version = "0.14.0", features = ["aws", "gcp", "azure"] }
 ordered-float = { version = "5.3.0", features = ["serde", "schemars", "bytemuck"] }
 rayon = "1.12.0"
-parking_lot = { version = "0.13.0", features = ["arc_lock", "deadlock_detection", "serde"] }
+parking_lot = { version = "0.13.0", features = ["arc_lock", "serde"] }
 ph = "0.8.5"
 pin-project-lite = "0.2.17"
 pprof = { version = "0.15.0", default-features = false, features = ["flamegraph", "prost-codec"] }
@@ -312,7 +324,7 @@ tempfile = "3.27.0"
 tinyvec = { version = "1.11.0", features = ["alloc", "latest_stable_rust"] }
 tokio = { version = "1.52.3", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "io-util", "rt"] }
-tonic = { version = "0.14.6", features = ["gzip", "tls-ring", "tls-native-roots"] }
+tonic = { version = "0.14.10", features = ["gzip", "tls-aws-lc", "tls-native-roots"] }
 tonic-prost = { version = "0.14.6" }
 tonic-prost-build = { version = "0.14.6" }
 tonic-reflection = "0.14.6"
@@ -328,9 +340,6 @@ smallvec = { version = "1.15.1", features = ["write"] }
 dashmap = "6.2"
 walkdir = "2.5.0"
 zstd = "0.14"
-
-[patch.crates-io]
-tonic = { git = "https://github.com/qdrant/tonic", branch = "v0.14.6-qdrant" }
 
 [[bin]]
 name = "schema_generator"

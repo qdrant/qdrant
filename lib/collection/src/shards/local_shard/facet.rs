@@ -117,25 +117,28 @@ impl LocalShard {
 
             async move {
                 let count = self
-                    .read_filtered(
+                    .count_filtered(
                         filter.as_ref(),
                         search_runtime_handle,
                         Some(timeout.saturating_sub(instant.elapsed())),
                         DeferredBehavior::VisibleOnly,
                     )
-                    .await?
-                    .len();
+                    .await?;
                 CollectionResult::Ok(FacetValueHit { value, count })
             }
         });
 
-        let hits = tokio::time::timeout(
+        let mut hits = tokio::time::timeout(
             timeout.saturating_sub(instant.elapsed()),
             future::try_join_all(hits_futures),
         )
         .await
         .map_err(|_: Elapsed| CollectionError::timeout(timeout, "facet"))??;
 
+        // Unique values can come from a value the index kept after its last point
+        // was removed, or from a point's outdated copy in another segment: such a
+        // value counts 0 here. Only values with a visible match belong in the results.
+        hits.retain(|hit| hit.count > 0);
         Ok(hits)
     }
 

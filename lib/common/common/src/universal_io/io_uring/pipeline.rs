@@ -1,7 +1,6 @@
-use std::marker::PhantomData;
 use std::ops::Range;
 
-use super::{IoUringFile, IoUringReadRuntime, KERNEL_PAGE_SIZE};
+use super::{IoUringFile, IoUringReadRuntime};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::{
@@ -12,8 +11,7 @@ pub struct IoUringPipeline<'file, U>
 where
     U: UserData,
 {
-    runtime: IoUringReadRuntime<U>,
-    _phantom: PhantomData<&'file ()>,
+    runtime: IoUringReadRuntime<'file, U>,
 }
 
 impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
@@ -22,7 +20,6 @@ impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
     fn new() -> UioResult<Self> {
         let pipeline = Self {
             runtime: IoUringReadRuntime::new()?,
-            _phantom: PhantomData,
         };
 
         Ok(pipeline)
@@ -46,10 +43,7 @@ impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
             return Err(UniversalIoError::QueueIsFull);
         }
 
-        let entry = self
-            .runtime
-            .state()
-            .read(user_data, file.fd(), file.direct_io, range, align);
+        let entry = self.runtime.state().read(user_data, file, range, align);
 
         self.runtime.enqueue(entry)?;
 
@@ -68,8 +62,7 @@ impl<'file, U: UserData> ReadPipeline<'file, U> for IoUringPipeline<'file, U> {
             return Ok(());
         }
 
-        let align = if file.direct_io { KERNEL_PAGE_SIZE } else { 1 };
-        self.schedule::<Sequential>(user_data, file, from..eof, align)
+        self.schedule::<Sequential>(user_data, file, from..eof, 1)
     }
 
     fn wait(&mut self) -> UioResult<Option<(U, ACow<'file>)>> {

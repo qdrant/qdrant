@@ -1,4 +1,6 @@
 use common::ambient;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 use super::*;
 
@@ -256,9 +258,6 @@ fn assert_ownership(map: &ElementMap, points: PointOffsetType) {
 /// Random updates never give one offset to two points, before and after reopening.
 #[test]
 fn mutable_assign_never_shares_offsets() {
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-
     const POINTS: PointOffsetType = 30;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("map");

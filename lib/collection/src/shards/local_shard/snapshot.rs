@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::mem::DropGuard;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,18 +8,19 @@ use common::save_on_disk::SaveOnDisk;
 use common::tar_ext;
 use common::types::PointOffsetType;
 use fs_err as fs;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::manifest::SegmentManifest;
 use segment::entry::StorageSegmentEntry;
 use segment::types::{SegmentConfig, SeqNumberType, SnapshotFormat};
 use shard::files::{APPLIED_SEQ_FILE, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
+use shard::generations::{ShardGenerations, ShardHistory};
 use shard::locked_segment::LockedSegment;
 use shard::operations::OperationWithClockTag;
 use shard::payload_index_schema::PayloadIndexSchema;
 use shard::segment_holder::locked::LockedSegmentHolder;
-use shard::segment_holder::{FlushMode, SegmentHolder};
-use shard::snapshots::snapshot_manifest::SnapshotManifest;
+use shard::segment_holder::{FlushMode, SegmentHolder, SegmentId, TmpSegmentAbsorbLimits};
+use shard::snapshots::snapshot_manifest::{self, SnapshotManifest};
 use shard::snapshots::snapshot_utils::SnapshotUtils;
 use shard::wal::SerdeWal;
 use tokio::sync::OwnedMutexGuard;
@@ -26,24 +28,43 @@ use tokio_util::task::AbortOnDropHandle;
 use wal::{Wal, WalOptions};
 
 use crate::operations::types::{CollectionError, CollectionResult};
+use crate::shards::local_shard::optimizers_trigger::TriggerOptimizersOnDrop;
 use crate::shards::local_shard::{LocalShard, LocalShardClocks};
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 
 impl LocalShard {
     pub async fn snapshot_manifest(&self) -> CollectionResult<SnapshotManifest> {
+        let segments = self.segments.clone();
+        let generations = self.generations.clone();
         let task = {
             let _runtime = self.search_runtime.tokio_handle().enter();
 
-            let segments = self.segments.clone();
-            cancel::blocking::spawn_cancel_on_drop(move |_| segments.read().snapshot_manifest())
+            cancel::blocking::spawn_cancel_on_drop(move |_| {
+                Self::build_snapshot_manifest(&segments.read(), &generations)
+            })
         };
 
         Ok(task.await??)
     }
 
+    /// Manifest of `segments`, with `generations` judged against the manifest's own versions, so
+    /// they describe exactly these files.
+    ///
+    /// A partial snapshot compares the reader's manifest against the generations of this
+    /// manifest, see [`SnapshotManifest::for_partial_snapshot`].
+    fn build_snapshot_manifest(
+        segments: &SegmentHolder,
+        generations: &ShardGenerations,
+    ) -> OperationResult<SnapshotManifest> {
+        let segments = segments.segment_manifests()?;
+        let generations = generations.visible(snapshot_manifest::max_version(&segments));
+        Ok(SnapshotManifest::new(generations, segments))
+    }
+
     pub fn restore_snapshot(snapshot_path: &Path) -> CollectionResult<()> {
         log::info!("Restoring shard snapshot {}", snapshot_path.display());
         SnapshotUtils::restore_unpacked_snapshot(snapshot_path)?;
+        ShardHistory::restore(snapshot_path)?;
         Ok(())
     }
 
@@ -64,9 +85,10 @@ impl LocalShard {
         let payload_index_schema = self.payload_index_schema.clone();
 
         let shard_path = self.path.clone();
+        let generations = self.generations.clone();
 
         let segments_path = Self::segments_path(&self.path);
-        let (segment_config, deferred_internal_id) = {
+        let (segment_config, deferred_internal_id, absorb_limits) = {
             let collection_config = self.collection_config.read().await;
             (
                 collection_config.to_base_segment_config(),
@@ -76,11 +98,18 @@ impl LocalShard {
                         .optimizer_config
                         .get_deferred_points_threshold_bytes(),
                 ),
+                TmpSegmentAbsorbLimits {
+                    max_points: self.shared_storage_config.temp_segment_absorb_max_points,
+                    indexing_threshold_kb: collection_config
+                        .optimizer_config
+                        .get_indexing_threshold_kb(),
+                },
             )
         };
 
         let applied_seq_handler = self.applied_seq_handler.clone();
         let applied_seq_path = applied_seq_handler.path().to_path_buf();
+        let update_sender = self.update_sender.clone();
 
         let tar = tar.clone();
         let temp_path = temp_path.to_path_buf();
@@ -121,6 +150,14 @@ impl LocalShard {
             }
 
             let handle = tokio::task::spawn_blocking(move || {
+                // Snapshotting proxies every segment and routes writes that arrive meanwhile into
+                // a temporary segment. An optimizer signal sent while all segments are proxied sees
+                // no original segments to optimize and spawns nothing. Trigger the optimizers again
+                // once this task ends and the segments are unproxied, so a leftover temporary
+                // segment doesn't keep the shard yellow until the next write. Held by the blocking
+                // task, so it also fires if the snapshot fails or its caller is cancelled.
+                let _trigger_optimizers = TriggerOptimizersOnDrop::new(update_sender);
+
                 // Do not change segments while snapshotting
 
                 // For snapshots that include the WAL, pin the WAL acknowledge
@@ -162,7 +199,25 @@ impl LocalShard {
                     })?;
                 }
 
-                snapshot_all_segments(
+                // Compare the reader's manifest with this shard's files only as far as both share
+                // a history. This shard's history is read before its segments are snapshotted.
+                // Updates in between only raise its version, so the fork point here is never above
+                // the fork point of the snapshotted data: at worst, more files are sent.
+                let manifest = match manifest {
+                    Some(manifest) => {
+                        let source =
+                            ShardHistory::new(segments.read().max_segment_version(), &generations);
+                        let (sync_kind, manifest) = manifest.for_partial_snapshot(&source);
+                        log::debug!(
+                            "Partial snapshot of shard at version {}: {sync_kind:?}",
+                            source.version,
+                        );
+                        Some(manifest)
+                    }
+                    None => None,
+                };
+
+                let snapshot_version = snapshot_all_segments(
                     segments.clone(),
                     &segments_path,
                     Some(segment_config),
@@ -173,7 +228,24 @@ impl LocalShard {
                     format,
                     manifest.as_ref(),
                     Some(&applied_seq_handler),
+                    absorb_limits,
                 )?;
+
+                // The generations are judged against the snapshotted segments, so that the
+                // recovered shard's new generation starts where its data does
+                let snapshot_history = ShardHistory::new(snapshot_version, &generations);
+                let snapshot_generations_json =
+                    serde_json::to_vec(&snapshot_history).map_err(|err| {
+                        CollectionError::service_error(format!(
+                            "failed to serialize shard generations into JSON: {err}"
+                        ))
+                    })?;
+                tar.blocking_append_data(&snapshot_generations_json, ShardHistory::file_name())
+                    .map_err(|err| {
+                        CollectionError::service_error(format!(
+                            "failed to archive shard generations: {err}"
+                        ))
+                    })?;
 
                 // Staging delay: widen the window between snapshotting the segments and archiving
                 // the clocks for WAL-less snapshots. The WAL lock is not held yet, so concurrent
@@ -352,6 +424,10 @@ impl LocalShard {
 /// temporary segment, which will source the configuration from it.
 ///
 /// Shortcuts at the first failing segment snapshot.
+///
+/// Returns the highest version among the snapshotted segments, or 0 without segments.
+///
+/// See [`SegmentHolder::unproxy_all_segments`] for `absorb_limits`.
 #[expect(clippy::too_many_arguments)]
 pub fn snapshot_all_segments(
     segments: LockedSegmentHolder,
@@ -364,7 +440,8 @@ pub fn snapshot_all_segments(
     format: SnapshotFormat,
     manifest: Option<&SnapshotManifest>,
     applied_seq_handler: Option<&AppliedSeqHandler>,
-) -> OperationResult<()> {
+    absorb_limits: TmpSegmentAbsorbLimits,
+) -> OperationResult<SeqNumberType> {
     // Snapshotting may take long-running read locks on segments blocking incoming writes, do
     // this through proxied segments to allow writes to continue.
 
@@ -373,6 +450,8 @@ pub fn snapshot_all_segments(
     // rather than at flush time: too low only costs a re-flush on the next pass.
     let applied_up_to = applied_seq_handler.map(AppliedSeqHandler::applied_op_num);
 
+    let mut max_version = 0;
+
     proxy_all_segments_and_apply(
         segments,
         applied_up_to,
@@ -380,8 +459,10 @@ pub fn snapshot_all_segments(
         segment_config,
         payload_index_schema,
         deferred_internal_id,
+        absorb_limits,
         |segment| {
             let read_segment = segment.read();
+            max_version = max_version.max(read_segment.version());
             let request_segment_manifest = if let Some(manifest) = manifest {
                 let segment_id = read_segment.segment_id()?;
                 Some(
@@ -397,7 +478,16 @@ pub fn snapshot_all_segments(
             read_segment.take_snapshot(temp_dir, tar, format, segment_manifest_ref)?;
             Ok(())
         },
-    )
+    )?;
+
+    Ok(max_version)
+}
+
+/// Segments proxied by [`SegmentHolder::proxy_all_segments`] that still have to be unproxied
+struct ProxiedSegments<'a> {
+    segments_lock: RwLockUpgradableReadGuard<'a, SegmentHolder>,
+    /// Proxies not unproxied yet
+    proxy_ids: Vec<SegmentId>,
 }
 
 /// Temporarily proxify all segments and apply function `f` to it.
@@ -419,12 +509,14 @@ pub fn snapshot_all_segments(
 ///
 /// As part of this process, a new segment is created. All proxies direct their writes to this
 /// segment. The segment is added to the collection if it has any operations, otherwise it is
-/// deleted when all segments are unproxied again.
+/// deleted when all segments are unproxied again. If it fits within `absorb_limits`, its points
+/// are moved into another appendable segment instead, and it is deleted as well.
 ///
 /// It is recommended to provide collection parameters. The segment configuration will be
 /// sourced from it.
 ///
 /// Before snapshotting all segments are forcefully flushed to ensure all data is persisted.
+#[expect(clippy::too_many_arguments)]
 pub fn proxy_all_segments_and_apply<F>(
     segments: LockedSegmentHolder,
     applied_up_to: Option<SeqNumberType>,
@@ -432,6 +524,7 @@ pub fn proxy_all_segments_and_apply<F>(
     segment_config: Option<SegmentConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     deferred_internal_id: Option<PointOffsetType>,
+    absorb_limits: TmpSegmentAbsorbLimits,
     mut operation: F,
 ) -> OperationResult<()>
 where
@@ -442,7 +535,7 @@ where
     // Proxy all segments
     // Proxied segments are sorted by flush ordering
     log::trace!("Proxying all shard segments to apply function");
-    let (proxies, tmp_segment_id, mut segments_lock) = SegmentHolder::proxy_all_segments(
+    let (proxies, tmp_segment_id, segments_lock) = SegmentHolder::proxy_all_segments(
         segments_lock,
         segments_path,
         segment_config,
@@ -450,15 +543,57 @@ where
         deferred_internal_id,
     )?;
 
+    let unproxy_all = |proxied: ProxiedSegments| {
+        let ProxiedSegments {
+            segments_lock,
+            proxy_ids,
+        } = proxied;
+        log::trace!("Unproxying all shard segments");
+        SegmentHolder::unproxy_all_segments(
+            &segments,
+            segments_lock,
+            &proxy_ids,
+            tmp_segment_id,
+            absorb_limits,
+        )
+    };
+    let unproxy_on_drop = |proxied: ProxiedSegments| {
+        let proxy_ids = proxied.proxy_ids.clone();
+        if let Err(err) = unproxy_all(proxied) {
+            log::error!(
+                "Failed to unproxy shard segments, proxy segments {proxy_ids:?} may be left behind: {err}",
+            );
+        }
+    };
+
+    // Unproxy all segments on every exit, including early returns below, so proxy segments are
+    // never left behind
+    let proxied = ProxiedSegments {
+        segments_lock,
+        proxy_ids: proxies.iter().map(|(segment_id, _)| *segment_id).collect(),
+    };
+    let mut guard = DropGuard::new(proxied, unproxy_on_drop);
+
     // Flush all pending changes of each segment, now wrapped segments won't change anymore.
     // Segment snapshots rely on this: they don't pack the pending changes logs of unwrapped
     // proxies, whose changes this persists into the wrapped segments.
-    segments_lock.flush_all_up_to(FlushMode::Sync, true, applied_up_to)?;
+    //
+    // Segment manifests rely on this too. Their file observations take a file whose size and
+    // modification time didn't change as unchanged. Storages write through mmap, and Linux
+    // updates the modification time only on the first write to a clean page. Later writes to
+    // a page that is already dirty keep it. Flushing writes back and cleans every page, so the
+    // next write updates the modification time again. Without this flush, a partial snapshot
+    // could skip a file that changed since the reader last received it. For the same reason, only
+    // partial snapshots record file observations, after this flush. Other segment manifests may be
+    // built while pages are dirty, so they only look observations up.
+    // See <https://github.com/qdrant/qdrant/pull/11894>.
+    guard
+        .segments_lock
+        .flush_all_up_to(FlushMode::Sync, true, applied_up_to)
+        .inspect_err(|err| log::error!("Failed to flush proxied shard segments: {err}"))?;
 
     // Apply provided function
     log::trace!("Applying function on all proxied shard segments");
-    let mut result = Ok(());
-    let mut unproxied_segment_ids = Vec::with_capacity(proxies.len());
 
     // Proxied segments are sorted by flush ordering, important because the operation we apply
     // might explicitly flush segments
@@ -481,44 +616,38 @@ where
             }
         };
 
-        if let Err(err) = op_result {
-            result = Err(OperationError::service_error(format!(
+        op_result.map_err(|err| {
+            OperationError::service_error(format!(
                 "Applying function to a proxied shard segment {segment_id} failed: {err}"
-            )));
-            break;
-        }
+            ))
+        })?;
 
         // Try to unproxy/release this segment since we don't use it anymore
         // Unproxying now lets us release the segment earlier, prevent unnecessary writes to the temporary segment.
         // Make sure to keep at least one proxy segment to maintain access to the points in the shared write segment.
         // The last proxy and the shared write segment will be promoted into the segment_holder atomically
-        // by `Self::unproxy_all_segments` afterwards to maintain the read consistency.
-        let remaining = proxies.len() - unproxied_segment_ids.len();
-        if remaining > 1 {
-            match SegmentHolder::try_unproxy_segment(&segments, segments_lock, *segment_id) {
-                Ok(lock) => {
-                    segments_lock = lock;
-                    unproxied_segment_ids.push(*segment_id);
-                }
-                Err(lock) => segments_lock = lock,
+        // by `unproxy_all` afterwards to maintain the read consistency.
+        if guard.proxy_ids.len() > 1 {
+            // Unproxying takes the lock by value, so disarm the guard and arm it again after
+            let ProxiedSegments {
+                segments_lock,
+                mut proxy_ids,
+            } = DropGuard::dismiss(guard);
+            let result = SegmentHolder::try_unproxy_segment(&segments, segments_lock, *segment_id);
+            if result.is_ok() {
+                proxy_ids.retain(|proxy_id| proxy_id != segment_id);
             }
+            // Both sides hold the lock, `Err` means the segment stays proxied
+            let (Ok(segments_lock) | Err(segments_lock)) = result;
+            let proxied = ProxiedSegments {
+                segments_lock,
+                proxy_ids,
+            };
+            guard = DropGuard::new(proxied, unproxy_on_drop);
         }
     }
-    let remaining_proxy_ids: Vec<_> = proxies
-        .iter()
-        .map(|(segment_id, _)| *segment_id)
-        .filter(|segment_id| !unproxied_segment_ids.contains(segment_id))
-        .collect();
+    log::trace!("Function was applied to all proxied shard segments");
 
-    // Unproxy all segments
-    // Always do this to prevent leaving proxy segments behind
-    log::trace!("Unproxying all shard segments after function is applied");
-    SegmentHolder::unproxy_all_segments(
-        &segments,
-        segments_lock,
-        &remaining_proxy_ids,
-        tmp_segment_id,
-    )?;
-
-    result
+    // Unproxy the remaining segments here rather than on drop, to return the error
+    unproxy_all(DropGuard::dismiss(guard))
 }

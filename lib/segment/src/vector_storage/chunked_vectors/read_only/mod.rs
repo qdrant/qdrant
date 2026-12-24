@@ -15,10 +15,11 @@
 //! - [`live_reload`]: picking up vectors appended by an external writer.
 
 mod lifecycle;
-mod live_reload;
+pub(super) mod live_reload;
 mod read_ops;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use common::mmap::AdviceSetting;
 use common::universal_io::{Populate, TypedStorage, UniversalRead};
@@ -42,15 +43,25 @@ pub struct ReadOnlyChunkedVectors<T: bytemuck::Pod + Send, S: UniversalRead> {
     /// Open-time chunk settings, reused by live-reload to open new chunks.
     pub(super) advice: AdviceSetting,
     pub(super) populate: Populate,
+    /// Whether the last [`LiveReload::live_preload`] staged the tail of the watermark chunk on
+    /// its open handle, for the reload to apply instead of reopening the chunk.
+    ///
+    /// [`LiveReload::live_preload`]: crate::common::live_reload::LiveReload::live_preload
+    pub(super) watermark_staged: AtomicBool,
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use common::ambient;
     use common::generic_consts::Random;
     use common::sorted_slice::SortedSlice;
     use common::types::PointOffsetType;
-    use common::universal_io::{MmapFile, MmapFs};
+    use common::universal_io::{
+        CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
+        MmapFile, MmapFs, UniversalReadFs,
+    };
     use tempfile::Builder;
 
     use super::super::chunks::chunk_name;
@@ -150,8 +161,6 @@ mod tests {
     /// new chunk.
     #[test]
     fn live_preload_unchanged_last_chunk_keeps_handle() {
-        use common::universal_io::{CachedFs, CachedReadFs};
-
         const DIM: usize = 32; // 4096 vectors per test chunk
         let dir = Builder::new().prefix("chunked_boundary").tempdir().unwrap();
         let _scope = ambient::test_guard();
@@ -261,12 +270,6 @@ mod tests {
     /// reproduces (mmap readers are read-through and can't catch it).
     #[test]
     fn live_reload_over_disk_cache_sees_in_place_appends() {
-        use std::sync::Arc;
-
-        use common::universal_io::{
-            DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, UniversalReadFs,
-        };
-
         const DIM: usize = 32;
         let tmp = Builder::new().prefix("chunked_reload").tempdir().unwrap();
         let remote_root = tmp.path().join("remote");
@@ -337,13 +340,6 @@ mod tests {
         CachedDiskCacheFs,
         DiskCacheReader,
     ) {
-        use std::sync::Arc;
-
-        use common::universal_io::{
-            CachedFs, CachedReadFs, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
-            UniversalReadFs,
-        };
-
         let tmp = Builder::new().prefix("chunked_race").tempdir().unwrap();
         let remote_root = tmp.path().join("remote");
         let local_root = tmp.path().join("local");
@@ -402,8 +398,6 @@ mod tests {
     /// handles do not hold.
     #[test]
     fn live_reload_sizes_from_published_points_not_newer_status() {
-        use common::universal_io::CachedReadFs;
-
         const DIM: usize = 32;
         let _scope = ambient::test_guard();
         let (_tmp, _writer, mut cached_fs, mut reader) = status_newer_than_snapshot(DIM);
@@ -441,13 +435,6 @@ mod tests {
     /// `open` caps the status file at the chunk lengths too.
     #[test]
     fn open_caps_newer_status_at_chunk_capacity() {
-        use std::sync::Arc;
-
-        use common::universal_io::{
-            CachedFs, CachedReadFs, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext,
-            UniversalReadFs,
-        };
-
         const DIM: usize = 32;
         let tmp = Builder::new()
             .prefix("chunked_open_race")
@@ -621,5 +608,186 @@ mod tests {
             Some(make_vec(99, DIM).as_slice()),
             "vector 99 must survive a failed reload",
         );
+    }
+
+    /// Overwrite the vectors at `offsets` in the remote chunk file in place, keeping its
+    /// length: a reader that still returns the original vectors served them from its mirror.
+    fn scribble_remote(dir: &std::path::Path, offsets: std::ops::Range<usize>, dim: usize) {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let vector_bytes = dim * size_of::<f32>();
+        let mut file = fs_err::OpenOptions::new()
+            .write(true)
+            .open(chunk_name(dir, 0))
+            .unwrap();
+        file.seek(SeekFrom::Start((offsets.start * vector_bytes) as u64))
+            .unwrap();
+        file.write_all(&vec![0x7f; offsets.len() * vector_bytes])
+            .unwrap();
+    }
+
+    /// A listing snapshot of a writer's "remote" directory, read through a disk cache.
+    fn disk_cached_fs(tmp: &tempfile::TempDir) -> (std::path::PathBuf, CachedDiskCacheFs) {
+        let remote_root = tmp.path().join("remote");
+        let local_root = tmp.path().join("local");
+        let dir = remote_root.join("vectors");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&local_root).unwrap();
+
+        let cache_fs = DiskCacheFs::<MmapFile>::from_context(DiskCacheFsContext {
+            config: Arc::new(DiskCacheConfig::new(remote_root, local_root).unwrap()),
+            remote: Default::default(),
+        })
+        .unwrap();
+        (dir.clone(), CachedFs::new(cache_fs, &dir).unwrap())
+    }
+
+    /// Take a new listing snapshot, then run one preload and a reload that publishes `new`.
+    /// Returns how many fetches the chunked vectors staged themselves: one if the watermark
+    /// chunk keeps its handle, none if it gets a fresh one.
+    #[cfg(unix)]
+    fn preload_and_reload(
+        reader: &mut DiskCacheReader,
+        cached_fs: &mut CachedDiskCacheFs,
+        new: std::ops::Range<PointOffsetType>,
+    ) -> usize {
+        cached_fs.rotate_cache_file_info();
+        cached_fs.cache_file_info().unwrap();
+        let futs = LiveReload::live_preload(&*reader, &*cached_fs).unwrap();
+        let staged = futs.len();
+        futures::executor::block_on(futures::future::join(
+            futures::future::join_all(futs),
+            cached_fs.wait_all(),
+        ));
+        let empty = SortedSlice::new(&[]).unwrap();
+        let new = published(new);
+        let new = SortedSlice::new(&new).unwrap();
+        reader.live_reload(&*cached_fs, &empty, &new).unwrap();
+        staged
+    }
+
+    /// A chunk the writer grew by appends keeps its handle across the reload: the blocks its
+    /// mirror already held are not fetched again, and the appended vectors are fetched by the
+    /// preload, so readers find them resident. The block that straddled the old tail is
+    /// refreshed.
+    #[test]
+    fn live_reload_grows_appended_chunk_in_place() {
+        const DIM: usize = 32; // 128 bytes per vector, 128 vectors per 16 KiB block
+        let tmp = Builder::new().prefix("chunked_in_place").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let (dir, mut cached_fs) = disk_cached_fs(&tmp);
+
+        let mut writer = UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, &dir, DIM).unwrap();
+        append_range(&mut writer, 0, 0..1000, DIM);
+        cached_fs.cache_file_info().unwrap();
+        let mut reader =
+            DiskCacheReader::open(&cached_fs, &dir, DIM, AdviceSetting::Global, Populate::No)
+                .unwrap();
+
+        // Fill the mirror, including the partial block the old tail ends in (896..1000).
+        let all: Vec<usize> = (0..1000).collect();
+        assert_vectors(&reader, &all, DIM);
+        // From here on, only the mirror holds the original vectors of the full blocks.
+        scribble_remote(&dir, 0..896, DIM);
+
+        append_range(&mut writer, 1000, 1000..1500, DIM);
+        cached_fs.rotate_cache_file_info();
+        cached_fs.cache_file_info().unwrap();
+        let futs = LiveReload::live_preload(&reader, &cached_fs).unwrap();
+        futures::executor::block_on(futures::future::join(
+            futures::future::join_all(futs),
+            cached_fs.wait_all(),
+        ));
+        // From here on, only the preload's fetch holds the appended vectors.
+        scribble_remote(&dir, 1024..1500, DIM);
+
+        let empty = SortedSlice::new(&[]).unwrap();
+        let new = published(1000..1500);
+        let new = SortedSlice::new(&new).unwrap();
+        reader.live_reload(&cached_fs, &empty, &new).unwrap();
+
+        assert_eq!(reader.len(), 1500);
+        let all: Vec<usize> = (0..1500).collect();
+        assert_vectors(&reader, &all, DIM);
+    }
+
+    /// The listing can be ahead of the published points, so the mirror takes in vectors that are
+    /// not published yet. If their batch fails, the writer truncates the chunk and appends other
+    /// vectors in their place: the next reload must not serve the ones it mirrored.
+    #[cfg(unix)] // the writer replaces a chunk file the reader holds mapped
+    #[test]
+    fn live_reload_refreshes_what_the_writer_replaced_past_the_published_length() {
+        const DIM: usize = 32;
+        let tmp = Builder::new().prefix("chunked_in_place").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let (dir, mut cached_fs) = disk_cached_fs(&tmp);
+
+        let mut writer = UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, &dir, DIM).unwrap();
+        append_range(&mut writer, 0, 0..1000, DIM);
+        cached_fs.cache_file_info().unwrap();
+        let mut reader =
+            DiskCacheReader::open(&cached_fs, &dir, DIM, AdviceSetting::Global, Populate::No)
+                .unwrap();
+
+        // The listing holds 1300 vectors, of which the last 200 are never published.
+        append_range(&mut writer, 1000, 1000..1100, DIM);
+        append_range(&mut writer, 1100, 5000..5200, DIM);
+        let staged = preload_and_reload(&mut reader, &mut cached_fs, 1000..1100);
+        assert_eq!(staged, 1, "the appended chunk keeps its handle");
+        assert_eq!(reader.len(), 1100);
+
+        // The writer starts over from the published length.
+        append_range(&mut writer, 1100, 1100..1500, DIM);
+        let staged = preload_and_reload(&mut reader, &mut cached_fs, 1100..1500);
+        assert_eq!(staged, 1, "the appended chunk keeps its handle");
+
+        assert_eq!(reader.len(), 1500);
+        let all: Vec<usize> = (0..1500).collect();
+        assert_vectors(&reader, &all, DIM);
+    }
+
+    /// An appendable segment is built by the preallocating writer and then appended to by the
+    /// update-only one, as serverless rolls them. The preallocated chunk does not grow, so it
+    /// gets a fresh handle; once the update-only writer cut it to its data, it grows in place.
+    #[cfg(unix)] // the writer replaces a chunk file the reader holds mapped
+    #[test]
+    fn live_reload_follows_the_update_only_writer_taking_over_a_preallocated_chunk() {
+        const DIM: usize = 32;
+        let tmp = Builder::new().prefix("chunked_takeover").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let (dir, mut cached_fs) = disk_cached_fs(&tmp);
+
+        let mut preallocating = super::super::ChunkedVectors::<f32, MmapFile>::open(
+            MmapFs,
+            &dir,
+            DIM,
+            AdviceSetting::Global,
+            Populate::No,
+        )
+        .unwrap();
+        for seed in 0..1000 {
+            preallocating.push(&make_vec(seed, DIM)).unwrap();
+        }
+        preallocating.flusher()().unwrap();
+        drop(preallocating);
+
+        cached_fs.cache_file_info().unwrap();
+        let mut reader =
+            DiskCacheReader::open(&cached_fs, &dir, DIM, AdviceSetting::Global, Populate::No)
+                .unwrap();
+        assert_eq!(reader.len(), 1000);
+
+        let mut writer = UpdateOnlyChunkedVectors::<f32>::open(&MmapFs, &dir, DIM).unwrap();
+        append_range(&mut writer, 1000, 1000..1100, DIM);
+        let staged = preload_and_reload(&mut reader, &mut cached_fs, 1000..1100);
+        assert_eq!(staged, 0, "a chunk that did not grow gets a fresh handle");
+
+        append_range(&mut writer, 1100, 1100..1200, DIM);
+        let staged = preload_and_reload(&mut reader, &mut cached_fs, 1100..1200);
+        assert_eq!(staged, 1, "the appended chunk keeps its handle");
+
+        assert_eq!(reader.len(), 1200);
+        let all: Vec<usize> = (0..1200).collect();
+        assert_vectors(&reader, &all, DIM);
     }
 }

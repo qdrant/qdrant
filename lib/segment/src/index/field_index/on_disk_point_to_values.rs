@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::max;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use common::ambient::hw::HwMetric;
 use common::bitvec::{BitVec, DeletedBitVec};
@@ -10,12 +11,12 @@ use common::generic_consts::Random;
 use common::mmap::{AdviceSetting, create_and_ensure_length, open_write_mmap};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UioResult, UniversalRead,
-    UniversalReadFs, UserData,
+    self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UniversalIoError,
+    UniversalRead, UniversalReadFs, UserData,
 };
 use zerocopy::IntoBytes;
 
-use crate::common::operation_error::{OperationError, OperationResult};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 
 const POINT_TO_VALUES_PATH: &str = "point_to_values.bin";
 const NOT_ENOUGH_BYTES_ERROR_MESSAGE: &str = "Not enough bytes to operate with slice in file `point_to_values.bin`. Is the storage corrupted?";
@@ -200,7 +201,19 @@ where
 
         let store = ReadOnly::open(fs, &file_name, open_options, Default::default())?;
 
-        let header = store.read(ReadRange::one(0), Random)?[0];
+        let header: Header = store.read(ReadRange::one(0), Random)?[0];
+
+        // All ranges must lie in the file, so offsets computed from them can't overflow
+        let ranges_end = header
+            .points_count
+            .checked_mul(size_of::<PointValuesRange>() as u64)
+            .and_then(|ranges_len| ranges_len.checked_add(header.ranges_start));
+        let file_len = store.len::<u8>()?;
+        if !ranges_end.is_some_and(|ranges_end| ranges_end <= file_len) {
+            return Err(OperationError::service_error(
+                NOT_ENOUGH_BYTES_ERROR_MESSAGE,
+            ));
+        }
 
         Ok(Self {
             file_name,
@@ -269,6 +282,7 @@ where
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
         deleted: &DeletedBitVec,
+        is_stopped: &AtomicBool,
         mut f: impl FnMut(U, ValuesIter<'_, T>),
     ) -> OperationResult<()> {
         let points_count = self.header.points_count as PointOffsetType;
@@ -294,11 +308,19 @@ where
         let range_reads = self.prefetch::<PointValuesRange, _>(range_reads);
         self.store
             .read_batch(range_reads, Random, |user_data, ranges| {
+                check_process_stopped(is_stopped)?;
                 let PointValuesRange { start, count } = ranges[0];
 
                 // Use next point's start as end offset for this one.
                 let end = ranges.get(1).map_or(file_len, |next| next.start);
-                let length = end - start;
+                // A corrupt file may have values that end before they start
+                let Some(length) = end.checked_sub(start) else {
+                    return Err(OperationError::from(UniversalIoError::OutOfBounds {
+                        start,
+                        end,
+                        elements: file_len as usize,
+                    }));
+                };
 
                 // Mirror `values_iter`: account the per-point access overhead
                 // plus the length of the values.
@@ -311,8 +333,9 @@ where
                 // usually marked in `deleted`.
                 value_reads.push((user_data, count as usize, ReadRange::new(start, length)));
 
-                UioResult::Ok(())
+                Ok(())
             })?;
+        check_process_stopped(is_stopped)?;
 
         // Batch 2: Read and pass the values to the callback as `ValuesIter`s.
         let value_reads = self.prefetch::<u8, _>(
@@ -322,26 +345,23 @@ where
         );
         self.store
             .read_batch(value_reads, Random, |(user_data, count), bytes| {
+                check_process_stopped(is_stopped)?;
                 f(user_data, ValuesIter::new(Cow::Borrowed(bytes), count));
-                UioResult::Ok(())
+                OperationResult::Ok(())
             })?;
 
         Ok(())
     }
 
-    /// Collect a batch of reads and ask the storage to fetch all their pages before
-    /// they are read one by one, so a cold batch waits for overlapping IO instead of
-    /// one synchronous fault per item.
-    ///
-    /// Batches smaller than [`MIN_PREFETCH_BATCH`] (graph search checks a dozen
-    /// neighbours at a time) are passed through without a hint. The storage itself
-    /// skips the hint when the file is resident.
+    /// Fetch a batch of reads ahead, so a cold batch waits for overlapping IO
+    /// instead of one synchronous fault per item.
     fn prefetch<Item: bytemuck::Pod, U>(
         &self,
         reads: impl Iterator<Item = (U, ReadRange)>,
     ) -> impl Iterator<Item = (U, ReadRange)> {
-        let reads: Vec<_> = reads.collect();
+        let mut reads: Vec<_> = reads.collect();
         if reads.len() >= MIN_PREFETCH_BATCH {
+            reads.sort_unstable_by_key(|(_, range)| range.byte_offset);
             self.store.will_need(
                 reads
                     .iter()
@@ -404,6 +424,13 @@ where
             }
         };
 
+        // A corrupt file may have values that end before they start
+        if start > end {
+            return Err(OperationError::service_error(format!(
+                "Values of point {point_id} in `{POINT_TO_VALUES_PATH}` end before they start. Is the storage corrupted?",
+            )));
+        }
+
         Ok(Some((start..end, count as usize)))
     }
 
@@ -436,6 +463,7 @@ where
         self.values_iter_batch(
             (0..self.len() as PointOffsetType).map(|point_id| (point_id, point_id)),
             &blank_bitmask,
+            &AtomicBool::new(false),
             |point_id, values| {
                 if values.count > 0 {
                     f(point_id, values);
@@ -512,15 +540,18 @@ impl<'a, T: StoredValue + ?Sized + 'a> Iterator for ValuesIter<'a, T> {
 #[cfg(test)]
 mod tests {
     use std::borrow::Borrow;
+    use std::sync::atomic::Ordering;
 
     use common::ambient;
+    use common::ambient::trace::Op;
     #[cfg(target_os = "linux")]
     use common::universal_io::IoUringFs;
-    use common::universal_io::MmapFs;
+    use common::universal_io::{MmapFile, MmapFs};
     use itertools::Itertools;
     use tempfile::Builder;
 
     use super::*;
+    use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
     use crate::types::GeoPoint;
 
     #[test]
@@ -608,6 +639,7 @@ mod tests {
                 ppv.values_iter_batch(
                     (0..values.len()).chain([large_id]).map(|id| (id, id as _)),
                     &deleted,
+                    &AtomicBool::new(false),
                     |id, vals| reported.push((id, vals.map(Cow::into_owned).collect_vec())),
                 )
             })
@@ -624,5 +656,132 @@ mod tests {
             expected.push((large_id, vec![]));
             assert_eq!(reported, expected);
         }
+    }
+
+    /// Points of the corruption tests, each with three values
+    const POINTS: usize = 10;
+
+    /// Build a map of `POINTS` points in a new directory, and return it with the file
+    fn build_u32() -> (tempfile::TempDir, PathBuf) {
+        let dir = Builder::new().prefix("point_to_values").tempdir().unwrap();
+        let values = (0..POINTS as u32).map(|i| [i, i + 1, i + 2]).collect_vec();
+        OnDiskPointToValues::<u32, MmapFile>::build_from_iter(
+            dir.path(),
+            values
+                .iter()
+                .enumerate()
+                .map(|(id, values)| (id as PointOffsetType, values.iter())),
+        )
+        .unwrap();
+        let path = dir.path().join(POINT_TO_VALUES_PATH);
+        (dir, path)
+    }
+
+    fn write_u64(path: &Path, byte_offset: usize, value: u64) {
+        let mut bytes = fs_err::read(path).unwrap();
+        bytes[byte_offset..byte_offset + size_of::<u64>()].copy_from_slice(&value.to_ne_bytes());
+        fs_err::write(path, bytes).unwrap();
+    }
+
+    /// A header with ranges beyond the end of the file, for example from a damaged snapshot, must
+    /// fail to open. Offsets computed from it could overflow.
+    #[rstest::rstest]
+    #[case::ranges_start(0, u64::MAX - 8)]
+    #[case::ranges_start_past_end(0, 1 << 20)]
+    #[case::points_count(8, u64::MAX)]
+    #[case::points_count_past_end(8, 1 << 20)]
+    fn test_open_rejects_ranges_beyond_file(#[case] byte_offset: usize, #[case] value: u64) {
+        let (dir, path) = build_u32();
+        write_u64(&path, byte_offset, value);
+
+        let opened = OnDiskPointToValues::<u32, MmapFile>::open(&MmapFs, dir.path(), Populate::No);
+        assert!(opened.is_err());
+    }
+
+    /// Values ending before they start, for example after part of the file is zeroed, must make
+    /// reading them fail, not panic.
+    #[test]
+    fn test_values_ending_before_start_fail_to_read() {
+        let (dir, path) = build_u32();
+
+        // Point 1 starts at 0, so the values of point 0 end before they start
+        let ranges_start = PADDING_SIZE as u64;
+        write_u64(
+            &path,
+            ranges_start as usize + size_of::<PointValuesRange>(),
+            0,
+        );
+
+        let ptv =
+            OnDiskPointToValues::<u32, MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+        let _scope = ambient::test_guard();
+
+        assert!(ptv.values_iter(0).is_err());
+        assert!(ptv.check_values_any(0, |_| true).is_err());
+        assert!(ptv.for_all_points_values(|_, _| ()).is_err());
+
+        // Others are unaffected
+        let values = ptv
+            .values_iter(5)
+            .unwrap()
+            .unwrap()
+            .map(Cow::into_owned)
+            .collect_vec();
+        assert_eq!(values, [5, 6, 7]);
+    }
+
+    /// A stop raised during a batched read ends it at the next completed read.
+    #[test]
+    fn test_values_iter_batch_stops() {
+        let (dir, _path) = build_u32();
+        let ptv =
+            OnDiskPointToValues::<u32, MmapFile>::open(&MmapFs, dir.path(), Populate::No).unwrap();
+        let _scope = ambient::test_guard();
+        let deleted = DeletedBitVec::new(BitVec::repeat(false, POINTS));
+        let items = || (0..POINTS as PointOffsetType).map(|id| (id, id));
+
+        let is_stopped = AtomicBool::new(false);
+        let mut called = 0;
+        let result = ptv.values_iter_batch(items(), &deleted, &is_stopped, |_, _| {
+            called += 1;
+            is_stopped.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+        assert_eq!(called, 1);
+
+        let result = ptv.values_iter_batch(items(), &deleted, &is_stopped, |_, _| called += 1);
+        assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+        assert_eq!(called, 1);
+    }
+
+    #[test]
+    fn test_cold_batch_requests_do_not_depend_on_order() {
+        const N: PointOffsetType = 20_000;
+        let _scope = ambient::test_guard();
+        let dir = Builder::new().prefix("point_to_values").tempdir().unwrap();
+        let values = (0..N).map(|id| [id]).collect_vec();
+        OnDiskPointToValues::<u32, MmapFile>::build_from_iter(
+            dir.path(),
+            values
+                .iter()
+                .enumerate()
+                .map(|(id, v)| (id as PointOffsetType, v.iter())),
+        )
+        .unwrap();
+        let deleted = DeletedBitVec::new(BitVec::repeat(false, N as usize));
+        let requests = |ids: Vec<PointOffsetType>| {
+            let cold = ColdFs::new(dir.path());
+            let ptv =
+                OnDiskPointToValues::<u32, ColdFile>::open(&cold.fs, dir.path(), Populate::No)
+                    .unwrap();
+            let items = ids.into_iter().map(|id| (id, id));
+            let (result, cost) = cold.measure(|| {
+                ptv.values_iter_batch(items, &deleted, &AtomicBool::new(false), |_, _| ())
+            });
+            result.unwrap();
+            cost.requests.op(Op::Read).started
+        };
+        let shuffled = (0..N).map(|i| i * 7919 % N).collect();
+        assert_eq!(requests(shuffled), requests((0..N).collect()));
     }
 }

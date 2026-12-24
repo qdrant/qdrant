@@ -68,7 +68,7 @@ EXPORT uint32_t impl_xor_popcnt_neon_uint64(
         query_ptr += 8;
         vector_ptr += 8;
     }
-    return (uint32_t)vaddv_u16(result);
+    return (uint32_t)vaddlv_u16(result);
 }
 
 EXPORT uint32_t impl_xor_popcnt_scalar8_neon_uint128(
@@ -108,14 +108,14 @@ EXPORT uint32_t impl_xor_popcnt_scalar8_neon_uint128(
         q_ptr += 128;
     }
 
-    uint32_t r1 = vaddvq_u16(result1);
-    uint32_t r2 = vaddvq_u16(result2);
-    uint32_t r3 = vaddvq_u16(result3);
-    uint32_t r4 = vaddvq_u16(result4);
-    uint32_t r5 = vaddvq_u16(result5);
-    uint32_t r6 = vaddvq_u16(result6);
-    uint32_t r7 = vaddvq_u16(result7);
-    uint32_t r8 = vaddvq_u16(result8);
+    uint32_t r1 = vaddlvq_u16(result1);
+    uint32_t r2 = vaddlvq_u16(result2);
+    uint32_t r3 = vaddlvq_u16(result3);
+    uint32_t r4 = vaddlvq_u16(result4);
+    uint32_t r5 = vaddlvq_u16(result5);
+    uint32_t r6 = vaddlvq_u16(result6);
+    uint32_t r7 = vaddlvq_u16(result7);
+    uint32_t r8 = vaddlvq_u16(result8);
 
     return r1 + (r2 << 1) + (r3 << 2) + (r4 << 3) + (r5 << 4) + (r6 << 5) + (r7 << 6) + (r8 << 7);
 }
@@ -145,10 +145,10 @@ EXPORT uint32_t impl_xor_popcnt_scalar4_neon_uint128(
         q_ptr += 64;
     }
 
-    uint32_t r1 = vaddvq_u16(result1);
-    uint32_t r2 = vaddvq_u16(result2);
-    uint32_t r3 = vaddvq_u16(result3);
-    uint32_t r4 = vaddvq_u16(result4);
+    uint32_t r1 = vaddlvq_u16(result1);
+    uint32_t r2 = vaddlvq_u16(result2);
+    uint32_t r3 = vaddlvq_u16(result3);
+    uint32_t r4 = vaddlvq_u16(result4);
     return r1 + (r2 << 1) + (r3 << 2) + (r4 << 3);
 }
 
@@ -315,14 +315,14 @@ EXPORT uint32_t impl_xor_popcnt_scalar8_neon_u8(
         dr8 += __builtin_popcount(x8);
     }
 
-    uint32_t r1 = vaddv_u16(result1) + dr1;
-    uint32_t r2 = vaddv_u16(result2) + dr2;
-    uint32_t r3 = vaddv_u16(result3) + dr3;
-    uint32_t r4 = vaddv_u16(result4) + dr4;
-    uint32_t r5 = vaddv_u16(result5) + dr5;
-    uint32_t r6 = vaddv_u16(result6) + dr6;
-    uint32_t r7 = vaddv_u16(result7) + dr7;
-    uint32_t r8 = vaddv_u16(result8) + dr8;
+    uint32_t r1 = vaddlv_u16(result1) + dr1;
+    uint32_t r2 = vaddlv_u16(result2) + dr2;
+    uint32_t r3 = vaddlv_u16(result3) + dr3;
+    uint32_t r4 = vaddlv_u16(result4) + dr4;
+    uint32_t r5 = vaddlv_u16(result5) + dr5;
+    uint32_t r6 = vaddlv_u16(result6) + dr6;
+    uint32_t r7 = vaddlv_u16(result7) + dr7;
+    uint32_t r8 = vaddlv_u16(result8) + dr8;
 
     return r1 + (r2 << 1) + (r3 << 2) + (r4 << 3) + (r5 << 4) + (r6 << 5) + (r7 << 6) + (r8 << 7);
 }
@@ -417,10 +417,10 @@ EXPORT uint32_t impl_xor_popcnt_scalar4_neon_u8(
         dr4 += __builtin_popcount(x4);
     }
 
-    uint32_t r1 = vaddv_u16(result1) + dr1;
-    uint32_t r2 = vaddv_u16(result2) + dr2;
-    uint32_t r3 = vaddv_u16(result3) + dr3;
-    uint32_t r4 = vaddv_u16(result4) + dr4;
+    uint32_t r1 = vaddlv_u16(result1) + dr1;
+    uint32_t r2 = vaddlv_u16(result2) + dr2;
+    uint32_t r3 = vaddlv_u16(result3) + dr3;
+    uint32_t r4 = vaddlv_u16(result4) + dr4;
     return r1 + (r2 << 1) + (r3 << 2) + (r4 << 3);
 }
 

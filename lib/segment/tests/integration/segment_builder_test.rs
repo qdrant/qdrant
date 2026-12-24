@@ -783,8 +783,6 @@ fn test_segment_builder_rejects_target_with_extra_vector_name() {
 fn build_source_with_extra_vector(
     extra_vector_name: &str,
 ) -> (Segment, SegmentConfig, Vec<TempDir>) {
-    use segment::segment_constructor::build_segment;
-
     let source_dir = Builder::new().prefix("segment_source").tempdir().unwrap();
 
     let template = build_segment_1(source_dir.path());
@@ -804,7 +802,9 @@ fn build_source_with_extra_vector(
     drop(template);
 
     let source_dir2 = Builder::new().prefix("segment_source2").tempdir().unwrap();
-    let (mut source, _) = build_segment(source_dir2.path(), &source_config, None, true).unwrap();
+    let (mut source, _) =
+        segment::segment_constructor::build_segment(source_dir2.path(), &source_config, None, true)
+            .unwrap();
     for i in 0..3u64 {
         let vectors = NamedVectors::from_pairs([
             (DEFAULT_VECTOR_NAME.to_owned(), vec![0.5, 0.5, 0.5, 0.5]),

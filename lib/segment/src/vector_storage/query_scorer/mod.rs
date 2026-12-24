@@ -33,6 +33,17 @@ pub trait QueryScorer {
         scores: &mut [ScoreType],
     ) -> OperationResult<()>;
 
+    /// [`Self::score_stored_batch`] for random access (HNSW, filtered plain search over far-apart
+    /// ids), see
+    /// [`RawScorer::score_points_scattered`](crate::vector_storage::RawScorer::score_points_scattered).
+    /// The scores must be the same. A scorer without a faster way for random access calls
+    /// [`Self::score_stored_batch`].
+    fn score_stored_scattered(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()>;
+
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType;
 
     type SupportsBytes: TBool;
@@ -73,7 +84,8 @@ pub fn score_max_similarity<T: PrimitiveVectorElement, TMetric: Metric<T>>(
     multi_dense_b: TypedMultiDenseVectorRef<'_, T>,
 ) -> ScoreType {
     debug_assert!(!multi_dense_a.is_empty());
-    debug_assert!(!multi_dense_b.is_empty());
+    // `multi_dense_b` is empty for a point without the vector: it matches
+    // nothing, so it scores -inf.
     let mut sum = 0.0;
     for dense_a in multi_dense_a.multi_vectors() {
         let mut max_sim = ScoreType::NEG_INFINITY;

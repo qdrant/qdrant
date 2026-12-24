@@ -11,8 +11,7 @@ use common::ambient::AmbientFutureExt as _;
 use common::ext::aligned_vec::ACow;
 use common::generic_consts::AccessPattern;
 use common::universal_io::{
-    ChunkSink, ListedFile, OpenOptions, UioResult, UniversalReadAsync, UniversalReadFs,
-    UniversalReadFsAsync,
+    ListedFile, OpenOptions, UioResult, UniversalReadAsync, UniversalReadFs, UniversalReadFsAsync,
 };
 
 use crate::file::BlobFile;
@@ -87,14 +86,16 @@ impl<A: AsyncRead + Clone> UniversalReadAsync for BlobFile<A> {
 
     /// Streams the object starting at `from` with a single request, handing each chunk to the sink
     /// on the bridge runtime as it arrives.
-    fn read_from_into_async<W, I>(
+    fn read_from_into_async<Sink, I, W>(
         &self,
         from: u64,
         init: I,
-    ) -> impl Future<Output = UioResult<W>> + Send
+        write: W,
+    ) -> impl Future<Output = UioResult<Sink>> + Send
     where
-        I: FnOnce(u64) -> UioResult<W> + Send + 'static,
-        W: ChunkSink + Send + 'static,
+        Sink: Send + 'static,
+        I: FnOnce(u64) -> UioResult<Sink> + Send + 'static,
+        W: FnMut(&mut Sink, u64, &[u8]) -> UioResult<()> + Send + 'static,
     {
         let started = std::time::Instant::now();
         log::trace!(
@@ -105,7 +106,7 @@ impl<A: AsyncRead + Clone> UniversalReadAsync for BlobFile<A> {
         let task = self
             .runtime
             .handle()
-            .spawn(read_from_into_sink::<A, W, I>(self, from, init).in_current_ambient());
+            .spawn(read_from_into_sink(self, from, init, write).in_current_ambient());
         async move {
             let (sink, bytes) = task.await??;
             log::trace!(

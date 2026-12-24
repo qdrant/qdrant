@@ -118,7 +118,7 @@ where
                     &must_not_estimation,
                     total,
                 );
-        let filter_estimations = [
+        let filter_estimations = vec![
             should_estimation,
             min_should_estimation,
             must_estimation,
@@ -127,7 +127,7 @@ where
 
         Ok((
             optimized_filter,
-            combine_must_estimations(&filter_estimations, total),
+            combine_must_estimations(filter_estimations, total),
         ))
     }
 
@@ -208,9 +208,12 @@ where
                         self.condition_cardinality(condition, None, deferred_behavior)?;
                     if let Some(hint) = materialization
                         && let Condition::Field(field_condition) = condition
-                        && !hint.is_primary(condition)
-                        && let Some(posting) =
-                            self.read_posting(field_condition, &estimation, hint)?
+                        && let Some(posting) = self.read_posting(
+                            field_condition,
+                            hint.is_primary(condition),
+                            &estimation,
+                            hint,
+                        )?
                     {
                         return Ok((ConvertedCondition::Posting(posting), estimation));
                     }
@@ -254,7 +257,7 @@ where
             self.point_set_context(materialization),
         );
 
-        Ok((conditions, combine_should_estimations(&estimations, total)))
+        Ok((conditions, combine_should_estimations(estimations, total)))
     }
 
     fn optimize_min_should<'b, S: PayloadStorageRead + 'b>(
@@ -314,7 +317,7 @@ where
             self.point_set_context(materialization),
         );
 
-        Ok((conditions, combine_must_estimations(&estimations, total)))
+        Ok((conditions, combine_must_estimations(estimations, total)))
     }
 
     fn optimize_must_not<'b, S: PayloadStorageRead + 'b>(
@@ -345,7 +348,7 @@ where
         Ok((
             conditions,
             combine_must_estimations(
-                &estimations
+                estimations
                     .into_iter()
                     .map(|estimation| invert_estimation(&estimation, total))
                     .collect_vec(),
@@ -369,6 +372,7 @@ where
     fn read_posting(
         &self,
         condition: &FieldCondition,
+        is_primary: bool,
         estimation: &CardinalityEstimation,
         hint: MaterializationHint<'_>,
     ) -> OperationResult<Option<PointSet>> {
@@ -380,6 +384,10 @@ where
             return Ok(None);
         };
         for index in indexes {
+            // In RAM, checking a primary's own candidates costs less than reading its posting again
+            if is_primary && !index.is_cold() {
+                continue;
+            }
             if !expected_checks.reads_posting(estimation.exp, index.is_cold()) {
                 continue;
             }

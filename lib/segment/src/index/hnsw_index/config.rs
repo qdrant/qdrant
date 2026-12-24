@@ -10,7 +10,8 @@ pub const HNSW_INDEX_CONFIG_FILE: &str = "hnsw_config.json";
 
 #[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
 pub struct HnswGraphConfig {
-    /// Requested M
+    /// M of the main graph: the requested one, or that of the payload links if `m = 0` was
+    /// requested and the build needed a main graph to keep its payload blocks within budget.
     pub m: usize,
     /// Actual M on level 0
     pub m0: usize,

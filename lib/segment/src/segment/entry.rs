@@ -28,7 +28,7 @@ use crate::entry::entry_point::{
 use crate::id_tracker::{IdTracker, IdTrackerRead, PointMappingsGuard};
 use crate::index::field_index::full_text_index::Bm25Params;
 use crate::index::field_index::{CardinalityEstimation, FieldIndex};
-use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead};
+use crate::index::{BuildIndexResult, PayloadIndex, PayloadIndexRead, VectorIndex};
 use crate::json_path::JsonPath;
 use crate::telemetry::SegmentTelemetry;
 use crate::types::{
@@ -181,6 +181,29 @@ impl ReadSegmentEntry for Segment {
                 with_vector,
                 is_stopped,
                 deferred_behavior,
+            )
+        })
+    }
+
+    fn rescore_at(
+        &self,
+        vector_name: &VectorName,
+        query_vector: &QueryVector,
+        points: &[PointAtOffset],
+        top: usize,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>> {
+        self.with_view(|view| {
+            view.rescore_at(
+                vector_name,
+                query_vector,
+                points,
+                top,
+                with_payload,
+                with_vector,
+                query_context,
             )
         })
     }
@@ -947,7 +970,7 @@ impl SegmentEntry for Segment {
             point_id,
             internal_id,
             |segment, internal_id| {
-                segment.update_vectors(internal_id, op_num, vectors.clone())?;
+                segment.update_vectors(internal_id, op_num, &vectors)?;
                 Ok(true)
             },
             |_raw_vectors, updated_vectors, _payload| {
@@ -993,8 +1016,10 @@ impl SegmentEntry for Segment {
                     .vector_data
                     .get(vector_name)
                     .ok_or_else(|| OperationError::vector_name_not_exists(vector_name))?;
-                let mut vector_storage = vector_data.vector_storage.borrow_mut();
-                vector_storage.delete_vector(internal_id)
+                vector_data
+                    .vector_index
+                    .borrow_mut()
+                    .delete_vector(internal_id)
             },
             |raw_vectors, _updated_vectors, _payload| {
                 raw_vectors.remove(vector_name);

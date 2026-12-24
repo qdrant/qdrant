@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::hint::black_box;
 use std::path::Path;
 
@@ -7,21 +8,27 @@ use blobstore::Blob;
 use common::ambient;
 use common::ambient::hw::{self, HwMetric};
 use common::bitvec::BitVec;
+use common::condition_checker::ConditionChecker as _;
 use common::types::PointOffsetType;
 use ecow::EcoString;
 use indexmap::IndexSet;
 use rstest::rstest;
 use serde_json::Value;
 use tempfile::Builder;
+use uuid::Uuid;
 
 use super::MapIndex;
 use super::key::MapIndexKey;
+use super::prefix_index::PREFIX_INDEX_PATH;
 use super::read_ops::MapIndexRead;
 use crate::index::field_index::{
-    CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndex, PayloadFieldIndexRead,
-    ValueIndexer,
+    CardinalityEstimation, FieldIndex, FieldIndexBuilderTrait, PayloadFieldIndex,
+    PayloadFieldIndexRead, ValueIndexer,
 };
-use crate::types::{FieldCondition, IntPayloadType, Memory, PayloadKeyType, UuidIntType};
+use crate::json_path::JsonPath;
+use crate::types::{
+    AnyVariants, FieldCondition, IntPayloadType, Match, Memory, PayloadKeyType, UuidIntType,
+};
 
 /// Generous default size for the deleted-points bitslice used in tests.
 ///
@@ -150,6 +157,7 @@ where
         let index_values: HashSet<<N as MapIndexKey>::Owned> = index
             .get_values(idx as PointOffsetType)
             .unwrap()
+            .unwrap()
             .map(|v| MapIndexKey::to_owned(v.as_ref()))
             .collect();
         let index_values: HashSet<&N> = index_values.iter().map(|v| v.borrow()).collect();
@@ -221,6 +229,7 @@ fn test_index_non_ascending_insertion(#[case] on_disk: bool) {
         let res: HashSet<_> = index
             .get_values(idx as u32)
             .unwrap()
+            .unwrap()
             .map(|i| *i as i32)
             .collect();
         assert_eq!(res, values);
@@ -247,6 +256,7 @@ fn test_int_disk_map_index(#[case] index_type: IndexType) {
     assert!(
         !index
             .except_cardinality(&IndexSet::<IntPayloadType>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -287,6 +297,7 @@ fn test_string_disk_map_index(#[case] index_type: IndexType) {
     assert!(
         !index
             .except_cardinality(&IndexSet::<String>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -305,6 +316,7 @@ fn test_empty_index(#[case] index_type: IndexType) {
     assert!(
         index
             .except_cardinality(&IndexSet::<String>::new())
+            .unwrap()
             .equals_min_exp_max(&CardinalityEstimation::exact(0))
     );
 }
@@ -320,7 +332,11 @@ fn test_mmap_get_values_hw_counter() {
     let index = load_map_index::<IntPayloadType>(&data, temp_dir.path(), IndexType::Mmap);
 
     for idx in 0..data.len() {
-        let _values: Vec<_> = index.get_values(idx as PointOffsetType).unwrap().collect();
+        let _values: Vec<_> = index
+            .get_values(idx as PointOffsetType)
+            .unwrap()
+            .unwrap()
+            .collect();
     }
 
     assert!(
@@ -334,7 +350,11 @@ fn test_mmap_get_values_hw_counter() {
 
     let _scope2 = ambient::test_guard();
     for idx in 0..data.len() {
-        let _values: Vec<_> = index2.get_values(idx as PointOffsetType).unwrap().collect();
+        let _values: Vec<_> = index2
+            .get_values(idx as PointOffsetType)
+            .unwrap()
+            .unwrap()
+            .collect();
     }
 
     assert_eq!(
@@ -400,27 +420,27 @@ fn test_map_index_reload(#[case] index_type: IndexType) {
     let _scope = ambient::test_guard();
     for id in [1u32, 2, 5] {
         assert_eq!(
-            new_index.values_count(id),
+            new_index.values_count(id).unwrap(),
             0,
             "deleted point {id} should have no values after reload",
         );
     }
     for id in [0u32, 3, 4] {
         assert!(
-            new_index.values_count(id) > 0,
+            new_index.values_count(id).unwrap() > 0,
             "live point {id} should have values after reload",
         );
     }
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&1).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&1).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![0, 3]);
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![0, 4]);
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&3).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&3).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![3, 4]);
 }
@@ -467,23 +487,30 @@ fn test_map_index_reload_short_deleted_bitslice(#[case] index_type: IndexType) {
 
     let _scope = ambient::test_guard();
 
-    assert!(new_index.values_count(0) > 0, "id 0 should be live");
-    assert_eq!(new_index.values_count(1), 0, "id 1 deleted via bitslice");
+    assert!(
+        new_index.values_count(0).unwrap() > 0,
+        "id 0 should be live"
+    );
     assert_eq!(
-        new_index.values_count(2),
+        new_index.values_count(1).unwrap(),
+        0,
+        "id 1 deleted via bitslice"
+    );
+    assert_eq!(
+        new_index.values_count(2).unwrap(),
         0,
         "id 2 deleted via build-time empty"
     );
     assert!(
-        new_index.values_count(3) > 0,
+        new_index.values_count(3).unwrap() > 0,
         "id 3 should be live (beyond bitslice)"
     );
     assert!(
-        new_index.values_count(4) > 0,
+        new_index.values_count(4).unwrap() > 0,
         "id 4 should be live (beyond bitslice)"
     );
 
-    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).collect();
+    let mut hits: Vec<PointOffsetType> = new_index.get_iterator(&2).unwrap().collect();
     hits.sort();
     assert_eq!(hits, vec![3]);
 }
@@ -633,11 +660,6 @@ const PREFIX_PROBES: &[&str] = &[
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_prefix_match(#[case] index_type: IndexType) {
-    use common::condition_checker::ConditionChecker as _;
-
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -717,11 +739,6 @@ const SUBSTRING_PROBES: &[&str] = &[
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_substring_match(#[case] index_type: IndexType) {
-    use common::condition_checker::ConditionChecker as _;
-
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new()
         .prefix("substring_index_dir")
         .tempdir()
@@ -783,11 +800,6 @@ fn test_str_substring_match(#[case] index_type: IndexType) {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_match_without_dictionary(#[case] index_type: IndexType) {
-    use common::condition_checker::ConditionChecker as _;
-
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("no_prefix_index").tempdir().unwrap();
     let data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -873,9 +885,6 @@ fn test_str_match_without_dictionary(#[case] index_type: IndexType) {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_prefix_match_after_deletion(#[case] index_type: IndexType) {
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let mut data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -908,9 +917,6 @@ fn test_str_prefix_match_after_deletion(#[case] index_type: IndexType) {
 #[test]
 fn test_str_prefix_payload_blocks() {
     let _scope = ambient::test_guard();
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     // 4 points per qdrant url (8 under "https://qdrant.tech" total, sharing
     // "https://" with 4 more), 4 under "tag*".
@@ -966,10 +972,6 @@ fn test_str_prefix_payload_blocks() {
 #[case(IndexType::Mmap)]
 #[case(IndexType::RamMmap)]
 fn test_str_prefix_payload_blocks_utf8(#[case] index_type: IndexType) {
-    use crate::index::field_index::FieldIndex;
-    use crate::json_path::JsonPath;
-    use crate::types::Match;
-
     let _scope = ambient::test_guard();
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let data: Vec<Vec<EcoString>> = ["az", "az", "aé", "aê", "bz", "bé", "bê", "céa", "céb"]
@@ -1014,10 +1016,6 @@ fn test_str_prefix_payload_blocks_utf8(#[case] index_type: IndexType) {
 #[case(false)]
 #[case(true)]
 fn test_prefix_index_file_tracking(#[case] with_prefix: bool) {
-    use std::ffi::OsStr;
-
-    use super::prefix_index::PREFIX_INDEX_PATH;
-
     let temp_dir = Builder::new().prefix("prefix_index_dir").tempdir().unwrap();
     let data = prefix_test_data();
     let _scope = ambient::test_guard();
@@ -1071,7 +1069,7 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
 
     // Excluding absent values + 1 present value (10) leaves point 2 (value 20) matching.
     let excluded = IndexSet::from([1i64, 2, 3, 4, 5, 10]);
-    let est = index.except_cardinality(&excluded);
+    let est = index.except_cardinality(&excluded).unwrap();
     assert_eq!(est.min, 1);
     if index_type != IndexType::Mmap {
         assert_eq!(est.max, 1);
@@ -1081,14 +1079,14 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
 
     // Excluding all keys in the segment (10, 20, 30) yields exact 0 across all storage types.
     let excluded_all = IndexSet::from([10i64, 20, 30]);
-    let est_zero = index.except_cardinality(&excluded_all);
+    let est_zero = index.except_cardinality(&excluded_all).unwrap();
     assert!(est_zero.equals_min_exp_max(&CardinalityEstimation::exact(0)));
 
     // Excluding only the live keys (10, 20) while deleted key 30 remains in the index
     // must not panic; MutableGridstore and RamMmap decrement `values_count` on delete so
     // they return exact 0 immediately.
     let excluded_live = IndexSet::from([10i64, 20]);
-    let est_live = index.except_cardinality(&excluded_live);
+    let est_live = index.except_cardinality(&excluded_live).unwrap();
     if index_type != IndexType::Mmap {
         assert!(est_live.equals_min_exp_max(&CardinalityEstimation::exact(0)));
     } else {
@@ -1100,8 +1098,140 @@ fn test_except_cardinality_with_absent_and_deleted_values(#[case] index_type: In
     let multi_dir = Builder::new().prefix("except_multi_dir").tempdir().unwrap();
     save_map_index::<IntPayloadType>(&multi_data, multi_dir.path(), index_type, |v| (*v).into());
     let multi_index = load_map_index::<IntPayloadType>(&multi_data, multi_dir.path(), index_type);
-    let est_multi = multi_index.except_cardinality(&IndexSet::from([1i64, 2, 10]));
+    let est_multi = multi_index
+        .except_cardinality(&IndexSet::from([1i64, 2, 10]))
+        .unwrap();
     assert_eq!(est_multi.min, 1);
     assert_eq!(est_multi.exp, 1);
     assert_eq!(est_multi.max, 1);
+}
+
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_uuid_except_filter(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
+    let uuids: Vec<UuidIntType> = (1..=4).map(|i| i * 1_000_000_007).collect();
+    // Enough points for the on-disk walk over the values to skip the postings.
+    let data: Vec<Vec<UuidIntType>> = (0..10_000)
+        .map(|point| match point % 4 {
+            0 => vec![uuids[0]],
+            1 => vec![uuids[0], uuids[1]],
+            2 => vec![uuids[1], uuids[2], uuids[3]],
+            _ => vec![uuids[2], uuids[3]],
+        })
+        .collect();
+    let temp_dir = Builder::new().prefix("uuid_except_dir").tempdir().unwrap();
+    let into_value = |uuid: &UuidIntType| Value::String(Uuid::from_u128(*uuid).to_string());
+    save_map_index::<UuidIntType>(&data, temp_dir.path(), index_type, into_value);
+    let mut index = load_map_index::<UuidIntType>(&data, temp_dir.path(), index_type);
+    // Point 2 would match; a deleted point must not be returned.
+    index.remove_point(2).unwrap();
+    assert!(index.for_each_value_skips_postings());
+
+    // The second set excludes most postings.
+    for excluded in [vec![uuids[0]], vec![uuids[0], uuids[2], uuids[3]]] {
+        let condition = FieldCondition::new_match(
+            PayloadKeyType::new("test"),
+            Match::new_except(AnyVariants::Strings(
+                excluded
+                    .iter()
+                    .map(|uuid| Uuid::from_u128(*uuid).to_string())
+                    .collect(),
+            )),
+        );
+        let points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
+
+        let unique: HashSet<PointOffsetType> = points.iter().copied().collect();
+        assert_eq!(unique.len(), points.len(), "a point is returned twice");
+        let expected: HashSet<PointOffsetType> = (0..data.len() as PointOffsetType)
+            .filter(|&point| {
+                point != 2
+                    && data[point as usize]
+                        .iter()
+                        .any(|uuid| !excluded.contains(uuid))
+            })
+            .collect();
+        assert_eq!(unique, expected);
+    }
+}
+
+#[rstest]
+#[case(Memory::Cold)]
+#[case(Memory::Cached)]
+fn test_on_disk_count_per_value(#[case] memory: Memory) {
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("store_dir").tempdir().unwrap();
+    let mut builder = MapIndex::<IntPayloadType>::builder_immutable(
+        temp_dir.path(),
+        memory,
+        &deleted_with(&[5]),
+        false,
+    );
+    builder.init().unwrap();
+    // Value 1 gets [1, 3, 3, 5], with a repeated point. Value 2 gets [2], value 3 gets [0, 4].
+    for (id, value) in [(0, 3), (1, 1), (2, 2), (3, 1), (3, 1), (4, 3), (5, 1)] {
+        builder.add_point(id, &[&Value::from(value)]).unwrap();
+    }
+    let index = builder.finalize().unwrap();
+    assert!(matches!(index, MapIndex::OnDisk(_)));
+
+    let counts = |deferred_internal_id| {
+        let mut counts = BTreeMap::new();
+        MapIndexRead::for_each_count_per_value(&index, deferred_internal_id, |value, count| {
+            counts.insert(*value, count);
+            Ok(())
+        })
+        .unwrap();
+        counts
+    };
+    assert_eq!(counts(None), BTreeMap::from([(1, 2), (2, 1), (3, 2)]));
+    assert_eq!(counts(Some(3)), BTreeMap::from([(1, 1), (2, 1), (3, 1)]));
+}
+
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_except_filter_few_matches_at_high_offsets(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
+    let uuids: Vec<UuidIntType> = (1..=3).map(|i| i * 1_000_000_007).collect();
+    let num_points = 10_000;
+    let data: Vec<Vec<UuidIntType>> = (0..num_points)
+        .map(|point| match num_points - point {
+            1 | 3 => vec![uuids[0], uuids[1], uuids[2]],
+            _ => vec![uuids[0]],
+        })
+        .collect();
+    let temp_dir = Builder::new()
+        .prefix("except_sparse_dir")
+        .tempdir()
+        .unwrap();
+    let into_value = |uuid: &UuidIntType| Value::String(Uuid::from_u128(*uuid).to_string());
+    save_map_index::<UuidIntType>(&data, temp_dir.path(), index_type, into_value);
+    let index = load_map_index::<UuidIntType>(&data, temp_dir.path(), index_type);
+
+    let excluded = Uuid::from_u128(uuids[0]).to_string();
+    let condition = FieldCondition::new_match(
+        PayloadKeyType::new("test"),
+        Match::new_except(AnyVariants::Strings([excluded].into_iter().collect())),
+    );
+    let mut points: Vec<PointOffsetType> = index.filter(&condition).unwrap().unwrap().collect();
+    points.sort_unstable();
+
+    let last = num_points as PointOffsetType - 1;
+    assert_eq!(points, vec![last - 2, last]);
+}
+
+#[test]
+fn test_mutable_values_count_ignores_duplicate_values() {
+    use super::mutable_map_index::in_memory::InMemoryMapIndex;
+
+    let mut index = InMemoryMapIndex::<IntPayloadType>::empty(false);
+    index.add_many_to_map(0, vec![1, 1, 2]);
+    assert_eq!(index.get_values_count(), 2);
+
+    index.remove_point(0);
+    assert_eq!(index.get_values_count(), 0);
 }

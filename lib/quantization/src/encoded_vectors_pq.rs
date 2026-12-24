@@ -18,12 +18,12 @@ use fs_err as fs;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::EncodingError;
 use crate::encoded_storage::{EncodedStorage, EncodedStorageBuilder, validate_storage_vector_size};
 use crate::encoded_vectors::{
     EncodedVectors, VectorParameters, calibration_vectors, validate_vector_parameters,
 };
 use crate::kmeans::kmeans;
+use crate::{EncodingError, training_rng};
 
 pub const KMEANS_SAMPLE_SIZE: usize = 10_000;
 pub const KMEANS_MAX_ITERATIONS: usize = 100;
@@ -417,7 +417,9 @@ impl<TStorage: EncodedStorage> EncodedVectorsPQ<TStorage> {
         // if there are not enough vectors, set centroids as point positions
         if count <= centroids_count {
             for (i, vector_data) in data.into_iter().enumerate() {
-                result[i] = vector_data.as_ref().to_vec();
+                let mut centroid = vector_data.as_ref().to_vec();
+                zero_non_finite(&mut centroid);
+                result[i] = centroid;
             }
             // fill empty centroids just with zeros
             result[count..centroids_count].fill(vec![0.0; vector_parameters.dim]);
@@ -426,7 +428,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsPQ<TStorage> {
 
         // find random subset of data as random non-intersected indexes
         let mut selected_vectors: Vec<usize> =
-            rand::seq::index::sample(&mut rand::rng(), count, sample_size).into_vec();
+            rand::seq::index::sample(&mut training_rng(), count, sample_size).into_vec();
         if stopped.load(Ordering::Relaxed) {
             return Err(EncodingError::Stopped);
         }
@@ -437,7 +439,8 @@ impl<TStorage: EncodedStorage> EncodedVectorsPQ<TStorage> {
         // straight from `data` walked it again for every chunk, up to the last
         // sampled vector: 384 passes over the storage for a 1536-d collection at
         // x16 compression, to gather the same vectors each time.
-        let sample = gather_sample(data, &selected_vectors, vector_parameters.dim);
+        let mut sample = gather_sample(data, &selected_vectors, vector_parameters.dim);
+        zero_non_finite(&mut sample);
 
         // find centroids for each chunk
         for range in vector_division.iter() {
@@ -740,6 +743,16 @@ fn gather_sample<'a>(
         }
     }
     sample
+}
+
+/// Replace NaN and infinities by 0. K-means would carry them into the centroids, which are
+/// stored as JSON, which cannot hold such values.
+fn zero_non_finite(values: &mut [f32]) {
+    for value in values {
+        if !value.is_finite() {
+            *value = 0.0;
+        }
+    }
 }
 
 /// One chunk's components of every vector in `sample`, concatenated.

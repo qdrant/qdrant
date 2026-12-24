@@ -1,11 +1,12 @@
-use std::borrow::{Borrow as _, Cow};
+use std::borrow::{Borrow, Cow};
 use std::iter;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
+use itertools::Itertools as _;
 
-use super::super::read_ops::MapIndexRead;
+use super::super::read_ops::{MapIndexRead, default_count_for_values_batch};
 use super::super::{IdIter, MapIndexKey};
 use super::{ContainerSegment, ImmutableMapIndex};
 use crate::common::operation_error::OperationResult;
@@ -37,16 +38,16 @@ where
         check_each_sequential(items, |idx| self.check_values_any(idx, &check_fn), on_match)
     }
 
-    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
-        Some(
-            self.point_to_values
-                .get_values(idx)?
-                .map(|v| Cow::Borrowed(v.borrow())),
-        )
+    fn get_values(
+        &'a self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>> {
+        let values = self.point_to_values.get_values(idx);
+        Ok(values.map(|values| values.map(|v| Cow::Borrowed(v.borrow()))))
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        Some(self.point_to_values.get_values(idx)?.count())
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
+        Ok(self.point_to_values.get_values(idx).map(Iterator::count))
     }
 
     fn get_indexed_points(&self) -> usize {
@@ -61,18 +62,43 @@ where
         self.value_to_points.len()
     }
 
-    fn get_count_for_value(&self, value: &N) -> Option<usize> {
-        self.value_to_points
+    fn get_count_for_value(&self, value: &N) -> OperationResult<Option<usize>> {
+        Ok(self
+            .value_to_points
             .get(value)
-            .map(|entry| entry.count as usize)
+            .map(|entry| entry.count as usize))
     }
 
-    fn get_iterator(&self, value: &N) -> IdIter<'_> {
-        if let Some(entry) = self.value_to_points.get(value) {
+    fn count_for_values_batch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+        f: impl FnMut(Option<usize>),
+    ) -> OperationResult<()> {
+        default_count_for_values_batch(self, values, f)
+    }
+
+    fn get_iterator(&self, value: &N) -> OperationResult<IdIter<'_>> {
+        Ok(if let Some(entry) = self.value_to_points.get(value) {
             Box::new(self.get_entry_iterator(entry))
         } else {
             Box::new(iter::empty::<PointOffsetType>())
-        }
+        })
+    }
+
+    fn iter_for_values<V: Borrow<N> + 'a>(
+        &'a self,
+        values: impl Iterator<Item = V> + 'a,
+    ) -> OperationResult<IdIter<'a>> {
+        Ok(Box::new(
+            values
+                .flat_map(move |value| {
+                    self.value_to_points
+                        .get(value.borrow())
+                        .into_iter()
+                        .flat_map(|entry| self.get_entry_iterator(entry))
+                })
+                .unique_with_hasher(ahash::RandomState::new()),
+        ))
     }
 
     fn for_each_value(&self, mut f: impl FnMut(&N) -> OperationResult<()>) -> OperationResult<()> {

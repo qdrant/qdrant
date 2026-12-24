@@ -2,10 +2,10 @@
 //!
 //! Forwards every read-path method to the active storage variant. Each
 //! variant already implements [`NumericIndexRead`]; this impl just picks
-//! the arm. `point_ids_by_value` is an enum-only convenience wrapper that
-//! isn't part of the shared trait.
+//! the arm.
 
 use std::ops::Bound;
+use std::sync::atomic::AtomicBool;
 
 use blobstore::Blob;
 use common::types::PointOffsetType;
@@ -56,7 +56,10 @@ where
         }
     }
 
-    fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
+    fn get_values(
+        &self,
+        idx: PointOffsetType,
+    ) -> OperationResult<Option<Box<dyn Iterator<Item = T> + '_>>> {
         match self {
             NumericIndexInner::Mutable(index) => index.get_values(idx),
             NumericIndexInner::Immutable(index) => index.get_values(idx),
@@ -64,7 +67,20 @@ where
         }
     }
 
-    fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
+    fn for_each_value<U: UserData + Copy>(
+        &self,
+        items: impl Iterator<Item = (U, PointOffsetType)>,
+        is_stopped: &AtomicBool,
+        f: impl FnMut(U, T),
+    ) -> OperationResult<()> {
+        match self {
+            NumericIndexInner::Mutable(index) => index.for_each_value(items, is_stopped, f),
+            NumericIndexInner::Immutable(index) => index.for_each_value(items, is_stopped, f),
+            NumericIndexInner::OnDisk(index) => index.for_each_value(items, is_stopped, f),
+        }
+    }
+
+    fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             NumericIndexInner::Mutable(index) => index.values_count(idx),
             NumericIndexInner::Immutable(index) => index.values_count(idx),
@@ -103,18 +119,20 @@ where
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-    ) -> OperationResult<impl DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> {
-        let boxed: Box<dyn DoubleEndedIterator<Item = (T, PointOffsetType)> + '_> = match self {
-            NumericIndexInner::Mutable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            NumericIndexInner::Immutable(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-            NumericIndexInner::OnDisk(index) => {
-                Box::new(index.orderable_values_range(start_bound, end_bound)?)
-            }
-        };
+    ) -> OperationResult<impl DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_>
+    {
+        let boxed: Box<dyn DoubleEndedIterator<Item = OperationResult<(T, PointOffsetType)>> + '_> =
+            match self {
+                NumericIndexInner::Mutable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                NumericIndexInner::Immutable(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+                NumericIndexInner::OnDisk(index) => {
+                    Box::new(index.orderable_values_range(start_bound, end_bound)?)
+                }
+            };
         Ok(boxed)
     }
 
@@ -172,19 +190,6 @@ impl<T: Encodable + Numericable + StoredValue + Send + Sync + Default> NumericIn
 where
     Vec<T>: Blob,
 {
-    /// All point IDs that carry exactly `value`.
-    ///
-    /// Enum-only convenience wrapper around [`NumericIndexRead::values_range`]
-    /// with the single-value bounds — not part of the shared trait.
-    pub fn point_ids_by_value<'a>(
-        &'a self,
-        value: T,
-    ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a> {
-        let start = Bound::Included(Point::new(value, PointOffsetType::MIN));
-        let end = Bound::Included(Point::new(value, PointOffsetType::MAX));
-        self.values_range(start, end)
-    }
-
     pub fn is_cold(&self) -> bool {
         match self {
             NumericIndexInner::Mutable(_) => false,

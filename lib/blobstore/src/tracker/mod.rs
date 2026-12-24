@@ -1,4 +1,5 @@
 pub(crate) mod append_only;
+mod capture;
 // Only read by the storages yet, nothing writes it
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod compacted;
@@ -17,13 +18,14 @@ use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
 use common::generic_consts::{AccessPattern, Random};
-use common::mmap::{Advice, AdviceSetting, create_and_ensure_length};
+use common::mmap::{Advice, AdviceSetting};
 use common::universal_io::{
     CachedReadFs, OpenOptions, Populate, ReadRange, UniversalIoError, UniversalRead,
-    UniversalReadFs, UniversalWrite, UserData,
+    UniversalReadFs, UniversalWrite, UniversalWriteFs, UserData,
 };
 use smallvec::SmallVec;
 
+pub(crate) use self::capture::PendingCapture;
 pub use self::iter::{Iter, PointerItem};
 pub(crate) use self::journal::Journal;
 use self::journal::Record;
@@ -354,6 +356,8 @@ pub struct Tracker<S> {
     ///
     /// When flushing, these updates get written into the storage and flushed at once.
     pub(super) pending_updates: AHashMap<PointOffset, PointerUpdates>,
+    /// Held by the capture of pending updates while it is alive, see [`PendingCapture`].
+    live_capture: Arc<()>,
 
     /// The maximum pointer offset in the tracker (updated in memory).
     next_pointer_offset: PointOffset,
@@ -403,6 +407,15 @@ impl<S> Tracker<S> {
     pub fn pointer_count(&self) -> u32 {
         self.next_pointer_offset
     }
+
+    /// Capture the pending updates, to write them to storage with [`Tracker::write_pending`].
+    ///
+    /// # Errors
+    ///
+    /// If another capture is alive, there must be at most one at once. See [`PendingCapture`].
+    pub(crate) fn capture_pending(&self) -> Result<PendingCapture> {
+        PendingCapture::new(&self.pending_updates, &self.live_capture)
+    }
 }
 
 // Read operations -- only require UniversalRead
@@ -437,6 +450,7 @@ impl<S: UniversalRead> Tracker<S> {
             header,
             storage,
             pending_updates,
+            live_capture: Arc::default(),
             journal: Some(Arc::new(Journal::new(dir))),
         })
     }
@@ -541,18 +555,14 @@ where
 
     /// Create a new PageTracker at the given dir path
     /// The file is created with the default size if no size hint is given
-    pub fn new(
-        fs: &impl UniversalReadFs<File = S>,
-        dir: &Path,
-        size_hint: Option<usize>,
-    ) -> Result<Self> {
+    pub fn new(fs: &S::Fs, dir: &Path, size_hint: Option<usize>) -> Result<Self> {
         let path = Self::tracker_file_name(dir);
         let size = size_hint.unwrap_or(Self::DEFAULT_SIZE).next_power_of_two();
         assert!(
             size > std::mem::size_of::<TrackerHeader>(),
             "Size hint is too small"
         );
-        create_and_ensure_length(&path, size)?;
+        fs.create(&path, size)?;
         let storage = fs.open(
             &path,
             tracker_open_options(Populate::No, true),
@@ -577,6 +587,7 @@ where
             header,
             storage,
             pending_updates,
+            live_capture: Arc::default(),
             next_pointer_offset: 0,
             journal: Some(Arc::new(journal)),
         };
@@ -588,7 +599,7 @@ where
     /// have torn during a flush. The file is then durably persisted and the journal removed.
     ///
     /// Must be called when opening, before anything else writes.
-    pub fn replay_journal(&mut self) -> Result<()> {
+    pub fn replay_journal(&mut self, fs: &S::Fs) -> Result<()> {
         let Some(journal) = self.journal.clone() else {
             return Ok(());
         };
@@ -601,7 +612,7 @@ where
             // shutdown doesn't rewrite the file
             let current = read_raw_slot::<Random, _>(&self.storage, point_offset)?;
             if current.unwrap_or_else(OptionalPointer::none) != slot {
-                self.persist_pointer(point_offset, slot.to_option())?;
+                self.persist_pointer(fs, point_offset, slot.to_option())?;
             }
             self.next_pointer_offset = self.next_pointer_offset.max(point_offset + 1);
         }
@@ -611,10 +622,10 @@ where
         journal.remove()
     }
 
-    /// Writes the accumulated pending updates to storage and flushes it
+    /// Writes captured pending updates to storage, see [`Tracker::capture_pending`].
     ///
-    /// Changes should be captured from [`self.pending_updates`]. This method may therefore flush
-    /// an earlier version of changes.
+    /// New changes may come in between capturing and writing, so this may write an earlier version
+    /// of the changes.
     ///
     /// This updates the list of pending updates inside this tracker for each given update that is
     /// processed.
@@ -623,31 +634,30 @@ where
     #[must_use = "The old pointers need to be freed in the bitmask"]
     pub fn write_pending(
         &mut self,
-        pending_updates: AHashMap<PointOffset, PointerUpdates>,
+        fs: &S::Fs,
+        capture: &PendingCapture,
     ) -> Result<Vec<ValuePointer>> {
         let mut old_pointers = Vec::new();
 
-        for (point_offset, updates) in pending_updates {
-            match updates.current {
-                // Write to store a new pointer
-                Some(new_pointer) => {
-                    // Mark any existing pointer for removal to free its blocks
-                    if let Some(old_pointer) = self.get_raw(point_offset)? {
-                        old_pointers.push(old_pointer);
-                    }
-
-                    self.persist_pointer(point_offset, Some(new_pointer))?;
-                }
-                // Write to empty the pointer
-                None => self.persist_pointer(point_offset, None)?,
+        for (&point_offset, updates) in capture.updates() {
+            // Free the pointer we overwrite, also when deleting
+            if let Some(old_pointer) = self.get_raw(point_offset)? {
+                debug_assert_ne!(
+                    Some(old_pointer),
+                    updates.current,
+                    "must not write the same pointer twice, it would be freed while in use",
+                );
+                old_pointers.push(old_pointer);
             }
+
+            self.persist_pointer(fs, point_offset, updates.current)?;
 
             // Mark all old pointers for removal to free its blocks
             old_pointers.extend(&updates.to_free);
 
             // Remove all persisted updates from the latest updates, drop if no changes are left
             if let Some(latest_updates) = self.pending_updates.get_mut(&point_offset) {
-                let is_empty = latest_updates.drain_persisted(&updates);
+                let is_empty = latest_updates.drain_persisted(updates);
                 if is_empty {
                     let prev = self.pending_updates.remove(&point_offset);
                     if let Some(prev) = prev {
@@ -681,6 +691,7 @@ where
     /// The file is resized if necessary
     fn persist_pointer(
         &mut self,
+        fs: &S::Fs,
         point_offset: PointOffset,
         pointer: Option<ValuePointer>,
     ) -> Result<()> {
@@ -697,7 +708,7 @@ where
         if storage_len < end_offset {
             self.storage.flusher()()?;
             let new_size = end_offset.next_power_of_two();
-            create_and_ensure_length(&self.path, new_size)?;
+            fs.create(&self.path, new_size)?;
             self.storage.live_reload()?;
         }
 

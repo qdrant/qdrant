@@ -68,6 +68,7 @@ All of these accept an environment variable as a fallback, shown in brackets.
 - `--deferred-threshold-kb <KB>` — hide points the leader defers under `prevent_unoptimized`: points of appendable segments past this threshold, in KB like the indexing threshold (pass the leader's indexing threshold, capped by an explicit max segment size). Without it every stored point is visible. Conflicts with `--no-load-profile`.
 - `--uio-trace <PATH>` — record every network storage request into this file, one JSON line each.
   Open the file with `tools/uio-trace-visualizer.html` to see the read timeline.
+- `--stats-json <PATH>` — write each phase (`open`, `prepare`, `query`, `reload`) as JSON: wall time, plus remote request and byte counts per operation kind. `open` is what the load profile warms before the first answer.
 
 ## Subcommands
 
@@ -86,6 +87,7 @@ Prints the records plus a `next_page_offset` line to feed back into `--offset`.
 - `--score-threshold <F>` — only return results scoring at least this.
 - `--hnsw-ef <N>` — HNSW beam width. Larger is more accurate and slower.
 - `--exact` — search exhaustively, bypassing HNSW. Slow but exact; useful to check recall.
+- `--acorn` — allow ACORN for a filtered search whose estimated selectivity is at most `--acorn-max-selectivity` (0.0 to 1.0; engine default when omitted). A graph with inline vectors does not run ACORN yet: such a search takes the regular graph path instead.
 
 ### `search-sparse` — sparse nearest-neighbour search
 
