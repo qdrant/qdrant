@@ -22,7 +22,7 @@
 //! - `LADDER_ID_TRACKER`: `cold` (default, the disk-resident id tracker of the serverless
 //!   mode), `pinned`, `default`.
 //! - `LADDER_PAYLOADS`: `none` (default), `synthetic` (the fields `tenant`, `label`, `num`,
-//!   `cluster` of [`payload`]), `file` (the fields of `LADDER_PAYLOAD_FILE` that the
+//!   `place`, `cluster` of [`payload`]), `file` (the fields of `LADDER_PAYLOAD_FILE` that the
 //!   `conditions` of the test queries use). `LADDER_PAYLOAD_INDEX`: `disk` (default, field
 //!   indexes with `memory: cold`, read on demand) or `ram`. The `tenant` field is declared a
 //!   tenant field and the points are stored by tenant, as the optimizer does, unless
@@ -34,7 +34,9 @@
 //! What is measured:
 //! - `LADDER_QUERY_COUNT` (200) queries without a filter, `LADDER_FILTER_QUERIES` (50) per
 //!   filter case, `LADDER_TOPS` (`10,100`), `LADDER_FILTER_TOPS` (the same),
-//!   `LADDER_CASES` (`all`, `none`, or `;`-separated parts of case names).
+//!   `LADDER_CASES` (`all`, `none`, or `;`-separated parts of case names): the cases whose exact
+//!   results are computed and kept. `LADDER_RUN_CASES` (the same form, `all`): which of them the
+//!   `nocache` and `warm` phases run, so that several processes can share a run.
 //! - `LADDER_SWEEP` (`probe:stage2:rescore[:cell_pool[:coverage]],...`, the knobs of
 //!   [`segment::index::ladder_index::env`]) for the ladder, with `LADDER_FILTER_LEAF_MIB`
 //!   (the default and `128`) as the leaf byte budgets of its filtered searches and
@@ -240,6 +242,7 @@ impl Knob {
                     leaf_bytes,
                     point_requests,
                     coverage: filter_coverage,
+                    wide_answers,
                 },
             ) => json!({
                 "probe_leaves": probe_leaves,
@@ -251,6 +254,7 @@ impl Knob {
                 "filter_leaf_bytes": leaf_bytes,
                 "filter_point_requests": point_requests,
                 "filter_coverage": filter_coverage,
+                "filter_wide_answers": format!("{wide_answers:?}"),
             }),
             Knob::Hnsw { ef, oversampling } => json!({"hnsw_ef": ef, "oversampling": oversampling}),
         }
@@ -424,6 +428,7 @@ impl Config {
                             leaf_bytes: default_filter.leaf_bytes,
                             point_requests,
                             coverage: default_filter.coverage,
+                            wide_answers: default_filter.wide_answers,
                         };
                         point_request_knobs.push(Knob::Ladder(sweep[0], filter));
                     }
@@ -444,6 +449,7 @@ impl Config {
                                     leaf_bytes,
                                     point_requests: default_filter.point_requests,
                                     coverage,
+                                    wide_answers: default_filter.wide_answers,
                                 };
                                 Knob::Ladder(*search, filter)
                             })
@@ -547,7 +553,7 @@ impl Config {
             "id_tracker": format!("{:?}", self.id_tracker_memory),
             "payloads": match self.payload_mode {
                 PayloadMode::None => "none",
-                PayloadMode::Synthetic => "synthetic",
+                PayloadMode::Synthetic => "synthetic with places",
                 PayloadMode::File => "file",
             },
             "payload_index": if self.payload_index_on_disk { "cold" } else { "ram" },
@@ -1067,7 +1073,18 @@ impl Bench<'_> {
         } else {
             1
         };
+        let wanted = env_or("LADDER_RUN_CASES", "all".to_owned());
         for case_index in 0..cases {
+            let runs = match wanted.as_str() {
+                "all" => true,
+                "none" => case_index == 0,
+                parts => parts
+                    .split(';')
+                    .any(|part| self.cases[case_index].name.contains(part.trim())),
+            };
+            if !runs {
+                continue;
+            }
             let mut knobs = if case_index == 0 {
                 self.cfg.knobs.clone()
             } else {
@@ -1425,9 +1442,9 @@ fn main() {
         PayloadMode::Synthetic => {
             let columns = payload::synthetic_columns(points);
             let cluster_centers = payload::cluster_centers(&mut npy);
-            let query_clusters: Vec<u8> = query_vectors
+            let query_clusters: Vec<Vec<u8>> = query_vectors
                 .iter()
-                .map(|query| payload::nearest_cluster(&cluster_centers, query))
+                .map(|query| payload::clusters_by_distance(&cluster_centers, query))
                 .collect();
             let cases = payload::synthetic_cases(&columns, &query_clusters, filter_queries);
             centers = Some(cluster_centers);

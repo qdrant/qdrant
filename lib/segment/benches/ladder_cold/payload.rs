@@ -2,7 +2,7 @@
 //! evaluation of the conditions (for the exact filtered truth).
 //!
 //! Two sources of fields:
-//! - synthetic fields for a dataset without filter queries (`tenant`, `label`, `num`,
+//! - synthetic fields for a dataset without filter queries (`tenant`, `label`, `num`, `place`,
 //!   `cluster`), a function of the row number and, for `cluster`, of the vector;
 //! - the fields of a `payloads.jsonl` that the conditions of the test queries refer to.
 
@@ -26,6 +26,8 @@ pub enum Column {
     },
     /// One number per row, NaN where missing. `integral`: every value is a whole number.
     Num { values: Vec<f64>, integral: bool },
+    /// One geo point per row, `(longitude, latitude)`.
+    Geo { values: Vec<(f32, f32)> },
 }
 
 pub struct Columns {
@@ -55,7 +57,7 @@ impl Columns {
     fn dict_id(&self, field: usize, value: &str) -> Option<u32> {
         match &self.columns[field] {
             Column::Str { dict, .. } => dict.iter().position(|v| v == value).map(|i| i as u32),
-            Column::Num { .. } => None,
+            Column::Num { .. } | Column::Geo { .. } => None,
         }
     }
 
@@ -63,7 +65,7 @@ impl Columns {
         let field = self.field(name);
         match &mut self.columns[field] {
             Column::Num { values, .. } => values[row] = value,
-            Column::Str { .. } => panic!("{name} is not a number field"),
+            Column::Str { .. } | Column::Geo { .. } => panic!("{name} is not a number field"),
         }
     }
 
@@ -97,6 +99,10 @@ impl Columns {
                         map.insert(name.clone(), json!(value));
                     }
                 }
+                Column::Geo { values } => {
+                    let (lon, lat) = values[row];
+                    map.insert(name.clone(), json!({"lon": lon, "lat": lat}));
+                }
             }
         }
         map
@@ -124,6 +130,7 @@ impl Columns {
                     Column::Num {
                         integral: false, ..
                     } => json!({"type": "float"}),
+                    Column::Geo { .. } => json!({"type": "geo"}),
                 };
                 if cold {
                     schema["memory"] = json!("cold");
@@ -144,17 +151,19 @@ pub const TENANT_FIELD: &str = "tenant";
 pub fn field_usage(columns: &Columns, cases: &[Case]) -> HashMap<String, (bool, bool)> {
     fn visit(pred: &Pred, columns: &Columns, usage: &mut HashMap<String, (bool, bool)>) {
         match pred {
-            Pred::Str { field, .. } | Pred::Num { field, .. } => {
+            Pred::Str { field, .. } | Pred::Num { field, .. } | Pred::AnyNum { field, .. } => {
                 usage.entry(columns.names[*field].clone()).or_default().0 = true;
             }
             Pred::Range { field, .. } => {
                 usage.entry(columns.names[*field].clone()).or_default().1 = true;
             }
+            Pred::WestOf { .. } => {}
             Pred::All(parts) | Pred::Any(parts) => {
                 for part in parts {
                     visit(part, columns, usage);
                 }
             }
+            Pred::Not(part) => visit(part, columns, usage),
         }
     }
     let mut usage = HashMap::new();
@@ -187,8 +196,19 @@ pub enum Pred {
         lt: Option<f64>,
         lte: Option<f64>,
     },
+    /// The field holds one of these numbers.
+    AnyNum {
+        field: usize,
+        values: Vec<f64>,
+    },
+    /// The geo point lies between the date line and this longitude to the east of it.
+    WestOf {
+        field: usize,
+        lon: f32,
+    },
     All(Vec<Pred>),
     Any(Vec<Pred>),
+    Not(Box<Pred>),
 }
 
 impl Pred {
@@ -202,11 +222,19 @@ impl Pred {
                 (Column::Str { offsets, ids, .. }, Some(id)) => {
                     ids[offsets[row] as usize..offsets[row + 1] as usize].contains(id)
                 }
-                (Column::Str { .. }, None) | (Column::Num { .. }, _) => false,
+                (Column::Str { .. }, None) | (Column::Num { .. } | Column::Geo { .. }, _) => false,
             },
             Pred::Num { field, value } => match &columns.columns[*field] {
                 Column::Num { values, .. } => values[row] == *value,
-                Column::Str { .. } => false,
+                Column::Str { .. } | Column::Geo { .. } => false,
+            },
+            Pred::AnyNum { field, values: any } => match &columns.columns[*field] {
+                Column::Num { values, .. } => any.contains(&values[row]),
+                Column::Str { .. } | Column::Geo { .. } => false,
+            },
+            Pred::WestOf { field, lon } => match &columns.columns[*field] {
+                Column::Geo { values } => values[row].0 <= *lon,
+                Column::Str { .. } | Column::Num { .. } => false,
             },
             Pred::Range {
                 field,
@@ -223,10 +251,11 @@ impl Pred {
                         && lt.is_none_or(|b| v < b)
                         && lte.is_none_or(|b| v <= b)
                 }
-                Column::Str { .. } => false,
+                Column::Str { .. } | Column::Geo { .. } => false,
             },
             Pred::All(parts) => parts.iter().all(|p| p.matches(columns, row)),
             Pred::Any(parts) => parts.iter().any(|p| p.matches(columns, row)),
+            Pred::Not(part) => !part.matches(columns, row),
         }
     }
 
@@ -262,6 +291,17 @@ impl Pred {
                 }
                 json!({"key": columns.names[*field], "range": range})
             }
+            Pred::AnyNum { field, values } => {
+                let values: Vec<Value> = values.iter().map(|&v| Self::number_json(v)).collect();
+                json!({"key": columns.names[*field], "match": {"any": values}})
+            }
+            Pred::WestOf { field, lon } => json!({
+                "key": columns.names[*field],
+                "geo_bounding_box": {
+                    "top_left": {"lon": -180.0, "lat": 90.0},
+                    "bottom_right": {"lon": lon, "lat": -90.0},
+                },
+            }),
             Pred::All(parts) => {
                 let parts: Vec<Value> = parts.iter().map(|p| p.condition_json(columns)).collect();
                 json!({"must": parts})
@@ -270,14 +310,19 @@ impl Pred {
                 let parts: Vec<Value> = parts.iter().map(|p| p.condition_json(columns)).collect();
                 json!({"should": parts})
             }
+            Pred::Not(part) => json!({"must_not": [part.condition_json(columns)]}),
         }
     }
 
     /// The whole filter in the REST shape.
     pub fn filter_json(&self, columns: &Columns) -> Value {
         match self {
-            Pred::All(_) | Pred::Any(_) => self.condition_json(columns),
-            Pred::Str { .. } | Pred::Num { .. } | Pred::Range { .. } => {
+            Pred::All(_) | Pred::Any(_) | Pred::Not(_) => self.condition_json(columns),
+            Pred::Str { .. }
+            | Pred::Num { .. }
+            | Pred::AnyNum { .. }
+            | Pred::Range { .. }
+            | Pred::WestOf { .. } => {
                 json!({"must": [self.condition_json(columns)]})
             }
         }
@@ -356,9 +401,18 @@ fn num_of_row(row: u64) -> u32 {
     (splitmix64(row ^ 0x6e75) % 1_000_000) as u32
 }
 
+/// Longitude and latitude, uniform in degrees, by hashes of the row number.
+fn place_of_row(row: u64) -> (f32, f32) {
+    let unit = |salt: u64| (splitmix64(row ^ salt) % (1 << 20)) as f32 / (1 << 20) as f32;
+    (
+        unit(0x0067_656f) * 360.0 - 180.0,
+        unit(0x6c61_7400) * 120.0 - 60.0,
+    )
+}
+
 pub const CLUSTERS: usize = 100;
 
-/// `tenant` and `num` of the first `points` rows; `cluster` is filled in while the vectors
+/// All fields of the first `points` rows; `cluster` is filled in while the vectors
 /// are read ([`Columns::set_num`]).
 pub fn synthetic_columns(points: usize) -> Columns {
     let tenants: Vec<u32> = (0..points as u64)
@@ -373,12 +427,17 @@ pub fn synthetic_columns(points: usize) -> Columns {
         .into_par_iter()
         .map(|row| f64::from(num_of_row(row)))
         .collect();
+    let places: Vec<(f32, f32)> = (0..points as u64)
+        .into_par_iter()
+        .map(place_of_row)
+        .collect();
     Columns {
         names: vec![
             TENANT_FIELD.to_owned(),
             "label".to_owned(),
             "num".to_owned(),
             "cluster".to_owned(),
+            "place".to_owned(),
         ],
         columns: vec![
             Column::Str {
@@ -399,6 +458,7 @@ pub fn synthetic_columns(points: usize) -> Columns {
                 values: vec![f64::NAN; points],
                 integral: true,
             },
+            Column::Geo { values: places },
         ],
     }
 }
@@ -432,10 +492,22 @@ pub fn nearest_cluster(centers: &[f32], vector: &[f32]) -> u8 {
         .map_or(0, |(_, c)| c as u8)
 }
 
+/// The clusters by the dot product of their centers with `vector`, the nearest first.
+pub fn clusters_by_distance(centers: &[f32], vector: &[f32]) -> Vec<u8> {
+    let scores: Vec<f32> = centers
+        .chunks_exact(vector.len())
+        .map(|center| dot(vector, center))
+        .collect();
+    let mut order: Vec<u8> = (0..scores.len() as u8).collect();
+    order.sort_by(|&a, &b| scores[usize::from(b)].total_cmp(&scores[usize::from(a)]));
+    order
+}
+
 /// The filter cases over the synthetic fields, each on the first `filter_queries` queries.
+/// `query_clusters`: of every query, its [`clusters_by_distance`].
 pub fn synthetic_cases(
     columns: &Columns,
-    query_clusters: &[u8],
+    query_clusters: &[Vec<u8>],
     filter_queries: usize,
 ) -> Vec<Case> {
     let tenant = columns.field(TENANT_FIELD);
@@ -473,10 +545,10 @@ pub fn synthetic_cases(
         queries: (0..count).map(|q| (q, Some(pred.clone()))).collect(),
     };
     let far_cluster = |q: usize| {
-        let own = usize::from(query_clusters[q]);
+        let own = usize::from(query_clusters[q][0]);
         ((own + 1 + q % 99) % CLUSTERS) as f64
     };
-    vec![
+    let mut cases = vec![
         fixed(
             "keyword, not a tenant, 10% of points",
             "label = l10",
@@ -553,7 +625,99 @@ pub fn synthetic_cases(
                 })
                 .collect(),
         },
-    ]
+    ];
+
+    // Wide filters. One half passes points at random, the other cuts out what is near the query
+    let place = columns.field("place");
+    let west_of = |percent: u32| Pred::WestOf {
+        field: place,
+        lon: -180.0 + 3.6 * percent as f32,
+    };
+    let percent_of = |percent: u32| f64::from(percent) * 10_000.0;
+    for percent in [10, 30, 60, 70, 80, 90, 99] {
+        cases.push(fixed(
+            &format!("wide range, {percent}% of points"),
+            &format!("num < {percent}0000"),
+            num_below(percent_of(percent)),
+        ));
+    }
+    cases.push(fixed(
+        "narrow geo box, 1% of points",
+        "place in 1% of the longitudes from the date line on",
+        west_of(1),
+    ));
+    for percent in [10, 30, 60, 90] {
+        cases.push(fixed(
+            &format!("wide geo box, {percent}% of points"),
+            &format!("place in the {percent}% of longitudes from the date line on"),
+            west_of(percent),
+        ));
+    }
+    cases.push(fixed(
+        "wide geo box OR range (60% of points)",
+        "place in half of the longitudes OR num < 200000",
+        Pred::Any(vec![west_of(50), num_below(percent_of(20))]),
+    ));
+    cases.push(fixed(
+        "wide geo box AND range (60% of points)",
+        "place in 80% of the longitudes AND num < 750000",
+        Pred::All(vec![west_of(80), num_below(percent_of(75))]),
+    ));
+    cases.push(fixed(
+        "wide NOT keyword (90% of points)",
+        "NOT label = l10",
+        Pred::Not(Box::new(has_label("l10"))),
+    ));
+    let numbers = |clusters: &[u8]| clusters.iter().map(|&c| f64::from(c)).collect::<Vec<_>>();
+    for cut in [1, 5, 10, 20, 40, 60, 80, 90] {
+        cases.push(Case {
+            name: format!("topics cut {cut:02}, by exclusion"),
+            definition: format!("NOT cluster in the {cut} of {CLUSTERS} nearest to the query"),
+            queries: (0..count)
+                .map(|q| {
+                    let near = Pred::AnyNum {
+                        field: cluster,
+                        values: numbers(&query_clusters[q][..cut]),
+                    };
+                    (q, Some(Pred::Not(Box::new(near))))
+                })
+                .collect(),
+        });
+    }
+    for cut in [10, 40, 80] {
+        cases.push(Case {
+            name: format!("topics cut {cut:02}, by a list of the others"),
+            definition: format!(
+                "cluster in the {} of {CLUSTERS} farthest from the query",
+                CLUSTERS - cut
+            ),
+            queries: (0..count)
+                .map(|q| {
+                    let far = Pred::AnyNum {
+                        field: cluster,
+                        values: numbers(&query_clusters[q][cut..]),
+                    };
+                    (q, Some(far))
+                })
+                .collect(),
+        });
+    }
+    for keep in [5, 20] {
+        cases.push(Case {
+            name: format!("topics kept {keep:02}, the nearest"),
+            definition: format!("cluster in the {keep} of {CLUSTERS} nearest to the query"),
+            queries: (0..count)
+                .map(|q| {
+                    let near = Pred::AnyNum {
+                        field: cluster,
+                        values: numbers(&query_clusters[q][..keep]),
+                    };
+                    (q, Some(near))
+                })
+                .collect(),
+        });
+    }
+    cases
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -739,6 +903,7 @@ pub fn file_columns_and_cases(
                         }
                         values.push(number);
                     }
+                    Column::Geo { .. } => unreachable!("no geo fields are read from a file"),
                 }
             }
         }
