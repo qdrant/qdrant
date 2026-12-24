@@ -1277,3 +1277,85 @@ mod vnni_tests {
         check(impl_score_dot_avx_vnni);
     }
 }
+
+#[cfg(test)]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+mod l1_tests {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    use super::*;
+
+    const SMALL_DIMS: &[usize] = &[0, 1, 15, 16, 17, 31, 32, 33, 48, 64];
+    const LARGE_DIMS: &[usize] = &[
+        512, 528, 1536, 4096, 4112, 4128, 8256, 8272, 8288, 16384, 32768, 65536,
+    ];
+
+    fn check(kernel: unsafe extern "C" fn(*const u8, *const u8, u32) -> f32) {
+        let mut rng = StdRng::seed_from_u64(42);
+        for &dim in SMALL_DIMS.iter().chain(LARGE_DIMS) {
+            let dim_u32 = u32::try_from(dim).unwrap();
+            let zeros = vec![0u8; dim];
+
+            // Max encoded code difference (0..=127) and full u8 difference (0..=255),
+            // in both operand orders.
+            for max_val in [127u8, u8::MAX] {
+                let high = vec![max_val; dim];
+                let want = impl_score_l1(high.as_ptr(), zeros.as_ptr(), dim) as f32;
+                let got_hv = unsafe { kernel(high.as_ptr(), zeros.as_ptr(), dim_u32) };
+                assert_eq!(got_hv, want, "dim={dim}, max_val={max_val} (q > v)");
+
+                let got_vh = unsafe { kernel(zeros.as_ptr(), high.as_ptr(), dim_u32) };
+                assert_eq!(got_vh, want, "dim={dim}, max_val={max_val} (v > q)");
+            }
+
+            // Uniform random codes in 0..=127 with non-zero offsets to exercise unaligned loads.
+            let q: Vec<u8> = (0..dim + 4).map(|_| rng.random_range(0..=127)).collect();
+            let v: Vec<u8> = (0..dim + 4).map(|_| rng.random_range(0..=127)).collect();
+            let (q_slice, v_slice) = (&q[1..][..dim], &v[4..][..dim]);
+            let want = impl_score_l1(q_slice.as_ptr(), v_slice.as_ptr(), dim) as f32;
+            let got = unsafe { kernel(q_slice.as_ptr(), v_slice.as_ptr(), dim_u32) };
+            assert_eq!(got, want, "dim={dim}, random 0..=127");
+
+            // Uniform random full u8 bytes in 0..=255.
+            let q_u8: Vec<u8> = (0..dim).map(|_| rng.random::<u8>()).collect();
+            let v_u8: Vec<u8> = (0..dim).map(|_| rng.random::<u8>()).collect();
+            let want_u8 = impl_score_l1(q_u8.as_ptr(), v_u8.as_ptr(), dim) as f32;
+            let got_u8 = unsafe { kernel(q_u8.as_ptr(), v_u8.as_ptr(), dim_u32) };
+            assert_eq!(got_u8, want_u8, "dim={dim}, random 0..=255");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_sse_l1_matches_scalar() {
+        if !is_x86_feature_detected!("sse4.1") {
+            println!("sse4.1 test skipped");
+            return;
+        }
+        check(impl_score_l1_sse);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_avx_l1_matches_scalar() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            println!("avx2 test skipped");
+            return;
+        }
+        check(impl_score_l1_avx);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn test_neon_l1_matches_scalar() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            println!("neon test skipped");
+            return;
+        }
+        check(impl_score_l1_neon);
+    }
+}
